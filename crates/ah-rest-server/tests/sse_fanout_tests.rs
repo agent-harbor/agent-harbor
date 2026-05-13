@@ -72,6 +72,9 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         mock_control_state: None,
         starting_point_provider: None,
         host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
+        sandbox_host_capacity: Arc::new(
+            ah_rest_server::sandbox_defaults::SystemSandboxHostCapacityProvider,
+        ),
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,

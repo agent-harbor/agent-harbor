@@ -93,6 +93,45 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
     }
 }
 
+fn uses_launcher_sandbox_semantics(session: &Session) -> bool {
+    session.agent.acp_stdio_launch_command.is_some()
+        || matches!(
+            session.agent.agent.software,
+            AgentSoftware::Codex
+                | AgentSoftware::Claude
+                | AgentSoftware::Copilot
+                | AgentSoftware::CursorCli
+                | AgentSoftware::Gemini
+                | AgentSoftware::Goose
+                | AgentSoftware::Amp
+                | AgentSoftware::Opencode
+                | AgentSoftware::Qwen
+        )
+}
+
+fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
+    let Some(ref sandbox_config) = session.sandbox else {
+        return Vec::new();
+    };
+
+    let mut args = if uses_launcher_sandbox_semantics(session) {
+        vec!["__enable_sandbox".to_string()]
+    } else {
+        vec!["--sandbox".to_string()]
+    };
+    args.extend(ah_core::AgentExecutor::sandbox_config_to_cli_args(
+        sandbox_config,
+    ));
+    args
+}
+
+fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
+    if !extra_cli_args.iter().any(|a| a == "--fs-snapshots") {
+        extra_cli_args.push("--fs-snapshots".to_string());
+        extra_cli_args.push(provider.to_string());
+    }
+}
+
 /// Configure agent-specific environment variables based on LLM provider configuration.
 ///
 /// Different agents require different environment variables for LLM backend configuration:
@@ -998,37 +1037,7 @@ impl TaskExecutor {
         // Does this agent use launcher-style sandbox semantics (on by default)?
         // ACP agents or agents with direct launcher commands (ah codex, ah claude, etc.)
         // have sandbox enabled by default and use --no-sandbox to disable.
-        let has_acp_cmd = internal_session.session.agent.acp_stdio_launch_command.is_some();
-        let uses_launcher = has_acp_cmd
-            || matches!(
-                internal_session.session.agent.agent.software,
-                AgentSoftware::Codex
-                    | AgentSoftware::Claude
-                    | AgentSoftware::Copilot
-                    | AgentSoftware::CursorCli
-                    | AgentSoftware::Gemini
-                    | AgentSoftware::Goose
-                    | AgentSoftware::Amp
-                    | AgentSoftware::Opencode
-                    | AgentSoftware::Qwen
-            );
-
-        let mut extra_cli_args = if let Some(ref sandbox_config) = internal_session.session.sandbox
-        {
-            let mut args = if uses_launcher {
-                // For launchers: signal that --no-sandbox should be removed.
-                vec!["__enable_sandbox".to_string()]
-            } else {
-                // For `ah agent start`: explicitly enable sandbox
-                vec!["--sandbox".to_string()]
-            };
-            args.extend(ah_core::AgentExecutor::sandbox_config_to_cli_args(
-                sandbox_config,
-            ));
-            args
-        } else {
-            Vec::new()
-        };
+        let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
 
         let mut env_vars = self.agent_env_overrides.clone();
 
@@ -1063,13 +1072,6 @@ impl TaskExecutor {
         // REST API sessions are always non-interactive (no user terminal input).
         // This ensures the agent exits after completing its prompt response.
         extra_cli_args.push("--non-interactive".to_string());
-
-        // Disable filesystem snapshots for agents unless specifically configured.
-        // Auto-snapshot attempts can slow down execution significantly.
-        if !extra_cli_args.iter().any(|a| a.contains("fs-snapshots")) {
-            extra_cli_args.push("--fs-snapshots".to_string());
-            extra_cli_args.push("disable".to_string());
-        }
 
         // Set up command tracing if enabled.
         // The CommandTraceBridge listens on a Unix socket for command execution events
@@ -1188,6 +1190,11 @@ impl TaskExecutor {
                 "Added --fs-snapshots for overlay mode delegated to agent"
             );
         }
+
+        // Disable filesystem snapshots for agents unless a launch decision above
+        // selected a specific provider. Auto-snapshot attempts can slow down
+        // execution significantly, but clap rejects duplicate --fs-snapshots flags.
+        ensure_fs_snapshots_arg(&mut extra_cli_args, "disable");
 
         // Start the agent process with sandbox and ACP configuration.
         // REST API execution is always headless since there's no terminal attached.
@@ -3329,7 +3336,9 @@ mod tests {
     use ah_local_db::Database;
     use ah_rest_api_contract::{
         CreateTaskRequest, LlmApiStyle, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+        SandboxConfig, SandboxLimits,
     };
+    use clap::Parser;
     use std::collections::HashMap;
     use std::time::Duration;
     use tempfile;
@@ -3940,6 +3949,106 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut request = make_request();
+        request.sandbox = Some(SandboxConfig {
+            debug: Some(true),
+            allow_network: Some(false),
+            containers: Some(false),
+            vm: Some(false),
+            allow_kvm: Some(false),
+            tmpfs_size: Some("256m".to_string()),
+            limits: Some(SandboxLimits {
+                pids_max: Some(1024),
+                memory_max: Some("8589934592".to_string()),
+                memory_high: Some("4294967296".to_string()),
+                cpu_max: Some("80000 100000".to_string()),
+                io_max: None,
+            }),
+            ..SandboxConfig::default()
+        });
+
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session should exist");
+
+        let args = sandbox_extra_cli_args_for_session(&session.session);
+
+        assert_eq!(args.first().map(String::as_str), Some("__enable_sandbox"));
+        assert!(
+            args.windows(2).any(|pair| pair == ["--allow-containers", "false"]),
+            "explicit container override should be forwarded to launch args: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--allow-vms", "false"]),
+            "explicit VM override should be forwarded to launch args: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--allow-kvm", "false"]),
+            "explicit KVM override should be forwarded to launch args: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--tmpfs-size"),
+            "tmpfs sizing is runtime-only and must not be forwarded to ACP launch args: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--memory-max" || arg == "--memory-high"),
+            "resolved memory limits are runtime-only and must not be forwarded to ACP launch args: {args:?}"
+        );
+
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "acp".to_string(),
+            "client".to_string(),
+            "--working-copy".to_string(),
+            "isolated".to_string(),
+            "verify launch parser boundary".to_string(),
+            "--model".to_string(),
+            "sonnet".to_string(),
+        ];
+        cli_args.extend(args.iter().filter(|arg| *arg != "__enable_sandbox").cloned());
+        cli_args.extend([
+            "--acp-agent-cmd".to_string(),
+            "mock-agent".to_string(),
+            "--non-interactive".to_string(),
+            "--fs-snapshots".to_string(),
+            "disable".to_string(),
+        ]);
+
+        let parsed = ah_cli::Cli::try_parse_from(cli_args)?;
+        let ah_cli::Commands::Acp(acp_args) = parsed.command else {
+            panic!("expected ACP command");
+        };
+        let ah_cli::acp::AcpSubcommands::Client(client_args) = acp_args.command else {
+            panic!("expected ACP client command");
+        };
+        assert_eq!(client_args.common.allow_containers, Some(false));
+        assert_eq!(client_args.common.allow_vms, Some(false));
+        assert_eq!(client_args.common.allow_kvm, Some(false));
+
+        Ok(())
+    }
+
+    #[test]
+    fn fs_snapshots_launch_arg_is_not_duplicated() {
+        let mut args = vec![
+            "--fs-snapshots".to_string(),
+            "agentfs".to_string(),
+            "--non-interactive".to_string(),
+        ];
+
+        ensure_fs_snapshots_arg(&mut args, "disable");
+
+        let fs_snapshots_count = args.iter().filter(|arg| *arg == "--fs-snapshots").count();
+        assert_eq!(
+            fs_snapshots_count, 1,
+            "launch args must remain accepted by clap parsers: {args:?}"
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--fs-snapshots", "agentfs"]));
     }
 
     /// Verifies inject_message forwards input to the recorder socket.

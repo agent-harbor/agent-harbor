@@ -21,6 +21,7 @@
 use crate::config::ExecutionConfig;
 use crate::error::{ServerError, ServerResult};
 use crate::fleet_assignment::{FleetAssignmentError, assign_fleet};
+use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
 use crate::state::AppState;
 use ah_core::task_executor::TaskExecutor as _;
 use ah_domain_types::AgentSoftware;
@@ -237,6 +238,16 @@ pub async fn create_task(
         return Err(ServerError::BadRequest(
             "Prompt cannot be empty".to_string(),
         ));
+    }
+
+    if let Some(sandbox) = request.sandbox.take() {
+        let capacity = state.sandbox_host_capacity.host_capacity();
+        let sandbox = resolve_sandbox_defaults_for_host(sandbox, capacity);
+        sandbox.validate().map_err(|e| {
+            tracing::warn!(error = %e, "Sandbox configuration validation failed");
+            ServerError::BadRequest(format!("Invalid sandbox configuration: {e}"))
+        })?;
+        request.sandbox = Some(sandbox);
     }
 
     // Validate workspace path if provided

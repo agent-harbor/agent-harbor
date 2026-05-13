@@ -1002,22 +1002,25 @@ impl SandboxProfile {
 
     /// Convert to a SandboxConfig.
     pub fn to_config(&self) -> Option<ah_config_types::sandbox::SandboxConfig> {
-        use ah_config_types::sandbox::SandboxConfig;
+        use ah_config_types::sandbox::stable_test_sandbox_config;
 
         match self {
             Self::Disabled => None,
-            Self::NetworkIsolated => Some(SandboxConfig {
-                allow_network: Some(false),
-                ..SandboxConfig::default()
-            }),
-            Self::WithNetwork => Some(SandboxConfig {
-                allow_network: Some(true),
-                ..SandboxConfig::default()
-            }),
-            Self::WithContainers => Some(SandboxConfig {
-                containers: Some(true),
-                ..SandboxConfig::default()
-            }),
+            Self::NetworkIsolated => {
+                let mut config = stable_test_sandbox_config();
+                config.allow_network = Some(false);
+                Some(config)
+            }
+            Self::WithNetwork => {
+                let mut config = stable_test_sandbox_config();
+                config.allow_network = Some(true);
+                Some(config)
+            }
+            Self::WithContainers => {
+                let mut config = stable_test_sandbox_config();
+                config.containers = Some(true);
+                Some(config)
+            }
         }
     }
 }

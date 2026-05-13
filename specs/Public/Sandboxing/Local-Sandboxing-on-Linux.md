@@ -134,9 +134,9 @@
 
 ## 9) Nested virtualization (optional capability)
 
-- **Containers inside** the sandbox (rootless runtimes): allowed via an explicit toggle; must **not** bind the host Docker socket. Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
+- **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** bind the host Docker socket. Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
 
-- **VMs inside** the sandbox: allowed via an explicit toggle; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
+- **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
 
 ---
 
@@ -166,7 +166,7 @@
 - Place sandbox processes in a **dedicated cgroup v2** subtree with limits:
   - `pids.max` to prevent fork bombs.
 
-  - `memory.max`/`memory.high` to contain runaway builds.
+  - `memory.max`/`memory.high` to contain runaway builds. When a REST task omits memory limits, resolve `memory.max` at task creation as 80% of the executor host's physical memory and `memory.high` as half of the resolved `memory.max`. If host capacity is unknown, use a conservative bounded fallback rather than leaving memory unlimited.
 
   - `cpu.max` and optional IO throttling for fairness.
 
@@ -193,9 +193,9 @@
 
   - Internet egress = **disabled**.
 
-  - Containers/VMs = **disabled**.
+  - Containers/VMs = **enabled**.
 
-- **Toggles:** `--no-debug`, `--allow-network`, `--containers`, `--vm`, `--static` (enables RO/overlay mode), `--rw <path>`, `--overlay <path>`, `--blacklist <path>`, `--tmpfs-size <SIZE>`.
+- **Toggles:** `--no-debug`, `--allow-network`, `--allow-containers <yes|no>`, `--allow-kvm <yes|no>`, `--static` (enables RO/overlay mode), `--rw <path>`, `--overlay <path>`, `--blacklist <path>`, `--tmpfs-size <SIZE>`, `--memory-max <SIZE>`, `--memory-high <SIZE>`.
 
 - Config files: user‑level, project‑level (checked into repo as needed), org‑level baseline.
 
@@ -430,7 +430,7 @@
 
 ```
 sandbox run [--mode dynamic|static] [--no-debug] [--allow-network] \
-            [--containers] [--vm] [--allow-kvm] \
+            [--allow-containers yes|no] [--allow-kvm yes|no] \
             [--rw PATH ...] [--overlay PATH ...] [--blacklist PATH ...] -- CMD [ARGS...]
 
 sandbox attach <SID>         # open shell in running session

@@ -45,7 +45,7 @@
 use crate::config_gen;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
-use ah_config_types::sandbox::SandboxConfig;
+use ah_config_types::sandbox::{SandboxConfig, stable_test_sandbox_config};
 use ah_core::rest_task_manager::GenericRestTaskManager;
 use ah_core::task_manager::TaskManager;
 use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
@@ -1293,9 +1293,9 @@ impl RestTaskHarnessBuilder {
     /// # Example
     ///
     /// ```rust,ignore
-    /// use ah_config_types::sandbox::SandboxConfig;
+    /// use ah_config_types::sandbox::stable_test_sandbox_config;
     ///
-    /// let mut sandbox = SandboxConfig::default();
+    /// let mut sandbox = stable_test_sandbox_config();
     /// sandbox.allow_network = Some(false);
     ///
     /// let harness = RestTaskHarnessBuilder::new(scenario_path)
@@ -1385,10 +1385,9 @@ impl RestTaskHarnessBuilder {
     ///     .await?;
     /// ```
     pub fn sandbox_network_isolated(mut self) -> Self {
-        self.sandbox_config = Some(SandboxConfig {
-            allow_network: Some(false),
-            ..SandboxConfig::default()
-        });
+        let mut config = stable_test_sandbox_config();
+        config.allow_network = Some(false);
+        self.sandbox_config = Some(config);
         self
     }
 
@@ -1397,10 +1396,9 @@ impl RestTaskHarnessBuilder {
     /// Convenience method that creates a sandbox configuration with network
     /// access enabled via slirp4netns.
     pub fn sandbox_with_network(mut self) -> Self {
-        self.sandbox_config = Some(SandboxConfig {
-            allow_network: Some(true),
-            ..SandboxConfig::default()
-        });
+        let mut config = stable_test_sandbox_config();
+        config.allow_network = Some(true);
+        self.sandbox_config = Some(config);
         self
     }
 
@@ -1409,10 +1407,9 @@ impl RestTaskHarnessBuilder {
     /// Convenience method that creates a sandbox configuration allowing
     /// rootless containers inside the sandbox.
     pub fn sandbox_with_containers(mut self) -> Self {
-        self.sandbox_config = Some(SandboxConfig {
-            containers: Some(true),
-            ..SandboxConfig::default()
-        });
+        let mut config = stable_test_sandbox_config();
+        config.containers = Some(true);
+        self.sandbox_config = Some(config);
         self
     }
 

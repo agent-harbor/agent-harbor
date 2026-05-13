@@ -269,6 +269,10 @@ pub struct AgentStartArgs {
     #[arg(long, value_parser = parse_bool)]
     pub allow_containers: Option<bool>,
 
+    /// Allow VM workloads in sandbox
+    #[arg(long = "allow-vms", value_parser = parse_bool)]
+    pub allow_vms: Option<bool>,
+
     /// Allow KVM access in sandbox
     #[arg(long, value_parser = parse_bool)]
     pub allow_kvm: Option<bool>,
@@ -477,6 +481,10 @@ pub fn parse_bool(s: &str) -> Result<bool, String> {
             s
         )),
     }
+}
+
+fn default_allow_kvm() -> bool {
+    cfg!(target_os = "linux") && Path::new("/dev/kvm").exists()
 }
 
 /// Resolve the effective starting point from `ah agent start` CLI flags.
@@ -1239,11 +1247,20 @@ impl AgentStartArgs {
                     }
                 }
 
+                let allow_vms = self.allow_vms.unwrap_or(true) || self.allow_kvm == Some(true);
+                let allow_kvm = self.allow_kvm.unwrap_or_else(|| {
+                    if allow_vms {
+                        default_allow_kvm()
+                    } else {
+                        false
+                    }
+                });
+
                 #[allow(deprecated)]
                 let mut sandbox = crate::sandbox::create_sandbox_from_args(
                     self.allow_network.unwrap_or(false),
-                    self.allow_containers.unwrap_or(false),
-                    self.allow_kvm.unwrap_or(false),
+                    self.allow_containers.unwrap_or(true),
+                    allow_kvm,
                     self.seccomp.unwrap_or(false),
                     self.seccomp_debug.unwrap_or(false),
                     &extended_mount_rw,
@@ -2188,9 +2205,11 @@ impl AgentStartArgs {
         // terminal commands (like `terminal/executeCommand` requests from the ACP agent)
         // with `ah agent sandbox` to enforce isolation.
         let sandbox_config = if self.sandbox {
+            let allow_vms = self.allow_vms.or_else(|| self.allow_kvm.filter(|kvm| *kvm));
             Some(SandboxConfig {
                 allow_network: self.allow_network,
                 containers: self.allow_containers,
+                vm: allow_vms,
                 allow_kvm: self.allow_kvm,
                 rw_paths: self.mount_rw.iter().map(|p| p.to_string_lossy().to_string()).collect(),
                 ..SandboxConfig::default()
@@ -4712,6 +4731,7 @@ mod tests {
             sandbox_type: "local".to_string(),
             allow_network: None,
             allow_containers: None,
+            allow_vms: None,
             allow_kvm: None,
             seccomp: None,
             seccomp_debug: None,
@@ -4814,6 +4834,7 @@ mod tests {
             sandbox_type: "local".to_string(),
             allow_network: None,
             allow_containers: None,
+            allow_vms: None,
             allow_kvm: None,
             seccomp: None,
             seccomp_debug: None,
@@ -5068,6 +5089,30 @@ mod tests {
         ]);
 
         assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::Native);
+    }
+
+    /// Tests the documented --allow-vms sandbox flag parses for legacy agent start.
+    #[test]
+    fn test_allow_vms_cli_parsing() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--sandbox",
+            "--allow-vms",
+            "false",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.allow_vms, Some(false));
     }
 
     /// Tests --nodejs-interpreter CLI flag parses auto value correctly.

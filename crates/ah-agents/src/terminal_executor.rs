@@ -305,8 +305,11 @@ impl TerminalCommandExecutor {
             sandbox_args.push("yes".to_string());
         }
 
-        // Add KVM support if enabled
-        if sandbox_config.effective_allow_kvm() {
+        // VM support currently maps to the local sandbox KVM flag. Preserve an
+        // explicit allow-kvm=false override even when VM support is enabled.
+        if sandbox_config.effective_allow_kvm()
+            || (sandbox_config.effective_vm() && sandbox_config.allow_kvm != Some(false))
+        {
             sandbox_args.push("--allow-kvm".to_string());
             sandbox_args.push("yes".to_string());
         }
@@ -1023,16 +1026,14 @@ mod tests {
     #[tokio::test]
     async fn test_build_sandboxed_command_with_config() {
         // Test that build_sandboxed_command wraps command when sandbox config is present
-        use ah_config_types::sandbox::SandboxConfig;
+        use ah_config_types::sandbox::stable_test_sandbox_config;
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_socket_dir = temp_dir.path().to_path_buf();
 
-        let sandbox_config = SandboxConfig {
-            allow_network: Some(false), // Network disabled
-            ..Default::default()
-        };
+        let mut sandbox_config = stable_test_sandbox_config();
+        sandbox_config.allow_network = Some(false); // Network disabled
 
         let config = TerminalExecConfig {
             session_socket_dir,
@@ -1096,16 +1097,14 @@ mod tests {
     #[tokio::test]
     async fn test_build_sandboxed_command_with_network_enabled() {
         // Test that network flag is passed when allow_network is true
-        use ah_config_types::sandbox::SandboxConfig;
+        use ah_config_types::sandbox::stable_test_sandbox_config;
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_socket_dir = temp_dir.path().to_path_buf();
 
-        let sandbox_config = SandboxConfig {
-            allow_network: Some(true), // Network enabled
-            ..Default::default()
-        };
+        let mut sandbox_config = stable_test_sandbox_config();
+        sandbox_config.allow_network = Some(true); // Network enabled
 
         let config = TerminalExecConfig {
             session_socket_dir,
@@ -1131,16 +1130,14 @@ mod tests {
     #[tokio::test]
     async fn test_build_sandboxed_command_with_rw_paths() {
         // Test that RW paths are passed correctly
-        use ah_config_types::sandbox::SandboxConfig;
+        use ah_config_types::sandbox::stable_test_sandbox_config;
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_socket_dir = temp_dir.path().to_path_buf();
 
-        let sandbox_config = SandboxConfig {
-            rw_paths: vec!["/tmp/test".to_string(), "/home/user/work".to_string()],
-            ..Default::default()
-        };
+        let mut sandbox_config = stable_test_sandbox_config();
+        sandbox_config.rw_paths = vec!["/tmp/test".to_string(), "/home/user/work".to_string()];
 
         let config = TerminalExecConfig {
             session_socket_dir,
@@ -1176,14 +1173,14 @@ mod tests {
     #[tokio::test]
     async fn test_build_sandboxed_command_with_cwd() {
         // Test that working directory is added as RW mount
-        use ah_config_types::sandbox::SandboxConfig;
+        use ah_config_types::sandbox::stable_test_sandbox_config;
         use std::path::Path;
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_socket_dir = temp_dir.path().to_path_buf();
 
-        let sandbox_config = SandboxConfig::default();
+        let sandbox_config = stable_test_sandbox_config();
 
         let config = TerminalExecConfig {
             session_socket_dir,
@@ -1208,16 +1205,14 @@ mod tests {
     #[tokio::test]
     async fn test_build_sandboxed_command_non_linux_fallback() {
         // Test that on non-Linux platforms, sandbox config is ignored with a warning
-        use ah_config_types::sandbox::SandboxConfig;
+        use ah_config_types::sandbox::stable_test_sandbox_config;
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_socket_dir = temp_dir.path().to_path_buf();
 
-        let sandbox_config = SandboxConfig {
-            allow_network: Some(false),
-            ..Default::default()
-        };
+        let mut sandbox_config = stable_test_sandbox_config();
+        sandbox_config.allow_network = Some(false);
 
         let config = TerminalExecConfig {
             session_socket_dir,

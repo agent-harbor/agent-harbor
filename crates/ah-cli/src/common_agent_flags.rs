@@ -175,6 +175,10 @@ pub struct CommonAgentFlags {
     #[arg(long, value_parser = crate::agent::start::parse_bool)]
     pub allow_containers: Option<bool>,
 
+    /// Allow VM workloads in sandbox
+    #[arg(long = "allow-vms", value_parser = crate::agent::start::parse_bool)]
+    pub allow_vms: Option<bool>,
+
     /// Allow KVM access in sandbox
     #[arg(long, value_parser = crate::agent::start::parse_bool)]
     pub allow_kvm: Option<bool>,
@@ -364,6 +368,7 @@ impl CommonAgentFlags {
             vm_name: self.vm_name,
             allow_network: self.allow_network,
             allow_containers: self.allow_containers,
+            allow_vms: self.allow_vms,
             allow_kvm: self.allow_kvm,
             seccomp: None,
             seccomp_debug: None,
@@ -416,6 +421,7 @@ mod tests {
             sandbox_type: "local".to_string(),
             allow_network: None,
             allow_containers: None,
+            allow_vms: None,
             allow_kvm: None,
             mcp_config: None,
             account: None,
@@ -712,6 +718,18 @@ mod tests {
             args.allow_containers,
             Some(true),
             "allow_containers should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn allow_vms_flag_propagated() {
+        let mut flags = default_flags();
+        flags.allow_vms = Some(false);
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.allow_vms,
+            Some(false),
+            "allow_vms should be propagated to AgentStartArgs"
         );
     }
 

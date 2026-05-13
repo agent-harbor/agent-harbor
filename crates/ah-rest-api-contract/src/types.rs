@@ -595,11 +595,14 @@ pub struct CreateTaskRequest {
     /// This includes network access, filesystem isolation, container/VM support,
     /// resource limits (PIDs, memory, CPU), and path restrictions.
     ///
-    /// When not provided, the system uses secure defaults:
+    /// When provided with omitted fields, the daemon resolves production defaults
+    /// at task creation time against executor host capacity:
     /// - Network: disabled (loopback only)
     /// - Mode: dynamic (interactive path approval)
-    /// - Containers/VMs: disabled
-    /// - Resource limits: pids=1024, memory=2G, cpu=80%
+    /// - Debugging: enabled for sandbox processes
+    /// - Containers/VMs: enabled
+    /// - Resource limits: pids=1024, memory-max=80% of host physical memory,
+    ///   memory-high=50% of memory-max, cpu=80% of one core
     ///
     /// Example:
     /// ```json

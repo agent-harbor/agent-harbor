@@ -193,7 +193,7 @@ use acp_client_runs_scenario::test_filesystem_detection::{
     SandboxProfile, TestFilesystemCapabilities,
 };
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
-use ah_config_types::sandbox::SandboxConfig;
+use ah_config_types::sandbox::{SandboxConfig, stable_test_sandbox_config};
 use anyhow::{Context, Result};
 use ci_skip_tracker::skip_in_ci_result;
 use std::path::{Path, PathBuf};
@@ -272,21 +272,19 @@ fn init_git_repo(path: &Path) -> Result<()> {
 
 /// Create a sandbox config for network-isolated mode.
 fn sandbox_config_network_isolated() -> SandboxConfig {
-    SandboxConfig {
-        allow_network: Some(false),
-        containers: Some(false),
-        ..Default::default()
-    }
+    let mut config = stable_test_sandbox_config();
+    config.allow_network = Some(false);
+    config.containers = Some(false);
+    config
 }
 
 /// Create a sandbox config with network access.
 #[allow(dead_code)]
 fn sandbox_config_with_network() -> SandboxConfig {
-    SandboxConfig {
-        allow_network: Some(true),
-        containers: Some(false),
-        ..Default::default()
-    }
+    let mut config = stable_test_sandbox_config();
+    config.allow_network = Some(true);
+    config.containers = Some(false);
+    config
 }
 
 /// Check if sandbox mode is available.

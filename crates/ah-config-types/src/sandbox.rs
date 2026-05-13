@@ -107,7 +107,8 @@ pub struct SandboxLimits {
     ///
     /// Accepts size suffixes: k, m, g (case-insensitive).
     ///
-    /// Default: "2G"
+    /// Default: resolved by the runtime policy. REST task creation currently
+    /// uses 80% of executor host physical memory when this field is omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_max: Option<String>,
 
@@ -118,7 +119,8 @@ pub struct SandboxLimits {
     ///
     /// Accepts size suffixes: k, m, g (case-insensitive).
     ///
-    /// Default: "1G"
+    /// Default: resolved by the runtime policy. REST task creation currently
+    /// uses half of the resolved `memory-max` when this field is omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_high: Option<String>,
 
@@ -149,8 +151,8 @@ impl Default for SandboxLimits {
     fn default() -> Self {
         Self {
             pids_max: Some(1024),
-            memory_max: Some("2G".to_string()),
-            memory_high: Some("1G".to_string()),
+            memory_max: None,
+            memory_high: None,
             cpu_max: Some("80000 100000".to_string()),
             io_max: None,
         }
@@ -214,7 +216,7 @@ pub struct SandboxConfig {
     /// CLI: `--containers`
     /// Env: `AH_SANDBOX_CONTAINERS`
     ///
-    /// Default: false
+    /// Default: true
     #[serde(skip_serializing_if = "Option::is_none")]
     pub containers: Option<bool>,
 
@@ -226,7 +228,7 @@ pub struct SandboxConfig {
     /// CLI: `--vm`
     /// Env: `AH_SANDBOX_VM`
     ///
-    /// Default: false
+    /// Default: true
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vm: Option<bool>,
 
@@ -351,14 +353,14 @@ impl SandboxConfig {
         self.allow_network.unwrap_or(false)
     }
 
-    /// Get the effective containers setting, using the default (false) if not configured.
+    /// Get the effective containers setting, using the default (true) if not configured.
     pub fn effective_containers(&self) -> bool {
-        self.containers.unwrap_or(false)
+        self.containers.unwrap_or(true)
     }
 
-    /// Get the effective VM setting, using the default (false) if not configured.
+    /// Get the effective VM setting, using the default (true) if not configured.
     pub fn effective_vm(&self) -> bool {
-        self.vm.unwrap_or(false)
+        self.vm.unwrap_or(true)
     }
 
     /// Get the effective allow-kvm setting, using the default (false) if not configured.
@@ -514,6 +516,46 @@ impl SandboxConfig {
     }
 }
 
+/// Stable sandbox limits for tests and fixtures that should not inherit
+/// production defaults.
+///
+/// Tests should use this helper when they need a sandbox configuration but do
+/// not intend to exercise production default policy. Every resource-limit field
+/// is explicit so a default-policy change cannot silently alter fixture behavior.
+pub fn stable_test_sandbox_limits() -> SandboxLimits {
+    SandboxLimits {
+        pids_max: Some(1024),
+        memory_max: Some("2G".to_string()),
+        memory_high: Some("1G".to_string()),
+        cpu_max: Some("80000 100000".to_string()),
+        io_max: Some("8:0 rbps=1048576 wbps=1048576".to_string()),
+    }
+}
+
+/// Stable sandbox configuration for tests and fixture builders.
+///
+/// This deliberately spells out all policy toggles and resource limits instead
+/// of relying on [`SandboxConfig::default`]. Adjust individual fields in tests
+/// after constructing this value when the test case needs a specific override.
+pub fn stable_test_sandbox_config() -> SandboxConfig {
+    SandboxConfig {
+        mode: Some(SandboxMode::Dynamic),
+        debug: Some(true),
+        allow_network: Some(false),
+        containers: Some(false),
+        vm: Some(false),
+        allow_kvm: Some(false),
+        rw_paths: Vec::new(),
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        tmpfs_size: Some("256m".to_string()),
+        limits: Some(stable_test_sandbox_limits()),
+        mmap_exec_policy: Some(MmapExecPolicy::Allow),
+        mmap_exec_allowlist: Vec::new(),
+        allow_escape: Some(true),
+    }
+}
+
 /// Policy for executable mmap handling.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
@@ -641,8 +683,8 @@ mod tests {
     fn test_sandbox_limits_default() {
         let limits = SandboxLimits::default();
         assert_eq!(limits.pids_max, Some(1024));
-        assert_eq!(limits.memory_max, Some("2G".to_string()));
-        assert_eq!(limits.memory_high, Some("1G".to_string()));
+        assert_eq!(limits.memory_max, None);
+        assert_eq!(limits.memory_high, None);
         assert_eq!(limits.cpu_max, Some("80000 100000".to_string()));
         assert_eq!(limits.io_max, None);
     }
@@ -654,10 +696,78 @@ mod tests {
         assert_eq!(config.effective_mode(), SandboxMode::Dynamic);
         assert!(config.effective_debug());
         assert!(!config.effective_allow_network());
-        assert!(!config.effective_containers());
-        assert!(!config.effective_vm());
+        assert!(config.effective_containers());
+        assert!(config.effective_vm());
         assert!(!config.effective_allow_kvm());
         assert_eq!(config.effective_tmpfs_size(), "256m");
+    }
+
+    /// Verifies the shared fixture helper specifies every sandbox policy field
+    /// that tests should keep independent from production defaults.
+    #[test]
+    fn test_sandbox_fixtures_specify_all_policy_fields() {
+        let config = stable_test_sandbox_config();
+
+        assert!(config.mode.is_some());
+        assert!(config.debug.is_some());
+        assert!(config.allow_network.is_some());
+        assert!(config.containers.is_some());
+        assert!(config.vm.is_some());
+        assert!(config.allow_kvm.is_some());
+        assert!(config.tmpfs_size.is_some());
+        assert!(config.mmap_exec_policy.is_some());
+        assert!(config.allow_escape.is_some());
+
+        let limits = config.limits.as_ref().expect("stable fixture limits");
+        assert!(limits.pids_max.is_some());
+        assert!(limits.memory_max.is_some());
+        assert!(limits.memory_high.is_some());
+        assert!(limits.cpu_max.is_some());
+        assert!(limits.io_max.is_some());
+        config.validate().expect("stable sandbox fixture is valid");
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().and_then(std::path::Path::parent).expect("repo root");
+        let fixture_files = [
+            "crates/ah-agents/src/terminal_executor.rs",
+            "crates/ah-agents/tests/sandbox_integration_tests.rs",
+            "tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs",
+            "tests/e2e-tests/acp-client-runs-scenario/src/test_filesystem_detection.rs",
+            "tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs",
+        ];
+
+        let mut violations = Vec::new();
+        for fixture_file in fixture_files {
+            let path = repo_root.join(fixture_file);
+            let contents = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+                panic!(
+                    "failed to read sandbox fixture audit target {}: {err}",
+                    path.display()
+                )
+            });
+            let mut inside_sandbox_literal = false;
+            for (line_index, line) in contents.lines().enumerate() {
+                if line.contains("SandboxConfig {") {
+                    inside_sandbox_literal = true;
+                }
+
+                if line.contains("SandboxConfig::default()")
+                    || line.contains("..SandboxConfig::default()")
+                    || (inside_sandbox_literal && line.contains("..Default::default()"))
+                {
+                    violations.push(format!("{}:{}", fixture_file, line_index + 1));
+                }
+
+                if inside_sandbox_literal && line.trim_start().starts_with('}') {
+                    inside_sandbox_literal = false;
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "sandbox fixtures must use stable_test_sandbox_config() instead of production defaults: {violations:?}"
+        );
     }
 
     /// Verifies that merging configs applies overrides from the overlay while preserving unchanged base values.

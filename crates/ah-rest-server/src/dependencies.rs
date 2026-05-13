@@ -213,6 +213,9 @@ impl DefaultServerDependencies {
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
+            sandbox_host_capacity: Arc::new(
+                crate::sandbox_defaults::SystemSandboxHostCapacityProvider,
+            ),
             server_port: None,
             ahr_event_writers,
             tray_metrics: None,

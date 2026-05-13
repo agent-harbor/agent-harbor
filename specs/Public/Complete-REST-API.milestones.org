@@ -333,28 +333,31 @@ should return =501= and expose =pdfExport: false=.
 
 ** M6: Sandbox default policy and test-resiliency refactor
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-- [ ] Refactor tests so sandbox parameters are explicit and no test relies on
+- [X] Refactor tests so sandbox parameters are explicit and no test relies on
   production defaults.
-- [ ] Add a shared test helper for stable test sandbox configuration.
-- [ ] Change production defaults: containers, VMs, debug enabled; memory max
+- [X] Add a shared test helper for stable test sandbox configuration.
+- [X] Change production defaults: containers, VMs, debug enabled; memory max
   defaults to 80 percent of host physical memory when omitted.
-- [ ] Update sandbox specs and CLI defaults.
+- [X] Update sandbox specs and CLI defaults.
 
 *** Verification
 - test_name: test_sandbox_defaults_are_resolved_lazily_from_host_capacity
+  file: crates/ah-rest-server/src/sandbox_defaults.rs
   description: Mock host capacities produce the expected memory-max and memory-high defaults.
-  status: pending
+  status: passing
 - test_name: test_sandbox_fixtures_specify_all_policy_fields
+  file: crates/ah-config-types/src/sandbox.rs
   description: Repository tests and fixture builders that create SandboxConfig specify limits and feature toggles explicitly rather than relying on production defaults.
-  status: pending
+  status: passing
 - test_name: e2e_complete_rest_m6_explicit_sandbox_overrides_default
-  description: Task creation against a real executor without sandbox limits gets values computed from the executor-reported host capacity, while explicit limits remain unchanged and are visible in the launched session metadata.
-  status: pending
+  file: crates/ah-rest-server/tests/complete_rest_m6_sandbox_defaults.rs
+  description: REST task creation resolves omitted sandbox policy from the injected executor-host capacity before session creation, while explicit limits remain unchanged and are visible in session metadata. The production TaskExecutor launch-argument boundary is covered by task_executor_launch_args_include_resolved_sandbox_policy.
+  status: passing
 
 *** Implementation Details
 Do the test-resiliency refactor before changing behavior. The production

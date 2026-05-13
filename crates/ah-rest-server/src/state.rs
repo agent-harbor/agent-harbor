@@ -9,6 +9,7 @@ use crate::{
     dependencies::{ConversationPdfRenderer, TaskController},
     fleet_assignment::DynamicHostRegistry,
     models::SessionStore,
+    sandbox_defaults::SandboxHostCapacityProvider,
     tray_metrics::TokenRateAggregator,
 };
 use ah_domain_types::AgentCatalog;
@@ -101,6 +102,12 @@ pub struct AppState {
     /// runtime (e.g., by QUIC executor enrollment or E2E test setup).
     /// Pre-populated with standard multi-OS hosts for backwards compatibility.
     pub host_registry: Arc<DynamicHostRegistry>,
+
+    /// Provider for executor-host capacity used by sandbox default resolution.
+    ///
+    /// Production uses the local system provider. Tests can inject fixed
+    /// capacities to prove sandbox memory policy is resolved lazily.
+    pub sandbox_host_capacity: Arc<dyn SandboxHostCapacityProvider>,
 
     /// The port this REST server is listening on, for passing to the loop driver.
     ///

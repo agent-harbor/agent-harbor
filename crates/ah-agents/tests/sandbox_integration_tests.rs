@@ -30,7 +30,7 @@
 use std::time::Duration;
 
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
-use ah_config_types::sandbox::SandboxConfig;
+use ah_config_types::sandbox::stable_test_sandbox_config;
 use tempfile::TempDir;
 #[cfg(target_os = "linux")]
 use tracing::info;
@@ -60,7 +60,7 @@ async fn test_terminal_executor_sandbox_state_reporting() {
     // With sandbox config
     let config_with_sandbox = TerminalExecConfig {
         session_socket_dir,
-        sandbox_config: Some(SandboxConfig::default()),
+        sandbox_config: Some(stable_test_sandbox_config()),
         ..Default::default()
     };
     let executor_with_sandbox = TerminalCommandExecutor::new(config_with_sandbox);
@@ -131,15 +131,14 @@ async fn test_sandbox_config_passthrough() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let session_socket_dir = temp_dir.path().to_path_buf();
 
-    let sandbox_config = SandboxConfig {
-        allow_network: Some(true),
-        containers: Some(true),
-        allow_kvm: Some(true),
-        rw_paths: vec!["/tmp/test".to_string()],
-        overlay_paths: vec!["/overlay".to_string()],
-        tmpfs_size: Some("512m".to_string()),
-        ..Default::default()
-    };
+    let mut sandbox_config = stable_test_sandbox_config();
+    sandbox_config.allow_network = Some(true);
+    sandbox_config.containers = Some(true);
+    sandbox_config.vm = Some(true);
+    sandbox_config.allow_kvm = Some(true);
+    sandbox_config.rw_paths = vec!["/tmp/test".to_string()];
+    sandbox_config.overlay_paths = vec!["/overlay".to_string()];
+    sandbox_config.tmpfs_size = Some("512m".to_string());
 
     let config = TerminalExecConfig {
         session_socket_dir,
@@ -196,10 +195,8 @@ async fn test_sandboxed_terminal_network_isolation() {
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     // Create sandbox config with network DISABLED
-    let sandbox_config = SandboxConfig {
-        allow_network: Some(false), // Network isolation enabled
-        ..Default::default()
-    };
+    let mut sandbox_config = stable_test_sandbox_config();
+    sandbox_config.allow_network = Some(false); // Network isolation enabled
 
     let config = TerminalExecConfig {
         session_socket_dir: session_socket_dir.clone(),
@@ -279,10 +276,8 @@ async fn test_terminal_executor_sandbox_enforcement() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let session_socket_dir = temp_dir.path().to_path_buf();
 
-    let sandbox_config = SandboxConfig {
-        allow_network: Some(false),
-        ..Default::default()
-    };
+    let mut sandbox_config = stable_test_sandbox_config();
+    sandbox_config.allow_network = Some(false);
 
     let config = TerminalExecConfig {
         session_socket_dir: session_socket_dir.clone(),
@@ -361,10 +356,8 @@ async fn test_sandboxed_terminal_with_network_enabled() {
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     // Create sandbox config with network ENABLED
-    let sandbox_config = SandboxConfig {
-        allow_network: Some(true), // Network access enabled via slirp4netns
-        ..Default::default()
-    };
+    let mut sandbox_config = stable_test_sandbox_config();
+    sandbox_config.allow_network = Some(true); // Network access enabled via slirp4netns
 
     let config = TerminalExecConfig {
         session_socket_dir: session_socket_dir.clone(),
@@ -481,11 +474,9 @@ async fn test_sandbox_kvm_config_passthrough() {
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     // Test 1: Verify configuration with KVM disabled (default)
-    let sandbox_config_disabled = SandboxConfig {
-        allow_kvm: Some(false),
-        allow_network: Some(false),
-        ..Default::default()
-    };
+    let mut sandbox_config_disabled = stable_test_sandbox_config();
+    sandbox_config_disabled.allow_kvm = Some(false);
+    sandbox_config_disabled.allow_network = Some(false);
 
     assert!(
         !sandbox_config_disabled.effective_allow_kvm(),
@@ -493,11 +484,10 @@ async fn test_sandbox_kvm_config_passthrough() {
     );
 
     // Test 2: Verify configuration with KVM enabled
-    let sandbox_config_enabled = SandboxConfig {
-        allow_kvm: Some(true),
-        allow_network: Some(false),
-        ..Default::default()
-    };
+    let mut sandbox_config_enabled = stable_test_sandbox_config();
+    sandbox_config_enabled.vm = Some(true);
+    sandbox_config_enabled.allow_kvm = Some(true);
+    sandbox_config_enabled.allow_network = Some(false);
 
     assert!(
         sandbox_config_enabled.effective_allow_kvm(),
@@ -505,10 +495,8 @@ async fn test_sandbox_kvm_config_passthrough() {
     );
 
     // Test 3: Verify default configuration (None) defaults to disabled
-    let sandbox_config_default = SandboxConfig {
-        allow_kvm: None,
-        ..Default::default()
-    };
+    let mut sandbox_config_default = stable_test_sandbox_config();
+    sandbox_config_default.allow_kvm = None;
 
     assert!(
         !sandbox_config_default.effective_allow_kvm(),

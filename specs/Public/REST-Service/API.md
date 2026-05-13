@@ -145,7 +145,7 @@ Request (multi-modal prompt, ACP-compatible):
   "sandbox": {
     "mode": "static",
     "allow-network": true,
-    "containers": false,
+    "containers": true,
     "blacklist-paths": ["~/.ssh", "~/.gnupg"],
     "limits": {
       "pids-max": 2048,
@@ -314,9 +314,9 @@ Notes:
   - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`)
   - `limits`: Resource limits via cgroups v2. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
     - `pids-max`: Maximum number of processes (default: 1024)
-    - `memory-max`: Hard memory limit. Default is **80% of the executor host's physical memory** as reported by the platform at task creation time (e.g. `"12.8G"` on a 16 GiB host); the server computes the value when the field is omitted from the request. Specify an explicit value (`"2G"`, `"500m"`, …) to override.
+    - `memory-max`: Hard memory limit. Default is **80% of the executor host's physical memory** as reported by the platform at task creation time; the server computes the value when the field is omitted from the request. Specify an explicit value (`"2G"`, `"500m"`, …) to override.
     - `memory-high`: Memory high watermark for reclaim. Default is **half of `memory-max`** (so 40% of physical memory when `memory-max` is also defaulted).
-    - `cpu-max`: CPU quota/period (e.g., `"80000 100000"` = 80% of one core). No default — unlimited unless specified.
+    - `cpu-max`: CPU quota/period (default: `"80000 100000"` = 80% of one core).
     - `io-max`: I/O throttle settings. No default — unlimited unless specified.
 
 - `fleet` is an optional field that configures multi-OS fleet execution (see [Multi-OS Testing](../Multi-OS-Testing.md)):
@@ -445,8 +445,8 @@ The server implements a sophisticated task execution workflow designed for perfo
 
 3. **Configuration Policy**:
    - The server supports sandbox configuration per-request via the `sandbox` field, allowing clients to specify security isolation requirements
-   - Server-level defaults can be configured via `--config <path>`, which is forwarded to both `ah agent start` and `ah agent record`
-   - Request-level `sandbox` settings are merged with server defaults, with request settings taking precedence
+   - Omitted request-level sandbox fields are resolved by the server at task creation time. Memory defaults use the selected executor host's reported physical memory; explicit request values are preserved.
+   - Server-level minimum security policy may still reject or constrain requests that weaken required isolation.
    - Server administrators can enforce minimum security requirements through server configuration that cannot be weakened by client requests
 
 4. **Agent Command Integration**:

@@ -57,6 +57,7 @@ fn test_args() -> ah_cli::agent::start::AgentStartArgs {
         sandbox_type: "devcontainer".to_string(),
         allow_network: None,
         allow_containers: None,
+        allow_vms: None,
         allow_kvm: None,
         seccomp: None,
         seccomp_debug: None,

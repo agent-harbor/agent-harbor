@@ -1,0 +1,256 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    collections::HashMap,
+    fs::{File, metadata},
+    io::Write,
+    sync::Arc,
+    time::Duration,
+};
+
+use ah_config_types::sandbox::{SandboxConfig, SandboxLimits, stable_test_sandbox_config};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::Database;
+use ah_rest_api_contract::{
+    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+};
+use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_server::{
+    Server, ServerConfig,
+    fleet_assignment::DynamicHostRegistry,
+    models::{DatabaseSessionStore, SessionStore},
+    sandbox_defaults::{SandboxHostCapacity, SandboxHostCapacityProvider},
+    state::{AppState, TaskContextFileRegistry},
+};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+struct TestLog {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ah-rest-m6-{name}-{}.log", Uuid::new_v4()));
+        let file = File::create(&path).expect("create M6 test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write M6 test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}
+
+struct FixedSandboxHostCapacityProvider {
+    capacity: SandboxHostCapacity,
+}
+
+impl SandboxHostCapacityProvider for FixedSandboxHostCapacityProvider {
+    fn host_capacity(&self) -> SandboxHostCapacity {
+        self.capacity
+    }
+}
+
+struct M6Server {
+    base_url: String,
+    handle: JoinHandle<ah_rest_server::ServerResult<()>>,
+}
+
+impl Drop for M6Server {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_store: Arc<dyn SessionStore> = store;
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+
+    let state = AppState {
+        db,
+        config: config.clone(),
+        session_store,
+        task_controller: None,
+        agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
+        mock_control_state: None,
+        starting_point_provider: None,
+        host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
+        sandbox_host_capacity: Arc::new(FixedSandboxHostCapacityProvider {
+            capacity: SandboxHostCapacity {
+                physical_memory_bytes: Some(host_memory_bytes),
+            },
+        }),
+        server_port: None,
+        ahr_event_writers: None,
+        tray_metrics: None,
+        task_context_files: Arc::new(TaskContextFileRegistry::new()),
+        pdf_renderer: None,
+    };
+
+    let server = Server::with_state(config, state).await?;
+    let bound = server.bind().await?;
+    let base_url = format!("http://{}", bound.local_addr());
+    let handle = tokio::spawn(bound.serve());
+    wait_for_health(&base_url).await;
+
+    Ok(M6Server { base_url, handle })
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = reqwest::Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn sample_task_request(prompt: &str, sandbox: SandboxConfig) -> CreateTaskRequest {
+    CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: prompt.to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
+        sandbox: Some(sandbox),
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+#[tokio::test]
+async fn e2e_complete_rest_m6_explicit_sandbox_overrides_default() -> anyhow::Result<()> {
+    let mut log = TestLog::new("explicit-sandbox-overrides-default");
+    let server = spawn_m6_server(10 * GIB).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+
+    let default_response = client
+        .create_task(&sample_task_request(
+            "M6 default sandbox memory policy",
+            SandboxConfig::default(),
+        ))
+        .await?;
+    log.record(format!(
+        "default task {} sessions {:?}",
+        default_response.task_id, default_response.session_ids
+    ));
+    assert_eq!(default_response.session_ids.len(), 1);
+
+    let default_session = client.get_session(&default_response.session_ids[0]).await?;
+    let default_sandbox = default_session.sandbox.as_ref().expect("default sandbox metadata");
+    assert_eq!(default_sandbox.debug, Some(true));
+    assert_eq!(default_sandbox.containers, Some(true));
+    assert_eq!(default_sandbox.vm, Some(true));
+    assert_eq!(default_sandbox.allow_kvm, Some(true));
+    let default_limits = default_sandbox.limits.as_ref().expect("default limits");
+    assert_eq!(default_limits.memory_max.as_deref(), Some("8589934592"));
+    assert_eq!(default_limits.memory_high.as_deref(), Some("4294967296"));
+
+    let mut explicit_sandbox = stable_test_sandbox_config();
+    explicit_sandbox.debug = Some(false);
+    explicit_sandbox.containers = Some(false);
+    explicit_sandbox.vm = Some(false);
+    explicit_sandbox.allow_kvm = Some(false);
+    explicit_sandbox.limits = Some(SandboxLimits {
+        pids_max: Some(777),
+        memory_max: Some("4G".to_string()),
+        memory_high: Some("2G".to_string()),
+        cpu_max: Some("40000 100000".to_string()),
+        io_max: Some("8:0 rbps=2048 wbps=2048".to_string()),
+    });
+
+    let explicit_response = client
+        .create_task(&sample_task_request(
+            "M6 explicit sandbox overrides",
+            explicit_sandbox,
+        ))
+        .await?;
+    log.record(format!(
+        "explicit task {} sessions {:?}",
+        explicit_response.task_id, explicit_response.session_ids
+    ));
+    assert_eq!(explicit_response.session_ids.len(), 1);
+
+    let explicit_session = client.get_session(&explicit_response.session_ids[0]).await?;
+    let explicit_sandbox = explicit_session.sandbox.as_ref().expect("explicit sandbox metadata");
+    assert_eq!(explicit_sandbox.debug, Some(false));
+    assert_eq!(explicit_sandbox.containers, Some(false));
+    assert_eq!(explicit_sandbox.vm, Some(false));
+    assert_eq!(explicit_sandbox.allow_kvm, Some(false));
+    let explicit_limits = explicit_sandbox.limits.as_ref().expect("explicit limits");
+    assert_eq!(explicit_limits.pids_max, Some(777));
+    assert_eq!(explicit_limits.memory_max.as_deref(), Some("4G"));
+    assert_eq!(explicit_limits.memory_high.as_deref(), Some("2G"));
+    assert_eq!(explicit_limits.cpu_max.as_deref(), Some("40000 100000"));
+    assert_eq!(
+        explicit_limits.io_max.as_deref(),
+        Some("8:0 rbps=2048 wbps=2048")
+    );
+
+    Ok(())
+}

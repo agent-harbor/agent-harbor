@@ -361,13 +361,13 @@ Notes:
 
 ## 9) Nested virtualization (optional capability)
 
-- **Containers inside the sandbox** are allowed only via an explicit toggle and must not expose the host Docker/Containerd named pipes or host control sockets.
+- **Containers inside the sandbox** are enabled by default and can be disabled per session, but must not expose the host Docker/Containerd named pipes or host control sockets.
 
 - Preferred model for advanced support:
   - a brokered per-session runtime (for example, a dedicated WSL2 distro or Windows container environment)
   - a session-scoped named pipe or control channel, not the host daemon endpoint
 
-- **VMs inside the sandbox** are allowed only via an explicit toggle:
+- **VMs inside the sandbox** are enabled by default and can be disabled per session:
   - default to user-mode networking where possible
   - keep VM images under session-approved storage
   - Hyper-V acceleration is opt-in and should be surfaced as an increased trust/attack-surface decision
@@ -458,7 +458,7 @@ Notes:
   - Mode = **Secure-Dynamic**
   - Debugging = **enabled** (same-session only)
   - Internet egress = **disabled**
-  - Containers/VMs = **disabled**
+  - Containers/VMs = **enabled**
   - Localhost strategy = **fail with error**
   - AppContainer mode = **standard AppContainer**
 
@@ -474,9 +474,9 @@ Notes:
   - `--rw <PATH>` for explicit persistent carve-outs
   - `--overlay <PATH>` for discardable writable overlays
   - `--blacklist <PATH>`
-  - `--containers`
-  - `--vm`
-  - `--allow-hyperv`
+  - `--allow-containers <yes|no>`
+  - `--allow-vms <yes|no>`
+  - `--allow-hyperv <yes|no>`
   - `--appcontainer-mode <standard|strict>` (only relevant in AppContainer mode)
 
 - Config files remain layered at user, project, and organization scope.
@@ -668,4 +668,4 @@ Timeouts default to deny.
 
 - **Resources/teardown:** memory/CPU/process limits, orphan cleanup, AppContainer profile deletion, filter removal.
 
-- **Advanced modes:** overlay-backed cache discard semantics, brokered package installs, containers/VMs only when explicitly enabled.
+- **Advanced modes:** overlay-backed cache discard semantics, brokered package installs, containers/VMs enabled by default but still policy constrained.

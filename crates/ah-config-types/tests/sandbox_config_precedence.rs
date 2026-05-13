@@ -930,12 +930,12 @@ async fn test_sandbox_config_effective_values_after_merge() {
         "effective_allow_network should return default (false) when not configured"
     );
     assert!(
-        !sandbox_config.effective_containers(),
-        "effective_containers should return default (false) when not configured"
+        sandbox_config.effective_containers(),
+        "effective_containers should return default (true) when not configured"
     );
     assert!(
-        !sandbox_config.effective_vm(),
-        "effective_vm should return default (false) when not configured"
+        sandbox_config.effective_vm(),
+        "effective_vm should return default (true) when not configured"
     );
     assert!(
         !sandbox_config.effective_allow_kvm(),
@@ -955,9 +955,8 @@ async fn test_sandbox_config_effective_values_after_merge() {
         "effective_limits should return default pids_max"
     );
     assert_eq!(
-        limits.memory_max,
-        Some("2G".to_string()),
-        "effective_limits should return default memory_max"
+        limits.memory_max, None,
+        "effective_limits should leave memory_max for runtime policy resolution"
     );
 
     log_message(&log_path, "Effective values after merge test completed");

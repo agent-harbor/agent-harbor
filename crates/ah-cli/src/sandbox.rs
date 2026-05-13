@@ -36,6 +36,10 @@ use ssz::Decode;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+fn default_allow_kvm() -> bool {
+    cfg!(target_os = "linux") && Path::new("/dev/kvm").exists()
+}
+
 struct SandboxPreparedWorkspace {
     workspace: PreparedWorkspace,
     cleanup_provider: Option<Box<dyn FsSnapshotProvider>>,
@@ -167,6 +171,12 @@ pub struct SandboxRunArgs {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[allow(unused)]
     pub allow_containers: Option<String>,
+
+    /// Permit nested VM workloads inside the sandbox
+    #[arg(long = "allow-vms", value_name = "BOOL")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(unused)]
+    pub allow_vms: Option<String>,
 
     /// Enable KVM device access for VMs (/dev/kvm)
     #[arg(long = "allow-kvm", value_name = "BOOL")]
@@ -336,6 +346,12 @@ impl SubcommandOverrides for SandboxRunArgs {
             }
         }
 
+        if let Some(allow_vms) = &self.allow_vms {
+            if let Ok(val) = parse_bool_flag(allow_vms) {
+                map.insert("vm".to_string(), serde_json::Value::Bool(val));
+            }
+        }
+
         if let Some(allow_kvm) = &self.allow_kvm {
             if let Ok(val) = parse_bool_flag(allow_kvm) {
                 map.insert("allow-kvm".to_string(), serde_json::Value::Bool(val));
@@ -464,9 +480,25 @@ impl SandboxRunArgs {
             }
         }
 
+        if let Some(ref allow_vms) = self.allow_vms {
+            if let Ok(val) = parse_bool_flag(allow_vms) {
+                effective.vm = Some(val);
+            }
+        }
+
         if let Some(ref allow_kvm) = self.allow_kvm {
             if let Ok(val) = parse_bool_flag(allow_kvm) {
                 effective.allow_kvm = Some(val);
+                if val {
+                    effective.vm = Some(true);
+                }
+            }
+        }
+        if effective.allow_kvm.is_none() && effective.effective_vm() {
+            let allow_kvm = default_allow_kvm();
+            effective.allow_kvm = Some(allow_kvm);
+            if allow_kvm {
+                effective.vm = Some(true);
             }
         }
 
@@ -4177,8 +4209,123 @@ mod tests {
     use super::*;
     use ah_fs_snapshots::{ProviderCapabilities, SnapshotInfo, SnapshotRef};
     use ci_skip_tracker::skip_void;
+    use clap::Parser;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    fn sandbox_run_args_for_test() -> SandboxRunArgs {
+        SandboxRunArgs {
+            sandbox_type: "local".to_string(),
+            mode: None,
+            allow_network: None,
+            allow_containers: None,
+            allow_vms: None,
+            allow_kvm: None,
+            seccomp: None,
+            debug: None,
+            mmap_exec_policy: None,
+            mmap_exec_allow: Vec::new(),
+            tmpfs_size: None,
+            pids_max: None,
+            memory_max: None,
+            memory_high: None,
+            cpu_max: None,
+            mount_rw: Vec::new(),
+            overlay: Vec::new(),
+            blacklist: Vec::new(),
+            agentfs_socket: None,
+            no_escape: false,
+            branch_id: None,
+            command: vec!["true".to_string()],
+        }
+    }
+
+    #[test]
+    fn sandbox_run_defaults_enable_containers_and_host_kvm_policy() {
+        let args = sandbox_run_args_for_test();
+        let effective = args.build_effective_config(None);
+
+        assert!(
+            effective.effective_containers(),
+            "CLI sandbox defaults should allow nested containers"
+        );
+        assert!(
+            effective.effective_vm(),
+            "CLI sandbox defaults should allow VM workloads"
+        );
+        assert_eq!(
+            effective.allow_kvm,
+            Some(default_allow_kvm()),
+            "KVM default should be resolved from host capability at CLI run time"
+        );
+        if default_allow_kvm() {
+            assert_eq!(
+                effective.vm,
+                Some(true),
+                "default KVM access must materialize vm=true so validation accepts the config"
+            );
+        }
+        effective.validate().expect("default sandbox CLI config should validate");
+    }
+
+    #[test]
+    fn sandbox_run_explicit_container_and_kvm_overrides_are_preserved() {
+        let mut args = sandbox_run_args_for_test();
+        args.allow_containers = Some("no".to_string());
+        args.allow_vms = Some("no".to_string());
+        args.allow_kvm = Some("no".to_string());
+
+        let effective = args.build_effective_config(None);
+
+        assert_eq!(effective.containers, Some(false));
+        assert_eq!(effective.vm, Some(false));
+        assert_eq!(effective.allow_kvm, Some(false));
+    }
+
+    #[test]
+    fn sandbox_run_explicit_allow_vms_false_prevents_default_kvm() {
+        let mut args = sandbox_run_args_for_test();
+        args.allow_vms = Some("no".to_string());
+
+        let effective = args.build_effective_config(None);
+
+        assert_eq!(effective.vm, Some(false));
+        assert_eq!(
+            effective.allow_kvm, None,
+            "--allow-vms no should not inherit host KVM defaults"
+        );
+        effective.validate().expect("explicit VM disable should validate");
+    }
+
+    #[test]
+    fn sandbox_run_allow_kvm_implies_allow_vms() {
+        let mut args = sandbox_run_args_for_test();
+        args.allow_vms = Some("no".to_string());
+        args.allow_kvm = Some("yes".to_string());
+
+        let effective = args.build_effective_config(None);
+
+        assert_eq!(
+            effective.vm,
+            Some(true),
+            "--allow-kvm yes should imply VM workloads are allowed"
+        );
+        assert_eq!(effective.allow_kvm, Some(true));
+    }
+
+    #[test]
+    fn sandbox_run_clap_accepts_documented_allow_vms_flag() {
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: SandboxRunArgs,
+        }
+
+        let wrapper = Wrapper::parse_from(["cmd", "--allow-vms", "no", "--", "true"]);
+
+        assert_eq!(wrapper.args.allow_vms.as_deref(), Some("no"));
+        assert_eq!(wrapper.args.command, vec!["true".to_string()]);
+    }
 
     #[derive(Clone)]
     struct RecordingProvider {

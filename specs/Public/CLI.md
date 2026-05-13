@@ -4109,9 +4109,11 @@ COMMON OPTIONS
   Sandbox (enabled by default):
   --no-sandbox            Disable sandbox (agent runs directly on host)
   --sandbox-type <TYPE>   Sandbox type: local, devcontainer, vm (default: local)
-  --allow-network <BOOL>  Allow network access in sandbox
-  --allow-containers <BOOL> Allow container access in sandbox
+  --allow-network <BOOL>  Allow network access in sandbox (default: false)
+  --allow-containers <BOOL> Allow container access in sandbox (default: true)
+  --allow-vms <BOOL>     Allow VM workloads in sandbox (default: true)
   --allow-kvm <BOOL>      Allow KVM access in sandbox
+                          (default: true on Linux hosts where /dev/kvm exists)
 
   Web & Research:
   --web                   Enable web search capabilities
