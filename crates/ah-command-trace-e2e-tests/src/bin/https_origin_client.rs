@@ -1,0 +1,124 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Small HTTPS client used by command-trace shim redirection tests.
+//!
+//! The helper intentionally trusts only the CA PEM passed on the command line,
+//! so tests can prove MITM trust is scoped to the launched child process rather
+//! than installed globally.
+
+#![allow(clippy::print_stdout, clippy::disallowed_methods)]
+
+use std::{fs::File, io::BufReader, net::SocketAddr, sync::Arc};
+
+use anyhow::{Context, Result, anyhow, bail};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{
+        ClientConfig, RootCertStore,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, ServerName},
+    },
+};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let connect_addr = args
+        .next()
+        .ok_or_else(|| {
+            anyhow!("usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path>")
+        })?
+        .parse::<SocketAddr>()
+        .context("connect-addr must be an IP socket address")?;
+    let origin_host = args.next().ok_or_else(|| {
+        anyhow!("usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path>")
+    })?;
+    let ca_cert_path = args.next().ok_or_else(|| {
+        anyhow!("usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path>")
+    })?;
+    let request_path = args.next().ok_or_else(|| {
+        anyhow!("usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path>")
+    })?;
+    if args.next().is_some() {
+        bail!("unexpected extra argument");
+    }
+    if !request_path.starts_with('/') {
+        bail!("request path must start with '/'");
+    }
+
+    let connector = tls_connector(&ca_cert_path)?;
+    let stream = TcpStream::connect(connect_addr)
+        .await
+        .with_context(|| format!("connect to origin address {connect_addr}"))?;
+    let server_name =
+        ServerName::try_from(origin_host.clone()).context("origin host is not a valid TLS name")?;
+    let mut stream =
+        connector.connect(server_name, stream).await.context("complete TLS handshake")?;
+
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "shim-mitm-test-model",
+        "messages": [{"role": "user", "content": "hello from shimmed child"}]
+    }))
+    .context("encode request body")?;
+    let request = format!(
+        "POST {request_path} HTTP/1.1\r\n\
+         host: {origin_host}\r\n\
+         content-type: application/json\r\n\
+         x-child-helper: https_origin_client\r\n\
+         content-length: {}\r\n\
+         connection: close\r\n\
+         \r\n",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("HTTPS response did not contain HTTP headers"))?;
+    let response_head =
+        std::str::from_utf8(&response[..header_end]).context("response head is not UTF-8")?;
+    let status_line = response_head
+        .split("\r\n")
+        .next()
+        .ok_or_else(|| anyhow!("missing response status line"))?;
+    let response_body = String::from_utf8_lossy(&response[header_end + 4..]);
+
+    println!("{status_line}");
+    println!("{response_body}");
+
+    Ok(())
+}
+
+fn tls_connector(ca_cert_path: &str) -> Result<TlsConnector> {
+    let file = File::open(ca_cert_path).with_context(|| format!("open CA PEM {ca_cert_path}"))?;
+    let mut reader = BufReader::new(file);
+    let certs = rustls_pemfile::certs(&mut reader)
+        .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()
+        .context("parse CA PEM")?;
+    if certs.is_empty() {
+        bail!("CA PEM did not contain any certificates");
+    }
+
+    let mut roots = RootCertStore::empty();
+    for cert in certs {
+        roots.add(cert).context("add CA certificate to child root store")?;
+    }
+
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .context("configure TLS protocol versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    Ok(TlsConnector::from(Arc::new(config)))
+}

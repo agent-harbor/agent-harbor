@@ -1,0 +1,286 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, process::Output, sync::Arc};
+
+use llm_api_proxy::{
+    mitm::{
+        GeneratedCa, GeneratedServerCertificate, MitmRoute, TlsMitmConfig, TlsMitmProxy,
+        generate_ca, issue_server_certificate, write_ca_to_dir,
+    },
+    notification_socket::ExpectedEventRequest,
+};
+use tempfile::tempdir;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    process::Command,
+    sync::{broadcast, mpsc},
+    time::{Duration, timeout},
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    },
+};
+
+const CHILD_TIMEOUT: Duration = Duration::from_secs(15);
+const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
+const ORIGIN_ACCEPT_TIMEOUT: Duration = Duration::from_millis(800);
+
+#[derive(Debug)]
+struct UpstreamObservedRequest {
+    request_head: String,
+    body: Vec<u8>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test]
+async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
+    let temp = tempdir().expect("tempdir");
+    let origin_host = "api.test.local";
+
+    let mitm_ca = generate_ca("agent-harbor-shim-mitm-e2e-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    let upstream_ca =
+        generate_ca("agent-harbor-shim-upstream-e2e-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin sentinel");
+    let origin_addr = origin_listener.local_addr().expect("origin local addr");
+    let origin_task = tokio::spawn(capture_origin_connect(origin_listener));
+
+    let (upstream_addr, mut upstream_rx) = start_upstream_https(upstream_ca, upstream_leaf).await;
+
+    let (capture_tx, mut capture_rx) = broadcast::channel(8);
+    let (event_tx, mut event_rx) = broadcast::channel(8);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path.clone(),
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([(
+            origin_host.to_string(),
+            MitmRoute {
+                upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+            },
+        )]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        capture_tx: Some(capture_tx),
+        event_tx: Some(event_tx),
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let redirect_rule = format!("{origin_addr}={mitm_addr}");
+    let child_output = run_https_child(
+        origin_addr,
+        origin_host,
+        &mitm_ca_cert_path,
+        "/v1/messages?trace=shim-mitm",
+        &redirect_rule,
+    )
+    .await;
+    assert!(
+        child_output.status.success(),
+        "https_origin_client failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&child_output.stdout),
+        String::from_utf8_lossy(&child_output.stderr)
+    );
+    let child_stdout = String::from_utf8_lossy(&child_output.stdout);
+    assert!(child_stdout.contains("HTTP/1.1 201 Created"));
+    assert!(child_stdout.contains(r#"{"ok":true,"source":"shim-upstream"}"#));
+
+    let observed = timeout(OBSERVE_TIMEOUT, upstream_rx.recv())
+        .await
+        .expect("upstream receive timed out")
+        .expect("upstream observed request");
+    assert!(observed.request_head.starts_with("POST /v1/messages?trace=shim-mitm HTTP/1.1"));
+    assert!(observed.request_head.contains("x-child-helper: https_origin_client"));
+    assert!(String::from_utf8_lossy(&observed.body).contains("shim-mitm-test-model"));
+
+    let capture = timeout(OBSERVE_TIMEOUT, capture_rx.recv())
+        .await
+        .expect("MITM capture timed out")
+        .expect("MITM capture metadata");
+    assert_eq!(capture.origin_host, origin_host);
+    assert_eq!(capture.method, "POST");
+    assert_eq!(capture.path, "/v1/messages?trace=shim-mitm");
+    assert_eq!(capture.status, 201);
+    assert!(capture.upstream_url.starts_with("https://localhost:"));
+
+    let event = timeout(OBSERVE_TIMEOUT, event_rx.recv())
+        .await
+        .expect("MITM event timed out")
+        .expect("MITM expected event");
+    match event {
+        ExpectedEventRequest::LlmApiCall(data) => {
+            assert_eq!(data.session_id_str().expect("session id"), origin_host);
+            assert_eq!(data.model_str().expect("model"), "shim-mitm-test-model");
+            assert_eq!(data.message_count, 1);
+            assert!(
+                data.response_summary_str()
+                    .expect("summary")
+                    .contains("\"source\":\"shim-upstream\"")
+            );
+        }
+        other => panic!("expected LlmApiCall event, got {other:?}"),
+    }
+
+    let origin_seen = origin_task.await.expect("origin sentinel task");
+    assert_eq!(origin_seen, None, "origin listener saw a direct connection");
+
+    mitm_task.abort();
+}
+
+async fn run_https_child(
+    origin_addr: SocketAddr,
+    origin_host: &str,
+    ca_cert_path: &std::path::Path,
+    request_path: &str,
+    redirect_rule: &str,
+) -> Output {
+    let helper = https_origin_client_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+    let mut command = Command::new(helper);
+    command
+        .arg(origin_addr.to_string())
+        .arg(origin_host)
+        .arg(ca_cert_path)
+        .arg(request_path)
+        .env("AH_CMDTRACE_ENABLED", "0")
+        .env("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule)
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_CMDTRACE_LOG");
+
+    #[cfg(target_os = "linux")]
+    command.env("LD_PRELOAD", shim);
+
+    #[cfg(target_os = "macos")]
+    command.env("DYLD_INSERT_LIBRARIES", shim);
+
+    timeout(CHILD_TIMEOUT, command.output())
+        .await
+        .expect("https_origin_client timed out")
+        .expect("run https_origin_client")
+}
+
+fn https_origin_client_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_https_origin_client") {
+        return PathBuf::from(path);
+    }
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let deps_dir = exe.parent().expect("test executable parent");
+    let profile_dir = deps_dir.parent().expect("profile directory");
+    let name = if cfg!(windows) {
+        "https_origin_client.exe"
+    } else {
+        "https_origin_client"
+    };
+    profile_dir.join(name)
+}
+
+async fn capture_origin_connect(listener: TcpListener) -> Option<Vec<u8>> {
+    let accept = async move {
+        let (mut stream, _) = listener.accept().await.ok()?;
+        let mut data = [0_u8; 64];
+        let read = stream.read(&mut data).await.ok()?;
+        Some(data[..read].to_vec())
+    };
+
+    timeout(ORIGIN_ACCEPT_TIMEOUT, accept).await.ok().flatten()
+}
+
+async fn start_upstream_https(
+    ca: GeneratedCa,
+    leaf: GeneratedServerCertificate,
+) -> (SocketAddr, mpsc::Receiver<UpstreamObservedRequest>) {
+    let tls_config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("upstream tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                CertificateDer::from(leaf.cert_der),
+                CertificateDer::from(ca.cert_der),
+            ],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+        )
+        .expect("upstream tls config");
+    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    let (tx, rx) = mpsc::channel(1);
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept upstream");
+        let mut stream = acceptor.accept(stream).await.expect("upstream tls accept");
+        let (request_head, body) = read_http_request(&mut stream).await;
+        tx.send(UpstreamObservedRequest { request_head, body })
+            .await
+            .expect("send observed request");
+        let body = br#"{"ok":true,"source":"shim-upstream"}"#;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write response head");
+        stream.write_all(body).await.expect("write response body");
+        stream.shutdown().await.expect("shutdown upstream stream");
+    });
+
+    (addr, rx)
+}
+
+async fn read_http_request<S>(stream: &mut S) -> (String, Vec<u8>)
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await.expect("read request");
+        assert_ne!(read, 0, "upstream request closed before headers");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let request_head = String::from_utf8(buffer[..header_end].to_vec()).expect("request head utf8");
+    let content_length = request_head
+        .split("\r\n")
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().expect("content length"))
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    let mut body = buffer[body_start..].to_vec();
+    if body.len() < content_length {
+        let already_read = body.len();
+        body.resize(content_length, 0);
+        stream.read_exact(&mut body[already_read..]).await.expect("read request body");
+    }
+    body.truncate(content_length);
+    (request_head, body)
+}

@@ -56,6 +56,10 @@ path = "src/bin/connect_probe.rs"
 name = "passthrough_controlled"
 path = "src/bin/passthrough_controlled.rs"
 
+[[bin]]
+name = "https_origin_client"
+path = "src/bin/https_origin_client.rs"
+
 [dependencies]
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
@@ -64,6 +68,7 @@ anyhow = "1.0"
 futures = "0.3"
 libc = "0.2"
 portable-pty = "0.8"
+rustls-pemfile = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3"
@@ -76,6 +81,7 @@ tokio = { version = "1.0", features = [
   "time",
   "macros",
 ] }
+tokio-rustls = "0.26"
 
 [build-dependencies]
 # Used to locate the shim library during build
@@ -85,6 +91,7 @@ ah-agents = { workspace = true }
 ah-core = { workspace = true }
 chrono = "0.4"
 ci-skip-tracker = { workspace = true }
+llm-api-proxy = { workspace = true }
 serial_test = "3"
 tempfile = "3"
 tokio = { version = "1.0", features = [
