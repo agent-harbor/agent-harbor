@@ -4,6 +4,7 @@
 //! Dependency wiring for the REST server
 
 use crate::{
+    agentfs_snapshots::AgentFsSnapshotService,
     ahr_events::AhrEventWriterRegistry,
     config::ServerConfig,
     executor::TaskExecutor,
@@ -201,11 +202,13 @@ impl DefaultServerDependencies {
         // For now, use the baked-in default catalog; once remote discovery is wired,
         // this can be constructed from configuration.
         let agent_catalog = Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog());
+        let agentfs_snapshots = Arc::new(AgentFsSnapshotService::for_config(&config)?);
 
         let state = AppState {
             db,
             config,
             session_store: session_store_trait,
+            agentfs_snapshots,
             task_controller,
             agent_catalog,
             mock_control_state: None,

@@ -219,6 +219,18 @@ impl Server {
             .route("/tasks/:id/features", get(handlers::tasks::get_features))
             // Task diff (accumulated workspace changes)
             .route("/tasks/:id/diff", get(handlers::tasks::get_task_diff))
+            // AgentFS task-management snapshots
+            .route("/snapshots", get(handlers::snapshots::list_snapshots))
+            .route("/snapshots", post(handlers::snapshots::create_snapshot))
+            .route(
+                "/snapshots/:id/diff",
+                get(handlers::snapshots::diff_snapshots),
+            )
+            .route("/snapshots/:id", get(handlers::snapshots::get_snapshot))
+            .route(
+                "/snapshots/:id",
+                delete(handlers::snapshots::delete_snapshot),
+            )
             // Milestone progress (M13)
             .route(
                 "/tasks/:id/milestones",

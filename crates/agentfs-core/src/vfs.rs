@@ -44,7 +44,7 @@
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::fs::OpenOptions as StdOpenOptions;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,9 +53,9 @@ use crate::error::{FsError, FsResult};
 use crate::platform;
 use crate::storage::StorageBackend;
 use crate::{
-    Attributes, BackstoreInfo, BranchId, BranchInfo, ContentId, DirEntry, FallocateMode, FileMode,
-    FileTimes, FsConfig, FsStats, HandleId, LockKind, LockRange, OpenOptions, ShareMode,
-    SnapshotId, SpecialNodeKind, StreamSpec,
+    AgentFsSnapshotIdentifier, AgentFsSnapshotMetadata, Attributes, BackstoreInfo, BranchId,
+    BranchInfo, ContentId, DirEntry, FallocateMode, FileMode, FileTimes, FsConfig, FsStats,
+    HandleId, LockKind, LockRange, OpenOptions, ShareMode, SnapshotId, SpecialNodeKind, StreamSpec,
 };
 
 use crate::{Backstore, LowerFs};
@@ -242,6 +242,7 @@ pub(crate) struct Snapshot {
     pub id: SnapshotId,
     pub root_id: NodeId,
     pub name: Option<String>,
+    pub created_at_unix_ms: u64,
 }
 
 /// Branch state containing a tree of nodes (writable clone of a snapshot)
@@ -524,6 +525,20 @@ impl FsCore {
         &self.nodes
     }
 
+    #[cfg(test)]
+    pub(crate) fn mutate_node_for_test(
+        &self,
+        pid: &PID,
+        path: &Path,
+        mutate: impl FnOnce(&mut Node),
+    ) -> FsResult<()> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        mutate(node);
+        Ok(())
+    }
+
     /// Create a new FsCore instance with RamDisk backstore for testing
     ///
     /// This creates an APFS RAM disk and configures the FsCore to use it for backstore operations.
@@ -628,6 +643,13 @@ impl FsCore {
 
     fn current_timestamp() -> i64 {
         Self::current_time_components().0
+    }
+
+    fn current_timestamp_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_else(|_| std::time::Duration::from_secs(0))
+            .as_millis() as u64
     }
 
     fn current_time_components() -> (i64, u32) {
@@ -2469,6 +2491,7 @@ impl FsCore {
             id: snapshot_id,
             root_id: branch_root_id,
             name: name_owned.clone(),
+            created_at_unix_ms: Self::current_timestamp_ms(),
         };
 
         self.snapshots.lock().unwrap().insert(snapshot_id, snapshot);
@@ -2513,6 +2536,187 @@ impl FsCore {
         snapshots.values().map(|s| (s.id, s.name.clone())).collect()
     }
 
+    /// Return verifiable metadata for a snapshot.
+    ///
+    /// The content identifier is derived from the immutable AgentFS node tree
+    /// rooted at the snapshot and follows the `ah1s:` format defined in
+    /// specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md.
+    pub fn snapshot_metadata(&self, snapshot_id: SnapshotId) -> FsResult<AgentFsSnapshotMetadata> {
+        let snapshot = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.get(&snapshot_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        let (root_digest, size_bytes) = {
+            let nodes = self.nodes.lock().unwrap();
+            self.hash_snapshot_node(&nodes, snapshot.root_id)?
+        };
+        let root_hash = Self::encode_snapshot_digest(root_digest);
+        let content_identifier = AgentFsSnapshotIdentifier::blake3(root_hash.clone(), size_bytes)
+            .map_err(|_| FsError::InvalidArgument)?;
+
+        Ok(AgentFsSnapshotMetadata {
+            id: snapshot.id,
+            name: snapshot.name,
+            created_at_unix_ms: snapshot.created_at_unix_ms,
+            root_hash,
+            content_identifier,
+            size_bytes,
+        })
+    }
+
+    /// Return verifiable metadata for every local snapshot.
+    pub fn snapshot_metadata_list(&self) -> FsResult<Vec<AgentFsSnapshotMetadata>> {
+        let snapshot_ids = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.keys().copied().collect::<Vec<_>>()
+        };
+
+        let mut metadata = snapshot_ids
+            .into_iter()
+            .map(|id| self.snapshot_metadata(id))
+            .collect::<FsResult<Vec<_>>>()?;
+        metadata.sort_by_key(|snapshot| snapshot.created_at_unix_ms);
+        Ok(metadata)
+    }
+
+    fn encode_snapshot_digest(digest: blake3::Hash) -> String {
+        data_encoding::BASE32_NOPAD.encode(digest.as_bytes()).to_ascii_lowercase()
+    }
+
+    fn hash_snapshot_node(
+        &self,
+        nodes: &HashMap<NodeId, Node>,
+        node_id: NodeId,
+    ) -> FsResult<(blake3::Hash, u64)> {
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"agentfs-snapshot-node-v2");
+
+        match &node.kind {
+            NodeKind::File { streams } => {
+                Self::hash_node_metadata(&mut hasher, node, b"file");
+                let mut size_bytes = 0u64;
+                let mut ordered_streams = streams.iter().collect::<Vec<_>>();
+                ordered_streams.sort_by(|(left, _), (right, _)| left.cmp(right));
+                Self::hash_len(&mut hasher, ordered_streams.len() as u64);
+
+                for (name, stream) in ordered_streams {
+                    Self::hash_string(&mut hasher, name);
+                    Self::hash_len(&mut hasher, stream.size);
+                    let content_digest = self.hash_stream_content(stream)?;
+                    hasher.update(content_digest.as_bytes());
+                    size_bytes = size_bytes.saturating_add(stream.size);
+                }
+
+                Ok((hasher.finalize(), size_bytes))
+            }
+            NodeKind::Directory { children } => {
+                Self::hash_node_metadata(&mut hasher, node, b"dir");
+                let mut ordered_children = children.iter().collect::<Vec<_>>();
+                ordered_children.sort_by(|(left, _), (right, _)| left.cmp(right));
+                Self::hash_len(&mut hasher, ordered_children.len() as u64);
+
+                let mut size_bytes = 0u64;
+                for (name, child_id) in ordered_children {
+                    Self::hash_string(&mut hasher, name);
+                    let (child_digest, child_size) = self.hash_snapshot_node(nodes, *child_id)?;
+                    hasher.update(child_digest.as_bytes());
+                    size_bytes = size_bytes.saturating_add(child_size);
+                }
+
+                Ok((hasher.finalize(), size_bytes))
+            }
+            NodeKind::Symlink { target } => {
+                Self::hash_node_metadata(&mut hasher, node, b"symlink");
+                Self::hash_string(&mut hasher, target);
+                Ok((hasher.finalize(), target.len() as u64))
+            }
+        }
+    }
+
+    fn hash_stream_content(&self, stream: &StreamState) -> FsResult<blake3::Hash> {
+        let mut hasher = blake3::Hasher::new();
+        let mut offset = 0u64;
+        let mut buffer = [0u8; 8192];
+
+        while offset < stream.size {
+            let remaining = (stream.size - offset) as usize;
+            let read_len = remaining.min(buffer.len());
+            let bytes_read =
+                self.storage.read(stream.content_id, offset, &mut buffer[..read_len])?;
+            if bytes_read == 0 {
+                return Err(FsError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snapshot stream ended before recorded size",
+                )));
+            }
+            hasher.update(&buffer[..bytes_read]);
+            offset += bytes_read as u64;
+        }
+
+        Ok(hasher.finalize())
+    }
+
+    fn hash_node_metadata(hasher: &mut blake3::Hasher, node: &Node, kind: &[u8]) {
+        hasher.update(kind);
+        Self::hash_special_kind(hasher, &node.special_kind);
+        hasher.update(&node.mode.to_le_bytes());
+        hasher.update(&node.uid.to_le_bytes());
+        hasher.update(&node.gid.to_le_bytes());
+        hasher.update(&node.times.mtime.to_le_bytes());
+        hasher.update(&node.times.mtime_nsec.to_le_bytes());
+        hasher.update(Self::hash_xattr_root(node).as_bytes());
+    }
+
+    fn hash_special_kind(hasher: &mut blake3::Hasher, special_kind: &Option<SpecialNodeKind>) {
+        match special_kind {
+            Some(SpecialNodeKind::Fifo) => {
+                hasher.update(b"special:fifo");
+            }
+            Some(SpecialNodeKind::Socket) => {
+                hasher.update(b"special:socket");
+            }
+            Some(SpecialNodeKind::CharDevice { dev }) => {
+                hasher.update(b"special:char");
+                hasher.update(&dev.to_le_bytes());
+            }
+            Some(SpecialNodeKind::BlockDevice { dev }) => {
+                hasher.update(b"special:block");
+                hasher.update(&dev.to_le_bytes());
+            }
+            None => {
+                hasher.update(b"special:none");
+            }
+        };
+    }
+
+    fn hash_xattr_root(node: &Node) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"agentfs-snapshot-xattr-root-v1");
+        let mut xattrs = node.xattrs.iter().collect::<Vec<_>>();
+        xattrs.sort_by(|(left, _), (right, _)| left.cmp(right));
+        Self::hash_len(&mut hasher, xattrs.len() as u64);
+        for (name, value) in xattrs {
+            Self::hash_string(&mut hasher, name);
+            Self::hash_bytes(&mut hasher, value);
+        }
+        hasher.finalize()
+    }
+
+    fn hash_string(hasher: &mut blake3::Hasher, value: &str) {
+        Self::hash_bytes(hasher, value.as_bytes());
+    }
+
+    fn hash_bytes(hasher: &mut blake3::Hasher, value: &[u8]) {
+        Self::hash_len(hasher, value.len() as u64);
+        hasher.update(value);
+    }
+
+    fn hash_len(hasher: &mut blake3::Hasher, value: u64) {
+        hasher.update(&value.to_le_bytes());
+    }
+
     /// Export a snapshot (or a subtree of it) to a target directory.
     ///
     /// # Arguments
@@ -2543,6 +2747,33 @@ impl FsCore {
         };
 
         self.export_node_overlay(start_node_id, &start_absolute_path, target)
+    }
+
+    /// Export only the materialized snapshot node tree to a target directory.
+    ///
+    /// Unlike [`Self::export_snapshot`], this does not fall back to the live
+    /// lower filesystem for paths absent from the snapshot tree. Task-management
+    /// snapshot diffs use this point-in-time export to avoid showing files that
+    /// were created after the earlier snapshot.
+    pub fn export_snapshot_materialized(
+        &self,
+        snapshot_id: SnapshotId,
+        target: &Path,
+        export_path: Option<&Path>,
+    ) -> FsResult<()> {
+        fs::create_dir_all(target)?;
+        let snapshot = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.get(&snapshot_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        let start_node_id = if let Some(scoped_path) = export_path {
+            self.resolve_path_in_snapshot(snapshot.root_id, scoped_path)?
+        } else {
+            snapshot.root_id
+        };
+
+        self.export_node_materialized(start_node_id, target)
     }
 
     /// Resolve a path within a snapshot's node tree.
@@ -2689,6 +2920,70 @@ impl FsCore {
                         )?;
                         if bytes_read == 0 {
                             break;
+                        }
+                        file.write_all(&buffer[..bytes_read])?;
+                        offset += bytes_read as u64;
+                    }
+                }
+                Ok(())
+            }
+            NodeKind::Symlink { target } => {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&target, destination)?;
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = target;
+                    Err(FsError::Unsupported)
+                }
+            }
+        }
+    }
+
+    fn export_node_materialized(&self, node_id: NodeId, destination: &Path) -> FsResult<()> {
+        let node = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        match node.kind {
+            NodeKind::Directory { children } => {
+                fs::create_dir_all(destination)?;
+                let mut entries = children.into_iter().collect::<Vec<_>>();
+                entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+                for (name, child_id) in entries {
+                    self.export_node_materialized(child_id, &destination.join(name))?;
+                }
+
+                Ok(())
+            }
+            NodeKind::File { streams } => {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut file = File::create(destination)?;
+                if let Some(stream) = streams.get("") {
+                    let mut offset = 0u64;
+                    let mut buffer = vec![0u8; 8192];
+                    while offset < stream.size {
+                        let remaining = (stream.size - offset) as usize;
+                        let read_len = remaining.min(buffer.len());
+                        let bytes_read = self.storage.read(
+                            stream.content_id,
+                            offset,
+                            &mut buffer[..read_len],
+                        )?;
+                        if bytes_read == 0 {
+                            return Err(FsError::Io(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "snapshot stream ended before recorded size",
+                            )));
                         }
                         file.write_all(&buffer[..bytes_read])?;
                         offset += bytes_read as u64;

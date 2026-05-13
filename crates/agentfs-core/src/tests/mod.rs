@@ -2433,3 +2433,124 @@ fn writable_open_of_shared_content_must_diverge_backing_paths() {
     );
     core.close(&pid, h_a).unwrap();
 }
+
+#[test]
+fn test_agentfs_snapshot_identifier_round_trip() {
+    let core = test_core();
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    let handle = core.create(&pid, std::path::Path::new("/m7.txt"), &rw_create()).unwrap();
+    core.write(&pid, handle, 0, b"agentfs snapshot content").unwrap();
+    core.close(&pid, handle).unwrap();
+
+    let snapshot_id = core.snapshot_create(Some("m7-round-trip")).unwrap();
+    let metadata = core.snapshot_metadata(snapshot_id).unwrap();
+    let rendered = metadata.content_identifier.to_string();
+
+    assert!(rendered.starts_with("ah1s:b3:"));
+    assert_eq!(metadata.id, snapshot_id);
+    assert_eq!(
+        metadata.size_bytes,
+        b"agentfs snapshot content".len() as u64
+    );
+    assert_eq!(
+        metadata.content_identifier.root_hash, metadata.root_hash,
+        "the ah1s root hash must be the reported snapshot root hash"
+    );
+
+    let parsed = rendered.parse::<AgentFsSnapshotIdentifier>().unwrap();
+    assert_eq!(parsed, metadata.content_identifier);
+    assert_eq!(parsed.to_string(), rendered);
+
+    let recomputed = core.snapshot_metadata(snapshot_id).unwrap();
+    assert_eq!(recomputed.root_hash, metadata.root_hash);
+    assert_eq!(recomputed.content_identifier, metadata.content_identifier);
+    assert_eq!(recomputed.size_bytes, metadata.size_bytes);
+}
+
+#[test]
+fn test_agentfs_snapshot_identifier_ignores_volatile_inode_metadata() {
+    let core = test_core();
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    let handle = core.create(&pid, std::path::Path::new("/stable.txt"), &rw_create()).unwrap();
+    core.write(&pid, handle, 0, b"stable content").unwrap();
+    core.close(&pid, handle).unwrap();
+
+    core.set_times(
+        &pid,
+        std::path::Path::new("/stable.txt"),
+        FileTimes {
+            atime: 10,
+            atime_nsec: 11,
+            mtime: 20,
+            mtime_nsec: 21,
+            ctime: 30,
+            ctime_nsec: 31,
+            birthtime: 40,
+            birthtime_nsec: 41,
+        },
+    )
+    .unwrap();
+
+    let baseline = core.snapshot_metadata(core.snapshot_create(Some("baseline")).unwrap()).unwrap();
+
+    core.mutate_node_for_test(&pid, std::path::Path::new("/stable.txt"), |node| {
+        node.times.atime = 110;
+        node.times.atime_nsec = 111;
+        node.times.ctime = 130;
+        node.times.ctime_nsec = 131;
+        node.times.birthtime = 140;
+        node.times.birthtime_nsec = 141;
+        node.nlink = node.nlink.saturating_add(7);
+        node.flags = 0x0000_000f;
+    })
+    .unwrap();
+
+    let volatile_changed = core
+        .snapshot_metadata(core.snapshot_create(Some("volatile-changed")).unwrap())
+        .unwrap();
+    assert_eq!(volatile_changed.root_hash, baseline.root_hash);
+    assert_eq!(
+        volatile_changed.content_identifier,
+        baseline.content_identifier
+    );
+
+    core.xattr_set(
+        &pid,
+        std::path::Path::new("/stable.txt"),
+        "user.hash",
+        b"v1",
+    )
+    .unwrap();
+    let xattr_changed = core
+        .snapshot_metadata(core.snapshot_create(Some("xattr-changed")).unwrap())
+        .unwrap();
+    assert_ne!(
+        xattr_changed.content_identifier,
+        baseline.content_identifier
+    );
+
+    let mut mtime_relevant = core.getattr(&pid, std::path::Path::new("/stable.txt")).unwrap().times;
+    mtime_relevant.mtime += 1;
+    core.set_times(&pid, std::path::Path::new("/stable.txt"), mtime_relevant)
+        .unwrap();
+    let mtime_changed = core
+        .snapshot_metadata(core.snapshot_create(Some("mtime-changed")).unwrap())
+        .unwrap();
+    assert_ne!(
+        mtime_changed.content_identifier,
+        xattr_changed.content_identifier
+    );
+
+    let handle = core.open(&pid, std::path::Path::new("/stable.txt"), &rw()).unwrap();
+    core.write(&pid, handle, 0, b"different stable content").unwrap();
+    core.close(&pid, handle).unwrap();
+    let content_changed = core
+        .snapshot_metadata(core.snapshot_create(Some("content-changed")).unwrap())
+        .unwrap();
+    assert_ne!(
+        content_changed.content_identifier,
+        mtime_changed.content_identifier
+    );
+}

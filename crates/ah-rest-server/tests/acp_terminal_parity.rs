@@ -53,6 +53,9 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         db: Arc::new(db),
         config: config.clone(),
         session_store: session_store.clone(),
+        agentfs_snapshots: Arc::new(
+            ah_rest_server::agentfs_snapshots::AgentFsSnapshotService::new(),
+        ),
         task_controller: Some(Arc::new(controller.clone())),
         agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
         mock_control_state: None,

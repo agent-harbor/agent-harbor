@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionPromptResponse, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionPromptResponse, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Checks if the code is running in an Electron renderer process.
  *
@@ -851,6 +851,26 @@ export declare class ApiClient {
      * @returns Task diff response with diff content and statistics
      */
     getTaskDiff(taskId: string): Promise<TaskDiffResponse>;
+    /**
+     * Lists task-management AgentFS snapshots.
+     */
+    listSnapshots(query?: ListSnapshotsQuery): Promise<ListSnapshotsResponse>;
+    /**
+     * Creates a task-management AgentFS snapshot.
+     */
+    createSnapshot(request: CreateSnapshotRequest): Promise<SnapshotMetadata>;
+    /**
+     * Gets task-management AgentFS snapshot metadata by local or content ID.
+     */
+    getSnapshot(id: string): Promise<SnapshotMetadata>;
+    /**
+     * Deletes a task-management AgentFS snapshot by local or content ID.
+     */
+    deleteSnapshot(id: string): Promise<DeleteSnapshotResponse>;
+    /**
+     * Diffs a snapshot against another snapshot. The `against` snapshot is the `from` side.
+     */
+    diffSnapshots(id: string, against: string): Promise<SnapshotDiffResponse>;
     /**
      * Lists research threads for a task.
      *

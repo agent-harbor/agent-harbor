@@ -25,6 +25,7 @@ ah-acp-bridge = { workspace = true }
 
 # AgentFS (FSKit extension enablement)
 agentfs = { workspace = true }
+agentfs-core = { workspace = true }
 
 # Core functionality
 ah-agents = { workspace = true }
@@ -68,9 +69,11 @@ axum-extra = { version = "0.9", features = ["typed-header"] }
 
 # Authentication
 base64 = { workspace = true }
+blake3 = "1.8"
 
 # Time handling
 chrono = { workspace = true }
+data-encoding = "2.10"
 
 # CLI parsing
 clap = { workspace = true }
@@ -109,6 +112,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 ssz = { package = "ethereum_ssz", version = "0.8" }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 
 # Async runtime
@@ -161,6 +165,5 @@ ci-skip-tracker = { workspace = true }
 mockall = { workspace = true }
 serde_yaml = { workspace = true }
 serial_test = "3"
-tempfile = { workspace = true }
 tracing-test = "0.2"
 urlencoding = "2.1"

@@ -46,6 +46,16 @@ endpoints:
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/tasks/{id}/diff
     scenarios: [complete-rest-m9-task-details-snapshot-diff]
+  - endpoint: GET /api/v1/snapshots
+    scenarios: [complete-rest-m7-snapshot-diff]
+  - endpoint: POST /api/v1/snapshots
+    scenarios: [complete-rest-m7-snapshot-diff]
+  - endpoint: GET /api/v1/snapshots/{id}/diff
+    scenarios: [complete-rest-m7-snapshot-diff]
+  - endpoint: GET /api/v1/snapshots/{id}
+    scenarios: [complete-rest-m7-snapshot-diff]
+  - endpoint: DELETE /api/v1/snapshots/{id}
+    scenarios: [complete-rest-m7-snapshot-diff]
   - endpoint: GET /api/v1/tasks/{id}/milestones
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/tasks/{id}/context-files

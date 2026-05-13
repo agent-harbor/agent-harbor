@@ -10,6 +10,7 @@
 pub mod acp;
 pub mod acp_bridge;
 pub mod acp_client;
+pub mod agentfs_snapshots;
 pub mod ahr_events;
 pub mod auth;
 pub mod auto_snapshot;

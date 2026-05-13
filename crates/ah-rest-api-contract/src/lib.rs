@@ -121,7 +121,16 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             RecordingAppendRequest,
             RecordingAppendResponse,
             RecordingFinalizeRequest,
-            RecordingFinalizeResponse
+            RecordingFinalizeResponse,
+            // M7 — AgentFS task-management snapshots
+            ListSnapshotsQuery,
+            CreateSnapshotRequest,
+            SnapshotReference,
+            SnapshotMetadata,
+            ListSnapshotsResponse,
+            DeleteSnapshotResponse,
+            SnapshotDiffQuery,
+            SnapshotDiffResponse
         ))
     )]
     struct ApiDoc;

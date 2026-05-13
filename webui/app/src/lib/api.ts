@@ -96,6 +96,14 @@ export type {
   RankedResult,
   // Task diff types
   TaskDiffResponse,
+  // AgentFS snapshot types
+  ListSnapshotsQuery,
+  CreateSnapshotRequest,
+  SnapshotReference,
+  SnapshotMetadata,
+  ListSnapshotsResponse,
+  DeleteSnapshotResponse,
+  SnapshotDiffResponse,
   // Error type
   ApiError,
   // Conversation export types

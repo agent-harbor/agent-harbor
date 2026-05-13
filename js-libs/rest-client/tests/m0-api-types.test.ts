@@ -37,6 +37,10 @@ import type {
   DocumentMeta as _DocumentMeta,
   MatchType,
   TaskDiffResponse,
+  CreateSnapshotRequest,
+  ListSnapshotsResponse,
+  SnapshotDiffResponse,
+  SnapshotMetadata,
   CreateTaskRequest,
   WorkspaceConfig,
   FleetConfig,
@@ -366,6 +370,79 @@ describe('test_task_diff_types', () => {
   it('getTaskDiff method exists on ApiClient', () => {
     const client = new ApiClient('http://localhost:8080/api/v1');
     expect(typeof client.getTaskDiff).toBe('function');
+  });
+});
+
+describe('test_agentfs_snapshot_types', () => {
+  it('SnapshotMetadata has correct structure', () => {
+    const snapshot: SnapshotMetadata = {
+      id: '00000000000000000000000000000001',
+      contentId: 'ah1s:b3:abc234:42',
+      algorithm: 'b3',
+      rootHash: 'abc234',
+      sizeBytes: 42,
+      workspacePath: '/workspace',
+      sessionId: 'session-123',
+      branchId: 'branch-main',
+      name: 'midpoint',
+      createdAt: '2026-05-13T00:00:00Z',
+    };
+
+    expect(snapshot.contentId).toMatch(/^ah1s:b3:/);
+    expect(snapshot.rootHash).toBe('abc234');
+    expect(snapshot.sizeBytes).toBe(42);
+  });
+
+  it('snapshot methods exist on ApiClient', () => {
+    const client = new ApiClient('http://localhost:8080/api/v1');
+    expect(typeof client.listSnapshots).toBe('function');
+    expect(typeof client.createSnapshot).toBe('function');
+    expect(typeof client.getSnapshot).toBe('function');
+    expect(typeof client.deleteSnapshot).toBe('function');
+    expect(typeof client.diffSnapshots).toBe('function');
+  });
+
+  it('CreateSnapshotRequest supports workspace and session inputs', () => {
+    const request: CreateSnapshotRequest = {
+      workspacePath: '/workspace',
+      sessionId: 'session-123',
+      name: 'final',
+    };
+
+    expect(request.workspacePath).toBe('/workspace');
+    expect(request.sessionId).toBe('session-123');
+  });
+
+  it('SnapshotDiffResponse carries snapshot references and stats', () => {
+    const response: SnapshotDiffResponse = {
+      from: {
+        kind: 'snapshot',
+        id: '00000000000000000000000000000001',
+        contentId: 'ah1s:b3:abc234:42',
+      },
+      to: {
+        kind: 'snapshot',
+        id: '00000000000000000000000000000002',
+        contentId: 'ah1s:b3:def567:50',
+      },
+      diff: 'diff --git a/file.txt b/file.txt\n',
+      stat: 'file.txt | 1 +\n',
+      filesChanged: 1,
+      linesAdded: 1,
+      linesRemoved: 0,
+    };
+
+    expect(response.from.kind).toBe('snapshot');
+    expect(response.to.contentId).toMatch(/^ah1s:b3:/);
+    expect(response.filesChanged).toBe(1);
+  });
+
+  it('ListSnapshotsResponse round-trips with camelCase keys', () => {
+    const json =
+      '{"snapshots":[{"id":"snap","contentId":"ah1s:b3:abc234:1","algorithm":"b3","rootHash":"abc234","sizeBytes":1,"workspacePath":"/w","createdAt":"2026-05-13T00:00:00Z"}]}';
+    const parsed = JSON.parse(json) as ListSnapshotsResponse;
+    expect(parsed.snapshots[0]?.contentId).toBe('ah1s:b3:abc234:1');
+    expect(parsed.snapshots[0]?.workspacePath).toBe('/w');
   });
 });
 

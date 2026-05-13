@@ -3911,6 +3911,133 @@ pub struct TaskDiffResponse {
 }
 
 // =============================================================================
+// AgentFS Snapshot API Types
+// =============================================================================
+
+/// Query parameters for `GET /api/v1/snapshots`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSnapshotsQuery {
+    /// Optional workspace path filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    /// Optional session ID filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Optional branch ID filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+}
+
+/// Request body for `POST /api/v1/snapshots`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSnapshotRequest {
+    /// Workspace path to snapshot. If omitted, `sessionId` must resolve to a workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    /// Session whose workspace should be snapshotted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Optional task-management branch label to retain on the snapshot metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    /// Human-readable snapshot name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Snapshot reference used in diff responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotReference {
+    /// Reference kind. Currently always `snapshot`.
+    pub kind: String,
+    /// Local AgentFS snapshot ID.
+    pub id: String,
+    /// Content-addressed `ah1s:` identifier for this snapshot.
+    pub content_id: String,
+}
+
+/// Metadata for a task-management AgentFS snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotMetadata {
+    /// Local AgentFS snapshot ID.
+    pub id: String,
+    /// Content-addressed `ah1s:` identifier.
+    pub content_id: String,
+    /// Hash algorithm used by `contentId`; initially `b3`.
+    pub algorithm: String,
+    /// Lowercase RFC4648 no-padding base32 root hash.
+    pub root_hash: String,
+    /// Total bytes hashed for file and symlink payloads.
+    pub size_bytes: u64,
+    /// Workspace path captured by this snapshot.
+    pub workspace_path: String,
+    /// Optional session associated with this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Optional branch label associated with this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    /// Optional human-readable snapshot name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Response for `GET /api/v1/snapshots`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSnapshotsResponse {
+    pub snapshots: Vec<SnapshotMetadata>,
+}
+
+/// Response for `DELETE /api/v1/snapshots/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSnapshotResponse {
+    pub id: String,
+    pub content_id: String,
+    pub deleted: bool,
+}
+
+/// Query parameters for `GET /api/v1/snapshots/{id}/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotDiffQuery {
+    /// Snapshot ID or `ah1s:` content identifier to diff against.
+    pub against: String,
+}
+
+/// Response for `GET /api/v1/snapshots/{id}/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotDiffResponse {
+    /// Earlier snapshot in the comparison. For this endpoint this is `against`.
+    pub from: SnapshotReference,
+    /// Later snapshot in the comparison. For this endpoint this is `{id}`.
+    pub to: SnapshotReference,
+    /// Full unified diff.
+    pub diff: String,
+    /// Short stat summary.
+    pub stat: String,
+    pub files_changed: usize,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+}
+
+// =============================================================================
 // Research Threads API Types
 // =============================================================================
 

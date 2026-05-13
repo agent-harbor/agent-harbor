@@ -3344,3 +3344,59 @@ export interface TaskDiffResponse {
   /** List of untracked files */
   untrackedFiles: string[];
 }
+
+// =============================================================================
+// AgentFS Snapshot Types
+// =============================================================================
+
+export interface ListSnapshotsQuery {
+  workspacePath?: string;
+  sessionId?: string;
+  branchId?: string;
+}
+
+export interface CreateSnapshotRequest {
+  workspacePath?: string;
+  sessionId?: string;
+  branchId?: string;
+  name?: string;
+}
+
+export interface SnapshotReference {
+  kind: 'snapshot';
+  id: string;
+  contentId: string;
+}
+
+export interface SnapshotMetadata {
+  id: string;
+  contentId: string;
+  algorithm: string;
+  rootHash: string;
+  sizeBytes: number;
+  workspacePath: string;
+  sessionId?: string;
+  branchId?: string;
+  name?: string;
+  createdAt: string;
+}
+
+export interface ListSnapshotsResponse {
+  snapshots: SnapshotMetadata[];
+}
+
+export interface DeleteSnapshotResponse {
+  id: string;
+  contentId: string;
+  deleted: boolean;
+}
+
+export interface SnapshotDiffResponse {
+  from: SnapshotReference;
+  to: SnapshotReference;
+  diff: string;
+  stat: string;
+  filesChanged: number;
+  linesAdded: number;
+  linesRemoved: number;
+}

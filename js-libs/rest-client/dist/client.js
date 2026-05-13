@@ -1398,6 +1398,53 @@ export class ApiClient {
         return this.request(`/tasks/${taskId}/diff`);
     }
     /**
+     * Lists task-management AgentFS snapshots.
+     */
+    async listSnapshots(query) {
+        const params = new URLSearchParams();
+        if (query?.workspacePath) {
+            params.set('workspacePath', query.workspacePath);
+        }
+        if (query?.sessionId) {
+            params.set('sessionId', query.sessionId);
+        }
+        if (query?.branchId) {
+            params.set('branchId', query.branchId);
+        }
+        const suffix = params.toString();
+        return this.request(`/snapshots${suffix ? `?${suffix}` : ''}`);
+    }
+    /**
+     * Creates a task-management AgentFS snapshot.
+     */
+    async createSnapshot(request) {
+        return this.request('/snapshots', {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Gets task-management AgentFS snapshot metadata by local or content ID.
+     */
+    async getSnapshot(id) {
+        return this.request(`/snapshots/${encodeURIComponent(id)}`);
+    }
+    /**
+     * Deletes a task-management AgentFS snapshot by local or content ID.
+     */
+    async deleteSnapshot(id) {
+        return this.request(`/snapshots/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+        });
+    }
+    /**
+     * Diffs a snapshot against another snapshot. The `against` snapshot is the `from` side.
+     */
+    async diffSnapshots(id, against) {
+        const params = new URLSearchParams({ against });
+        return this.request(`/snapshots/${encodeURIComponent(id)}/diff?${params.toString()}`);
+    }
+    /**
      * Lists research threads for a task.
      *
      * Returns all sessions associated with the task represented as research

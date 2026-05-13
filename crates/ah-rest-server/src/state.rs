@@ -4,6 +4,7 @@
 //! Server state management
 
 use crate::{
+    agentfs_snapshots::AgentFsSnapshotManager,
     ahr_events::AhrEventWriterRegistry,
     config::ServerConfig,
     dependencies::{ConversationPdfRenderer, TaskController},
@@ -77,6 +78,9 @@ pub struct AppState {
 
     /// Session store for managing sessions
     pub session_store: Arc<dyn SessionStore>,
+
+    /// AgentFS task-management snapshot service.
+    pub agentfs_snapshots: Arc<dyn AgentFsSnapshotManager>,
 
     /// Optional task controller for lifecycle operations
     pub task_controller: Option<Arc<dyn TaskController>>,

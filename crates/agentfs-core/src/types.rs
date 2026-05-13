@@ -4,6 +4,8 @@
 //! Core type definitions for AgentFS
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SnapshotId(pub [u8; 16]);
 
-impl std::fmt::Display for SnapshotId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for SnapshotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Convert to base32hex string (ULID format)
         let mut s = String::with_capacity(26);
         for &byte in &self.0 {
@@ -22,7 +24,7 @@ impl std::fmt::Display for SnapshotId {
     }
 }
 
-impl std::str::FromStr for SnapshotId {
+impl FromStr for SnapshotId {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -42,6 +44,115 @@ impl std::str::FromStr for SnapshotId {
 
         Ok(SnapshotId(bytes))
     }
+}
+
+/// Content-addressed AgentFS snapshot identifier.
+///
+/// The task-management REST surface uses this identifier in addition to local
+/// `SnapshotId`s so snapshots can be verified and compared across machines.
+/// The wire form follows
+/// `ah1s:<algorithm>:<lowercase-rfc4648-base32-root-hash>[:<size-bytes>]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFsSnapshotIdentifier {
+    pub algorithm: String,
+    pub root_hash: String,
+    pub size_bytes: Option<u64>,
+}
+
+impl AgentFsSnapshotIdentifier {
+    pub const PREFIX: &'static str = "ah1s";
+    pub const BLAKE3_ALGORITHM: &'static str = "b3";
+
+    pub fn blake3(root_hash: impl Into<String>, size_bytes: u64) -> Result<Self, String> {
+        let identifier = Self {
+            algorithm: Self::BLAKE3_ALGORITHM.to_string(),
+            root_hash: root_hash.into(),
+            size_bytes: Some(size_bytes),
+        };
+        identifier.validate()?;
+        Ok(identifier)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.algorithm != Self::BLAKE3_ALGORITHM {
+            return Err(format!(
+                "unsupported snapshot identifier algorithm: {}",
+                self.algorithm
+            ));
+        }
+
+        if self.root_hash.is_empty() {
+            return Err("snapshot identifier root hash is empty".to_string());
+        }
+
+        if self.root_hash.bytes().any(|byte| !matches!(byte, b'a'..=b'z' | b'2'..=b'7')) {
+            return Err(
+                "snapshot identifier root hash must be lowercase RFC4648 base32 without padding"
+                    .to_string(),
+            );
+        }
+
+        Ok(())
+    }
+}
+
+impl fmt::Display for AgentFsSnapshotIdentifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.size_bytes {
+            Some(size_bytes) => write!(
+                f,
+                "{}:{}:{}:{}",
+                Self::PREFIX,
+                self.algorithm,
+                self.root_hash,
+                size_bytes
+            ),
+            None => write!(f, "{}:{}:{}", Self::PREFIX, self.algorithm, self.root_hash),
+        }
+    }
+}
+
+impl FromStr for AgentFsSnapshotIdentifier {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = value.split(':').collect();
+        if !(3..=4).contains(&parts.len()) {
+            return Err("snapshot identifier must be ah1s:<algo>:<root-hash>[:<size>]".to_string());
+        }
+        if parts[0] != Self::PREFIX {
+            return Err("snapshot identifier must start with ah1s".to_string());
+        }
+
+        let size_bytes = if parts.len() == 4 {
+            Some(
+                parts[3]
+                    .parse::<u64>()
+                    .map_err(|_| "snapshot identifier size must be a base10 u64".to_string())?,
+            )
+        } else {
+            None
+        };
+
+        let identifier = Self {
+            algorithm: parts[1].to_string(),
+            root_hash: parts[2].to_string(),
+            size_bytes,
+        };
+        identifier.validate()?;
+        Ok(identifier)
+    }
+}
+
+/// Verifiable metadata for an AgentFS snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFsSnapshotMetadata {
+    pub id: SnapshotId,
+    pub name: Option<String>,
+    pub created_at_unix_ms: u64,
+    pub root_hash: String,
+    pub content_identifier: AgentFsSnapshotIdentifier,
+    pub size_bytes: u64,
 }
 
 impl SnapshotId {

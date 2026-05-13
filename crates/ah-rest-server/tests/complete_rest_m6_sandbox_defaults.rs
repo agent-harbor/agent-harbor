@@ -91,6 +91,9 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         db,
         config: config.clone(),
         session_store,
+        agentfs_snapshots: Arc::new(
+            ah_rest_server::agentfs_snapshots::AgentFsSnapshotService::new(),
+        ),
         task_controller: None,
         agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
         mock_control_state: None,

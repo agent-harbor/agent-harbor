@@ -117,6 +117,54 @@ impl RestClient {
         self.delete(&url).await
     }
 
+    /// List task-management AgentFS snapshots.
+    pub async fn list_snapshots(
+        &self,
+        query: Option<&ListSnapshotsQuery>,
+    ) -> RestClientResult<ListSnapshotsResponse> {
+        let mut url = self.base_url.join("/api/v1/snapshots")?;
+
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+
+        self.get(url.as_ref()).await
+    }
+
+    /// Create a task-management AgentFS snapshot.
+    pub async fn create_snapshot(
+        &self,
+        request: &CreateSnapshotRequest,
+    ) -> RestClientResult<SnapshotMetadata> {
+        self.post("/api/v1/snapshots", request).await
+    }
+
+    /// Fetch task-management AgentFS snapshot metadata by local or content ID.
+    pub async fn get_snapshot(&self, id: &str) -> RestClientResult<SnapshotMetadata> {
+        let url = format!("/api/v1/snapshots/{}", id);
+        self.get(&url).await
+    }
+
+    /// Delete a task-management AgentFS snapshot by local or content ID.
+    pub async fn delete_snapshot(&self, id: &str) -> RestClientResult<DeleteSnapshotResponse> {
+        let url = format!("/api/v1/snapshots/{}", id);
+        self.delete(&url).await
+    }
+
+    /// Diff a snapshot against another snapshot. The `against` snapshot is the `from` side.
+    pub async fn diff_snapshots(
+        &self,
+        id: &str,
+        against: &str,
+    ) -> RestClientResult<SnapshotDiffResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/snapshots/{}/diff", id))?;
+        url.query_pairs_mut().append_pair("against", against);
+        self.get(url.as_ref()).await
+    }
+
     /// List sessions with optional filtering
     pub async fn list_sessions(
         &self,

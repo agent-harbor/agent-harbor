@@ -367,23 +367,25 @@ test targets rather than raw cargo invocations when verifying the refactor.
 
 ** M7: AgentFS snapshots REST surface for task management
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-- [ ] Add task-management snapshot endpoints under =/api/v1/snapshots=.
-- [ ] Surface both local ids and content-addressed =ah1s:= identifiers.
-- [ ] Add snapshot metadata, list, create, delete, and diff contract types.
-- [ ] Reuse AgentFS storage primitives instead of duplicating a snapshot store.
+- [X] Add task-management snapshot endpoints under =/api/v1/snapshots=.
+- [X] Surface both local ids and content-addressed =ah1s:= identifiers.
+- [X] Add snapshot metadata, list, create, delete, and diff contract types.
+- [X] Reuse AgentFS storage primitives instead of duplicating a snapshot store.
 
 *** Verification
 - test_name: test_agentfs_snapshot_identifier_round_trip
+  file: crates/agentfs-core/src/tests/mod.rs
   description: Snapshot responses carry valid ah1s identifiers matching the Cross-Machine Branch Sharing identifier rules.
-  status: pending
+  status: passing
 - test_name: e2e_complete_rest_m7_snapshot_diff
+  file: crates/ah-rest-server/tests/complete_rest_m7_snapshots.rs
   description: Midpoint and final snapshots of a real session persist through server restart, rehash to the returned content-addressed ids, and diff to the same content as the workspace delta.
-  status: pending
+  status: passing
 
 *** Implementation Details
 Keep the task-management REST plane separate from the sync plane. This

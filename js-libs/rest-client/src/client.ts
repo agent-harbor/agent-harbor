@@ -43,10 +43,12 @@ import type {
   ConversationExportDownloadFormat,
   CheckoutSessionResponse,
   ConversationExportResponse,
+  CreateSnapshotRequest,
   CreateOrgRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
   DeleteOrgConfirmation,
+  DeleteSnapshotResponse,
   CreateTaskResponse,
   DraftCreate,
   DraftTask,
@@ -62,6 +64,8 @@ import type {
   Invoice,
   InviteMembersRequest,
   ListContextFilesResponse,
+  ListSnapshotsQuery,
+  ListSnapshotsResponse,
   LogsResponse,
   MachineClass,
   ManagedExecutor,
@@ -98,6 +102,8 @@ import type {
   SignInRequest,
   SignInResponse,
   SignUpRequest,
+  SnapshotDiffResponse,
+  SnapshotMetadata,
   SubscriptionInfo,
   TaskDiffResponse,
   TaskExecutorRequest,
@@ -1708,6 +1714,59 @@ export class ApiClient {
    */
   async getTaskDiff(taskId: string): Promise<TaskDiffResponse> {
     return this.request(`/tasks/${taskId}/diff`);
+  }
+
+  /**
+   * Lists task-management AgentFS snapshots.
+   */
+  async listSnapshots(query?: ListSnapshotsQuery): Promise<ListSnapshotsResponse> {
+    const params = new URLSearchParams();
+    if (query?.workspacePath) {
+      params.set('workspacePath', query.workspacePath);
+    }
+    if (query?.sessionId) {
+      params.set('sessionId', query.sessionId);
+    }
+    if (query?.branchId) {
+      params.set('branchId', query.branchId);
+    }
+
+    const suffix = params.toString();
+    return this.request(`/snapshots${suffix ? `?${suffix}` : ''}`);
+  }
+
+  /**
+   * Creates a task-management AgentFS snapshot.
+   */
+  async createSnapshot(request: CreateSnapshotRequest): Promise<SnapshotMetadata> {
+    return this.request('/snapshots', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Gets task-management AgentFS snapshot metadata by local or content ID.
+   */
+  async getSnapshot(id: string): Promise<SnapshotMetadata> {
+    return this.request(`/snapshots/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Deletes a task-management AgentFS snapshot by local or content ID.
+   */
+  async deleteSnapshot(id: string): Promise<DeleteSnapshotResponse> {
+    return this.request(`/snapshots/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Diffs a snapshot against another snapshot. The `against` snapshot is the `from` side.
+   */
+  async diffSnapshots(id: string, against: string): Promise<SnapshotDiffResponse> {
+    const params = new URLSearchParams({ against });
+    return this.request(`/snapshots/${encodeURIComponent(id)}/diff?${params.toString()}`);
   }
 
   /**

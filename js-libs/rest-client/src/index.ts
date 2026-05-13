@@ -226,6 +226,14 @@ export type {
   SessionPromptResponse,
   // Task diff types
   TaskDiffResponse,
+  // AgentFS snapshot types
+  ListSnapshotsQuery,
+  CreateSnapshotRequest,
+  SnapshotReference,
+  SnapshotMetadata,
+  ListSnapshotsResponse,
+  DeleteSnapshotResponse,
+  SnapshotDiffResponse,
   // Conversation export types
   ConversationExportResponse,
   ConversationExportDownloadFormat,
