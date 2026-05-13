@@ -538,6 +538,13 @@ export interface Session {
   vcs: VcsConfig;
   /** Runtime configuration */
   runtime: Runtime;
+  /** Workspace mounted for this session. */
+  workspace?: {
+    snapshotProvider: string;
+    mountPath: string;
+    host?: string;
+    devcontainerDetails?: unknown;
+  };
   /** Agent configuration */
   agent: Agent;
   /** Delivery configuration */
@@ -3399,6 +3406,16 @@ export interface SnapshotDiffResponse {
   filesChanged: number;
   linesAdded: number;
   linesRemoved: number;
+  files: SnapshotDiffFileStat[];
+}
+
+export interface SnapshotDiffFileStat {
+  path: string;
+  oldPath?: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'typeChanged' | string;
+  linesAdded: number;
+  linesRemoved: number;
+  binary: boolean;
 }
 
 // =============================================================================
@@ -3418,6 +3435,11 @@ export interface CreateAgentFsBranchRequest {
 
 export interface AgentFsBranchReference {
   kind: 'branch';
+  id: string;
+}
+
+export interface SessionReference {
+  kind: 'session';
   id: string;
 }
 
@@ -3450,6 +3472,19 @@ export interface AgentFsBranchDiffResponse {
   filesChanged: number;
   linesAdded: number;
   linesRemoved: number;
+  files: SnapshotDiffFileStat[];
+}
+
+export interface SessionDiffResponse {
+  subject: SessionReference;
+  from: SnapshotReference;
+  to: SnapshotReference;
+  diff: string;
+  stat: string;
+  filesChanged: number;
+  linesAdded: number;
+  linesRemoved: number;
+  files: SnapshotDiffFileStat[];
 }
 
 export interface AgentFsBranchFileDocument {

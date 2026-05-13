@@ -1501,6 +1501,12 @@ export class ApiClient {
         return this.request(`/branches/${encodeURIComponent(id)}/diff`);
     }
     /**
+     * Diffs a session through its AgentFS snapshot anchors.
+     */
+    async diffSession(id) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/diff`);
+    }
+    /**
      * Reads bytes from a task-management AgentFS branch head snapshot.
      */
     async readAgentFsBranchFile(id, path, range) {

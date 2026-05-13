@@ -102,6 +102,12 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// Get the deprecated task-level workspace diff.
+    pub async fn get_task_diff(&self, task_id: &str) -> RestClientResult<TaskDiffResponse> {
+        let url = format!("/api/v1/tasks/{}/diff", task_id);
+        self.get(&url).await
+    }
+
     /// Pause all actionable sessions belonging to a task.
     pub async fn pause_task(
         &self,
@@ -228,6 +234,12 @@ impl RestClient {
         id: &str,
     ) -> RestClientResult<AgentFsBranchDiffResponse> {
         let url = format!("/api/v1/branches/{}/diff", id);
+        self.get(&url).await
+    }
+
+    /// Diff a session through its AgentFS snapshot anchors.
+    pub async fn diff_session(&self, session_id: &str) -> RestClientResult<SessionDiffResponse> {
+        let url = format!("/api/v1/sessions/{}/diff", session_id);
         self.get(&url).await
     }
 

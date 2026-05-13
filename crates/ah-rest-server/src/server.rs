@@ -268,6 +268,10 @@ impl Server {
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
             .route("/sessions", get(handlers::sessions::list_sessions))
+            .route(
+                "/sessions/:id/diff",
+                get(handlers::sessions::get_session_diff),
+            )
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route("/sessions/:id", put(handlers::sessions::update_session))
             .route("/sessions/:id", delete(handlers::sessions::delete_session))

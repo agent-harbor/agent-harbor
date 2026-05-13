@@ -4019,6 +4019,26 @@ pub struct SnapshotDiffQuery {
     pub against: String,
 }
 
+/// Stable per-file statistics for snapshot-backed diff responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotDiffFileStat {
+    /// Path on the `to` side of the diff. Deleted files use their former path.
+    pub path: String,
+    /// Path on the `from` side when it differs from `path`, such as a rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// Stable status label: `added`, `modified`, `deleted`, `renamed`, or `typeChanged`.
+    pub status: String,
+    /// Lines added in this file. Binary files report zero.
+    pub lines_added: usize,
+    /// Lines removed in this file. Binary files report zero.
+    pub lines_removed: usize,
+    /// True when git reports binary numstat markers (`-`/`-`) for this file.
+    pub binary: bool,
+}
+
 /// Response for `GET /api/v1/snapshots/{id}/diff`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -4035,6 +4055,9 @@ pub struct SnapshotDiffResponse {
     pub files_changed: usize,
     pub lines_added: usize,
     pub lines_removed: usize,
+    /// Stable per-file stats sorted by final path.
+    #[serde(default)]
+    pub files: Vec<SnapshotDiffFileStat>,
 }
 
 // =============================================================================
@@ -4077,6 +4100,17 @@ pub struct AgentFsBranchReference {
     /// Reference kind. Always `branch`.
     pub kind: String,
     /// Local AgentFS branch ID.
+    pub id: String,
+}
+
+/// Session reference used in session-derived diff responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionReference {
+    /// Reference kind. Always `session`.
+    pub kind: String,
+    /// Session ID.
     pub id: String,
 }
 
@@ -4140,6 +4174,32 @@ pub struct AgentFsBranchDiffResponse {
     pub files_changed: usize,
     pub lines_added: usize,
     pub lines_removed: usize,
+    /// Stable per-file stats sorted by final path.
+    #[serde(default)]
+    pub files: Vec<SnapshotDiffFileStat>,
+}
+
+/// Response for `GET /api/v1/sessions/{id}/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDiffResponse {
+    /// Session whose snapshot anchors were diffed.
+    pub subject: SessionReference,
+    /// Session start/base snapshot.
+    pub from: SnapshotReference,
+    /// Session end/head snapshot.
+    pub to: SnapshotReference,
+    /// Full unified diff.
+    pub diff: String,
+    /// Short stat summary.
+    pub stat: String,
+    pub files_changed: usize,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+    /// Stable per-file stats sorted by final path.
+    #[serde(default)]
+    pub files: Vec<SnapshotDiffFileStat>,
 }
 
 // =============================================================================

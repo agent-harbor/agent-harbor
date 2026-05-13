@@ -33,10 +33,14 @@ export type ModifiedFile = {
   path: string;
   /** Modification status (e.g., 'added', 'modified', 'deleted', 'renamed') */
   status: string;
+  /** Previous file path for renames */
+  oldPath?: string;
   /** Number of lines added */
   linesAdded: number;
   /** Number of lines removed */
   linesRemoved: number;
+  /** Whether the diff is for a binary file */
+  binary?: boolean;
 };
 
 // =============================================================================

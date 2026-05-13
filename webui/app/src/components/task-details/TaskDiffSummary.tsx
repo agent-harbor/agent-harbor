@@ -12,30 +12,34 @@
 import { Show, createResource } from 'solid-js';
 
 import { apiClient } from '../../lib/api.js';
-import type { TaskDiffResponse } from '../../lib/api';
-import { TaskDiffSummaryVM, formatLineCount } from '../../viewmodel/task-diff-summary-vm';
+import type { SessionDiffResponse } from '../../lib/api';
+import {
+  TaskDiffSummaryVM,
+  formatLineCount,
+  type DiffSummaryStats,
+} from '../../viewmodel/task-diff-summary-vm';
 
-type TaskDiffSummaryProps = { data: TaskDiffResponse } | { taskId: string; baseUrl?: string };
+type TaskDiffSummaryProps = { data: DiffSummaryStats } | { sessionId: string; baseUrl?: string };
 
 /**
  * Compact diff stat bar showing files changed, lines added, and lines removed.
  */
 export const TaskDiffSummary = (props: TaskDiffSummaryProps) => {
-  // If taskId is provided, fetch the diff data; otherwise use the provided data
-  const hasTaskId = () => 'taskId' in props;
+  // If sessionId is provided, fetch the diff data; otherwise use the provided data
+  const hasSessionId = () => 'sessionId' in props;
 
   const [fetchedData] = createResource(
-    () => (hasTaskId() ? (props as { taskId: string }).taskId : null),
-    async (id: string) => {
+    () => (hasSessionId() ? (props as { sessionId: string }).sessionId : null),
+    async (id: string): Promise<SessionDiffResponse | null> => {
       try {
-        return await apiClient.getTaskDiff(id);
+        return await apiClient.diffSession(id);
       } catch {
         return null;
       }
     },
   );
 
-  const diffData = (): TaskDiffResponse | null => {
+  const diffData = (): DiffSummaryStats | null => {
     if ('data' in props) return props.data;
     return fetchedData() ?? null;
   };

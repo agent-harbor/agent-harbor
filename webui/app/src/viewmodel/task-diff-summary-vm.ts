@@ -12,7 +12,12 @@
  * browser or DOM.
  */
 
-import type { TaskDiffResponse } from '~/lib/api';
+export type DiffSummaryStats = {
+  filesChanged: number;
+  linesAdded: number;
+  linesRemoved: number;
+  stat: string;
+};
 
 // =============================================================================
 // Pure helper functions
@@ -60,14 +65,14 @@ export function formatLineCount(count: number, type: 'added' | 'removed'): strin
 /**
  * ViewModel for the TaskDiffSummary component.
  *
- * Encapsulates all display logic for diff statistics. Takes a TaskDiffResponse
+ * Encapsulates all display logic for diff statistics. Takes diff summary stats
  * (or null) and exposes computed getters for summary text, individual counts,
  * and the raw stat text.
  */
 export class TaskDiffSummaryVM {
-  private data: TaskDiffResponse | null;
+  private data: DiffSummaryStats | null;
 
-  constructor(data: TaskDiffResponse | null) {
+  constructor(data: DiffSummaryStats | null) {
     this.data = data;
   }
 

@@ -39,7 +39,7 @@ use ah_rest_api_contract::{
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode},
 };
 use std::path::Path as FilePath;
 use std::path::PathBuf;
@@ -1258,7 +1258,7 @@ pub async fn get_task_diff(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(task_id): Path<String>,
-) -> ServerResult<Json<TaskDiffResponse>> {
+) -> ServerResult<(HeaderMap, Json<TaskDiffResponse>)> {
     tracing::debug!(task_id = %task_id, "Fetching task diff");
 
     // 1. Look up the task to get its workspace_path
@@ -1359,16 +1359,32 @@ pub async fn get_task_diff(
         "Task diff computed"
     );
 
-    Ok(Json(TaskDiffResponse {
-        task_id,
-        workspace_path,
-        diff,
-        stat,
-        files_changed,
-        lines_added,
-        lines_removed,
-        untracked_files,
-    }))
+    let mut headers = HeaderMap::new();
+    headers.insert("Deprecation", HeaderValue::from_static("true"));
+    headers.insert(
+        "Sunset",
+        HeaderValue::from_static("Thu, 31 Dec 2026 23:59:59 GMT"),
+    );
+    headers.insert(
+        "Warning",
+        HeaderValue::from_static(
+            "299 - \"GET /api/v1/tasks/{id}/diff is deprecated; use snapshot, branch, or session diff endpoints\"",
+        ),
+    );
+
+    Ok((
+        headers,
+        Json(TaskDiffResponse {
+            task_id,
+            workspace_path,
+            diff,
+            stat,
+            files_changed,
+            lines_added,
+            lines_removed,
+            untracked_files,
+        }),
+    ))
 }
 
 // =============================================================================

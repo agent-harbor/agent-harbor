@@ -92,7 +92,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
                 </span>
               </div>
               <div class="flex-shrink-0 text-xs text-muted">
-                +{file.linesAdded} -{file.linesRemoved}
+                {file.binary ? 'binary' : `+${file.linesAdded} -${file.linesRemoved}`}
               </div>
             </div>
           );

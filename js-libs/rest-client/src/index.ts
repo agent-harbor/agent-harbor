@@ -234,15 +234,18 @@ export type {
   ListSnapshotsResponse,
   DeleteSnapshotResponse,
   SnapshotDiffResponse,
+  SnapshotDiffFileStat,
   // AgentFS branch types
   ListAgentFsBranchesQuery,
   CreateAgentFsBranchRequest,
   AgentFsBranchReference,
+  SessionReference,
   AgentFsBranchInfo,
   ListAgentFsBranchesResponse,
   DeleteAgentFsBranchResponse,
   AgentFsBranchDiffResponse,
   AgentFsBranchFileDocument,
+  SessionDiffResponse,
   // Conversation export types
   ConversationExportResponse,
   ConversationExportDownloadFormat,

@@ -19,9 +19,9 @@
  * the header area. Clicking the badge toggles an inline FeedbackResponse
  * form above the ModifiedFiles panel.
  *
- * **M4 Integration**: The task diff is fetched via `apiClient.getTaskDiff()`
- * and parsed into per-file chunks. A `TaskDiffSummary` component shows a
- * compact stat bar above the diff view area.
+ * **M9 Integration**: The diff is fetched through snapshot-backed session or
+ * branch endpoints and parsed into per-file chunks. A `TaskDiffSummary`
+ * component shows a compact stat bar above the diff view area.
  *
  * **M5 Integration**: The `useTokenUsage` hook subscribes to TurnComplete
  * SSE events, accumulates token counts, and publishes snapshots to the
@@ -73,12 +73,22 @@ import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import type {
   FeedbackResponseItem,
   ConversationExportDownloadFormat,
+  AgentFsBranchInfo,
+  AgentFsBranchDiffResponse,
+  SessionDiffResponse,
   SemanticSearchStatusResponse,
   SessionEvent,
+  SnapshotDiffFileStat,
+  SnapshotDiffResponse,
 } from '../../../lib/api';
 import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
 import { resolveSelectedLeafSessionId } from '../../../viewmodel/task-details-session-resolution-vm';
+
+type SnapshotBackedDiffResponse =
+  | SnapshotDiffResponse
+  | AgentFsBranchDiffResponse
+  | SessionDiffResponse;
 
 function ExportButton(props: {
   label: string;
@@ -147,6 +157,8 @@ export default function TaskDetailsPage() {
   const [exportError, setExportError] = createSignal<string | null>(null);
   const [semanticIndexStatus, setSemanticIndexStatus] =
     createSignal<SemanticSearchStatusResponse | null>(null);
+  const [selectedSessionId, setSelectedSessionId] = createSignal<string | null>(null);
+  const [selectedBranchId, setSelectedBranchId] = createSignal<string | null>(null);
 
   // Fetch the task's session DAG so session-scoped actions can target the
   // focused leaf session rather than the logical task id from the route.
@@ -187,7 +199,7 @@ export default function TaskDetailsPage() {
         resolveSelectedLeafSessionId({
           taskId: id,
           sessions: taskSessions.sessions,
-          selectedSessionId: null,
+          selectedSessionId: selectedSessionId(),
         }) ?? undefined
       );
     }
@@ -215,6 +227,28 @@ export default function TaskDetailsPage() {
   });
   const task = () => taskData();
 
+  let lastFocusedSessionId: string | undefined;
+  createEffect(() => {
+    const sessionId = focusedSessionId();
+    if (sessionId !== lastFocusedSessionId) {
+      lastFocusedSessionId = sessionId;
+      setSelectedBranchId(null);
+    }
+  });
+
+  const sessionOptions = createMemo(() => taskSessionsData()?.sessions ?? []);
+
+  const [branchData] = createResource(focusedSessionId, async sessionId => {
+    if (!sessionId) return null;
+    try {
+      return await apiClient.listAgentFsBranches({ sessionId });
+    } catch {
+      return null;
+    }
+  });
+
+  const branchOptions = createMemo<AgentFsBranchInfo[]>(() => branchData()?.branches ?? []);
+
   // Fetch milestone progress from the REST API
   const [milestoneData] = createResource(taskId, async id => {
     if (!id) return null;
@@ -235,18 +269,40 @@ export default function TaskDetailsPage() {
     }
   });
 
-  // Fetch task diff from the REST API
-  const [diffData] = createResource(taskId, async id => {
-    if (!id) return null;
-    try {
-      return await apiClient.getTaskDiff(id);
-    } catch {
-      return null;
-    }
+  const diffTarget = createMemo(() => {
+    const branchId = selectedBranchId();
+    if (branchId) return `branch:${branchId}`;
+    const sessionId = focusedSessionId();
+    if (sessionId) return `session:${sessionId}`;
+    return undefined;
   });
 
-  // Derive workspace path from diff data (returned by the API)
-  const workspacePath = createMemo(() => diffData()?.workspacePath ?? '');
+  // Fetch snapshot-backed diff data from the selected session or branch.
+  const [diffData] = createResource(
+    diffTarget,
+    async (target): Promise<SnapshotBackedDiffResponse | null> => {
+      try {
+        const separator = target.indexOf(':');
+        if (separator < 0) return null;
+        const kind = target.slice(0, separator);
+        const id = target.slice(separator + 1);
+        if (!id) return null;
+
+        if (kind === 'branch') {
+          return await apiClient.diffAgentFsBranch(id);
+        }
+        if (kind === 'session') {
+          return await apiClient.diffSession(id);
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+  );
+
+  // Derive workspace path from selected session metadata.
+  const workspacePath = createMemo(() => task()?.workspace?.mountPath ?? '');
 
   // Fetch semantic index status when workspace path is available
   createEffect(() => {
@@ -275,16 +331,20 @@ export default function TaskDetailsPage() {
       const firstNewline = chunk.indexOf('\n');
       if (firstNewline < 0) continue;
       const header = chunk.slice(0, firstNewline);
-      // Extract file path from "path b/path" pattern
+      // Extract file paths from "oldPath b/newPath" pattern.
       const spaceB = header.indexOf(' b/');
-      const filePath = spaceB >= 0 ? header.slice(0, spaceB) : header.trim();
+      const oldPath = spaceB >= 0 ? header.slice(0, spaceB) : header.trim();
+      const filePath = spaceB >= 0 ? header.slice(spaceB + 3).trim() : oldPath;
       if (!filePath) continue;
 
-      // The diff content is everything after the header line
-      // Find the first hunk header (@@ ... @@)
+      // Prefer the hunk body for text files, but keep metadata-only content for
+      // binary files and pure renames where no hunk exists.
+      const body = chunk.slice(firstNewline + 1);
       const hunkStart = chunk.indexOf('@@');
-      if (hunkStart >= 0) {
-        result.set(filePath, chunk.slice(hunkStart));
+      const content = hunkStart >= 0 ? chunk.slice(hunkStart) : body;
+      result.set(filePath, content);
+      if (oldPath && oldPath !== filePath) {
+        result.set(oldPath, content);
       }
     }
 
@@ -297,7 +357,25 @@ export default function TaskDetailsPage() {
    */
   const diffModifiedFiles = createMemo((): ModifiedFile[] | null => {
     const data = diffData();
-    if (!data?.stat) return null;
+    if (!data) return null;
+
+    if (data.files?.length) {
+      return data.files.map((file: SnapshotDiffFileStat) => {
+        const modifiedFile: ModifiedFile = {
+          path: file.path,
+          status: file.status,
+          linesAdded: file.linesAdded,
+          linesRemoved: file.linesRemoved,
+          binary: file.binary,
+        };
+        if (file.oldPath !== undefined) {
+          modifiedFile.oldPath = file.oldPath;
+        }
+        return modifiedFile;
+      });
+    }
+
+    if (!data.stat) return null;
 
     const files: ModifiedFile[] = [];
     const lines = data.stat.split('\n');
@@ -382,6 +460,14 @@ export default function TaskDetailsPage() {
     } catch (error) {
       console.error('Failed to stop session:', error);
     }
+  };
+
+  const handleSessionSelection = (value: string) => {
+    setSelectedSessionId(value || null);
+  };
+
+  const handleBranchSelection = (value: string) => {
+    setSelectedBranchId(value || null);
   };
 
   const triggerConversationDownload = (blob: Blob, filename: string) => {
@@ -731,6 +817,42 @@ export default function TaskDetailsPage() {
               {pendingFeedbackCount()} pending feedback request
               {pendingFeedbackCount() > 1 ? 's' : ''}
             </span>
+          </Show>
+
+          {/* Spacer */}
+          <div class="flex-1" />
+
+          <Show when={sessionOptions().length > 1}>
+            <select
+              class="rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+              value={focusedSessionId() ?? ''}
+              onInput={event => handleSessionSelection(event.currentTarget.value)}
+              onChange={event => handleSessionSelection(event.currentTarget.value)}
+              data-testid="task-details-session-selector"
+            >
+              <For each={sessionOptions()}>
+                {session => (
+                  <option value={session.id}>
+                    {session.role ?? 'session'} {session.id}
+                  </option>
+                )}
+              </For>
+            </select>
+          </Show>
+
+          <Show when={branchOptions().length > 0}>
+            <select
+              class="rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+              value={selectedBranchId() ?? ''}
+              onInput={event => handleBranchSelection(event.currentTarget.value)}
+              onChange={event => handleBranchSelection(event.currentTarget.value)}
+              data-testid="task-details-branch-selector"
+            >
+              <option value="">Session diff</option>
+              <For each={branchOptions()}>
+                {branch => <option value={branch.id}>{branch.name ?? branch.id}</option>}
+              </For>
+            </select>
           </Show>
 
           {/* Semantic index status badge */}

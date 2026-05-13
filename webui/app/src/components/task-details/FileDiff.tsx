@@ -50,8 +50,14 @@ export const FileDiff = (props: FileDiffProps) => {
             </span>
             <h3 class="font-mono text-sm font-semibold text-heading">{file().path}</h3>
             <span class="text-sm text-secondary">
-              <span class="text-green-400">+{file().linesAdded}</span>{' '}
-              <span class="text-red-400">-{file().linesRemoved}</span> <span>lines</span>
+              {file().binary ? (
+                <span class="text-yellow-300">binary</span>
+              ) : (
+                <>
+                  <span class="text-green-400">+{file().linesAdded}</span>{' '}
+                  <span class="text-red-400">-{file().linesRemoved}</span> <span>lines</span>
+                </>
+              )}
             </span>
           </div>
           <div class="flex space-x-2">

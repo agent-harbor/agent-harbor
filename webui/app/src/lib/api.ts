@@ -104,6 +104,14 @@ export type {
   ListSnapshotsResponse,
   DeleteSnapshotResponse,
   SnapshotDiffResponse,
+  SnapshotDiffFileStat,
+  ListAgentFsBranchesQuery,
+  AgentFsBranchReference,
+  SessionReference,
+  AgentFsBranchInfo,
+  ListAgentFsBranchesResponse,
+  AgentFsBranchDiffResponse,
+  SessionDiffResponse,
   // Error type
   ApiError,
   // Conversation export types

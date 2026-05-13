@@ -103,6 +103,7 @@ import type {
   SemanticSearchStatusResponse,
   SendInvitationRequest,
   Session,
+  SessionDiffResponse,
   SessionEventHandler,
   SessionPromptResponse,
   SessionsListResponse,
@@ -1840,6 +1841,13 @@ export class ApiClient {
    */
   async diffAgentFsBranch(id: string): Promise<AgentFsBranchDiffResponse> {
     return this.request(`/branches/${encodeURIComponent(id)}/diff`);
+  }
+
+  /**
+   * Diffs a session through its AgentFS snapshot anchors.
+   */
+  async diffSession(id: string): Promise<SessionDiffResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/diff`);
   }
 
   /**

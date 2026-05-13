@@ -250,6 +250,85 @@ pub async fn get_session(
     }
 }
 
+/// Get a snapshot-backed diff for a session.
+///
+/// `GET /api/v1/sessions/{id}/diff`
+///
+/// Resolves the session to AgentFS snapshot identities and computes the diff
+/// from those persisted snapshots. It never shells out against the live
+/// workspace as the primary source of truth.
+pub async fn get_session_diff(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<SessionDiffResponse>> {
+    if state.session_store.get_session(&session_id).await?.is_none() {
+        return Err(ServerError::SessionNotFound(session_id));
+    }
+
+    let branches = state
+        .agentfs_snapshots
+        .list_branches(&ListAgentFsBranchesQuery {
+            workspace_path: None,
+            session_id: Some(session_id.clone()),
+        })?
+        .branches;
+
+    if let Some(branch) = branches.iter().max_by(|left, right| {
+        left.updated_at
+            .cmp(&right.updated_at)
+            .then_with(|| left.created_at.cmp(&right.created_at))
+            .then_with(|| left.id.cmp(&right.id))
+    }) {
+        let diff = state.agentfs_snapshots.diff_branch(&branch.id)?;
+        return Ok(Json(SessionDiffResponse {
+            subject: SessionReference {
+                kind: "session".to_string(),
+                id: session_id,
+            },
+            from: diff.from,
+            to: diff.to,
+            diff: diff.diff,
+            stat: diff.stat,
+            files_changed: diff.files_changed,
+            lines_added: diff.lines_added,
+            lines_removed: diff.lines_removed,
+            files: diff.files,
+        }));
+    }
+
+    let snapshots = state
+        .agentfs_snapshots
+        .list_snapshots(&ListSnapshotsQuery {
+            workspace_path: None,
+            session_id: Some(session_id.clone()),
+            branch_id: None,
+        })?
+        .snapshots;
+    let Some(first) = snapshots.first() else {
+        return Err(ServerError::NotFound(format!(
+            "session '{}' has no AgentFS snapshots to diff",
+            session_id
+        )));
+    };
+    let last = snapshots.last().unwrap_or(first);
+    let diff = state.agentfs_snapshots.diff_snapshots(&last.id, &first.id)?;
+
+    Ok(Json(SessionDiffResponse {
+        subject: SessionReference {
+            kind: "session".to_string(),
+            id: session_id,
+        },
+        from: diff.from,
+        to: diff.to,
+        diff: diff.diff,
+        stat: diff.stat,
+        files_changed: diff.files_changed,
+        lines_added: diff.lines_added,
+        lines_removed: diff.lines_removed,
+        files: diff.files,
+    }))
+}
+
 /// Update a session (placeholder)
 pub async fn update_session(
     State(_state): State<AppState>,

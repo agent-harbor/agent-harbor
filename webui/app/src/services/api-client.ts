@@ -30,6 +30,7 @@ import {
   type SemanticSearchRequest,
   type SemanticSearchResponse,
   type TaskDiffResponse,
+  type SessionDiffResponse,
 } from '~/lib/api';
 
 /**
@@ -245,6 +246,14 @@ export interface ApiClient {
   readonly getTaskDiff: (taskId: string) => Effect.Effect<TaskDiffResponse, Error>;
 
   /**
+   * Gets the snapshot-backed diff for a session.
+   *
+   * @param sessionId - Session ID
+   * @returns Effect that yields session diff
+   */
+  readonly diffSession: (sessionId: string) => Effect.Effect<SessionDiffResponse, Error>;
+
+  /**
    * Gets the underlying REST client (for advanced use cases).
    *
    * @returns Effect that yields the raw REST client
@@ -409,6 +418,12 @@ export function createApiClientService(client: typeof defaultApiClient) {
     getTaskDiff: (taskId: string) =>
       Effect.tryPromise({
         try: () => client.getTaskDiff(taskId),
+        catch: error => error as Error,
+      }),
+
+    diffSession: (sessionId: string) =>
+      Effect.tryPromise({
+        try: () => client.diffSession(sessionId),
         catch: error => error as Error,
       }),
 

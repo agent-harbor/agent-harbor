@@ -86,7 +86,7 @@ export const SessionCard = (props: SessionCardProps) => {
     () => (isTerminal() ? session().id : null),
     async (id: string) => {
       try {
-        return await apiClient.getTaskDiff(id);
+        return await apiClient.diffSession(id);
       } catch {
         return null;
       }

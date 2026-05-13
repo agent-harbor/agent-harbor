@@ -428,26 +428,32 @@ sandbox-retarget, sandbox-diff, and stash endpoints in its own plan.
 
 ** M9: Snapshot-based diff API for Task Details
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M7 M8
    :END:
 
 *** Deliverables
-- [ ] Add session, branch, and snapshot diff endpoints backed by AgentFS
+- [X] Add session, branch, and snapshot diff endpoints backed by AgentFS
   snapshots.
-- [ ] Keep legacy =GET /api/v1/tasks/{id}/diff= for one release with
+- [X] Keep legacy =GET /api/v1/tasks/{id}/diff= for one release with
   deprecation headers.
-- [ ] Switch Task Details diff loading to the selected session/branch diff
+- [X] Switch Task Details diff loading to the selected session/branch diff
   endpoint.
-- [ ] Return stable file stats and binary-file markers.
+- [X] Return stable file stats and binary-file markers.
 
 *** Verification
 - test_name: test_snapshot_diff_matches_workspace_delta_cases
-  description: Snapshot diff covers empty, added, renamed, deleted, and binary file cases.
-  status: pending
+  description: Snapshot diff covers empty, added, renamed, deleted, and binary file cases with stable file stats and binary markers.
+  status: passing
+- test_name: test_session_diff_api_uses_snapshot_anchors
+  description: Session diff resolves to persisted AgentFS snapshot anchors and stays stable after unrelated live workspace changes.
+  status: passing
+- test_name: test_legacy_task_diff_deprecation_headers
+  description: Legacy task diff remains compatible while returning Deprecation, Sunset, and Warning headers.
+  status: passing
 - test_name: e2e_complete_rest_m9_task_details_snapshot_diff
   description: Browser-driven Task Details switches between branches and sessions, renders each diff through the snapshot-backed endpoint, and verifies the displayed diff remains stable after unrelated live workspace changes.
-  status: pending
+  status: passing
 
 *** Implementation Details
 Avoid shelling out to =git diff= over the live workspace as the primary

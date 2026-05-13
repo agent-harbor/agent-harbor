@@ -40,6 +40,7 @@ import type {
   CreateSnapshotRequest,
   ListSnapshotsResponse,
   SnapshotDiffResponse,
+  SessionDiffResponse,
   SnapshotMetadata,
   CreateTaskRequest,
   WorkspaceConfig,
@@ -430,11 +431,62 @@ describe('test_agentfs_snapshot_types', () => {
       filesChanged: 1,
       linesAdded: 1,
       linesRemoved: 0,
+      files: [
+        {
+          path: 'file.txt',
+          status: 'added',
+          linesAdded: 1,
+          linesRemoved: 0,
+          binary: false,
+        },
+      ],
     };
 
     expect(response.from.kind).toBe('snapshot');
     expect(response.to.contentId).toMatch(/^ah1s:b3:/);
     expect(response.filesChanged).toBe(1);
+    expect(response.files[0]?.binary).toBe(false);
+  });
+
+  it('SessionDiffResponse carries session subject and binary file markers', () => {
+    const response: SessionDiffResponse = {
+      subject: {
+        kind: 'session',
+        id: 'session-123',
+      },
+      from: {
+        kind: 'snapshot',
+        id: 'snap-base',
+        contentId: 'ah1s:b3:base:1',
+      },
+      to: {
+        kind: 'snapshot',
+        id: 'snap-head',
+        contentId: 'ah1s:b3:head:2',
+      },
+      diff: 'Binary files /dev/null and b/blob.bin differ\n',
+      stat: 'blob.bin | Bin 0 -> 2 bytes\n',
+      filesChanged: 1,
+      linesAdded: 0,
+      linesRemoved: 0,
+      files: [
+        {
+          path: 'blob.bin',
+          status: 'added',
+          linesAdded: 0,
+          linesRemoved: 0,
+          binary: true,
+        },
+      ],
+    };
+
+    expect(response.subject.kind).toBe('session');
+    expect(response.files[0]?.binary).toBe(true);
+  });
+
+  it('diffSession method exists on ApiClient', () => {
+    const client = new ApiClient('http://localhost:8080/api/v1');
+    expect(typeof client.diffSession).toBe('function');
   });
 
   it('ListSnapshotsResponse round-trips with camelCase keys', () => {

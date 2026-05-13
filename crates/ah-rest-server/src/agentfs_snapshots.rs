@@ -15,8 +15,8 @@ use agentfs_core::{
 use ah_rest_api_contract::{
     AgentFsBranchDiffResponse, AgentFsBranchInfo, AgentFsBranchReference,
     DeleteAgentFsBranchResponse, DeleteSnapshotResponse, ListAgentFsBranchesQuery,
-    ListAgentFsBranchesResponse, ListSnapshotsQuery, ListSnapshotsResponse, SnapshotDiffResponse,
-    SnapshotMetadata, SnapshotReference,
+    ListAgentFsBranchesResponse, ListSnapshotsQuery, ListSnapshotsResponse, SnapshotDiffFileStat,
+    SnapshotDiffResponse, SnapshotMetadata, SnapshotReference,
 };
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -781,7 +781,10 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
 
         let diff = git_diff(&from_dir, &to_dir, false)?;
         let stat = git_diff(&from_dir, &to_dir, true)?;
-        let (files_changed, lines_added, lines_removed) = git_numstat(&from_dir, &to_dir)?;
+        let files = git_file_stats(&from_dir, &to_dir)?;
+        let files_changed = files.len();
+        let lines_added = files.iter().map(|file| file.lines_added).sum();
+        let lines_removed = files.iter().map(|file| file.lines_removed).sum();
 
         Ok(SnapshotDiffResponse {
             from: Self::to_reference(&from_record),
@@ -791,6 +794,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             files_changed,
             lines_added,
             lines_removed,
+            files,
         })
     }
 
@@ -908,6 +912,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             files_changed: diff.files_changed,
             lines_added: diff.lines_added,
             lines_removed: diff.lines_removed,
+            files: diff.files,
         })
     }
 
@@ -970,6 +975,7 @@ fn git_diff(from_dir: &Path, to_dir: &Path, stat: bool) -> ServerResult<String> 
     let mut command = Command::new("git");
     command.current_dir(working_dir);
     command.arg("diff").arg("--no-index");
+    command.arg("--find-renames");
     if stat {
         command.arg("--stat");
     }
@@ -989,13 +995,82 @@ fn git_diff(from_dir: &Path, to_dir: &Path, stat: bool) -> ServerResult<String> 
     }
 }
 
-fn git_numstat(from_dir: &Path, to_dir: &Path) -> ServerResult<(usize, usize, usize)> {
+fn git_file_stats(from_dir: &Path, to_dir: &Path) -> ServerResult<Vec<SnapshotDiffFileStat>> {
+    let mut statuses = git_name_status(from_dir, to_dir)?;
+    let mut stats = git_numstat(from_dir, to_dir)?;
+
+    let mut files = Vec::new();
+    for (index, mut stat) in stats.drain(..).enumerate() {
+        if let Some(status) = statuses.get(index) {
+            stat.status = status.status.clone();
+            stat.path = status.path.clone();
+            stat.old_path = status.old_path.clone().or(stat.old_path);
+        }
+        files.push(stat);
+    }
+
+    if statuses.len() > files.len() {
+        for status in statuses.drain(files.len()..) {
+            files.push(SnapshotDiffFileStat {
+                path: status.path,
+                old_path: status.old_path,
+                status: status.status,
+                lines_added: 0,
+                lines_removed: 0,
+                binary: false,
+            });
+        }
+    }
+
+    files.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then_with(|| left.old_path.cmp(&right.old_path))
+            .then_with(|| left.status.cmp(&right.status))
+    });
+    Ok(files)
+}
+
+#[derive(Debug, Clone)]
+struct NameStatusEntry {
+    status: String,
+    path: String,
+    old_path: Option<String>,
+}
+
+fn git_name_status(from_dir: &Path, to_dir: &Path) -> ServerResult<Vec<NameStatusEntry>> {
     let (working_dir, from_name, to_name) = no_index_paths(from_dir, to_dir)?;
     let output = Command::new("git")
         .current_dir(working_dir)
         .arg("diff")
         .arg("--no-index")
+        .arg("--find-renames")
+        .arg("--name-status")
+        .arg("-z")
+        .arg(from_name)
+        .arg(to_name)
+        .output()
+        .map_err(|err| ServerError::Internal(format!("failed to execute git diff: {}", err)))?;
+
+    if !(output.status.success() || output.status.code() == Some(1)) {
+        return Err(ServerError::Internal(format!(
+            "git diff --name-status failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    parse_name_status_z(&output.stdout)
+}
+
+fn git_numstat(from_dir: &Path, to_dir: &Path) -> ServerResult<Vec<SnapshotDiffFileStat>> {
+    let (working_dir, from_name, to_name) = no_index_paths(from_dir, to_dir)?;
+    let output = Command::new("git")
+        .current_dir(working_dir)
+        .arg("diff")
+        .arg("--no-index")
+        .arg("--find-renames")
         .arg("--numstat")
+        .arg("-z")
         .arg(from_name)
         .arg(to_name)
         .output()
@@ -1008,19 +1083,109 @@ fn git_numstat(from_dir: &Path, to_dir: &Path) -> ServerResult<(usize, usize, us
         )));
     }
 
-    let mut files_changed = 0usize;
-    let mut lines_added = 0usize;
-    let mut lines_removed = 0usize;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let mut parts = line.split('\t');
-        let added = parts.next().unwrap_or_default();
-        let removed = parts.next().unwrap_or_default();
-        files_changed += 1;
-        lines_added += added.parse::<usize>().unwrap_or(0);
-        lines_removed += removed.parse::<usize>().unwrap_or(0);
+    parse_numstat_z(&output.stdout)
+}
+
+fn parse_name_status_z(bytes: &[u8]) -> ServerResult<Vec<NameStatusEntry>> {
+    let fields = String::from_utf8_lossy(bytes)
+        .split('\0')
+        .filter(|field| !field.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let mut entries = Vec::new();
+    let mut index = 0usize;
+
+    while index < fields.len() {
+        let raw_status = fields[index].clone();
+        index += 1;
+        let code = raw_status.chars().next().unwrap_or('M');
+        match code {
+            'R' => {
+                let old_path = fields.get(index).ok_or_else(|| {
+                    ServerError::Internal("git diff rename status missing old path".to_string())
+                })?;
+                let new_path = fields.get(index + 1).ok_or_else(|| {
+                    ServerError::Internal("git diff rename status missing new path".to_string())
+                })?;
+                index += 2;
+                entries.push(NameStatusEntry {
+                    status: "renamed".to_string(),
+                    path: normalize_no_index_path(new_path),
+                    old_path: Some(normalize_no_index_path(old_path)),
+                });
+            }
+            _ => {
+                let raw_path = fields.get(index).ok_or_else(|| {
+                    ServerError::Internal("git diff name status missing path".to_string())
+                })?;
+                index += 1;
+                entries.push(NameStatusEntry {
+                    status: diff_status_label(code).to_string(),
+                    path: normalize_no_index_path(raw_path),
+                    old_path: None,
+                });
+            }
+        }
     }
 
-    Ok((files_changed, lines_added, lines_removed))
+    Ok(entries)
+}
+
+fn parse_numstat_z(bytes: &[u8]) -> ServerResult<Vec<SnapshotDiffFileStat>> {
+    let fields = String::from_utf8_lossy(bytes)
+        .split('\0')
+        .filter(|field| !field.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let mut entries = Vec::new();
+    let mut index = 0usize;
+
+    while index < fields.len() {
+        let counts = fields
+            .get(index)
+            .ok_or_else(|| ServerError::Internal("git diff numstat missing counts".to_string()))?;
+        let from_path = fields.get(index + 1).ok_or_else(|| {
+            ServerError::Internal("git diff numstat missing source path".to_string())
+        })?;
+        let to_path = fields.get(index + 2).ok_or_else(|| {
+            ServerError::Internal("git diff numstat missing target path".to_string())
+        })?;
+        index += 3;
+
+        let mut parts = counts.split('\t');
+        let added = parts.next().unwrap_or_default();
+        let removed = parts.next().unwrap_or_default();
+        let binary = added == "-" || removed == "-";
+        let normalized_from = normalize_no_index_optional_path(from_path);
+        let normalized_to = normalize_no_index_optional_path(to_path);
+        let path = normalized_to.clone().or_else(|| normalized_from.clone()).ok_or_else(|| {
+            ServerError::Internal("git diff numstat has no file path".to_string())
+        })?;
+        let old_path = match (normalized_from, normalized_to) {
+            (Some(from), Some(to)) if from != to => Some(from),
+            _ => None,
+        };
+
+        entries.push(SnapshotDiffFileStat {
+            path,
+            old_path,
+            status: "modified".to_string(),
+            lines_added: added.parse::<usize>().unwrap_or(0),
+            lines_removed: removed.parse::<usize>().unwrap_or(0),
+            binary,
+        });
+    }
+
+    Ok(entries)
+}
+
+fn diff_status_label(code: char) -> &'static str {
+    match code {
+        'A' => "added",
+        'D' => "deleted",
+        'T' => "typeChanged",
+        _ => "modified",
+    }
 }
 
 fn normalize_no_index_diff(diff: &str) -> String {
@@ -1049,18 +1214,26 @@ fn normalize_no_index_diff_line(line: &str, in_hunk: &mut bool) -> String {
     }
 
     if !*in_hunk {
+        if let Some(binary_line) = normalize_binary_diff_line(line) {
+            return binary_line;
+        }
+
         for marker in ["--- ", "+++ "] {
             if let Some(path) = line.strip_prefix(marker) {
                 return format!("{marker}{}", normalize_no_index_path(path));
             }
         }
-    }
 
-    if let Some((path, rest)) = line.split_once('|') {
-        let trimmed = path.trim_start();
-        if trimmed.starts_with("from/") || trimmed.starts_with("to/") {
+        for marker in ["rename from ", "rename to "] {
+            if let Some(path) = line.strip_prefix(marker) {
+                return format!("{marker}{}", normalize_no_index_path(path));
+            }
+        }
+
+        if let Some((path, rest)) = line.split_once('|') {
+            let trimmed = path.trim_start();
             let leading = &path[..path.len() - trimmed.len()];
-            return format!("{leading}{}|{rest}", normalize_no_index_path(trimmed));
+            return format!("{leading}{}|{rest}", normalize_no_index_stat_path(trimmed));
         }
     }
 
@@ -1070,10 +1243,40 @@ fn normalize_no_index_diff_line(line: &str, in_hunk: &mut bool) -> String {
 fn normalize_no_index_path(path: &str) -> String {
     path.strip_prefix("a/from/")
         .map(|rest| format!("a/{rest}"))
+        .or_else(|| path.strip_prefix("a/to/").map(|rest| format!("a/{rest}")))
         .or_else(|| path.strip_prefix("b/to/").map(|rest| format!("b/{rest}")))
+        .or_else(|| path.strip_prefix("b/from/").map(|rest| format!("b/{rest}")))
         .or_else(|| path.strip_prefix("from/").map(str::to_string))
         .or_else(|| path.strip_prefix("to/").map(str::to_string))
         .unwrap_or_else(|| path.to_string())
+}
+
+fn normalize_no_index_optional_path(path: &str) -> Option<String> {
+    if path == "/dev/null" {
+        return None;
+    }
+
+    Some(normalize_no_index_path(path))
+}
+
+fn normalize_binary_diff_line(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("Binary files ")?;
+    let (left, right) = rest.split_once(" and ")?;
+    let right = right.strip_suffix(" differ")?;
+    Some(format!(
+        "Binary files {} and {} differ",
+        normalize_no_index_optional_path(left).unwrap_or_else(|| "/dev/null".to_string()),
+        normalize_no_index_optional_path(right).unwrap_or_else(|| "/dev/null".to_string())
+    ))
+}
+
+fn normalize_no_index_stat_path(path: &str) -> String {
+    path.replace("a/from/", "a/")
+        .replace("a/to/", "a/")
+        .replace("b/from/", "b/")
+        .replace("b/to/", "b/")
+        .replace("from/", "")
+        .replace("to/", "")
 }
 
 fn no_index_paths<'a>(
