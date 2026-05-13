@@ -13,6 +13,18 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 
+# Identity normalization — see start-ah-fs-snapshots-daemon.sh for context.
+# When invoked via `sudo`, restore the original user's `XDG_RUNTIME_DIR`
+# so the socket path the daemonctl binary computes matches what the
+# user-mode daemon actually uses.
+if [ "$(id -u)" = "0" ] && [ -n "${SUDO_UID:-}" ]; then
+  REAL_UID="$SUDO_UID"
+  : "${XDG_RUNTIME_DIR:=/run/user/$SUDO_UID}"
+  export XDG_RUNTIME_DIR
+else
+  REAL_UID="$(id -u)"
+fi
+
 # Compute the worktree-specific socket path.
 # IMPORTANT: We deliberately ignore AH_FS_SNAPSHOTS_DAEMON_SOCKET here because
 # that env var may point to the system-wide (systemd socket-activated) daemon.
@@ -25,7 +37,7 @@ else
   if [ "$OS_NAME" = "Darwin" ]; then
     RUNTIME_BASE="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/agent-harbor/run}"
   else
-    RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$REAL_UID}"
   fi
   SOCKET_PATH="$RUNTIME_BASE/agentfsd/ah-fs-snapshots-daemon"
 fi

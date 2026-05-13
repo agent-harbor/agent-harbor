@@ -16,6 +16,36 @@ set -euo pipefail
 
 OS_NAME="$(uname -s)"
 
+# ── Identity normalization ───────────────────────────────────────────────────
+# This script is designed to be invoked as the *user* — it escalates only
+# the daemon launch and a few specific operations via internal `sudo` calls.
+# When the entire script is itself invoked via `sudo` (e.g. by an automation
+# wrapper that has a NOPASSWD drop-in), `id -u` returns 0 and
+# `XDG_RUNTIME_DIR` is scrubbed, which would push the daemon's runtime
+# files under `/run/user/0/` instead of the original user's `/run/user/$UID/`.
+# That breaks any client (daemonctl, the bench, etc.) that resolves the
+# socket path from the user's identity.  Honor `SUDO_UID`/`SUDO_USER` to
+# restore the original user's view; internal `sudo` calls then become
+# no-ops since we're already root.
+if [ "$(id -u)" = "0" ] && [ -n "${SUDO_UID:-}" ]; then
+  REAL_UID="$SUDO_UID"
+  REAL_GID="${SUDO_GID:-$SUDO_UID}"
+  REAL_USER="${SUDO_USER:-root}"
+  : "${XDG_RUNTIME_DIR:=/run/user/$SUDO_UID}"
+  export XDG_RUNTIME_DIR
+  # `$HOME` was set by sudo to root's home; restore it from getent so
+  # the Darwin runtime-base computation and any user-relative paths
+  # continue to point at the original user's directories.
+  if real_home="$(getent passwd "$SUDO_UID" 2>/dev/null | cut -d: -f6)" &&
+    [ -n "$real_home" ]; then
+    export HOME="$real_home"
+  fi
+else
+  REAL_UID="$(id -u)"
+  REAL_GID="$(id -g)"
+  REAL_USER="$(id -un)"
+fi
+
 # ── Parse flags ──────────────────────────────────────────────────────────────
 BUILD_MODE="release"
 DO_BUILD=1
@@ -38,7 +68,7 @@ done
 if [ "$OS_NAME" = "Darwin" ]; then
   RUNTIME_BASE="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/agent-harbor/run}"
 else
-  RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$REAL_UID}"
 fi
 
 is_mount_point_mounted() {
@@ -200,7 +230,7 @@ ALLOWED_ZFS_ARGS+=(--allowed-zfs-dataset "$ZFS_POOL/test_dataset")
 # so no `sudo -b` is needed.  If a previous launch left the transient unit
 # in a failed/inactive state, reset+stop it so the new invocation can
 # claim the same unit name.
-UNIT_NAME="ah-fs-snapshots-daemon-$(id -u).service"
+UNIT_NAME="ah-fs-snapshots-daemon-$REAL_UID.service"
 if command -v systemd-run >/dev/null 2>&1; then
   sudo systemctl reset-failed "$UNIT_NAME" 2>/dev/null || true
   sudo systemctl stop "$UNIT_NAME" 2>/dev/null || true
@@ -218,6 +248,8 @@ if command -v systemd-run >/dev/null 2>&1; then
     --setenv=AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
     --setenv=AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
     --setenv=AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+    --setenv=AH_DEV_MODE="${AH_DEV_MODE:-}" \
+    --setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$REAL_UID}" \
     "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
     "${ALLOWED_ZFS_ARGS[@]}" \
     --allowed-btrfs-path "$CACHE_DIR/btrfs_mount"
@@ -331,8 +363,8 @@ if [ "$AUTOMOUNT" = "1" ]; then
     fi
 
     # Only chown the mount point itself, not contents.
-    echo "Ensuring $MOUNT_POINT is owned by $USER for test runs..."
-    sudo chown "$USER":"$(id -gn)" "$MOUNT_POINT" 2>/dev/null || true
+    echo "Ensuring $MOUNT_POINT is owned by $REAL_USER for test runs..."
+    sudo chown "$REAL_USER:$REAL_GID" "$MOUNT_POINT" 2>/dev/null || true
   else
     echo "Requesting AgentFS interpose mount via daemonctl..."
     MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" interpose mount --runtime-dir "$RUNTIME_INTERPOSE_DIR" --repo-root "${AGENTFS_REPO_ROOT:-$REPO_ROOT}")
@@ -341,7 +373,7 @@ if [ "$AUTOMOUNT" = "1" ]; then
       exit 1
     fi
     # Ensure runtime dir and socket are accessible to the invoking user for CLI/tests
-    sudo chown -R "$USER":"$(id -gn)" "$RUNTIME_INTERPOSE_DIR" || true
+    sudo chown -R "$REAL_USER:$REAL_GID" "$RUNTIME_INTERPOSE_DIR" || true
   fi
 fi
 

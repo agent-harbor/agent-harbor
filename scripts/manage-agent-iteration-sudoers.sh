@@ -55,6 +55,12 @@ fi
 DROP_IN="/etc/sudoers.d/ah-agent-iteration-$WORKSPACE_ID"
 USER_NAME="${SUDO_USER:-$USER}"
 
+# Sudoers \`Cmnd_Alias\` identifiers must be all-caps alphanumerics +
+# underscore, starting with a letter.  The workspace identifier
+# (e.g. \`main-9bb84e3e\`) has a hyphen and lowercase chars, so build
+# a sanitized variant for use as the alias name.
+WORKSPACE_ID_ALIAS="$(echo "$WORKSPACE_ID" | tr -c '[:alnum:]' '_' | tr '[:lower:]' '[:upper:]')"
+
 case "$ACTION" in
 enable)
   # Render the drop-in to a tempfile, validate via `visudo -c`, then
@@ -73,10 +79,27 @@ enable)
 # privileged commands (systemctl, systemd-run, mount, etc.); since
 # they're executed as root via this rule, those internal calls run
 # as root too and never re-prompt.
-$USER_NAME ALL=(root) NOPASSWD: $REPO_ROOT/scripts/start-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/stop-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh
+#
+# Cmnd_Alias is required for per-command \`Defaults!\` overrides —
+# sudoers won't accept raw paths there.  The alias name embeds the
+# workspace identifier so multiple worktrees can co-exist without
+# alias collisions.
+Cmnd_Alias AH_ITER_${WORKSPACE_ID_ALIAS} = $REPO_ROOT/scripts/start-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/stop-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh
+# Preserve AH_DEV_MODE through sudo so the daemon binds its socket
+# at the worktree-suffixed path (\`/run/user/<uid>/agentfsd/<id>/\`)
+# that the user's daemonctl resolves to.  Without this, the daemon
+# would bind at the un-suffixed system-wide path while the user's
+# tools query the worktree-suffixed one — a silent split-brain.
+Defaults!AH_ITER_${WORKSPACE_ID_ALIAS} env_keep += "AH_DEV_MODE"
+$USER_NAME ALL=(root) NOPASSWD: AH_ITER_${WORKSPACE_ID_ALIAS}
 EOF
 
-  if ! sudo visudo -cf "$TMP" >/dev/null; then
+  # \`visudo -cf <file>\` validates syntax without requiring root —
+  # the file is just a regular tempfile in our own \$TMPDIR.  Avoiding
+  # \`sudo visudo\` here keeps validation independent of the NOPASSWD
+  # rule we're trying to install (which would create a chicken-and-egg
+  # problem on first install or after a sudo timestamp timeout).
+  if ! visudo -cf "$TMP" >/dev/null; then
     echo "ERROR: generated sudoers fragment failed visudo validation. Contents:" >&2
     cat "$TMP" >&2
     exit 1
