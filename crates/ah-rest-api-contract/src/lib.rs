@@ -130,7 +130,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ListSnapshotsResponse,
             DeleteSnapshotResponse,
             SnapshotDiffQuery,
-            SnapshotDiffResponse
+            SnapshotDiffResponse,
+            // M8 — AgentFS task-management branches
+            ListAgentFsBranchesQuery,
+            CreateAgentFsBranchRequest,
+            AgentFsBranchReference,
+            AgentFsBranchInfo,
+            ListAgentFsBranchesResponse,
+            DeleteAgentFsBranchResponse,
+            AgentFsBranchDiffResponse
         ))
     )]
     struct ApiDoc;

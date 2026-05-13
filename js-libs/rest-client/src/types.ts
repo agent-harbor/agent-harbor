@@ -3400,3 +3400,67 @@ export interface SnapshotDiffResponse {
   linesAdded: number;
   linesRemoved: number;
 }
+
+// =============================================================================
+// AgentFS Branch Types
+// =============================================================================
+
+export interface ListAgentFsBranchesQuery {
+  workspacePath?: string;
+  sessionId?: string;
+}
+
+export interface CreateAgentFsBranchRequest {
+  fromSnapshot: string;
+  name?: string;
+  sessionId?: string;
+}
+
+export interface AgentFsBranchReference {
+  kind: 'branch';
+  id: string;
+}
+
+export interface AgentFsBranchInfo {
+  id: string;
+  name?: string;
+  workspacePath: string;
+  sessionId?: string;
+  baseSnapshot: SnapshotReference;
+  headSnapshot: SnapshotReference;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ListAgentFsBranchesResponse {
+  branches: AgentFsBranchInfo[];
+}
+
+export interface DeleteAgentFsBranchResponse {
+  id: string;
+  deleted: boolean;
+}
+
+export interface AgentFsBranchDiffResponse {
+  subject: AgentFsBranchReference;
+  from: SnapshotReference;
+  to: SnapshotReference;
+  diff: string;
+  stat: string;
+  filesChanged: number;
+  linesAdded: number;
+  linesRemoved: number;
+}
+
+export interface AgentFsBranchFileDocument {
+  blob: Blob;
+  status: number;
+  contentType?: string;
+  contentLength?: number;
+  contentRange?: string;
+  acceptRanges?: string;
+  branchId?: string;
+  snapshotId?: string;
+  path?: string;
+  headers: Headers;
+}

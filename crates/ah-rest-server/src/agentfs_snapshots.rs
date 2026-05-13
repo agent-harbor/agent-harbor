@@ -8,12 +8,14 @@ use crate::{
     error::{ServerError, ServerResult},
 };
 use agentfs_core::{
-    AgentFsSnapshotIdentifier, AgentFsSnapshotMetadata as CoreSnapshotMetadata, FsConfig, FsCore,
-    FsError, MaterializationMode, SnapshotId,
+    AgentFsSnapshotIdentifier, AgentFsSnapshotMetadata as CoreSnapshotMetadata, BranchId, FsConfig,
+    FsCore, FsError, MaterializationMode, SnapshotId,
     config::{BackstoreMode, OverlayConfig},
 };
 use ah_rest_api_contract::{
-    DeleteSnapshotResponse, ListSnapshotsQuery, ListSnapshotsResponse, SnapshotDiffResponse,
+    AgentFsBranchDiffResponse, AgentFsBranchInfo, AgentFsBranchReference,
+    DeleteAgentFsBranchResponse, DeleteSnapshotResponse, ListAgentFsBranchesQuery,
+    ListAgentFsBranchesResponse, ListSnapshotsQuery, ListSnapshotsResponse, SnapshotDiffResponse,
     SnapshotMetadata, SnapshotReference,
 };
 use chrono::{TimeZone, Utc};
@@ -22,7 +24,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     str::FromStr,
     sync::Mutex,
@@ -38,6 +40,24 @@ pub struct CreateAgentFsSnapshot {
     pub name: Option<String>,
 }
 
+/// Inputs needed to create a task-management AgentFS branch.
+#[derive(Debug, Clone)]
+pub struct CreateAgentFsBranch {
+    pub from_snapshot: String,
+    pub session_id: Option<String>,
+    pub name: Option<String>,
+}
+
+/// Persisted branch-head file bytes returned to the HTTP layer.
+#[derive(Debug, Clone)]
+pub struct AgentFsBranchFileContent {
+    pub path: String,
+    pub head_snapshot_id: String,
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub size_bytes: u64,
+}
+
 /// Production abstraction used by REST handlers.
 pub trait AgentFsSnapshotManager: Send + Sync {
     fn create_snapshot(&self, request: CreateAgentFsSnapshot) -> ServerResult<SnapshotMetadata>;
@@ -45,6 +65,15 @@ pub trait AgentFsSnapshotManager: Send + Sync {
     fn get_snapshot(&self, id: &str) -> ServerResult<SnapshotMetadata>;
     fn delete_snapshot(&self, id: &str) -> ServerResult<DeleteSnapshotResponse>;
     fn diff_snapshots(&self, id: &str, against: &str) -> ServerResult<SnapshotDiffResponse>;
+    fn create_branch(&self, request: CreateAgentFsBranch) -> ServerResult<AgentFsBranchInfo>;
+    fn list_branches(
+        &self,
+        query: &ListAgentFsBranchesQuery,
+    ) -> ServerResult<ListAgentFsBranchesResponse>;
+    fn get_branch(&self, id: &str) -> ServerResult<AgentFsBranchInfo>;
+    fn delete_branch(&self, id: &str) -> ServerResult<DeleteAgentFsBranchResponse>;
+    fn diff_branch(&self, id: &str) -> ServerResult<AgentFsBranchDiffResponse>;
+    fn read_branch_file(&self, id: &str, path: &str) -> ServerResult<AgentFsBranchFileContent>;
 }
 
 /// AgentFS-backed implementation for task-management snapshots.
@@ -58,6 +87,7 @@ struct SnapshotServiceState {
     workspaces: HashMap<PathBuf, WorkspaceGraph>,
     records: HashMap<String, SnapshotRecord>,
     content_index: HashMap<String, Vec<String>>,
+    branches: HashMap<String, BranchRecord>,
 }
 
 struct WorkspaceGraph {
@@ -78,6 +108,19 @@ struct SnapshotRecord {
     branch_id: Option<String>,
     name: Option<String>,
     created_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BranchRecord {
+    local_id: String,
+    workspace_key: PathBuf,
+    workspace_path: String,
+    session_id: Option<String>,
+    name: Option<String>,
+    base_snapshot_id: String,
+    head_snapshot_id: String,
+    created_at_unix_ms: u64,
+    updated_at_unix_ms: u64,
 }
 
 struct PersistedSnapshotHash {
@@ -249,6 +292,68 @@ impl AgentFsSnapshotService {
         }
     }
 
+    fn to_branch_reference(record: &BranchRecord) -> AgentFsBranchReference {
+        AgentFsBranchReference {
+            kind: "branch".to_string(),
+            id: record.local_id.clone(),
+        }
+    }
+
+    fn to_branch_contract(
+        state: &SnapshotServiceState,
+        record: &BranchRecord,
+    ) -> ServerResult<AgentFsBranchInfo> {
+        let base = state.records.get(&record.base_snapshot_id).ok_or_else(|| {
+            ServerError::NotFound(format!(
+                "branch '{}' base snapshot '{}' not found",
+                record.local_id, record.base_snapshot_id
+            ))
+        })?;
+        let head = state.records.get(&record.head_snapshot_id).ok_or_else(|| {
+            ServerError::NotFound(format!(
+                "branch '{}' head snapshot '{}' not found",
+                record.local_id, record.head_snapshot_id
+            ))
+        })?;
+
+        let created_at = Utc
+            .timestamp_millis_opt(record.created_at_unix_ms as i64)
+            .single()
+            .unwrap_or_else(Utc::now);
+        let updated_at = Utc
+            .timestamp_millis_opt(record.updated_at_unix_ms as i64)
+            .single()
+            .unwrap_or_else(Utc::now);
+
+        Ok(AgentFsBranchInfo {
+            id: record.local_id.clone(),
+            name: record.name.clone(),
+            workspace_path: record.workspace_path.clone(),
+            session_id: record.session_id.clone(),
+            base_snapshot: Self::to_reference(base),
+            head_snapshot: Self::to_reference(head),
+            created_at,
+            updated_at,
+        })
+    }
+
+    fn now_unix_ms() -> u64 {
+        Utc::now().timestamp_millis().max(0) as u64
+    }
+
+    fn next_branch_id(state: &SnapshotServiceState) -> ServerResult<String> {
+        for _ in 0..32 {
+            let id = BranchId::new().to_string();
+            if !state.branches.contains_key(&id) {
+                return Ok(id);
+            }
+        }
+
+        Err(ServerError::Internal(
+            "failed to allocate unique AgentFS branch id".to_string(),
+        ))
+    }
+
     fn canonical_workspace_path(workspace_path: &str) -> ServerResult<PathBuf> {
         let path = PathBuf::from(workspace_path);
         if !path.is_absolute() {
@@ -275,6 +380,10 @@ impl AgentFsSnapshotService {
         self.storage_root.join("records").join(format!("{local_id}.json"))
     }
 
+    fn branch_path(&self, local_id: &str) -> PathBuf {
+        self.storage_root.join("branches").join(format!("{local_id}.json"))
+    }
+
     fn content_path(&self, local_id: &str) -> PathBuf {
         self.storage_root.join("contents").join(local_id)
     }
@@ -289,6 +398,42 @@ impl AgentFsSnapshotService {
         fs::write(self.record_path(&record.local_id), bytes).map_err(|err| {
             ServerError::Internal(format!("failed to persist snapshot record: {err}"))
         })
+    }
+
+    fn persist_branch_record(&self, record: &BranchRecord) -> ServerResult<()> {
+        fs::create_dir_all(self.storage_root.join("branches")).map_err(|err| {
+            ServerError::Internal(format!("failed to create branch record directory: {err}"))
+        })?;
+        let bytes = serde_json::to_vec_pretty(record).map_err(|err| {
+            ServerError::Internal(format!("failed to encode branch record: {err}"))
+        })?;
+        fs::write(self.branch_path(&record.local_id), bytes)
+            .map_err(|err| ServerError::Internal(format!("failed to persist branch record: {err}")))
+    }
+
+    fn advance_branch_head_locked(
+        &self,
+        state: &mut SnapshotServiceState,
+        snapshot: &SnapshotRecord,
+    ) -> ServerResult<()> {
+        let Some(branch_id) = snapshot.branch_id.as_deref() else {
+            return Ok(());
+        };
+        let Some(branch) = state.branches.get_mut(branch_id) else {
+            return Ok(());
+        };
+
+        if branch.workspace_key != snapshot.workspace_key {
+            return Err(ServerError::BadRequest(format!(
+                "snapshot workspace '{}' does not match branch '{}' workspace '{}'",
+                snapshot.workspace_path, branch.local_id, branch.workspace_path
+            )));
+        }
+
+        branch.head_snapshot_id = snapshot.local_id.clone();
+        branch.updated_at_unix_ms = snapshot.created_at_unix_ms;
+        let persisted = branch.clone();
+        self.persist_branch_record(&persisted)
     }
 
     fn persist_snapshot_content(
@@ -370,6 +515,9 @@ impl SnapshotServiceState {
                 "failed to create snapshot content directory: {err}"
             ))
         })?;
+        fs::create_dir_all(storage_root.join("branches")).map_err(|err| {
+            ServerError::Internal(format!("failed to create branch record directory: {err}"))
+        })?;
 
         let mut state = Self::default();
         for entry in fs::read_dir(storage_root.join("records")).map_err(|err| {
@@ -397,6 +545,29 @@ impl SnapshotServiceState {
                 .or_default()
                 .push(record.local_id.clone());
             state.records.insert(record.local_id.clone(), record);
+        }
+
+        for entry in fs::read_dir(storage_root.join("branches")).map_err(|err| {
+            ServerError::Internal(format!("failed to read branch record directory: {err}"))
+        })? {
+            let entry = entry.map_err(|err| {
+                ServerError::Internal(format!("failed to read branch record entry: {err}"))
+            })?;
+            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+
+            let record = load_branch_record(&entry.path())?;
+            if !state.records.contains_key(&record.base_snapshot_id)
+                || !state.records.contains_key(&record.head_snapshot_id)
+            {
+                tracing::warn!(
+                    branch_id = %record.local_id,
+                    "skipping persisted branch record with missing base/head snapshot"
+                );
+                continue;
+            }
+            state.branches.insert(record.local_id.clone(), record);
         }
 
         Ok(state)
@@ -479,6 +650,14 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             .or_default()
             .push(record.local_id.clone());
         state.records.insert(record.local_id.clone(), record);
+        let stored = state
+            .records
+            .get(&contract.id)
+            .ok_or_else(|| {
+                ServerError::Internal("snapshot record missing after insert".to_string())
+            })?
+            .clone();
+        self.advance_branch_head_locked(&mut state, &stored)?;
 
         Ok(contract)
     }
@@ -612,6 +791,176 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             files_changed,
             lines_added,
             lines_removed,
+        })
+    }
+
+    fn create_branch(&self, request: CreateAgentFsBranch) -> ServerResult<AgentFsBranchInfo> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let base_id = Self::resolve_local_id_locked(&state, &request.from_snapshot)?;
+        let base_record = Self::refresh_record_locked(&self.storage_root, &mut state, &base_id)?;
+        self.persist_record(&base_record)?;
+        let branch_id = Self::next_branch_id(&state)?;
+        let now = Self::now_unix_ms();
+        let record = BranchRecord {
+            local_id: branch_id,
+            workspace_key: base_record.workspace_key.clone(),
+            workspace_path: base_record.workspace_path.clone(),
+            session_id: request.session_id.or(base_record.session_id.clone()),
+            name: request.name,
+            base_snapshot_id: base_record.local_id.clone(),
+            head_snapshot_id: base_record.local_id,
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+        };
+
+        let contract = Self::to_branch_contract(&state, &record)?;
+        self.persist_branch_record(&record)?;
+        state.branches.insert(record.local_id.clone(), record);
+        Ok(contract)
+    }
+
+    fn list_branches(
+        &self,
+        query: &ListAgentFsBranchesQuery,
+    ) -> ServerResult<ListAgentFsBranchesResponse> {
+        let workspace_filter = query
+            .workspace_path
+            .as_deref()
+            .map(Self::canonical_workspace_path)
+            .transpose()?;
+
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let mut branches = state
+            .branches
+            .values()
+            .filter(|record| {
+                workspace_filter
+                    .as_ref()
+                    .is_none_or(|workspace| &record.workspace_key == workspace)
+            })
+            .filter(|record| {
+                query
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|session_id| record.session_id.as_ref() == Some(session_id))
+            })
+            .map(|record| Self::to_branch_contract(&state, record))
+            .collect::<ServerResult<Vec<_>>>()?;
+        branches.sort_by_key(|branch| branch.created_at);
+
+        Ok(ListAgentFsBranchesResponse { branches })
+    }
+
+    fn get_branch(&self, id: &str) -> ServerResult<AgentFsBranchInfo> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let record = state
+            .branches
+            .get(id)
+            .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?;
+        Self::to_branch_contract(&state, record)
+    }
+
+    fn delete_branch(&self, id: &str) -> ServerResult<DeleteAgentFsBranchResponse> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let record = state
+            .branches
+            .remove(id)
+            .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?;
+        remove_file_if_exists(self.branch_path(&record.local_id))?;
+        Ok(DeleteAgentFsBranchResponse {
+            id: record.local_id,
+            deleted: true,
+        })
+    }
+
+    fn diff_branch(&self, id: &str) -> ServerResult<AgentFsBranchDiffResponse> {
+        let branch = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            state
+                .branches
+                .get(id)
+                .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?
+                .clone()
+        };
+        let diff = self.diff_snapshots(&branch.head_snapshot_id, &branch.base_snapshot_id)?;
+
+        Ok(AgentFsBranchDiffResponse {
+            subject: Self::to_branch_reference(&branch),
+            from: diff.from,
+            to: diff.to,
+            diff: diff.diff,
+            stat: diff.stat,
+            files_changed: diff.files_changed,
+            lines_added: diff.lines_added,
+            lines_removed: diff.lines_removed,
+        })
+    }
+
+    fn read_branch_file(&self, id: &str, path: &str) -> ServerResult<AgentFsBranchFileContent> {
+        let relative_path = safe_branch_file_relative_path(path)?;
+        let branch = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            state
+                .branches
+                .get(id)
+                .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?
+                .clone()
+        };
+        let root = self.content_path(&branch.head_snapshot_id);
+        ensure_snapshot_content_exists(&root, &branch.head_snapshot_id)?;
+        let file_path = root.join(&relative_path);
+        let metadata = fs::symlink_metadata(&file_path).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                ServerError::NotFound(format!(
+                    "branch '{}' file '{}' not found",
+                    id,
+                    relative_path.display()
+                ))
+            } else {
+                ServerError::Internal(format!(
+                    "failed to inspect branch file '{}': {err}",
+                    file_path.display()
+                ))
+            }
+        })?;
+        if !metadata.is_file() {
+            return Err(ServerError::BadRequest(format!(
+                "branch file '{}' is not a regular file",
+                relative_path.display()
+            )));
+        }
+        let bytes = fs::read(&file_path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to read branch file '{}': {err}",
+                file_path.display()
+            ))
+        })?;
+        let content_type = branch_file_content_type(&relative_path, &bytes);
+
+        Ok(AgentFsBranchFileContent {
+            path: relative_path.to_string_lossy().replace('\\', "/"),
+            head_snapshot_id: branch.head_snapshot_id,
+            size_bytes: metadata.len(),
+            bytes,
+            content_type,
         })
     }
 }
@@ -910,6 +1259,68 @@ fn load_snapshot_record(path: &Path) -> ServerResult<SnapshotRecord> {
             path.display()
         ))
     })
+}
+
+fn load_branch_record(path: &Path) -> ServerResult<BranchRecord> {
+    let bytes = fs::read(path).map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to read branch record '{}': {err}",
+            path.display()
+        ))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to decode branch record '{}': {err}",
+            path.display()
+        ))
+    })
+}
+
+fn safe_branch_file_relative_path(path: &str) -> ServerResult<PathBuf> {
+    if path.is_empty() {
+        return Err(ServerError::BadRequest(
+            "branch file path must not be empty".to_string(),
+        ));
+    }
+    if path.starts_with('/') || path.contains('\\') {
+        return Err(ServerError::BadRequest(format!(
+            "branch file path '{}' must be a relative POSIX path",
+            path
+        )));
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ServerError::BadRequest(format!(
+                    "branch file path '{}' must not traverse outside the branch snapshot",
+                    path
+                )));
+            }
+        }
+    }
+
+    if normalized.as_os_str().is_empty() {
+        return Err(ServerError::BadRequest(
+            "branch file path must name a file".to_string(),
+        ));
+    }
+
+    Ok(normalized)
+}
+
+fn branch_file_content_type(path: &Path, bytes: &[u8]) -> String {
+    if std::str::from_utf8(bytes).is_ok() {
+        return "text/plain; charset=utf-8".to_string();
+    }
+
+    mime_guess::from_path(path)
+        .first_raw()
+        .unwrap_or("application/octet-stream")
+        .to_string()
 }
 
 fn sqlite_database_path(database_path: &str) -> Option<PathBuf> {

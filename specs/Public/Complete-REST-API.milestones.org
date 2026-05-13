@@ -397,26 +397,28 @@ server.
 
 ** M8: AgentFS branches REST surface for task management
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M7
    :END:
 
 *** Deliverables
-- [ ] Add branch list, get, create, delete, diff, and file-read endpoints
+- [X] Add branch list, get, create, delete, diff, and file-read endpoints
   under =/api/v1/branches=.
-- [ ] Own =GET /api/v1/branches/{id}/files/{path}= for local branch file
+- [X] Own =GET /api/v1/branches/{id}/files/{path}= for local branch file
   preview; Editor-Support consumes this endpoint rather than reimplementing it.
-- [ ] Use AgentFS-specific contract names such as =AgentFsBranchInfo= to avoid
+- [X] Use AgentFS-specific contract names such as =AgentFsBranchInfo= to avoid
   colliding with repository branch types already named =BranchInfo=.
-- [ ] Enforce path traversal protection and =Range= support for file reads.
+- [X] Enforce path traversal protection and =Range= support for file reads.
 
 *** Verification
 - test_name: test_agentfs_branch_file_read_path_safety
+  file: crates/ah-rest-server/tests/complete_rest_m8_branches.rs
   description: Branch file reads reject traversal and absolute paths while serving text, binary, and ranged content correctly.
-  status: pending
+  status: passing
 - test_name: e2e_complete_rest_m8_branch_divergence
-  description: Forked branches end with different head snapshots; branch diff and GET /branches/{id}/files/{path} serve content from the selected branch head, not the live workspace or another branch.
-  status: pending
+  file: crates/ah-rest-server/tests/complete_rest_m8_branches.rs
+  description: Forked branches end with different head snapshots; branch diff and GET /branches/{id}/files/{path} serve content from the selected branch head, not the live workspace or another branch, and branch metadata survives server restart.
+  status: passing
 
 *** Implementation Details
 Coordinate with Editor-Support M3/M22 before implementation. The editor plan

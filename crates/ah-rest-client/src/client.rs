@@ -6,7 +6,10 @@
 use ah_rest_api_contract::*;
 use reqwest::{
     Client as HttpClient, Method, Response, StatusCode,
-    header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap},
+    header::{
+        ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap,
+        RANGE,
+    },
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
@@ -30,6 +33,20 @@ pub struct ConversationExportDocument {
     pub filename: Option<String>,
     pub session_id: Option<String>,
     pub format: Option<String>,
+}
+
+/// Raw branch-head file bytes returned by `GET /api/v1/branches/{id}/files/{path}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentFsBranchFileDocument {
+    pub bytes: Vec<u8>,
+    pub status: StatusCode,
+    pub content_type: Option<String>,
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+    pub accept_ranges: Option<String>,
+    pub branch_id: Option<String>,
+    pub snapshot_id: Option<String>,
+    pub path: Option<String>,
 }
 
 /// REST API client for agent-harbor service
@@ -163,6 +180,112 @@ impl RestClient {
         let mut url = self.base_url.join(&format!("/api/v1/snapshots/{}/diff", id))?;
         url.query_pairs_mut().append_pair("against", against);
         self.get(url.as_ref()).await
+    }
+
+    /// List task-management AgentFS branches.
+    pub async fn list_agentfs_branches(
+        &self,
+        query: Option<&ListAgentFsBranchesQuery>,
+    ) -> RestClientResult<ListAgentFsBranchesResponse> {
+        let mut url = self.base_url.join("/api/v1/branches")?;
+
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+
+        self.get(url.as_ref()).await
+    }
+
+    /// Create a task-management AgentFS branch from a snapshot.
+    pub async fn create_agentfs_branch(
+        &self,
+        request: &CreateAgentFsBranchRequest,
+    ) -> RestClientResult<AgentFsBranchInfo> {
+        self.post("/api/v1/branches", request).await
+    }
+
+    /// Fetch task-management AgentFS branch metadata.
+    pub async fn get_agentfs_branch(&self, id: &str) -> RestClientResult<AgentFsBranchInfo> {
+        let url = format!("/api/v1/branches/{}", id);
+        self.get(&url).await
+    }
+
+    /// Delete task-management AgentFS branch metadata.
+    pub async fn delete_agentfs_branch(
+        &self,
+        id: &str,
+    ) -> RestClientResult<DeleteAgentFsBranchResponse> {
+        let url = format!("/api/v1/branches/{}", id);
+        self.delete(&url).await
+    }
+
+    /// Diff a task-management AgentFS branch from its base snapshot to its head snapshot.
+    pub async fn diff_agentfs_branch(
+        &self,
+        id: &str,
+    ) -> RestClientResult<AgentFsBranchDiffResponse> {
+        let url = format!("/api/v1/branches/{}/diff", id);
+        self.get(&url).await
+    }
+
+    /// Read bytes from the selected AgentFS branch head snapshot.
+    pub async fn read_agentfs_branch_file(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> RestClientResult<AgentFsBranchFileDocument> {
+        self.read_agentfs_branch_file_with_range(id, path, None).await
+    }
+
+    /// Read bytes from the selected AgentFS branch head snapshot with an optional Range header.
+    pub async fn read_agentfs_branch_file_with_range(
+        &self,
+        id: &str,
+        path: &str,
+        range: Option<&str>,
+    ) -> RestClientResult<AgentFsBranchFileDocument> {
+        let encoded_path = encode_branch_file_path(path);
+        let url = self
+            .base_url
+            .join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?
+            .to_string();
+        let mut request = self.http_client.get(&url);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+        if !(status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) {
+            let text = response.text().await?;
+            return match serde_json::from_str::<ProblemDetails>(&text) {
+                Ok(problem) => Err(RestClientError::ServerError {
+                    status,
+                    details: Box::new(problem),
+                }),
+                Err(_) => Err(RestClientError::UnexpectedResponse(text)),
+            };
+        }
+
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await?.to_vec();
+        Ok(AgentFsBranchFileDocument {
+            bytes,
+            status,
+            content_type: header_to_string(&headers, CONTENT_TYPE.as_str()),
+            content_length: header_to_string(&headers, CONTENT_LENGTH.as_str())
+                .and_then(|value| value.parse().ok()),
+            content_range: header_to_string(&headers, CONTENT_RANGE.as_str()),
+            accept_ranges: header_to_string(&headers, ACCEPT_RANGES.as_str()),
+            branch_id: header_to_string(&headers, "X-AH-Branch-Id"),
+            snapshot_id: header_to_string(&headers, "X-AH-Snapshot-Id"),
+            path: header_to_string(&headers, "X-AH-File-Path"),
+        })
     }
 
     /// List sessions with optional filtering
@@ -766,6 +889,19 @@ fn sanitize_filename_component(value: &str) -> String {
     }
 }
 
+fn encode_branch_file_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                encoded.push(*byte as char)
+            }
+            other => encoded.push_str(&format!("%{other:02X}")),
+        }
+    }
+    encoded
+}
+
 fn count_length_prefixed_frames(buf: &[u8]) -> Option<usize> {
     let mut i = 0usize;
     let mut count = 0usize;
@@ -791,10 +927,13 @@ mod tests {
     use axum::{
         Json, Router,
         body::Bytes,
-        extract::State,
-        http::{HeaderMap, StatusCode as AxumStatusCode, header::CONTENT_TYPE},
+        extract::{Path as AxumPath, State},
+        http::{
+            HeaderMap, HeaderValue, StatusCode as AxumStatusCode,
+            header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
+        },
         response::IntoResponse,
-        routing::post,
+        routing::{get, post},
     };
     use std::sync::{Arc, Mutex};
 
@@ -837,6 +976,15 @@ mod tests {
     }
 
     type CapturedRequests = Arc<Mutex<Vec<CapturedAppendRequest>>>;
+
+    #[derive(Clone, Debug)]
+    struct CapturedBranchFileRequest {
+        branch_id: String,
+        path: String,
+        range: Option<String>,
+    }
+
+    type CapturedBranchFileRequests = Arc<Mutex<Vec<CapturedBranchFileRequest>>>;
 
     async fn capture_append(
         State(captured): State<CapturedRequests>,
@@ -937,6 +1085,55 @@ mod tests {
         .into_response()
     }
 
+    async fn capture_branch_file(
+        State(captured): State<CapturedBranchFileRequests>,
+        AxumPath((branch_id, path)): AxumPath<(String, String)>,
+        headers: HeaderMap,
+    ) -> axum::response::Response {
+        let range = headers.get(RANGE).and_then(|value| value.to_str().ok()).map(ToOwned::to_owned);
+        captured
+            .lock()
+            .expect("capture branch file lock")
+            .push(CapturedBranchFileRequest {
+                branch_id,
+                path,
+                range: range.clone(),
+            });
+
+        if range.as_deref() == Some("bytes=99-100") {
+            let mut response =
+                (AxumStatusCode::RANGE_NOT_SATISFIABLE, Bytes::new()).into_response();
+            response.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            response
+                .headers_mut()
+                .insert(CONTENT_RANGE, HeaderValue::from_static("bytes */6"));
+            return response;
+        }
+
+        let mut response =
+            (AxumStatusCode::PARTIAL_CONTENT, Bytes::from_static(b"234")).into_response();
+        response.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        response.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from_static("3"));
+        response
+            .headers_mut()
+            .insert(CONTENT_RANGE, HeaderValue::from_static("bytes 2-4/6"));
+        response
+            .headers_mut()
+            .insert("X-AH-Branch-Id", HeaderValue::from_static("branch-client"));
+        response.headers_mut().insert(
+            "X-AH-Snapshot-Id",
+            HeaderValue::from_static("snapshot-client"),
+        );
+        response.headers_mut().insert(
+            "X-AH-File-Path",
+            HeaderValue::from_static("dir/with space.txt"),
+        );
+        response
+    }
+
     async fn spawn_capture_server(fallback_once: bool) -> (String, CapturedRequests) {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let app = if fallback_once {
@@ -973,6 +1170,20 @@ mod tests {
         let addr = listener.local_addr().expect("capture server addr");
         tokio::spawn(async move {
             axum::serve(listener, app).await.expect("capture server");
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    async fn spawn_branch_file_server() -> (String, CapturedBranchFileRequests) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/api/v1/branches/:id/files/*path", get(capture_branch_file))
+            .with_state(captured.clone());
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind branch server");
+        let addr = listener.local_addr().expect("branch server addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("branch server");
         });
         (format!("http://{addr}"), captured)
     }
@@ -1063,5 +1274,49 @@ mod tests {
             serde_json::from_slice(&guard[0].body).expect("legacy JSON body");
         assert_eq!(legacy_body.frames, frames);
         assert_eq!(legacy_body.last_event_seq, 7);
+    }
+
+    #[tokio::test]
+    async fn branch_file_read_encodes_path_sends_range_and_preserves_416() {
+        let (base_url, captured) = spawn_branch_file_server().await;
+        let client = RestClient::from_url(&base_url, AuthConfig::default()).unwrap();
+
+        let document = client
+            .read_agentfs_branch_file_with_range(
+                "branch-client",
+                "dir/with space.txt",
+                Some("bytes=2-4"),
+            )
+            .await
+            .expect("read branch file");
+        assert_eq!(document.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(document.bytes, b"234");
+        assert_eq!(document.accept_ranges.as_deref(), Some("bytes"));
+        assert_eq!(document.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(document.content_length, Some(3));
+        assert_eq!(document.content_range.as_deref(), Some("bytes 2-4/6"));
+        assert_eq!(document.branch_id.as_deref(), Some("branch-client"));
+        assert_eq!(document.snapshot_id.as_deref(), Some("snapshot-client"));
+        assert_eq!(document.path.as_deref(), Some("dir/with space.txt"));
+
+        let unsatisfiable = client
+            .read_agentfs_branch_file_with_range(
+                "branch-client",
+                "dir/with space.txt",
+                Some("bytes=99-100"),
+            )
+            .await
+            .expect("read unsatisfiable range");
+        assert_eq!(unsatisfiable.status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(unsatisfiable.bytes, b"");
+        assert_eq!(unsatisfiable.accept_ranges.as_deref(), Some("bytes"));
+        assert_eq!(unsatisfiable.content_range.as_deref(), Some("bytes */6"));
+
+        let captured = captured.lock().expect("captured branch file requests");
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].branch_id, "branch-client");
+        assert_eq!(captured[0].path, "dir/with space.txt");
+        assert_eq!(captured[0].range.as_deref(), Some("bytes=2-4"));
+        assert_eq!(captured[1].range.as_deref(), Some("bytes=99-100"));
     }
 }

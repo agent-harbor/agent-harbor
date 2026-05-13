@@ -36,6 +36,9 @@ import type {
   AdminExecutorFleetItem,
   AgentType,
   AppendContextFileRequest,
+  AgentFsBranchDiffResponse,
+  AgentFsBranchFileDocument,
+  AgentFsBranchInfo,
   AuthMessageResponse,
   BillingPeriodSummary,
   ChangeRoleRequest,
@@ -44,11 +47,13 @@ import type {
   CheckoutSessionResponse,
   ConversationExportResponse,
   CreateSnapshotRequest,
+  CreateAgentFsBranchRequest,
   CreateOrgRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
   DeleteOrgConfirmation,
   DeleteSnapshotResponse,
+  DeleteAgentFsBranchResponse,
   CreateTaskResponse,
   DraftCreate,
   DraftTask,
@@ -65,6 +70,8 @@ import type {
   InviteMembersRequest,
   ListContextFilesResponse,
   ListSnapshotsQuery,
+  ListAgentFsBranchesQuery,
+  ListAgentFsBranchesResponse,
   ListSnapshotsResponse,
   LogsResponse,
   MachineClass,
@@ -177,6 +184,21 @@ function filenameFromContentDisposition(value: string | undefined): string | und
     ?.slice('filename='.length)
     .replace(/^"|"$/g, '');
   return filename && filename.length > 0 ? filename : undefined;
+}
+
+function parseOptionalInteger(value: string | null): number | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function encodeBranchFilePath(path: string): string {
+  return path
+    .split('/')
+    .map(segment => encodeURIComponent(segment))
+    .join('/');
 }
 
 // =============================================================================
@@ -1767,6 +1789,99 @@ export class ApiClient {
   async diffSnapshots(id: string, against: string): Promise<SnapshotDiffResponse> {
     const params = new URLSearchParams({ against });
     return this.request(`/snapshots/${encodeURIComponent(id)}/diff?${params.toString()}`);
+  }
+
+  /**
+   * Lists task-management AgentFS branches.
+   */
+  async listAgentFsBranches(
+    query?: ListAgentFsBranchesQuery,
+  ): Promise<ListAgentFsBranchesResponse> {
+    const params = new URLSearchParams();
+    if (query?.workspacePath) {
+      params.set('workspacePath', query.workspacePath);
+    }
+    if (query?.sessionId) {
+      params.set('sessionId', query.sessionId);
+    }
+
+    const suffix = params.toString();
+    return this.request(`/branches${suffix ? `?${suffix}` : ''}`);
+  }
+
+  /**
+   * Creates a task-management AgentFS branch from a snapshot.
+   */
+  async createAgentFsBranch(request: CreateAgentFsBranchRequest): Promise<AgentFsBranchInfo> {
+    return this.request('/branches', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Gets task-management AgentFS branch metadata.
+   */
+  async getAgentFsBranch(id: string): Promise<AgentFsBranchInfo> {
+    return this.request(`/branches/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Deletes task-management AgentFS branch metadata.
+   */
+  async deleteAgentFsBranch(id: string): Promise<DeleteAgentFsBranchResponse> {
+    return this.request(`/branches/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Diffs a task-management AgentFS branch from base snapshot to head snapshot.
+   */
+  async diffAgentFsBranch(id: string): Promise<AgentFsBranchDiffResponse> {
+    return this.request(`/branches/${encodeURIComponent(id)}/diff`);
+  }
+
+  /**
+   * Reads bytes from a task-management AgentFS branch head snapshot.
+   */
+  async readAgentFsBranchFile(
+    id: string,
+    path: string,
+    range?: string,
+  ): Promise<AgentFsBranchFileDocument> {
+    const headers: Record<string, string> = { ...this.headers };
+    if (range) {
+      headers['Range'] = range;
+    }
+    const response = await this.fetchFn(
+      `${this.baseUrl}/branches/${encodeURIComponent(id)}/files/${encodeBranchFilePath(path)}`,
+      { headers },
+    );
+    if (!response.ok && response.status !== 416) {
+      throw await ApiClientError.fromResponse(response);
+    }
+
+    const document: AgentFsBranchFileDocument = {
+      blob: await response.blob(),
+      status: response.status,
+      headers: response.headers,
+    };
+    const contentType = response.headers.get('content-type');
+    if (contentType) document.contentType = contentType;
+    const contentLength = parseOptionalInteger(response.headers.get('content-length'));
+    if (contentLength !== undefined) document.contentLength = contentLength;
+    const contentRange = response.headers.get('content-range');
+    if (contentRange) document.contentRange = contentRange;
+    const acceptRanges = response.headers.get('accept-ranges');
+    if (acceptRanges) document.acceptRanges = acceptRanges;
+    const branchId = response.headers.get('x-ah-branch-id');
+    if (branchId) document.branchId = branchId;
+    const snapshotId = response.headers.get('x-ah-snapshot-id');
+    if (snapshotId) document.snapshotId = snapshotId;
+    const filePath = response.headers.get('x-ah-file-path');
+    if (filePath) document.path = filePath;
+    return document;
   }
 
   /**

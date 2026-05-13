@@ -4038,6 +4038,111 @@ pub struct SnapshotDiffResponse {
 }
 
 // =============================================================================
+// AgentFS Branch API Types
+// =============================================================================
+
+/// Query parameters for `GET /api/v1/branches`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ListAgentFsBranchesQuery {
+    /// Optional workspace path filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    /// Optional session ID filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// Request body for `POST /api/v1/branches`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAgentFsBranchRequest {
+    /// Snapshot ID or `ah1s:` content identifier to fork from.
+    pub from_snapshot: String,
+    /// Optional human-readable branch name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional session association. Defaults to the source snapshot session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// AgentFS branch reference used in branch-derived responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsBranchReference {
+    /// Reference kind. Always `branch`.
+    pub kind: String,
+    /// Local AgentFS branch ID.
+    pub id: String,
+}
+
+/// Metadata for a task-management AgentFS branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsBranchInfo {
+    /// Local AgentFS branch ID.
+    pub id: String,
+    /// Optional human-readable branch name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Workspace path captured by this branch's snapshots.
+    pub workspace_path: String,
+    /// Optional session associated with this branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Snapshot the branch was forked from.
+    pub base_snapshot: SnapshotReference,
+    /// Current branch head snapshot.
+    pub head_snapshot: SnapshotReference,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last time the head snapshot changed.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Response for `GET /api/v1/branches`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ListAgentFsBranchesResponse {
+    pub branches: Vec<AgentFsBranchInfo>,
+}
+
+/// Response for `DELETE /api/v1/branches/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAgentFsBranchResponse {
+    pub id: String,
+    pub deleted: bool,
+}
+
+/// Response for `GET /api/v1/branches/{id}/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsBranchDiffResponse {
+    /// Branch whose base/head snapshots were diffed.
+    pub subject: AgentFsBranchReference,
+    /// Branch base snapshot.
+    pub from: SnapshotReference,
+    /// Branch head snapshot.
+    pub to: SnapshotReference,
+    /// Full unified diff.
+    pub diff: String,
+    /// Short stat summary.
+    pub stat: String,
+    pub files_changed: usize,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+}
+
+// =============================================================================
 // Research Threads API Types
 // =============================================================================
 

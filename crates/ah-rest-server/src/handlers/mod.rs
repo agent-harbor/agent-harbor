@@ -3,6 +3,7 @@
 
 //! Request handlers
 
+pub mod branches;
 pub mod capabilities;
 pub mod context_files;
 pub mod delta;

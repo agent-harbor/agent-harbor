@@ -231,6 +231,16 @@ impl Server {
                 "/snapshots/:id",
                 delete(handlers::snapshots::delete_snapshot),
             )
+            // AgentFS task-management branches
+            .route("/branches", get(handlers::branches::list_branches))
+            .route("/branches", post(handlers::branches::create_branch))
+            .route("/branches/:id/diff", get(handlers::branches::diff_branch))
+            .route(
+                "/branches/:id/files/*path",
+                get(handlers::branches::read_branch_file),
+            )
+            .route("/branches/:id", get(handlers::branches::get_branch))
+            .route("/branches/:id", delete(handlers::branches::delete_branch))
             // Milestone progress (M13)
             .route(
                 "/tasks/:id/milestones",
