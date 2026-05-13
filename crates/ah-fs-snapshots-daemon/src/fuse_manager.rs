@@ -987,11 +987,24 @@ async fn spawn_agentfs_host(
             );
 
             // The unsafe block is required by CommandExt but the operations are
-            // limited to setting the uid/gid of the child process.
+            // limited to setting the uid/gid of the child process plus
+            // preserving CAP_SYS_ADMIN through setuid + execve via the
+            // ambient-capability mechanism.  CAP_SYS_ADMIN is required for the
+            // FUSE host to issue `FUSE_DEV_IOC_BACKING_OPEN`, the ioctl that
+            // attaches a backing-file fd to a FUSE handle for the
+            // FUSE_PASSTHROUGH fast path; without it every backing-open
+            // returns EPERM and passthrough self-disables on first use.
             unsafe {
                 let uid = request.uid;
                 let gid = request.gid;
                 cmd.pre_exec(move || {
+                    // PR_SET_KEEPCAPS keeps the permitted-cap set across setuid;
+                    // without it, switching uid→non-zero drops every permitted
+                    // capability, leaving us with nothing to re-raise.
+                    if libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+
                     // Initialize supplementary groups from the system user database.
                     if let Some(ref name) = username {
                         let result = libc::initgroups(name.as_ptr(), gid as libc::gid_t);
@@ -1012,6 +1025,70 @@ async fn spawn_agentfs_host(
                         return Err(std::io::Error::last_os_error());
                     }
                     if libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+
+                    // Post-setuid: permitted set still holds every cap (thanks to
+                    // PR_SET_KEEPCAPS) but effective is empty.  Pin down a
+                    // *least-privilege* effective+permitted+inheritable set
+                    // containing only CAP_SYS_ADMIN, then raise it to the
+                    // ambient set so it survives `execve`.  After exec the FUSE
+                    // host process retains exactly CAP_SYS_ADMIN — enough for
+                    // the passthrough ioctl, nothing more.
+                    //
+                    // Capability layout (Linux v3): 64 bits split across two
+                    // u32 "datas".  CAP_SYS_ADMIN = 21 fits in the low word.
+                    const CAP_SYS_ADMIN: u32 = 21;
+                    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+                    #[repr(C)]
+                    struct CapUserHeader {
+                        version: u32,
+                        pid: i32,
+                    }
+                    #[repr(C)]
+                    struct CapUserData {
+                        effective: u32,
+                        permitted: u32,
+                        inheritable: u32,
+                    }
+                    let header = CapUserHeader {
+                        version: LINUX_CAPABILITY_VERSION_3,
+                        pid: 0, // self
+                    };
+                    let bit = 1u32 << CAP_SYS_ADMIN;
+                    let data = [
+                        CapUserData {
+                            effective: bit,
+                            permitted: bit,
+                            inheritable: bit,
+                        },
+                        CapUserData {
+                            effective: 0,
+                            permitted: 0,
+                            inheritable: 0,
+                        },
+                    ];
+                    if libc::syscall(
+                        libc::SYS_capset,
+                        &header as *const CapUserHeader,
+                        data.as_ptr(),
+                    ) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // PR_CAP_AMBIENT_RAISE requires the cap to be in BOTH the
+                    // permitted and inheritable sets, which the capset above
+                    // arranged.  After exec the new process gets CAP_SYS_ADMIN
+                    // in its effective set via the ambient → permitted →
+                    // effective rule for binaries without file capabilities.
+                    if libc::prctl(
+                        libc::PR_CAP_AMBIENT,
+                        libc::PR_CAP_AMBIENT_RAISE,
+                        CAP_SYS_ADMIN as libc::c_ulong,
+                        0,
+                        0,
+                    ) != 0
+                    {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())
