@@ -12,10 +12,11 @@
 //! for each phase of the loop (implementation, coordinator, reviewer, supervisor).
 
 use crate::ServerResult;
-use crate::agentfs_snapshots::CreateAgentFsBranch;
+use crate::agentfs_snapshots::{CreateAgentFsBranch, safe_agentfs_snapshot_relative_path};
 use crate::ahr_events;
 use crate::conversation_export;
 use crate::error::ServerError;
+use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::models::InternalSession;
 use crate::state::AppState;
@@ -27,7 +28,7 @@ use axum::{
     body::Body,
     extract::{Path, Query, State},
     http::{
-        HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
         header::{CONTENT_DISPOSITION, CONTENT_TYPE},
     },
     response::sse::{Event, KeepAlive, Sse},
@@ -599,6 +600,372 @@ pub async fn get_session_diff(
         lines_removed: diff.lines_removed,
         files: diff.files,
     }))
+}
+
+const SESSION_FILE_DEFAULT_PER_PAGE: usize = 50;
+const SESSION_FILE_MAX_PER_PAGE: usize = 100;
+const SESSION_FILE_DEFAULT_CONTEXT: usize = 3;
+const SESSION_FILE_MAX_CONTEXT: usize = 10;
+
+#[derive(Debug, Clone)]
+struct SessionFileContext {
+    session_id: String,
+    base_snapshot: SnapshotReference,
+    snapshot: SnapshotReference,
+}
+
+/// List files modified between a session's base and selected/head snapshot.
+pub async fn list_session_files(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ListSessionFilesQuery>,
+) -> ServerResult<Json<ListSessionFilesResponse>> {
+    let context =
+        resolve_session_file_context(&state, &session_id, query.snapshot_id.as_deref()).await?;
+    let diff = state
+        .agentfs_snapshots
+        .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
+    let status_filters = status_filters(query.status.as_deref());
+    let path_filter = query.path.as_deref();
+
+    let mut items = diff
+        .files
+        .iter()
+        .filter(|file| {
+            status_filters
+                .as_ref()
+                .is_none_or(|filters| filters.iter().any(|status| status == &file.status))
+        })
+        .filter(|file| {
+            path_filter.is_none_or(|filter| {
+                path_matches_filter(&file.path, filter)
+                    || file
+                        .old_path
+                        .as_deref()
+                        .is_some_and(|old_path| path_matches_filter(old_path, filter))
+            })
+        })
+        .map(|file| session_file_metadata(&state, &context, file))
+        .collect::<ServerResult<Vec<_>>>()?;
+    items.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let total = items.len();
+    let page = query.page.unwrap_or(1).max(1);
+    let per_page = query
+        .per_page
+        .unwrap_or(SESSION_FILE_DEFAULT_PER_PAGE)
+        .clamp(1, SESSION_FILE_MAX_PER_PAGE);
+    let start = (page - 1).saturating_mul(per_page).min(total);
+    let end = start.saturating_add(per_page).min(total);
+    let next_page = (end < total).then_some(page + 1);
+    let paged_items = items[start..end].to_vec();
+
+    Ok(Json(ListSessionFilesResponse {
+        items: paged_items,
+        total,
+        page,
+        per_page,
+        next_page,
+        base_snapshot: context.base_snapshot,
+        snapshot: context.snapshot,
+    }))
+}
+
+/// Return metadata for one file modified in a session diff.
+pub async fn get_session_file_metadata(
+    State(state): State<AppState>,
+    Path((session_id, path)): Path<(String, String)>,
+    Query(query): Query<SessionFileQuery>,
+) -> ServerResult<Json<SessionFileMetadata>> {
+    let requested_path = normalize_session_request_path(&path)?;
+    let context =
+        resolve_session_file_context(&state, &session_id, query.snapshot_id.as_deref()).await?;
+    let diff = state
+        .agentfs_snapshots
+        .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
+    let stat = find_session_diff_file(&diff.files, &requested_path).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' file '{}' was not modified in snapshot '{}'",
+            session_id, requested_path, context.snapshot.id
+        ))
+    })?;
+
+    Ok(Json(session_file_metadata(&state, &context, stat)?))
+}
+
+/// Read raw file content from a session's selected/head snapshot.
+pub async fn read_session_file_content(
+    State(state): State<AppState>,
+    Path((session_id, path)): Path<(String, String)>,
+    Query(query): Query<SessionFileQuery>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    let requested_path = normalize_session_request_path(&path)?;
+    let context =
+        resolve_session_file_context(&state, &session_id, query.snapshot_id.as_deref()).await?;
+    let file = state
+        .agentfs_snapshots
+        .read_snapshot_file(&context.snapshot.id, &requested_path)?;
+
+    raw_file_response(
+        &headers,
+        file.bytes,
+        &file.content_type,
+        file.size_bytes,
+        &[
+            ("x-ah-session-id", session_id),
+            ("x-ah-snapshot-id", file.snapshot_id),
+            ("x-ah-file-path", file.path),
+        ],
+    )
+}
+
+/// Return a per-path diff chunk for a file modified in a session.
+pub async fn get_session_file_diff(
+    State(state): State<AppState>,
+    Path((session_id, path)): Path<(String, String)>,
+    Query(query): Query<SessionFileDiffQuery>,
+) -> ServerResult<Json<SessionFileDiffResponse>> {
+    let requested_path = normalize_session_request_path(&path)?;
+    let context =
+        resolve_session_file_context(&state, &session_id, query.snapshot_id.as_deref()).await?;
+    let diff = state
+        .agentfs_snapshots
+        .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
+    let stat = find_session_diff_file(&diff.files, &requested_path).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' file '{}' was not modified in snapshot '{}'",
+            session_id, requested_path, context.snapshot.id
+        ))
+    })?;
+    let chunk = extract_file_diff_chunk(&diff.diff, stat).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' diff for file '{}' was not found",
+            session_id, requested_path
+        ))
+    })?;
+
+    Ok(Json(SessionFileDiffResponse {
+        path: stat.path.clone(),
+        old_path: stat.old_path.clone(),
+        status: stat.status.clone(),
+        diff: chunk,
+        lines_added: stat.lines_added,
+        lines_removed: stat.lines_removed,
+        binary: stat.binary,
+        context_lines: query
+            .context
+            .unwrap_or(SESSION_FILE_DEFAULT_CONTEXT)
+            .min(SESSION_FILE_MAX_CONTEXT),
+        session_id,
+        base_snapshot: context.base_snapshot,
+        snapshot: context.snapshot,
+    }))
+}
+
+async fn resolve_session_file_context(
+    state: &AppState,
+    session_id: &str,
+    snapshot_id: Option<&str>,
+) -> ServerResult<SessionFileContext> {
+    if state.session_store.get_session(session_id).await?.is_none() {
+        return Err(ServerError::SessionNotFound(session_id.to_string()));
+    }
+
+    let snapshots = state
+        .agentfs_snapshots
+        .list_snapshots(&ListSnapshotsQuery {
+            workspace_path: None,
+            session_id: Some(session_id.to_string()),
+            branch_id: None,
+        })?
+        .snapshots;
+    let first = snapshots.first().ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' has no AgentFS snapshots for file browsing",
+            session_id
+        ))
+    })?;
+
+    if let Some(snapshot_id) = snapshot_id {
+        let snapshot = state.agentfs_snapshots.get_snapshot(snapshot_id)?;
+        if snapshot.session_id.as_deref() != Some(session_id) {
+            return Err(ServerError::BadRequest(format!(
+                "snapshot '{}' does not belong to session '{}'",
+                snapshot.id, session_id
+            )));
+        }
+
+        let base_snapshot = snapshot
+            .branch_id
+            .as_deref()
+            .and_then(|branch_id| state.agentfs_snapshots.get_branch(branch_id).ok())
+            .map(|branch| branch.base_snapshot)
+            .unwrap_or_else(|| snapshot_reference(first));
+
+        return Ok(SessionFileContext {
+            session_id: session_id.to_string(),
+            base_snapshot,
+            snapshot: snapshot_reference(&snapshot),
+        });
+    }
+
+    let branches = state
+        .agentfs_snapshots
+        .list_branches(&ListAgentFsBranchesQuery {
+            workspace_path: None,
+            session_id: Some(session_id.to_string()),
+        })?
+        .branches;
+    if let Some(branch) = branches.iter().max_by(|left, right| {
+        left.updated_at
+            .cmp(&right.updated_at)
+            .then_with(|| left.created_at.cmp(&right.created_at))
+            .then_with(|| left.id.cmp(&right.id))
+    }) {
+        return Ok(SessionFileContext {
+            session_id: session_id.to_string(),
+            base_snapshot: branch.base_snapshot.clone(),
+            snapshot: branch.head_snapshot.clone(),
+        });
+    }
+
+    let last = snapshots.last().unwrap_or(first);
+    Ok(SessionFileContext {
+        session_id: session_id.to_string(),
+        base_snapshot: snapshot_reference(first),
+        snapshot: snapshot_reference(last),
+    })
+}
+
+fn normalize_session_request_path(path: &str) -> ServerResult<String> {
+    Ok(safe_agentfs_snapshot_relative_path(path)?.to_string_lossy().replace('\\', "/"))
+}
+
+fn session_file_metadata(
+    state: &AppState,
+    context: &SessionFileContext,
+    stat: &SnapshotDiffFileStat,
+) -> ServerResult<SessionFileMetadata> {
+    let content = if stat.status == "deleted" {
+        None
+    } else {
+        match state.agentfs_snapshots.read_snapshot_file(&context.snapshot.id, &stat.path) {
+            Ok(file) => Some(file),
+            Err(ServerError::NotFound(_)) => None,
+            Err(err) => return Err(err),
+        }
+    };
+
+    Ok(SessionFileMetadata {
+        path: stat.path.clone(),
+        old_path: stat.old_path.clone(),
+        status: stat.status.clone(),
+        lines_added: stat.lines_added,
+        lines_removed: stat.lines_removed,
+        binary: content.as_ref().map(|file| file.binary).unwrap_or(stat.binary),
+        size_bytes: content.as_ref().map(|file| file.size_bytes),
+        content_type: content.map(|file| file.content_type),
+        session_id: context.session_id.clone(),
+        base_snapshot: context.base_snapshot.clone(),
+        snapshot: context.snapshot.clone(),
+    })
+}
+
+fn find_session_diff_file<'a>(
+    files: &'a [SnapshotDiffFileStat],
+    path: &str,
+) -> Option<&'a SnapshotDiffFileStat> {
+    files
+        .iter()
+        .find(|file| file.path == path || file.old_path.as_deref() == Some(path))
+}
+
+fn status_filters(status: Option<&str>) -> Option<Vec<String>> {
+    let filters = status?
+        .split(',')
+        .map(str::trim)
+        .filter(|status| !status.is_empty() && *status != "all")
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    (!filters.is_empty()).then_some(filters)
+}
+
+fn path_matches_filter(path: &str, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    if !filter.contains('*') {
+        return path.contains(filter);
+    }
+
+    let mut remainder = path;
+    let anchored_start = !filter.starts_with('*');
+    let anchored_end = !filter.ends_with('*');
+    let parts = filter.split('*').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    if parts.is_empty() {
+        return true;
+    }
+
+    for (index, part) in parts.iter().enumerate() {
+        let Some(position) = remainder.find(part) else {
+            return false;
+        };
+        if index == 0 && anchored_start && position != 0 {
+            return false;
+        }
+        remainder = &remainder[position + part.len()..];
+    }
+
+    !anchored_end || remainder.is_empty()
+}
+
+fn extract_file_diff_chunk(diff: &str, stat: &SnapshotDiffFileStat) -> Option<String> {
+    let mut current = String::new();
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") && !current.is_empty() {
+            if chunk_matches_file(&current, stat) {
+                return Some(current);
+            }
+            current = String::new();
+        }
+        current.push_str(line);
+    }
+
+    if !current.is_empty() && chunk_matches_file(&current, stat) {
+        return Some(current);
+    }
+
+    None
+}
+
+fn chunk_matches_file(chunk: &str, stat: &SnapshotDiffFileStat) -> bool {
+    let Some(header) = chunk.lines().next() else {
+        return false;
+    };
+    let Some((old_path, new_path)) = parse_diff_header_paths(header) else {
+        return false;
+    };
+    old_path == stat.path
+        || new_path == stat.path
+        || stat.old_path.as_deref() == Some(old_path.as_str())
+        || stat.old_path.as_deref() == Some(new_path.as_str())
+}
+
+fn parse_diff_header_paths(header: &str) -> Option<(String, String)> {
+    let rest = header.strip_prefix("diff --git ")?;
+    let (old_path, new_path) = rest.split_once(" b/")?;
+    Some((
+        strip_diff_prefix(old_path),
+        strip_diff_prefix(&format!("b/{new_path}")),
+    ))
+}
+
+fn strip_diff_prefix(path: &str) -> String {
+    path.strip_prefix("a/")
+        .or_else(|| path.strip_prefix("b/"))
+        .unwrap_or(path)
+        .to_string()
 }
 
 /// Update a session (placeholder)

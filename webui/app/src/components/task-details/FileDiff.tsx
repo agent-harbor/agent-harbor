@@ -5,6 +5,21 @@
 
 import { getStatusBadge, type ModifiedFile } from './file-types';
 import { DiffViewer } from './DiffViewer';
+import { Show } from 'solid-js';
+
+export type FilePreviewState = {
+  loading: boolean;
+  error?: string;
+  metadata?: {
+    binary: boolean;
+    contentType?: string;
+    sizeBytes?: number;
+    snapshotId?: string;
+  };
+  text?: string;
+  bytesLoaded?: number;
+  contentRange?: string;
+};
 
 type FileDiffProps = {
   file: ModifiedFile;
@@ -13,6 +28,7 @@ type FileDiffProps = {
   onNavigate: (direction: 'prev' | 'next', currentIndex: number) => void;
   onLoadFullFile?: (file: ModifiedFile) => void;
   diffContent: string;
+  preview?: FilePreviewState;
 };
 
 export const FileDiff = (props: FileDiffProps) => {
@@ -23,6 +39,7 @@ export const FileDiff = (props: FileDiffProps) => {
   };
   const badge = () => getStatusBadge(file().status);
   const handleLoadFullFile = () => props.onLoadFullFile?.(file());
+  const preview = () => props.preview;
 
   return (
     <div
@@ -61,16 +78,21 @@ export const FileDiff = (props: FileDiffProps) => {
             </span>
           </div>
           <div class="flex space-x-2">
-            <button
-              class={`
-                rounded px-2 py-1 text-xs text-muted
-                transition-colors duration-150
-                hover:text-brand
-              `}
-              onClick={handleLoadFullFile}
-            >
-              Load Full File
-            </button>
+            <Show when={props.onLoadFullFile}>
+              <button
+                class={`
+                  rounded px-2 py-1 text-xs text-muted
+                  transition-colors duration-150
+                  hover:text-brand
+                  disabled:cursor-not-allowed disabled:opacity-30
+                `}
+                disabled={preview()?.loading}
+                onClick={handleLoadFullFile}
+                data-testid={`load-full-file-${anchorId()}`}
+              >
+                {preview()?.loading ? 'Loading...' : 'Load Full File'}
+              </button>
+            </Show>
             <button
               class={`
                 rounded px-2 py-1 text-xs text-muted
@@ -103,6 +125,52 @@ export const FileDiff = (props: FileDiffProps) => {
         <div class="overflow-x-auto rounded-lg bg-surface-card">
           <DiffViewer content={props.diffContent} filePath={props.file.path} />
         </div>
+        <Show when={preview()}>
+          {state => (
+            <div
+              class="mt-3 rounded border border-bdr bg-surface-hover/40 p-3 text-xs text-secondary"
+              data-testid={`file-preview-${anchorId()}`}
+            >
+              <Show when={state().error}>
+                <div class="text-status-error" data-testid="file-preview-error">
+                  {state().error}
+                </div>
+              </Show>
+              <Show when={!state().error && state().metadata}>
+                {metadata => (
+                  <>
+                    <div class="mb-2 flex flex-wrap gap-x-4 gap-y-1 font-mono">
+                      <span data-testid="file-preview-content-type">
+                        {metadata().contentType ?? 'application/octet-stream'}
+                      </span>
+                      <span data-testid="file-preview-size">{metadata().sizeBytes ?? 0} bytes</span>
+                      <span data-testid="file-preview-kind">
+                        {metadata().binary ? 'binary' : 'text'}
+                      </span>
+                      <Show when={state().contentRange}>
+                        <span data-testid="file-preview-range">{state().contentRange}</span>
+                      </Show>
+                    </div>
+                    <Show when={state().text !== undefined}>
+                      <pre
+                        class="max-h-64 overflow-auto whitespace-pre-wrap rounded bg-surface-page p-2 font-mono text-xs text-heading"
+                        data-testid="file-preview-text"
+                      >
+                        {state().text}
+                      </pre>
+                    </Show>
+                    <Show when={metadata().binary}>
+                      <div class="font-mono text-muted" data-testid="file-preview-binary">
+                        {state().bytesLoaded ?? 0} bytes loaded from snapshot{' '}
+                        {metadata().snapshotId ?? ''}
+                      </div>
+                    </Show>
+                  </>
+                )}
+              </Show>
+            </div>
+          )}
+        </Show>
       </div>
     </div>
   );

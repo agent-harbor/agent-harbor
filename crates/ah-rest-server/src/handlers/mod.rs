@@ -10,6 +10,7 @@ pub mod delta;
 pub mod drafts;
 pub mod executors;
 pub mod feedback;
+pub mod file_content;
 pub mod health;
 pub mod manager_agent;
 pub mod manager_channels;

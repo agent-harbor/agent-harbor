@@ -4339,6 +4339,119 @@ pub struct SessionDiffResponse {
     pub files: Vec<SnapshotDiffFileStat>,
 }
 
+/// Query parameters for `GET /api/v1/sessions/{id}/files`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionFilesQuery {
+    /// Optional comma-separated status filter: `added`, `modified`, `deleted`, `renamed`,
+    /// or `typeChanged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Optional path filter. `*` is treated as a wildcard; otherwise matching is substring-based.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional target snapshot ID or `ah1s:` content ID. Defaults to the session head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    /// One-based page number. Defaults to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
+    /// Items per page. Defaults to 50 and is capped by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_page: Option<usize>,
+}
+
+/// Query parameters for session file metadata, content, and per-path diff endpoints.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFileQuery {
+    /// Optional target snapshot ID or `ah1s:` content ID. Defaults to the session head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+}
+
+/// Query parameters for `GET /api/v1/sessions/{id}/diff/{path}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFileDiffQuery {
+    /// Optional target snapshot ID or `ah1s:` content ID. Defaults to the session head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    /// Context lines requested by the client. The M11 implementation returns the
+    /// persisted unified diff chunk produced by the snapshot diff service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<usize>,
+}
+
+/// Snapshot-backed metadata for one file modified during a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFileMetadata {
+    /// Path on the selected/head snapshot side.
+    pub path: String,
+    /// Path on the base snapshot side for renames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// Stable status label: `added`, `modified`, `deleted`, `renamed`, or `typeChanged`.
+    pub status: String,
+    /// Lines added according to snapshot diff metadata. Binary files report zero.
+    pub lines_added: usize,
+    /// Lines removed according to snapshot diff metadata. Binary files report zero.
+    pub lines_removed: usize,
+    /// True when the snapshot diff identified the file as binary.
+    pub binary: bool,
+    /// File size in the selected/head snapshot. Deleted files have no size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// Content type inferred from the selected/head snapshot content, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Session this metadata belongs to.
+    pub session_id: String,
+    /// Base snapshot used for diff metadata.
+    pub base_snapshot: SnapshotReference,
+    /// Snapshot used for metadata/content reads.
+    pub snapshot: SnapshotReference,
+}
+
+/// Response for `GET /api/v1/sessions/{id}/files`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionFilesResponse {
+    pub items: Vec<SessionFileMetadata>,
+    pub total: usize,
+    pub page: usize,
+    pub per_page: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_page: Option<usize>,
+    pub base_snapshot: SnapshotReference,
+    pub snapshot: SnapshotReference,
+}
+
+/// Response for `GET /api/v1/sessions/{id}/diff/{path}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFileDiffResponse {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: String,
+    pub diff: String,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+    pub binary: bool,
+    pub context_lines: usize,
+    pub session_id: String,
+    pub base_snapshot: SnapshotReference,
+    pub snapshot: SnapshotReference,
+}
+
 // =============================================================================
 // Research Threads API Types
 // =============================================================================

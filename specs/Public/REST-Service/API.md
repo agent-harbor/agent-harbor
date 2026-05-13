@@ -2093,7 +2093,7 @@ Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search
 
 #### File Operations and Diffs
 
-> **Status: Partially implemented as of M9.** The session-scoped multi-file diff endpoint `GET /api/v1/sessions/{id}/diff` is implemented on AgentFS snapshot anchors for Task Details. Session-scoped file list, file content, per-path diff, and workspace browser endpoints in this section remain planned for M11. M7 implements the canonical snapshot diff primitive (`/snapshots/{a}/diff`), and M8 implements AgentFS branch list/get/create/delete/diff plus branch-head file reads at `/api/v1/branches/{id}/files/{path}`.
+> **Status: Implemented through M11 for snapshot-backed session diffs and file browsing.** The session-scoped multi-file diff endpoint `GET /api/v1/sessions/{id}/diff` is implemented on AgentFS snapshot anchors for Task Details. M11 adds session file listing, modified-file metadata, ranged raw file content, and per-path diff chunks. The M11 file browsing endpoints read from the session's selected/head snapshot by default, or an explicit `snapshotId` query when supplied; they do not read from the live workspace. Workspace tree browsing endpoints remain planned.
 
 Endpoints for TaskDetails page file browsing and diff viewing:
 
@@ -2107,29 +2107,40 @@ Endpoints for TaskDetails page file browsing and diff viewing:
       {
         "path": "src/auth.ts",
         "status": "modified",
-        "lines_added": 5,
-        "lines_removed": 2,
-        "last_modified": "2025-01-01T12:05:00Z",
-        "size_bytes": 2048,
-        "change_type": "content"
+        "linesAdded": 5,
+        "linesRemoved": 2,
+        "binary": false,
+        "sizeBytes": 2048,
+        "contentType": "text/plain; charset=utf-8",
+        "sessionId": "session-123",
+        "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+        "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
       },
       {
         "path": "tests/auth.test.ts",
         "status": "added",
-        "lines_added": 25,
-        "lines_removed": 0,
-        "last_modified": "2025-01-01T12:10:00Z",
-        "size_bytes": 1024,
-        "change_type": "content"
+        "linesAdded": 25,
+        "linesRemoved": 0,
+        "binary": false,
+        "sizeBytes": 1024,
+        "contentType": "text/plain; charset=utf-8",
+        "sessionId": "session-123",
+        "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+        "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
       }
     ],
-    "total": 2
+    "total": 2,
+    "page": 1,
+    "perPage": 50,
+    "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+    "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
   }
   ```
 
   Query parameters:
   - `status`: Filter by file status (`added`, `modified`, `deleted`, `renamed`)
   - `path`: Filter by file path (supports wildcards)
+  - `snapshotId`: Optional target snapshot id or content id. Defaults to the session head.
   - `page`, `perPage`: Pagination
 
 - `GET /api/v1/sessions/{id}/files/{filePath}` → Get detailed file information and metadata.
@@ -2140,24 +2151,20 @@ Endpoints for TaskDetails page file browsing and diff viewing:
   {
     "path": "src/auth.ts",
     "status": "modified",
-    "lines_added": 5,
-    "lines_removed": 2,
-    "last_modified": "2025-01-01T12:05:00Z",
-    "size_bytes": 2048,
-    "change_type": "content",
-    "encoding": "utf-8",
-    "mime_type": "text/plain",
-    "history": [
-      {
-        "timestamp": "2025-01-01T12:05:00Z",
-        "event_type": "file_edit",
-        "description": "Updated authentication logic"
-      }
-    ]
+    "linesAdded": 5,
+    "linesRemoved": 2,
+    "binary": false,
+    "sizeBytes": 2048,
+    "contentType": "text/plain; charset=utf-8",
+    "sessionId": "session-123",
+    "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+    "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
   }
   ```
 
-- `GET /api/v1/sessions/{id}/diff/{filePath}?context=3&full=false` → Get file diff with configurable context.
+- `GET /api/v1/sessions/{id}/files/content/{filePath}` → Get raw file content from the selected/head snapshot. Supports byte `Range` requests and returns `206 Partial Content` with `Content-Range` for satisfiable ranges, `416 Range Not Satisfiable` with `Content-Range: bytes */<size>` for unsatisfiable ranges, and `Accept-Ranges: bytes`. The response body is raw bytes, not JSON.
+
+- `GET /api/v1/sessions/{id}/diff/{filePath}?context=3` → Get a per-file diff chunk using the M9 snapshot diff service.
 
   Response `200 OK`:
 
@@ -2166,64 +2173,54 @@ Endpoints for TaskDetails page file browsing and diff viewing:
     "path": "src/auth.ts",
     "status": "modified",
     "diff": "@@ -10,7 +10,12 @@ function authenticate(user) {\n-  return user.isActive;\n+  if (!user) {\n+    throw new Error('User required');\n+  }\n+\n+  if (!user.isActive) {\n+    throw new Error('User not active');\n+  }\n+\n+  return true;\n",
-    "lines_added": 5,
-    "lines_removed": 2,
-    "context_lines": 3,
-    "full_file": false,
-    "file_content": null,
-    "hunks": [
+    "linesAdded": 5,
+    "linesRemoved": 2,
+    "binary": false,
+    "contextLines": 3,
+    "sessionId": "session-123",
+    "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+    "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
+  }
+  ```
+
+  Query parameters:
+  - `context`: Context line preference echoed as `contextLines` for client compatibility (default: 3, max: 10). M11 returns the persisted unified diff chunk produced by the snapshot diff service; trimmed context, full-file inclusion, and alternate diff formats remain planned diff-viewer work.
+
+- `GET /api/v1/sessions/{id}/diff` → Get the snapshot-backed whole-session unified diff.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "subject": { "kind": "session", "id": "session-123" },
+    "from": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+    "to": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" },
+    "diff": "diff --git a/src/auth.ts b/src/auth.ts\n@@ -10,7 +10,12 @@ ...",
+    "stat": " src/auth.ts | 7 +++++--\n",
+    "filesChanged": 2,
+    "linesAdded": 30,
+    "linesRemoved": 2,
+    "files": [
       {
-        "old_start": 10,
-        "old_lines": 7,
-        "new_start": 10,
-        "new_lines": 12,
-        "content": "@@ -10,7 +10,12 @@ function authenticate(user) {\n-  return user.isActive;\n+  if (!user) {\n+    throw new Error('User required');\n+  }\n+\n+  if (!user.isActive) {\n+    throw new Error('User not active');\n+  }\n+\n+  return true;\n"
+        "path": "src/auth.ts",
+        "status": "modified",
+        "linesAdded": 5,
+        "linesRemoved": 2,
+        "binary": false
+      },
+      {
+        "path": "tests/auth.test.ts",
+        "status": "added",
+        "linesAdded": 25,
+        "linesRemoved": 0,
+        "binary": false
       }
     ]
   }
   ```
 
   Query parameters:
-  - `context`: Number of context lines before/after changes (default: 3, max: 10)
-  - `full`: Include full file content instead of just diff (default: false)
-  - `format`: Diff format (`unified`, `split`, `html`) (default: unified)
-
-- `GET /api/v1/sessions/{id}/diff?files=src/auth.ts,tests/auth.test.ts&format=html` → Get diffs for multiple files.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "files": [
-      {
-        "path": "src/auth.ts",
-        "status": "modified",
-        "diff": "@@ -10,7 +10,12 @@ ...",
-        "lines_added": 5,
-        "lines_removed": 2,
-        "context_lines": 3,
-        "full_file": false
-      },
-      {
-        "path": "tests/auth.test.ts",
-        "status": "added",
-        "diff": "@@ -0,0 +1,25 @@ ...",
-        "lines_added": 25,
-        "lines_removed": 0,
-        "context_lines": 3,
-        "full_file": false
-      }
-    ],
-    "total_lines_added": 30,
-    "total_lines_removed": 2
-  }
-  ```
-
-  Query parameters:
-  - `files`: Comma-separated list of file paths to include (if not specified, returns all modified files)
-  - `context`: Context lines for all files (default: 3)
-  - `full`: Include full file content for all files (default: false)
-  - `format`: Diff format (`unified`, `split`, `html`) (default: unified)
+  - The M9 implementation has no query parameters; it returns the session's base-to-head unified diff. Snapshot overrides, file filters, trimmed context, full-file inclusion, split diffs, and HTML diff output remain planned diff-viewer work.
 
 - `GET /api/v1/sessions/{id}/workspace/files?path=src&recursive=true` → Browse workspace file tree.
 
@@ -3436,10 +3433,10 @@ subset; see CLI.md):
 - `ah session pause|resume|stop <SESSION_ID>` (`stop` alias `cancel`) →
   `POST /api/v1/sessions/{id}/{pause,resume,stop}`.
 - `ah session files <SESSION_ID>` → `GET /api/v1/sessions/{id}/files`
-  (**planned**, M11).
+  (snapshot-backed file list implemented in M11; CLI wiring may lag the REST surface).
 - `ah session diff <SESSION_ID> [PATH]` → `GET /api/v1/sessions/{id}/diff`
-  (snapshot-derived for whole-session diffs; per-path diff remains planned,
-  M11). Computes the diff between the session's starting and ending snapshots.
+  for whole-session diffs or `GET /api/v1/sessions/{id}/diff/{path}` for a
+  single file. Computes the diff between the session's starting and ending snapshots.
 - `ah session timeline <SESSION_ID>` → `GET /api/v1/sessions/{id}/timeline`
   (**planned**, M12).
 - `ah session branch <SESSION_ID> <MOMENT>` → `POST /api/v1/sessions/{id}/branch`

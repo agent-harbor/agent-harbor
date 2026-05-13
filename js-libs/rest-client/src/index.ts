@@ -249,6 +249,13 @@ export type {
   AgentFsBranchDiffResponse,
   AgentFsBranchFileDocument,
   SessionDiffResponse,
+  ListSessionFilesQuery,
+  SessionFileQuery,
+  SessionFileDiffQuery,
+  SessionFileMetadata,
+  ListSessionFilesResponse,
+  SessionFileDiffResponse,
+  SessionFileDocument,
   // Conversation export types
   ConversationExportResponse,
   ConversationExportDownloadFormat,

@@ -3533,6 +3533,61 @@ export interface SessionDiffResponse {
   files: SnapshotDiffFileStat[];
 }
 
+export interface ListSessionFilesQuery {
+  status?: string;
+  path?: string;
+  snapshotId?: string;
+  page?: number;
+  perPage?: number;
+}
+
+export interface SessionFileQuery {
+  snapshotId?: string;
+}
+
+export interface SessionFileDiffQuery {
+  snapshotId?: string;
+  context?: number;
+}
+
+export interface SessionFileMetadata {
+  path: string;
+  oldPath?: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'typeChanged' | string;
+  linesAdded: number;
+  linesRemoved: number;
+  binary: boolean;
+  sizeBytes?: number;
+  contentType?: string;
+  sessionId: string;
+  baseSnapshot: SnapshotReference;
+  snapshot: SnapshotReference;
+}
+
+export interface ListSessionFilesResponse {
+  items: SessionFileMetadata[];
+  total: number;
+  page: number;
+  perPage: number;
+  nextPage?: number;
+  baseSnapshot: SnapshotReference;
+  snapshot: SnapshotReference;
+}
+
+export interface SessionFileDiffResponse {
+  path: string;
+  oldPath?: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'typeChanged' | string;
+  diff: string;
+  linesAdded: number;
+  linesRemoved: number;
+  binary: boolean;
+  contextLines: number;
+  sessionId: string;
+  baseSnapshot: SnapshotReference;
+  snapshot: SnapshotReference;
+}
+
 export interface AgentFsBranchFileDocument {
   blob: Blob;
   status: number;
@@ -3541,6 +3596,19 @@ export interface AgentFsBranchFileDocument {
   contentRange?: string;
   acceptRanges?: string;
   branchId?: string;
+  snapshotId?: string;
+  path?: string;
+  headers: Headers;
+}
+
+export interface SessionFileDocument {
+  blob: Blob;
+  status: number;
+  contentType?: string;
+  contentLength?: number;
+  contentRange?: string;
+  acceptRanges?: string;
+  sessionId?: string;
   snapshotId?: string;
   path?: string;
   headers: Headers;

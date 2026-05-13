@@ -141,7 +141,14 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             AgentFsBranchInfo,
             ListAgentFsBranchesResponse,
             DeleteAgentFsBranchResponse,
-            AgentFsBranchDiffResponse
+            AgentFsBranchDiffResponse,
+            // M11 — per-session file browsing
+            ListSessionFilesQuery,
+            SessionFileQuery,
+            SessionFileDiffQuery,
+            SessionFileMetadata,
+            ListSessionFilesResponse,
+            SessionFileDiffResponse
         ))
     )]
     struct ApiDoc;

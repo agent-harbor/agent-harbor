@@ -269,6 +269,22 @@ impl Server {
             // GET /sessions - list sessions
             .route("/sessions", get(handlers::sessions::list_sessions))
             .route(
+                "/sessions/:id/files",
+                get(handlers::sessions::list_session_files),
+            )
+            .route(
+                "/sessions/:id/files/content/*path",
+                get(handlers::sessions::read_session_file_content),
+            )
+            .route(
+                "/sessions/:id/files/*path",
+                get(handlers::sessions::get_session_file_metadata),
+            )
+            .route(
+                "/sessions/:id/diff/*path",
+                get(handlers::sessions::get_session_file_diff),
+            )
+            .route(
                 "/sessions/:id/diff",
                 get(handlers::sessions::get_session_diff),
             )

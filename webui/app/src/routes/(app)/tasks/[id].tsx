@@ -56,7 +56,7 @@ import type { ModifiedFile } from '../../../components/task-details/file-types';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
 import { InstructionsCard } from '../../../components/task-details/InstructionsCard';
-import { FileDiff } from '../../../components/task-details/FileDiff';
+import { FileDiff, type FilePreviewState } from '../../../components/task-details/FileDiff';
 import { TaskDiffSummary } from '../../../components/task-details/TaskDiffSummary';
 import { MilestoneDetailView } from '../../../components/task-details/MilestoneProgress';
 import { FeedbackBadge } from '../../../components/task-details/FeedbackBadge';
@@ -76,6 +76,7 @@ import type {
   AgentFsBranchInfo,
   AgentFsBranchDiffResponse,
   SessionDiffResponse,
+  SessionFileMetadata,
   SemanticSearchStatusResponse,
   SessionEvent,
   SnapshotDiffFileStat,
@@ -163,6 +164,7 @@ export default function TaskDetailsPage() {
     position: number;
     momentId: string;
   } | null>(null);
+  const [filePreviews, setFilePreviews] = createSignal<Record<string, FilePreviewState>>({});
 
   // Fetch the task's session DAG so session-scoped actions can target the
   // focused leaf session rather than the logical task id from the route.
@@ -306,6 +308,24 @@ export default function TaskDetailsPage() {
     },
   );
 
+  const sessionFileBrowsingTarget = createMemo(() => {
+    if (selectedBranchId()) return undefined;
+    return focusedSessionId();
+  });
+
+  const [sessionFilesData] = createResource(sessionFileBrowsingTarget, async sessionId => {
+    if (!sessionId) return null;
+    try {
+      return await apiClient.listSessionFiles(sessionId, { page: 1, perPage: 100 });
+    } catch {
+      return null;
+    }
+  });
+
+  const sessionFileBrowsingAvailable = createMemo(
+    () => !selectedBranchId() && sessionFilesData() !== null && sessionFilesData() !== undefined,
+  );
+
   // Derive workspace path from selected session metadata.
   const workspacePath = createMemo(() => task()?.workspace?.mountPath ?? '');
 
@@ -325,6 +345,7 @@ export default function TaskDetailsPage() {
    * each chunk header.
    */
   const parsedDiffs = createMemo((): Map<string, string> => {
+    if (sessionFileBrowsingAvailable()) return new Map();
     const data = diffData();
     if (!data?.diff) return new Map();
 
@@ -361,6 +382,22 @@ export default function TaskDetailsPage() {
    * Stat lines look like: " src/foo.rs | 5 +++--"
    */
   const diffModifiedFiles = createMemo((): ModifiedFile[] | null => {
+    if (sessionFileBrowsingAvailable()) {
+      return (sessionFilesData()?.items ?? []).map((file: SessionFileMetadata) => {
+        const modifiedFile: ModifiedFile = {
+          path: file.path,
+          status: file.status,
+          linesAdded: file.linesAdded,
+          linesRemoved: file.linesRemoved,
+          binary: file.binary,
+        };
+        if (file.oldPath !== undefined) {
+          modifiedFile.oldPath = file.oldPath;
+        }
+        return modifiedFile;
+      });
+    }
+
     const data = diffData();
     if (!data) return null;
 
@@ -403,12 +440,57 @@ export default function TaskDetailsPage() {
     return files.length > 0 ? files : null;
   });
 
+  const matchesFileFilters = (file: ModifiedFile): boolean => {
+    const query = searchQuery().toLowerCase();
+    const status = statusFilter();
+    const matchesSearch = query === '' || file.path.toLowerCase().includes(query);
+    const matchesStatus = status === 'all' || file.status === status;
+    return matchesSearch && matchesStatus;
+  };
+
+  const sessionFileDiffSource = createMemo(() => {
+    if (!sessionFileBrowsingAvailable()) return undefined;
+    const sessionId = focusedSessionId();
+    if (!sessionId) return undefined;
+    const paths = (diffModifiedFiles() ?? []).filter(matchesFileFilters).map(file => file.path);
+    return paths.length > 0 ? { sessionId, paths } : undefined;
+  });
+
+  const [sessionFileDiffs, setSessionFileDiffs] = createSignal<Record<string, string>>({});
+  let sessionFileDiffRequestSeq = 0;
+  createEffect(() => {
+    const source = sessionFileDiffSource();
+    const requestSeq = ++sessionFileDiffRequestSeq;
+    if (!source) {
+      setSessionFileDiffs({});
+      return;
+    }
+
+    setSessionFileDiffs(current =>
+      Object.fromEntries(source.paths.map(path => [path, current[path] ?? ''])),
+    );
+    void Promise.all(
+      source.paths.map(async path => {
+        try {
+          const response = await apiClient.diffSessionFile(source.sessionId, path);
+          return [path, response.diff] as const;
+        } catch {
+          return [path, ''] as const;
+        }
+      }),
+    ).then(entries => {
+      if (requestSeq === sessionFileDiffRequestSeq) {
+        setSessionFileDiffs(Object.fromEntries(entries));
+      }
+    });
+  });
+
   /**
    * Get diff content for a file path from the parsed API diff data.
    * Returns an empty string when no diff is available for the file.
    */
   const getDiffForFile = (filePath: string): string => {
-    return parsedDiffs().get(filePath) ?? '';
+    return sessionFileDiffs()?.[filePath] ?? parsedDiffs().get(filePath) ?? '';
   };
 
   const pendingFeedbackItems = createMemo((): FeedbackResponseItem[] => {
@@ -495,6 +577,51 @@ export default function TaskDetailsPage() {
 
   const handleBranchSelection = (value: string) => {
     setSelectedBranchId(value || null);
+  };
+
+  const updateFilePreview = (path: string, preview: FilePreviewState) => {
+    setFilePreviews(current => ({ ...current, [path]: preview }));
+  };
+
+  const handleLoadFullFile = async (file: ModifiedFile) => {
+    const sessionId = focusedSessionId();
+    if (!sessionId || selectedBranchId()) return;
+
+    updateFilePreview(file.path, { loading: true });
+    try {
+      const metadata = await apiClient.getSessionFileMetadata(sessionId, file.path);
+      const document = await apiClient.readSessionFile(sessionId, file.path, {
+        range: 'bytes=0-4095',
+      });
+      const contentType = document.contentType ?? metadata.contentType;
+      const binary = metadata.binary || !contentType?.startsWith('text/');
+      const preview: FilePreviewState = {
+        loading: false,
+        metadata: {
+          binary,
+          snapshotId: document.snapshotId ?? metadata.snapshot.id,
+        },
+        bytesLoaded: document.contentLength ?? document.blob.size,
+      };
+      if (document.contentRange !== undefined) {
+        preview.contentRange = document.contentRange;
+      }
+      if (contentType !== undefined) {
+        preview.metadata!.contentType = contentType;
+      }
+      if (metadata.sizeBytes !== undefined) {
+        preview.metadata!.sizeBytes = metadata.sizeBytes;
+      }
+      if (!binary) {
+        preview.text = await document.blob.text();
+      }
+      updateFilePreview(file.path, preview);
+    } catch (error) {
+      updateFilePreview(file.path, {
+        loading: false,
+        error: error instanceof Error ? error.message : 'Failed to load file',
+      });
+    }
   };
 
   const triggerConversationDownload = (blob: Blob, filename: string) => {
@@ -710,14 +837,7 @@ export default function TaskDetailsPage() {
 
     // Fallback: use diff-derived files or empty list
     const baseFiles = diffModifiedFiles() ?? [];
-    const query = searchQuery().toLowerCase();
-    const status = statusFilter();
-
-    return baseFiles.filter(file => {
-      const matchesSearch = query === '' || file.path.toLowerCase().includes(query);
-      const matchesStatus = status === 'all' || file.status === status;
-      return matchesSearch && matchesStatus;
-    });
+    return baseFiles.filter(matchesFileFilters);
   });
 
   const handleFileClick = (filePath: string) => {
@@ -1036,6 +1156,10 @@ export default function TaskDetailsPage() {
                     totalFiles={filteredModifiedFiles().length}
                     onNavigate={handleNavigateToFile}
                     diffContent={getDiffForFile(file.path)}
+                    {...(filePreviews()[file.path] !== undefined
+                      ? { preview: filePreviews()[file.path] }
+                      : {})}
+                    {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
                   />
                 )}
               </For>

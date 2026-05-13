@@ -49,14 +49,15 @@ pub struct CreateAgentFsBranch {
     pub workspace_path: Option<String>,
 }
 
-/// Persisted branch-head file bytes returned to the HTTP layer.
+/// Persisted snapshot file bytes returned to the HTTP layer.
 #[derive(Debug, Clone)]
-pub struct AgentFsBranchFileContent {
+pub struct AgentFsFileContent {
     pub path: String,
-    pub head_snapshot_id: String,
+    pub snapshot_id: String,
     pub bytes: Vec<u8>,
     pub content_type: String,
     pub size_bytes: u64,
+    pub binary: bool,
 }
 
 /// Production abstraction used by REST handlers.
@@ -66,6 +67,7 @@ pub trait AgentFsSnapshotManager: Send + Sync {
     fn get_snapshot(&self, id: &str) -> ServerResult<SnapshotMetadata>;
     fn delete_snapshot(&self, id: &str) -> ServerResult<DeleteSnapshotResponse>;
     fn diff_snapshots(&self, id: &str, against: &str) -> ServerResult<SnapshotDiffResponse>;
+    fn read_snapshot_file(&self, id: &str, path: &str) -> ServerResult<AgentFsFileContent>;
     fn materialize_snapshot(&self, id: &str, target_path: &Path) -> ServerResult<SnapshotMetadata>;
     fn create_branch(&self, request: CreateAgentFsBranch) -> ServerResult<AgentFsBranchInfo>;
     fn list_branches(
@@ -75,7 +77,7 @@ pub trait AgentFsSnapshotManager: Send + Sync {
     fn get_branch(&self, id: &str) -> ServerResult<AgentFsBranchInfo>;
     fn delete_branch(&self, id: &str) -> ServerResult<DeleteAgentFsBranchResponse>;
     fn diff_branch(&self, id: &str) -> ServerResult<AgentFsBranchDiffResponse>;
-    fn read_branch_file(&self, id: &str, path: &str) -> ServerResult<AgentFsBranchFileContent>;
+    fn read_branch_file(&self, id: &str, path: &str) -> ServerResult<AgentFsFileContent>;
 }
 
 /// AgentFS-backed implementation for task-management snapshots.
@@ -800,6 +802,52 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         })
     }
 
+    fn read_snapshot_file(&self, id: &str, path: &str) -> ServerResult<AgentFsFileContent> {
+        let relative_path = safe_agentfs_snapshot_relative_path(path)?;
+        let (local_id, root) = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            let local_id = Self::resolve_local_id_locked(&state, id)?;
+            let record = state
+                .records
+                .get(&local_id)
+                .ok_or_else(|| ServerError::NotFound(format!("snapshot '{}' not found", id)))?;
+            (record.local_id.clone(), self.content_path(&record.local_id))
+        };
+        ensure_snapshot_content_exists(&root, &local_id)?;
+        let file_path = root.join(&relative_path);
+        let metadata = safe_snapshot_file_metadata(&root, &relative_path).map_err(|err| {
+            if matches!(&err, ServerError::NotFound(_)) {
+                ServerError::NotFound(format!(
+                    "snapshot '{}' file '{}' not found",
+                    local_id,
+                    relative_path.display()
+                ))
+            } else {
+                err
+            }
+        })?;
+        let bytes = fs::read(&file_path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to read snapshot file '{}': {err}",
+                file_path.display()
+            ))
+        })?;
+        let binary = std::str::from_utf8(&bytes).is_err();
+        let content_type = snapshot_file_content_type(&relative_path, &bytes);
+
+        Ok(AgentFsFileContent {
+            path: relative_path.to_string_lossy().replace('\\', "/"),
+            snapshot_id: local_id,
+            size_bytes: metadata.len(),
+            bytes,
+            content_type,
+            binary,
+        })
+    }
+
     fn create_branch(&self, request: CreateAgentFsBranch) -> ServerResult<AgentFsBranchInfo> {
         let mut state = self
             .state
@@ -961,8 +1009,8 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         })
     }
 
-    fn read_branch_file(&self, id: &str, path: &str) -> ServerResult<AgentFsBranchFileContent> {
-        let relative_path = safe_branch_file_relative_path(path)?;
+    fn read_branch_file(&self, id: &str, path: &str) -> ServerResult<AgentFsFileContent> {
+        let _ = safe_agentfs_snapshot_relative_path(path)?;
         let branch = {
             let state = self
                 .state
@@ -974,44 +1022,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
                 .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?
                 .clone()
         };
-        let root = self.content_path(&branch.head_snapshot_id);
-        ensure_snapshot_content_exists(&root, &branch.head_snapshot_id)?;
-        let file_path = root.join(&relative_path);
-        let metadata = fs::symlink_metadata(&file_path).map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                ServerError::NotFound(format!(
-                    "branch '{}' file '{}' not found",
-                    id,
-                    relative_path.display()
-                ))
-            } else {
-                ServerError::Internal(format!(
-                    "failed to inspect branch file '{}': {err}",
-                    file_path.display()
-                ))
-            }
-        })?;
-        if !metadata.is_file() {
-            return Err(ServerError::BadRequest(format!(
-                "branch file '{}' is not a regular file",
-                relative_path.display()
-            )));
-        }
-        let bytes = fs::read(&file_path).map_err(|err| {
-            ServerError::Internal(format!(
-                "failed to read branch file '{}': {err}",
-                file_path.display()
-            ))
-        })?;
-        let content_type = branch_file_content_type(&relative_path, &bytes);
-
-        Ok(AgentFsBranchFileContent {
-            path: relative_path.to_string_lossy().replace('\\', "/"),
-            head_snapshot_id: branch.head_snapshot_id,
-            size_bytes: metadata.len(),
-            bytes,
-            content_type,
-        })
+        self.read_snapshot_file(&branch.head_snapshot_id, path)
     }
 }
 
@@ -1524,15 +1535,15 @@ fn load_branch_record(path: &Path) -> ServerResult<BranchRecord> {
     })
 }
 
-fn safe_branch_file_relative_path(path: &str) -> ServerResult<PathBuf> {
+pub(crate) fn safe_agentfs_snapshot_relative_path(path: &str) -> ServerResult<PathBuf> {
     if path.is_empty() {
         return Err(ServerError::BadRequest(
-            "branch file path must not be empty".to_string(),
+            "snapshot file path must not be empty".to_string(),
         ));
     }
     if path.starts_with('/') || path.contains('\\') {
         return Err(ServerError::BadRequest(format!(
-            "branch file path '{}' must be a relative POSIX path",
+            "snapshot file path '{}' must be a relative POSIX path",
             path
         )));
     }
@@ -1544,7 +1555,7 @@ fn safe_branch_file_relative_path(path: &str) -> ServerResult<PathBuf> {
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(ServerError::BadRequest(format!(
-                    "branch file path '{}' must not traverse outside the branch snapshot",
+                    "snapshot file path '{}' must not traverse outside the snapshot",
                     path
                 )));
             }
@@ -1553,14 +1564,60 @@ fn safe_branch_file_relative_path(path: &str) -> ServerResult<PathBuf> {
 
     if normalized.as_os_str().is_empty() {
         return Err(ServerError::BadRequest(
-            "branch file path must name a file".to_string(),
+            "snapshot file path must name a file".to_string(),
         ));
     }
 
     Ok(normalized)
 }
 
-fn branch_file_content_type(path: &Path, bytes: &[u8]) -> String {
+fn safe_snapshot_file_metadata(root: &Path, relative_path: &Path) -> ServerResult<fs::Metadata> {
+    let mut current = root.to_path_buf();
+    let components = relative_path.components().collect::<Vec<_>>();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component.as_os_str());
+        let metadata = fs::symlink_metadata(&current).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                ServerError::NotFound(format!(
+                    "snapshot file '{}' not found",
+                    relative_path.display()
+                ))
+            } else {
+                ServerError::Internal(format!(
+                    "failed to inspect snapshot file '{}': {err}",
+                    current.display()
+                ))
+            }
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(ServerError::BadRequest(format!(
+                "snapshot file path '{}' must not resolve through symlinks",
+                relative_path.display()
+            )));
+        }
+        if index + 1 < components.len() {
+            if !metadata.is_dir() {
+                return Err(ServerError::NotFound(format!(
+                    "snapshot file '{}' not found",
+                    relative_path.display()
+                )));
+            }
+        } else if !metadata.is_file() {
+            return Err(ServerError::BadRequest(format!(
+                "snapshot file '{}' is not a regular file",
+                relative_path.display()
+            )));
+        } else {
+            return Ok(metadata);
+        }
+    }
+
+    Err(ServerError::BadRequest(
+        "snapshot file path must name a file".to_string(),
+    ))
+}
+
+fn snapshot_file_content_type(path: &Path, bytes: &[u8]) -> String {
     if std::str::from_utf8(bytes).is_ok() {
         return "text/plain; charset=utf-8".to_string();
     }

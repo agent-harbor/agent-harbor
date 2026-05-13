@@ -491,25 +491,25 @@ remain M12.
 
 ** M11: Per-session file browsing surface
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M7
    :END:
 
 *** Deliverables
-- [ ] Add session file list, file metadata, content, and per-path diff
+- [X] Add session file list, file metadata, content, and per-path diff
   endpoints.
-- [ ] Support paginated listing, status filters, safe path normalization, and
+- [X] Support paginated listing, status filters, safe path normalization, and
   ranged content responses.
-- [ ] Switch Task Details modified-file panels away from parsing one large diff
+- [X] Switch Task Details modified-file panels away from parsing one large diff
   blob when per-file data is available.
 
 *** Verification
 - test_name: test_session_file_browsing_range_and_path_safety
   description: File browsing handles pagination, status filters, Range requests, missing files, and traversal rejection.
-  status: pending
+  status: passing
 - test_name: e2e_complete_rest_m11_binary_file_preview
   description: Browser-driven Task Details opens metadata and ranged content for text and binary files from a selected session snapshot, while traversal and missing-file cases return safe REST errors.
-  status: pending
+  status: passing
 
 *** Implementation Details
 Build one shared path-safety helper for branch and session file reads. The

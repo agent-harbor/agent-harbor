@@ -512,6 +512,14 @@ export interface Session {
      * session split due to context window limits, not a fork in the DAG.
      */
     continuesFrom?: string;
+    /** Durable fork point metadata for snapshot-backed session branches. */
+    forkedFrom?: SessionForkPoint;
+    /** AgentFS branch backing this session's writable fork workspace. */
+    agentfsBranchId?: string;
+    /** Snapshot used as this session branch's base filesystem state. */
+    baseSnapshot?: SnapshotReference;
+    /** Current head snapshot for the backing AgentFS branch when known. */
+    headSnapshot?: SnapshotReference;
     /** HATEOAS links for related resources */
     links: {
         /** Link to this session */
@@ -557,6 +565,14 @@ export interface TaskSessionInfo {
     continuesFrom?: string;
     /** The prompt/instruction for this session */
     prompt?: string;
+    /** Durable fork point metadata for snapshot-backed session branches. */
+    forkedFrom?: SessionForkPoint;
+    /** AgentFS branch backing this session's writable fork workspace. */
+    agentfsBranchId?: string;
+    /** Snapshot used as this session branch's base filesystem state. */
+    baseSnapshot?: SnapshotReference;
+    /** Current head snapshot for the backing AgentFS branch when known. */
+    headSnapshot?: SnapshotReference;
 }
 /**
  * Response from listing sessions belonging to a task.
@@ -2956,6 +2972,12 @@ export interface SnapshotReference {
     id: string;
     contentId: string;
 }
+export interface SessionForkPoint {
+    parentSessionId: string;
+    momentId?: string;
+    snapshot: SnapshotReference;
+    branchId?: string;
+}
 export interface SnapshotMetadata {
     id: string;
     contentId: string;
@@ -3002,6 +3024,27 @@ export interface CreateAgentFsBranchRequest {
     fromSnapshot: string;
     name?: string;
     sessionId?: string;
+}
+export interface SessionBranchRequest {
+    snapshotId?: string;
+    momentId?: string;
+    name?: string;
+    injectedMessage?: string;
+    prompt?: string;
+}
+export interface SessionBranchResponse {
+    id: string;
+    name?: string;
+    parentSessionId: string;
+    parentSessionIds: string[];
+    momentId?: string;
+    snapshotId: string;
+    branchId: string;
+    baseSnapshot: SnapshotReference;
+    headSnapshot: SnapshotReference;
+    workspaceMount: string;
+    status: SessionStatus;
+    injectedMessageId?: string;
 }
 export interface AgentFsBranchReference {
     kind: 'branch';
@@ -3050,6 +3093,55 @@ export interface SessionDiffResponse {
     linesRemoved: number;
     files: SnapshotDiffFileStat[];
 }
+export interface ListSessionFilesQuery {
+    status?: string;
+    path?: string;
+    snapshotId?: string;
+    page?: number;
+    perPage?: number;
+}
+export interface SessionFileQuery {
+    snapshotId?: string;
+}
+export interface SessionFileDiffQuery {
+    snapshotId?: string;
+    context?: number;
+}
+export interface SessionFileMetadata {
+    path: string;
+    oldPath?: string;
+    status: 'added' | 'modified' | 'deleted' | 'renamed' | 'typeChanged' | string;
+    linesAdded: number;
+    linesRemoved: number;
+    binary: boolean;
+    sizeBytes?: number;
+    contentType?: string;
+    sessionId: string;
+    baseSnapshot: SnapshotReference;
+    snapshot: SnapshotReference;
+}
+export interface ListSessionFilesResponse {
+    items: SessionFileMetadata[];
+    total: number;
+    page: number;
+    perPage: number;
+    nextPage?: number;
+    baseSnapshot: SnapshotReference;
+    snapshot: SnapshotReference;
+}
+export interface SessionFileDiffResponse {
+    path: string;
+    oldPath?: string;
+    status: 'added' | 'modified' | 'deleted' | 'renamed' | 'typeChanged' | string;
+    diff: string;
+    linesAdded: number;
+    linesRemoved: number;
+    binary: boolean;
+    contextLines: number;
+    sessionId: string;
+    baseSnapshot: SnapshotReference;
+    snapshot: SnapshotReference;
+}
 export interface AgentFsBranchFileDocument {
     blob: Blob;
     status: number;
@@ -3058,6 +3150,18 @@ export interface AgentFsBranchFileDocument {
     contentRange?: string;
     acceptRanges?: string;
     branchId?: string;
+    snapshotId?: string;
+    path?: string;
+    headers: Headers;
+}
+export interface SessionFileDocument {
+    blob: Blob;
+    status: number;
+    contentType?: string;
+    contentLength?: number;
+    contentRange?: string;
+    acceptRanges?: string;
+    sessionId?: string;
     snapshotId?: string;
     path?: string;
     headers: Headers;

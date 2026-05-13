@@ -49,6 +49,20 @@ pub struct AgentFsBranchFileDocument {
     pub path: Option<String>,
 }
 
+/// Raw session snapshot file bytes returned by `GET /api/v1/sessions/{id}/files/content/{path}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFileDocument {
+    pub bytes: Vec<u8>,
+    pub status: StatusCode,
+    pub content_type: Option<String>,
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+    pub accept_ranges: Option<String>,
+    pub session_id: Option<String>,
+    pub snapshot_id: Option<String>,
+    pub path: Option<String>,
+}
+
 /// REST API client for agent-harbor service
 #[derive(Debug, Clone)]
 pub struct RestClient {
@@ -249,6 +263,61 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// List files modified between a session's base and selected/head snapshot.
+    pub async fn list_session_files(
+        &self,
+        session_id: &str,
+        query: Option<&ListSessionFilesQuery>,
+    ) -> RestClientResult<ListSessionFilesResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/files", session_id))?;
+
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+
+        self.get(url.as_ref()).await
+    }
+
+    /// Fetch metadata for one file modified in a session diff.
+    pub async fn get_session_file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: Option<&SessionFileQuery>,
+    ) -> RestClientResult<SessionFileMetadata> {
+        let encoded_path = encode_file_path(path);
+        let mut url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/files/{}",
+            session_id, encoded_path
+        ))?;
+        append_session_file_query(&mut url, query);
+        self.get(url.as_ref()).await
+    }
+
+    /// Diff one file through a session's AgentFS snapshot anchors.
+    pub async fn diff_session_file(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: Option<&SessionFileDiffQuery>,
+    ) -> RestClientResult<SessionFileDiffResponse> {
+        let encoded_path = encode_file_path(path);
+        let mut url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/diff/{}",
+            session_id, encoded_path
+        ))?;
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
     /// Branch a session from a persisted AgentFS snapshot or minimal moment ID.
     pub async fn branch_session(
         &self,
@@ -275,7 +344,7 @@ impl RestClient {
         path: &str,
         range: Option<&str>,
     ) -> RestClientResult<AgentFsBranchFileDocument> {
-        let encoded_path = encode_branch_file_path(path);
+        let encoded_path = encode_file_path(path);
         let url = self
             .base_url
             .join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?
@@ -311,6 +380,65 @@ impl RestClient {
             content_range: header_to_string(&headers, CONTENT_RANGE.as_str()),
             accept_ranges: header_to_string(&headers, ACCEPT_RANGES.as_str()),
             branch_id: header_to_string(&headers, "X-AH-Branch-Id"),
+            snapshot_id: header_to_string(&headers, "X-AH-Snapshot-Id"),
+            path: header_to_string(&headers, "X-AH-File-Path"),
+        })
+    }
+
+    /// Read raw bytes from a session's selected/head snapshot.
+    pub async fn read_session_file(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> RestClientResult<SessionFileDocument> {
+        self.read_session_file_with_range(session_id, path, None, None).await
+    }
+
+    /// Read raw bytes from a session snapshot with optional Range and snapshot query.
+    pub async fn read_session_file_with_range(
+        &self,
+        session_id: &str,
+        path: &str,
+        range: Option<&str>,
+        query: Option<&SessionFileQuery>,
+    ) -> RestClientResult<SessionFileDocument> {
+        let encoded_path = encode_file_path(path);
+        let mut url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/files/content/{}",
+            session_id, encoded_path
+        ))?;
+        append_session_file_query(&mut url, query);
+        let mut request = self.http_client.get(url);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+        if !(status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) {
+            let text = response.text().await?;
+            return match serde_json::from_str::<ProblemDetails>(&text) {
+                Ok(problem) => Err(RestClientError::ServerError {
+                    status,
+                    details: Box::new(problem),
+                }),
+                Err(_) => Err(RestClientError::UnexpectedResponse(text)),
+            };
+        }
+
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await?.to_vec();
+        Ok(SessionFileDocument {
+            bytes,
+            status,
+            content_type: header_to_string(&headers, CONTENT_TYPE.as_str()),
+            content_length: header_to_string(&headers, CONTENT_LENGTH.as_str())
+                .and_then(|value| value.parse().ok()),
+            content_range: header_to_string(&headers, CONTENT_RANGE.as_str()),
+            accept_ranges: header_to_string(&headers, ACCEPT_RANGES.as_str()),
+            session_id: header_to_string(&headers, "X-AH-Session-Id"),
             snapshot_id: header_to_string(&headers, "X-AH-Snapshot-Id"),
             path: header_to_string(&headers, "X-AH-File-Path"),
         })
@@ -917,7 +1045,15 @@ fn sanitize_filename_component(value: &str) -> String {
     }
 }
 
-fn encode_branch_file_path(path: &str) -> String {
+fn append_session_file_query(url: &mut Url, query: Option<&SessionFileQuery>) {
+    if let Some(query) = query {
+        if let Some(snapshot_id) = query.snapshot_id.as_deref() {
+            url.query_pairs_mut().append_pair("snapshotId", snapshot_id);
+        }
+    }
+}
+
+fn encode_file_path(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
     for byte in path.as_bytes() {
         match *byte {

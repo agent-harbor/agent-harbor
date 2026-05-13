@@ -72,6 +72,8 @@ import type {
   ListSnapshotsQuery,
   ListAgentFsBranchesQuery,
   ListAgentFsBranchesResponse,
+  ListSessionFilesQuery,
+  ListSessionFilesResponse,
   ListSnapshotsResponse,
   LogsResponse,
   MachineClass,
@@ -107,6 +109,11 @@ import type {
   SessionBranchResponse,
   SessionDiffResponse,
   SessionEventHandler,
+  SessionFileDiffQuery,
+  SessionFileDiffResponse,
+  SessionFileDocument,
+  SessionFileMetadata,
+  SessionFileQuery,
   SessionPromptResponse,
   SessionsListResponse,
   SignInRequest,
@@ -202,6 +209,21 @@ function encodeBranchFilePath(path: string): string {
     .split('/')
     .map(segment => encodeURIComponent(segment))
     .join('/');
+}
+
+function appendSessionFileQuery(params: URLSearchParams, query?: SessionFileQuery): void {
+  if (query?.snapshotId) {
+    params.set('snapshotId', query.snapshotId);
+  }
+}
+
+function appendSessionFileDiffQuery(params: URLSearchParams, query?: SessionFileDiffQuery): void {
+  if (query?.snapshotId) {
+    params.set('snapshotId', query.snapshotId);
+  }
+  if (query?.context !== undefined) {
+    params.set('context', query.context.toString());
+  }
 }
 
 // =============================================================================
@@ -1853,6 +1875,65 @@ export class ApiClient {
   }
 
   /**
+   * Lists files modified between a session's base and selected/head snapshot.
+   */
+  async listSessionFiles(
+    id: string,
+    query?: ListSessionFilesQuery,
+  ): Promise<ListSessionFilesResponse> {
+    const params = new URLSearchParams();
+    if (query?.status) {
+      params.set('status', query.status);
+    }
+    if (query?.path) {
+      params.set('path', query.path);
+    }
+    if (query?.snapshotId) {
+      params.set('snapshotId', query.snapshotId);
+    }
+    if (query?.page !== undefined) {
+      params.set('page', query.page.toString());
+    }
+    if (query?.perPage !== undefined) {
+      params.set('perPage', query.perPage.toString());
+    }
+    const suffix = params.toString();
+    return this.request(`/sessions/${encodeURIComponent(id)}/files${suffix ? `?${suffix}` : ''}`);
+  }
+
+  /**
+   * Fetches metadata for one file modified in a session diff.
+   */
+  async getSessionFileMetadata(
+    id: string,
+    path: string,
+    query?: SessionFileQuery,
+  ): Promise<SessionFileMetadata> {
+    const params = new URLSearchParams();
+    appendSessionFileQuery(params, query);
+    const suffix = params.toString();
+    return this.request(
+      `/sessions/${encodeURIComponent(id)}/files/${encodeBranchFilePath(path)}${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
+  /**
+   * Returns the diff chunk for one file modified in a session.
+   */
+  async diffSessionFile(
+    id: string,
+    path: string,
+    query?: SessionFileDiffQuery,
+  ): Promise<SessionFileDiffResponse> {
+    const params = new URLSearchParams();
+    appendSessionFileDiffQuery(params, query);
+    const suffix = params.toString();
+    return this.request(
+      `/sessions/${encodeURIComponent(id)}/diff/${encodeBranchFilePath(path)}${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
+  /**
    * Branches a session from a persisted AgentFS snapshot or minimal moment ID.
    */
   async branchSession(id: string, request: SessionBranchRequest): Promise<SessionBranchResponse> {
@@ -1897,6 +1978,53 @@ export class ApiClient {
     if (acceptRanges) document.acceptRanges = acceptRanges;
     const branchId = response.headers.get('x-ah-branch-id');
     if (branchId) document.branchId = branchId;
+    const snapshotId = response.headers.get('x-ah-snapshot-id');
+    if (snapshotId) document.snapshotId = snapshotId;
+    const filePath = response.headers.get('x-ah-file-path');
+    if (filePath) document.path = filePath;
+    return document;
+  }
+
+  /**
+   * Reads raw bytes from a session's selected/head snapshot.
+   */
+  async readSessionFile(
+    id: string,
+    path: string,
+    options?: { range?: string; snapshotId?: string },
+  ): Promise<SessionFileDocument> {
+    const headers: Record<string, string> = { ...this.headers };
+    if (options?.range) {
+      headers['Range'] = options.range;
+    }
+    const params = new URLSearchParams();
+    if (options?.snapshotId) {
+      params.set('snapshotId', options.snapshotId);
+    }
+    const suffix = params.toString();
+    const response = await this.fetchFn(
+      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/files/content/${encodeBranchFilePath(path)}${suffix ? `?${suffix}` : ''}`,
+      { headers },
+    );
+    if (!response.ok && response.status !== 416) {
+      throw await ApiClientError.fromResponse(response);
+    }
+
+    const document: SessionFileDocument = {
+      blob: await response.blob(),
+      status: response.status,
+      headers: response.headers,
+    };
+    const contentType = response.headers.get('content-type');
+    if (contentType) document.contentType = contentType;
+    const contentLength = parseOptionalInteger(response.headers.get('content-length'));
+    if (contentLength !== undefined) document.contentLength = contentLength;
+    const contentRange = response.headers.get('content-range');
+    if (contentRange) document.contentRange = contentRange;
+    const acceptRanges = response.headers.get('accept-ranges');
+    if (acceptRanges) document.acceptRanges = acceptRanges;
+    const sessionId = response.headers.get('x-ah-session-id');
+    if (sessionId) document.sessionId = sessionId;
     const snapshotId = response.headers.get('x-ah-snapshot-id');
     if (snapshotId) document.snapshotId = snapshotId;
     const filePath = response.headers.get('x-ah-file-path');

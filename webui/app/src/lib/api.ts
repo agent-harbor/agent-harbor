@@ -116,6 +116,13 @@ export type {
   ListAgentFsBranchesResponse,
   AgentFsBranchDiffResponse,
   SessionDiffResponse,
+  ListSessionFilesQuery,
+  SessionFileQuery,
+  SessionFileDiffQuery,
+  SessionFileMetadata,
+  ListSessionFilesResponse,
+  SessionFileDiffResponse,
+  SessionFileDocument,
   // Error type
   ApiError,
   // Conversation export types

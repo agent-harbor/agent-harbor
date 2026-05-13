@@ -507,9 +507,10 @@ The production server task lifecycle has been fully implemented with comprehensi
 
 ### Deliverables
 
-- [ ] Implement GET /api/v1/sessions/{id}/files
-- [ ] Implement GET /api/v1/sessions/{id}/files/{filePath}
-- [ ] Implement GET /api/v1/sessions/{id}/diff/{filePath}
+- [x] Implement GET /api/v1/sessions/{id}/files
+- [x] Implement GET /api/v1/sessions/{id}/files/{filePath}
+- [x] Implement GET /api/v1/sessions/{id}/files/content/{filePath}
+- [x] Implement GET /api/v1/sessions/{id}/diff/{filePath}
 - [x] Implement GET /api/v1/sessions/{id}/diff (multi-file)
 - [ ] Implement GET /api/v1/sessions/{id}/workspace/files
 - [ ] File change tracking during task execution
