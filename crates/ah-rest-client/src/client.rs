@@ -65,6 +65,38 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// Pause all actionable sessions belonging to a task.
+    pub async fn pause_task(
+        &self,
+        task_id: &str,
+        request: &PauseTaskRequest,
+    ) -> RestClientResult<TaskControlResponse> {
+        let url = format!("/api/v1/tasks/{}/pause", task_id);
+        self.post(&url, request).await
+    }
+
+    /// Resume all actionable sessions belonging to a task.
+    pub async fn resume_task(
+        &self,
+        task_id: &str,
+        request: &ResumeTaskRequest,
+    ) -> RestClientResult<TaskControlResponse> {
+        let url = format!("/api/v1/tasks/{}/resume", task_id);
+        self.post(&url, request).await
+    }
+
+    /// Gracefully stop all actionable sessions belonging to a task.
+    pub async fn stop_task(&self, task_id: &str) -> RestClientResult<TaskControlResponse> {
+        let url = format!("/api/v1/tasks/{}/stop", task_id);
+        self.post(&url, &()).await
+    }
+
+    /// Force-cancel all actionable sessions belonging to a task.
+    pub async fn cancel_task(&self, task_id: &str) -> RestClientResult<TaskControlResponse> {
+        let url = format!("/api/v1/tasks/{}", task_id);
+        self.delete(&url).await
+    }
+
     /// List sessions with optional filtering
     pub async fn list_sessions(
         &self,
@@ -141,6 +173,20 @@ impl RestClient {
             url.push_str(&query_params);
         }
 
+        self.get(&url).await
+    }
+
+    /// Get paginated session event history.
+    pub async fn get_session_events_history(
+        &self,
+        session_id: &str,
+        limit: Option<usize>,
+    ) -> RestClientResult<serde_json::Value> {
+        let limit = limit.unwrap_or(50);
+        let url = format!(
+            "/api/v1/sessions/{}/events/history?limit={}",
+            session_id, limit
+        );
         self.get(&url).await
     }
 

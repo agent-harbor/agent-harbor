@@ -175,6 +175,8 @@ impl Server {
             .route("/tasks/:id/pause", post(handlers::tasks::pause_task))
             // POST /tasks/{id}/resume - resume a paused task
             .route("/tasks/:id/resume", post(handlers::tasks::resume_task))
+            // POST /tasks/{id}/stop - gracefully stop a task
+            .route("/tasks/:id/stop", post(handlers::tasks::stop_task))
             // DELETE /tasks/{id} - cancel a task
             .route("/tasks/:id", delete(handlers::tasks::cancel_task))
             // Feedback management (M11: Human Feedback Database & API)

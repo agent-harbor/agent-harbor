@@ -3088,14 +3088,80 @@ pub struct ResumeTaskRequest {
 // Type alias for backwards compatibility
 pub type ResumeLoopTaskRequest = ResumeTaskRequest;
 
-/// Response for pause/resume operations.
+/// Aggregate status for a task-level lifecycle operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TaskControlStatus {
+    /// At least one session was paused and no per-session call failed.
+    Paused,
+    /// At least one session was resumed and no per-session call failed.
+    Running,
+    /// At least one session was gracefully stopped and no per-session call failed.
+    Stopped,
+    /// At least one session was cancelled and no per-session call failed.
+    Cancelled,
+    /// One or more per-session calls failed; see `failedSessions`.
+    Partial,
+    /// No session needed a state change. This is the idempotent result for
+    /// terminal or already-matching sessions.
+    Unchanged,
+}
+
+/// A session whose task-level lifecycle operation succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TaskControlAffectedSession {
+    /// Session ID.
+    pub id: String,
+    /// Session status after the operation.
+    pub status: SessionStatus,
+}
+
+/// A session skipped during task-level lifecycle fan-out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TaskControlSkippedSession {
+    /// Session ID.
+    pub id: String,
+    /// Session status at the time it was skipped.
+    pub status: SessionStatus,
+    /// Short machine-readable explanation for the skip.
+    pub reason: String,
+}
+
+/// A per-session failure during task-level lifecycle fan-out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TaskControlFailedSession {
+    /// Session ID.
+    pub id: String,
+    /// Session status observed after the failed call, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<SessionStatus>,
+    /// Error returned by the runtime controller or session store.
+    pub error: String,
+}
+
+/// Response for task-level pause/resume/stop/cancel operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TaskControlResponse {
     /// Task ID
     pub id: String,
-    /// New status after the operation
-    pub status: TaskStatus,
+    /// Aggregate status after fan-out.
+    pub status: TaskControlStatus,
+    /// Sessions on which the per-session lifecycle operation succeeded.
+    #[serde(rename = "affectedSessions", default)]
+    pub affected_sessions: Vec<TaskControlAffectedSession>,
+    /// Sessions skipped because they were terminal, already matching, or not
+    /// actionable for the requested lifecycle operation.
+    #[serde(rename = "skippedSessions", default)]
+    pub skipped_sessions: Vec<TaskControlSkippedSession>,
+    /// Per-session failures. A non-empty list is returned with aggregate
+    /// `status = "partial"` and HTTP 502.
+    #[serde(rename = "failedSessions", default)]
+    pub failed_sessions: Vec<TaskControlFailedSession>,
     /// Human-readable message about the operation result
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,

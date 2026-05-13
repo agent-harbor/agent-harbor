@@ -645,6 +645,33 @@ mod request_capture_record_tests {
     }
 }
 
+#[cfg(unix)]
+fn signal_recorded_child_process(agent_pid: Option<u32>, signal: u32) -> Result<()> {
+    let Some(pid) = agent_pid else {
+        anyhow::bail!("recorded child pid is unavailable");
+    };
+    let pid = pid as libc::pid_t;
+    let signal = signal as libc::c_int;
+
+    // The PTY child is normally the process group leader; signalling the group
+    // pauses or resumes agent subprocesses as well as the shell process. Fall
+    // back to the direct child PID for PTY backends that do not create a group.
+    if unsafe { libc::kill(-pid, signal) } == 0 {
+        return Ok(());
+    }
+    let group_error = std::io::Error::last_os_error();
+
+    if unsafe { libc::kill(pid, signal) } == 0 {
+        return Ok(());
+    }
+
+    Err(std::io::Error::last_os_error()).with_context(|| {
+        format!(
+            "failed to signal recorded child pid {pid} with {signal}; process group signal failed with {group_error}"
+        )
+    })
+}
+
 /// Runtime mode for the recorder's rendering pipeline.
 ///
 /// In `Headless` mode (default for `--headless`), PTY output is mirrored directly to stdout
@@ -4353,9 +4380,32 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             sig = tm_signal_rx.recv() => {
                 if let Some(sig) = sig {
                     debug!(sig, "Received signal request from task manager");
+                    #[cfg(unix)]
+                    let is_non_terminating_lifecycle_signal =
+                        sig == libc::SIGSTOP as u32 || sig == libc::SIGCONT as u32;
+                    #[cfg(not(unix))]
+                    let is_non_terminating_lifecycle_signal = false;
+
                     if sig == 2 {
                         // SIGINT: best-effort emulate Ctrl+C in the PTY.
                         let _ = session.write_input(&[0x03]);
+                    } else if is_non_terminating_lifecycle_signal {
+                        #[cfg(unix)]
+                        if let Err(e) = signal_recorded_child_process(agent_pid, sig) {
+                            error!(sig, error = %e, "Failed to signal recorded child process");
+                        } else {
+                            debug!(
+                                sig,
+                                agent_pid = ?agent_pid,
+                                "Signalled recorded child process"
+                            );
+                        }
+
+                        #[cfg(not(unix))]
+                        debug!(
+                            sig,
+                            "Ignoring unsupported non-terminating lifecycle signal in recorder"
+                        );
                     } else {
                         // Other signals: best-effort hard terminate the child.
                         if let Err(e) = session.kill_child() {

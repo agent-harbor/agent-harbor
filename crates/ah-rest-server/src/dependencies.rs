@@ -33,6 +33,14 @@ pub trait TaskController: Send + Sync {
         Ok(())
     }
 
+    /// Force-cancel a running task/session.
+    ///
+    /// This is stronger than `stop_task`: implementations should terminate the
+    /// underlying runtime and leave durable session history in a cancelled state.
+    async fn cancel_task(&self, session_id: &str) -> anyhow::Result<()> {
+        self.stop_task(session_id).await
+    }
+
     /// Inject a user/system message into a running task (best-effort, may noop if backend
     /// does not support live message delivery yet).
     async fn inject_message(&self, _session_id: &str, _message: &str) -> anyhow::Result<()> {
@@ -77,6 +85,10 @@ impl TaskController for TaskExecutor {
 
     async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
         self.resume_task(session_id).await
+    }
+
+    async fn cancel_task(&self, session_id: &str) -> anyhow::Result<()> {
+        self.cancel_task(session_id).await
     }
 
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {

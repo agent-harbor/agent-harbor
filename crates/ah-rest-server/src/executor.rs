@@ -534,42 +534,112 @@ impl TaskExecutor {
         }
     }
 
-    /// Pause a running task by updating its session status to Paused.
-    pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
+    async fn send_runtime_signal(&self, session_id: &str, signal: u32) -> anyhow::Result<bool> {
+        let sender = {
+            let guard = self.recorder_senders.lock().await;
+            guard.get(session_id).cloned()
+        };
+
+        let Some(sender) = sender else {
+            return Ok(false);
+        };
+
+        sender
+            .send(TaskManagerMessage::Signal(signal))
+            .map_err(|e| anyhow::anyhow!("failed to send signal {signal} to {session_id}: {e}"))?;
+        Ok(true)
+    }
+
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        status: SessionStatus,
+        ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<()> {
         if let Some(mut session) = self.session_store.get_session(session_id).await? {
-            session.session.status = SessionStatus::Paused;
+            session.session.status = status;
+            if let Some(ended_at) = ended_at {
+                session.session.ended_at = Some(ended_at);
+            }
             self.session_store.update_session(session_id, &session).await?;
-            // Record a status event when possible
-            let _ = self
-                .session_store
-                .add_session_event(
-                    session_id,
-                    SessionEvent::status(
-                        SessionStatus::Paused,
-                        chrono::Utc::now().timestamp_millis() as u64,
-                    ),
-                )
-                .await;
         }
         Ok(())
     }
 
-    /// Resume a paused task by updating its status to Running.
-    pub async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
-        if let Some(mut session) = self.session_store.get_session(session_id).await? {
-            session.session.status = SessionStatus::Running;
-            self.session_store.update_session(session_id, &session).await?;
-            let _ = self
-                .session_store
-                .add_session_event(
-                    session_id,
-                    SessionEvent::status(
-                        SessionStatus::Running,
-                        chrono::Utc::now().timestamp_millis() as u64,
-                    ),
-                )
-                .await;
+    /// Pause a running task through the runtime controller boundary.
+    pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(());
+        };
+
+        if matches!(
+            session.session.status,
+            SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Stopped
+                | SessionStatus::Paused
+        ) {
+            return Ok(());
         }
+
+        let has_running_task = self.running_tasks.read().await.contains_key(session_id);
+        let requires_runtime_signal = has_running_task
+            || matches!(
+                session.session.status,
+                SessionStatus::Running | SessionStatus::Resuming
+            );
+
+        self.transition_session_status(session_id, SessionStatus::Pausing, None).await?;
+
+        #[cfg(unix)]
+        {
+            let runtime_signalled =
+                self.send_runtime_signal(session_id, libc::SIGSTOP as u32).await?;
+            if requires_runtime_signal && !runtime_signalled {
+                anyhow::bail!(
+                    "runtime controller is not connected for running session {session_id}"
+                );
+            }
+        }
+
+        self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
+        Ok(())
+    }
+
+    /// Resume a paused task through the runtime controller boundary.
+    pub async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(());
+        };
+
+        if matches!(
+            session.session.status,
+            SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Stopped
+                | SessionStatus::Running
+        ) {
+            return Ok(());
+        }
+
+        self.transition_session_status(session_id, SessionStatus::Resuming, None)
+            .await?;
+
+        #[cfg(unix)]
+        {
+            let has_running_task = self.running_tasks.read().await.contains_key(session_id);
+            let runtime_signalled =
+                self.send_runtime_signal(session_id, libc::SIGCONT as u32).await?;
+            if has_running_task && !runtime_signalled {
+                anyhow::bail!(
+                    "runtime controller is not connected for paused session {session_id}"
+                );
+            }
+        }
+
+        self.transition_session_status(session_id, SessionStatus::Running, None).await?;
         Ok(())
     }
 
@@ -1732,27 +1802,76 @@ impl TaskExecutor {
 
     /// Stop a running task
     pub async fn stop_task(&self, session_id: &str) -> Result<()> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(());
+        };
+
+        if matches!(
+            session.session.status,
+            SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Stopped
+        ) {
+            return Ok(());
+        }
+
+        self.transition_session_status(session_id, SessionStatus::Stopping, None)
+            .await?;
+
         if let Some(handle) = self.running_tasks.write().await.remove(session_id) {
             handle.abort();
         }
 
-        if let Some(mut internal_session) = self.session_store.get_session(session_id).await? {
-            if !matches!(
-                internal_session.session.status,
-                SessionStatus::Completed
-                    | SessionStatus::Failed
-                    | SessionStatus::Cancelled
-                    | SessionStatus::Stopped
-            ) {
-                internal_session.session.status = SessionStatus::Stopped;
-                internal_session.session.ended_at = Some(chrono::Utc::now());
-                self.session_store.update_session(session_id, &internal_session).await?;
-            }
-        }
+        self.transition_session_status(
+            session_id,
+            SessionStatus::Stopped,
+            Some(chrono::Utc::now()),
+        )
+        .await?;
 
         self.cleanup_session_socket(session_id).await;
 
         // Clean up command trace bridge if it exists
+        self.cleanup_command_trace_bridge(session_id).await;
+
+        Ok(())
+    }
+
+    /// Force-cancel a running task.
+    pub async fn cancel_task(&self, session_id: &str) -> Result<()> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(());
+        };
+
+        if matches!(
+            session.session.status,
+            SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Stopped
+        ) {
+            return Ok(());
+        }
+
+        self.transition_session_status(session_id, SessionStatus::Stopping, None)
+            .await?;
+
+        #[cfg(unix)]
+        let _runtime_signalled = self.send_runtime_signal(session_id, libc::SIGTERM as u32).await?;
+
+        if let Some(handle) = self.running_tasks.write().await.remove(session_id) {
+            handle.abort();
+        }
+
+        self.transition_session_status(
+            session_id,
+            SessionStatus::Cancelled,
+            Some(chrono::Utc::now()),
+        )
+        .await?;
+
+        self.cleanup_session_socket(session_id).await;
         self.cleanup_command_trace_bridge(session_id).await;
 
         Ok(())
@@ -3640,6 +3759,141 @@ mod tests {
 
         Ok(())
     }
+
+    async fn create_executor_session_with_status(
+        status: SessionStatus,
+    ) -> anyhow::Result<(TaskExecutor, Arc<DatabaseSessionStore>, String)> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let session_id = store.create_session(&make_request()).await?.pop().unwrap();
+
+        let mut session = store.get_session(&session_id).await?.expect("session should exist");
+        session.session.status = status;
+        store.update_session(&session_id, &session).await?;
+
+        Ok((executor, store, session_id))
+    }
+
+    #[cfg(unix)]
+    async fn connect_runtime_recorder(
+        executor: &TaskExecutor,
+        session_id: &str,
+    ) -> anyhow::Result<BoxedIpcStream> {
+        executor.ensure_task_manager_listener().await?;
+        let mut stream = ipc_connect(&executor.task_manager_socket_path).await?;
+        let id_bytes = session_id.as_bytes();
+        stream.write_all(&(id_bytes.len() as u32).to_le_bytes()).await?;
+        stream.write_all(id_bytes).await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if executor.recorder_senders.lock().await.contains_key(session_id) {
+                return Ok(stream);
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "recorder was not registered for {session_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn read_signal(stream: &mut BoxedIpcStream) -> anyhow::Result<u32> {
+        match timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(stream),
+        )
+        .await??
+        {
+            TaskManagerMessage::Signal(signal) => Ok(signal),
+            other => anyhow::bail!("expected runtime signal frame, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_executor_pause_resume_send_runtime_signals_and_update_state() -> anyhow::Result<()>
+    {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let mut recorder = connect_runtime_recorder(&executor, &session_id).await?;
+
+        executor.pause_task(&session_id).await?;
+        assert_eq!(read_signal(&mut recorder).await?, libc::SIGSTOP as u32);
+        let paused =
+            store.get_session(&session_id).await?.expect("session should exist after pause");
+        assert_eq!(paused.session.status, SessionStatus::Paused);
+
+        executor.resume_task(&session_id).await?;
+        assert_eq!(read_signal(&mut recorder).await?, libc::SIGCONT as u32);
+        let resumed = store
+            .get_session(&session_id)
+            .await?
+            .expect("session should exist after resume");
+        assert_eq!(resumed.session.status, SessionStatus::Running);
+
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Paused)),
+            "pause should persist a paused status event: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Running)),
+            "resume should persist a running status event: {events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_executor_cancel_sends_runtime_signal_aborts_handle_and_updates_state()
+    -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let mut recorder = connect_runtime_recorder(&executor, &session_id).await?;
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await?;
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+
+        executor.cancel_task(&session_id).await?;
+        assert_eq!(read_signal(&mut recorder).await?, libc::SIGTERM as u32);
+        assert!(
+            !executor.running_tasks.read().await.contains_key(&session_id),
+            "cancel_task should remove the running task handle"
+        );
+
+        let cancelled = store
+            .get_session(&session_id)
+            .await?
+            .expect("session should exist after cancel");
+        assert_eq!(cancelled.session.status, SessionStatus::Cancelled);
+        assert!(
+            cancelled.session.ended_at.is_some(),
+            "cancelled session should have ended_at"
+        );
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Cancelled)),
+            "cancel should persist a cancelled status event: {events:?}"
+        );
+
+        Ok(())
+    }
+
     fn make_request() -> CreateTaskRequest {
         CreateTaskRequest {
             tenant_id: None,

@@ -31,12 +31,14 @@ use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
     CreateTaskResponse, FleetAssignment, LlmApiStyle, LlmProviderConfig,
     LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest, ResumeTaskRequest,
-    SessionStatus, TaskControlResponse, TaskDiffResponse, TaskExecutorEngineConfig,
+    SessionStatus, TaskControlAffectedSession, TaskControlFailedSession, TaskControlResponse,
+    TaskControlSkippedSession, TaskControlStatus, TaskDiffResponse, TaskExecutorEngineConfig,
     TaskFilterQuery, TaskLinks, TaskSessionsResponse,
 };
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
+    http::StatusCode,
 };
 use std::path::Path as FilePath;
 use std::path::PathBuf;
@@ -880,42 +882,306 @@ fn parse_loop_state_fields(content: &str) -> (Option<String>, Option<String>) {
     (phase, executive_summary)
 }
 
-/// Pause a task - STUB
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskLifecycleOperation {
+    Pause,
+    Resume,
+    Stop,
+    Cancel,
+}
+
+impl TaskLifecycleOperation {
+    fn success_status(self) -> TaskControlStatus {
+        match self {
+            TaskLifecycleOperation::Pause => TaskControlStatus::Paused,
+            TaskLifecycleOperation::Resume => TaskControlStatus::Running,
+            TaskLifecycleOperation::Stop => TaskControlStatus::Stopped,
+            TaskLifecycleOperation::Cancel => TaskControlStatus::Cancelled,
+        }
+    }
+
+    fn transitional_status(self) -> Option<SessionStatus> {
+        match self {
+            TaskLifecycleOperation::Pause => Some(SessionStatus::Pausing),
+            TaskLifecycleOperation::Resume => Some(SessionStatus::Resuming),
+            TaskLifecycleOperation::Stop | TaskLifecycleOperation::Cancel => {
+                Some(SessionStatus::Stopping)
+            }
+        }
+    }
+
+    fn final_status(self) -> SessionStatus {
+        match self {
+            TaskLifecycleOperation::Pause => SessionStatus::Paused,
+            TaskLifecycleOperation::Resume => SessionStatus::Running,
+            TaskLifecycleOperation::Stop => SessionStatus::Stopped,
+            TaskLifecycleOperation::Cancel => SessionStatus::Cancelled,
+        }
+    }
+
+    fn is_actionable(self, status: &SessionStatus) -> bool {
+        match self {
+            TaskLifecycleOperation::Pause => matches!(
+                status,
+                SessionStatus::Queued
+                    | SessionStatus::Provisioning
+                    | SessionStatus::Running
+                    | SessionStatus::Resuming
+            ),
+            TaskLifecycleOperation::Resume => {
+                matches!(status, SessionStatus::Paused | SessionStatus::Pausing)
+            }
+            TaskLifecycleOperation::Stop => matches!(
+                status,
+                SessionStatus::Queued
+                    | SessionStatus::Provisioning
+                    | SessionStatus::Running
+                    | SessionStatus::Pausing
+                    | SessionStatus::Paused
+                    | SessionStatus::Resuming
+            ),
+            TaskLifecycleOperation::Cancel => matches!(
+                status,
+                SessionStatus::Queued
+                    | SessionStatus::Provisioning
+                    | SessionStatus::Running
+                    | SessionStatus::Pausing
+                    | SessionStatus::Paused
+                    | SessionStatus::Resuming
+                    | SessionStatus::Stopping
+            ),
+        }
+    }
+
+    fn skip_reason(self, status: &SessionStatus) -> &'static str {
+        if is_terminal_session_status(status) {
+            return "session already in terminal state";
+        }
+
+        match (self, status) {
+            (TaskLifecycleOperation::Pause, SessionStatus::Paused | SessionStatus::Pausing) => {
+                "session already paused"
+            }
+            (TaskLifecycleOperation::Resume, SessionStatus::Running | SessionStatus::Resuming) => {
+                "session already running"
+            }
+            (TaskLifecycleOperation::Stop, SessionStatus::Stopping) => "session already stopping",
+            (TaskLifecycleOperation::Cancel, SessionStatus::Cancelled) => {
+                "session already cancelled"
+            }
+            (TaskLifecycleOperation::Pause, _) => "session status is not pauseable",
+            (TaskLifecycleOperation::Resume, _) => "session status is not resumable",
+            (TaskLifecycleOperation::Stop, _) => "session status is not stoppable",
+            (TaskLifecycleOperation::Cancel, _) => "session status is not cancellable",
+        }
+    }
+}
+
+fn is_terminal_session_status(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
+}
+
+async fn update_lifecycle_session_status(
+    state: &AppState,
+    session_id: &str,
+    status: SessionStatus,
+) -> anyhow::Result<SessionStatus> {
+    let Some(mut session) = state.session_store.get_session(session_id).await? else {
+        anyhow::bail!("session disappeared during lifecycle fan-out");
+    };
+
+    session.session.status = status.clone();
+    if is_terminal_session_status(&status) {
+        session.session.ended_at = Some(chrono::Utc::now());
+    }
+    state.session_store.update_session(session_id, &session).await?;
+    Ok(status)
+}
+
+async fn current_session_status(state: &AppState, session_id: &str) -> Option<SessionStatus> {
+    state
+        .session_store
+        .get_session(session_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|session| session.session.status)
+}
+
+async fn call_lifecycle_controller(
+    state: &AppState,
+    operation: TaskLifecycleOperation,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let Some(controller) = state.task_controller.as_ref() else {
+        return Ok(());
+    };
+
+    match operation {
+        TaskLifecycleOperation::Pause => controller.pause_task(session_id).await,
+        TaskLifecycleOperation::Resume => controller.resume_task(session_id).await,
+        TaskLifecycleOperation::Stop => controller.stop_task(session_id).await,
+        TaskLifecycleOperation::Cancel => controller.cancel_task(session_id).await,
+    }
+}
+
+async fn task_lifecycle_fanout(
+    tenant_ctx: TenantContext,
+    state: AppState,
+    task_id: String,
+    operation: TaskLifecycleOperation,
+) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
+    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task = task_store
+        .get(&ah_local_db::TaskId(task_id.clone()))
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?;
+    if task.is_none() {
+        return Err(ServerError::TaskNotFound(task_id));
+    }
+
+    let filters = ah_rest_api_contract::FilterQuery {
+        status: None,
+        agent: None,
+        project_id: None,
+        tenant_id: None,
+        task_id: Some(task_id.clone()),
+    };
+    let sessions = state
+        .session_store
+        .list_sessions(&filters)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to list task sessions: {e}")))?;
+
+    let mut affected_sessions = Vec::new();
+    let mut skipped_sessions = Vec::new();
+    let mut failed_sessions = Vec::new();
+
+    for session in sessions {
+        let session_id = session.id.clone();
+        if !operation.is_actionable(&session.status) {
+            skipped_sessions.push(TaskControlSkippedSession {
+                id: session_id,
+                status: session.status.clone(),
+                reason: operation.skip_reason(&session.status).to_string(),
+            });
+            continue;
+        }
+
+        if let Some(transitional) = operation.transitional_status() {
+            if let Err(err) =
+                update_lifecycle_session_status(&state, &session_id, transitional).await
+            {
+                failed_sessions.push(TaskControlFailedSession {
+                    id: session_id.clone(),
+                    status: current_session_status(&state, &session_id).await,
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        }
+
+        if let Err(err) = call_lifecycle_controller(&state, operation, &session_id).await {
+            failed_sessions.push(TaskControlFailedSession {
+                id: session_id.clone(),
+                status: current_session_status(&state, &session_id).await,
+                error: err.to_string(),
+            });
+            continue;
+        }
+
+        match update_lifecycle_session_status(&state, &session_id, operation.final_status()).await {
+            Ok(status) => affected_sessions.push(TaskControlAffectedSession {
+                id: session_id.clone(),
+                status,
+            }),
+            Err(err) => failed_sessions.push(TaskControlFailedSession {
+                id: session_id.clone(),
+                status: current_session_status(&state, &session_id).await,
+                error: err.to_string(),
+            }),
+        }
+    }
+
+    let status = if failed_sessions.is_empty() {
+        if affected_sessions.is_empty() {
+            TaskControlStatus::Unchanged
+        } else {
+            operation.success_status()
+        }
+    } else {
+        TaskControlStatus::Partial
+    };
+
+    let http_status = if failed_sessions.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+
+    Ok((
+        http_status,
+        Json(TaskControlResponse {
+            id: task_id,
+            status,
+            affected_sessions,
+            skipped_sessions,
+            failed_sessions,
+            message: None,
+        }),
+    ))
+}
+
+/// Pause a task.
 ///
 /// POST /api/v1/tasks/{task_id}/pause
 pub async fn pause_task(
-    State(_state): State<AppState>,
-    Path(_task_id): Path<String>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
     Json(_request): Json<PauseTaskRequest>,
-) -> ServerResult<Json<TaskControlResponse>> {
-    Err(ServerError::NotImplemented(
-        "Task pause is now handled by the loop driver.".to_string(),
-    ))
+) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
+    task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Pause).await
 }
 
-/// Resume a task - STUB
+/// Resume a task.
 ///
 /// POST /api/v1/tasks/{task_id}/resume
 pub async fn resume_task(
-    State(_state): State<AppState>,
-    Path(_task_id): Path<String>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
     Json(_request): Json<ResumeTaskRequest>,
-) -> ServerResult<Json<TaskControlResponse>> {
-    Err(ServerError::NotImplemented(
-        "Task resume is now handled by the loop driver.".to_string(),
-    ))
+) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
+    task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Resume).await
 }
 
-/// Cancel a task - STUB
+/// Stop a task gracefully.
 ///
-/// POST /api/v1/tasks/{task_id}/cancel
+/// POST /api/v1/tasks/{task_id}/stop
+pub async fn stop_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
+    task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Stop).await
+}
+
+/// Cancel a task immediately.
+///
+/// DELETE /api/v1/tasks/{task_id}
 pub async fn cancel_task(
-    State(_state): State<AppState>,
-    Path(_task_id): Path<String>,
-) -> ServerResult<Json<TaskControlResponse>> {
-    Err(ServerError::NotImplemented(
-        "Task cancellation is now handled by the loop driver.".to_string(),
-    ))
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
+    task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Cancel).await
 }
 
 /// Get sessions for a task - STUB

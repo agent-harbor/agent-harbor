@@ -1,0 +1,698 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{File, metadata},
+    io::Write,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{CreateTaskParams, Database, TaskStore, TenantContext};
+use ah_rest_api_contract::{
+    CreateTaskRequest, OutputConfig, PauseTaskRequest, RepoConfig, RepoMode, ResumeTaskRequest,
+    RuntimeConfig, RuntimeType, SessionEvent, SessionLogLevel, SessionStatus, TaskControlResponse,
+    TaskControlStatus,
+};
+use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_server::{
+    Server, ServerConfig,
+    dependencies::TaskController,
+    fleet_assignment::DynamicHostRegistry,
+    models::{DatabaseSessionStore, SessionStore},
+    state::{AppState, TaskContextFileRegistry},
+};
+use async_trait::async_trait;
+use futures::StreamExt;
+use tokio::{process::Child, sync::Mutex, task::JoinHandle};
+use uuid::Uuid;
+
+struct TestLog {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ah-rest-m2-{name}-{}.log", Uuid::new_v4()));
+        let file = File::create(&path).expect("create log file");
+        Self { path, file }
+    }
+
+    fn record(&mut self, msg: impl AsRef<str>) {
+        writeln!(self.file, "{}", msg.as_ref()).expect("write log line");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LifecycleCall {
+    Pause(String),
+    Resume(String),
+    Stop(String),
+    Cancel(String),
+}
+
+#[derive(Default)]
+struct LifecycleHarness {
+    calls: Arc<Mutex<Vec<LifecycleCall>>>,
+    fail_on: Arc<Mutex<HashMap<String, String>>>,
+    paused: Arc<Mutex<HashSet<String>>>,
+    pumps: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    children: Arc<Mutex<HashMap<String, Child>>>,
+    child_pids: Arc<Mutex<HashMap<String, u32>>>,
+    cancel_calls: AtomicUsize,
+}
+
+impl LifecycleHarness {
+    async fn fail_session(&self, session_id: &str, error: &str) {
+        self.fail_on.lock().await.insert(session_id.to_string(), error.to_string());
+    }
+
+    async fn clear_failures(&self) {
+        self.fail_on.lock().await.clear();
+    }
+
+    async fn maybe_fail(&self, session_id: &str) -> anyhow::Result<()> {
+        if let Some(error) = self.fail_on.lock().await.get(session_id).cloned() {
+            anyhow::bail!("{error}");
+        }
+        Ok(())
+    }
+
+    async fn calls(&self) -> Vec<LifecycleCall> {
+        self.calls.lock().await.clone()
+    }
+
+    async fn start_log_pump(&self, store: Arc<DatabaseSessionStore>, session_id: String) {
+        let paused_sessions = Arc::clone(&self.paused);
+        let pump_session_id = session_id.clone();
+        let handle = tokio::spawn(async move {
+            let mut counter = 0usize;
+            loop {
+                let paused = paused_sessions.lock().await.contains(&pump_session_id);
+                if !paused {
+                    counter += 1;
+                    let _ = store
+                        .add_session_event(
+                            &pump_session_id,
+                            SessionEvent::log(
+                                SessionLogLevel::Info,
+                                format!("tool output {counter}"),
+                                None,
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
+        });
+        self.pumps.lock().await.push(handle);
+    }
+
+    async fn register_child(&self, session_id: &str, child: Child) -> u32 {
+        let pid = child.id().expect("child pid");
+        self.child_pids.lock().await.insert(session_id.to_string(), pid);
+        self.children.lock().await.insert(session_id.to_string(), child);
+        pid
+    }
+
+    async fn pids(&self) -> Vec<u32> {
+        self.child_pids.lock().await.values().copied().collect()
+    }
+
+    async fn abort_pumps(&self) {
+        for handle in self.pumps.lock().await.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+#[async_trait]
+impl TaskController for LifecycleHarness {
+    async fn stop_task(&self, session_id: &str) -> anyhow::Result<()> {
+        self.calls.lock().await.push(LifecycleCall::Stop(session_id.to_string()));
+        self.maybe_fail(session_id).await
+    }
+
+    async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
+        self.calls.lock().await.push(LifecycleCall::Pause(session_id.to_string()));
+        self.maybe_fail(session_id).await?;
+        self.paused.lock().await.insert(session_id.to_string());
+        Ok(())
+    }
+
+    async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
+        self.calls.lock().await.push(LifecycleCall::Resume(session_id.to_string()));
+        self.maybe_fail(session_id).await?;
+        self.paused.lock().await.remove(session_id);
+        Ok(())
+    }
+
+    async fn cancel_task(&self, session_id: &str) -> anyhow::Result<()> {
+        self.calls.lock().await.push(LifecycleCall::Cancel(session_id.to_string()));
+        self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+        self.maybe_fail(session_id).await?;
+
+        let child = self.children.lock().await.remove(session_id);
+        if let Some(mut child) = child {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
+        }
+        Ok(())
+    }
+}
+
+struct M2Server {
+    base_url: String,
+    handle: JoinHandle<ah_rest_server::ServerResult<()>>,
+    db: Arc<Database>,
+    store: Arc<DatabaseSessionStore>,
+    harness: Arc<LifecycleHarness>,
+}
+
+impl Drop for M2Server {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn spawn_m2_server() -> anyhow::Result<M2Server> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let harness = Arc::new(LifecycleHarness::default());
+
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+
+    let state = AppState {
+        db: Arc::clone(&db),
+        config: config.clone(),
+        session_store: store.clone(),
+        task_controller: Some(harness.clone()),
+        agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
+        mock_control_state: None,
+        starting_point_provider: None,
+        host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
+        server_port: None,
+        ahr_event_writers: None,
+        tray_metrics: None,
+        task_context_files: Arc::new(TaskContextFileRegistry::new()),
+    };
+
+    let server = Server::with_state(config, state).await?;
+    let bound = server.bind().await?;
+    let addr = bound.local_addr();
+    let base_url = format!("http://{addr}");
+    let handle = tokio::spawn(bound.serve());
+    wait_for_health(&base_url).await;
+
+    Ok(M2Server {
+        base_url,
+        handle,
+        db,
+        store,
+        harness,
+    })
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = reqwest::Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn sample_task_request(session_count: usize) -> CreateTaskRequest {
+    CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: "complete REST M2 lifecycle test".into(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: Some("in_place".into()),
+        sandbox: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".into(),
+            },
+            model: "sonnet".into(),
+            count: session_count,
+            settings: HashMap::new(),
+            display_name: Some("sonnet".into()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+async fn create_task_with_sessions(
+    db: &Arc<Database>,
+    store: &Arc<DatabaseSessionStore>,
+    statuses: &[SessionStatus],
+) -> anyhow::Result<(String, Vec<String>)> {
+    let tenant = TenantContext::default();
+    let task_id = Uuid::new_v4().to_string();
+    TaskStore::new(db.pool(), &tenant)
+        .create(&CreateTaskParams {
+            id: Some(ah_local_db::TaskId(task_id.clone())),
+            prompt: "complete REST M2 lifecycle test".into(),
+            workspace_path: None,
+        })
+        .await?;
+
+    let ids = store.create_session(&sample_task_request(statuses.len())).await?;
+    let db_sessions = ah_local_db::SessionStore::new(db.pool(), &tenant);
+    for (session_id, status) in ids.iter().zip(statuses.iter()) {
+        let mut record = db_sessions.get(session_id).await?.expect("session record should exist");
+        record.task_id = Some(task_id.clone());
+        record.status = status.to_string();
+        if matches!(
+            status,
+            SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Stopped
+        ) {
+            record.ended_at = Some(chrono::Utc::now().to_rfc3339());
+        }
+        db_sessions.update(&record).await?;
+
+        let mut internal =
+            store.get_session(session_id).await?.expect("internal session should exist");
+        internal.session.status = status.clone();
+        if record.ended_at.is_some() {
+            internal.session.ended_at = Some(chrono::Utc::now());
+        }
+        store.update_session(session_id, &internal).await?;
+    }
+
+    Ok((task_id, ids))
+}
+
+fn rest_client(server: &M2Server) -> RestClient {
+    RestClient::from_url(&server.base_url, AuthConfig::default()).expect("client")
+}
+
+async fn log_count(client: &RestClient, session_id: &str) -> usize {
+    let history = client.get_session_events_history(session_id, Some(200)).await.expect("history");
+    history
+        .get("events")
+        .and_then(|v| v.as_array())
+        .map(|events| {
+            events
+                .iter()
+                .filter(|event| event.get("type").and_then(|v| v.as_str()) == Some("log"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+async fn wait_for_log_count(client: &RestClient, session_id: &str, min_count: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if log_count(client, session_id).await >= min_count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session {session_id} did not reach {min_count} log events"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+fn response_ids(response: &TaskControlResponse) -> HashSet<String> {
+    response.affected_sessions.iter().map(|session| session.id.clone()).collect()
+}
+
+#[tokio::test]
+async fn test_task_lifecycle_fanout_mixed_session_states() -> anyhow::Result<()> {
+    let mut log = TestLog::new("fanout-mixed");
+    let server = spawn_m2_server().await?;
+    let (task_id, ids) = create_task_with_sessions(
+        &server.db,
+        &server.store,
+        &[
+            SessionStatus::Running,
+            SessionStatus::Paused,
+            SessionStatus::Completed,
+            SessionStatus::Running,
+        ],
+    )
+    .await?;
+    server.harness.fail_session(&ids[3], "injected pause failure").await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/tasks/{task_id}/pause", server.base_url))
+        .json(&PauseTaskRequest {
+            reason: Some("mixed state test".into()),
+        })
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let body: TaskControlResponse = response.json().await?;
+    log.record(format!("partial body: {body:?}"));
+
+    assert_eq!(body.status, TaskControlStatus::Partial);
+    assert_eq!(body.affected_sessions.len(), 1);
+    assert_eq!(body.affected_sessions[0].id, ids[0]);
+    assert_eq!(body.affected_sessions[0].status, SessionStatus::Paused);
+    assert_eq!(body.failed_sessions.len(), 1);
+    assert_eq!(body.failed_sessions[0].id, ids[3]);
+    assert_eq!(body.failed_sessions[0].status, Some(SessionStatus::Pausing));
+    assert!(
+        body.failed_sessions[0].error.contains("injected pause failure"),
+        "partial failure should include controller error"
+    );
+    assert!(
+        body.skipped_sessions
+            .iter()
+            .any(|s| s.id == ids[1] && s.reason == "session already paused")
+    );
+    assert!(
+        body.skipped_sessions
+            .iter()
+            .any(|s| s.id == ids[2] && s.reason == "session already in terminal state")
+    );
+
+    let calls_after_first_pause = server.harness.calls().await;
+    assert_eq!(
+        calls_after_first_pause
+            .iter()
+            .filter(|call| matches!(call, LifecycleCall::Pause(_)))
+            .count(),
+        2,
+        "only actionable running sessions should reach the runtime controller"
+    );
+
+    server.harness.clear_failures().await;
+    let client = rest_client(&server);
+    let repeated = client.pause_task(&task_id, &PauseTaskRequest::default()).await?;
+    log.record(format!("repeated body: {repeated:?}"));
+    assert_eq!(repeated.status, TaskControlStatus::Unchanged);
+    assert!(repeated.affected_sessions.is_empty());
+    assert!(repeated.failed_sessions.is_empty());
+    assert_eq!(repeated.skipped_sessions.len(), 4);
+    assert_eq!(
+        server.harness.calls().await,
+        calls_after_first_pause,
+        "idempotent repeated pause should not call the runtime controller again"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn e2e_complete_rest_m2_pause_resume_task() -> anyhow::Result<()> {
+    let mut log = TestLog::new("pause-resume");
+    let server = spawn_m2_server().await?;
+    let (task_id, ids) = create_task_with_sessions(
+        &server.db,
+        &server.store,
+        &[
+            SessionStatus::Running,
+            SessionStatus::Running,
+            SessionStatus::Completed,
+        ],
+    )
+    .await?;
+    let client = rest_client(&server);
+
+    server.harness.start_log_pump(Arc::clone(&server.store), ids[0].clone()).await;
+    server.harness.start_log_pump(Arc::clone(&server.store), ids[1].clone()).await;
+
+    wait_for_log_count(&client, &ids[0], 2).await;
+    wait_for_log_count(&client, &ids[1], 2).await;
+
+    let paused = client
+        .pause_task(
+            &task_id,
+            &PauseTaskRequest {
+                reason: Some("black-box pause".into()),
+            },
+        )
+        .await?;
+    log.record(format!("pause body: {paused:?}"));
+    assert_eq!(paused.status, TaskControlStatus::Paused);
+    assert_eq!(
+        response_ids(&paused),
+        HashSet::from([ids[0].clone(), ids[1].clone()])
+    );
+    assert_eq!(paused.skipped_sessions.len(), 1);
+    assert_eq!(paused.skipped_sessions[0].id, ids[2]);
+    assert_eq!(paused.skipped_sessions[0].status, SessionStatus::Completed);
+
+    let counts_after_pause = (
+        log_count(&client, &ids[0]).await,
+        log_count(&client, &ids[1]).await,
+    );
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        (
+            log_count(&client, &ids[0]).await,
+            log_count(&client, &ids[1]).await
+        ),
+        counts_after_pause,
+        "log output must not advance while task is paused"
+    );
+
+    let resumed = client
+        .resume_task(
+            &task_id,
+            &ResumeTaskRequest {
+                message: Some("continue".into()),
+            },
+        )
+        .await?;
+    log.record(format!("resume body: {resumed:?}"));
+    assert_eq!(resumed.status, TaskControlStatus::Running);
+    assert_eq!(
+        response_ids(&resumed),
+        HashSet::from([ids[0].clone(), ids[1].clone()])
+    );
+
+    wait_for_log_count(&client, &ids[0], counts_after_pause.0 + 1).await;
+    wait_for_log_count(&client, &ids[1], counts_after_pause.1 + 1).await;
+
+    server.harness.abort_pumps().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn e2e_complete_rest_m2_stop_stops_actionable_sessions() -> anyhow::Result<()> {
+    let mut log = TestLog::new("stop-actionable");
+    let server = spawn_m2_server().await?;
+    let (task_id, ids) = create_task_with_sessions(
+        &server.db,
+        &server.store,
+        &[
+            SessionStatus::Running,
+            SessionStatus::Paused,
+            SessionStatus::Completed,
+            SessionStatus::Running,
+        ],
+    )
+    .await?;
+    let client = rest_client(&server);
+
+    let stopped = client.stop_task(&task_id).await?;
+    log.record(format!("stop body: {stopped:?}"));
+
+    assert_eq!(stopped.status, TaskControlStatus::Stopped);
+    assert_eq!(
+        response_ids(&stopped),
+        HashSet::from([ids[0].clone(), ids[1].clone(), ids[3].clone()])
+    );
+    assert_eq!(stopped.skipped_sessions.len(), 1);
+    assert_eq!(stopped.skipped_sessions[0].id, ids[2]);
+    assert_eq!(stopped.skipped_sessions[0].status, SessionStatus::Completed);
+
+    let calls_after_stop = server.harness.calls().await;
+    assert_eq!(
+        calls_after_stop
+            .iter()
+            .filter(|call| matches!(call, LifecycleCall::Stop(_)))
+            .count(),
+        3,
+        "stop should reach the runtime controller for every non-terminal session"
+    );
+
+    let repeated = client.stop_task(&task_id).await?;
+    log.record(format!("repeated stop body: {repeated:?}"));
+    assert_eq!(repeated.status, TaskControlStatus::Unchanged);
+    assert!(repeated.affected_sessions.is_empty());
+    assert_eq!(
+        server.harness.calls().await,
+        calls_after_stop,
+        "idempotent repeated stop must not call controller again"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn e2e_complete_rest_m2_cancel_kills_running_processes() -> anyhow::Result<()> {
+    let mut log = TestLog::new("cancel-kills");
+    let server = spawn_m2_server().await?;
+    let (task_id, ids) = create_task_with_sessions(
+        &server.db,
+        &server.store,
+        &[
+            SessionStatus::Running,
+            SessionStatus::Running,
+            SessionStatus::Completed,
+        ],
+    )
+    .await?;
+    let client = rest_client(&server);
+
+    for session_id in ids.iter().take(2) {
+        let child = long_running_child()?;
+        let pid = server.harness.register_child(session_id, child).await;
+        log.record(format!("spawned child {pid} for {session_id}"));
+    }
+    let pids = server.harness.pids().await;
+
+    let mut stream = client.stream_session_events(&ids[0]).await?;
+    let cancelled = client.cancel_task(&task_id).await?;
+    log.record(format!("cancel body: {cancelled:?}"));
+
+    assert_eq!(cancelled.status, TaskControlStatus::Cancelled);
+    assert_eq!(
+        response_ids(&cancelled),
+        HashSet::from([ids[0].clone(), ids[1].clone()])
+    );
+    assert_eq!(cancelled.skipped_sessions.len(), 1);
+    assert_eq!(cancelled.skipped_sessions[0].id, ids[2]);
+
+    let saw_cancel_sse = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = stream.next().await {
+            if matches!(event?, SessionEvent::Status(status) if status.status == SessionStatus::Cancelled) {
+                return Ok::<bool, ah_rest_client::RestClientError>(true);
+            }
+        }
+        Ok(false)
+    })
+    .await??;
+    assert!(saw_cancel_sse, "SSE stream should report cancellation");
+
+    for pid in pids {
+        assert!(!process_exists(pid), "child process {pid} should be gone");
+    }
+
+    let history = client.get_session_events_history(&ids[0], Some(200)).await?;
+    let saw_cancel_history = history
+        .get("events")
+        .and_then(|v| v.as_array())
+        .map(|events| {
+            events.iter().any(|event| {
+                event.get("type").and_then(|v| v.as_str()) == Some("status")
+                    && event.get("status").and_then(|v| v.as_str()) == Some("cancelled")
+            })
+        })
+        .unwrap_or(false);
+    assert!(saw_cancel_history, "history should report cancellation");
+
+    let cancel_calls = server.harness.cancel_calls.load(Ordering::SeqCst);
+    let repeated = client.cancel_task(&task_id).await?;
+    log.record(format!("repeated cancel body: {repeated:?}"));
+    assert_eq!(repeated.status, TaskControlStatus::Unchanged);
+    assert!(repeated.affected_sessions.is_empty());
+    assert_eq!(
+        server.harness.cancel_calls.load(Ordering::SeqCst),
+        cancel_calls,
+        "idempotent repeated cancel must not call controller again"
+    );
+
+    Ok(())
+}
+
+fn long_running_child() -> anyhow::Result<Child> {
+    #[cfg(unix)]
+    {
+        Ok(tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?)
+    }
+    #[cfg(windows)]
+    {
+        Ok(tokio::process::Command::new("cmd")
+            .args(["/C", "ping -n 60 127.0.0.1 > NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?)
+    }
+}
+
+fn process_exists(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        false
+    }
+}

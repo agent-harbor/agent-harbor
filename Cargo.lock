@@ -1890,6 +1890,7 @@ dependencies = [
  "httpdate",
  "hyper 1.8.1",
  "jsonwebtoken",
+ "libc",
  "mime_guess",
  "mockall 0.13.1",
  "proptest",

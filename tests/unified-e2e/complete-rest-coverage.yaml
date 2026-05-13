@@ -24,6 +24,8 @@ endpoints:
     scenarios: [complete-rest-m2-pause-resume-task]
   - endpoint: POST /api/v1/tasks/{id}/resume
     scenarios: [complete-rest-m2-pause-resume-task]
+  - endpoint: POST /api/v1/tasks/{id}/stop
+    scenarios: [complete-rest-m2-stop-stops-actionable-sessions]
   - endpoint: DELETE /api/v1/tasks/{id}
     scenarios: [complete-rest-m2-cancel-kills-running-processes]
   - endpoint: POST /api/v1/tasks/{id}/feedback

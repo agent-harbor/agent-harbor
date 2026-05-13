@@ -1069,6 +1069,22 @@ impl SessionStore for DatabaseSessionStore {
         {
             let tenant = ah_local_db::TenantContext::default();
             let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+            let mut record = record;
+            if let Some(existing) = session_store.get(session_id).await? {
+                record.task_id = existing.task_id;
+                record.repo_id = existing.repo_id;
+                record.workspace_id = existing.workspace_id;
+                record.agent_id = existing.agent_id;
+                record.runtime_id = existing.runtime_id;
+                record.multiplexer_kind = existing.multiplexer_kind;
+                record.mux_session = existing.mux_session;
+                record.mux_window = existing.mux_window;
+                record.pane_left = existing.pane_left;
+                record.pane_right = existing.pane_right;
+                record.pid_agent = existing.pid_agent;
+                record.log_path = existing.log_path;
+                record.workspace_path = existing.workspace_path;
+            }
             session_store.update(&record).await?;
         }
 

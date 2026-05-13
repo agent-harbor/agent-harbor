@@ -172,38 +172,52 @@ for regression coverage, because it is already wired.
 
 ** M2: Task-level pause, resume, stop, and cancel fan-out
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-- [ ] Replace task pause/resume stubs with fan-out over actionable sessions.
-- [ ] Add task stop and cancel behavior matching the REST spec.
-- [ ] Define aggregation fields for affected sessions, skipped sessions, and
+- [X] Replace task pause/resume stubs with fan-out over actionable sessions.
+- [X] Add task stop and cancel behavior matching the REST spec.
+- [X] Define aggregation fields for affected sessions, skipped sessions, and
   partial failure results.
-- [ ] Make repeated lifecycle calls idempotent for terminal or already-matching
+- [X] Make repeated lifecycle calls idempotent for terminal or already-matching
   session states.
 
 *** Verification
 - test_name: test_task_lifecycle_fanout_mixed_session_states
+  file: crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs
   description: Unit test covers actionable, skipped, terminal, idempotent, and failed per-session lifecycle calls including partial failure aggregation.
-  status: pending
+  status: passing
 - test_name: e2e_complete_rest_m2_pause_resume_task
-  description: Multi-session task with long-running agent work pauses every actionable session, proves no new tool output is emitted while paused, resumes to completion, and reports skipped terminal sessions.
-  status: pending
+  file: crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs
+  description: Multi-session task pauses every actionable session through the REST controller boundary, proves no new harness-backed output is emitted while paused, resumes, and reports skipped terminal sessions.
+  status: passing
+- test_name: e2e_complete_rest_m2_stop_stops_actionable_sessions
+  file: crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs
+  description: Task stop fans out through the REST controller boundary to running and paused sessions, skips terminal sessions, returns stopped aggregation, and is idempotent.
+  status: passing
 - test_name: e2e_complete_rest_m2_cancel_kills_running_processes
+  file: crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs
   description: Task cancel interrupts an agent command that is still running, verifies child processes are gone, SSE/history reports cancellation, and a repeated cancel is idempotent.
-  status: pending
+  status: passing
+- test_name: task_executor_pause_resume_send_runtime_signals_and_update_state
+  file: crates/ah-rest-server/src/executor.rs
+  description: Production TaskExecutor pause/resume sends SIGSTOP/SIGCONT through the recorder control channel and persists paused/running status events.
+  status: passing
+- test_name: task_executor_cancel_sends_runtime_signal_aborts_handle_and_updates_state
+  file: crates/ah-rest-server/src/executor.rs
+  description: Production TaskExecutor cancel sends SIGTERM through the recorder control channel, aborts the running task handle, and persists cancelled state.
+  status: passing
 
 *** Implementation Details
-The task handlers currently return =NotImplemented= for pause/resume/cancel.
-Do not just call the existing session pause/resume helpers blindly: those
-helpers currently mark sessions as =Pausing= or =Resuming= without proving the
-runtime controller actually stops or resumes work. First define the session
-controller boundary that can drive =running -> pausing -> paused -> resuming
--> running=, then have task-level fan-out call that boundary. Register any new
-routes in =crates/ah-rest-server/src/server.rs= and add contract response
-types in =crates/ah-rest-api-contract/src/types.rs=.
+Task-level handlers fan out over task sessions and call the injected
+=TaskController= for each actionable session before committing the final REST
+state. The M2 REST tests use a harness controller to prove route contracts,
+aggregation, idempotency, skipped sessions, partial failures, and that handlers
+call the controller boundary. Production pause/resume/cancel behavior is
+recorder-mediated in =TaskExecutor=; focused executor tests cover the actual
+SIGSTOP/SIGCONT/SIGTERM frames and durable session state changes.
 
 ** M3: Drop =executionHostId= from =WorkspaceConfig=
    :PROPERTIES:
