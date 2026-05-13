@@ -346,7 +346,7 @@ impl Default for BackendsConfig {
 }
 
 /// A single OpenAI-compatible inference backend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BackendConfig {
     /// Human-readable backend name.
@@ -357,16 +357,6 @@ pub struct BackendConfig {
 
     /// Optional health endpoint path or URL.
     pub health_endpoint: Option<String>,
-}
-
-impl Default for BackendConfig {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            url: String::new(),
-            health_endpoint: None,
-        }
-    }
 }
 
 /// Metrics configuration
