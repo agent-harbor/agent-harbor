@@ -71,6 +71,12 @@
         codexInput = inputs'.codex;
       };
 
+      # numtide/nix-ai-tools renamed this package from `claude-code-acp`
+      # to `claude-agent-acp`. Keep accepting the old name so older lock files
+      # remain evaluable while newer lock files pick up the renamed package.
+      claude-code-acp-package =
+        inputs'.nix-ai-tools.packages.claude-code-acp or inputs'.nix-ai-tools.packages.claude-agent-acp;
+
       # Rust workspace source files
       # NOTE: Must include ALL workspace.members from Cargo.toml
       # workspace.exclude does NOT exclude explicitly listed members!
@@ -740,7 +746,7 @@
       # These binaries are sourced from nix-ai-tools, which provides maintained
       # packages and binary cache coverage for Darwin deploys.
       # ==========================================================================
-      claude-code-acp-bin = inputs'.nix-ai-tools.packages.claude-code-acp;
+      claude-code-acp-bin = claude-code-acp-package;
       claude-code-acp-alias = pkgs.runCommand "claude-code-acp-bin-alias" { } ''
         mkdir -p "$out/bin"
         if [ -x "${claude-code-acp-bin}/bin/claude-code-acp" ]; then
@@ -796,7 +802,7 @@
       # Total size: ~65MB (mostly npm dependencies)
       claude-code-acp-portable =
         let
-          claude-code-acp = inputs'.nix-ai-tools.packages.claude-code-acp;
+          claude-code-acp = claude-code-acp-package;
         in
         pkgs.runCommand "claude-code-acp-portable"
           {

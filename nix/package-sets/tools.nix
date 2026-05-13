@@ -75,6 +75,12 @@
       # Wrapper for goose from flake input (provides `goose-local` binary)
       goose-local-wrapper = mkFlakeInputWrapper "goose-local" inputs.goose;
 
+      # numtide/nix-ai-tools renamed this package from `claude-code-acp`
+      # to `claude-agent-acp`. Keep accepting the old name so older lock files
+      # remain evaluable while newer lock files pick up the renamed package.
+      claude-code-acp-package =
+        inputs'.nix-ai-tools.packages.claude-code-acp or inputs'.nix-ai-tools.packages.claude-agent-acp;
+
       # Claude Code with Playwright MCP pre-configured for browser automation
       # This wrapper sets up the Playwright MCP with nix-provided chromium browser
       # Usage: AGENT_BROWSER_PROFILE=<name> claude-with-playwright [claude-args...]
@@ -248,7 +254,7 @@
             inputs'.nix-ai-tools.packages.crush
             # inputs'.nix-ai-tools.packages.groq-code-cli
             inputs'.nix-ai-tools.packages.amp
-            inputs'.nix-ai-tools.packages.claude-code-acp
+            claude-code-acp-package
             inputs'.nix-ai-tools.packages.codex-acp
             inputs'.nix-ai-tools.packages.ccusage
             inputs'.nix-ai-tools.packages.ccusage-codex
@@ -365,12 +371,12 @@
 
         # Markdown and documentation tools
         markdownTools = [
-          pkgs.nodePackages.markdownlint-cli2
+          pkgs.markdownlint-cli2
           pkgs.lychee
           pkgs.vale
-          pkgs.nodePackages.cspell
-          pkgs.nodePackages.prettier
-          (pkgs.nodePackages."@mermaid-js/mermaid-cli")
+          pkgs.cspell
+          pkgs.prettier
+          pkgs.mermaid-cli
         ];
 
         # Copy/paste detection tools
@@ -395,7 +401,7 @@
           pkgs.shfmt # Shell script formatting
           pkgs.taplo # TOML formatting
           pkgs.addlicense # SPDX license header insertion
-          pkgs.nodePackages."@commitlint/cli" # Commit message linting
+          pkgs.commitlint # Commit message linting
           pkgs.cargo-sort # Cargo.toml dependency sorting
           pkgs.ripgrep # Used by check-merge-conflict hook
         ];
