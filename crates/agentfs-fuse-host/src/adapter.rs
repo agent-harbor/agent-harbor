@@ -403,10 +403,19 @@ impl AgentFsFuse {
         let trace_writes = std::env::var("AGENTFS_FUSE_TRACE_WRITES")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        // Passthrough is controlled by the FsConfig the daemon writes for
+        // us; `AGENTFS_FUSE_PASSTHROUGH=0` is an explicit kill switch for
+        // ad-hoc runs where the user wants to bypass the negotiation
+        // entirely (e.g. when reproducing a non-passthrough code path).
+        // Anything else — unset, `1`, `true` — leaves the config in
+        // charge.
         #[cfg(target_os = "linux")]
-        let enable_passthrough = std::env::var("AGENTFS_FUSE_PASSTHROUGH")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let enable_passthrough = {
+            let kill_switch = std::env::var("AGENTFS_FUSE_PASSTHROUGH")
+                .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+                .unwrap_or(false);
+            config.cache.enable_passthrough && !kill_switch
+        };
 
         let inflight_writes = Arc::new(AtomicU64::new(0));
         let max_write_depth = Arc::new(AtomicU64::new(0));

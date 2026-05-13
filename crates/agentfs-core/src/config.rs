@@ -70,6 +70,25 @@ pub struct CachePolicy {
     /// (cargo, ninja, …); leave off for read-mostly workloads.
     #[serde(default)]
     pub direct_io: bool,
+    /// Attempt to negotiate `FUSE_PASSTHROUGH` at session init so the
+    /// kernel routes `read(2)`/`write(2)` for handles with a real backing
+    /// path straight to the backing fd, bypassing the userspace daemon
+    /// for the hot I/O path.  Required for parallel build workloads on
+    /// HostFs-backed mounts to dodge the cross-process read-after-write
+    /// race that surfaces as flaky `E0463: can't find crate`.  Falls
+    /// back gracefully when the kernel lacks the capability (Linux
+    /// < 6.9 or `CONFIG_FUSE_PASSTHROUGH=n`) — the negotiation just
+    /// logs the rejection and the adapter continues with regular FUSE
+    /// reads/writes.  Per-handle passthrough is also a no-op for
+    /// InMemory backstores (no path to forward to), so defaulting on
+    /// is safe across all currently-supported backstores.  Set
+    /// `AGENTFS_FUSE_PASSTHROUGH=0` to force-disable as a kill switch.
+    #[serde(default = "default_enable_passthrough")]
+    pub enable_passthrough: bool,
+}
+
+fn default_enable_passthrough() -> bool {
+    true
 }
 
 impl Default for CachePolicy {
@@ -82,6 +101,7 @@ impl Default for CachePolicy {
             auto_cache: true,
             writeback_cache: false,
             direct_io: false,
+            enable_passthrough: true,
         }
     }
 }

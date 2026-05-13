@@ -193,11 +193,19 @@ async fn check_fuse_passthrough() -> Result<()> {
 
     if all_ok {
         println!();
-        println!("All prerequisites satisfied.  Enable passthrough in the FUSE host with:");
-        println!("    AGENTFS_FUSE_PASSTHROUGH=1 just clean-restart-ah-fs-snapshots-daemon");
         println!(
-            "Then verify negotiation in the daemon log: look for `Passthrough capability negotiated with kernel`."
+            "All prerequisites satisfied.  Passthrough is enabled by default in \
+             agent-harbor's FUSE host; on the next daemon restart"
         );
+        println!("    just clean-restart-ah-fs-snapshots-daemon");
+        println!(
+            "verify negotiation by inspecting the FUSE host log for the line \
+             `Passthrough capability negotiated with kernel`:"
+        );
+        println!(
+            "    cat \"$(target/release/ah-fs-snapshots-daemonctl print-log-dir)/../fuse-runtime/agentfs-fuse-host.log\""
+        );
+        println!("(Set `AGENTFS_FUSE_PASSTHROUGH=0` to disable as a kill switch for ad-hoc runs.)");
         Ok(())
     } else {
         println!();

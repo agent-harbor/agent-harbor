@@ -58,6 +58,7 @@ fn create_overlay_core(
             auto_cache: true,
             writeback_cache: false,
             direct_io: false,
+            enable_passthrough: true,
         },
         enable_xattrs: true,
         enable_ads: false,
