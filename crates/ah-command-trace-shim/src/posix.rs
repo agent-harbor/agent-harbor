@@ -11,12 +11,34 @@ use crate::hook_safe_io::HookSafeIO;
 use crate::passthrough::{PassthroughConfig, RewriteBuffers};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, OsString, c_void};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
+
+/// Concrete `SocketIO` implementation the shim uses on this platform.
+///
+/// macOS uses a direct-`libc::write` adapter so the trace path stays inside
+/// the hook-safe set of syscalls. Other Unixes use the stock client IO.
+#[cfg(target_os = "macos")]
+type ShimIO = HookSafeIO;
+#[cfg(not(target_os = "macos"))]
+type ShimIO = ah_command_trace_client::io_trait::StandardIO;
+
+fn make_shim_io() -> ShimIO {
+    #[cfg(target_os = "macos")]
+    {
+        HookSafeIO
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ah_command_trace_client::io_trait::StandardIO
+    }
+}
 
 extern "C" {
     static mut environ: *mut *mut libc::c_char;
@@ -39,41 +61,209 @@ macro_rules! macos_i32_to_usize {
 
 thread_local! {
     static IN_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Per-thread connection to the command trace server.
+    ///
+    /// The shim deliberately avoids a process-wide `static Mutex<Option<
+    /// CommandTraceClient<...>>>`. Two hazards motivate that:
+    ///
+    /// 1. **Fork-mutex deadlock.** Any thread holding such a mutex at the
+    ///    moment of `fork()` leaves the child with a `pthread_mutex_t`
+    ///    that is locked but ownerless. The child blocks forever on the
+    ///    next `lock()`. A `thread_local` has no shared state to inherit
+    ///    in a hazardous way: only the forking thread's slot survives
+    ///    into the child, and we re-establish it on the next access by
+    ///    detecting the PID mismatch.
+    /// 2. **Concurrent-writer framing corruption.** The wire protocol is
+    ///    `[u32 len][N body bytes]` over `AF_UNIX SOCK_STREAM`. The
+    ///    kernel does not atomically deliver multi-byte writes from
+    ///    concurrent writers on a stream socket; framing would interleave
+    ///    without serialization. One connection per thread means exactly
+    ///    one writer per fd, so serialization is implicit.
+    static CLIENT: RefCell<ThreadClient> = const {
+        RefCell::new(ThreadClient { owner_pid: 0, client: None })
+    };
 }
+
+struct ThreadClient {
+    /// PID of the process that opened `client`. Zero before first use.
+    /// If `getpid()` ever differs from this value we are in a forked
+    /// child: the fd inside `client` is shared with the parent and unsafe
+    /// to write to, so we drop it and reconnect from scratch.
+    owner_pid: u32,
+    client: Option<CommandTraceClient<ShimIO>>,
+}
+
+/// PID of the process that already self-reported. Lets us send exactly
+/// one self-`CommandStart` per process even though every thread maintains
+/// its own connection. After fork the inherited value is the parent's pid,
+/// so the first child thread loses the equality check and self-reports for
+/// the child.
+static SELF_REPORTED_PID: AtomicU32 = AtomicU32::new(0);
 
 struct TraceGuard;
 
 impl TraceGuard {
     fn try_enter() -> Option<Self> {
-        if IN_TRACE.with(|c| c.get()) {
-            None
-        } else {
-            IN_TRACE.with(|c| c.set(true));
-            Some(Self)
+        // `try_with` instead of `with`: during thread shutdown the TLS slot
+        // may already be destroyed. A hook firing then (e.g. from a
+        // destructor that writes to stderr) would otherwise panic with
+        // AccessError. `try_with` returns Err and we just fail open.
+        let already_in_trace = IN_TRACE.try_with(|c| c.get()).unwrap_or(true);
+        if already_in_trace {
+            return None;
         }
+        if IN_TRACE.try_with(|c| c.set(true)).is_err() {
+            return None;
+        }
+        Some(Self)
     }
 }
 
 impl Drop for TraceGuard {
     fn drop(&mut self) {
-        IN_TRACE.with(|c| c.set(false));
+        // Same reasoning as `try_enter`: ignore TLS-destroyed errors here so
+        // a hook firing on a dying thread does not panic during unwind.
+        let _ = IN_TRACE.try_with(|c| c.set(false));
     }
 }
-
-/// Global client connection to the command trace server
-#[cfg(target_os = "macos")]
-static CLIENT: Mutex<Option<CommandTraceClient<HookSafeIO>>> = Mutex::new(None);
-
-#[cfg(not(target_os = "macos"))]
-static CLIENT: Mutex<Option<CommandTraceClient<ah_command_trace_client::io_trait::StandardIO>>> =
-    Mutex::new(None);
 
 /// Tracks spawned child processes for CommandEnd event correlation.
 ///
 /// Maps child PID to the timestamp (in nanoseconds since Unix epoch) when
 /// the process was spawned. This is used to calculate duration when the
 /// process exits.
+///
+/// Access always goes through `try_lock` so a fork-inherited locked state
+/// fails open instead of deadlocking. The data is diagnostic — losing the
+/// occasional duration is acceptable; permanently blocking the shim is not.
 static SPAWNED_CHILDREN: Mutex<Option<HashMap<libc::pid_t, u64>>> = Mutex::new(None);
+
+/// Read `socket_path` from the shim state. Uses `try_lock` so a fork-
+/// inherited locked state on the shim-state mutex cannot stall us; returns
+/// `None` if the shim is not Ready or the lock cannot be acquired.
+fn shim_socket_path() -> Option<String> {
+    let state_mutex = crate::core::get_or_initialize_shim_state()?;
+    let state = state_mutex.try_lock().ok()?;
+    if let ShimState::Ready { socket_path, .. } = &*state {
+        Some(socket_path.clone())
+    } else {
+        None
+    }
+}
+
+/// Look up the stream type (stdout/stderr) for an fd. Returns `None` when
+/// the fd is not traced or the shim is not Ready.
+fn lookup_fd_stream(fd: i32) -> Option<crate::core::StreamType> {
+    let state_mutex = crate::core::get_or_initialize_shim_state()?;
+    let state = state_mutex.try_lock().ok()?;
+    if let ShimState::Ready { fd_table, .. } = &*state {
+        fd_table.get(&fd).copied()
+    } else {
+        None
+    }
+}
+
+/// Snapshot a clone of the current shim state for diagnostic
+/// `log_message` calls. Returns `None` when the state isn't accessible.
+fn current_shim_state() -> Option<ShimState> {
+    let state_mutex = crate::core::get_or_initialize_shim_state()?;
+    let state = state_mutex.try_lock().ok()?;
+    Some(state.clone())
+}
+
+/// Run `f` with this thread's connected client, establishing the
+/// connection lazily on first use and after fork. No-ops (instead of
+/// recursing or blocking) when the trace path is re-entered through our
+/// own hooked syscalls, when the shim is not Ready, or when the
+/// connection cannot be established.
+fn with_client<F>(f: F)
+where
+    F: FnOnce(&mut CommandTraceClient<ShimIO>),
+{
+    // Recursion guard. Inner writes go through libc::write which is
+    // hooked; without this every trace event would recurse infinitely.
+    let _trace_guard = match TraceGuard::try_enter() {
+        Some(g) => g,
+        None => return,
+    };
+
+    // `try_with` instead of `with`: during thread shutdown the CLIENT
+    // slot may already be destroyed, in which case any access panics with
+    // AccessError. We treat that as "no client available" and fail open.
+    let _ = CLIENT.try_with(|cell| {
+        // If this thread is already inside the borrow further up the stack
+        // (recursive call we didn't catch via TraceGuard for some reason),
+        // bail rather than panicking on RefCell re-borrow.
+        let mut tc = match cell.try_borrow_mut() {
+            Ok(tc) => tc,
+            Err(_) => return,
+        };
+
+        // Detect post-fork. The inherited fd is shared with the parent;
+        // writing to it would interleave with the parent's traffic at byte
+        // granularity and corrupt the framed protocol. Dropping the client
+        // closes the child's copy of the fd; the parent's fd is unaffected.
+        let me = unsafe { libc::getpid() } as u32;
+        if tc.owner_pid != me {
+            tc.client = None;
+            tc.owner_pid = me;
+        }
+
+        if tc.client.is_none() {
+            let socket_path = match shim_socket_path() {
+                Some(p) => p,
+                None => return,
+            };
+            let config =
+                match ClientConfig::builder("ah-command-trace-shim", env!("CARGO_PKG_VERSION"))
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+            let mut client =
+                match CommandTraceClient::connect(Path::new(&socket_path), &config, make_shim_io())
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if let Some(state) = current_shim_state() {
+                            core::log_message(
+                                &state,
+                                &format!("Connection attempt failed (will retry): {}", e),
+                            );
+                        }
+                        return;
+                    }
+                };
+
+            // Self-report exactly once per process. Loser of the CAS
+            // observes its own pid and skips. After fork, the inherited
+            // value is the parent's pid: the first child thread that
+            // reaches here swaps to its own pid and self-reports.
+            let prev = SELF_REPORTED_PID.swap(me, Ordering::Relaxed);
+            if prev != me {
+                if let Err(e) = client.send_command_start(build_self_command_start()) {
+                    if let Some(state) = current_shim_state() {
+                        core::log_message(
+                            &state,
+                            &format!("Failed to self-report CommandStart: {}", e),
+                        );
+                    }
+                }
+            }
+
+            if let Some(state) = current_shim_state() {
+                core::log_message(&state, "Command trace client initialized (self-reported)");
+            }
+            tc.client = Some(client);
+        }
+
+        if let Some(client) = tc.client.as_mut() {
+            f(client);
+        }
+    });
+}
 
 /// Register a spawned child process for later CommandEnd tracking.
 ///
@@ -84,7 +274,7 @@ fn register_spawned_child(pid: libc::pid_t) {
         .unwrap_or_default()
         .as_nanos() as u64;
 
-    if let Ok(mut guard) = SPAWNED_CHILDREN.lock() {
+    if let Ok(mut guard) = SPAWNED_CHILDREN.try_lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         map.insert(pid, start_time_ns);
     }
@@ -94,7 +284,7 @@ fn register_spawned_child(pid: libc::pid_t) {
 ///
 /// Called from wait/waitpid hooks when a child process exits.
 fn unregister_spawned_child(pid: libc::pid_t) -> Option<u64> {
-    if let Ok(mut guard) = SPAWNED_CHILDREN.lock() {
+    if let Ok(mut guard) = SPAWNED_CHILDREN.try_lock() {
         if let Some(map) = guard.as_mut() {
             return map.remove(&pid);
         }
@@ -102,66 +292,18 @@ fn unregister_spawned_child(pid: libc::pid_t) -> Option<u64> {
     None
 }
 
-/// Initialize the client connection to the command trace server
+/// Eagerly establish the calling thread's connection to the trace server.
+///
+/// Called from platform init paths so the first hook event has a warm
+/// socket. Per-thread design means other threads will still lazily
+/// connect on their first hook call.
 pub fn initialize_client() -> Result<(), Box<dyn std::error::Error>> {
-    // Prevent recursion during initialization
-    let _guard = match TraceGuard::try_enter() {
-        Some(g) => g,
-        None => return Ok(()),
-    };
-
-    let state_guard = match crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
-    {
-        Some(guard) => guard,
-        None => return Ok(()),
-    };
-
-    let (socket_path, state_clone) = match &*state_guard {
-        ShimState::Ready { socket_path, .. } => (socket_path.clone(), state_guard.clone()),
-        _ => return Ok(()),
-    };
-
-    drop(state_guard);
-
-    let config = ClientConfig::builder("ah-command-trace-shim", env!("CARGO_PKG_VERSION"))
-        .build()
-        .map_err(|e| format!("Failed to build client config: {}", e))?;
-
-    #[cfg(target_os = "macos")]
-    let io = HookSafeIO;
-    #[cfg(not(target_os = "macos"))]
-    let io = ah_command_trace_client::io_trait::StandardIO;
-
-    match CommandTraceClient::connect(Path::new(&socket_path), &config, io) {
-        Ok(mut client) => {
-            // Self-report this process so exec-based launches are captured.
-            let self_start = build_self_command_start();
-            if let Err(e) = client.send_command_start(self_start) {
-                core::log_message(
-                    &state_clone,
-                    &format!("Failed to self-report CommandStart: {}", e),
-                );
-            }
-
-            *CLIENT.lock().unwrap() = Some(client);
-            core::log_message(
-                &state_clone,
-                "Command trace client initialized (self-reported)",
-            );
-            Ok(())
-        }
-        Err(e) => {
-            core::log_message(
-                &state_clone,
-                &format!("Connection attempt failed (will retry): {}", e),
-            );
-            // Don't set state to Error - just return error and let caller retry
-            Err(e.into())
-        }
-    }
+    with_client(|_| ());
+    Ok(())
 }
 
-/// Send a CommandStart message, establishing connection if needed
+/// Send a CommandStart message, establishing the per-thread connection
+/// if needed.
 pub fn send_command_start(
     pid: u32,
     ppid: u32,
@@ -170,52 +312,7 @@ pub fn send_command_start(
     env: Vec<Vec<u8>>,
     cwd: Vec<u8>,
 ) {
-    // Prevent recursion/deadlock (e.g. if we hold CLIENT lock and write triggers hook)
-    let _guard = match TraceGuard::try_enter() {
-        Some(g) => g,
-        None => {
-            return;
-        }
-    };
-
-    // Check if shim is still ready before attempting connection
-    if let Some(ref state_guard) =
-        crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
-    {
-        if !matches!(**state_guard, crate::core::ShimState::Ready { .. }) {
-            // Shim is disabled or in error state, don't attempt connection
-            return;
-        }
-    } else {
-        // Can't access shim state, don't attempt connection
-        return;
-    }
-
-    // Try to get or establish a client connection
-    let mut client_guard = CLIENT.lock().unwrap();
-    if client_guard.is_none() {
-        drop(client_guard); // Release the lock before calling initialize_client
-
-        // Drop guard temporarily to allow initialize_client to re-enter (it has its own guard check)
-        drop(_guard);
-
-        if initialize_client().is_err() {
-            return;
-        }
-
-        // Re-acquire guard for the rest of this function
-        let _guard = match TraceGuard::try_enter() {
-            Some(g) => g,
-            None => return,
-        };
-
-        client_guard = CLIENT.lock().unwrap();
-        if client_guard.is_none() {
-            return;
-        }
-    }
-
-    if let Some(ref mut client) = *client_guard {
+    with_client(|client| {
         let start_time_ns = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -233,157 +330,71 @@ pub fn send_command_start(
         };
 
         let _ = client.send_command_start(command_start);
-    }
+    });
 }
 
-/// Send a CommandChunk message
+/// Send a CommandChunk message for output captured on `fd`.
 pub fn send_command_chunk(fd: i32, data: &[u8]) {
-    // Prevent recursion (e.g. if client logs to stderr or writes to traced FD)
-    let _guard = match TraceGuard::try_enter() {
-        Some(g) => g,
-        None => return,
-    };
-
-    let stream_type = if let Some(ref state_guard) =
-        crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
-    {
-        if let ShimState::Ready { fd_table, .. } = &**state_guard {
-            fd_table.get(&fd).copied()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if let Some(stream_type) = stream_type {
-        let mut client_guard = CLIENT.lock().unwrap();
-        // Ensure connected
-        if client_guard.is_none() {
-            drop(client_guard);
-
-            // Drop guard to allow initialize_client to run
-            drop(_guard);
-
-            if initialize_client().is_err() {
-                // Fail open: avoid writing diagnostics from within the hook path.
-                // Writing here can recurse back into this hook after the trace guard
-                // was intentionally dropped for reconnect.
-                return;
-            }
-
-            // Re-acquire guard
-            let _guard = match TraceGuard::try_enter() {
-                Some(g) => g,
-                None => return,
-            };
-
-            client_guard = CLIENT.lock().unwrap();
-            if client_guard.is_none() {
-                // Fail open: avoid recursive diagnostics from the hook path.
-                return;
-            }
-        }
-
-        if let Some(ref mut client) = *client_guard {
-            let timestamp_ns = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64;
-
-            let chunk = CommandChunk {
-                command_id: 0, // Server resolves this
-                stream_type: stream_type as u8,
-                sequence_no: 0,
-                data: data.to_vec(),
-                pty_offset: None,
-                timestamp_ns,
-            };
-
-            if let Err(e) = client.send_command_chunk(chunk) {
-                let msg = format!(
-                    "[ah-command-trace-shim] Failed to send CommandChunk: {}\n",
-                    e
-                );
-                unsafe {
-                    libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
-                }
-            }
-        }
-    }
-}
-
-/// Send a CommandEnd message for a terminated child process.
-///
-/// This is called from wait/waitpid/wait4 hooks when a child process exits.
-/// The function extracts exit code and signal information from the wait status
-/// and sends a CommandEnd event to the server.
-///
-/// # Arguments
-///
-/// * `pid` - The PID of the terminated child process
-/// * `status` - The wait status as returned by wait/waitpid (WIFEXITED, WIFSIGNALED, etc.)
-/// * `start_time_ns` - Optional start time from our tracking; if None, we use current time
-pub fn send_command_end(pid: libc::pid_t, status: libc::c_int, _start_time_ns: Option<u64>) {
-    // Prevent recursion/deadlock
-    let _guard = match TraceGuard::try_enter() {
-        Some(g) => g,
-        None => return,
-    };
-
-    // Check if shim is ready
-    if let Some(ref state_guard) =
-        crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
-    {
-        if !matches!(**state_guard, crate::core::ShimState::Ready { .. }) {
-            return;
-        }
-    } else {
+    let Some(stream_type) = lookup_fd_stream(fd) else {
         return;
-    }
+    };
 
-    // Try to get or establish a client connection
-    let mut client_guard = CLIENT.lock().unwrap();
-    if client_guard.is_none() {
-        drop(client_guard);
-        drop(_guard);
-
-        if initialize_client().is_err() {
-            return;
-        }
-
-        let _guard = match TraceGuard::try_enter() {
-            Some(g) => g,
-            None => return,
-        };
-
-        client_guard = CLIENT.lock().unwrap();
-        if client_guard.is_none() {
-            return;
-        }
-    }
-
-    if let Some(ref mut client) = *client_guard {
-        let end_time_ns = SystemTime::now()
+    with_client(|client| {
+        let timestamp_ns = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
 
-        // Extract exit code and signal from wait status using libc macros
-        // WIFEXITED: true if child terminated normally (via exit() or _exit())
-        // WEXITSTATUS: exit code if WIFEXITED is true
-        // WIFSIGNALED: true if child was terminated by a signal
-        // WTERMSIG: signal number if WIFSIGNALED is true
-        // Extract exit code and signal from wait status using libc macros
-        let (exit_code, signal) = if libc::WIFEXITED(status) {
-            (libc::WEXITSTATUS(status) as u32, 0u32)
-        } else if libc::WIFSIGNALED(status) {
-            (0u32, libc::WTERMSIG(status) as u32)
-        } else {
-            // Process was stopped or continued (WIFSTOPPED, WIFCONTINUED)
-            // We don't send CommandEnd for these cases
-            return;
+        let chunk = CommandChunk {
+            command_id: 0, // Server resolves this
+            stream_type: stream_type as u8,
+            sequence_no: 0,
+            data: data.to_vec(),
+            pty_offset: None,
+            timestamp_ns,
         };
+
+        if let Err(e) = client.send_command_chunk(chunk) {
+            let msg = format!(
+                "[ah-command-trace-shim] Failed to send CommandChunk: {}\n",
+                e
+            );
+            // SAFETY: write to stderr fd. The recursion guard around
+            // with_client suppresses our own write hook on this call.
+            unsafe {
+                libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+            }
+        }
+    });
+}
+
+/// Send a CommandEnd message for a terminated child process.
+///
+/// Called from wait/waitpid/wait4 hooks when a child exits. Decodes the
+/// wait status into exit code or termination signal; processes that were
+/// merely stopped/continued are skipped (we only report terminal states).
+///
+/// # Arguments
+///
+/// * `pid` - The PID of the terminated child process.
+/// * `status` - The wait status as returned by wait/waitpid.
+/// * `start_time_ns` - Optional start time from our tracking. Unused on
+///   the wire today; the server resolves CommandStart→CommandEnd by pid.
+pub fn send_command_end(pid: libc::pid_t, status: libc::c_int, _start_time_ns: Option<u64>) {
+    // Extract exit code or signal from wait status. Skip stopped/continued.
+    let (exit_code, signal) = if libc::WIFEXITED(status) {
+        (libc::WEXITSTATUS(status) as u32, 0u32)
+    } else if libc::WIFSIGNALED(status) {
+        (0u32, libc::WTERMSIG(status) as u32)
+    } else {
+        return;
+    };
+
+    with_client(|client| {
+        let end_time_ns = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
 
         let command_end = CommandEnd {
             command_id: 0, // Server resolves this based on PID
@@ -401,7 +412,7 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int, _start_time_ns: O
                 libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
             }
         }
-    }
+    });
 }
 
 /// Update FD mapping when a new FD is created from an old one
@@ -562,28 +573,13 @@ pub unsafe fn extract_command_info(
 
 stackable_hooks::hook! {
     unsafe fn fork() -> libc::pid_t => my_fork {
-        let pid = stackable_hooks::call_next!();
-
-        // In the child process, re-establish a fresh client connection so
-        // stdout/stderr from forked-but-not-exec'd children are still forwarded.
-        if pid == 0 {
-            // Reset any inherited client handle (sockets are not fork-safe).
-            if let Ok(mut guard) = CLIENT.lock() {
-                *guard = None;
-            }
-
-            // Only attempt to reconnect when the shim is ready; fail open otherwise.
-            if let Some(state_mutex) = crate::core::get_or_initialize_shim_state() {
-                if let Ok(state) = state_mutex.lock() {
-                    if matches!(*state, ShimState::Ready { .. }) {
-                        drop(state);
-                        let _ = initialize_client();
-                    }
-                }
-            }
-        }
-
-        pid
+        // Post-fork mutex hygiene is handled by the `pthread_atfork` child
+        // handler registered in `ensure_atfork_installed`: it resets the
+        // inherited static mutexes to a fresh, unlocked state and stamps
+        // the new owner PID. We deliberately do no extra work in this hook
+        // — any blocking lock here could deadlock on a mutex held by a
+        // non-forking thread in the parent at the moment of fork().
+        stackable_hooks::call_next!()
     }
 }
 

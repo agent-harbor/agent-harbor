@@ -93,23 +93,6 @@ async fn read_sse_events(http: &reqwest::Client, events_url: &str) -> String {
     body
 }
 
-fn sse_contains_marker(body: &str, marker: &str) -> bool {
-    for line in body.lines() {
-        if let Some(data) = line.strip_prefix("data: ") {
-            if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
-                for field in &["message", "content"] {
-                    if let Some(msg) = bytes_field_to_string(&event[field]) {
-                        if msg.contains(marker) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 fn sse_data_line_count(body: &str) -> usize {
     body.lines().filter(|l| l.starts_with("data: ")).count()
 }
@@ -1166,16 +1149,22 @@ async fn test_extended_pipeline_recording() {
         !initial_session_ids.is_empty(),
         "Task should have at least one session"
     );
-    let main_session_id = initial_session_ids[0].clone();
-    info!("Phase 1: main session = {}", main_session_id);
+    let startup_session_id = initial_session_ids[0].clone();
+    info!("Phase 1: startup session = {}", startup_session_id);
 
-    // Poll for completion — extended pipeline takes longer
+    // Poll for completion — extended pipeline takes longer and may emit the final
+    // marker on non-root session streams.
     let mut session_ids: Vec<String> = initial_session_ids.clone();
     let mut session_event_counts: HashMap<String, usize> = HashMap::new();
     let mut found_development_complete = false;
-    let deadline = Instant::now() + Duration::from_secs(120); // longer timeout for 3 milestones
+    let start_time = Instant::now();
+    let deadline = start_time + Duration::from_secs(120);
+    let mut last_poll_signature: Option<String> = None;
+    let mut stable_since: Option<Instant> = None;
+    const MIN_EXPECTED_SESSIONS: usize = 5;
+    const SESSION_QUIET_PERIOD: Duration = Duration::from_millis(1500);
 
-    while Instant::now() < deadline && !found_development_complete {
+    while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_secs(1)).await;
 
         // Check sessions list for new sessions
@@ -1194,27 +1183,46 @@ async fn test_extended_pipeline_recording() {
             }
         }
 
-        // Check main session for DEVELOPMENT_COMPLETE
-        let body = read_sse_events(
-            &http,
-            &format!("{}/sessions/{}/events", api_url, main_session_id),
-        )
-        .await;
-        let count = sse_data_line_count(&body);
-        session_event_counts.insert(main_session_id.clone(), count);
-
-        if sse_contains_marker(&body, "DEVELOPMENT_COMPLETE") {
-            found_development_complete = true;
-            info!(
-                "Phase 1: DEVELOPMENT_COMPLETE found after {}s",
-                (Instant::now() - (deadline - Duration::from_secs(120))).as_secs()
-            );
+        // Check all known sessions for the marker in historical event data.
+        for sid in &session_ids {
+            if let Some((count, contains_marker)) = read_history_summary(&http, &api_url, sid).await
+            {
+                session_event_counts.insert(sid.clone(), count);
+                if contains_marker && !found_development_complete {
+                    info!("Phase 1: DEVELOPMENT_COMPLETE found in session {}", sid);
+                    found_development_complete = true;
+                }
+            }
         }
+
+        let enough_sessions = session_ids.len() >= MIN_EXPECTED_SESSIONS;
+        let signature = session_poll_signature(&session_ids, &session_event_counts);
+        if found_development_complete && enough_sessions {
+            if last_poll_signature.as_deref() == Some(signature.as_str()) {
+                let stable_from = stable_since.get_or_insert_with(Instant::now);
+                if stable_from.elapsed() >= SESSION_QUIET_PERIOD {
+                    break;
+                }
+            } else {
+                stable_since = Some(Instant::now());
+            }
+        } else {
+            stable_since = None;
+        }
+        last_poll_signature = Some(signature);
+
+        info!(
+            "Phase 1: Polling... sessions={}, development_complete={}, stable_for_ms={}, remaining={:.0}s",
+            session_ids.len(),
+            found_development_complete,
+            stable_since.map(|since| since.elapsed().as_millis()).unwrap_or(0),
+            (deadline - Instant::now()).as_secs_f64()
+        );
     }
 
     let total_events: usize = session_event_counts.values().sum();
     info!(
-        "Phase 1 complete: {} sessions discovered, {} events on main session, COMPLETE={}",
+        "Phase 1 complete: {} sessions discovered, {} total events, COMPLETE={}",
         session_ids.len(),
         total_events,
         found_development_complete

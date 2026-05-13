@@ -12,9 +12,11 @@
 //! - `codex` binary (agent must be installed)
 
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::Result;
 use launcher_commands_e2e::{ProxyHandle, resolve_ah_bin, resolve_scenario_file};
+use tokio::process::Command as TokioCommand;
 
 /// Verify that the `ah` binary is reachable. Hard-fails with actionable message.
 fn require_ah_bin() -> std::path::PathBuf {
@@ -86,8 +88,11 @@ async fn test_codex_basic_launcher() -> Result<()> {
 
     let llm_api_url = format!("{}/v1", proxy.base_url());
 
-    // Run `ah codex` as a real process (prompt is positional)
-    let output = Command::new(&ah_bin)
+    // Run `ah codex` as a real process (prompt is positional) with a bounded
+    // wait so a hung child does not hang the test runner. `kill_on_drop`
+    // ensures the child is killed cross-platform when the future holding
+    // its handle is dropped (e.g. when the timeout below fires).
+    let child = TokioCommand::new(&ah_bin)
         .args([
             "codex",
             "--non-interactive",
@@ -101,8 +106,18 @@ async fn test_codex_basic_launcher() -> Result<()> {
             "Write a greeting file",
         ])
         .env("NO_COLOR", "1")
-        .output()
-        .unwrap_or_else(|e| panic!("Failed to run ah binary at {:?}: {}", ah_bin, e));
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap_or_else(|e| panic!("Failed to spawn ah binary at {:?}: {}", ah_bin, e));
+
+    let output =
+        match tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await {
+            Ok(wait_result) => wait_result
+                .unwrap_or_else(|e| panic!("Failed to run ah binary at {:?}: {}", ah_bin, e)),
+            Err(_) => panic!("`ah codex` timed out after 120 seconds"),
+        };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

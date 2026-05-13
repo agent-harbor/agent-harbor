@@ -183,7 +183,8 @@ impl ProxyHandle {
 impl Drop for ProxyHandle {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            warn!("ProxyHandle dropped without explicit cleanup, killing process");
+            // Avoid any logging in Drop: logging can panic during unwinding,
+            // and test teardown should be best-effort only.
             let _ = child.start_kill();
         }
     }
