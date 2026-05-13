@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Manage a per-worktree sudoers drop-in granting passwordless sudo on the
+# AgentFS daemon start/stop/restart scripts.  Used by
+# `just enable-agent-iteration-on-daemon` /
+# `just disable-agent-iteration-on-daemon` so an AI coding agent can
+# restart the daemon across iterations of a debugging loop without the
+# user having to type their password on every restart.
+#
+# The drop-in name embeds the worktree-specific workspace identifier
+# (the same one used in the daemon's socket path, e.g. `main-9bb84e3e`),
+# so multiple checkouts of the repo can co-exist with independent
+# drop-ins.  The granted commands are the absolute paths to the
+# scripts in *this* worktree — installing two worktrees never makes
+# either's drop-in apply to the other.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ACTION="${1:-}"
+
+if [[ "$ACTION" != "enable" && "$ACTION" != "disable" ]]; then
+  echo "Usage: $0 {enable|disable}" >&2
+  exit 64
+fi
+
+# Locate daemonctl for workspace-identifier derivation.  Built by the
+# Just target before invoking us, so it should exist by now.
+DAEMONCTL=""
+for candidate in "$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl" "$REPO_ROOT/target/debug/ah-fs-snapshots-daemonctl"; do
+  if [[ -x "$candidate" ]]; then
+    DAEMONCTL="$candidate"
+    break
+  fi
+done
+if [[ -z "$DAEMONCTL" ]]; then
+  echo "ERROR: ah-fs-snapshots-daemonctl binary not found in target/release or target/debug." >&2
+  echo "       Run: cargo build --release -p ah-fs-snapshots-daemon" >&2
+  exit 1
+fi
+
+# Workspace identifier — extract from the daemon socket path so both we
+# and the daemon agree on the value.  Path looks like
+# /run/user/1000/agentfsd/<identifier>/ah-fs-snapshots-daemon; we want
+# the directory component just before the basename.
+SOCKET_PATH="$("$DAEMONCTL" print-socket-path)"
+WORKSPACE_ID="$(basename "$(dirname "$SOCKET_PATH")")"
+if [[ -z "$WORKSPACE_ID" || "$WORKSPACE_ID" == "/" ]]; then
+  echo "ERROR: failed to derive workspace identifier from socket path: $SOCKET_PATH" >&2
+  exit 1
+fi
+
+DROP_IN="/etc/sudoers.d/ah-agent-iteration-$WORKSPACE_ID"
+USER_NAME="${SUDO_USER:-$USER}"
+
+case "$ACTION" in
+enable)
+  # Render the drop-in to a tempfile, validate via `visudo -c`, then
+  # install atomically as root.  visudo refuses to install if the
+  # syntax is wrong, which guards against bricking sudo access.
+  TMP="$(mktemp)"
+  trap 'rm -f "$TMP"' EXIT
+  cat >"$TMP" <<EOF
+# Managed by 'just enable-agent-iteration-on-daemon' for worktree:
+#     $REPO_ROOT
+# Workspace identifier: $WORKSPACE_ID
+# Remove with 'just disable-agent-iteration-on-daemon'.
+#
+# Grants $USER_NAME passwordless sudo for the three daemon-lifecycle
+# scripts in this worktree only.  The scripts internally invoke other
+# privileged commands (systemctl, systemd-run, mount, etc.); since
+# they're executed as root via this rule, those internal calls run
+# as root too and never re-prompt.
+$USER_NAME ALL=(root) NOPASSWD: $REPO_ROOT/scripts/start-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/stop-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh
+EOF
+
+  if ! sudo visudo -cf "$TMP" >/dev/null; then
+    echo "ERROR: generated sudoers fragment failed visudo validation. Contents:" >&2
+    cat "$TMP" >&2
+    exit 1
+  fi
+
+  # /etc/sudoers.d/ may not exist (e.g. NixOS without the includedir
+  # directive in /etc/sudoers).  Create it and verify the system's
+  # sudoers actually includes it before claiming success.
+  sudo install -d -m 0750 -o root -g root /etc/sudoers.d
+  sudo install -m 0440 -o root -g root "$TMP" "$DROP_IN"
+
+  # Confirm the rule is actually in effect by asking sudo to list
+  # what it would permit.  `sudo -ln` prints the matched rules
+  # without prompting for a password if any apply.
+  echo
+  echo "Installed: $DROP_IN"
+  echo
+  echo "Granted commands (run these without password prompt):"
+  echo "  sudo $REPO_ROOT/scripts/start-ah-fs-snapshots-daemon.sh"
+  echo "  sudo $REPO_ROOT/scripts/stop-ah-fs-snapshots-daemon.sh"
+  echo "  sudo $REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh"
+  echo
+  if sudo -nl "$REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh" >/dev/null 2>&1; then
+    echo "Verified: passwordless invocation of the restart script is active."
+  else
+    echo "WARNING: sudo cannot confirm the rule is active.  Either /etc/sudoers"
+    echo "         on this system does not include /etc/sudoers.d/ (NixOS may"
+    echo "         require \`security.sudo.extraRules\` instead), or another"
+    echo "         rule overrides this one.  Inspect with: sudo -ll"
+  fi
+  ;;
+disable)
+  if [[ -f "$DROP_IN" ]]; then
+    sudo rm -f "$DROP_IN"
+    echo "Removed: $DROP_IN"
+  else
+    echo "Nothing to remove at $DROP_IN"
+  fi
+  ;;
+esac

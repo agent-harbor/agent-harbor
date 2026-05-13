@@ -1681,6 +1681,29 @@ user-fuse-setup:
        }
     }}
 
+# Install a worktree-scoped sudoers drop-in that lets the current user
+# (or, equivalently, an AI coding agent acting on their behalf) restart
+# the ah-fs-snapshots-daemon without re-entering their password.  The
+# drop-in name embeds this worktree's workspace identifier (the same
+# one the daemon uses for its socket path), so multiple worktrees can
+# co-exist with independent rules.
+#
+# After running this once, the following commands work without a
+# password prompt:
+#   sudo scripts/start-ah-fs-snapshots-daemon.sh
+#   sudo scripts/stop-ah-fs-snapshots-daemon.sh
+#   sudo scripts/restart-ah-fs-snapshots-daemon.sh
+#
+# Use `just disable-agent-iteration-on-daemon` to remove the drop-in.
+enable-agent-iteration-on-daemon:
+    @cargo build --quiet --release -p ah-fs-snapshots-daemon
+    @scripts/manage-agent-iteration-sudoers.sh enable
+
+# Remove the worktree-scoped sudoers drop-in installed by
+# `enable-agent-iteration-on-daemon`.  Idempotent.
+disable-agent-iteration-on-daemon:
+    @scripts/manage-agent-iteration-sudoers.sh disable
+
 # Run basic filesystem smoke tests against a mounted FUSE filesystem
 # Usage: just test-fuse-basic /mnt/agentfs
 # Note: Mount the filesystem first with: just mount-fuse /mnt/agentfs
