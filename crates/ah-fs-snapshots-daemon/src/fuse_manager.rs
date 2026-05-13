@@ -992,15 +992,27 @@ async fn spawn_agentfs_host(
             // ambient-capability mechanism.  CAP_SYS_ADMIN is required for the
             // FUSE host to issue `FUSE_DEV_IOC_BACKING_OPEN`, the ioctl that
             // attaches a backing-file fd to a FUSE handle for the
-            // FUSE_PASSTHROUGH fast path; without it every backing-open
-            // returns EPERM and passthrough self-disables on first use.
+            // FUSE_PASSTHROUGH fast path.
+            //
+            // TODO(passthrough-eperm): on Linux 6.12 this sequence puts
+            // CAP_SYS_ADMIN into the child's permitted, effective, inheritable
+            // AND ambient sets (verified by reading `/proc/self/status` from
+            // inside the child immediately after exec) — yet
+            // `FUSE_DEV_IOC_BACKING_OPEN` still returns EPERM at the kernel's
+            // `capable(CAP_SYS_ADMIN)` check in `fuse_backing_open()`.  The
+            // exact reason isn't yet understood (file->f_cred captured at
+            // open time?  user-namespace mismatch?).  Until that's resolved
+            // the actual passthrough hot path needs the FUSE host to keep
+            // running as root, which means *not* hitting this branch.  The
+            // code below is kept correct so it's a one-line revert at the
+            // gate when the EPERM root cause is identified.
             unsafe {
                 let uid = request.uid;
                 let gid = request.gid;
                 cmd.pre_exec(move || {
                     // PR_SET_KEEPCAPS keeps the permitted-cap set across setuid;
                     // without it, switching uid→non-zero drops every permitted
-                    // capability, leaving us with nothing to re-raise.
+                    // capability.
                     if libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -1027,17 +1039,18 @@ async fn spawn_agentfs_host(
                     if libc::setuid(uid) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
+                    // After a 0 → non-zero setuid, the kernel marks the
+                    // process non-dumpable (SUID_DUMP_DISABLE).  Non-dumpable
+                    // processes have their ambient set cleared on execve, so
+                    // restore dumpable explicitly before the cap-raise.
+                    if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
 
-                    // Post-setuid: permitted set still holds every cap (thanks to
-                    // PR_SET_KEEPCAPS) but effective is empty.  Pin down a
-                    // *least-privilege* effective+permitted+inheritable set
-                    // containing only CAP_SYS_ADMIN, then raise it to the
-                    // ambient set so it survives `execve`.  After exec the FUSE
-                    // host process retains exactly CAP_SYS_ADMIN — enough for
-                    // the passthrough ioctl, nothing more.
-                    //
-                    // Capability layout (Linux v3): 64 bits split across two
-                    // u32 "datas".  CAP_SYS_ADMIN = 21 fits in the low word.
+                    // Pin a least-privilege capability set containing only
+                    // CAP_SYS_ADMIN, then raise it to ambient so it survives
+                    // execve.  Linux capability v3: 64 bits split across two
+                    // u32 datas; CAP_SYS_ADMIN = 21 fits in the low word.
                     const CAP_SYS_ADMIN: u32 = 21;
                     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
                     #[repr(C)]
@@ -1053,7 +1066,7 @@ async fn spawn_agentfs_host(
                     }
                     let header = CapUserHeader {
                         version: LINUX_CAPABILITY_VERSION_3,
-                        pid: 0, // self
+                        pid: 0,
                     };
                     let bit = 1u32 << CAP_SYS_ADMIN;
                     let data = [
@@ -1076,11 +1089,6 @@ async fn spawn_agentfs_host(
                     {
                         return Err(std::io::Error::last_os_error());
                     }
-                    // PR_CAP_AMBIENT_RAISE requires the cap to be in BOTH the
-                    // permitted and inheritable sets, which the capset above
-                    // arranged.  After exec the new process gets CAP_SYS_ADMIN
-                    // in its effective set via the ambient → permitted →
-                    // effective rule for binaries without file capabilities.
                     if libc::prctl(
                         libc::PR_CAP_AMBIENT,
                         libc::PR_CAP_AMBIENT_RAISE,

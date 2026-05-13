@@ -128,7 +128,17 @@ mod fuse_tests {
                 .args(["--backstore", "hostfs"])
                 .args(["--hostfs-root".as_ref(), backing.path().as_os_str()])
                 .args(["--mount-point".as_ref(), mount_path.as_os_str()])
-                .args(["--auto-unmount"])
+                // FUSE host runs as root (passthrough requires it on this
+                // host); allow-other lets the test process (uid=1000) read
+                // and write inside the mount.
+                .args(["--allow-other"])
+                // Intentionally NOT --auto-unmount: that routes the mount
+                // through the setuid `fusermount` helper rather than direct
+                // mount syscall, which changes which process's creds the
+                // kernel captures into `/dev/fuse`'s `f_cred` and breaks
+                // the passthrough BACKING_OPEN ioctl path (returns EPERM).
+                // The Drop impl on `DaemonMount` issues an explicit
+                // `daemonctl fuse unmount`, so we don't need auto-unmount.
                 .output()
                 .map_err(|e| format!("daemonctl fuse mount spawn: {e}"))?;
             if !out.status.success() {
@@ -196,7 +206,12 @@ mod fuse_tests {
     /// message if the metrics line isn't found — that itself is a failure
     /// signal because passthrough wasn't even attempted.
     fn read_passthrough_metrics(log_path: &Path) -> (u64, u64, u64) {
-        let text = fs::read_to_string(log_path).expect("read FUSE host log");
+        // The FUSE host log uses tracing's default formatter, which decorates
+        // field names with ANSI italic (`\x1b[3m…\x1b[0m`) and `=` with dim
+        // (`\x1b[2m…\x1b[0m`).  Strip every ESC-`[`-…`m` sequence so the
+        // resulting text matches the literal `key=value` we want to parse.
+        let raw = fs::read_to_string(log_path).expect("read FUSE host log");
+        let text = strip_ansi(&raw);
         let line = text
             .lines()
             .find(|l| l.contains("passthrough metrics snapshot"))
@@ -223,6 +238,29 @@ mod fuse_tests {
             extract("successes"),
             extract("ioctl_failed"),
         )
+    }
+
+    /// Strip CSI escape sequences (ESC `[` … `m`) — enough to clean tracing's
+    /// default formatter without depending on a full ANSI parser crate.
+    fn strip_ansi(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'm' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1; // consume the trailing `m`
+                }
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap_or_else(|_| s.to_string())
     }
 
     /// Heavy-stress regression for cross-process read-after-write under
