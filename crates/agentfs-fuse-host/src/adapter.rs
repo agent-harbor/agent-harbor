@@ -4,6 +4,61 @@
 //! AgentFS FUSE adapter implementation
 //!
 //! Maps FUSE operations to AgentFS Core calls.
+//!
+//! # Cross-process read-after-write coherency
+//!
+//! Parallel build workloads — `cargo`, `ninja`, `just` — race a
+//! writer process that produces an object file with a sibling reader
+//! that consumes it.  Under the default FUSE setup this race surfaces
+//! as flaky `E0463: can't find crate`: the reader's `read(2)` returns
+//! zero bytes even though the writer's `write(2)` and `close(2)` have
+//! already returned.  The root cause is that the FUSE WRITE reply
+//! carries no attributes (no `out_size` field in `fuse_write_out`),
+//! so the kernel's cached `inode.size` — captured at CREATE — never
+//! advances.  A subsequent `read(2)` from any process whose page
+//! cache still trusts the cached size short-circuits to EOF without
+//! issuing a single FUSE READ.
+//!
+//! Two complementary fixes are applied:
+//!
+//! 1. **`FOPEN_DIRECT_IO`** (per-handle, set via
+//!    `CachePolicy::direct_io`).  Every regular-file open replies
+//!    with this flag so the kernel bypasses its page cache and
+//!    serves every `read(2)` straight from a FUSE READ round-trip.
+//!    Closes the size-cache race at the cost of one round-trip per
+//!    read.  Always on for daemon-managed mounts.
+//!
+//! 2. **`FUSE_PASSTHROUGH`** (per-session, negotiated at `init`,
+//!    gated by `CachePolicy::enable_passthrough`).  When the kernel
+//!    accepts the capability and the open's user-path resolves to a
+//!    real backing file (`core.handle_backing_path`), the adapter
+//!    asks the kernel to take a backing-fd reference via the
+//!    `FUSE_DEV_IOC_BACKING_OPEN` ioctl, and subsequent `read(2)`s
+//!    and `write(2)`s on that fd run directly against the backing
+//!    file with no userspace round-trip.  Negotiation falls back
+//!    gracefully on Linux < 6.9 or `CONFIG_FUSE_PASSTHROUGH=n`.
+//!    Per-handle passthrough is a no-op for InMemory backstores —
+//!    `handle_backing_path` returns None there — so the default
+//!    `enable_passthrough = true` is safe across every backstore.
+//!
+//! ## Eager Upperization is a passthrough invariant
+//!
+//! Passthrough writes go *straight to the backing file* with no
+//! adapter-mediated stream-rewrite step.  That makes passthrough
+//! incompatible with lazy copy-up: a writable open against a
+//! `ContentId` still shared with a snapshot or sibling branch would
+//! mutate the shared base content directly, breaking CoW isolation
+//! for every consumer of that snapshot/branch.
+//!
+//! The contract is upheld in `agentfs_core::vfs::FsCore::open_in_branch`:
+//! when the requested open is writable AND the underlying stream
+//! shares its `ContentId` with another branch or snapshot, the core
+//! clones the content (`storage.clone_cow`) *before* returning the
+//! handle.  The handle that reaches `try_passthrough_open` is
+//! therefore always bound to a branch-private upper, and the
+//! backing path the adapter forwards to the kernel can never alias
+//! shared content.  See `vfs.rs` (`eager_upperize_for_write`) for
+//! the implementation and the CoW spec for the underlying rule.
 
 #[cfg(not(all(feature = "fuse", any(target_os = "linux", target_os = "macos"))))]
 compile_error!("This module requires the 'fuse' feature on Linux or macOS");

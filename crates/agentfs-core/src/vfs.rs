@@ -2,6 +2,38 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Virtual filesystem implementation for AgentFS Core
+//!
+//! # Eager Upperization on writable open
+//!
+//! `open_in_branch` enforces the *Eager Upperization* contract from
+//! the AgentFS spec: whenever a handle is opened for write, append,
+//! or truncate AND the underlying stream's `ContentId` is still
+//! shared with another branch or snapshot, the core clones the
+//! content (`storage.clone_cow`) *before* the handle is returned to
+//! the caller.  The clone is recorded in the stream entry and the
+//! shared `ContentId` is swapped for the new branch-private one
+//! under the same `nodes` lock that produced the handle, so no
+//! cross-branch observer can see the upper while it is being
+//! materialised.
+//!
+//! The motivation is FUSE passthrough.  The FUSE adapter
+//! (`agentfs-fuse-host::adapter`) hands the kernel a *backing-file*
+//! reference via `FUSE_DEV_IOC_BACKING_OPEN`; once that reference is
+//! taken, the kernel routes `write(2)` straight to the backing fd
+//! with no userspace mediation.  If the backing fd referenced a
+//! still-shared `ContentId`, a passthrough write would silently
+//! mutate the content seen by snapshots and sibling branches —
+//! violating CoW isolation in the most invisible way possible.
+//! Pushing the clone-CoW into the open path makes the upperization
+//! atomic with handle creation, so every subsequent code path
+//! (passthrough, regular FUSE write, FSKit, FFI client) sees a
+//! handle whose backing path is already branch-private.
+//!
+//! The rule is broader than just passthrough — it would apply
+//! identically to any FFI client that takes a `handle_backing_path`
+//! and writes to it out-of-band.  See `eager_upperize_for_write` for
+//! the implementation, and `crates/agentfs-fuse-host/src/adapter.rs`
+//! for the consumer-side contract.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions as StdOpenOptions;
