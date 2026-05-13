@@ -1495,11 +1495,11 @@ tree against HEAD. This captures all files written by agents during task executi
 > - A **session** runs inside a single branch and has a starting snapshot and (for completed sessions) an ending snapshot. The "session diff" is the snapshot diff between those two anchors — a derivation, not a primary concept.
 > - A **branch** has a base snapshot (the snapshot it was forked from) and a head snapshot (its current tip). The "branch diff" is again a snapshot diff.
 >
-> The canonical diff endpoint is therefore `GET /api/v1/snapshots/{a}/diff?against={b}`, implemented by the M7 AgentFS snapshot REST surface. Planned session and branch convenience endpoints will build on this primitive (see [Session Timeline and Time-Travel](#session-timeline-and-time-travel)). The current `GET /api/v1/tasks/{id}/diff` endpoint is a legacy convenience that picks an opinionated default (the primary branch's head vs HEAD on disk via `git diff`); it is preserved for backward compatibility with the existing Task Details page but **deprecated** in favor of the snapshot-based model.
+> The canonical diff endpoint is therefore `GET /api/v1/snapshots/{a}/diff?against={b}`, implemented by the M7 AgentFS snapshot REST surface. M8 implements the AgentFS branch convenience surface on top of that primitive. The session convenience diff remains planned with the broader session time-travel work (see [Session Timeline and Time-Travel](#session-timeline-and-time-travel)). The current `GET /api/v1/tasks/{id}/diff` endpoint is a legacy convenience that picks an opinionated default (the primary branch's head vs HEAD on disk via `git diff`); it is preserved for backward compatibility with the existing Task Details page but **deprecated** in favor of the snapshot-based model.
 
 - `GET /api/v1/tasks/{id}/diff` — **Deprecated.** Get the accumulated workspace diff for a task.
 
-  > **Status: Deprecated.** This endpoint runs `git diff` against the on-disk workspace, which only makes sense when the task has a single active branch and the workspace is a git repository with at least one commit. For multi-branch tasks (parallel agents, arena mode, time-travel forks) the result is ill-defined. New clients should consume the snapshot-based diff model described above; this endpoint will be removed after callers have migrated to the implemented snapshot endpoint and the planned AgentFS branch/session convenience surfaces.
+  > **Status: Deprecated.** This endpoint runs `git diff` against the on-disk workspace, which only makes sense when the task has a single active branch and the workspace is a git repository with at least one commit. For multi-branch tasks (parallel agents, arena mode, time-travel forks) the result is ill-defined. New clients should consume the snapshot-based diff model described above; this endpoint will be removed after callers have migrated to the implemented snapshot and AgentFS branch endpoints and the planned session convenience surface.
 
   Response `200 OK`:
 
@@ -1529,10 +1529,18 @@ Implemented M7 snapshot endpoints:
 - `DELETE /api/v1/snapshots/{id}` — delete snapshot metadata and persisted snapshot content by local id or `ah1s:` content id.
 - `GET /api/v1/snapshots/{a}/diff?against={b}` — diff two AgentFS snapshots by local id or `ah1s:` content id. This is the fundamental primitive every other snapshot-derived diff endpoint reduces to.
 
-Planned convenience endpoints:
+Implemented M8 AgentFS branch endpoints:
+
+- `GET /api/v1/branches` — list AgentFS task-management branches, optionally filtered by `workspacePath` or `sessionId`.
+- `POST /api/v1/branches` — create a branch from `fromSnapshot` (local snapshot id or `ah1s:` content id), with optional `name` and `sessionId`.
+- `GET /api/v1/branches/{id}` — return branch metadata, including workspace path, optional session id, base snapshot, head snapshot, creation time, and update time.
+- `DELETE /api/v1/branches/{id}` — delete branch metadata.
+- `GET /api/v1/branches/{id}/diff` — convenience that computes the diff between the branch's base snapshot and its head. Equivalent to `/snapshots/{base}/diff?against={head}`.
+- `GET /api/v1/branches/{id}/files/{path}` — read file content from the selected branch head snapshot, with path traversal protection and byte `Range` support.
+
+Planned session convenience endpoint:
 
 - `GET /api/v1/sessions/{id}/diff` — convenience that computes the diff between the session's starting snapshot and its ending snapshot (or the current head for sessions still running). Equivalent to `/snapshots/{start}/diff?against={end}` with the session's snapshot ids substituted.
-- `GET /api/v1/branches/{id}/diff` — convenience that computes the diff between the branch's base snapshot and its head. Equivalent to `/snapshots/{base}/diff?against={head}`.
 
 Snapshot diff returns:
 
@@ -1548,7 +1556,7 @@ Snapshot diff returns:
 }
 ```
 
-Where `from` and `to` describe the snapshots being compared and include both local `id` and content-addressed `contentId` values. The planned session and branch convenience endpoints will additionally include a `subject` field carrying the originating session id or branch id so clients can correlate.
+Where `from` and `to` describe the snapshots being compared and include both local `id` and content-addressed `contentId` values. The implemented branch diff response additionally includes a `subject` branch reference so clients can correlate. The planned session convenience diff is expected to include the analogous session subject when it lands.
 
 #### Task Context Files
 
@@ -2034,7 +2042,7 @@ Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search
 
 #### File Operations and Diffs
 
-> **Status: Planned (unimplemented as of 2026-05).** None of the per-file browser endpoints in this section currently have a handler in `ah-rest-server`. The Task Details page today obtains file change data via the deprecated `GET /api/v1/tasks/{id}/diff` endpoint (see [Task Diff](#task-diff)) and the SSE event stream. M7 implements the canonical snapshot diff primitive (`/snapshots/{a}/diff`); the session/branch convenience diffs and richer per-file browser endpoints described below remain a design target for the broader workspace/file subsystem.
+> **Status: Planned (unimplemented as of 2026-05).** None of the session-scoped per-file browser endpoints in this section currently have a handler in `ah-rest-server`. The Task Details page today obtains file change data via the deprecated `GET /api/v1/tasks/{id}/diff` endpoint (see [Task Diff](#task-diff)) and the SSE event stream. M7 implements the canonical snapshot diff primitive (`/snapshots/{a}/diff`), and M8 implements AgentFS branch list/get/create/delete/diff plus branch-head file reads at `/api/v1/branches/{id}/files/{path}`. The richer session file browser endpoints described below remain a design target for the broader workspace/file subsystem.
 
 Endpoints for TaskDetails page file browsing and diff viewing:
 
@@ -2217,7 +2225,7 @@ Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface 
 
 #### Session Timeline and Time-Travel
 
-> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for any endpoint in this section: `/timeline`, `/fs-snapshots`, `/moments`, `/seek`, `/session-branch`, `/summarize`, `/branches`, `/recording`. The `GET .../workspace/download` and `POST .../workspace/snapshot` endpoints described later in this section are likewise planned. This subsystem underpins the WebUI's click-to-branch and edit-to-branch affordances (see [WebUI-PRD §Forking Behavior](../WebUI-PRD.md#task-details-page)); both UI features are demonstrable in Storybook but not wired to a backend in production until this section is implemented.
+> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for the session-scoped endpoints in this section: `/timeline`, `/fs-snapshots`, `/moments`, `/seek`, `/session-branch`, `/summarize`, `/sessions/{id}/branches`, or `/recording`. The `GET .../workspace/download` and `POST .../workspace/snapshot` endpoints described later in this section are likewise planned. This does not apply to the implemented M8 task-management branch surface at `/api/v1/branches`. The broader session time-travel subsystem underpins the WebUI's click-to-branch and edit-to-branch affordances (see [WebUI-PRD §Forking Behavior](../WebUI-PRD.md#task-details-page)); both UI features are demonstrable in Storybook but not wired to a backend in production until this section is implemented.
 
 Endpoints for session history navigation, branching, and time-travel functionality:
 
@@ -3457,9 +3465,9 @@ notably:
 - `POST /api/v1/sessions/{taskId}/checkpoint` — checkpoint the agent's
   working state with a user-supplied message.
 - `GET /api/v1/branches/{branchId}/files/{path}` — single-file content for
-  VS Code's `FileSystemProvider` cross-task preview. Will live in this
-  spec's branches surface once [Complete-REST-API.milestones.org](../Complete-REST-API.milestones.org)
-  M8 lands.
+  VS Code's `FileSystemProvider` cross-task preview. This is implemented by
+  the M8 task-management branch surface; the Editor-Support work consumes it
+  instead of defining a separate file-preview endpoint.
 - The cross-machine sync family at `/api/v1/agentfs/*` — manifests, CAS
   blobs, prefetch, import lifecycle, share-URL issuance. See
   [AgentFS/Cross-Machine-Branch-Sharing.md](../AgentFS/Cross-Machine-Branch-Sharing.md)

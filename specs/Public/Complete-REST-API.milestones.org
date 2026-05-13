@@ -421,11 +421,10 @@ server.
   status: passing
 
 *** Implementation Details
-Coordinate with Editor-Support M3/M22 before implementation. The editor plan
-should keep sandbox-retarget, sandbox-diff, and stash endpoints, while this
-milestone owns branch file reads and branch metadata. If AgentFS does not yet
-have branch primitives that can expose base/head snapshots and file content,
-add that reusable library surface first, then adapt it to REST.
+The implemented M8 surface owns AgentFS task-management branch metadata, branch
+diffs, and local branch-head file reads. Editor-Support consumes
+=GET /api/v1/branches/{id}/files/{path}= for file preview while keeping
+sandbox-retarget, sandbox-diff, and stash endpoints in its own plan.
 
 ** M9: Snapshot-based diff API for Task Details
    :PROPERTIES:
