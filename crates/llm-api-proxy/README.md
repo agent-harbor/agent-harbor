@@ -75,6 +75,10 @@ Loads scenario definitions from YAML files, allowing you to define complex inter
 
 Supports weighted round-robin selection across multiple provider replicas. When fallback routing is enabled, the router will select among providers that share a logical name (e.g., regional OpenRouter deployments).
 
+#### Local Inference Backend Routing
+
+Can route OpenAI-compatible Chat Completions requests to self-hosted inference backends such as vLLM, llama-server, or Ollama. Backends are health checked, queried for served models through `/v1/models`, and selected with optional session affinity so repeated requests for the same session tend to stay on the same GPU server.
+
 ### REST API Integration
 
 The LLM API Proxy integrates with the Agent Harbor REST API to provide transparent proxying for agent tasks. When creating tasks via the REST API, you can configure the LLM provider and the proxy will be automatically enabled when needed.
@@ -313,6 +317,59 @@ config.routing.default_provider = Some("openrouter".to_string());
 let proxy = LlmApiProxy::new(config).await?;
 ```
 
+### Live Proxy Usage
+
+The `proxy` subcommand forwards real LLM requests to configured providers and, optionally, to local inference backends.
+
+```bash
+cargo run -p llm-api-proxy -- proxy \
+  --host 127.0.0.1 \
+  --port 18081 \
+  --provider openai
+```
+
+Use `--host 0.0.0.0` only when the service must be reachable from other machines. If the proxy is exposed beyond localhost, restrict access with firewall rules, a trusted network, or an authenticated reverse proxy.
+
+#### Local Backend Routing
+
+Pass one or more comma-separated backend base URLs with `--backends`:
+
+```bash
+cargo run -p llm-api-proxy -- proxy \
+  --host 0.0.0.0 \
+  --port 18081 \
+  --provider openai \
+  --backends http://gpu-001.local:8000,http://gpu-002.local:8000
+```
+
+Backend URLs are base URLs without `/v1`. The proxy uses each backend as follows:
+
+- Health probe: `GET <backend>/health`
+- Health fallback: `GET <backend>/v1/models`
+- Model discovery: `GET <backend>/v1/models`
+- Request forwarding: `POST <backend>/v1/chat/completions`
+
+Only healthy backends that advertise the requested model through `/v1/models` are eligible. If no healthy backend serves the requested model, the proxy falls through to normal provider routing.
+
+The local backend path forwards the original JSON request body to `/v1/chat/completions`. It is intended for OpenAI-compatible Chat Completions requests. Anthropic-format requests should be routed through a provider path that performs format conversion before reaching a local backend.
+
+Session affinity is enabled by default. The proxy uses a consistent hash over request/session metadata so repeated requests tend to stay on the same backend, which helps preserve KV cache locality. Disable this behavior when you prefer least-loaded routing for every request:
+
+```bash
+cargo run -p llm-api-proxy -- proxy \
+  --port 18081 \
+  --backends http://gpu-001.local:8000,http://gpu-002.local:8000 \
+  --no-session-affinity
+```
+
+Backend security notes:
+
+- Backend connections are plain HTTP unless the backend URL uses HTTPS.
+- Client headers are forwarded except hop-by-hop headers such as `host`, `connection`, `content-length`, and `transfer-encoding`.
+- Do not expose backend ports on an untrusted network.
+- Prefer local LAN, VPN, WireGuard, SSH tunnel, or mTLS/TLS termination for cross-host deployments.
+- Firewall both the proxy port and backend ports to the smallest required source range.
+
 ### Test Server Usage
 
 The test server provides a standalone executable for testing and development workflows.
@@ -500,6 +557,19 @@ routing:
   model_mappings:
     'claude-3-sonnet': 'anthropic'
     'gpt-4': 'openai'
+
+# Optional local inference backends. These are OpenAI-compatible servers
+# such as vLLM, llama-server, or Ollama.
+backends:
+  health_check_interval_secs: 10
+  session_affinity: true
+  backends:
+    - name: 'gpu-001'
+      url: 'http://gpu-001.local:8000'
+      health_endpoint: '/health'
+    - name: 'gpu-002'
+      url: 'http://gpu-002.local:8000'
+      health_endpoint: '/health'
 ```
 
 ### Environment Variables
@@ -511,6 +581,36 @@ export OPENROUTER_API_KEY="sk-or-v1-your-key-here"
 export ANTHROPIC_API_KEY="sk-ant-your-key-here"
 cargo run -p llm-api-proxy -- test-server --scenario-file scenario.yaml
 ```
+
+### Proxy Command Line Options
+
+The live proxy accepts these commonly used options:
+
+```bash
+cargo run -p llm-api-proxy -- proxy --help
+```
+
+**Server Configuration:**
+
+- `--host <HOST>`: Host address to bind (default: 127.0.0.1)
+- `--port <PORT>`: Port to bind (default: 18081)
+
+**Provider Routing:**
+
+- `--provider <PROVIDER>`: Default cloud provider for non-local requests
+- `--api-key <KEY>`: Override API key for the selected provider
+
+**Local Backend Routing:**
+
+- `--backends <URLS>`: Comma-separated local backend base URLs
+- `--no-session-affinity`: Disable consistent-hash session affinity and use least-loaded backend selection
+
+**Logging Options:**
+
+- `--request-log <PATH>`: File path to write request/response logs
+- `--log-headers`: Include HTTP headers in log entries
+- `--log-body`: Include request body content in logs
+- `--log-responses`: Include response payloads in logs
 
 ### Test Server Command Line Options
 

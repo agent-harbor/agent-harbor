@@ -23,7 +23,7 @@ use llm_api_proxy::{ExpectedEventData, LlmApiProxy, ProxyConfig};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -422,6 +422,10 @@ enum Commands {
         #[arg(long, default_value = "18081")]
         port: u16,
 
+        /// Host address to bind the proxy server to
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
         /// Target provider to proxy to (auto-detected from agent-type if not specified)
         #[arg(long)]
         provider: Option<String>,
@@ -456,6 +460,16 @@ enum Commands {
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
 
+        /// Comma-separated list of local inference backend URLs.
+        /// Enables health checking, model discovery, and session-affinity routing.
+        /// Example: --backends http://gpu-001:8000,http://gpu-002:8000
+        #[arg(long, value_delimiter = ',')]
+        backends: Option<Vec<String>>,
+
+        /// Disable session affinity (consistent hashing) for backend routing.
+        #[arg(long)]
+        no_session_affinity: bool,
+
         /// Capture all LLM API requests/responses (not just tool-bearing ones).
         /// When enabled, sends LlmApiCall notifications for every request,
         /// including thinking, planning, and text-only responses.
@@ -468,6 +482,10 @@ enum Commands {
         /// Port to bind the test server to
         #[arg(long, default_value = "18081")]
         port: u16,
+
+        /// Host address to bind the test server to
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
 
         /// Scenario file to use for mock responses
         #[arg(long)]
@@ -530,6 +548,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Proxy {
             port,
+            host,
             provider,
             api_key,
             request_log,
@@ -538,10 +557,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             log_responses,
             minimize_logs,
             notification_socket,
+            backends,
+            no_session_affinity,
             capture_all_llm_requests,
         } => {
             run_proxy_server(
                 port,
+                host,
                 provider,
                 api_key,
                 request_log,
@@ -550,12 +572,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log_responses,
                 minimize_logs,
                 notification_socket,
+                backends,
+                no_session_affinity,
                 capture_all_llm_requests,
             )
             .await?;
         }
         Commands::TestServer {
             port,
+            host,
             scenario_file,
             agent_type,
             agent_version,
@@ -571,6 +596,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             run_test_server(
                 port,
+                host,
                 scenario_file,
                 agent_type,
                 agent_version,
@@ -595,6 +621,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[allow(clippy::too_many_arguments)] // Function mirrors CLI shape for clarity
 async fn run_proxy_server(
     port: u16,
+    host: String,
     provider: Option<String>,
     api_key: Option<String>,
     request_log_path: Option<PathBuf>,
@@ -603,9 +630,12 @@ async fn run_proxy_server(
     log_responses: bool,
     minimize_logs: bool,
     notification_socket: Option<PathBuf>,
+    backends: Option<Vec<String>>,
+    no_session_affinity: bool,
     capture_all_llm_requests: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy server on port {}", port);
+    tracing::info!("Host bind address: {}", host);
     tracing::info!("Mode: Live proxy to real LLM APIs");
     tracing::info!("Target provider: {:?}", provider);
 
@@ -647,10 +677,35 @@ async fn run_proxy_server(
 
     // Create proxy configuration for live proxying
     let mut config = ProxyConfig::default();
+    config.server.host = host.clone();
     config.server.port = port;
     config.scenario.enabled = false; // Disable scenario mode
     config.routing.default_provider = provider.unwrap_or_else(|| "openai".to_string());
     config.scenario.minimize_logs = minimize_logs;
+
+    // Configure local inference backends.
+    if let Some(backend_urls) = backends {
+        if !backend_urls.is_empty() {
+            tracing::info!(
+                "Configuring {} local inference backends",
+                backend_urls.len()
+            );
+            let backend_configs: Vec<llm_api_proxy::config::BackendConfig> = backend_urls
+                .into_iter()
+                .enumerate()
+                .map(|(i, url)| llm_api_proxy::config::BackendConfig {
+                    name: format!("backend-{}", i + 1),
+                    url,
+                    health_endpoint: None,
+                })
+                .collect();
+            config.backends = Some(llm_api_proxy::config::BackendsConfig {
+                backends: backend_configs,
+                health_check_interval_secs: 10,
+                session_affinity: !no_session_affinity,
+            });
+        }
+    }
 
     // Override API key if provided via command line
     if let Some(api_key) = api_key {
@@ -835,11 +890,17 @@ async fn run_proxy_server(
     );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid host '{}': {}", host, e),
+        )
+    })?;
+    let addr = SocketAddr::new(bind_host, port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
 
-    tracing::info!("Server listening on 127.0.0.1:{}", actual_port);
+    tracing::info!("Server listening on {}:{}", host, actual_port);
 
     // Print port announcement to stdout for programmatic discovery by test harnesses.
     // This is not a log message - it's a machine-readable interface for discovering the
@@ -860,6 +921,7 @@ async fn run_proxy_server(
 #[allow(clippy::too_many_arguments)] // Function mirrors CLI shape for clarity
 async fn run_test_server(
     port: u16,
+    host: String,
     scenario_file: PathBuf,
     agent_type: String,
     agent_version: String,
@@ -874,6 +936,7 @@ async fn run_test_server(
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
+    tracing::info!("Host bind address: {}", host);
     tracing::info!("Scenario file: {}", scenario_file.display());
     tracing::info!("Scenario file exists: {}", scenario_file.exists());
     tracing::info!("Agent type: {}", agent_type);
@@ -907,6 +970,7 @@ async fn run_test_server(
 
     // Create proxy configuration for scenario playback
     let mut config = ProxyConfig::default();
+    config.server.host = host.clone();
     config.server.port = port;
     config.scenario.enabled = true;
     config.scenario.scenario_file = Some(scenario_file.to_string_lossy().to_string());
@@ -1067,11 +1131,17 @@ async fn run_test_server(
     );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid host '{}': {}", host, e),
+        )
+    })?;
+    let addr = SocketAddr::new(bind_host, port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
 
-    tracing::info!("Server listening on 127.0.0.1:{}", actual_port);
+    tracing::info!("Server listening on {}:{}", host, actual_port);
 
     // Print port announcement to stdout for programmatic discovery by test harnesses.
     // This is not a log message - it's a machine-readable interface for discovering the
