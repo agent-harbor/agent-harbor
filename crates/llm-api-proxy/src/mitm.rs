@@ -16,7 +16,10 @@ use std::{
     io::Cursor,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -69,6 +72,10 @@ pub struct TlsMitmConfig {
     /// Optional Agent Harbor event sink. When set, the MITM emits an
     /// `ExpectedEventRequest::LlmApiCall` record for each completed request.
     pub event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    /// Optional plaintext artifact directory. When set, the MITM writes
+    /// per-exchange request/response header files and exact body bytes for
+    /// manual inspection under stable numbered filenames.
+    pub plaintext_dir: Option<PathBuf>,
 }
 
 /// Metadata captured for a completed MITM exchange.
@@ -109,6 +116,7 @@ pub struct TlsMitmProxy {
     http_client: reqwest::Client,
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
 }
 
 impl TlsMitmProxy {
@@ -145,6 +153,10 @@ impl TlsMitmProxy {
         tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
+        let plaintext_recorder = match config.plaintext_dir {
+            Some(dir) => Some(Arc::new(PlaintextRecorder::new(dir)?)),
+            None => None,
+        };
         let listener = TcpListener::bind(config.listen_addr)
             .await
             .with_context(|| format!("bind MITM listener {}", config.listen_addr))?;
@@ -162,6 +174,7 @@ impl TlsMitmProxy {
             http_client,
             capture_tx: config.capture_tx,
             event_tx: config.event_tx,
+            plaintext_recorder,
         })
     }
 
@@ -179,6 +192,7 @@ impl TlsMitmProxy {
             let http_client = self.http_client.clone();
             let capture_tx = self.capture_tx.clone();
             let event_tx = self.event_tx.clone();
+            let plaintext_recorder = self.plaintext_recorder.clone();
 
             tokio::spawn(async move {
                 match acceptor.accept(stream).await {
@@ -192,6 +206,7 @@ impl TlsMitmProxy {
                             http_client,
                             capture_tx,
                             event_tx,
+                            plaintext_recorder,
                         )
                         .await
                         {
@@ -277,15 +292,32 @@ async fn handle_tls_connection<S>(
     http_client: reqwest::Client,
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if alpn_protocol == Some(b"h2") {
-        return handle_h2_connection(stream, routes, http_client, capture_tx, event_tx).await;
+        return handle_h2_connection(
+            stream,
+            routes,
+            http_client,
+            capture_tx,
+            event_tx,
+            plaintext_recorder,
+        )
+        .await;
     }
 
-    handle_http11_connection(stream, routes, http_client, capture_tx, event_tx).await
+    handle_http11_connection(
+        stream,
+        routes,
+        http_client,
+        capture_tx,
+        event_tx,
+        plaintext_recorder,
+    )
+    .await
 }
 
 async fn handle_http11_connection<S>(
@@ -294,6 +326,7 @@ async fn handle_http11_connection<S>(
     http_client: reqwest::Client,
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -314,12 +347,43 @@ where
     if !request.body.is_empty() {
         builder = builder.body(request.body.clone());
     }
+    let plaintext_exchange = match &plaintext_recorder {
+        Some(recorder) => Some(
+            recorder
+                .start(
+                    "HTTP/1.1",
+                    &request.method,
+                    &request.target,
+                    Some(&request.host),
+                    request.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+                    &request.body,
+                )
+                .await
+                .context("write plaintext HTTP/1.1 request artifact")?,
+        ),
+        None => None,
+    };
 
     let response = builder.send().await.context("forward upstream request")?;
     let status = response.status();
     let headers = response.headers().clone();
-    let (response_body_bytes, response_summary) =
-        write_http11_upstream_response_stream(stream, status, &headers, response).await?;
+    let mut plaintext_response_body = match &plaintext_exchange {
+        Some(exchange) => Some(
+            exchange
+                .begin_response("HTTP/1.1", status, &headers)
+                .await
+                .context("write plaintext HTTP/1.1 response artifact")?,
+        ),
+        None => None,
+    };
+    let (response_body_bytes, response_summary) = write_http11_upstream_response_stream(
+        stream,
+        status,
+        &headers,
+        response,
+        plaintext_response_body.as_mut(),
+    )
+    .await?;
 
     let capture = MitmCapture {
         origin_host,
@@ -350,6 +414,7 @@ async fn handle_h2_connection<S>(
     http_client: reqwest::Client,
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -365,6 +430,7 @@ where
             http_client.clone(),
             capture_tx.clone(),
             event_tx.clone(),
+            plaintext_recorder.clone(),
         )
         .await?;
     }
@@ -379,6 +445,7 @@ async fn handle_h2_request(
     http_client: reqwest::Client,
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
 ) -> Result<()> {
     let (parts, mut body_stream) = request.into_parts();
     let method = parts.method.to_string();
@@ -390,6 +457,13 @@ async fn handle_h2_request(
         .or_else(|| parts.headers.get(http::header::HOST).and_then(|value| value.to_str().ok()))
         .ok_or_else(|| anyhow!("HTTP/2 request is missing :authority"))?;
     let origin_host = normalize_host(authority);
+    let request_headers = parts
+        .headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value.to_str().ok().map(|value| (name.as_str().to_string(), value.to_string()))
+        })
+        .collect::<Vec<_>>();
     let route = routes
         .get(&origin_host)
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
@@ -408,14 +482,27 @@ async fn handle_h2_request(
         &http_client,
         &method,
         upstream_url.clone(),
-        parts
-            .headers
-            .iter()
-            .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value))),
+        request_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
     )?;
     if !request_body.is_empty() {
         builder = builder.body(request_body.clone());
     }
+    let plaintext_exchange = match &plaintext_recorder {
+        Some(recorder) => Some(
+            recorder
+                .start(
+                    "HTTP/2",
+                    &method,
+                    target,
+                    Some(authority),
+                    request_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+                    &request_body,
+                )
+                .await
+                .context("write plaintext HTTP/2 request artifact")?,
+        ),
+        None => None,
+    };
 
     let response = builder.send().await.context("forward upstream h2 request")?;
     let status = response.status();
@@ -429,8 +516,21 @@ async fn handle_h2_request(
     let response_head = response_builder.body(()).context("build h2 response head")?;
     let mut send_stream =
         respond.send_response(response_head, false).context("send h2 response head")?;
-    let (response_body_bytes, response_summary) =
-        send_h2_upstream_response_stream(&mut send_stream, response).await?;
+    let mut plaintext_response_body = match &plaintext_exchange {
+        Some(exchange) => Some(
+            exchange
+                .begin_response("HTTP/2", status, &headers)
+                .await
+                .context("write plaintext HTTP/2 response artifact")?,
+        ),
+        None => None,
+    };
+    let (response_body_bytes, response_summary) = send_h2_upstream_response_stream(
+        &mut send_stream,
+        response,
+        plaintext_response_body.as_mut(),
+    )
+    .await?;
 
     let capture = MitmCapture {
         origin_host,
@@ -644,6 +744,7 @@ async fn write_http11_upstream_response_stream<W>(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     response: reqwest::Response,
+    mut plaintext_body: Option<&mut tokio::fs::File>,
 ) -> Result<(usize, Vec<u8>)>
 where
     W: AsyncWrite + Unpin,
@@ -671,6 +772,10 @@ where
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
         append_response_summary(&mut response_summary, &chunk);
+        if let Some(file) = plaintext_body.as_deref_mut() {
+            file.write_all(&chunk).await?;
+            file.flush().await?;
+        }
         writer.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
         writer.write_all(&chunk).await?;
         writer.write_all(b"\r\n").await?;
@@ -684,6 +789,7 @@ where
 async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
+    mut plaintext_body: Option<&mut tokio::fs::File>,
 ) -> Result<(usize, Vec<u8>)> {
     let mut response_body_bytes = 0_usize;
     let mut response_summary = Vec::new();
@@ -692,10 +798,124 @@ async fn send_h2_upstream_response_stream(
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
         append_response_summary(&mut response_summary, &chunk);
+        if let Some(file) = plaintext_body.as_deref_mut() {
+            file.write_all(&chunk).await?;
+            file.flush().await?;
+        }
         send_h2_data(send_stream, Bytes::copy_from_slice(&chunk), false).await?;
     }
     send_h2_data(send_stream, Bytes::new(), true).await?;
     Ok((response_body_bytes, response_summary))
+}
+
+struct PlaintextRecorder {
+    dir: PathBuf,
+    next_id: AtomicU64,
+}
+
+struct PlaintextExchange {
+    response_head_path: PathBuf,
+    response_body_path: PathBuf,
+}
+
+impl PlaintextRecorder {
+    fn new(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create plaintext capture directory {}", dir.display()))?;
+        Ok(Self {
+            dir,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    async fn start<'a>(
+        &self,
+        protocol: &str,
+        method: &str,
+        target: &str,
+        authority: Option<&str>,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        body: &[u8],
+    ) -> Result<PlaintextExchange> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let prefix = self.dir.join(format!("{id:04}"));
+        let request_head_path = prefix.with_extension("request.txt");
+        let request_body_path = prefix.with_extension("request.body");
+        let response_head_path = prefix.with_extension("response.txt");
+        let response_body_path = prefix.with_extension("response.body");
+
+        let mut request_head = String::new();
+        request_head.push_str(&format!("{method} {target} {protocol}\r\n"));
+        if let Some(authority) = authority {
+            request_head.push_str(&format!(":authority: {authority}\r\n"));
+        }
+        for (name, value) in headers {
+            request_head.push_str(name);
+            request_head.push_str(": ");
+            request_head.push_str(value);
+            request_head.push_str("\r\n");
+        }
+        request_head.push_str("\r\n");
+
+        tokio::fs::write(&request_head_path, request_head).await.with_context(|| {
+            format!(
+                "write plaintext request head {}",
+                request_head_path.display()
+            )
+        })?;
+        tokio::fs::write(&request_body_path, body).await.with_context(|| {
+            format!(
+                "write plaintext request body {}",
+                request_body_path.display()
+            )
+        })?;
+
+        Ok(PlaintextExchange {
+            response_head_path,
+            response_body_path,
+        })
+    }
+}
+
+impl PlaintextExchange {
+    async fn begin_response(
+        &self,
+        protocol: &str,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Result<tokio::fs::File> {
+        let reason = status.canonical_reason().unwrap_or("");
+        let mut response_head = String::new();
+        response_head.push_str(&format!("{protocol} {} {reason}\r\n", status.as_u16()));
+        for (name, value) in headers {
+            response_head.push_str(name.as_str());
+            response_head.push_str(": ");
+            response_head.push_str(&String::from_utf8_lossy(value.as_bytes()));
+            response_head.push_str("\r\n");
+        }
+        response_head.push_str("\r\n");
+
+        tokio::fs::write(&self.response_head_path, response_head)
+            .await
+            .with_context(|| {
+                format!(
+                    "write plaintext response head {}",
+                    self.response_head_path.display()
+                )
+            })?;
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.response_body_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "open plaintext response body {}",
+                    self.response_body_path.display()
+                )
+            })
+    }
 }
 
 async fn send_h2_data(

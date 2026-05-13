@@ -85,6 +85,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
+        plaintext_dir: None,
     })
     .await
     .expect("bind mitm");
@@ -191,6 +192,9 @@ async fn raw_tls_mitm_launcher_runs_child_under_shim_redirect_and_writes_artifac
         String::from_utf8_lossy(&launcher_output.stdout),
         String::from_utf8_lossy(&launcher_output.stderr)
     );
+    let launcher_stdout = String::from_utf8_lossy(&launcher_output.stdout);
+    assert!(launcher_stdout.contains("raw TLS MITM plaintext artifacts"));
+    assert!(launcher_stdout.contains(&out_dir.join("plaintext").display().to_string()));
 
     let child_stdout =
         std::fs::read_to_string(out_dir.join("child.stdout.log")).expect("read child stdout");
@@ -210,10 +214,30 @@ async fn raw_tls_mitm_launcher_runs_child_under_shim_redirect_and_writes_artifac
     assert!(captures.contains(r#""path":"/v1/messages?trace=launcher""#));
     assert!(captures.contains(r#""status":201"#));
 
+    let plaintext_dir = out_dir.join("plaintext");
+    let request_head = std::fs::read_to_string(plaintext_dir.join("0001.request.txt"))
+        .expect("read plaintext request head");
+    assert!(request_head.starts_with("POST /v1/messages?trace=launcher HTTP/1.1"));
+    assert!(request_head.contains("x-child-helper: https_origin_client"));
+    let request_body = std::fs::read(plaintext_dir.join("0001.request.body"))
+        .expect("read plaintext request body");
+    assert!(String::from_utf8_lossy(&request_body).contains("shim-mitm-test-model"));
+    let response_head = std::fs::read_to_string(plaintext_dir.join("0001.response.txt"))
+        .expect("read plaintext response head");
+    assert!(response_head.starts_with("HTTP/1.1 201 Created"));
+    assert!(response_head.contains("content-type: application/json"));
+    let response_body = std::fs::read(plaintext_dir.join("0001.response.body"))
+        .expect("read plaintext response body");
+    assert_eq!(
+        String::from_utf8_lossy(&response_body),
+        r#"{"ok":true,"source":"shim-upstream"}"#
+    );
+
     let launcher_metadata =
         std::fs::read_to_string(out_dir.join("launcher.json")).expect("read launcher metadata");
     assert!(launcher_metadata.contains(&format!(r#""origin": "{}""#, origin_addr)));
     assert!(launcher_metadata.contains(&format!(r#""redirect_rule": "{}="#, origin_addr)));
+    assert!(launcher_metadata.contains(r#""plaintext""#));
 
     let origin_seen = origin_task.await.expect("origin sentinel task");
     assert_eq!(origin_seen, None, "origin listener saw a direct connection");

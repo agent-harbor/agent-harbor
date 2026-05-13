@@ -3641,6 +3641,29 @@ download-mac-sandbox-docs:
 mitm *args:
     ./scripts/with_mitmproxy.py {{args}}
 
+# Manual third-party agent MITM smoke test.
+# Usage: just test-mitm-agent claude
+#        just test-mitm-agent claude mitmproxy-local
+#        ORIGIN=1.2.3.4:443 ROUTE=api.anthropic.com=https://api.anthropic.com just test-mitm-agent claude ah
+test-mitm-agent agent mode="ah":
+    ./scripts/test_mitm_agent.py "{{agent}}" "{{mode}}"
+
+# Manual Claude Code MITM smoke test.
+test-mitm-claude mode="ah":
+    just test-mitm-agent claude "{{mode}}"
+
+# Manual Codex MITM smoke test.
+test-mitm-codex mode="ah":
+    just test-mitm-agent codex "{{mode}}"
+
+# Manual OpenCode MITM smoke test.
+test-mitm-opencode mode="ah":
+    just test-mitm-agent opencode "{{mode}}"
+
+# Manual Cursor Agent MITM smoke test.
+test-mitm-cursor mode="ah":
+    just test-mitm-agent cursor "{{mode}}"
+
 # Check for outdated dependencies
 outdated:
     cargo outdated

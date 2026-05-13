@@ -775,6 +775,7 @@ async fn run_raw_tls_mitm_launch(
     let (capture_tx, capture_rx) = broadcast::channel(64);
     let capture_path = out_dir.join("captures.ndjson");
     let capture_task = tokio::spawn(write_capture_log(capture_rx, capture_path));
+    let plaintext_dir = out_dir.join("plaintext");
 
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
@@ -784,6 +785,7 @@ async fn run_raw_tls_mitm_launch(
         upstream_ca_cert_path: upstream_ca_cert,
         capture_tx: Some(capture_tx.clone()),
         event_tx: None,
+        plaintext_dir: Some(plaintext_dir.clone()),
     })
     .await?;
     let mitm_addr = proxy.local_addr()?;
@@ -800,6 +802,7 @@ async fn run_raw_tls_mitm_launch(
         "child_stdout": out_dir.join("child.stdout.log"),
         "child_stderr": out_dir.join("child.stderr.log"),
         "captures": out_dir.join("captures.ndjson"),
+        "plaintext": plaintext_dir,
     });
     std::fs::write(
         out_dir.join("launcher.json"),
@@ -812,6 +815,10 @@ async fn run_raw_tls_mitm_launch(
         println!(
             "[llm-api-proxy] raw TLS MITM launcher artifacts {}",
             out_dir.display()
+        );
+        println!(
+            "[llm-api-proxy] raw TLS MITM plaintext artifacts {}",
+            out_dir.join("plaintext").display()
         );
     }
 
@@ -887,6 +894,7 @@ async fn run_raw_tls_mitm(
         upstream_ca_cert_path: upstream_ca_cert,
         capture_tx: None,
         event_tx: notification_event_tx,
+        plaintext_dir: None,
     })
     .await?;
     let actual_addr = proxy.local_addr()?;

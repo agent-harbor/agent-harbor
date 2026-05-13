@@ -13,7 +13,8 @@
 - The MITM emits in-process capture metadata and can emit existing `ExpectedEventRequest::LlmApiCall` notifications for completed exchanges.
 - CLI surface: `llm-api-proxy raw-tls-mitm --ca-cert <PEM> --ca-key <PEM> --route <HOST=UPSTREAM_BASE_URL>`.
 - Prototype launcher surface: `llm-api-proxy raw-tls-mitm-launch --origin <IP:PORT> --out-dir <DIR> --route <HOST=UPSTREAM_BASE_URL> [--upstream-ca-cert <PEM>] [--shim <PATH>] [--inject-node-extra-ca] [--inject-curl-ca] -- <child> ...`.
-- `raw-tls-mitm-launch` generates per-session CA material in `--out-dir`, starts the raw TLS MITM through the library path, injects the command-trace shim into the child, sets `AH_CMDTRACE_CONNECT_REDIRECTS=<origin>=<local-mitm-listener>`, optionally injects Node/curl-style CA env, writes `launcher.json`, `captures.ndjson`, `child.stdout.log`, and `child.stderr.log`, and stops the local MITM task after the child exits.
+- `raw-tls-mitm-launch` generates per-session CA material in `--out-dir`, starts the raw TLS MITM through the library path, injects the command-trace shim into the child, sets `AH_CMDTRACE_CONNECT_REDIRECTS=<origin>=<local-mitm-listener>`, optionally injects Node/curl-style CA env, writes `launcher.json`, `captures.ndjson`, `child.stdout.log`, `child.stderr.log`, and full plaintext request/response artifacts under `plaintext/`, and stops the local MITM task after the child exits.
+- Plaintext launcher artifacts use stable numbered files under `--out-dir/plaintext/`: `0001.request.txt` contains the decoded request line and headers, `0001.request.body` contains exact request body bytes, `0001.response.txt` contains upstream response status and headers, and `0001.response.body` contains exact response body bytes. Streaming/SSE responses append body chunks as they are relayed, so the `.response.body` file is complete by the end of the exchange.
 - `ah-command-trace-e2e-tests::shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream`
   proves the production-intended path end to end without real providers:
   a child helper process is launched under the real command-trace shim, its
@@ -27,7 +28,9 @@
   HTTPS upstream. The child receives CA trust through injected curl-style env,
   connects to the original origin socket, is redirected by the real shim to the
   launcher-managed MITM listener, receives the fake upstream response, and the
-  launcher writes capture/output artifacts under `--out-dir`.
+  launcher writes capture/output artifacts under `--out-dir`, including
+  plaintext request/response files that contain the fake local request and
+  response payloads.
 
 Example local/fake usage:
 
@@ -40,6 +43,56 @@ llm-api-proxy raw-tls-mitm-launch \
   --inject-curl-ca \
   -- curl --resolve api.test.local:443:127.0.0.1 https://api.test.local/v1/messages
 ```
+
+Manual third-party agent smoke tests:
+
+```bash
+# Default: AH raw TLS MITM launcher through the command-trace connect shim.
+just test-mitm-claude
+just test-mitm-agent claude ah
+
+# mitmproxy local mode, scoped to the exact launched process PID.
+just test-mitm-claude mitmproxy-local
+
+# mitmproxy reverse listener reached through the command-trace connect shim.
+just test-mitm-claude mitmproxy-connect
+```
+
+The helper runs a tiny prompt (`Say hi.` by default), writes artifacts under
+`.mitmproxy/agent-smoke/<agent>/<timestamp>-<mode>/`, and prints that directory
+at the end even if the agent or MITM setup fails. The prompt can be overridden
+with `AH_MITM_PROMPT`.
+In default `ah` mode, readable plaintext request/response logs are printed as
+`<capture-output-directory>/plaintext`.
+
+Supported agents are `claude`, `codex`, `opencode`, and `cursor`. Claude is the
+primary supported runtime because process-scoped CA trust is injected with
+`NODE_EXTRA_CA_CERTS`. Codex, OpenCode, and Cursor are best-effort because their
+effective provider host and CA trust behavior depend on the installed agent,
+auth mode, and local configuration.
+
+Connect-shim modes route a literal origin socket address. By default the helper
+resolves the configured provider host to one IPv4 address and redirects
+`<resolved-ip>:443`. Override this when DNS or provider selection differs:
+
+```bash
+ORIGIN=93.184.216.34:443 \
+ROUTE=api.anthropic.com=https://api.anthropic.com \
+just test-mitm-claude ah
+```
+
+Useful environment variables:
+
+- `ORIGIN` / `AH_MITM_ORIGIN`: exact `IP:PORT` socket address for shim redirection.
+- `ROUTE` / `AH_MITM_ROUTE`: `host=https://upstream` route for raw MITM and mitmproxy-connect.
+- `AH_MITM_HOST`: provider hostname to resolve when `ROUTE` is not supplied.
+- `AH_MITM_UPSTREAM`: upstream base URL used to synthesize `ROUTE`.
+- `AH_MITM_AGENT_BIN`: agent binary override.
+- `AH_MITM_AGENT_CMD`: full child command override, shell-split by the helper.
+- `LLM_API_PROXY` / `AH_LLM_API_PROXY_BIN`: `llm-api-proxy` binary override.
+- `AH_COMMAND_TRACE_SHIM` / `AH_MITM_SHIM`: command-trace shim library override.
+- `AH_MITM_OUT_BASE`: base directory for smoke-test artifacts.
+- `AH_MITM_TIMEOUT`: child timeout in seconds; `0` disables the timeout.
 
 ## Limitations
 
@@ -61,6 +114,17 @@ llm-api-proxy raw-tls-mitm-launch \
   does not install a global CA, does not discover provider IPs, does not modify
   `ah agent start`, and does not provide an interactive supervisor for long-lived
   production agent sessions.
+- The manual `test-mitm-*` commands are not part of CI and may spend provider
+  budget. They are intended for authenticated local smoke tests only.
+- The mitmproxy modes use `scripts/mitm_dump_addon.py` and write plaintext
+  request/response bodies when mitmproxy successfully intercepts the agent
+  traffic. Default `ah` mode writes its plaintext artifacts under
+  `<capture-output-directory>/plaintext`.
+- Auto-resolved connect-shim origins are best-effort because real provider DNS
+  can return multiple IPs and agents may resolve a different address. Use
+  `ORIGIN=IP:PORT` for deterministic manual runs.
+- `mitmproxy-connect` currently supports one explicit upstream route and is
+  intended as a manual compatibility path, not a production supervisor.
 
 ## Follow-up for provider-grade use
 
