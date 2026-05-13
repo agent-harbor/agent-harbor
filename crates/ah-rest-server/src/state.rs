@@ -4,8 +4,12 @@
 //! Server state management
 
 use crate::{
-    ahr_events::AhrEventWriterRegistry, config::ServerConfig, dependencies::TaskController,
-    fleet_assignment::DynamicHostRegistry, models::SessionStore, tray_metrics::TokenRateAggregator,
+    ahr_events::AhrEventWriterRegistry,
+    config::ServerConfig,
+    dependencies::{ConversationPdfRenderer, TaskController},
+    fleet_assignment::DynamicHostRegistry,
+    models::SessionStore,
+    tray_metrics::TokenRateAggregator,
 };
 use ah_domain_types::AgentCatalog;
 use ah_local_db::Database;
@@ -125,4 +129,10 @@ pub struct AppState {
     /// `GET/PUT/POST /api/v1/tasks/{taskId}/context-files[/{name}[/append]]`
     /// endpoints.
     pub task_context_files: Arc<TaskContextFileRegistry>,
+
+    /// Optional renderer for raw PDF conversation exports.
+    ///
+    /// When absent, `format=pdf` returns 501 and platform capabilities report
+    /// `pdfExport: false`.
+    pub pdf_renderer: Option<Arc<dyn ConversationPdfRenderer>>,
 }

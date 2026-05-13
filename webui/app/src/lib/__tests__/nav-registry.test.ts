@@ -13,6 +13,7 @@ const ALL_FALSE: PlatformCapabilities = {
   billing: false,
   teams: false,
   managedExecutors: false,
+  pdfExport: false,
 };
 
 const ALL_TRUE: PlatformCapabilities = {
@@ -21,6 +22,7 @@ const ALL_TRUE: PlatformCapabilities = {
   billing: true,
   teams: true,
   managedExecutors: true,
+  pdfExport: true,
 };
 
 const TEAMS_AND_BILLING: PlatformCapabilities = {
@@ -29,6 +31,7 @@ const TEAMS_AND_BILLING: PlatformCapabilities = {
   billing: true,
   teams: true,
   managedExecutors: false,
+  pdfExport: false,
 };
 
 describe('getPortalNavSections', () => {
@@ -101,6 +104,7 @@ describe('getPortalNavSections', () => {
       billing: true,
       teams: false,
       managedExecutors: false,
+      pdfExport: false,
     };
     const sections = getPortalNavSections(caps);
 
@@ -153,6 +157,7 @@ describe('getAdminNavSections', () => {
       billing: true,
       teams: true,
       managedExecutors: false,
+      pdfExport: false,
     };
     const sections = getAdminNavSections(caps);
 

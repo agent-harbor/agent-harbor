@@ -228,6 +228,8 @@ export type {
   TaskDiffResponse,
   // Conversation export types
   ConversationExportResponse,
+  ConversationExportDownloadFormat,
+  ConversationExportDocument,
   // Manager notification types
   ManagerNotificationType,
   ManagerNotification,

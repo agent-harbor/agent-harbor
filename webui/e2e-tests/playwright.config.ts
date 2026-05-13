@@ -168,6 +168,7 @@ export default defineConfig({
         '**/fixed-height-cards.spec.ts',
         '**/mock-api-example.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
+        '**/complete-rest-m5-conversation-export-downloads.spec.ts',
         '**/spec-suggestions.spec.ts',
       ],
     },

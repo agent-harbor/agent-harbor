@@ -17,6 +17,15 @@ use async_trait::async_trait;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::broadcast;
 
+/// Injectable renderer for converting deterministic conversation HTML into PDF bytes.
+///
+/// Production deployments can wire a headless-browser implementation here.
+/// Tests can provide a fake renderer without shelling out to a global command.
+#[async_trait]
+pub trait ConversationPdfRenderer: Send + Sync {
+    async fn render_pdf(&self, html: &str) -> anyhow::Result<Vec<u8>>;
+}
+
 /// Task control surface that can be injected into handlers
 #[async_trait]
 pub trait TaskController: Send + Sync {
@@ -208,6 +217,7 @@ impl DefaultServerDependencies {
             ahr_event_writers,
             tray_metrics: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
+            pdf_renderer: None,
         };
 
         Ok(Self {

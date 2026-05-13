@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, CheckoutSessionResponse, ConversationExportResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionPromptResponse, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionPromptResponse, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Checks if the code is running in an Electron renderer process.
  *
@@ -163,6 +163,13 @@ export declare class ApiClient {
      */
     private request;
     /**
+     * Makes an HTTP request without parsing a successful response as JSON.
+     *
+     * Use this for endpoints that intentionally return raw documents such as
+     * `text/html` and `application/pdf`.
+     */
+    private requestRaw;
+    /**
      * Creates a new task.
      *
      * A task represents a unit of work to be performed by an AI agent.
@@ -263,6 +270,18 @@ export declare class ApiClient {
      * @returns Exported conversation content
      */
     exportConversation(sessionId: string, format?: string): Promise<ConversationExportResponse>;
+    /**
+     * Exports a session's conversation as a downloadable document.
+     *
+     * Markdown is fetched through the legacy JSON envelope for backwards
+     * compatibility. HTML and PDF use a raw response path so they are never
+     * parsed by the JSON request helper.
+     *
+     * @param sessionId - Session ID
+     * @param format - Download format
+     * @returns Blob plus response metadata for browser downloads
+     */
+    exportConversationDocument(sessionId: string, format: ConversationExportDownloadFormat): Promise<ConversationExportDocument>;
     /**
      * Sends a follow-up message to a session.
      *

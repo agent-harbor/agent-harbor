@@ -98,6 +98,9 @@ export type {
   TaskDiffResponse,
   // Error type
   ApiError,
+  // Conversation export types
+  ConversationExportDownloadFormat,
+  ConversationExportDocument,
 } from '@agent-harbor/rest-client';
 
 // Re-export error classes

@@ -32,6 +32,34 @@ import { ApiClientError } from './errors.js';
 const AHR_FRAMES_CONTENT_TYPE = 'application/vnd.ah.ahr-frames';
 const HEADER_LAST_EVENT_SEQ = 'X-AH-Last-Event-Seq';
 const HEADER_FRAME_COUNT = 'X-AH-Frame-Count';
+const HEADER_AH_SESSION_ID = 'X-Ah-Session-Id';
+const HEADER_AH_EXPORT_FORMAT = 'X-Ah-Export-Format';
+function defaultContentType(format) {
+    switch (format) {
+        case 'html':
+            return 'text/html; charset=utf-8';
+        case 'pdf':
+            return 'application/pdf';
+        case 'markdown':
+            return 'text/markdown; charset=utf-8';
+    }
+}
+function sanitizeFilenameComponent(value) {
+    const sanitized = value.replace(/[^a-zA-Z0-9._-]/g, '-');
+    return sanitized.length > 0 ? sanitized : 'unknown';
+}
+function filenameFromContentDisposition(value) {
+    if (!value) {
+        return undefined;
+    }
+    const filename = value
+        .split(';')
+        .map(part => part.trim())
+        .find(part => part.toLowerCase().startsWith('filename='))
+        ?.slice('filename='.length)
+        .replace(/^"|"$/g, '');
+    return filename && filename.length > 0 ? filename : undefined;
+}
 // =============================================================================
 // Environment Detection & Task Executor Helpers
 // =============================================================================
@@ -207,6 +235,26 @@ export class ApiClient {
         }
         return JSON.parse(text);
     }
+    /**
+     * Makes an HTTP request without parsing a successful response as JSON.
+     *
+     * Use this for endpoints that intentionally return raw documents such as
+     * `text/html` and `application/pdf`.
+     */
+    async requestRaw(endpoint, options = {}) {
+        const url = `${this.baseUrl}${endpoint}`;
+        const response = await this.fetchFn(url, {
+            ...options,
+            headers: {
+                ...this.headers,
+                ...options.headers,
+            },
+        });
+        if (!response.ok) {
+            throw await ApiClientError.fromResponse(response);
+        }
+        return response;
+    }
     // ===========================================================================
     // Task Operations
     // ===========================================================================
@@ -349,6 +397,48 @@ export class ApiClient {
     async exportConversation(sessionId, format) {
         const params = format ? `?format=${encodeURIComponent(format)}` : '';
         return this.request(`/sessions/${sessionId}/conversation${params}`);
+    }
+    /**
+     * Exports a session's conversation as a downloadable document.
+     *
+     * Markdown is fetched through the legacy JSON envelope for backwards
+     * compatibility. HTML and PDF use a raw response path so they are never
+     * parsed by the JSON request helper.
+     *
+     * @param sessionId - Session ID
+     * @param format - Download format
+     * @returns Blob plus response metadata for browser downloads
+     */
+    async exportConversationDocument(sessionId, format) {
+        if (format === 'markdown') {
+            const envelope = await this.exportConversation(sessionId, 'markdown');
+            const contentType = 'text/markdown; charset=utf-8';
+            return {
+                blob: new Blob([envelope.content], { type: contentType }),
+                contentType,
+                filename: `session-${sanitizeFilenameComponent(envelope.session_id)}.md`,
+                sessionId: envelope.session_id,
+                format: 'markdown',
+            };
+        }
+        const response = await this.requestRaw(`/sessions/${sessionId}/conversation?format=${encodeURIComponent(format)}`);
+        const contentType = response.headers.get('content-type') ?? defaultContentType(format);
+        const contentDisposition = response.headers.get('content-disposition') ?? undefined;
+        const filename = filenameFromContentDisposition(contentDisposition) ??
+            `session-${sanitizeFilenameComponent(sessionId)}.${format}`;
+        const document = {
+            blob: await response.blob(),
+            contentType,
+            filename,
+            sessionId: response.headers.get(HEADER_AH_SESSION_ID) ?? sessionId,
+            format: (response.headers.get(HEADER_AH_EXPORT_FORMAT) ??
+                format),
+            headers: response.headers,
+        };
+        if (contentDisposition) {
+            document.contentDisposition = contentDisposition;
+        }
+        return document;
     }
     /**
      * Sends a follow-up message to a session.

@@ -12,7 +12,7 @@
  * defaults to all-false capabilities.
  */
 
-import { createContext, useContext, createResource, type JSX } from 'solid-js';
+import { createContext, createSignal, onMount, useContext, type JSX } from 'solid-js';
 
 /**
  * Platform capabilities as returned by the server.
@@ -23,6 +23,7 @@ export interface PlatformCapabilities {
   billing: boolean;
   teams: boolean;
   managedExecutors: boolean;
+  pdfExport: boolean;
 }
 
 /**
@@ -34,6 +35,7 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   billing: false,
   teams: false,
   managedExecutors: false,
+  pdfExport: false,
 };
 
 interface PlatformContextValue {
@@ -52,7 +54,10 @@ async function fetchCapabilities(): Promise<PlatformCapabilities> {
     if (!response.ok) {
       return DEFAULT_CAPABILITIES;
     }
-    return (await response.json()) as PlatformCapabilities;
+    return {
+      ...DEFAULT_CAPABILITIES,
+      ...((await response.json()) as Partial<PlatformCapabilities>),
+    };
   } catch {
     // Endpoint may not exist in older/local deployments
     return DEFAULT_CAPABILITIES;
@@ -60,11 +65,18 @@ async function fetchCapabilities(): Promise<PlatformCapabilities> {
 }
 
 export function PlatformProvider(props: { children: JSX.Element }) {
-  const [data] = createResource(fetchCapabilities);
+  const [capabilities, setCapabilities] = createSignal<PlatformCapabilities>(DEFAULT_CAPABILITIES);
+  const [loading, setLoading] = createSignal(true);
+
+  onMount(async () => {
+    setLoading(true);
+    setCapabilities(await fetchCapabilities());
+    setLoading(false);
+  });
 
   const value: PlatformContextValue = {
-    capabilities: () => data() ?? DEFAULT_CAPABILITIES,
-    loading: () => data.loading,
+    capabilities,
+    loading,
   };
 
   return <PlatformContext.Provider value={value}>{props.children}</PlatformContext.Provider>;

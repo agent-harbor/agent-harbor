@@ -6,7 +6,7 @@
 use ah_rest_api_contract::*;
 use reqwest::{
     Client as HttpClient, Method, Response, StatusCode,
-    header::{CONTENT_TYPE, HeaderMap},
+    header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
@@ -18,6 +18,19 @@ use crate::sse::SessionEventStream;
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
 const HEADER_LAST_EVENT_SEQ: &str = "X-AH-Last-Event-Seq";
 const HEADER_FRAME_COUNT: &str = "X-AH-Frame-Count";
+const HEADER_AH_SESSION_ID: &str = "X-Ah-Session-Id";
+const HEADER_AH_EXPORT_FORMAT: &str = "X-Ah-Export-Format";
+
+/// Raw conversation export document returned for non-JSON formats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationExportDocument {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+    pub content_disposition: Option<String>,
+    pub filename: Option<String>,
+    pub session_id: Option<String>,
+    pub format: Option<String>,
+}
 
 /// REST API client for agent-harbor service
 #[derive(Debug, Clone)]
@@ -240,6 +253,52 @@ impl RestClient {
     ) -> RestClientResult<SessionInfoResponse> {
         let url = format!("/api/v1/sessions/{}/info", session_id);
         self.get(&url).await
+    }
+
+    /// Export a session's conversation using the legacy JSON envelope.
+    ///
+    /// This is primarily for `format=markdown`, preserving backwards
+    /// compatibility with the original endpoint behavior.
+    pub async fn export_conversation(
+        &self,
+        session_id: &str,
+        format: Option<&str>,
+    ) -> RestClientResult<ConversationExportResponse> {
+        let mut url = format!("/api/v1/sessions/{}/conversation", session_id);
+        if let Some(format) = format {
+            url.push_str("?format=");
+            url.push_str(format);
+        }
+        self.get(&url).await
+    }
+
+    /// Export a session's conversation as a downloadable document.
+    ///
+    /// `html` and `pdf` use a raw response path and are not parsed as JSON.
+    /// `markdown` is converted from the legacy JSON envelope into bytes.
+    pub async fn export_conversation_document(
+        &self,
+        session_id: &str,
+        format: &str,
+    ) -> RestClientResult<ConversationExportDocument> {
+        if format == "markdown" {
+            let response = self.export_conversation(session_id, Some("markdown")).await?;
+            let filename = format!("session-{}.md", sanitize_filename_component(session_id));
+            return Ok(ConversationExportDocument {
+                bytes: response.content.into_bytes(),
+                content_type: Some("text/markdown; charset=utf-8".to_string()),
+                content_disposition: None,
+                filename: Some(filename),
+                session_id: Some(response.session_id),
+                format: Some(response.format),
+            });
+        }
+
+        let url = format!(
+            "/api/v1/sessions/{}/conversation?format={}",
+            session_id, format
+        );
+        self.get_raw_export(&url).await
     }
 
     /// List available agents
@@ -469,6 +528,50 @@ impl RestClient {
         self.request(Method::DELETE, path, None::<&()>).await
     }
 
+    async fn get_raw_export(&self, path: &str) -> RestClientResult<ConversationExportDocument> {
+        let url = if path.starts_with("http") {
+            path.to_string()
+        } else {
+            self.base_url.join(path)?.to_string()
+        };
+
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        let response = self.http_client.get(&url).headers(auth_headers).send().await?;
+        let status = response.status();
+
+        if !status.is_success() {
+            return self.handle_raw_error(status, response).await;
+        }
+
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await?.to_vec();
+        let content_disposition = header_to_string(&headers, CONTENT_DISPOSITION.as_str());
+
+        Ok(ConversationExportDocument {
+            bytes,
+            content_type: header_to_string(&headers, CONTENT_TYPE.as_str()),
+            filename: content_disposition.as_deref().and_then(filename_from_content_disposition),
+            content_disposition,
+            session_id: header_to_string(&headers, HEADER_AH_SESSION_ID),
+            format: header_to_string(&headers, HEADER_AH_EXPORT_FORMAT),
+        })
+    }
+
+    async fn handle_raw_error(
+        &self,
+        status: StatusCode,
+        response: Response,
+    ) -> RestClientResult<ConversationExportDocument> {
+        let text = response.text().await?;
+        match serde_json::from_str::<ProblemDetails>(&text) {
+            Ok(problem) => Err(RestClientError::ServerError {
+                status,
+                details: Box::new(problem),
+            }),
+            Err(_) => Err(RestClientError::UnexpectedResponse(text)),
+        }
+    }
+
     async fn recording_append_binary(
         &self,
         path: &str,
@@ -581,6 +684,37 @@ impl RestClient {
         }
 
         pairs.join("&")
+    }
+}
+
+fn header_to_string(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(name).and_then(|value| value.to_str().ok()).map(ToOwned::to_owned)
+}
+
+fn filename_from_content_disposition(value: &str) -> Option<String> {
+    value
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix("filename="))
+        .map(|filename| filename.trim_matches('"').to_string())
+        .filter(|filename| !filename.is_empty())
+}
+
+fn sanitize_filename_component(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".to_string()
+    } else {
+        sanitized
     }
 }
 

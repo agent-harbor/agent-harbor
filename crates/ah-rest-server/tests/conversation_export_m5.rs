@@ -1,0 +1,393 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_rest_api_contract::{
+    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
+};
+use ah_rest_server::{
+    Server, ServerConfig,
+    dependencies::ConversationPdfRenderer,
+    fleet_assignment::DynamicHostRegistry,
+    models::{InMemorySessionStore, SessionStore},
+    state::{AppState, TaskContextFileRegistry},
+};
+use async_trait::async_trait;
+use reqwest::StatusCode;
+use serde_json::Value;
+use tokio::task::JoinHandle;
+
+struct ExportServer {
+    base_url: String,
+    handle: JoinHandle<ah_rest_server::ServerResult<()>>,
+    store: Arc<dyn SessionStore>,
+}
+
+impl Drop for ExportServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+#[derive(Default)]
+struct FakePdfRenderer {
+    last_html: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl ConversationPdfRenderer for FakePdfRenderer {
+    async fn render_pdf(&self, html: &str) -> anyhow::Result<Vec<u8>> {
+        *self.last_html.lock().expect("fake renderer lock") = Some(html.to_string());
+        Ok(b"%PDF-1.4\n% fake m5 pdf\n".to_vec())
+    }
+}
+
+async fn spawn_export_server(
+    pdf_renderer: Option<Arc<dyn ConversationPdfRenderer>>,
+) -> anyhow::Result<ExportServer> {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    let db = Arc::new(ah_local_db::Database::open_in_memory().await?);
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let state = AppState {
+        db,
+        config: config.clone(),
+        session_store: Arc::clone(&store),
+        task_controller: None,
+        agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
+        mock_control_state: None,
+        starting_point_provider: None,
+        host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
+        server_port: None,
+        ahr_event_writers: None,
+        tray_metrics: None,
+        task_context_files: Arc::new(TaskContextFileRegistry::new()),
+        pdf_renderer,
+    };
+
+    let server = Server::with_state(config, state).await?;
+    let bound = server.bind().await?;
+    let base_url = format!("http://{}", bound.local_addr());
+    let handle = tokio::spawn(bound.serve());
+    wait_for_health(&base_url).await;
+
+    Ok(ExportServer {
+        base_url,
+        handle,
+        store,
+    })
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = reqwest::Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn sample_task_request() -> CreateTaskRequest {
+    CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: "Export M5 transcript".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::Git,
+            url: None,
+            branch: Some("rest-api-enhancements-and-editor-support".to_string()),
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
+        sandbox: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+async fn seed_completed_session(store: &Arc<dyn SessionStore>) -> anyhow::Result<String> {
+    let session_id = store.create_session(&sample_task_request()).await?.pop().expect("session id");
+    let mut internal = store.get_session(&session_id).await?.expect("session exists");
+    internal.session.status = SessionStatus::Completed;
+    store.update_session(&session_id, &internal).await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::user_input(
+                "Export the completed conversation".to_string(),
+                "text",
+                None,
+                None,
+                1,
+            ),
+        )
+        .await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "feedback: Approved by reviewer".to_string(),
+                None,
+                2,
+            ),
+        )
+        .await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::tool_use(
+                "bash".to_string(),
+                r#"{"cmd":"just test-rust-single test_conversation_export_raw_html_http_response"}"#
+                    .to_string(),
+                "tool-export-m5".to_string(),
+                SessionToolStatus::Started,
+                3,
+            ),
+        )
+        .await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::tool_result(
+                "bash".to_string(),
+                "raw html endpoint verified".to_string(),
+                "tool-export-m5".to_string(),
+                SessionToolStatus::Completed,
+                4,
+            ),
+        )
+        .await?;
+    Ok(session_id)
+}
+
+fn response_header(response: &reqwest::Response, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn test_conversation_export_raw_html_http_response() -> anyhow::Result<()> {
+    let server = spawn_export_server(None).await?;
+    let session_id = seed_completed_session(&server.store).await?;
+    let client = reqwest::Client::new();
+
+    let html_response = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/conversation?format=html",
+            server.base_url, session_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(html_response.status(), StatusCode::OK);
+
+    let html_content_type =
+        response_header(&html_response, "content-type").expect("html content-type header");
+    assert!(
+        html_content_type.starts_with("text/html"),
+        "HTML export must be text/html, got {html_content_type:?}"
+    );
+    assert!(
+        html_content_type.to_ascii_lowercase().contains("charset=utf-8"),
+        "HTML export should declare UTF-8, got {html_content_type:?}"
+    );
+    assert_eq!(
+        response_header(&html_response, "x-ah-session-id").as_deref(),
+        Some(session_id.as_str())
+    );
+    assert_eq!(
+        response_header(&html_response, "x-ah-export-format").as_deref(),
+        Some("html")
+    );
+    let expected_html_disposition = format!("attachment; filename=\"session-{}.html\"", session_id);
+    assert_eq!(
+        response_header(&html_response, "content-disposition").as_deref(),
+        Some(expected_html_disposition.as_str())
+    );
+
+    let html_body = html_response.text().await?;
+    assert!(
+        html_body.trim_start().starts_with("<!doctype html>"),
+        "HTML export must be the raw HTML document body"
+    );
+    assert!(
+        serde_json::from_str::<Value>(&html_body).is_err(),
+        "HTML export must not be a JSON envelope"
+    );
+    assert!(html_body.contains("data-export=\"conversation\""));
+    assert!(html_body.contains("data-section=\"session-header\""));
+    assert!(html_body.contains("data-role=\"user\""));
+    assert!(html_body.contains("data-role=\"feedback\""));
+    assert!(html_body.contains("data-role=\"tool-use\""));
+    assert!(html_body.contains("data-role=\"tool-result\""));
+    assert!(html_body.contains("style=\"background:#ffffff;border:1px solid #d1d5db"));
+    assert!(html_body.contains("Export M5 transcript"));
+    assert!(html_body.contains("Approved by reviewer"));
+    assert!(html_body.contains("raw html endpoint verified"));
+    assert!(
+        !html_body.trim_start().starts_with('{'),
+        "HTML export must not start with a JSON object"
+    );
+
+    let markdown_response = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/conversation?format=markdown",
+            server.base_url, session_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(markdown_response.status(), StatusCode::OK);
+    let markdown_content_type =
+        response_header(&markdown_response, "content-type").expect("markdown content-type header");
+    assert!(
+        markdown_content_type.starts_with("application/json"),
+        "Markdown export should keep the legacy JSON envelope, got {markdown_content_type:?}"
+    );
+    let markdown_json: Value = markdown_response.json().await?;
+    assert_eq!(markdown_json["format"], "markdown");
+    assert_eq!(
+        markdown_json["session_id"].as_str(),
+        Some(session_id.as_str())
+    );
+    let markdown_content = markdown_json["content"].as_str().expect("markdown content is a string");
+    assert!(markdown_content.starts_with("# Session: Export M5 transcript"));
+    assert!(markdown_content.contains("## User"));
+    assert!(markdown_content.contains("### Tool Result: bash (completed)"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_conversation_export_pdf_capability_gate() -> anyhow::Result<()> {
+    let client = reqwest::Client::new();
+
+    let unavailable = spawn_export_server(None).await?;
+    let unavailable_session = seed_completed_session(&unavailable.store).await?;
+    let caps: Value = client
+        .get(format!(
+            "{}/api/v1/platform/capabilities",
+            unavailable.base_url
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(caps["pdfExport"], false);
+
+    let unavailable_pdf = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/conversation?format=pdf",
+            unavailable.base_url, unavailable_session
+        ))
+        .send()
+        .await?;
+    assert_eq!(unavailable_pdf.status(), StatusCode::NOT_IMPLEMENTED);
+
+    let fake_renderer = Arc::new(FakePdfRenderer::default());
+    let available = spawn_export_server(Some(fake_renderer.clone())).await?;
+    let available_session = seed_completed_session(&available.store).await?;
+    let caps: Value = client
+        .get(format!(
+            "{}/api/v1/platform/capabilities",
+            available.base_url
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(caps["pdfExport"], true);
+
+    let pdf = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/conversation?format=pdf",
+            available.base_url, available_session
+        ))
+        .send()
+        .await?;
+    assert_eq!(pdf.status(), StatusCode::OK);
+    assert_eq!(
+        pdf.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+    assert_eq!(
+        pdf.headers().get("x-ah-session-id").and_then(|v| v.to_str().ok()),
+        Some(available_session.as_str())
+    );
+    assert_eq!(
+        pdf.headers().get("x-ah-export-format").and_then(|v| v.to_str().ok()),
+        Some("pdf")
+    );
+    assert_eq!(
+        pdf.headers().get("content-disposition").and_then(|v| v.to_str().ok()),
+        Some(format!("attachment; filename=\"session-{}.pdf\"", available_session).as_str())
+    );
+    let body = pdf.bytes().await?;
+    assert_eq!(&body[..], b"%PDF-1.4\n% fake m5 pdf\n");
+    assert!(
+        !body.starts_with(b"{"),
+        "PDF export must not be a JSON envelope"
+    );
+    assert!(
+        fake_renderer
+            .last_html
+            .lock()
+            .expect("fake renderer lock")
+            .as_ref()
+            .expect("renderer saw html")
+            .contains("data-export=\"conversation\"")
+    );
+
+    Ok(())
+}

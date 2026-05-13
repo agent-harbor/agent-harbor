@@ -14,6 +14,7 @@ pub mod ahr_events;
 pub mod auth;
 pub mod auto_snapshot;
 pub mod config;
+pub mod conversation_export;
 pub mod dependencies;
 pub mod error;
 pub mod executor;

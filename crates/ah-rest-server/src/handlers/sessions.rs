@@ -13,6 +13,7 @@
 
 use crate::ServerResult;
 use crate::ahr_events;
+use crate::conversation_export;
 use crate::error::ServerError;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::state::AppState;
@@ -21,8 +22,14 @@ use ah_local_db::{TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext};
 use ah_rest_api_contract::*;
 use axum::{
     Extension, Json,
+    body::Body,
     extract::{Path, Query, State},
+    http::{
+        HeaderValue, StatusCode,
+        header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+    },
     response::sse::{Event, KeepAlive, Sse},
+    response::{IntoResponse, Response},
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -723,25 +730,18 @@ pub async fn get_session_info(
     }
 }
 
-/// Export a session's conversation as markdown (or other formats in the future).
+/// Export a session's conversation as markdown, HTML, or PDF.
 ///
 /// GET /api/v1/sessions/:id/conversation?format=markdown
 ///
-/// Serializes session events into a human-readable document.
-/// Currently only "markdown" format is supported (and is the default).
+/// Markdown preserves the legacy JSON envelope. HTML and PDF are returned as
+/// raw document bodies with export metadata in headers.
 pub async fn export_conversation(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<ConversationExportQuery>,
-) -> ServerResult<Json<ConversationExportResponse>> {
-    let format = query.format.unwrap_or_else(|| "markdown".to_string());
-    if format != "markdown" {
-        return Err(ServerError::BadRequest(format!(
-            "Unsupported export format: '{}'. Currently only 'markdown' is supported.",
-            format
-        )));
-    }
-
+) -> ServerResult<Response> {
+    let format = query.format.unwrap_or_else(|| "markdown".to_string()).to_ascii_lowercase();
     let internal_session = state
         .session_store
         .get_session(&session_id)
@@ -749,102 +749,93 @@ pub async fn export_conversation(
         .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
 
     let session = &internal_session.session;
-    let mut md = String::new();
+    let events = load_conversation_export_events(&state, &session_id).await;
 
-    // Header with session prompt
-    md.push_str(&format!("# Session: {}\n\n", session.task.prompt));
-    md.push_str(&format!("**Status:** {}\n", session.status));
-    if let Some(ref started) = session.started_at {
-        md.push_str(&format!("**Started:** {}\n", started));
-    }
-    if let Some(ref ended) = session.ended_at {
-        md.push_str(&format!("**Ended:** {}\n", ended));
-    }
-    md.push_str("\n---\n\n");
-
-    // Serialize events into markdown sections
-    if let Ok(mut events) = state.session_store.get_session_events(&session_id).await {
-        // Fall back to AHR reconstruction for historic sessions
-        if events.is_empty() {
-            if let Some(ref recordings_dir) = state.config.recordings_dir {
-                let events_path = ahr_events::events_ahr_path(recordings_dir, &session_id);
-                if let Ok(ahr_events) = ahr_events::reconstruct_session_events(&events_path) {
-                    events = ahr_events;
-                }
-            }
+    match format.as_str() {
+        "markdown" => {
+            let content = conversation_export::render_markdown(session, &events);
+            Ok(Json(ConversationExportResponse {
+                format,
+                content,
+                session_id,
+            })
+            .into_response())
         }
-        for event in &events {
-            match event {
-                SessionEvent::UserInput(input) => {
-                    let content = String::from_utf8_lossy(&input.content);
-                    md.push_str(&format!("## User\n\n{}\n\n", content));
-                }
-                SessionEvent::Thought(thought) => {
-                    let content = String::from_utf8_lossy(&thought.thought);
-                    md.push_str(&format!("## Agent (thinking)\n\n{}\n\n", content));
-                }
-                SessionEvent::ToolUse(tool) => {
-                    let tool_name = String::from_utf8_lossy(&tool.tool_name);
-                    let tool_args = String::from_utf8_lossy(&tool.tool_args);
-                    md.push_str(&format!(
-                        "## Tool: {}\n\n```\n{}\n```\n\n",
-                        tool_name, tool_args
-                    ));
-                }
-                SessionEvent::ToolResult(result) => {
-                    let tool_name = String::from_utf8_lossy(&result.tool_name);
-                    let output = String::from_utf8_lossy(&result.tool_output);
-                    let status_str = match result.status {
-                        SessionToolStatus::Completed => "completed",
-                        SessionToolStatus::Failed => "failed",
-                        _ => "unknown",
-                    };
-                    md.push_str(&format!(
-                        "### Tool Result: {} ({})\n\n```\n{}\n```\n\n",
-                        tool_name, status_str, output
-                    ));
-                }
-                SessionEvent::FileEdit(edit) => {
-                    let path = String::from_utf8_lossy(&edit.file_path);
-                    md.push_str(&format!(
-                        "## File Edit: {}\n\n+{} -{} lines\n\n",
-                        path, edit.lines_added, edit.lines_removed
-                    ));
-                }
-                SessionEvent::Log(log) => {
-                    let msg = String::from_utf8_lossy(&log.message);
-                    // Include user messages from log events (legacy format)
-                    if let Some(user_msg) = msg.strip_prefix("user: ") {
-                        md.push_str(&format!("## User\n\n{}\n\n", user_msg));
-                    }
-                }
-                SessionEvent::Error(err) => {
-                    let msg = String::from_utf8_lossy(&err.message);
-                    md.push_str(&format!("## Error\n\n{}\n\n", msg));
-                }
-                SessionEvent::Plan(plan) => {
-                    md.push_str("## Plan\n\n");
-                    for entry in &plan.entries {
-                        let desc = String::from_utf8_lossy(&entry.content);
-                        let status = String::from_utf8_lossy(&entry.status);
-                        md.push_str(&format!("- [{}] {}\n", status, desc));
-                    }
-                    md.push('\n');
-                }
-                // Skip events that don't contribute to readable conversation export
-                _ => {}
+        "html" => {
+            let html = conversation_export::render_html(session, &events);
+            Ok(raw_export_response(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                "html",
+                &session_id,
+                conversation_export::export_filename(&session_id, "html"),
+                Body::from(html),
+            )?)
+        }
+        "pdf" => {
+            let Some(renderer) = state.pdf_renderer.as_ref() else {
+                return Err(ServerError::NotImplemented(
+                    "conversation PDF export renderer is not configured".to_string(),
+                ));
+            };
+            let html = conversation_export::render_html(session, &events);
+            let pdf = renderer
+                .render_pdf(&html)
+                .await
+                .map_err(|err| ServerError::Internal(format!("PDF render failed: {err}")))?;
+            Ok(raw_export_response(
+                StatusCode::OK,
+                "application/pdf",
+                "pdf",
+                &session_id,
+                conversation_export::export_filename(&session_id, "pdf"),
+                Body::from(pdf),
+            )?)
+        }
+        other => Err(ServerError::BadRequest(format!(
+            "Unsupported export format: '{}'. Supported formats: markdown, html, pdf.",
+            other
+        ))),
+    }
+}
+
+async fn load_conversation_export_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
+    let Ok(mut events) = state.session_store.get_session_events(session_id).await else {
+        return Vec::new();
+    };
+
+    if events.is_empty() {
+        if let Some(ref recordings_dir) = state.config.recordings_dir {
+            let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+            if let Ok(ahr_events) = ahr_events::reconstruct_session_events(&events_path) {
+                events = ahr_events;
             }
         }
     }
 
-    if md.ends_with("---\n\n") {
-        // No events were rendered — add a note
-        md.push_str("_No conversation events recorded for this session._\n");
-    }
+    events
+}
 
-    Ok(Json(ConversationExportResponse {
-        format,
-        content: md,
-        session_id,
-    }))
+fn raw_export_response(
+    status: StatusCode,
+    content_type: &'static str,
+    format: &'static str,
+    session_id: &str,
+    filename: String,
+    body: Body,
+) -> Result<Response, ServerError> {
+    let disposition = format!("attachment; filename=\"{}\"", filename);
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
+        .header("X-Ah-Session-Id", header_value(session_id)?)
+        .header("X-Ah-Export-Format", HeaderValue::from_static(format))
+        .header(CONTENT_DISPOSITION, header_value(&disposition)?)
+        .body(body)
+        .map_err(|err| ServerError::Internal(format!("failed to build export response: {err}")))
+}
+
+fn header_value(value: &str) -> Result<HeaderValue, ServerError> {
+    HeaderValue::from_str(value)
+        .map_err(|err| ServerError::Internal(format!("invalid export header value: {err}")))
 }

@@ -2110,7 +2110,7 @@ pub struct SessionLogsResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ConversationExportQuery {
-    /// Export format (currently only "markdown" is supported)
+    /// Export format. Markdown keeps the legacy JSON envelope; html/pdf are raw downloads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
 }

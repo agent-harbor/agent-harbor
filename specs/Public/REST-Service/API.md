@@ -90,7 +90,8 @@ Response:
   "auth": false,
   "billing": false,
   "teams": false,
-  "managedExecutors": false
+  "managedExecutors": false,
+  "pdfExport": false
 }
 ```
 
@@ -101,6 +102,7 @@ Field semantics:
 - `billing`: `true` if billing-related endpoints (`/api/v1/billing/*`, customer portal, etc.) are wired and a billing portal URL is configured.
 - `teams`: `true` if multi-tenant org/team management is enabled.
 - `managedExecutors`: `true` if the server offers managed remote executors that clients can provision.
+- `pdfExport`: `true` if server-side PDF conversation export is configured.
 
 WebUI clients call this on startup to gate platform-only UI (executor provisioning, org settings, billing pages) so a local-mode server doesn't show dead controls.
 
@@ -1037,7 +1039,7 @@ Query parameters:
 - `format`: Export format. One of:
   - `"markdown"` (default): emitted in the JSON envelope below for backward compatibility.
   - `"html"`: emitted as `text/html; charset=utf-8` directly in the response body (no JSON wrapping). The HTML is self-contained with inline CSS so it can be opened in any browser or downloaded as a `.html` file.
-  - `"pdf"`: emitted as `application/pdf` directly in the response body. The server renders the HTML output through a headless browser (or equivalent) — `"pdf"` is effectively `"html"` plus a render pass and inherits the same content. Servers without a PDF renderer return `501 Not Implemented`; the WebUI hides the PDF option in that case via `GET /api/v1/platform/capabilities` (a future flag).
+  - `"pdf"`: emitted as `application/pdf` directly in the response body. The server renders the HTML output through a headless browser (or equivalent) — `"pdf"` is effectively `"html"` plus a render pass and inherits the same content. Servers without a PDF renderer return `501 Not Implemented`; the WebUI hides the PDF option in that case via `GET /api/v1/platform/capabilities` (`pdfExport`).
   - `"gherkin"`: emitted in the JSON envelope. Used by scenario-replay tooling; see [Scenario-Format.md](../Scenario-Format.md).
   - `"json"`: emitted in the JSON envelope with the raw event stream as the content.
 

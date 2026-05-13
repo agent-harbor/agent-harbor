@@ -171,6 +171,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         task_context_files: std::sync::Arc::new(
             ah_rest_server::state::TaskContextFileRegistry::new(),
         ),
+        pdf_renderer: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

@@ -92,6 +92,7 @@ export const PlatformEnabled: Story = {
       billing: true,
       teams: true,
       managedExecutors: true,
+      pdfExport: true,
     }),
   ],
   args: {
@@ -116,6 +117,7 @@ export const LocalFallback: Story = {
       billing: false,
       teams: false,
       managedExecutors: false,
+      pdfExport: false,
     }),
   ],
   args: {

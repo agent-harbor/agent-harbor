@@ -45,10 +45,12 @@ import {
   createEffect,
   onCleanup,
   onMount,
+  type JSX,
 } from 'solid-js';
 import { useNavigate, useParams } from '@solidjs/router';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
+import { usePlatform } from '../../../contexts/PlatformContext';
 import { apiClient } from '../../../lib/api.js';
 import type { ModifiedFile } from '../../../components/task-details/file-types';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
@@ -70,6 +72,7 @@ import { useManagerFollowup } from '../../../hooks/useManagerFollowup';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import type {
   FeedbackResponseItem,
+  ConversationExportDownloadFormat,
   SemanticSearchStatusResponse,
   SessionEvent,
 } from '../../../lib/api';
@@ -77,10 +80,59 @@ import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
 import { resolveSelectedLeafSessionId } from '../../../viewmodel/task-details-session-resolution-vm';
 
+function ExportButton(props: {
+  label: string;
+  testId: string;
+  busy: boolean;
+  disabled: boolean;
+  onClick: () => void;
+}): JSX.Element {
+  return (
+    <button
+      onClick={props.onClick}
+      disabled={props.disabled}
+      class="inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand disabled:cursor-not-allowed disabled:opacity-50"
+      data-testid={props.testId}
+    >
+      <Show
+        when={!props.busy}
+        fallback={
+          <svg class="h-3.5 w-3.5 animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+            <circle
+              class="opacity-25"
+              cx="12"
+              cy="12"
+              r="10"
+              stroke="currentColor"
+              stroke-width="4"
+            />
+            <path
+              class="opacity-75"
+              fill="currentColor"
+              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
+            />
+          </svg>
+        }
+      >
+        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
+          />
+        </svg>
+      </Show>
+      <span>{props.label}</span>
+    </button>
+  );
+}
+
 export default function TaskDetailsPage() {
   const params = useParams();
   const navigate = useNavigate();
   const { setBreadcrumbs } = useBreadcrumbs();
+  const { capabilities } = usePlatform();
 
   const taskId = createMemo(() => params['id']);
   const [searchQuery, setSearchQuery] = createSignal('');
@@ -90,6 +142,9 @@ export default function TaskDetailsPage() {
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
+  const [exportingFormat, setExportingFormat] =
+    createSignal<ConversationExportDownloadFormat | null>(null);
+  const [exportError, setExportError] = createSignal<string | null>(null);
   const [semanticIndexStatus, setSemanticIndexStatus] =
     createSignal<SemanticSearchStatusResponse | null>(null);
 
@@ -326,6 +381,36 @@ export default function TaskDetailsPage() {
       await apiClient.stopSession(sessionId);
     } catch (error) {
       console.error('Failed to stop session:', error);
+    }
+  };
+
+  const triggerConversationDownload = (blob: Blob, filename: string) => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 100);
+  };
+
+  const handleConversationExport = async (format: ConversationExportDownloadFormat) => {
+    const sessionId = focusedSessionId();
+    if (!sessionId || exportingFormat() != null) return;
+
+    setExportingFormat(format);
+    setExportError(null);
+    try {
+      const document = await apiClient.exportConversationDocument(sessionId, format);
+      triggerConversationDownload(document.blob, document.filename);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Export failed');
+    } finally {
+      setExportingFormat(null);
     }
   };
 
@@ -652,6 +737,38 @@ export default function TaskDetailsPage() {
           <Show when={semanticIndexStatus()?.exists}>
             <span class="text-muted text-xs flex-shrink-0" data-testid="semantic-index-badge">
               {semanticIndexStatus()!.documentCount ?? 0} docs
+            </span>
+          </Show>
+
+          <div class="flex items-center gap-1" data-testid="conversation-export-actions">
+            <ExportButton
+              label="Markdown"
+              testId="export-markdown-button"
+              busy={exportingFormat() === 'markdown'}
+              disabled={!focusedSessionId() || exportingFormat() != null}
+              onClick={() => void handleConversationExport('markdown')}
+            />
+            <ExportButton
+              label="HTML"
+              testId="export-html-button"
+              busy={exportingFormat() === 'html'}
+              disabled={!focusedSessionId() || exportingFormat() != null}
+              onClick={() => void handleConversationExport('html')}
+            />
+            <Show when={capabilities().pdfExport}>
+              <ExportButton
+                label="PDF"
+                testId="export-pdf-button"
+                busy={exportingFormat() === 'pdf'}
+                disabled={!focusedSessionId() || exportingFormat() != null}
+                onClick={() => void handleConversationExport('pdf')}
+              />
+            </Show>
+          </div>
+
+          <Show when={exportError()}>
+            <span class="text-status-error text-xs" data-testid="conversation-export-error">
+              {exportError()}
             </span>
           </Show>
 

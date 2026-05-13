@@ -292,30 +292,37 @@ client support lives in =crates/ah-rest-client/src/client.rs= and
 
 ** M5: HTML and PDF conversation export
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-- [ ] Extend conversation export to support raw =text/html= and
+- [X] Extend conversation export to support raw =text/html= and
   =application/pdf= responses.
-- [ ] Add a self-contained HTML renderer with semantic section attributes and
+- [X] Add a self-contained HTML renderer with semantic section attributes and
   inline styling suitable for later PDF rendering.
-- [ ] Add optional PDF rendering behind an explicit server capability flag.
-- [ ] Extend REST client/WebUI download helpers so non-JSON responses are not
+- [X] Add optional PDF rendering behind an explicit server capability flag.
+- [X] Extend REST client/WebUI download helpers so non-JSON responses are not
   parsed through the normal JSON request path.
-- [ ] Advertise PDF availability through platform capabilities.
+- [X] Advertise PDF availability through platform capabilities.
 
 *** Verification
 - test_name: test_conversation_export_html_snapshot
+  file: crates/ah-rest-server/src/conversation_export.rs
   description: Fixed transcript renders deterministic self-contained HTML with every expected section.
-  status: pending
+  status: passing
+- test_name: test_conversation_export_raw_html_http_response
+  file: crates/ah-rest-server/tests/conversation_export_m5.rs
+  description: Real REST server returns raw text/html with download headers and deterministic semantic sections, while markdown remains in the legacy JSON envelope.
+  status: passing
 - test_name: test_conversation_export_pdf_capability_gate
+  file: crates/ah-rest-server/tests/conversation_export_m5.rs
   description: Server returns 501 and advertises pdfExport false when PDF rendering is unavailable, and returns raw application/pdf only when the renderer is configured.
-  status: pending
+  status: passing
 - test_name: e2e_complete_rest_m5_conversation_export_downloads
+  file: webui/e2e-tests/tests/complete-rest-m5-conversation-export-downloads.spec.ts
   description: Browser-driven Task Details exports a completed session containing text, tool output, file edits, and feedback; verifies markdown, raw HTML, and conditionally PDF downloads with correct headers and no JSON-envelope parsing.
-  status: pending
+  status: passing
 
 *** Implementation Details
 The current handler returns a JSON envelope and rejects non-markdown formats.

@@ -3276,6 +3276,35 @@ export interface ConversationExportResponse {
   session_id: string;
 }
 
+/**
+ * Supported formats for downloadable conversation export documents.
+ */
+export type ConversationExportDownloadFormat = 'markdown' | 'html' | 'pdf';
+
+/**
+ * Raw downloadable conversation export document.
+ *
+ * HTML and PDF responses are returned directly by the server with no JSON
+ * envelope. Markdown is converted from the legacy JSON envelope for download
+ * helpers while preserving the existing `exportConversation()` API.
+ */
+export interface ConversationExportDocument {
+  /** Exported content as a browser Blob */
+  blob: Blob;
+  /** MIME type returned by the server or synthesized for markdown */
+  contentType: string;
+  /** Suggested filename from Content-Disposition or fallback */
+  filename: string;
+  /** Session ID from response header or envelope */
+  sessionId: string;
+  /** Export format from response header or envelope */
+  format: ConversationExportDownloadFormat;
+  /** Raw Content-Disposition header, when present */
+  contentDisposition?: string;
+  /** Raw response headers for HTML/PDF downloads */
+  headers?: Headers;
+}
+
 // =============================================================================
 // User Preferences Types
 // =============================================================================

@@ -78,6 +78,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         task_context_files: std::sync::Arc::new(
             ah_rest_server::state::TaskContextFileRegistry::new(),
         ),
+        pdf_renderer: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

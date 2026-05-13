@@ -86,4 +86,5 @@ async fn test_capabilities_local_mode() {
     assert_eq!(json["billing"], false);
     assert_eq!(json["teams"], false);
     assert_eq!(json["managedExecutors"], false);
+    assert_eq!(json["pdfExport"], false);
 }
