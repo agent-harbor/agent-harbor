@@ -139,16 +139,16 @@ pub fn convert_request(
     }
 
     // Convert tools
-    let tools = request.tools.map(|tools| {
-        tools
-            .into_iter()
-            .map(|tool| match tool {
+    let tools = if let Some(tools) = request.tools {
+        let mut chat_tools = Vec::new();
+        for tool in tools {
+            match tool {
                 ResponsesTool::Function {
                     name,
                     description,
                     parameters,
                     strict,
-                } => openai::ChatCompletionTool {
+                } => chat_tools.push(openai::ChatCompletionTool {
                     r#type: openai::ChatCompletionToolType::Function,
                     function: openai::FunctionObject {
                         name,
@@ -156,10 +156,21 @@ pub fn convert_request(
                         parameters: Some(parameters),
                         strict,
                     },
-                },
-            })
-            .collect()
-    });
+                }),
+                ResponsesTool::Unsupported => {
+                    warnings
+                        .push("Unsupported Responses tool omitted from Chat request".to_string());
+                }
+            }
+        }
+        if chat_tools.is_empty() {
+            None
+        } else {
+            Some(chat_tools)
+        }
+    } else {
+        None
+    };
 
     #[allow(deprecated)]
     let payload = openai::CreateChatCompletionRequest {

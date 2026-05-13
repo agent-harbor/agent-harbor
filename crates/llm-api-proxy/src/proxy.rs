@@ -9,17 +9,21 @@ use tokio::sync::RwLock;
 use crate::{
     browser_backend::BrowserBackendPool,
     config::{AuthMode, BrowserBackendConfig, ProviderConfig, ProxyConfig},
-    converters::ApiFormat,
+    converters::{self, ApiFormat},
     error::{Error, Result},
     metrics::MetricsCollector,
+    openai_responses_types::ResponsesRequest,
     routing::DynamicRouter,
     scenario::ScenarioPlayer,
     subscription_mode,
 };
+use anthropic_ai_sdk::types::message as anthropic;
+use async_openai::types as openai;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
 
 /// Provider definition for session preparation API
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -350,6 +354,271 @@ impl Default for SessionManager {
     }
 }
 
+fn normalize_responses_request_payload(mut payload: serde_json::Value) -> serde_json::Value {
+    let Some(input) = payload.get_mut("input") else {
+        return payload;
+    };
+
+    if let Some(text) = input.as_str() {
+        *input = serde_json::json!([
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": text
+                    }
+                ]
+            }
+        ]);
+    }
+
+    payload
+}
+
+fn normalize_anthropic_request_payload(mut payload: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("thinking");
+    }
+
+    if let Some(system) = payload.get_mut("system") {
+        if system.is_array() {
+            *system = serde_json::Value::String(join_anthropic_content_text(system));
+        }
+    }
+
+    if let Some(messages) = payload.get_mut("messages").and_then(|messages| messages.as_array_mut())
+    {
+        for message in messages {
+            if let Some(content) = message.get_mut("content") {
+                if content.is_array() {
+                    *content = serde_json::Value::String(join_anthropic_content_text(content));
+                }
+            }
+        }
+    }
+
+    payload
+}
+
+fn join_anthropic_content_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                if item.get("type").and_then(|kind| kind.as_str()) == Some("text") {
+                    item.get("text").and_then(|text| text.as_str()).map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn openai_responses_payload_to_sse(payload: &serde_json::Value) -> String {
+    let response_id = payload.get("id").and_then(|id| id.as_str()).unwrap_or("resp_local_backend");
+
+    let mut sse = String::new();
+    push_sse_event(
+        &mut sse,
+        "response.created",
+        serde_json::json!({
+            "type": "response.created",
+            "response": {
+                "id": response_id
+            }
+        }),
+    );
+
+    if let Some(output_items) = payload.get("output").and_then(|output| output.as_array()) {
+        for item in output_items {
+            push_sse_event(
+                &mut sse,
+                "response.output_item.done",
+                serde_json::json!({
+                    "type": "response.output_item.done",
+                    "item": item
+                }),
+            );
+        }
+    }
+
+    push_sse_event(
+        &mut sse,
+        "response.completed",
+        serde_json::json!({
+            "type": "response.completed",
+            "response": completed_response_payload(payload, response_id)
+        }),
+    );
+
+    sse
+}
+
+fn completed_response_payload(payload: &serde_json::Value, response_id: &str) -> serde_json::Value {
+    let mut response = serde_json::json!({
+        "id": response_id
+    });
+
+    if let Some(usage) = payload.get("usage") {
+        let input_tokens = usage.get("input_tokens").and_then(|value| value.as_i64()).unwrap_or(0);
+        let output_tokens =
+            usage.get("output_tokens").and_then(|value| value.as_i64()).unwrap_or(0);
+        response["usage"] = serde_json::json!({
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens
+        });
+    }
+
+    response
+}
+
+fn push_sse_event(sse: &mut String, event: &str, payload: serde_json::Value) {
+    sse.push_str("event: ");
+    sse.push_str(event);
+    sse.push_str("\ndata: ");
+    sse.push_str(&payload.to_string());
+    sse.push_str("\n\n");
+}
+
+fn anthropic_payload_to_sse(payload: &serde_json::Value) -> String {
+    let message_id = payload.get("id").and_then(|id| id.as_str()).unwrap_or("msg_local_backend");
+    let model = payload.get("model").and_then(|model| model.as_str()).unwrap_or("local-backend");
+    let input_tokens = payload
+        .get("usage")
+        .and_then(|usage| usage.get("input_tokens"))
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+    let output_tokens = payload
+        .get("usage")
+        .and_then(|usage| usage.get("output_tokens"))
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+    let stop_reason = payload
+        .get("stop_reason")
+        .and_then(|value| value.as_str())
+        .unwrap_or("end_turn");
+
+    let mut sse = String::new();
+    push_sse_event(
+        &mut sse,
+        "message_start",
+        serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": message_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": model,
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": 0
+                }
+            }
+        }),
+    );
+
+    if let Some(blocks) = payload.get("content").and_then(|content| content.as_array()) {
+        for (index, block) in blocks.iter().enumerate() {
+            match block.get("type").and_then(|kind| kind.as_str()) {
+                Some("text") => {
+                    push_sse_event(
+                        &mut sse,
+                        "content_block_start",
+                        serde_json::json!({
+                            "type": "content_block_start",
+                            "index": index,
+                            "content_block": {
+                                "type": "text",
+                                "text": ""
+                            }
+                        }),
+                    );
+
+                    if let Some(text) = block.get("text").and_then(|text| text.as_str()) {
+                        if !text.is_empty() {
+                            push_sse_event(
+                                &mut sse,
+                                "content_block_delta",
+                                serde_json::json!({
+                                    "type": "content_block_delta",
+                                    "index": index,
+                                    "delta": {
+                                        "type": "text_delta",
+                                        "text": text
+                                    }
+                                }),
+                            );
+                        }
+                    }
+
+                    push_sse_event(
+                        &mut sse,
+                        "content_block_stop",
+                        serde_json::json!({
+                            "type": "content_block_stop",
+                            "index": index
+                        }),
+                    );
+                }
+                Some("tool_use") => {
+                    push_sse_event(
+                        &mut sse,
+                        "content_block_start",
+                        serde_json::json!({
+                            "type": "content_block_start",
+                            "index": index,
+                            "content_block": block
+                        }),
+                    );
+                    push_sse_event(
+                        &mut sse,
+                        "content_block_stop",
+                        serde_json::json!({
+                            "type": "content_block_stop",
+                            "index": index
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    push_sse_event(
+        &mut sse,
+        "message_delta",
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": stop_reason,
+                "stop_sequence": null
+            },
+            "usage": {
+                "output_tokens": output_tokens
+            }
+        }),
+    );
+    push_sse_event(
+        &mut sse,
+        "message_stop",
+        serde_json::json!({
+            "type": "message_stop"
+        }),
+    );
+
+    sse
+}
+
 /// Main LLM API proxy struct
 pub struct LlmApiProxy {
     config: Arc<RwLock<ProxyConfig>>,
@@ -391,8 +660,22 @@ impl LlmApiProxy {
             let cfg = config.read().await;
             cfg.backends.as_ref().and_then(|bc| {
                 if bc.backends.is_empty() {
+                    debug!("Local backend routing disabled: backend list is empty");
                     None
                 } else {
+                    info!(
+                        backend_count = bc.backends.len(),
+                        session_affinity = bc.session_affinity,
+                        "Initializing local backend router"
+                    );
+                    for backend in &bc.backends {
+                        info!(
+                            backend = %backend.name,
+                            url = %backend.url,
+                            health_endpoint = ?backend.health_endpoint,
+                            "Configured local inference backend"
+                        );
+                    }
                     Some(Arc::new(crate::backends::BackendRouter::new(bc)))
                 }
             })
@@ -514,12 +797,41 @@ impl LlmApiProxy {
         // Try local backends first (if configured).
         if let Some(backend_router) = &self.backend_router {
             if let Some(model) = request.payload.get("model").and_then(|m| m.as_str()) {
+                debug!(
+                    request_id = %request.request_id,
+                    model = %model,
+                    client_format = ?request.client_format,
+                    streaming = request.streaming,
+                    "Checking local backend route"
+                );
                 if let Some(route) =
                     backend_router.try_route(model, &request.headers, &request.payload).await
                 {
+                    info!(
+                        request_id = %request.request_id,
+                        model = %model,
+                        backend = %route.backend.name,
+                        backend_url = %route.backend.url,
+                        "Routing request to local backend"
+                    );
                     return self.send_backend_request(&route.backend, request).await;
                 }
+                warn!(
+                    request_id = %request.request_id,
+                    model = %model,
+                    "No local backend route selected; falling through to provider routing"
+                );
+            } else {
+                warn!(
+                    request_id = %request.request_id,
+                    "Local backend router configured, but request payload has no string model field"
+                );
             }
+        } else {
+            debug!(
+                request_id = %request.request_id,
+                "Local backend router not configured; using provider routing"
+            );
         }
 
         // Check if this request has a session-based configuration
@@ -538,6 +850,12 @@ impl LlmApiProxy {
             // Use default routing
             self.router.select_provider(request).await?
         };
+        info!(
+            request_id = %request.request_id,
+            provider = %provider.name,
+            base_url = %provider.base_url,
+            "Routing request to provider"
+        );
 
         // Convert request format if needed
         let converted_request = self.convert_request_for_provider(request, &provider).await?;
@@ -560,11 +878,18 @@ impl LlmApiProxy {
         backend.increment_load();
 
         let url = backend.chat_completions_url();
+        let backend_payload = self.convert_request_for_backend(request)?;
+        info!(
+            request_id = %request.request_id,
+            backend = %backend.name,
+            url = %url,
+            "Sending request to local backend"
+        );
 
         let mut req_builder = self
             .http_client
             .post(&url)
-            .json(&request.payload)
+            .json(&backend_payload)
             .timeout(std::time::Duration::from_secs(300));
 
         for (key, value) in &request.headers {
@@ -585,28 +910,157 @@ impl LlmApiProxy {
                 let status = resp.status().as_u16();
                 let success = resp.status().is_success();
                 backend.circuit_breaker().record_outcome(success);
+                info!(
+                    request_id = %request.request_id,
+                    backend = %backend.name,
+                    status = status,
+                    success = success,
+                    "Local backend response received"
+                );
 
-                let body: serde_json::Value = resp.json().await.map_err(|e| Error::Provider {
+                let body_text = resp.text().await.map_err(|e| Error::Provider {
                     provider: backend.name.clone(),
                     status: 0,
-                    message: format!("Failed to parse backend response: {}", e),
+                    message: format!("Failed to read backend response: {}", e),
                 })?;
+
+                if success
+                    && request.streaming
+                    && matches!(request.client_format, ApiFormat::OpenAI)
+                {
+                    return Ok(ProxyResponse {
+                        status,
+                        payload: serde_json::Value::Null,
+                        headers: HashMap::new(),
+                        sse_data: Some(body_text),
+                    });
+                }
+
+                let body: serde_json::Value =
+                    serde_json::from_str(&body_text).map_err(|e| Error::Provider {
+                        provider: backend.name.clone(),
+                        status,
+                        message: format!(
+                            "Failed to parse backend response as JSON: {}; body: {}",
+                            e, body_text
+                        ),
+                    })?;
+
+                let (payload, sse_data) =
+                    self.convert_response_for_backend_client(body, request)?;
 
                 Ok(ProxyResponse {
                     status,
-                    payload: body,
+                    payload,
                     headers: HashMap::new(),
-                    sse_data: None,
+                    sse_data,
                 })
             }
             Err(e) => {
                 backend.circuit_breaker().record_outcome(false);
+                warn!(
+                    request_id = %request.request_id,
+                    backend = %backend.name,
+                    error = %e,
+                    "Local backend request failed"
+                );
                 Err(Error::Provider {
                     provider: backend.name.clone(),
                     status: 0,
                     message: format!("Backend {} request failed: {}", backend.name, e),
                 })
             }
+        }
+    }
+
+    fn convert_request_for_backend(&self, request: &ProxyRequest) -> Result<serde_json::Value> {
+        match request.client_format {
+            ApiFormat::OpenAIResponses => {
+                let normalized_payload =
+                    normalize_responses_request_payload(request.payload.clone());
+                let mut responses_request: ResponsesRequest =
+                    serde_json::from_value(normalized_payload)?;
+
+                // Self-hosted OpenAI-compatible servers here expose Chat Completions,
+                // not the Responses API. Ask them for a non-streaming chat response
+                // and synthesize Responses SSE locally if the client requested it.
+                responses_request.stream = Some(false);
+
+                let conversion = converters::responses_to_chat_request(responses_request)?;
+                let mut chat_payload = serde_json::to_value(conversion.payload)?;
+
+                // llama.cpp/vLLM-compatible servers commonly accept max_tokens,
+                // while async-openai serializes Responses max_output_tokens as
+                // Chat max_completion_tokens. Keep the wire payload conservative.
+                if let Some(value) = chat_payload.get("max_completion_tokens").cloned() {
+                    if let Some(object) = chat_payload.as_object_mut() {
+                        object.remove("max_completion_tokens");
+                        object.entry("max_tokens".to_string()).or_insert(value);
+                    }
+                }
+
+                Ok(chat_payload)
+            }
+            ApiFormat::Anthropic => {
+                let mut anthropic_request: anthropic::CreateMessageParams = serde_json::from_value(
+                    normalize_anthropic_request_payload(request.payload.clone()),
+                )?;
+
+                // Local backends expose Chat Completions. Convert Anthropic
+                // Messages through the internal Responses representation, and
+                // synthesize Anthropic streaming locally if the client asked for it.
+                anthropic_request.stream = Some(false);
+                let mut responses_request =
+                    converters::anthropic_to_responses_request(anthropic_request)?.payload;
+                responses_request.stream = Some(false);
+                let conversion = converters::responses_to_chat_request(responses_request)?;
+                let mut chat_payload = serde_json::to_value(conversion.payload)?;
+
+                if let Some(value) = chat_payload.get("max_completion_tokens").cloned() {
+                    if let Some(object) = chat_payload.as_object_mut() {
+                        object.remove("max_completion_tokens");
+                        object.entry("max_tokens".to_string()).or_insert(value);
+                    }
+                }
+
+                Ok(chat_payload)
+            }
+            ApiFormat::OpenAI => Ok(request.payload.clone()),
+        }
+    }
+
+    fn convert_response_for_backend_client(
+        &self,
+        body: serde_json::Value,
+        request: &ProxyRequest,
+    ) -> Result<(serde_json::Value, Option<String>)> {
+        match request.client_format {
+            ApiFormat::OpenAIResponses => {
+                let chat_response: openai::CreateChatCompletionResponse =
+                    serde_json::from_value(body)?;
+                let conversion = converters::chat_to_responses_response(chat_response)?;
+                let responses_payload = serde_json::to_value(conversion.payload)?;
+                let sse_data = if request.streaming {
+                    Some(openai_responses_payload_to_sse(&responses_payload))
+                } else {
+                    None
+                };
+                Ok((responses_payload, sse_data))
+            }
+            ApiFormat::Anthropic => {
+                let chat_response: openai::CreateChatCompletionResponse =
+                    serde_json::from_value(body)?;
+                let conversion =
+                    converters::anthropic_to_openai::convert_response_to_anthropic(chat_response)?;
+                let anthropic_payload = serde_json::to_value(conversion.payload)?;
+                let sse_data = if request.streaming {
+                    Some(anthropic_payload_to_sse(&anthropic_payload))
+                } else {
+                    None
+                };
+                Ok((anthropic_payload, sse_data))
+            }
+            ApiFormat::OpenAI => Ok((body, None)),
         }
     }
 
@@ -1022,6 +1476,10 @@ impl LlmApiProxy {
     /// model descriptor for a given slug.
     fn build_model_info(model_slug: &str) -> serde_json::Value {
         serde_json::json!({
+            "id": model_slug,
+            "object": "model",
+            "created": 0,
+            "owned_by": "local",
             "slug": model_slug,
             "display_name": model_slug,
             "description": null,
@@ -1056,6 +1514,42 @@ impl LlmApiProxy {
 
     /// Live mode: forward GET /v1/models to the upstream provider.
     async fn list_models_live(&self, headers: &HashMap<String, String>) -> Result<ProxyResponse> {
+        if let Some(backend_router) = &self.backend_router {
+            let mut backend_models = backend_router.all_models().await;
+            if backend_models.is_empty() {
+                warn!(
+                    "Local backend router is configured, but no healthy backend models are currently indexed; refreshing model index"
+                );
+                backend_router.registry.refresh_models().await;
+                backend_models = backend_router.all_models().await;
+            }
+            if !backend_models.is_empty() {
+                let model_objects: Vec<serde_json::Value> = backend_models
+                    .iter()
+                    .filter_map(|model| model.get("id").and_then(|id| id.as_str()))
+                    .map(Self::build_model_info)
+                    .collect();
+                info!(
+                    model_count = model_objects.len(),
+                    "Serving /v1/models from local backend registry"
+                );
+                return Ok(ProxyResponse {
+                    status: 200,
+                    payload: serde_json::json!({
+                        "object": "list",
+                        "data": model_objects,
+                        "models": model_objects,
+                    }),
+                    headers: HashMap::new(),
+                    sse_data: None,
+                });
+            }
+
+            warn!(
+                "Local backend router is configured, but no healthy backend models are currently indexed after refresh; falling through to provider /v1/models"
+            );
+        }
+
         let api_key = Self::extract_api_key_from_headers(headers);
 
         let session_config = if let Some(ref key) = api_key {
@@ -1087,6 +1581,11 @@ impl LlmApiProxy {
         // Drop the config lock before making the HTTP request
         drop(config);
 
+        info!(
+            provider = %provider_config.name,
+            base_url = %provider_config.base_url,
+            "Requesting /v1/models from provider"
+        );
         let mut response = self.send_models_request(&provider_config).await?;
 
         // Merge in models from local backends if configured.

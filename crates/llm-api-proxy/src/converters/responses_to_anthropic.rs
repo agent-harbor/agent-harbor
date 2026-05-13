@@ -164,23 +164,35 @@ pub fn convert_request(
     validate_message_alternation(&messages, &mut warnings);
 
     // Convert tools
-    let tools = request.tools.map(|tools| {
-        tools
-            .into_iter()
-            .map(|tool| match tool {
+    let tools = if let Some(tools) = request.tools {
+        let mut anthropic_tools = Vec::new();
+        for tool in tools {
+            match tool {
                 ResponsesTool::Function {
                     name,
                     description,
                     parameters,
                     ..
-                } => anthropic::Tool {
+                } => anthropic_tools.push(anthropic::Tool {
                     name,
                     description,
                     input_schema: parameters,
-                },
-            })
-            .collect()
-    });
+                }),
+                ResponsesTool::Unsupported => {
+                    warnings.push(
+                        "Unsupported Responses tool omitted from Anthropic request".to_string(),
+                    );
+                }
+            }
+        }
+        if anthropic_tools.is_empty() {
+            None
+        } else {
+            Some(anthropic_tools)
+        }
+    } else {
+        None
+    };
 
     let required = anthropic::RequiredMessageParams {
         model: request.model,

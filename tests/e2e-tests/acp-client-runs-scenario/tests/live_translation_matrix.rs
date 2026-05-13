@@ -421,6 +421,7 @@ fn test_e2e_matrix_all_pairs_tools() {
                 assert_eq!(name, "get_weather");
                 assert_eq!(description, &Some("Get current weather".to_string()));
             }
+            ResponsesTool::Unsupported => panic!("expected converted function tool"),
         }
     }
 
@@ -671,6 +672,7 @@ fn test_e2e_matrix_all_pairs_tools() {
                 assert_eq!(name, "calculator");
                 assert_eq!(description, &Some("Perform calculations".to_string()));
             }
+            ResponsesTool::Unsupported => panic!("expected converted function tool"),
         }
     }
 }

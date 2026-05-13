@@ -112,8 +112,17 @@ impl BackendRegistry {
                     // Backend recovered — reset the circuit breaker so it's
                     // immediately available (don't wait for timeout_duration).
                     backend.circuit_breaker().reset();
-                    info!("{}: now healthy (circuit breaker reset)", backend.name);
+                    info!(
+                        backend = %backend.name,
+                        url = %url,
+                        "Backend is healthy (circuit breaker reset)"
+                    );
                 } else {
+                    debug!(
+                        backend = %backend.name,
+                        url = %url,
+                        "Backend health check succeeded"
+                    );
                     backend.circuit_breaker().record_outcome(true);
                 }
             }
@@ -127,9 +136,12 @@ impl BackendRegistry {
                 self.check_health_via_models(&backend).await;
             }
             Err(e) => {
-                if backend.is_healthy() {
-                    warn!("{}: health check failed: {}", backend.name, e);
-                }
+                warn!(
+                    backend = %backend.name,
+                    url = %url,
+                    error = %e,
+                    "Backend health check failed"
+                );
                 backend.set_healthy(false);
                 backend.circuit_breaker().record_outcome(false);
             }
@@ -153,10 +165,23 @@ impl BackendRegistry {
                     backend.circuit_breaker().record_outcome(true);
                 }
             }
-            _ => {
-                if backend.is_healthy() {
-                    warn!("{}: unreachable", backend.name);
-                }
+            Ok(resp) => {
+                warn!(
+                    backend = %backend.name,
+                    url = %url,
+                    status = %resp.status(),
+                    "Backend /v1/models health fallback failed"
+                );
+                backend.set_healthy(false);
+                backend.circuit_breaker().record_outcome(false);
+            }
+            Err(e) => {
+                warn!(
+                    backend = %backend.name,
+                    url = %url,
+                    error = %e,
+                    "Backend /v1/models health fallback failed"
+                );
                 backend.set_healthy(false);
                 backend.circuit_breaker().record_outcome(false);
             }
@@ -203,14 +228,31 @@ impl BackendRegistry {
                         model_ids.len(),
                         model_ids
                     );
+                    info!(
+                        backend = %backend.name,
+                        url = %url,
+                        model_count = model_ids.len(),
+                        models = ?model_ids,
+                        "Discovered local backend models"
+                    );
                     backend.set_models(model_ids);
                 }
             }
             Ok(resp) => {
-                debug!("{}: /v1/models returned {}", backend.name, resp.status());
+                warn!(
+                    backend = %backend.name,
+                    url = %url,
+                    status = %resp.status(),
+                    "Local backend model discovery returned non-success status"
+                );
             }
             Err(e) => {
-                debug!("{}: /v1/models failed: {}", backend.name, e);
+                warn!(
+                    backend = %backend.name,
+                    url = %url,
+                    error = %e,
+                    "Local backend model discovery failed"
+                );
             }
         }
     }
@@ -226,7 +268,10 @@ impl BackendRegistry {
 
         let model_count = index.len();
         *self.model_index.write().await = index;
-        debug!("Model index rebuilt: {} unique models", model_count);
+        info!(
+            model_count = model_count,
+            "Local backend model index rebuilt"
+        );
     }
 
     // -----------------------------------------------------------------------

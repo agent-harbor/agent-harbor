@@ -132,6 +132,9 @@ pub enum ResponsesTool {
         #[serde(skip_serializing_if = "Option::is_none")]
         strict: Option<bool>,
     },
+    /// Tool types not supported by Chat Completions-compatible local backends.
+    #[serde(other)]
+    Unsupported,
 }
 
 /// Response from the OpenAI Responses API

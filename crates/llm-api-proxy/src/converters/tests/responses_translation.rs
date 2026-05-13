@@ -126,6 +126,7 @@ fn test_chat_to_responses_with_tools() {
             assert_eq!(description, &Some("Get weather".to_string()));
             assert!(parameters.is_object());
         }
+        ResponsesTool::Unsupported => panic!("expected converted function tool"),
     }
 }
 
@@ -356,6 +357,7 @@ fn test_anthropic_to_responses_with_tools() {
             assert_eq!(name, "calculator");
             assert_eq!(description, &Some("Calculate things".to_string()));
         }
+        ResponsesTool::Unsupported => panic!("expected converted function tool"),
     }
 }
 

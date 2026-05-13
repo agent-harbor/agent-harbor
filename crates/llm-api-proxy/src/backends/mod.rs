@@ -17,7 +17,7 @@ pub mod registry;
 
 use std::sync::Arc;
 
-use tracing::debug;
+use tracing::{info, warn};
 
 use backend::Backend;
 use consistent_hash::{ConsistentHashRing, extract_session_key};
@@ -88,16 +88,59 @@ impl BackendRouter {
         headers: &std::collections::HashMap<String, String>,
         payload: &serde_json::Value,
     ) -> Option<BackendRouteResult> {
-        let candidates = self.registry.backends_for_model(model).await?;
+        let candidates = match self.registry.backends_for_model(model).await {
+            Some(candidates) => candidates,
+            None => {
+                warn!(
+                    model = %model,
+                    "No local backend advertises requested model; refreshing model index before fallback"
+                );
+                self.registry.refresh_models().await;
+                match self.registry.backends_for_model(model).await {
+                    Some(candidates) => candidates,
+                    None => {
+                        warn!(
+                            model = %model,
+                            "No local backend advertises requested model after refresh"
+                        );
+                        return None;
+                    }
+                }
+            }
+        };
         let healthy: Vec<_> = candidates.iter().filter(|b| b.is_available()).collect();
 
         if healthy.is_empty() {
-            debug!("All backends for model '{}' are unhealthy", model);
+            let candidates_summary = candidates
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{} url={} healthy={} circuit={} load={}",
+                        b.name,
+                        b.url,
+                        b.is_healthy(),
+                        b.circuit_breaker().state(),
+                        b.active_requests()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            warn!(
+                model = %model,
+                candidates = %candidates_summary,
+                "All local backends for requested model are unavailable"
+            );
             return None;
         }
 
         // Single healthy backend — no routing decision needed.
         if healthy.len() == 1 {
+            info!(
+                model = %model,
+                backend = %healthy[0].name,
+                backend_url = %healthy[0].url,
+                "Selected only healthy local backend"
+            );
             return Some(BackendRouteResult {
                 backend: healthy[0].clone(),
             });
@@ -115,6 +158,12 @@ impl BackendRouter {
                 self.hasher.lookup(&session_key, |url| healthy.iter().any(|b| b.url == url))
             {
                 if let Some(backend) = healthy.iter().find(|b| b.url == url) {
+                    info!(
+                        model = %model,
+                        backend = %backend.name,
+                        backend_url = %backend.url,
+                        "Selected local backend by session affinity"
+                    );
                     return Some(BackendRouteResult {
                         backend: (*backend).clone(),
                     });
@@ -124,6 +173,13 @@ impl BackendRouter {
 
         // Fallback: least-loaded healthy backend.
         let selected = healthy.iter().min_by_key(|b| b.active_requests()).unwrap();
+        info!(
+            model = %model,
+            backend = %selected.name,
+            backend_url = %selected.url,
+            active_requests = selected.active_requests(),
+            "Selected least-loaded local backend"
+        );
         Some(BackendRouteResult {
             backend: (*selected).clone(),
         })

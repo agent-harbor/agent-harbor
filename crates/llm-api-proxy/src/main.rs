@@ -34,6 +34,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use tower_http::cors::CorsLayer;
+use tracing_subscriber::EnvFilter;
 
 /// Type alias for the optional expected event notification sender.
 /// When present, handlers will extract tool_use from LLM responses and
@@ -620,6 +621,8 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_tracing();
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -739,6 +742,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn init_tracing() {
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,llm_api_proxy=debug"));
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(true)
+        .try_init();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1209,6 +1222,7 @@ async fn run_proxy_server(
     tracing::info!("Log headers: {}", log_headers);
     tracing::info!("Log body: {}", log_body);
     tracing::info!("Log responses: {}", log_responses);
+    tracing::info!("Configured local backend URLs: {:?}", backends);
 
     // Set logging environment variables
     if let Some(log_path) = &request_log_path {
@@ -1259,6 +1273,10 @@ async fn run_proxy_server(
                 health_check_interval_secs: 10,
                 session_affinity: !no_session_affinity,
             });
+            tracing::info!(
+                "Local backend routing enabled; unmatched requests will fall through to provider '{}'",
+                config.routing.default_provider
+            );
         }
     }
 
