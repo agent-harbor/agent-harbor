@@ -538,6 +538,10 @@ enum Commands {
         #[arg(long)]
         shim: Option<PathBuf>,
 
+        /// Path to a Node.js connect-redirect preload. When set, the child is redirected with NODE_OPTIONS instead of LD_PRELOAD/DYLD_INSERT_LIBRARIES.
+        #[arg(long = "node-connect-shim")]
+        node_connect_shim: Option<PathBuf>,
+
         /// Inject NODE_EXTRA_CA_CERTS pointing at the per-session MITM CA.
         #[arg(long = "inject-node-extra-ca")]
         inject_node_extra_ca: bool,
@@ -678,6 +682,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             routes,
             upstream_ca_cert,
             shim,
+            node_connect_shim,
             inject_node_extra_ca,
             inject_curl_ca,
             command,
@@ -689,6 +694,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 routes,
                 upstream_ca_cert,
                 shim,
+                node_connect_shim,
                 inject_node_extra_ca,
                 inject_curl_ca,
                 command,
@@ -743,6 +749,7 @@ async fn run_raw_tls_mitm_launch(
     route_args: Vec<String>,
     upstream_ca_cert: Option<PathBuf>,
     shim: Option<PathBuf>,
+    node_connect_shim: Option<PathBuf>,
     inject_node_extra_ca: bool,
     inject_curl_ca: bool,
     command: Vec<String>,
@@ -761,6 +768,13 @@ async fn run_raw_tls_mitm_launch(
             format!("invalid host '{}': {}", host, e),
         )
     })?;
+    if shim.is_some() && node_connect_shim.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--shim and --node-connect-shim are mutually exclusive",
+        )
+        .into());
+    }
     let routes = parse_mitm_routes(route_args)?;
 
     std::fs::create_dir_all(&out_dir)?;
@@ -781,7 +795,7 @@ async fn run_raw_tls_mitm_launch(
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
         ca_key_path,
-        routes,
+        routes: routes.clone(),
         upstream_ca_cert_path: upstream_ca_cert,
         capture_tx: Some(capture_tx.clone()),
         event_tx: None,
@@ -792,13 +806,23 @@ async fn run_raw_tls_mitm_launch(
     let proxy_task = tokio::spawn(proxy.run());
 
     let redirect_rule = format!("{origin}={mitm_addr}");
-    let shim_path = resolve_command_trace_shim(shim)?;
+    let redirector = if let Some(path) = node_connect_shim {
+        Redirector::Node {
+            shim_path: path,
+            redirect_rules: node_connect_redirect_rules(origin, &routes, mitm_addr),
+        }
+    } else {
+        Redirector::Native {
+            shim_path: resolve_command_trace_shim(shim)?,
+            redirect_rule: redirect_rule.clone(),
+        }
+    };
     let launcher_metadata = serde_json::json!({
         "origin": origin.to_string(),
         "mitm_listener": mitm_addr.to_string(),
         "redirect_rule": redirect_rule,
         "ca_cert": ca_cert_path,
-        "shim": shim_path,
+        "redirector": redirector.metadata(),
         "child_stdout": out_dir.join("child.stdout.log"),
         "child_stderr": out_dir.join("child.stderr.log"),
         "captures": out_dir.join("captures.ndjson"),
@@ -830,8 +854,6 @@ async fn run_raw_tls_mitm_launch(
         .stdin(Stdio::inherit())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
-        .env("AH_CMDTRACE_ENABLED", "0")
-        .env("AH_CMDTRACE_CONNECT_REDIRECTS", &redirect_rule)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
         .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir)
         .env_remove("AH_CMDTRACE_SOCKET")
@@ -844,7 +866,7 @@ async fn run_raw_tls_mitm_launch(
         child.env("CURL_CA_BUNDLE", &ca_cert_path).env("SSL_CERT_FILE", &ca_cert_path);
     }
 
-    inject_command_trace_shim(&mut child, &shim_path);
+    redirector.inject(&mut child);
 
     let status = child.status().await?;
     proxy_task.abort();
@@ -853,6 +875,105 @@ async fn run_raw_tls_mitm_launch(
     capture_task.await??;
 
     Ok(status.code().unwrap_or(128))
+}
+
+enum Redirector {
+    Native {
+        shim_path: PathBuf,
+        redirect_rule: String,
+    },
+    Node {
+        shim_path: PathBuf,
+        redirect_rules: String,
+    },
+}
+
+impl Redirector {
+    fn metadata(&self) -> serde_json::Value {
+        match self {
+            Redirector::Native {
+                shim_path,
+                redirect_rule,
+            } => serde_json::json!({
+                "mode": "native",
+                "shim": shim_path,
+                "redirect_rules": redirect_rule,
+            }),
+            Redirector::Node {
+                shim_path,
+                redirect_rules,
+            } => serde_json::json!({
+                "mode": "node",
+                "shim": shim_path,
+                "redirect_rules": redirect_rules,
+            }),
+        }
+    }
+
+    fn inject(&self, child: &mut tokio::process::Command) {
+        match self {
+            Redirector::Native {
+                shim_path,
+                redirect_rule,
+            } => {
+                child
+                    .env("AH_CMDTRACE_ENABLED", "0")
+                    .env("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule)
+                    .env_remove("AH_CMDTRACE_SOCKET")
+                    .env_remove("AH_CMDTRACE_LOG");
+                inject_command_trace_shim(child, shim_path);
+            }
+            Redirector::Node {
+                shim_path,
+                redirect_rules,
+            } => {
+                child
+                    .env("AH_NODE_CONNECT_REDIRECTS", redirect_rules)
+                    .env("NODE_OPTIONS", prepend_node_require(shim_path));
+            }
+        }
+    }
+}
+
+fn node_connect_redirect_rules(
+    origin: SocketAddr,
+    routes: &HashMap<String, MitmRoute>,
+    mitm_addr: SocketAddr,
+) -> String {
+    let mut rules = vec![format!("{origin}={mitm_addr}")];
+    for host in routes.keys() {
+        let endpoint = route_host_endpoint(host, origin.port());
+        rules.push(format!("{endpoint}={mitm_addr}"));
+        if origin.port() != 443 {
+            rules.push(format!(
+                "{}:443={mitm_addr}",
+                host.trim().trim_end_matches('.')
+            ));
+        }
+    }
+    rules.join(",")
+}
+
+fn route_host_endpoint(host: &str, port: u16) -> String {
+    let host = host.trim().trim_end_matches('.');
+    if host
+        .rsplit_once(':')
+        .and_then(|(_, maybe_port)| maybe_port.parse::<u16>().ok())
+        .is_some()
+    {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn prepend_node_require(path: &std::path::Path) -> std::ffi::OsString {
+    let mut value = std::ffi::OsString::from(format!("--require={}", path.display()));
+    if let Some(existing) = std::env::var_os("NODE_OPTIONS") {
+        value.push(" ");
+        value.push(existing);
+    }
+    value
 }
 
 async fn run_raw_tls_mitm(

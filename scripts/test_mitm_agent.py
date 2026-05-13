@@ -44,6 +44,8 @@ class AgentSpec:
     binaries: tuple[str, ...]
     default_host: str
     ca_support: str
+    ca_envs: tuple[str, ...]
+    redirector: str
 
 
 AGENTS: dict[str, AgentSpec] = {
@@ -52,24 +54,32 @@ AGENTS: dict[str, AgentSpec] = {
         binaries=("claude",),
         default_host="api.anthropic.com",
         ca_support="Node runtime; NODE_EXTRA_CA_CERTS is expected to work.",
+        ca_envs=("node",),
+        redirector="node",
     ),
     "codex": AgentSpec(
         name="codex",
         binaries=("codex",),
         default_host="chatgpt.com",
         ca_support="Best effort; Codex trust-store behavior depends on the installed release/auth mode.",
+        ca_envs=("node", "curl"),
+        redirector="native",
     ),
     "opencode": AgentSpec(
         name="opencode",
         binaries=("opencode", "opencode-local"),
         default_host="api.openai.com",
         ca_support="Best effort; set AH_MITM_HOST/ROUTE to the provider actually configured for OpenCode.",
+        ca_envs=("node", "curl"),
+        redirector="native",
     ),
     "cursor": AgentSpec(
         name="cursor",
         binaries=("cursor-agent",),
         default_host="api2.cursor.sh",
         ca_support="Best effort; Cursor CLI CA injection support is not guaranteed.",
+        ca_envs=("node", "curl"),
+        redirector="native",
     ),
 }
 
@@ -265,6 +275,13 @@ def find_shim(required: bool = True) -> Path | None:
     return None
 
 
+def find_node_connect_shim() -> Path:
+    path = Path(__file__).with_name("ah_node_connect_redirect.cjs")
+    if not path.is_file():
+        raise HarnessError(f"Node connect redirect shim not found: {path}")
+    return path
+
+
 def write_plan(
     outdir: Path,
     *,
@@ -293,13 +310,40 @@ def write_plan(
     (outdir / "harness.json").write_text(json.dumps(payload, indent=2) + "\n")
 
 
-def inject_process_ca(env: dict[str, str], ca_path: Path) -> None:
+def ah_ca_flags(spec: AgentSpec) -> list[str]:
+    flags: list[str] = []
+    if "node" in spec.ca_envs:
+        flags.append("--inject-node-extra-ca")
+    if "curl" in spec.ca_envs:
+        flags.append("--inject-curl-ca")
+    return flags
+
+
+def inject_process_ca(env: dict[str, str], ca_path: Path, spec: AgentSpec) -> None:
     ca = str(ca_path)
-    env["NODE_EXTRA_CA_CERTS"] = ca
-    env["CURL_CA_BUNDLE"] = ca
-    env["SSL_CERT_FILE"] = ca
-    env["REQUESTS_CA_BUNDLE"] = ca
-    env["GIT_SSL_CAINFO"] = ca
+    if "node" in spec.ca_envs:
+        env["NODE_EXTRA_CA_CERTS"] = ca
+    if "curl" in spec.ca_envs:
+        env["CURL_CA_BUNDLE"] = ca
+        env["SSL_CERT_FILE"] = ca
+        env["REQUESTS_CA_BUNDLE"] = ca
+        env["GIT_SSL_CAINFO"] = ca
+
+
+def prepend_node_options(env: dict[str, str], shim: Path) -> None:
+    require = f"--require={shim}"
+    existing = env.get("NODE_OPTIONS")
+    env["NODE_OPTIONS"] = require if not existing else f"{require} {existing}"
+
+
+def node_redirect_rules(origin: str, route_host: str, target: str) -> str:
+    rules = [f"{origin}={target}"]
+    origin_port = origin.rsplit(":", 1)[1] if ":" in origin else "443"
+    normalized_host = route_host.strip().rstrip(".")
+    rules.append(f"{normalized_host}:{origin_port}={target}")
+    if origin_port != "443":
+        rules.append(f"{normalized_host}:443={target}")
+    return ",".join(rules)
 
 
 def prepend_env_path(env: dict[str, str], name: str, path: Path) -> None:
@@ -373,7 +417,6 @@ def run_ah(
     dry_run: bool,
 ) -> int:
     llm_api_proxy = find_llm_api_proxy()
-    shim = find_shim(required=False)
     cmd = [
         llm_api_proxy,
         "raw-tls-mitm-launch",
@@ -383,13 +426,33 @@ def run_ah(
         str(outdir),
         "--route",
         route,
-        "--inject-node-extra-ca",
-        "--inject-curl-ca",
+        *ah_ca_flags(spec),
     ]
     if upstream_ca := env_first("AH_MITM_UPSTREAM_CA_CERT"):
         cmd.extend(["--upstream-ca-cert", upstream_ca])
-    if shim:
+
+    extra: dict[str, object] = {
+        "ca_support": spec.ca_support,
+        "redirector": spec.redirector,
+    }
+    if spec.redirector not in {"node", "native"}:
+        raise HarnessError(f"unsupported redirector for {spec.name}: {spec.redirector}")
+
+    if spec.redirector == "node":
+        node_shim = find_node_connect_shim()
+        cmd.extend(["--node-connect-shim", str(node_shim)])
+        extra["node_connect_shim"] = str(node_shim)
+    else:
+        shim = find_shim(required=False)
+        if shim:
+            cmd.extend(["--shim", str(shim)])
+            extra["command_trace_shim"] = str(shim)
+
+    if spec.redirector == "native" and not any(part == "--shim" for part in cmd):
+        shim = find_shim(required=True)
         cmd.extend(["--shim", str(shim)])
+        extra["command_trace_shim"] = str(shim)
+
     cmd.extend(["--", *command])
     write_plan(
         outdir,
@@ -398,7 +461,7 @@ def run_ah(
         command=cmd,
         route=route,
         origin=origin,
-        extra={"ca_support": spec.ca_support},
+        extra=extra,
     )
     if dry_run:
         print(" ".join(shlex.quote(part) for part in cmd))
@@ -457,8 +520,9 @@ def run_mitmproxy_connect(
     mitmdump = shutil.which(env_first("MITMDUMP", "AH_MITMDUMP") or "mitmdump")
     if not mitmdump:
         raise HarnessError("mitmdump not found in PATH")
-    shim = find_shim(required=True)
-    assert shim is not None
+    if spec.redirector not in {"node", "native"}:
+        raise HarnessError(f"unsupported redirector for {spec.name}: {spec.redirector}")
+    shim = find_shim(required=True) if spec.redirector == "native" else None
 
     route_host, upstream = route.split("=", 1)
     upstream_url = urlparse(upstream)
@@ -493,6 +557,7 @@ def run_mitmproxy_connect(
         origin=origin,
         extra={
             "redirect_rule": redirect_rule,
+            "redirector": spec.redirector,
             "mitmproxy_command": mitm_cmd,
             "route_host": route_host,
             "ca_support": spec.ca_support,
@@ -519,10 +584,18 @@ def run_mitmproxy_connect(
 
         child_env = os.environ.copy()
         child_env["AH_CMDTRACE_ENABLED"] = "0"
-        child_env["AH_CMDTRACE_CONNECT_REDIRECTS"] = redirect_rule
         child_env["AH_MITMPROXY_CONNECT_OUT_DIR"] = str(outdir)
-        inject_process_ca(child_env, ca_path)
-        inject_shim(child_env, shim)
+        inject_process_ca(child_env, ca_path, spec)
+        if spec.redirector == "node":
+            node_shim = find_node_connect_shim()
+            child_env["AH_NODE_CONNECT_REDIRECTS"] = node_redirect_rules(
+                origin, route_host, f"{LOCAL_HOST}:{port}"
+            )
+            prepend_node_options(child_env, node_shim)
+        else:
+            child_env["AH_CMDTRACE_CONNECT_REDIRECTS"] = redirect_rule
+            assert shim is not None
+            inject_shim(child_env, shim)
 
         with open(outdir / "child.stdout.log", "wb") as stdout, open(
             outdir / "child.stderr.log", "wb"

@@ -243,6 +243,114 @@ async fn raw_tls_mitm_launcher_runs_child_under_shim_redirect_and_writes_artifac
     assert_eq!(origin_seen, None, "origin listener saw a direct connection");
 }
 
+#[tokio::test]
+async fn raw_tls_mitm_launcher_runs_node_child_without_native_interpose() {
+    let temp = tempdir().expect("tempdir");
+    let out_dir = temp.path().join("node-launcher-output");
+    let origin_host = "api.node-launcher.test.local";
+
+    let upstream_ca =
+        generate_ca("agent-harbor-node-launcher-upstream-e2e-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin sentinel");
+    let origin_addr = origin_listener.local_addr().expect("origin local addr");
+    let origin_task = tokio::spawn(capture_origin_connect(origin_listener));
+
+    let (upstream_addr, mut upstream_rx) = start_upstream_https(upstream_ca, upstream_leaf).await;
+
+    let child_script = temp.path().join("node_https_child.cjs");
+    std::fs::write(
+        &child_script,
+        r#"
+const https = require("node:https");
+
+const url = process.argv[2];
+const body = JSON.stringify({
+  model: "node-shim-test-model",
+  messages: [{ role: "user", content: "hello from node" }],
+});
+
+const request = https.request(url, {
+  method: "POST",
+  headers: {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(body),
+    "x-child-helper": "node-connect-redirect",
+  },
+}, (response) => {
+  const chunks = [];
+  response.on("data", (chunk) => chunks.push(chunk));
+  response.on("end", () => {
+    process.stdout.write(`HTTP/${response.httpVersion} ${response.statusCode} ${response.statusMessage}\n`);
+    process.stdout.write(Buffer.concat(chunks).toString("utf8"));
+    process.exit(response.statusCode === 201 ? 0 : 2);
+  });
+});
+
+request.on("error", (error) => {
+  console.error(error.stack || error.message);
+  process.exit(1);
+});
+
+request.end(body);
+"#,
+    )
+    .expect("write node child");
+
+    let request_path = "/v1/messages?trace=node-launcher";
+    let launcher_output = run_launcher_node_child(
+        origin_addr,
+        origin_host,
+        &upstream_ca_path,
+        upstream_addr,
+        &out_dir,
+        &child_script,
+        request_path,
+    )
+    .await;
+    assert!(
+        launcher_output.status.success(),
+        "raw-tls-mitm-launch node redirect failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&launcher_output.stdout),
+        String::from_utf8_lossy(&launcher_output.stderr)
+    );
+
+    let child_stdout =
+        std::fs::read_to_string(out_dir.join("child.stdout.log")).expect("read child stdout");
+    assert!(child_stdout.contains("HTTP/1.1 201 Created"));
+    assert!(child_stdout.contains(r#"{"ok":true,"source":"shim-upstream"}"#));
+
+    let observed = timeout(OBSERVE_TIMEOUT, upstream_rx.recv())
+        .await
+        .expect("upstream receive timed out")
+        .expect("upstream observed request");
+    assert!(
+        observed
+            .request_head
+            .starts_with("POST /v1/messages?trace=node-launcher HTTP/1.1")
+    );
+    assert!(observed.request_head.contains("x-child-helper: node-connect-redirect"));
+    assert!(String::from_utf8_lossy(&observed.body).contains("node-shim-test-model"));
+
+    let launcher_metadata =
+        std::fs::read_to_string(out_dir.join("launcher.json")).expect("read launcher metadata");
+    assert!(launcher_metadata.contains(r#""mode": "node""#));
+    assert!(launcher_metadata.contains("api.node-launcher.test.local"));
+    assert!(!launcher_metadata.contains("DYLD_INSERT_LIBRARIES"));
+    assert!(!launcher_metadata.contains("LD_PRELOAD"));
+
+    let origin_seen = origin_task.await.expect("origin sentinel task");
+    assert_eq!(origin_seen, None, "origin listener saw a direct connection");
+}
+
 async fn run_https_child(
     origin_addr: SocketAddr,
     origin_host: &str,
@@ -316,6 +424,48 @@ async fn run_launcher_child(
         .expect("run raw-tls-mitm-launch")
 }
 
+async fn run_launcher_node_child(
+    origin_addr: SocketAddr,
+    origin_host: &str,
+    upstream_ca_path: &std::path::Path,
+    upstream_addr: SocketAddr,
+    out_dir: &std::path::Path,
+    child_script: &std::path::Path,
+    request_path: &str,
+) -> Output {
+    let proxy = llm_api_proxy_path();
+    let node_shim = node_connect_shim_path();
+    let mut command = Command::new(proxy);
+    command
+        .arg("raw-tls-mitm-launch")
+        .arg("--origin")
+        .arg(origin_addr.to_string())
+        .arg("--out-dir")
+        .arg(out_dir)
+        .arg("--route")
+        .arg(format!(
+            "{origin_host}=https://localhost:{}",
+            upstream_addr.port()
+        ))
+        .arg("--upstream-ca-cert")
+        .arg(upstream_ca_path)
+        .arg("--node-connect-shim")
+        .arg(node_shim)
+        .arg("--inject-node-extra-ca")
+        .arg("--")
+        .arg("node")
+        .arg(child_script)
+        .arg(format!(
+            "https://{origin_host}:{}{request_path}",
+            origin_addr.port()
+        ));
+
+    timeout(CHILD_TIMEOUT, command.output())
+        .await
+        .expect("raw-tls-mitm-launch node redirect timed out")
+        .expect("run raw-tls-mitm-launch node redirect")
+}
+
 fn https_origin_client_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CARGO_BIN_EXE_https_origin_client") {
         return PathBuf::from(path);
@@ -330,6 +480,16 @@ fn https_origin_client_path() -> PathBuf {
         "https_origin_client"
     };
     profile_dir.join(name)
+}
+
+fn node_connect_shim_path() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .expect("crate parent")
+        .parent()
+        .expect("repo root")
+        .join("scripts/ah_node_connect_redirect.cjs")
 }
 
 fn llm_api_proxy_path() -> PathBuf {
