@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
     let origin_host = args.next().ok_or_else(|| {
         anyhow!("usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path>")
     })?;
-    let ca_cert_path = args.next().ok_or_else(|| {
+    let ca_cert_arg = args.next().ok_or_else(|| {
         anyhow!("usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path>")
     })?;
     let request_path = args.next().ok_or_else(|| {
@@ -51,6 +51,11 @@ async fn main() -> Result<()> {
         bail!("request path must start with '/'");
     }
 
+    let ca_cert_path = if ca_cert_arg == "-" {
+        ca_cert_from_env().context("CA argument was '-' but no supported CA env was set")?
+    } else {
+        ca_cert_arg
+    };
     let connector = tls_connector(&ca_cert_path)?;
     let stream = TcpStream::connect(connect_addr)
         .await
@@ -121,4 +126,15 @@ fn tls_connector(ca_cert_path: &str) -> Result<TlsConnector> {
         .with_no_client_auth();
 
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+fn ca_cert_from_env() -> Option<String> {
+    [
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "AH_RAW_TLS_MITM_CA_CERT",
+    ]
+    .into_iter()
+    .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
 }

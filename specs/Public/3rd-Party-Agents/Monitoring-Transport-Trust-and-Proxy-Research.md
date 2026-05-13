@@ -353,6 +353,63 @@ Current limitations:
 - This milestone does not add TLS MITM to `llm-api-proxy`; mitmproxy or another
   local listener remains the downstream sink.
 
+### 2026-05-13 AH raw TLS MITM launcher milestone
+
+Milestone 6 adds a narrow operator/developer launcher for exercising the
+AH-owned raw TLS MITM plus command-trace connect redirection as one opt-in
+command against fake/local targets.
+
+Implemented command:
+
+```text
+llm-api-proxy raw-tls-mitm-launch
+```
+
+The launcher:
+
+- Generates per-session CA material directly under `--out-dir`.
+- Starts `llm-api-proxy::mitm::TlsMitmProxy` on a loopback OS-assigned port.
+- Sets `AH_CMDTRACE_CONNECT_REDIRECTS=<explicit-origin-IP:port>=<local-MITM-IP:port>`.
+- Injects the command-trace shim into the child through `LD_PRELOAD` on Linux or
+  `DYLD_INSERT_LIBRARIES` on macOS.
+- Sets `AH_RAW_TLS_MITM_CA_CERT` for the child and, when requested, injects
+  `NODE_EXTRA_CA_CERTS` and/or `CURL_CA_BUNDLE` plus `SSL_CERT_FILE`.
+- Writes `launcher.json`, `captures.ndjson`, `child.stdout.log`, and
+  `child.stderr.log` under `--out-dir`.
+- Aborts the launcher-managed MITM task after the child process exits.
+
+Example local/fake usage:
+
+```bash
+llm-api-proxy raw-tls-mitm-launch \
+  --origin 127.0.0.1:443 \
+  --out-dir /tmp/ah-raw-mitm-session \
+  --route api.test.local=https://localhost:9443 \
+  --upstream-ca-cert /tmp/fake-upstream-ca.pem \
+  --inject-node-extra-ca \
+  -- node ./fake-agent.js https://api.test.local/v1/messages
+```
+
+Regression coverage:
+
+- `cargo test -p ah-command-trace-e2e-tests --test connect_redirect_mitm raw_tls_mitm_launcher_runs_child_under_shim_redirect_and_writes_artifacts`
+  launches the real `llm-api-proxy raw-tls-mitm-launch` binary, starts a local
+  fake HTTPS upstream, runs the fake HTTPS child under the real command-trace
+  shim, proves the original origin listener is bypassed, verifies the expected
+  upstream response reaches the child, and verifies launcher-written capture
+  artifacts.
+
+Limitations:
+
+- The launcher is not enabled by default for any agent launch path.
+- It does not install a global CA and does not require real LLM providers.
+- It redirects explicit resolved origin socket addresses only; DNS/provider IP
+  discovery is still outside the launcher.
+- It is a prototype wrapper, not the final `ah agent start` integration. Proper
+  integration still needs per-agent configuration, lifecycle supervision,
+  session association, provider route discovery, and runtime compatibility
+  gating.
+
 ## 10) Validation checklist
 
 Each target agent needs a small recorded network probe before enabling monitored transport by default:

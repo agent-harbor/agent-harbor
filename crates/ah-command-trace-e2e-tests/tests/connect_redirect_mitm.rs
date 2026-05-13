@@ -1,7 +1,13 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, process::Output, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    process::{Command as StdCommand, Output},
+    sync::Arc,
+};
 
 use llm_api_proxy::{
     mitm::{
@@ -146,6 +152,73 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
     mitm_task.abort();
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test]
+async fn raw_tls_mitm_launcher_runs_child_under_shim_redirect_and_writes_artifacts() {
+    let temp = tempdir().expect("tempdir");
+    let out_dir = temp.path().join("launcher-output");
+    let origin_host = "api.launcher.test.local";
+
+    let upstream_ca =
+        generate_ca("agent-harbor-launcher-upstream-e2e-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin sentinel");
+    let origin_addr = origin_listener.local_addr().expect("origin local addr");
+    let origin_task = tokio::spawn(capture_origin_connect(origin_listener));
+
+    let (upstream_addr, mut upstream_rx) = start_upstream_https(upstream_ca, upstream_leaf).await;
+
+    let launcher_output = run_launcher_child(
+        origin_addr,
+        origin_host,
+        &upstream_ca_path,
+        upstream_addr,
+        &out_dir,
+        "/v1/messages?trace=launcher",
+    )
+    .await;
+    assert!(
+        launcher_output.status.success(),
+        "raw-tls-mitm-launch failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&launcher_output.stdout),
+        String::from_utf8_lossy(&launcher_output.stderr)
+    );
+
+    let child_stdout =
+        std::fs::read_to_string(out_dir.join("child.stdout.log")).expect("read child stdout");
+    assert!(child_stdout.contains("HTTP/1.1 201 Created"));
+    assert!(child_stdout.contains(r#"{"ok":true,"source":"shim-upstream"}"#));
+
+    let observed = timeout(OBSERVE_TIMEOUT, upstream_rx.recv())
+        .await
+        .expect("upstream receive timed out")
+        .expect("upstream observed request");
+    assert!(observed.request_head.starts_with("POST /v1/messages?trace=launcher HTTP/1.1"));
+    assert!(observed.request_head.contains("x-child-helper: https_origin_client"));
+
+    let captures =
+        std::fs::read_to_string(out_dir.join("captures.ndjson")).expect("read capture log");
+    assert!(captures.contains(r#""origin_host":"api.launcher.test.local""#));
+    assert!(captures.contains(r#""path":"/v1/messages?trace=launcher""#));
+    assert!(captures.contains(r#""status":201"#));
+
+    let launcher_metadata =
+        std::fs::read_to_string(out_dir.join("launcher.json")).expect("read launcher metadata");
+    assert!(launcher_metadata.contains(&format!(r#""origin": "{}""#, origin_addr)));
+    assert!(launcher_metadata.contains(&format!(r#""redirect_rule": "{}="#, origin_addr)));
+
+    let origin_seen = origin_task.await.expect("origin sentinel task");
+    assert_eq!(origin_seen, None, "origin listener saw a direct connection");
+}
+
 async fn run_https_child(
     origin_addr: SocketAddr,
     origin_host: &str,
@@ -178,6 +251,47 @@ async fn run_https_child(
         .expect("run https_origin_client")
 }
 
+async fn run_launcher_child(
+    origin_addr: SocketAddr,
+    origin_host: &str,
+    upstream_ca_path: &std::path::Path,
+    upstream_addr: SocketAddr,
+    out_dir: &std::path::Path,
+    request_path: &str,
+) -> Output {
+    let helper = https_origin_client_path();
+    let proxy = llm_api_proxy_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+    let mut command = Command::new(proxy);
+    command
+        .arg("raw-tls-mitm-launch")
+        .arg("--origin")
+        .arg(origin_addr.to_string())
+        .arg("--out-dir")
+        .arg(out_dir)
+        .arg("--route")
+        .arg(format!(
+            "{origin_host}=https://localhost:{}",
+            upstream_addr.port()
+        ))
+        .arg("--upstream-ca-cert")
+        .arg(upstream_ca_path)
+        .arg("--shim")
+        .arg(shim)
+        .arg("--inject-curl-ca")
+        .arg("--")
+        .arg(helper)
+        .arg(origin_addr.to_string())
+        .arg(origin_host)
+        .arg("-")
+        .arg(request_path);
+
+    timeout(CHILD_TIMEOUT, command.output())
+        .await
+        .expect("raw-tls-mitm-launch timed out")
+        .expect("run raw-tls-mitm-launch")
+}
+
 fn https_origin_client_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CARGO_BIN_EXE_https_origin_client") {
         return PathBuf::from(path);
@@ -192,6 +306,33 @@ fn https_origin_client_path() -> PathBuf {
         "https_origin_client"
     };
     profile_dir.join(name)
+}
+
+fn llm_api_proxy_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_llm-api-proxy") {
+        return PathBuf::from(path);
+    }
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let deps_dir = exe.parent().expect("test executable parent");
+    let profile_dir = deps_dir.parent().expect("profile directory");
+    let name = if cfg!(windows) {
+        "llm-api-proxy.exe"
+    } else {
+        "llm-api-proxy"
+    };
+    let path = profile_dir.join(name);
+    if path.is_file() {
+        return path;
+    }
+
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let status = StdCommand::new(cargo)
+        .args(["build", "-p", "llm-api-proxy", "--bin", "llm-api-proxy"])
+        .status()
+        .expect("failed to invoke cargo build for llm-api-proxy");
+    assert!(status.success(), "failed to build llm-api-proxy");
+    path
 }
 
 async fn capture_origin_connect(listener: TcpListener) -> Option<Vec<u8>> {

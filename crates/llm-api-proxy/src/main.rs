@@ -14,7 +14,9 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use futures::stream;
-use llm_api_proxy::mitm::{MitmRoute, TlsMitmConfig, TlsMitmProxy};
+use llm_api_proxy::mitm::{
+    MitmCapture, MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca, write_ca_to_dir,
+};
 use llm_api_proxy::notification_socket::{
     ExpectedEventRequest, NotificationSocketServer, SubAgentBoundaryData,
 };
@@ -26,8 +28,10 @@ use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use tower_http::cors::CorsLayer;
 
@@ -508,6 +512,44 @@ enum Commands {
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
     },
+    /// Prototype launcher for one child command under command-trace connect redirection and raw TLS MITM.
+    RawTlsMitmLaunch {
+        /// Explicit origin IP socket address to redirect, for example 93.184.216.34:443.
+        #[arg(long)]
+        origin: SocketAddr,
+
+        /// Host address to bind the local MITM listener to.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Output directory for CA material, launcher metadata, captures, and child stdout/stderr.
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+
+        /// Origin route in HOST=UPSTREAM_BASE_URL form. Repeat for multiple hosts.
+        #[arg(long = "route", value_name = "HOST=URL", action = clap::ArgAction::Append)]
+        routes: Vec<String>,
+
+        /// Optional upstream CA certificate PEM path trusted only by the MITM upstream client.
+        #[arg(long = "upstream-ca-cert")]
+        upstream_ca_cert: Option<PathBuf>,
+
+        /// Path to the command-trace shim library. If omitted, the launcher checks AH_COMMAND_TRACE_SHIM and target/*/deps.
+        #[arg(long)]
+        shim: Option<PathBuf>,
+
+        /// Inject NODE_EXTRA_CA_CERTS pointing at the per-session MITM CA.
+        #[arg(long = "inject-node-extra-ca")]
+        inject_node_extra_ca: bool,
+
+        /// Inject CURL_CA_BUNDLE and SSL_CERT_FILE pointing at the per-session MITM CA.
+        #[arg(long = "inject-curl-ca")]
+        inject_curl_ca: bool,
+
+        /// Child command and arguments. Use `--` before the child command.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Run a test server for integration testing
     TestServer {
         /// Port to bind the test server to
@@ -629,6 +671,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
         }
+        Commands::RawTlsMitmLaunch {
+            origin,
+            host,
+            out_dir,
+            routes,
+            upstream_ca_cert,
+            shim,
+            inject_node_extra_ca,
+            inject_curl_ca,
+            command,
+        } => {
+            let exit_code = run_raw_tls_mitm_launch(
+                origin,
+                host,
+                out_dir,
+                routes,
+                upstream_ca_cert,
+                shim,
+                inject_node_extra_ca,
+                inject_curl_ca,
+                command,
+            )
+            .await?;
+            std::process::exit(exit_code);
+        }
         Commands::TestServer {
             port,
             host,
@@ -668,6 +735,119 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_raw_tls_mitm_launch(
+    origin: SocketAddr,
+    host: String,
+    out_dir: PathBuf,
+    route_args: Vec<String>,
+    upstream_ca_cert: Option<PathBuf>,
+    shim: Option<PathBuf>,
+    inject_node_extra_ca: bool,
+    inject_curl_ca: bool,
+    command: Vec<String>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if command.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "child command is required",
+        )
+        .into());
+    }
+
+    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid host '{}': {}", host, e),
+        )
+    })?;
+    let routes = parse_mitm_routes(route_args)?;
+
+    std::fs::create_dir_all(&out_dir)?;
+    let generated_ca = generate_ca("agent-harbor-raw-tls-mitm-launcher-ca")?;
+    let (ca_cert_path, ca_key_path) = write_ca_to_dir(&generated_ca, &out_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ca_key_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let (capture_tx, capture_rx) = broadcast::channel(64);
+    let capture_path = out_dir.join("captures.ndjson");
+    let capture_task = tokio::spawn(write_capture_log(capture_rx, capture_path));
+
+    let proxy = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: SocketAddr::new(bind_host, 0),
+        ca_cert_path: ca_cert_path.clone(),
+        ca_key_path,
+        routes,
+        upstream_ca_cert_path: upstream_ca_cert,
+        capture_tx: Some(capture_tx.clone()),
+        event_tx: None,
+    })
+    .await?;
+    let mitm_addr = proxy.local_addr()?;
+    let proxy_task = tokio::spawn(proxy.run());
+
+    let redirect_rule = format!("{origin}={mitm_addr}");
+    let shim_path = resolve_command_trace_shim(shim)?;
+    let launcher_metadata = serde_json::json!({
+        "origin": origin.to_string(),
+        "mitm_listener": mitm_addr.to_string(),
+        "redirect_rule": redirect_rule,
+        "ca_cert": ca_cert_path,
+        "shim": shim_path,
+        "child_stdout": out_dir.join("child.stdout.log"),
+        "child_stderr": out_dir.join("child.stderr.log"),
+        "captures": out_dir.join("captures.ndjson"),
+    });
+    std::fs::write(
+        out_dir.join("launcher.json"),
+        serde_json::to_vec_pretty(&launcher_metadata)?,
+    )?;
+
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!("[llm-api-proxy] raw TLS MITM launcher redirect {redirect_rule}");
+        println!(
+            "[llm-api-proxy] raw TLS MITM launcher artifacts {}",
+            out_dir.display()
+        );
+    }
+
+    let stdout = std::fs::File::create(out_dir.join("child.stdout.log"))?;
+    let stderr = std::fs::File::create(out_dir.join("child.stderr.log"))?;
+    let mut child = tokio::process::Command::new(&command[0]);
+    child
+        .args(&command[1..])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .env("AH_CMDTRACE_ENABLED", "0")
+        .env("AH_CMDTRACE_CONNECT_REDIRECTS", &redirect_rule)
+        .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
+        .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir)
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_CMDTRACE_LOG");
+
+    if inject_node_extra_ca {
+        child.env("NODE_EXTRA_CA_CERTS", &ca_cert_path);
+    }
+    if inject_curl_ca {
+        child.env("CURL_CA_BUNDLE", &ca_cert_path).env("SSL_CERT_FILE", &ca_cert_path);
+    }
+
+    inject_command_trace_shim(&mut child, &shim_path);
+
+    let status = child.status().await?;
+    proxy_task.abort();
+    let _ = proxy_task.await;
+    drop(capture_tx);
+    capture_task.await??;
+
+    Ok(status.code().unwrap_or(128))
+}
+
 async fn run_raw_tls_mitm(
     port: u16,
     host: String,
@@ -683,24 +863,7 @@ async fn run_raw_tls_mitm(
             format!("invalid host '{}': {}", host, e),
         )
     })?;
-    let mut routes = HashMap::new();
-    for route in route_args {
-        let (origin_host, upstream_base_url) = route.split_once('=').ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "invalid --route '{}', expected HOST=UPSTREAM_BASE_URL",
-                    route
-                ),
-            )
-        })?;
-        routes.insert(
-            origin_host.to_string(),
-            MitmRoute {
-                upstream_base_url: upstream_base_url.to_string(),
-            },
-        );
-    }
+    let routes = parse_mitm_routes(route_args)?;
 
     let notification_event_tx = if let Some(socket_path) = notification_socket {
         tracing::info!("Starting notification socket server at {:?}", socket_path);
@@ -734,6 +897,150 @@ async fn run_raw_tls_mitm(
     }
     proxy.run().await?;
     Ok(())
+}
+
+fn parse_mitm_routes(
+    route_args: Vec<String>,
+) -> Result<HashMap<String, MitmRoute>, std::io::Error> {
+    let mut routes = HashMap::new();
+    for route in route_args {
+        let (origin_host, upstream_base_url) = route.split_once('=').ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid --route '{}', expected HOST=UPSTREAM_BASE_URL",
+                    route
+                ),
+            )
+        })?;
+        routes.insert(
+            origin_host.to_string(),
+            MitmRoute {
+                upstream_base_url: upstream_base_url.to_string(),
+            },
+        );
+    }
+    if routes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "at least one --route HOST=UPSTREAM_BASE_URL is required",
+        ));
+    }
+    Ok(routes)
+}
+
+async fn write_capture_log(
+    mut rx: broadcast::Receiver<MitmCapture>,
+    path: PathBuf,
+) -> Result<(), std::io::Error> {
+    let mut file = tokio::fs::File::create(path).await?;
+    loop {
+        match rx.recv().await {
+            Ok(capture) => {
+                let line = serde_json::json!({
+                    "origin_host": capture.origin_host,
+                    "upstream_url": capture.upstream_url,
+                    "method": capture.method,
+                    "path": capture.path,
+                    "status": capture.status,
+                    "request_body_bytes": capture.request_body_bytes,
+                    "response_body_bytes": capture.response_body_bytes,
+                });
+                let bytes = serde_json::to_vec(&line).map_err(std::io::Error::other)?;
+                file.write_all(&bytes).await?;
+                file.write_all(b"\n").await?;
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+fn resolve_command_trace_shim(
+    explicit: Option<PathBuf>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    if let Some(path) = std::env::var_os("AH_COMMAND_TRACE_SHIM") {
+        return Ok(PathBuf::from(path));
+    }
+
+    let current_exe = std::env::current_exe()?;
+    let exe_dir = current_exe.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "current executable has no parent directory",
+        )
+    })?;
+    let mut candidate_dirs = vec![exe_dir.join("deps")];
+    if exe_dir.file_name().and_then(|name| name.to_str()) == Some("deps") {
+        candidate_dirs.push(exe_dir.to_path_buf());
+    }
+    for dir in candidate_dirs {
+        if let Some(path) = find_shim_in_dir(&dir)? {
+            return Ok(path);
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "command-trace shim not found; pass --shim or set AH_COMMAND_TRACE_SHIM",
+    )
+    .into())
+}
+
+fn find_shim_in_dir(dir: &std::path::Path) -> Result<Option<PathBuf>, std::io::Error> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    #[cfg(target_os = "macos")]
+    const SHIM_EXT: &str = ".dylib";
+    #[cfg(target_os = "linux")]
+    const SHIM_EXT: &str = ".so";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    const SHIM_EXT: &str = ".dll";
+
+    let mut candidates = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| {
+                    name.starts_with("libah_command_trace_shim") && name.ends_with(SHIM_EXT)
+                })
+                .unwrap_or(false)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort();
+    Ok(candidates.into_iter().find(|path| path.is_file()))
+}
+
+fn inject_command_trace_shim(command: &mut tokio::process::Command, shim_path: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let value = prepend_env_path("LD_PRELOAD", shim_path);
+        command.env("LD_PRELOAD", value);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let value = prepend_env_path("DYLD_INSERT_LIBRARIES", shim_path);
+        command.env("DYLD_INSERT_LIBRARIES", value);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepend_env_path(name: &str, path: &std::path::Path) -> std::ffi::OsString {
+    let mut value = std::ffi::OsString::from(path.as_os_str());
+    if let Some(existing) = std::env::var_os(name) {
+        value.push(":");
+        value.push(existing);
+    }
+    value
 }
 
 /// Run as a proxy server for forwarding to real LLM APIs
