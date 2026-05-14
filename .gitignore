@@ -20,6 +20,9 @@ tmp/
 .ci-skipped-tests/
 .ci-xvfb-available
 
+# Third-party agent local runtime state
+.opencode/
+
 # Proof-of-concept experiments (not part of main codebase)
 PoC/
 
