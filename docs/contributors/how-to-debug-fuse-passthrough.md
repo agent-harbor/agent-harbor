@@ -17,14 +17,17 @@ Status on Linux:
 | `ah-btrfs`                                  | ✅     | Daemon `btrfs subvolume snapshot`; the daemon then runs `chown` on the clone to the requesting peer's uid (read via `SO_PEERCRED`) so the sandbox's user-namespace UID mapping sees the right owner. |
 | `ah-agentfs-fuse`                           | ✅     | InMemory-backstore FUSE mount via the daemon.                                                                                                                                                        |
 | `ah-agentfs-interpose`                      | ✅     | LD_PRELOAD shim talking to a per-session `agentfs-daemon`.                                                                                                                                           |
-| `ah-agentfs-fuse` with HostFs + passthrough | ❌     | Cross-process EIO race under concurrency.                                                                                                                                                            |
+| `ah-agentfs-fuse` with HostFs + passthrough | ✅     | Default-on as of commit `087411533`. Per-inode `Arc<BackingId>` sharing fixes the cross-process EIO race.                                                                                            |
 
-The HostFs + passthrough configuration would route every read/write
+The HostFs + passthrough configuration routes every read/write
 straight through the kernel's `FUSE_PASSTHROUGH` to the backing file,
 bypassing the userspace daemon on the hot path — a meaningful
-performance win for parallel build workloads. It is wired end-to-end
-but disabled by default in `agentfs-core/src/config.rs::default_enable_passthrough`
-pending the fix described below.
+performance win for parallel build workloads.
+
+**Status:** as of commit `087411533` this is on by default
+(`default_enable_passthrough = true`). This guide remains as the
+reference for _how_ the race was tracked down, so the same
+diagnostic chain can be reused for any future passthrough regression.
 
 ## Quick reproducer outside the cargo test harness
 
@@ -118,7 +121,7 @@ files that never appear. Userspace FUSE-host logs are clean during
 the failing run (no `WARN`/`ERROR`), which is the strongest evidence
 that the `EIO` originates in the kernel rather than the adapter.
 
-## Fixes already landed
+## Fixes that landed (race is fixed)
 
 - **Drop `FOPEN_DIRECT_IO` from the passthrough open reply**
   (`5c9cc595e`). The combination triggered the kernel's
@@ -127,37 +130,48 @@ that the `EIO` originates in the kernel rather than the adapter.
   whose offset/size aren't multiples of
   `FUSE_PASSTHROUGH_DIRECT_IO_SIZE` (512 on Linux 6.12).
 - **Drop async `notify_inval_inode` after passthrough RELEASE**
-  (`c15ff6989`). strace showed the EIO surfacing at `openat(2)`
-  during the open dispatch, and the only correlating signal was
-  the burst of `notify_inval_inode` traffic from this hook.
-  Removing it took the failure rate from ~100 % at low iterations
-  down to a fresh-mount-only flake at higher iterations.
-- **Fresh `fs::metadata` in `getattr_in_branch`** for HostFs-backed
-  nodes (`refresh_node_backing_size_if_passthrough`). Covers
-  cross-process size visibility without depending on async inval.
+  (`c15ff6989`). The burst of inval messages correlated with the
+  failing window.
+- **Share one `Arc<BackingId>` per inode across concurrent opens**
+  (`087411533`). _This was the root cause._ A kretprobe on
+  `fuse_inode_uncached_io_start` showed it returning `-EBUSY`
+  (-16) on the failing opens — the kernel refuses to register a
+  _second_ `struct fuse_backing` on an inode that already has a
+  different one, because passthrough state is per-inode, not
+  per-handle. The adapter now keeps a
+  `HashMap<u64 /*ino*/, Arc<BackingId>>`; the first passthrough
+  open allocates the backing via `FUSE_DEV_IOC_BACKING_OPEN` and
+  inserts the Arc, subsequent opens of the same inode clone it.
+  When the last `RELEASE` drops the last Arc, the entry is removed
+  and the kernel closes the backing via
+  `FUSE_DEV_IOC_BACKING_CLOSE`.
 
-## What still doesn't work
+## Diagnostic recipe that pinned down the root cause
 
-The 32-process stress still fails on **fresh mounts** specifically:
+The same chain of probes works for any future passthrough
+regression. Assuming `just enable-bpf-debug-on-daemon` is active:
 
-- 10 consecutive fresh-mount runs → 0/10 pass; 1–4 real
-  `openat(2) = -1 EIO` per run, the remaining failures cascade
-  from those.
-- 15 consecutive runs on the **same warm mount** (reusing the
-  existing FUSE-host process) → 15/15 pass.
-- 1- and 2-process variants pass cleanly even on fresh mounts.
+```bash
+sudo scripts/ah-tracefs-kprobe.sh install fio  'r:fio fuse_file_io_open $retval'
+sudo scripts/ah-tracefs-kprobe.sh install fus  'r:fus fuse_inode_uncached_io_start $retval'
+sudo scripts/ah-tracefs-kprobe.sh install fcio 'r:fcio fuse_file_cached_io_open $retval'
+sudo scripts/ah-tracefs-kprobe.sh enable fio
+sudo scripts/ah-tracefs-kprobe.sh enable fus
+sudo scripts/ah-tracefs-kprobe.sh enable fcio
 
-So the residual race is concurrency × mount-cold-state. We've
-ruled out:
+sudo scripts/ah-tracefs-kprobe.sh pipe > /tmp/kprobe.log &
+PIPE=$!
+scripts/ah-fuse-passthrough-repro.sh 2>/tmp/repro.log
+kill $PIPE
 
-- The earlier `fuse_make_bad`/`inode_wrong_type` hypothesis (no
-  `make_bad_inode` events in `function_graph` traces).
-- Backing-filesystem-same-as-FUSE-mount (race persists even when
-  backing is on ZFS and FUSE mount on tmpfs — different superblocks).
-- Userspace `try_passthrough_open` failures (debug logs show every
-  open successfully reaches `passthrough enabled`).
-- The async inval being responsible (already removed — the residual
-  flake is independent of it).
+# Errors surface as negative `$retval`s.  Filter:
+grep -E "fio:.*arg1=-" /tmp/kprobe.log
+grep -E "fus:.*arg1=-" /tmp/kprobe.log
+```
+
+When the bug was active, every `fus = -16 (EBUSY)` lined up
+one-to-one with `fio = -5 (EIO)` and with a SELF/SIB record in the
+repro's failure log.
 
 ## Next investigation step: BPF probes
 
