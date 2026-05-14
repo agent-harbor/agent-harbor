@@ -4,7 +4,9 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 
 interface WebuiPidFile {
@@ -71,6 +73,30 @@ function compactOutput(lines: string[]): string {
   return lines.join('').split(/\r?\n/).filter(Boolean).slice(-20).join('\n');
 }
 
+async function reserveFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        server.close();
+        reject(new Error('failed to reserve a TCP port for the daemon REST server'));
+        return;
+      }
+      const { port } = address;
+      server.close(error => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(port);
+      });
+    });
+  });
+}
+
 export async function startRealDaemon(
   root: string,
   webuiPidFilePathOverride?: string,
@@ -88,6 +114,14 @@ export async function startRealDaemon(
     fs.rm(controlSockPath, { force: true }),
   ]);
 
+  const restPort = await reserveFreePort();
+  const daemonEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    AH_SERVER_PORT: restPort.toString(),
+    AH_WEBUI_PID_FILE: webuiPidFilePath,
+  };
+  delete daemonEnv.NODE_OPTIONS;
+
   const child = spawn(
     ah,
     [
@@ -100,18 +134,35 @@ export async function startRealDaemon(
       '--control-sock',
       controlSockPath,
       '--rest-port',
-      '0',
+      restPort.toString(),
       '--webui-pid-file',
       webuiPidFilePath,
       '--no-acp',
       '--no-recording',
     ],
-    { env: { ...process.env, AH_WEBUI_PID_FILE: webuiPidFilePath } },
+    { env: daemonEnv },
   );
   const stdout: string[] = [];
   const stderr: string[] = [];
-  child.stdout.on('data', chunk => stdout.push(chunk.toString()));
-  child.stderr.on('data', chunk => stderr.push(chunk.toString()));
+  const artifactDir = process.env['AH_VSCODE_E2E_ARTIFACT_DIR'];
+  const stdoutLog = artifactDir
+    ? fsSync.createWriteStream(path.join(artifactDir, 'daemon.stdout.log'), { flags: 'a' })
+    : undefined;
+  const stderrLog = artifactDir
+    ? fsSync.createWriteStream(path.join(artifactDir, 'daemon.stderr.log'), { flags: 'a' })
+    : undefined;
+  child.stdout.on('data', chunk => {
+    stdout.push(chunk.toString());
+    stdoutLog?.write(chunk);
+  });
+  child.stderr.on('data', chunk => {
+    stderr.push(chunk.toString());
+    stderrLog?.write(chunk);
+  });
+  child.once('exit', () => {
+    stdoutLog?.end();
+    stderrLog?.end();
+  });
 
   try {
     const webuiPid = await waitForWebuiPidFile(webuiPidFilePath, 5000);

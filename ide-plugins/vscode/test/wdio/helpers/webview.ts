@@ -1,0 +1,202 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { $, $$, browser } from '@wdio/globals';
+
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+
+export interface TimelineCardSnapshot {
+  id: string;
+  type: string;
+  sessionId: string;
+  text: string;
+}
+
+export interface SidebarSnapshot {
+  taskIds: string[];
+  selectedTaskId: string;
+  selectedSessionId: string;
+  focusedTitle: string;
+  focusedStatus: string;
+  timelineCards: TimelineCardSnapshot[];
+  modifiedFiles: string[];
+  timelineEventCount: number;
+  sseEventCount: number;
+  scrollTop: number;
+}
+
+async function switchToFrameContaining(selector: string, depth = 0): Promise<boolean> {
+  if (await $(selector).isExisting()) {
+    return true;
+  }
+  if (depth >= 5) {
+    return false;
+  }
+
+  const frames = await $$('iframe');
+  for (const frame of frames) {
+    await browser.switchToFrame(frame);
+    if (await switchToFrameContaining(selector, depth + 1)) {
+      return true;
+    }
+    await browser.switchToParentFrame();
+  }
+  return false;
+}
+
+export class AgentHarborSidebar {
+  static async open(): Promise<AgentHarborSidebar> {
+    await browser.executeWorkbench(async vscode => {
+      try {
+        await vscode.commands.executeCommand('workbench.view.extension.agentHarbor');
+        await vscode.commands.executeCommand('agentHarbor.sidebar.focus');
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : String(error) };
+      }
+      return null;
+    });
+    const sidebar = new AgentHarborSidebar();
+    await sidebar.waitForRoot();
+    return sidebar;
+  }
+
+  async inWebview<T>(fn: () => Promise<T>): Promise<T> {
+    await browser.switchToFrame(null);
+    const found = await switchToFrameContaining('[data-testid="agent-harbor-webview-root"]');
+    if (!found) {
+      throw new Error('Agent Harbor webview root was not found in nested iframes');
+    }
+    try {
+      return await fn();
+    } finally {
+      await browser.switchToFrame(null);
+    }
+  }
+
+  async waitForRoot(timeoutMs = 10_000): Promise<void> {
+    await browser.waitUntil(
+      async () => {
+        try {
+          return await this.inWebview(async () =>
+            $('[data-testid="agent-harbor-webview-root"]').isExisting(),
+          );
+        } catch {
+          return false;
+        }
+      },
+      {
+        timeout: timeoutMs,
+        interval: 100,
+        timeoutMsg: 'Agent Harbor webview did not mount',
+      },
+    );
+  }
+
+  async waitForTask(taskId: string, timeoutMs = 15_000): Promise<void> {
+    await browser.waitUntil(async () => (await this.state()).taskIds.includes(taskId), {
+      timeout: timeoutMs,
+      interval: 200,
+      timeoutMsg: `task ${taskId} did not render in Agent Harbor sidebar`,
+    });
+  }
+
+  async waitForStatus(taskId: string, status: string, timeoutMs = 15_000): Promise<void> {
+    await browser.waitUntil(
+      async () =>
+        this.inWebview(async () => {
+          const rows = await $$('[data-testid="active-task-row"]');
+          for (const row of rows) {
+            if ((await row.getAttribute('data-task-id')) === taskId) {
+              const currentStatus = await row.getAttribute('data-task-status');
+              if (currentStatus === status) {
+                return true;
+              }
+              if (TERMINAL_STATUSES.has(status)) {
+                return false;
+              }
+              const historyAttr = await row.getAttribute('data-task-status-history');
+              const statusHistory = (historyAttr ?? '').split(/\s+/).filter(Boolean);
+              return statusHistory.includes(status);
+            }
+          }
+          return false;
+        }),
+      {
+        timeout: timeoutMs,
+        interval: 200,
+        timeoutMsg: `task ${taskId} did not reach ${status}`,
+      },
+    );
+  }
+
+  async waitForTimelineText(text: string, timeoutMs = 15_000): Promise<void> {
+    await browser.waitUntil(
+      async () => (await this.state()).timelineCards.some(card => card.text.includes(text)),
+      {
+        timeout: timeoutMs,
+        interval: 200,
+        timeoutMsg: `timeline did not render text containing ${text}`,
+      },
+    );
+  }
+
+  async clickTask(taskId: string): Promise<void> {
+    await this.inWebview(async () => {
+      const rows = await $$('[data-testid="active-task-row"]');
+      for (const row of rows) {
+        if ((await row.getAttribute('data-task-id')) === taskId) {
+          await row.click();
+          return;
+        }
+      }
+      throw new Error(`task row not found: ${taskId}`);
+    });
+  }
+
+  async scrollTimeline(top: number): Promise<void> {
+    await this.inWebview(async () => {
+      await browser.execute(scrollTop => {
+        const timeline = document.querySelector('[data-testid="activity-timeline"]');
+        if (!(timeline instanceof HTMLElement)) {
+          throw new Error('activity timeline not found');
+        }
+        timeline.scrollTop = scrollTop;
+        timeline.dispatchEvent(new Event('scroll', { bubbles: true }));
+      }, top);
+    });
+  }
+
+  async state(): Promise<SidebarSnapshot> {
+    return this.inWebview(async () =>
+      browser.execute(() => {
+        const text = (selector: string) =>
+          document.querySelector(selector)?.textContent?.trim() ?? '';
+        const attr = (selector: string, name: string) =>
+          document.querySelector(selector)?.getAttribute(name) ?? '';
+        const rows = Array.from(document.querySelectorAll('[data-testid="active-task-row"]'));
+        const cards = Array.from(document.querySelectorAll('[data-testid="activity-card"]'));
+        const files = Array.from(document.querySelectorAll('[data-testid="modified-file-row"]'));
+        const timeline = document.querySelector('[data-testid="activity-timeline"]');
+        return {
+          taskIds: rows.map(row => row.getAttribute('data-task-id') ?? ''),
+          selectedTaskId: attr('[data-testid="focused-task-header"]', 'data-task-id'),
+          selectedSessionId: text('[data-testid="selected-session-id"]'),
+          focusedTitle: text('[data-testid="focused-task-title"]'),
+          focusedStatus: attr('[data-testid="focused-task-status"]', 'data-task-status'),
+          timelineCards: cards.map(card => ({
+            id: card.getAttribute('data-card-id') ?? '',
+            type: card.getAttribute('data-card-type') ?? '',
+            sessionId: card.getAttribute('data-session-id') ?? '',
+            text: card.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+          })),
+          modifiedFiles: files.map(file => file.getAttribute('data-file-path') ?? ''),
+          timelineEventCount: Number(text('[data-testid="timeline-event-count"]')) || 0,
+          sseEventCount: Number(text('[data-testid="sse-event-count"]')) || 0,
+          scrollTop: timeline instanceof HTMLElement ? timeline.scrollTop : 0,
+        };
+      }),
+    );
+  }
+}

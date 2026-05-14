@@ -12,6 +12,7 @@ import {
   type AutoStartEvidence,
   type DaemonDiscoveryResult,
 } from './daemon-discovery.js';
+import { AgentHarborSidebarProvider } from './webview-host.js';
 
 type DaemonStatus = 'starting' | 'connected' | 'disconnected';
 
@@ -215,13 +216,28 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
   const output = vscode.window.createOutputChannel('Agent Harbor');
   const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   const controller = new DaemonStatusController(context, statusBarItem, output);
+  const sidebar = new AgentHarborSidebarProvider(context.extensionUri, output, {
+    getDiagnostics: () => controller.getDiagnostics(),
+    refreshDaemonStatus: () => controller.refreshDaemonStatus(),
+  });
 
   context.subscriptions.push(
     output,
     statusBarItem,
     controller,
+    sidebar,
+    vscode.window.registerWebviewViewProvider(AgentHarborSidebarProvider.viewType, sidebar, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
     vscode.commands.registerCommand('agentHarbor.daemon.showDiagnostics', () => {
       controller.showDiagnostics();
+    }),
+    vscode.commands.registerCommand('agentHarbor.sidebar.focus', async () => {
+      try {
+        await vscode.commands.executeCommand(`${AgentHarborSidebarProvider.viewType}.focus`);
+      } catch (error) {
+        output.appendLine(`Agent Harbor sidebar focus command was cancelled: ${String(error)}`);
+      }
     }),
   );
 

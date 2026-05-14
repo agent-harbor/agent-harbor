@@ -3,10 +3,875 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import type { ActivityCard } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
+import { ActiveTasksAccordionVM } from '@agent-harbor/webui-shared/viewmodel/active-tasks-accordion-vm';
+import {
+  ModifiedFilesVM,
+  type ModifiedFileEntry,
+  type FileStatus,
+} from '@agent-harbor/webui-shared/viewmodel/modified-files-vm';
+import { convertSessionEventToCard } from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
+import type { SessionEvent } from '@agent-harbor/webui-shared/api';
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { render } from 'solid-js/web';
 
+import { createAgentHarborWebviewBridge, type SidebarPersistedState } from './api-bridge.js';
+import './styles.css';
+
+type SessionStatus =
+  | 'queued'
+  | 'provisioning'
+  | 'running'
+  | 'pausing'
+  | 'paused'
+  | 'resuming'
+  | 'stopping'
+  | 'stopped'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | string;
+
+interface SidebarSession {
+  id: string;
+  status: SessionStatus;
+  prompt: string;
+  createdAt: string;
+  parentSessionIds: string[];
+  labels: Record<string, string>;
+  agentType: string;
+  agentCount: number;
+  branchId?: string;
+}
+
+interface TaskGroup {
+  taskId: string;
+  title: string;
+  rootSessionId: string;
+  sessions: SidebarSession[];
+}
+
+interface EventHistoryResponse {
+  events: SessionEvent[];
+  has_more: boolean;
+  oldest_timestamp: number;
+  total_count: number;
+}
+
+interface TimelineCard {
+  id: string;
+  type: string;
+  sessionId: string;
+  timestamp: Date;
+  text: string;
+}
+
+const bridge = createAgentHarborWebviewBridge();
+const byteStringKeys = new Set([
+  'command',
+  'content',
+  'description',
+  'diff_preview',
+  'diffPreview',
+  'file_path',
+  'filePath',
+  'inner_event',
+  'innerEvent',
+  'last_line',
+  'lastLine',
+  'message',
+  'mount_path',
+  'new_path',
+  'newPath',
+  'old_path',
+  'oldPath',
+  'output',
+  'parent_session_id',
+  'parentSessionId',
+  'path',
+  'provider',
+  'stage',
+  'stop_reason',
+  'stopReason',
+  'sub_agent_id',
+  'subAgentId',
+  'summary',
+  'thought',
+  'tool_args',
+  'tool_name',
+  'tool_output',
+  'tool_execution_id',
+  'toolArgs',
+  'toolName',
+  'toolOutput',
+  'toolExecutionId',
+  'working_copy_mode',
+  'workingCopyMode',
+]);
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function stringValue(value: unknown, fallback = ''): string {
+  if (typeof value === 'string' && value.length > 0) {
+    return value;
+  }
+  if (
+    Array.isArray(value) &&
+    value.every(item => Number.isInteger(item) && item >= 0 && item <= 255)
+  ) {
+    const decoded = new TextDecoder().decode(Uint8Array.from(value));
+    return decoded.length > 0 ? decoded : fallback;
+  }
+  return fallback;
+}
+
+function parseDecodedValue(value: string): unknown {
+  const trimmed = value.trim();
+  if (!trimmed || !['{', '[', '"'].includes(trimmed[0]!)) {
+    return value;
+  }
+  try {
+    return normalizeEventValue(JSON.parse(trimmed));
+  } catch {
+    return value;
+  }
+}
+
+function normalizeEventValue(value: unknown, key?: string): unknown {
+  if (Array.isArray(value)) {
+    if (
+      key !== undefined &&
+      byteStringKeys.has(key) &&
+      value.every(item => Number.isInteger(item) && item >= 0 && item <= 255)
+    ) {
+      return parseDecodedValue(new TextDecoder().decode(Uint8Array.from(value)));
+    }
+    return value.map(item => normalizeEventValue(item));
+  }
+
+  if (value !== null && typeof value === 'object') {
+    const normalized: Record<string, unknown> = {};
+    for (const [childKey, childValue] of Object.entries(value as Record<string, unknown>)) {
+      normalized[childKey] = normalizeEventValue(childValue, childKey);
+    }
+    return normalized;
+  }
+
+  return value;
+}
+
+function normalizeSessionEvent(event: SessionEvent): SessionEvent {
+  return normalizeEventValue(event) as SessionEvent;
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function numberValue(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function normalizeLabels(raw: unknown): Record<string, string> {
+  const labels = asRecord(raw);
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(labels)) {
+    if (typeof value === 'string') {
+      normalized[key] = value;
+    }
+  }
+  return normalized;
+}
+
+function normalizeSession(rawSession: unknown): SidebarSession {
+  const raw = asRecord(rawSession);
+  const task = asRecord(raw['task']);
+  const agent = asRecord(raw['agent']);
+  const nestedAgent = asRecord(agent['agent']);
+
+  const id = stringValue(raw['id']);
+  const labels = {
+    ...normalizeLabels(raw['labels']),
+    ...normalizeLabels(task['labels']),
+  };
+  const prompt = stringValue(raw['prompt'], stringValue(task['prompt'], id));
+  const createdAt = stringValue(
+    raw['createdAt'],
+    stringValue(raw['created_at'], stringValue(raw['started_at'], new Date().toISOString())),
+  );
+  const parentIds = Array.isArray(raw['parentSessionIds'])
+    ? raw['parentSessionIds'].filter((value): value is string => typeof value === 'string')
+    : [];
+  const agentType = stringValue(
+    agent['type'],
+    stringValue(nestedAgent['software'], stringValue(nestedAgent['type'], 'agent')),
+  );
+
+  const normalized: SidebarSession = {
+    id,
+    status: stringValue(raw['status'], 'queued'),
+    prompt,
+    createdAt,
+    parentSessionIds: parentIds,
+    labels,
+    agentType,
+    agentCount: numberValue(agent['count'], 1),
+  };
+  const branchId =
+    optionalString(raw['agentfsBranchId']) ?? optionalString(raw['agentfs_branch_id']);
+  if (branchId !== undefined) {
+    normalized.branchId = branchId;
+  }
+  return normalized;
+}
+
+function timestampOf(event: SessionEvent): number {
+  const record = event as unknown as Record<string, unknown>;
+  const ts = record['ts'];
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  const timestamp = record['timestamp'];
+  if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
+    return timestamp > 0 && timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp;
+  }
+  return 0;
+}
+
+function eventDate(event: SessionEvent): Date {
+  const timestamp = timestampOf(event);
+  return new Date(timestamp > 0 ? timestamp : Date.now());
+}
+
+function validDate(value: unknown): value is Date {
+  return value instanceof Date && Number.isFinite(value.getTime());
+}
+
+function eventForSharedTimeline(event: SessionEvent, fallbackSessionId: string): SessionEvent {
+  const record = { ...(event as unknown as Record<string, unknown>) };
+  if (typeof record['sessionId'] !== 'string' || record['sessionId'].length === 0) {
+    record['sessionId'] = fallbackSessionId;
+  }
+  if (typeof record['ts'] !== 'string' || !Number.isFinite(Date.parse(record['ts']))) {
+    record['ts'] = eventDate(event).toISOString();
+  }
+  return record as unknown as SessionEvent;
+}
+
+function eventSessionId(event: SessionEvent, fallback: string): string {
+  return stringValue((event as unknown as Record<string, unknown>)['sessionId'], fallback);
+}
+
+function eventKey(event: SessionEvent, fallbackSessionId: string): string {
+  return [
+    eventSessionId(event, fallbackSessionId),
+    (event as unknown as Record<string, unknown>)['type'] ?? 'event',
+    timestampOf(event),
+    stableHash(stableJson(event)),
+  ].join(':');
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableJson).join(',')}]`;
+  }
+
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map(key => `${JSON.stringify(key)}:${stableJson(record[key])}`)
+      .join(',')}}`;
+  }
+
+  return JSON.stringify(value) ?? 'undefined';
+}
+
+function stableHash(value: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function latestStatusFromEvents(session: SidebarSession, events: SessionEvent[]): string {
+  let status = session.status;
+  for (const event of events) {
+    const record = event as unknown as Record<string, unknown>;
+    if (record['type'] === 'status' && typeof record['status'] === 'string') {
+      status = record['status'];
+    }
+  }
+  return status;
+}
+
+function statusHistoryForGroup(
+  group: TaskGroup,
+  eventsBySession: Map<string, SessionEvent[]>,
+): string {
+  const statuses = new Set<string>();
+  for (const session of group.sessions) {
+    statuses.add(session.status);
+    for (const event of eventsBySession.get(session.id) ?? []) {
+      const record = event as unknown as Record<string, unknown>;
+      if (record['type'] === 'status' && typeof record['status'] === 'string') {
+        statuses.add(record['status']);
+      }
+    }
+  }
+  return Array.from(statuses).join(' ');
+}
+
+function rootSessionFor(
+  session: SidebarSession,
+  byId: Map<string, SidebarSession>,
+): SidebarSession {
+  let current = session;
+  const seen = new Set<string>();
+  while (current.parentSessionIds.length > 0 && !seen.has(current.id)) {
+    seen.add(current.id);
+    const parent = byId.get(current.parentSessionIds[0]!);
+    if (!parent) {
+      break;
+    }
+    current = parent;
+  }
+  return current;
+}
+
+function titleFromRoot(root: SidebarSession): string {
+  return (
+    root.labels['agentHarbor.taskTitle'] ??
+    root.labels['agentHarborTaskTitle'] ??
+    root.labels['taskTitle'] ??
+    root.labels['title'] ??
+    root.prompt.split(/\r?\n/, 1)[0]?.replace(/^Editor M\d+ manager kickoff:\s*/i, '') ??
+    root.id
+  );
+}
+
+function taskIdFromRoot(root: SidebarSession): string {
+  return (
+    root.labels['agentHarbor.taskId'] ??
+    root.labels['agentHarborTaskId'] ??
+    root.labels['taskId'] ??
+    root.labels['task_id'] ??
+    root.id
+  );
+}
+
+function buildTaskGroups(sessions: SidebarSession[]): TaskGroup[] {
+  const byId = new Map(sessions.map(session => [session.id, session]));
+  const groups = new Map<string, TaskGroup>();
+  for (const session of sessions) {
+    const root = rootSessionFor(session, byId);
+    const taskId = taskIdFromRoot(root);
+    let group = groups.get(taskId);
+    if (!group) {
+      group = {
+        taskId,
+        title: titleFromRoot(root),
+        rootSessionId: root.id,
+        sessions: [],
+      };
+      groups.set(taskId, group);
+    }
+    group.sessions.push(session);
+  }
+
+  return Array.from(groups.values()).map(group => ({
+    ...group,
+    sessions: group.sessions.sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
+  }));
+}
+
+function summarizeContent(value: unknown): string {
+  const record = asRecord(value);
+  if (typeof record['text'] === 'string') return record['text'];
+  if (typeof record['message'] === 'string') return record['message'];
+  if (typeof record['summary'] === 'string') return record['summary'];
+  if (typeof record['command'] === 'string') {
+    const output =
+      typeof record['output'] === 'string' && record['output'] ? ` ${record['output']}` : '';
+    return `${record['command']}${output}`;
+  }
+  if (Array.isArray(record['files'])) {
+    return record['files']
+      .map(file => stringValue(asRecord(file)['path']))
+      .filter(Boolean)
+      .join(', ');
+  }
+  if (Array.isArray(record['accomplishments'])) {
+    return record['accomplishments'].filter(item => typeof item === 'string').join(', ');
+  }
+  return JSON.stringify(value);
+}
+
+function fallbackCard(event: SessionEvent, fallbackSessionId: string): TimelineCard | null {
+  const record = event as unknown as Record<string, unknown>;
+  const type = stringValue(record['type'], 'event');
+  if (type === 'status') {
+    return null;
+  }
+  const text =
+    stringValue(record['message']) ||
+    stringValue(record['stage']) ||
+    stringValue(record['content']) ||
+    stringValue(record['path']) ||
+    stringValue(record['file_path']) ||
+    JSON.stringify(event);
+  return {
+    id: `event-${eventKey(event, fallbackSessionId)}`,
+    type: type === 'log' ? 'thought' : type,
+    sessionId: eventSessionId(event, fallbackSessionId),
+    timestamp: eventDate(event),
+    text,
+  };
+}
+
+function toTimelineCard(event: SessionEvent, fallbackSessionId: string): TimelineCard | null {
+  const sharedEvent = eventForSharedTimeline(event, fallbackSessionId);
+  const sharedCard: ActivityCard | null = convertSessionEventToCard(sharedEvent);
+  if (sharedCard) {
+    return {
+      id: sharedCard.id,
+      type: sharedCard.type,
+      sessionId: eventSessionId(event, fallbackSessionId),
+      timestamp: validDate(sharedCard.timestamp) ? sharedCard.timestamp : eventDate(event),
+      text: summarizeContent(sharedCard.content),
+    };
+  }
+  return fallbackCard(event, fallbackSessionId);
+}
+
+function fileStatusFromEvent(event: SessionEvent): FileStatus {
+  const record = event as unknown as Record<string, unknown>;
+  const diffPreview = stringValue(record['diff_preview']);
+  if (diffPreview.startsWith('deleted') || diffPreview.includes('\n--- /dev/null')) {
+    return 'deleted';
+  }
+  if (diffPreview.includes('\n+++ /dev/null')) {
+    return 'deleted';
+  }
+  return 'modified';
+}
+
+function modifiedFilesFromEvents(events: SessionEvent[]): ModifiedFileEntry[] {
+  const files = new Map<string, ModifiedFileEntry>();
+  for (const sourceEvent of events) {
+    const innerEvent = asRecord(sourceEvent)['innerEvent'] ?? asRecord(sourceEvent)['inner_event'];
+    const candidateEvents =
+      typeof asRecord(innerEvent)['type'] === 'string'
+        ? [sourceEvent, innerEvent as SessionEvent]
+        : [sourceEvent];
+
+    for (const event of candidateEvents) {
+      const record = event as unknown as Record<string, unknown>;
+      const type = record['type'];
+      const path = stringValue(record['file_path'], stringValue(record['path']));
+      if ((type !== 'file_edit' && type !== 'diff') || !path) {
+        continue;
+      }
+      const existing = files.get(path);
+      const linesAdded = numberValue(record['lines_added'], 0);
+      const linesRemoved = numberValue(record['lines_removed'], 0);
+      files.set(path, {
+        id: path,
+        path,
+        status: existing?.status ?? fileStatusFromEvent(event),
+        linesAdded: (existing?.linesAdded ?? 0) + linesAdded,
+        linesRemoved: (existing?.linesRemoved ?? 0) + linesRemoved,
+      });
+    }
+  }
+  return Array.from(files.values());
+}
+
+function selectedSessionFor(group: TaskGroup | undefined): string | undefined {
+  if (!group) {
+    return undefined;
+  }
+  return (
+    group.sessions.find(session => session.id === group.rootSessionId)?.id ?? group.sessions[0]?.id
+  );
+}
+
 function App() {
-  return <main data-testid="agent-harbor-webview-root" />;
+  const restored = bridge.getState();
+  const [sessions, setSessions] = createSignal<SidebarSession[]>([]);
+  const [eventsBySession, setEventsBySession] = createSignal(new Map<string, SessionEvent[]>());
+  const [historyTotalsBySession, setHistoryTotalsBySession] = createSignal(
+    new Map<string, number>(),
+  );
+  const [selectedTaskId, setSelectedTaskId] = createSignal<string | undefined>(
+    restored.selectedTaskId,
+  );
+  const [selectedSessionId, setSelectedSessionId] = createSignal<string | undefined>(
+    restored.selectedSessionId,
+  );
+  const [activeTasksExpanded, setActiveTasksExpanded] = createSignal(true);
+  const [diagnostics, setDiagnostics] = createSignal<unknown>();
+  const [error, setError] = createSignal<string | undefined>();
+  const [isRefreshing, setIsRefreshing] = createSignal(false);
+  const [sseEventCount, setSseEventCount] = createSignal(0);
+  const subscriptions = new Map<string, () => void>();
+  let timelineElement: HTMLDivElement | undefined;
+  let refreshTimer: ReturnType<typeof setInterval> | undefined;
+
+  const taskGroups = createMemo(() => buildTaskGroups(sessions()));
+  const taskInputs = createMemo(() =>
+    taskGroups().map(group => ({
+      taskId: group.taskId,
+      title: group.title,
+      updatedAt: group.sessions[group.sessions.length - 1]?.createdAt ?? new Date().toISOString(),
+      sessions: group.sessions.map(session => ({
+        sessionId: session.id,
+        status: latestStatusFromEvents(session, eventsBySession().get(session.id) ?? []),
+        events: eventsBySession().get(session.id) ?? [],
+      })),
+    })),
+  );
+  const accordion = createMemo(() => new ActiveTasksAccordionVM({ tasks: taskInputs() }));
+  const orderedTaskGroups = createMemo(() => {
+    const byTaskId = new Map(taskGroups().map(group => [group.taskId, group]));
+    return accordion()
+      .items.map(item => byTaskId.get(item.taskId))
+      .filter((group): group is TaskGroup => group !== undefined);
+  });
+  const selectedTask = createMemo(() => {
+    const groups = orderedTaskGroups();
+    const selected = groups.find(group => group.taskId === selectedTaskId());
+    return selected ?? groups[0];
+  });
+  const selectedTaskEvents = createMemo(() => {
+    const group = selectedTask();
+    if (!group) {
+      return [];
+    }
+    return group.sessions
+      .flatMap(session => eventsBySession().get(session.id) ?? [])
+      .sort((left, right) => timestampOf(left) - timestampOf(right));
+  });
+  const selectedTaskEventCount = createMemo(() => {
+    const group = selectedTask();
+    if (!group) {
+      return 0;
+    }
+    const historyTotals = historyTotalsBySession();
+    const historyTotal = group.sessions.reduce(
+      (total, session) => total + (historyTotals.get(session.id) ?? 0),
+      0,
+    );
+    return Math.max(selectedTaskEvents().length, historyTotal);
+  });
+  const timelineCards = createMemo(
+    () =>
+      selectedTask()
+        ?.sessions.flatMap(session =>
+          (eventsBySession().get(session.id) ?? [])
+            .map(event => toTimelineCard(event, session.id))
+            .filter((card): card is TimelineCard => card !== null),
+        )
+        .sort((left, right) => left.timestamp.getTime() - right.timestamp.getTime()) ?? [],
+  );
+  const modifiedFilesVm = createMemo(
+    () => new ModifiedFilesVM({ files: modifiedFilesFromEvents(selectedTaskEvents()) }),
+  );
+
+  const persistState = (patch: Partial<SidebarPersistedState>) => {
+    bridge.setState({
+      ...bridge.getState(),
+      selectedTaskId: selectedTaskId(),
+      selectedSessionId: selectedSessionId(),
+      timelineScrollTop: timelineElement?.scrollTop,
+      ...patch,
+    });
+  };
+
+  const mergeEvents = (sessionId: string, incoming: SessionEvent[]) => {
+    if (incoming.length === 0) {
+      return;
+    }
+    setEventsBySession(previous => {
+      const next = new Map(previous);
+      const existing = next.get(sessionId) ?? [];
+      const byKey = new Map(existing.map(event => [eventKey(event, sessionId), event]));
+      for (const event of incoming.map(normalizeSessionEvent)) {
+        byKey.set(eventKey(event, sessionId), event);
+      }
+      next.set(
+        sessionId,
+        Array.from(byKey.values()).sort((left, right) => timestampOf(left) - timestampOf(right)),
+      );
+      return next;
+    });
+  };
+
+  const ensureHistoryAndSse = async (session: SidebarSession) => {
+    try {
+      const history = await bridge.request<EventHistoryResponse>(
+        'getSessionEventsHistory',
+        session.id,
+        200,
+      );
+      setHistoryTotalsBySession(previous => {
+        const next = new Map(previous);
+        next.set(session.id, history.total_count);
+        return next;
+      });
+      mergeEvents(session.id, [...history.events].reverse());
+    } catch (historyError) {
+      console.warn('[Agent Harbor] failed to load session event history', historyError);
+    }
+
+    if (!subscriptions.has(session.id)) {
+      const unsubscribe = bridge.subscribeToSessionEvents(session.id, event => {
+        setSseEventCount(count => count + 1);
+        mergeEvents(session.id, [event]);
+      });
+      subscriptions.set(session.id, unsubscribe);
+    }
+  };
+
+  const refreshSessions = async () => {
+    setIsRefreshing(true);
+    try {
+      const response = await bridge.request<{ items: unknown[] }>('listSessions', { perPage: 100 });
+      const normalized = response.items.map(normalizeSession).filter(session => session.id);
+      setSessions(normalized);
+      await Promise.all(normalized.map(ensureHistoryAndSse));
+      setError(undefined);
+    } catch (refreshError) {
+      setError(refreshError instanceof Error ? refreshError.message : String(refreshError));
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  onMount(() => {
+    const removeDiagnostics = bridge.onDiagnostics(setDiagnostics);
+    bridge.ready();
+    void refreshSessions();
+    refreshTimer = setInterval(() => void refreshSessions(), 500);
+    requestAnimationFrame(() => {
+      if (timelineElement && restored.timelineScrollTop !== undefined) {
+        timelineElement.scrollTop = restored.timelineScrollTop;
+      }
+    });
+    onCleanup(removeDiagnostics);
+  });
+
+  onCleanup(() => {
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+    }
+    for (const unsubscribe of subscriptions.values()) {
+      unsubscribe();
+    }
+    subscriptions.clear();
+  });
+
+  createEffect(() => {
+    const currentTask = selectedTask();
+    if (currentTask && currentTask.taskId !== selectedTaskId()) {
+      setSelectedTaskId(currentTask.taskId);
+    }
+    const nextSession = selectedSessionFor(currentTask);
+    if (nextSession && nextSession !== selectedSessionId()) {
+      setSelectedSessionId(nextSession);
+    }
+  });
+
+  createEffect(() => {
+    persistState({});
+  });
+
+  const selectTask = (group: TaskGroup) => {
+    setSelectedTaskId(group.taskId);
+    setSelectedSessionId(selectedSessionFor(group));
+    persistState({ selectedTaskId: group.taskId });
+  };
+
+  const selectedAccordionItem = createMemo(() =>
+    accordion().items.find(item => item.taskId === selectedTask()?.taskId),
+  );
+
+  return (
+    <main
+      class="ah-sidebar"
+      data-testid="agent-harbor-webview-root"
+      data-refreshing={isRefreshing() ? 'true' : 'false'}
+    >
+      <header class="ah-header" data-testid="sidebar-header">
+        <div>
+          <h1>Agent Harbor</h1>
+          <p data-testid="daemon-state">
+            {error() ? 'Disconnected' : diagnostics() ? 'Connected' : 'Connecting'}
+          </p>
+        </div>
+        <button data-testid="sidebar-new-task" type="button" disabled title="New Task">
+          New Task
+        </button>
+      </header>
+
+      <section class="ah-accordion" data-testid="active-tasks-accordion">
+        <button
+          class="ah-section-title ah-accordion-toggle"
+          type="button"
+          aria-expanded={activeTasksExpanded()}
+          aria-controls="active-tasks-panel"
+          data-testid="active-tasks-toggle"
+          onClick={() => setActiveTasksExpanded(expanded => !expanded)}
+        >
+          <span>Active Tasks</span>
+          <span data-testid="active-task-total">{accordion().counts.total}</span>
+        </button>
+        <Show when={activeTasksExpanded()}>
+          <div id="active-tasks-panel" data-testid="active-tasks-panel">
+            <div class="ah-counts" data-testid="active-task-counts">
+              <span data-status="blocked">{accordion().counts.blocked} blocked</span>
+              <span data-status="running">{accordion().counts.running} running</span>
+              <span data-status="queued">{accordion().counts.queued} queued</span>
+              <span data-status="completed">{accordion().counts.completed} completed</span>
+            </div>
+            <Show
+              when={orderedTaskGroups().length > 0}
+              fallback={<p class="ah-empty">No active tasks</p>}
+            >
+              <For each={orderedTaskGroups()}>
+                {group => {
+                  const item = createMemo(() =>
+                    accordion().items.find(candidate => candidate.taskId === group.taskId),
+                  );
+                  return (
+                    <button
+                      type="button"
+                      class="ah-task-row"
+                      classList={{ 'is-selected': selectedTask()?.taskId === group.taskId }}
+                      data-testid="active-task-row"
+                      data-task-id={group.taskId}
+                      data-task-status={item()?.status ?? 'queued'}
+                      data-task-status-history={statusHistoryForGroup(group, eventsBySession())}
+                      onClick={() => selectTask(group)}
+                    >
+                      <span class="ah-task-title">{group.title}</span>
+                      <span class="ah-task-meta">
+                        <span>{item()?.status ?? 'queued'}</span>
+                        <span>{group.sessions.length} agents</span>
+                      </span>
+                    </button>
+                  );
+                }}
+              </For>
+            </Show>
+          </div>
+        </Show>
+      </section>
+
+      <section
+        class="ah-focused"
+        data-testid="focused-task-header"
+        data-task-id={selectedTask()?.taskId ?? ''}
+      >
+        <div>
+          <p class="ah-eyebrow">Focused Task</p>
+          <h2 data-testid="focused-task-title">{selectedTask()?.title ?? 'No task selected'}</h2>
+          <p class="ah-focused-meta">
+            <span data-testid="focused-task-agent-count">
+              {selectedTask()?.sessions.length ?? 0}
+            </span>
+            {' agents · '}
+            <span data-testid="selected-session-id">{selectedSessionId() ?? 'none'}</span>
+          </p>
+        </div>
+        <span
+          class="ah-status-pill"
+          data-testid="focused-task-status"
+          data-task-status={selectedAccordionItem()?.status ?? 'queued'}
+        >
+          {selectedAccordionItem()?.status ?? 'queued'}
+        </span>
+      </section>
+
+      <section class="ah-files" data-testid="modified-file-list">
+        <div class="ah-section-title">
+          <span>Modified Files</span>
+          <span data-testid="modified-file-count">{modifiedFilesVm().fileCount}</span>
+        </div>
+        <Show
+          when={modifiedFilesVm().hasFiles}
+          fallback={<p class="ah-empty">No file changes yet</p>}
+        >
+          <For each={modifiedFilesVm().filteredFiles}>
+            {file => (
+              <div
+                class="ah-file-row"
+                data-testid="modified-file-row"
+                data-file-path={file.path}
+                data-file-status={file.status}
+              >
+                <span>{file.path}</span>
+                <span>
+                  +{file.linesAdded} -{file.linesRemoved}
+                </span>
+              </div>
+            )}
+          </For>
+        </Show>
+      </section>
+
+      <section class="ah-timeline-shell">
+        <div class="ah-section-title">
+          <span>Activity Timeline</span>
+          <span data-testid="timeline-card-count">{timelineCards().length}</span>
+        </div>
+        <div class="ah-event-stats">
+          <span data-testid="timeline-event-count">{selectedTaskEventCount()}</span>
+          <span data-testid="sse-event-count">{sseEventCount()}</span>
+        </div>
+        <div
+          class="ah-timeline"
+          data-testid="activity-timeline"
+          ref={element => {
+            timelineElement = element;
+          }}
+          onScroll={() => persistState({ timelineScrollTop: timelineElement?.scrollTop })}
+        >
+          <Show
+            when={timelineCards().length > 0}
+            fallback={<p class="ah-empty">Waiting for activity</p>}
+          >
+            <For each={timelineCards()}>
+              {card => (
+                <article
+                  class="ah-card"
+                  data-testid="activity-card"
+                  data-card-id={card.id}
+                  data-card-type={card.type}
+                  data-session-id={card.sessionId}
+                >
+                  <header>
+                    <span>{card.type}</span>
+                    <time dateTime={card.timestamp.toISOString()}>
+                      {card.timestamp.toLocaleTimeString()}
+                    </time>
+                  </header>
+                  <p>{card.text}</p>
+                </article>
+              )}
+            </For>
+          </Show>
+        </div>
+      </section>
+    </main>
+  );
 }
 
 render(() => <App />, document.getElementById('root')!);

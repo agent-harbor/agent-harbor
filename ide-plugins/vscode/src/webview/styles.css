@@ -1,0 +1,261 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+:root {
+  color-scheme: light dark;
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size);
+  color: var(--vscode-foreground);
+  background: var(--vscode-sideBar-background);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--vscode-sideBar-background);
+  overflow: hidden;
+}
+
+button {
+  font: inherit;
+}
+
+.ah-sidebar {
+  display: flex;
+  height: 100vh;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+  padding: 12px;
+  background: var(--vscode-sideBar-background);
+  color: var(--vscode-sideBar-foreground);
+}
+
+.ah-header,
+.ah-focused,
+.ah-accordion,
+.ah-files,
+.ah-timeline-shell {
+  border: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
+  border-radius: 6px;
+  background: var(--vscode-sideBar-background);
+}
+
+.ah-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px;
+}
+
+.ah-header h1,
+.ah-focused h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: 0;
+}
+
+.ah-header p,
+.ah-focused p,
+.ah-empty,
+.ah-card p {
+  margin: 0;
+}
+
+.ah-header p,
+.ah-focused-meta,
+.ah-empty,
+.ah-counts,
+.ah-event-stats {
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+}
+
+.ah-header button {
+  min-width: 74px;
+  padding: 5px 8px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+}
+
+.ah-header button:disabled {
+  cursor: not-allowed;
+  opacity: 0.62;
+}
+
+.ah-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+}
+
+.ah-accordion-toggle {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.ah-accordion-toggle:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.ah-counts,
+.ah-event-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 8px 10px 4px;
+}
+
+.ah-task-row {
+  display: grid;
+  width: calc(100% - 12px);
+  min-height: 48px;
+  margin: 6px;
+  padding: 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.ah-task-row:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.ah-task-row.is-selected {
+  border-color: var(--vscode-focusBorder);
+  background: var(--vscode-list-activeSelectionBackground);
+  color: var(--vscode-list-activeSelectionForeground);
+}
+
+.ah-task-title,
+.ah-file-row span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ah-task-meta,
+.ah-file-row,
+.ah-card header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ah-task-meta {
+  margin-top: 4px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+}
+
+.ah-focused {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px;
+}
+
+.ah-eyebrow {
+  color: var(--vscode-descriptionForeground);
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
+.ah-status-pill {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border: 1px solid var(--vscode-badge-background);
+  border-radius: 999px;
+  color: var(--vscode-badge-foreground);
+  background: var(--vscode-badge-background);
+  font-size: 11px;
+}
+
+.ah-files {
+  flex: 0 0 auto;
+}
+
+.ah-file-row {
+  min-height: 28px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
+  font-size: 12px;
+}
+
+.ah-file-row:last-child {
+  border-bottom: 0;
+}
+
+.ah-file-row span:last-child {
+  flex: 0 0 auto;
+  color: var(--vscode-descriptionForeground);
+  font-variant-numeric: tabular-nums;
+}
+
+.ah-timeline-shell {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 220px;
+  flex-direction: column;
+}
+
+.ah-timeline {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px;
+}
+
+.ah-card {
+  padding: 8px;
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: 6px;
+  margin-bottom: 8px;
+  background: var(--vscode-editor-background);
+}
+
+.ah-card header {
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.ah-card p {
+  overflow-wrap: anywhere;
+  margin-top: 6px;
+  line-height: 1.35;
+}
+
+.ah-empty {
+  padding: 10px;
+}

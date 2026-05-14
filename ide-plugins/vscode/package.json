@@ -20,20 +20,24 @@
   ],
   "activationEvents": [
     "onStartupFinished",
-    "onCommand:agentHarbor.daemon.showDiagnostics"
+    "onCommand:agentHarbor.daemon.showDiagnostics",
+    "onCommand:agentHarbor.sidebar.focus",
+    "onView:agentHarbor.sidebar"
   ],
   "main": "./dist/extension.js",
   "scripts": {
     "clean": "rm -rf dist *.vsix",
-    "build:libs": "yarn workspace @agent-harbor/rest-client build && yarn workspace @agent-harbor/sse-client build",
+    "build:libs": "yarn workspace @agent-harbor/rest-client build && yarn workspace @agent-harbor/sse-client build && yarn workspace @agent-harbor/webui-shared build",
     "build:extension": "vite build --config vite.config.extension.ts",
     "build:webview": "vite build --config vite.config.webview.ts",
     "build": "yarn run build:libs && yarn run build:extension && yarn run build:webview",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/wdio/tsconfig.json --noEmit",
+    "typecheck": "yarn run build:libs && tsc -p tsconfig.json --noEmit && tsc -p test/wdio/tsconfig.json --noEmit",
     "test:unit": "yarn run build:libs && vitest run",
     "test:wdio": "yarn run build && yarn run test:wdio:activation && yarn run test:wdio:daemon-discovery",
     "test:wdio:activation": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/smoke/activation.e2e.ts",
     "test:wdio:daemon-discovery": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/smoke/daemon-discovery.e2e.ts",
+    "test:wdio:single-task-impl-then-review": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts",
+    "test:wdio:webview-retention": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/ui/webview-retention.e2e.ts",
     "vscode:package": "yarn run build && vsce package --out dist/agent-harbor-vscode.vsix --no-dependencies"
   },
   "contributes": {
@@ -42,8 +46,31 @@
         "command": "agentHarbor.daemon.showDiagnostics",
         "title": "Agent Harbor: Show Daemon Diagnostics",
         "category": "Agent Harbor"
+      },
+      {
+        "command": "agentHarbor.sidebar.focus",
+        "title": "Agent Harbor: Focus Sidebar",
+        "category": "Agent Harbor"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentHarbor",
+          "title": "Agent Harbor",
+          "icon": "media/agent-harbor.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentHarbor": [
+        {
+          "id": "agentHarbor.sidebar",
+          "name": "Agent Harbor",
+          "type": "webview"
+        }
+      ]
+    },
     "configuration": {
       "title": "Agent Harbor",
       "properties": {
@@ -84,6 +111,7 @@
   "dependencies": {
     "@agent-harbor/rest-client": "workspace:*",
     "@agent-harbor/sse-client": "workspace:*",
+    "@agent-harbor/webui-shared": "workspace:*",
     "solid-js": "^1.9.12"
   },
   "devDependencies": {

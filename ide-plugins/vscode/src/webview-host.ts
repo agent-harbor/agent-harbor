@@ -1,0 +1,368 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import fs from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+
+import type { SessionEvent } from '@agent-harbor/rest-client';
+import type { SSEClient } from '@agent-harbor/sse-client';
+import * as vscode from 'vscode';
+
+import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
+import type { AgentHarborExtensionDiagnostics, AgentHarborExtensionApi } from './extension.js';
+
+interface ViteManifestEntry {
+  file: string;
+  css?: string[];
+  imports?: string[];
+}
+
+type ViteManifest = Record<string, ViteManifestEntry>;
+
+type WebviewToHostMessage =
+  | { type: 'agentHarbor.ready' }
+  | { type: 'agentHarbor.api.request'; requestId: string; method: string; args: unknown[] }
+  | { type: 'agentHarbor.sse.subscribe'; subscriptionId: string; sessionId: string }
+  | { type: 'agentHarbor.sse.unsubscribe'; subscriptionId: string };
+
+type HostToWebviewMessage =
+  | { type: 'agentHarbor.diagnostics'; diagnostics: AgentHarborExtensionDiagnostics }
+  | { type: 'agentHarbor.api.response'; requestId: string; ok: true; value: unknown }
+  | { type: 'agentHarbor.api.response'; requestId: string; ok: false; error: string }
+  | { type: 'agentHarbor.sse.open'; subscriptionId: string }
+  | { type: 'agentHarbor.sse.close'; subscriptionId: string }
+  | { type: 'agentHarbor.sse.error'; subscriptionId: string; error: string }
+  | { type: 'agentHarbor.sse.event'; subscriptionId: string; event: SessionEvent };
+
+interface EventHistoryResponse {
+  events: SessionEvent[];
+  has_more: boolean;
+  oldest_timestamp: number;
+  total_count: number;
+}
+
+const WEBVIEW_DIST_DIR = 'dist/webview';
+const WEBVIEW_MANIFEST_PATH = `${WEBVIEW_DIST_DIR}/.vite/manifest.json`;
+const WEBVIEW_ENTRY = 'src/webview/index.html';
+
+const ALLOWED_REST_METHODS = new Set([
+  'listSessions',
+  'getSession',
+  'getTaskSessions',
+  'getTaskDiff',
+  'diffSession',
+  'listFeedback',
+  'getTaskMilestones',
+]);
+
+function getNonce(): string {
+  return randomBytes(24).toString('base64url');
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function serializeError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
+}
+
+export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+  static readonly viewType = 'agentHarbor.sidebar';
+
+  private view: vscode.WebviewView | undefined;
+  private readonly disposables: vscode.Disposable[] = [];
+  private readonly sseSubscriptions = new Map<string, SSEClient>();
+
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly output: vscode.OutputChannel,
+    private readonly daemonApi: Pick<
+      AgentHarborExtensionApi,
+      'getDiagnostics' | 'refreshDaemonStatus'
+    >,
+  ) {}
+
+  async resolveWebviewView(webviewView: vscode.WebviewView): Promise<void> {
+    this.view = webviewView;
+    const { webview } = webviewView;
+    webview.options = {
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, WEBVIEW_DIST_DIR)],
+    };
+    webview.html = await this.renderHtml(webview);
+
+    this.disposables.push(
+      webview.onDidReceiveMessage(message => {
+        void this.handleMessage(message as WebviewToHostMessage);
+      }),
+      webviewView.onDidDispose(() => {
+        this.closeAllSseSubscriptions();
+        if (this.view === webviewView) {
+          this.view = undefined;
+        }
+      }),
+    );
+  }
+
+  dispose(): void {
+    this.closeAllSseSubscriptions();
+    for (const disposable of this.disposables.splice(0)) {
+      disposable.dispose();
+    }
+  }
+
+  private async renderHtml(webview: vscode.Webview): Promise<string> {
+    const nonce = getNonce();
+    let entry: ViteManifestEntry;
+    let manifest: ViteManifest;
+    try {
+      manifest = await this.readManifest();
+      entry = manifest[WEBVIEW_ENTRY] ?? manifest['index.html'] ?? Object.values(manifest)[0]!;
+    } catch (error) {
+      const message = serializeError(error).replace(/[<>&]/g, char => {
+        switch (char) {
+          case '<':
+            return '&lt;';
+          case '>':
+            return '&gt;';
+          case '&':
+            return '&amp;';
+          default:
+            return char;
+        }
+      });
+      return `<!doctype html><html><body><pre>Agent Harbor webview bundle missing: ${message}</pre></body></html>`;
+    }
+
+    const scriptUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.extensionUri, WEBVIEW_DIST_DIR, entry.file),
+    );
+    const cssUris = this.collectCssUris(webview, manifest, entry);
+    const csp = [
+      "default-src 'none'",
+      `img-src ${webview.cspSource} data:`,
+      `font-src ${webview.cspSource}`,
+      `style-src ${webview.cspSource}`,
+      `script-src 'nonce-${nonce}'`,
+      "connect-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      "frame-ancestors 'none'",
+    ].join('; ');
+
+    return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="${csp}">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    ${cssUris.map(uri => `<link rel="stylesheet" href="${uri}">`).join('\n    ')}
+    <title>Agent Harbor</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script nonce="${nonce}" type="module" src="${scriptUri}"></script>
+  </body>
+</html>`;
+  }
+
+  private async readManifest(): Promise<ViteManifest> {
+    const manifestPath = path.join(this.extensionUri.fsPath, WEBVIEW_MANIFEST_PATH);
+    const raw = await fs.readFile(manifestPath, 'utf8');
+    return JSON.parse(raw) as ViteManifest;
+  }
+
+  private collectCssUris(
+    webview: vscode.Webview,
+    manifest: ViteManifest,
+    entry: ViteManifestEntry,
+  ): vscode.Uri[] {
+    const cssFiles = new Set<string>();
+    const visit = (candidate: ViteManifestEntry | undefined): void => {
+      if (!candidate) {
+        return;
+      }
+      for (const css of candidate.css ?? []) {
+        cssFiles.add(css);
+      }
+      for (const imported of candidate.imports ?? []) {
+        visit(manifest[imported]);
+      }
+    };
+    visit(entry);
+    return Array.from(cssFiles).map(css =>
+      webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, WEBVIEW_DIST_DIR, css)),
+    );
+  }
+
+  private async handleMessage(message: WebviewToHostMessage): Promise<void> {
+    if (!isRecord(message) || typeof message.type !== 'string') {
+      return;
+    }
+
+    switch (message.type) {
+      case 'agentHarbor.ready':
+        await this.post({
+          type: 'agentHarbor.diagnostics',
+          diagnostics: this.daemonApi.getDiagnostics(),
+        });
+        break;
+      case 'agentHarbor.api.request':
+        await this.handleApiRequest(message);
+        break;
+      case 'agentHarbor.sse.subscribe':
+        await this.handleSseSubscribe(message);
+        break;
+      case 'agentHarbor.sse.unsubscribe':
+        this.closeSseSubscription(message.subscriptionId);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private async handleApiRequest(
+    message: Extract<WebviewToHostMessage, { type: 'agentHarbor.api.request' }>,
+  ): Promise<void> {
+    try {
+      const value = await this.callApi(message.method, message.args);
+      await this.post({
+        type: 'agentHarbor.api.response',
+        requestId: message.requestId,
+        ok: true,
+        value,
+      });
+    } catch (error) {
+      await this.post({
+        type: 'agentHarbor.api.response',
+        requestId: message.requestId,
+        ok: false,
+        error: serializeError(error),
+      });
+    }
+  }
+
+  private async callApi(method: string, args: unknown[]): Promise<unknown> {
+    const client = await this.daemonClient();
+    if (method === 'getSessionEventsHistory') {
+      const [sessionId, limit] = args;
+      if (typeof sessionId !== 'string') {
+        throw new Error('getSessionEventsHistory requires a session id');
+      }
+      return this.getSessionEventsHistory(
+        client,
+        sessionId,
+        typeof limit === 'number' ? limit : 200,
+      );
+    }
+
+    if (!ALLOWED_REST_METHODS.has(method)) {
+      throw new Error(`REST method ${method} is not available to the sidebar`);
+    }
+
+    const rest = client.rest as unknown as Record<
+      string,
+      (...params: unknown[]) => Promise<unknown>
+    >;
+    const fn = rest[method];
+    if (typeof fn !== 'function') {
+      throw new Error(`REST method ${method} is not implemented by the daemon client`);
+    }
+    return fn.apply(client.rest, args);
+  }
+
+  private async getSessionEventsHistory(
+    client: AgentHarborDaemonClient,
+    sessionId: string,
+    limit: number,
+  ): Promise<EventHistoryResponse> {
+    const boundedLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const url = `${client.apiBaseUrl}/sessions/${encodeURIComponent(sessionId)}/events/history?limit=${boundedLimit}`;
+    const response = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!response.ok) {
+      throw new Error(`event history request failed with HTTP ${response.status}`);
+    }
+    return (await response.json()) as EventHistoryResponse;
+  }
+
+  private async handleSseSubscribe(
+    message: Extract<WebviewToHostMessage, { type: 'agentHarbor.sse.subscribe' }>,
+  ): Promise<void> {
+    this.closeSseSubscription(message.subscriptionId);
+    try {
+      const client = await this.daemonClient();
+      const sse = client.createSessionEventsClient(message.sessionId, {
+        reconnectDelayMs: 500,
+        maxReconnectAttempts: 30,
+      });
+      sse.onOpen(() => {
+        void this.post({ type: 'agentHarbor.sse.open', subscriptionId: message.subscriptionId });
+      });
+      sse.onClose(() => {
+        void this.post({ type: 'agentHarbor.sse.close', subscriptionId: message.subscriptionId });
+      });
+      sse.onError(error => {
+        void this.post({
+          type: 'agentHarbor.sse.error',
+          subscriptionId: message.subscriptionId,
+          error: serializeError(error),
+        });
+      });
+      sse.onEvent(event => {
+        void this.post({
+          type: 'agentHarbor.sse.event',
+          subscriptionId: message.subscriptionId,
+          event: event as SessionEvent,
+        });
+      });
+      this.sseSubscriptions.set(message.subscriptionId, sse);
+      sse.connect();
+    } catch (error) {
+      await this.post({
+        type: 'agentHarbor.sse.error',
+        subscriptionId: message.subscriptionId,
+        error: serializeError(error),
+      });
+    }
+  }
+
+  private async daemonClient(): Promise<AgentHarborDaemonClient> {
+    let diagnostics = this.daemonApi.getDiagnostics();
+    if (diagnostics.status !== 'connected' || !diagnostics.endpoint) {
+      diagnostics = await this.daemonApi.refreshDaemonStatus();
+    }
+    if (diagnostics.status !== 'connected' || !diagnostics.endpoint) {
+      throw new Error(diagnostics.lastError ?? 'Agent Harbor daemon is not connected');
+    }
+    return createDaemonClient(diagnostics.endpoint);
+  }
+
+  private closeSseSubscription(subscriptionId: string): void {
+    const sse = this.sseSubscriptions.get(subscriptionId);
+    if (!sse) {
+      return;
+    }
+    sse.close();
+    this.sseSubscriptions.delete(subscriptionId);
+  }
+
+  private closeAllSseSubscriptions(): void {
+    for (const subscriptionId of Array.from(this.sseSubscriptions.keys())) {
+      this.closeSseSubscription(subscriptionId);
+    }
+  }
+
+  private async post(message: HostToWebviewMessage): Promise<void> {
+    const ok = await this.view?.webview.postMessage(message);
+    if (ok === false) {
+      this.output.appendLine(`Agent Harbor sidebar message was not delivered: ${message.type}`);
+    }
+  }
+}

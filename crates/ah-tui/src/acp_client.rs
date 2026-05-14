@@ -1618,6 +1618,25 @@ fn map_tool_status(status: &ToolStatus) -> SessionToolStatus {
     }
 }
 
+/// Convert an ACP turn-level status into the process-level status for
+/// `ah acp client --non-interactive`.
+///
+/// ACP `end_turn` is represented as `TaskState::Paused` while the agent is
+/// still repromptable. In non-interactive mode there will be no follow-up
+/// prompt, so that same idle turn is the successful terminal state of this
+/// CLI process.
+fn non_interactive_final_status(event: &CoreSessionEvent) -> Option<TaskState> {
+    let CoreSessionEvent::Status { status, .. } = event else {
+        return None;
+    };
+
+    match status {
+        TaskState::Paused | TaskState::Completed | TaskState::Merged => Some(TaskState::Completed),
+        TaskState::Failed | TaskState::Cancelled | TaskState::Stopped => Some(*status),
+        _ => None,
+    }
+}
+
 async fn spawn_task_event_forwarder(
     socket_path: String,
     session_id: String,
@@ -2318,7 +2337,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
     // Writer for basic-text mode that handles streaming output
     let mut basic_text_writer = BasicTextWriter::new();
-    let mut tool_completed = false;
+    let mut final_status = None;
 
     // Event processing loop
     // This loop handles:
@@ -2380,26 +2399,16 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                         }
                     }
 
-                    // Track tool completion for non-interactive mode.
-                    // Check both ToolResult events and ToolUse events with Completed status,
-                    // since some agents (like mock-agent) emit ToolUse with status=Completed
-                    // rather than separate ToolResult events.
-                    match &event {
-                        CoreSessionEvent::ToolResult { .. } => {
-                            tool_completed = true;
-                        }
-                        CoreSessionEvent::ToolUse { status, .. } => {
-                            if *status == ToolStatus::Completed {
-                                tool_completed = true;
-                            }
-                        }
-                        _ => {}
+                    if is_non_interactive && final_status.is_none() {
+                        final_status = non_interactive_final_status(&event);
                     }
                 }
 
-                // In non-interactive mode, exit after first tool completion
-                if is_non_interactive && tool_completed {
-                    tracing::debug!("Non-interactive mode: tool completed, exiting");
+                if let Some(status) = final_status {
+                    tracing::debug!(
+                        status = %status,
+                        "Non-interactive mode: turn reached final status, exiting"
+                    );
                     break;
                 }
             }
@@ -2450,6 +2459,43 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Flush basic-text writer
     if matches!(output_format, ah_domain_types::OutputFormat::BasicText) {
         basic_text_writer.flush();
+    }
+
+    // The ACP turn-complete status is `Paused` so interactive clients can
+    // reprompt. For non-interactive CLI/REST execution, publish the process
+    // terminal status before shutting the child session down.
+    if let Some(status) = final_status {
+        let event = CoreSessionEvent::Status {
+            status,
+            ts: chrono::Utc::now(),
+        };
+
+        if let Some(tx) = socket_forwarder.as_ref() {
+            let _ = tx.send(event.clone());
+        }
+
+        match output_format {
+            ah_domain_types::OutputFormat::Json | ah_domain_types::OutputFormat::StreamJson => {
+                if let Ok(line) = serde_json::to_string(&event) {
+                    write_line_stdout(&line);
+                }
+            }
+            ah_domain_types::OutputFormat::BasicText => {
+                if let Some(line) = format_task_event_as_text(&event) {
+                    basic_text_writer.write_event(&line);
+                    basic_text_writer.flush();
+                }
+            }
+            ah_domain_types::OutputFormat::Text => {
+                if !TUI_ACTIVE.load(Ordering::Relaxed) {
+                    if let Ok(line) = serde_json::to_string(&event) {
+                        write_line_stdout(&line);
+                    }
+                }
+            }
+        }
+
+        tokio::task::yield_now().await;
     }
 
     // Stop the session gracefully
@@ -3341,5 +3387,50 @@ mod tests {
             env_vars.iter().any(|(key, value)| key == "FOO" && value == "bar"),
             "expected FOO to be preserved, got env_vars={env_vars:?}"
         );
+    }
+
+    #[test]
+    fn non_interactive_waits_for_turn_complete_not_tool_completion() {
+        let tool_event = CoreSessionEvent::ToolUse {
+            tool_name: "editFile".to_string(),
+            tool_args: serde_json::json!({"path": "src/lib.rs"}),
+            tool_execution_id: "edit-1".to_string(),
+            status: ToolStatus::Completed,
+            ts: chrono::Utc::now(),
+        };
+        assert_eq!(non_interactive_final_status(&tool_event), None);
+
+        let idle_event = CoreSessionEvent::Status {
+            status: TaskState::Paused,
+            ts: chrono::Utc::now(),
+        };
+        assert_eq!(
+            non_interactive_final_status(&idle_event),
+            Some(TaskState::Completed)
+        );
+
+        let failure_event = CoreSessionEvent::Status {
+            status: TaskState::Failed,
+            ts: chrono::Utc::now(),
+        };
+        assert_eq!(
+            non_interactive_final_status(&failure_event),
+            Some(TaskState::Failed)
+        );
+
+        let cancelled_event = CoreSessionEvent::Status {
+            status: TaskState::Cancelled,
+            ts: chrono::Utc::now(),
+        };
+        assert_eq!(
+            non_interactive_final_status(&cancelled_event),
+            Some(TaskState::Cancelled)
+        );
+
+        let running_event = CoreSessionEvent::Status {
+            status: TaskState::Running,
+            ts: chrono::Utc::now(),
+        };
+        assert_eq!(non_interactive_final_status(&running_event), None);
     }
 }

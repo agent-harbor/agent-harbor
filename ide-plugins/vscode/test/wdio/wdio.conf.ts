@@ -411,6 +411,28 @@ function prepareHarnessPaths(mode: 'activation' | 'auto-start'): HarnessPaths {
 
 const harnessPaths = prepareHarnessPaths(modeForSpecs(requestedSpecsFromArgv(process.argv)));
 harnessRoot = harnessPaths.root;
+const originalLoopDriverScript = process.env['AH_LOOP_DRIVER_SCRIPT'];
+
+function resolveLoopDriverScript(): string {
+  const configured = process.env['AH_LOOP_DRIVER_SCRIPT'];
+  if (configured) {
+    fsSync.accessSync(configured, fsSync.constants.R_OK);
+    return configured;
+  }
+
+  const candidate = path.resolve(
+    extensionRoot,
+    '..',
+    '..',
+    'packages',
+    'loop-driver',
+    'dist',
+    'cli.js',
+  );
+  fsSync.accessSync(candidate, fsSync.constants.R_OK);
+  process.env['AH_LOOP_DRIVER_SCRIPT'] = candidate;
+  return candidate;
+}
 
 export const config: Options.Testrunner = {
   runner: 'local',
@@ -462,6 +484,7 @@ export const config: Options.Testrunner = {
     }
 
     if (mode === 'activation') {
+      resolveLoopDriverScript();
       const harness = await startRealDaemon(harnessPaths.root, harnessPaths.webuiPidFilePath);
       harnessChild = harness.child;
       process.env['AH_VSCODE_E2E_DAEMON_PID'] = harness.webuiPid.pid.toString();
@@ -496,5 +519,10 @@ export const config: Options.Testrunner = {
     delete process.env['AH_DAEMON_PID_FILE'];
     delete process.env['AH_DAEMON_CONTROL_SOCK'];
     delete process.env['AH_WEBUI_PID_FILE'];
+    if (originalLoopDriverScript === undefined) {
+      delete process.env['AH_LOOP_DRIVER_SCRIPT'];
+    } else {
+      process.env['AH_LOOP_DRIVER_SCRIPT'] = originalLoopDriverScript;
+    }
   },
 };

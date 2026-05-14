@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M5 VS Code sidebar webview after the verified M4 extension scaffold. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
-  :last_updated: 2026-05-14
-  :current_milestone: M5
-  :executive_summary: M0-M4 are implemented through the VS Code extension scaffold, daemon PID-file discovery, auto-start, and status-bar smoke coverage; richer editor UI milestones still require real-editor/real-daemon E2E evidence and live-retarget remains probe-gated.
+  :next_steps: Start M6 VS Code task-entry flow after the verified M5 read-only sidebar. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
+  :last_updated: 2026-05-15
+  :current_milestone: M6
+  :executive_summary: M0-M5 are implemented through the VS Code extension scaffold, daemon PID-file discovery, auto-start, status-bar smoke coverage, and read-only sidebar webview with real-editor/real-daemon WDIO evidence; richer editor UI milestones still require their own E2E proof and live-retarget remains probe-gated.
   :END:
 
 * Introduction
@@ -407,7 +407,7 @@
 
 ** M5: VS Code sidebar webview + Active Tasks accordion + Activity Timeline (read-only)
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M0 M1 M2 M3 M4
    :END:
 
@@ -423,29 +423,31 @@
       activity timeline streaming the scenario's role-tagged events.
 
 *** Deliverables
-    - [ ] =ide-plugins/vscode/src/webview/= — SolidJS app shell, consuming
+    - [X] =ide-plugins/vscode/src/webview/= — SolidJS app shell, consuming
       =@agent-harbor/webui-shared= for ViewModels and components.
-    - [ ] =src/webview-host.ts= — registers a WebviewView in a dedicated Activity
+    - [X] =src/webview-host.ts= — registers a WebviewView in a dedicated Activity
       Bar container; =retainContextWhenHidden: true=; CSP set with per-load nonce.
-    - [ ] =src/webview/api-bridge.ts= — implements =ApiClient= and =SseManager=
+    - [X] =src/webview/api-bridge.ts= — implements =ApiClient= and =SseManager=
       shared interfaces by proxying through =postMessage= to the extension host.
-    - [ ] Sidebar layout: header (New Task button — disabled), Active Tasks
+    - [X] Sidebar layout: header (New Task button — disabled), Active Tasks
       accordion, focused-task header (title + agent count), activity timeline.
-    - [ ] Theming via VS Code CSS variables.
+    - [X] Theming via VS Code CSS variables.
 
 *** Verification
     - test_name: e2e_vscode_sidebar_renders_single_task
       file: ide-plugins/vscode/test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts
       description: With the single-task scenario loaded, the sidebar task id, selected session id, timeline cards, modified-file list, and running/completed states match daemon REST plus SSE/history within 15 s
-      status: pending
+      status: passed 2026-05-15
+      note: Verified with WDIO against cached VS Code Insiders 1.121.0 and a harness-started real =ah daemon serve=. The spec uses production REST/SSE/history through the extension-host postMessage bridge and asserts task id, selected session id, timeline cards, modified files, status transitions, daemon event counts, and duplicate-card absence.
     - test_name: e2e_vscode_webview_retains_context_when_hidden
       file: ide-plugins/vscode/test/wdio/specs/ui/webview-retention.e2e.ts
       description: Switch away from the sidebar, force additional SSE events while hidden, return, and verify scroll/focused task survive and no SSE events were missed or duplicated
-      status: pending
+      status: passed 2026-05-15
+      note: Verified with WDIO against cached VS Code Insiders 1.121.0 and a harness-started real =ah daemon serve=. The spec hides the WebviewView, waits for additional daemon history while hidden, restores the sidebar, and compares retained focus, scroll, exact daemon event count, modified files, and duplicate-card absence.
     - test_name: vitest_active_tasks_accordion_vm
       file: webui/shared/src/viewmodel/active-tasks-accordion-vm.test.ts
       description: Given a stream of session events, the VM exposes the expected ordered list (blocked > running > queued > completed) and accurate counts
-      status: pending
+      status: passed 2026-05-15
 
 ** M6: VS Code task entry inline panel + new-task flow
    :PROPERTIES:
