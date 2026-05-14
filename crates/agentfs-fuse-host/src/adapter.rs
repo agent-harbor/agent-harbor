@@ -1556,6 +1556,155 @@ impl AgentFsFuse {
         Err(reply) // Passthrough not supported on macOS
     }
 
+    /// Set up passthrough on a freshly-created file and reply with
+    /// `ReplyCreate::created_passthrough` in the same FUSE round-trip
+    /// that answered CREATE.  Without this, every CREATE-then-write
+    /// pattern pays a userspace round-trip on its first write — even
+    /// if a later OPEN of the same file would have set up passthrough,
+    /// the file handle returned by CREATE is what userland writes
+    /// against first.  Mirrors `try_passthrough_open` and reuses the
+    /// same per-inode `Arc<BackingId>` map so concurrent opens never
+    /// see mismatched backings (see the comment on
+    /// `PassthroughHandle::backing` for the kernel-side constraint).
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_passthrough_create(
+        &mut self,
+        ino: u64,
+        user_path: &Path,
+        handle_id: HandleId,
+        options: &OpenOptions,
+        ttl: &Duration,
+        attr: &fuser::FileAttr,
+        generation: u64,
+        reply: ReplyCreate,
+    ) -> Result<(), ReplyCreate> {
+        self.passthrough_metrics.record_attempt();
+        if !self.passthrough_active() {
+            self.passthrough_metrics.record_not_ready();
+            return Err(reply);
+        }
+
+        let requires_data_path = options.read || options.write || options.append;
+        if !requires_data_path {
+            return Err(reply);
+        }
+
+        let Some(path) = self.core.handle_backing_path(handle_id) else {
+            self.passthrough_metrics.record_missing_path();
+            return Err(reply);
+        };
+
+        let mut opts = StdOpenOptions::new();
+        opts.read(true);
+        if options.write || options.append || options.truncate {
+            opts.write(true);
+        }
+        if options.append {
+            opts.append(true);
+        }
+
+        let file = match opts.open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                debug!(
+                    target: "agentfs::fuse",
+                    ino,
+                    fh = handle_id.0,
+                    path = %user_path.display(),
+                    backing = %path.display(),
+                    %err,
+                    reason = "open_failed",
+                    "passthrough backing open failed (create)"
+                );
+                self.passthrough_metrics.record_open_failed();
+                return Err(reply);
+            }
+        };
+
+        let backing_arc: Arc<BackingId> = if let Some(existing) =
+            self.passthrough_inode_backings.get(&ino)
+        {
+            Arc::clone(existing)
+        } else {
+            let backing_id = match reply.open_backing(&file) {
+                Ok(id) => id,
+                Err(err) => {
+                    debug!(
+                        target: "agentfs::fuse",
+                        ino,
+                        fh = handle_id.0,
+                        path = %user_path.display(),
+                        backing = %path.display(),
+                        %err,
+                        reason = "ioctl_failed",
+                        "open_backing ioctl failed (create)"
+                    );
+                    self.passthrough_metrics.record_ioctl_failed();
+                    if matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+                        self.passthrough_ready = false;
+                        warn!(
+                            target: "agentfs::fuse",
+                            "Passthrough disabled after permission error (requires CAP_SYS_ADMIN on /dev/fuse connection)"
+                        );
+                        self.log_passthrough_stats();
+                    }
+                    return Err(reply);
+                }
+            };
+            let arc = Arc::new(backing_id);
+            self.passthrough_inode_backings.insert(ino, Arc::clone(&arc));
+            arc
+        };
+
+        let fh = handle_id.0;
+        let writable = options.write || options.append || options.truncate;
+        self.passthrough_handles.insert(
+            fh,
+            PassthroughHandle {
+                backing: backing_arc,
+                writable,
+            },
+        );
+
+        if let Some(state) = self.passthrough_handles.get(&fh) {
+            debug!(
+                target: "agentfs::fuse",
+                ino,
+                fh,
+                path = %user_path.display(),
+                backing = %path.display(),
+                writable,
+                "passthrough enabled on create"
+            );
+            self.passthrough_metrics.record_success();
+            // Same rationale as try_passthrough_open: don't set FOPEN_DIRECT_IO
+            // alongside FOPEN_PASSTHROUGH — the kernel's passthrough read path
+            // checks IOCB_DIRECT and routes through alignment-required direct IO.
+            reply.created_passthrough(ttl, attr, generation, fh, 0, &state.backing);
+            Ok(())
+        } else {
+            Err(reply)
+        }
+    }
+
+    /// macOS stub for try_passthrough_create - passthrough not supported on macOS
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_passthrough_create(
+        &mut self,
+        _ino: u64,
+        _user_path: &Path,
+        _handle_id: HandleId,
+        _options: &OpenOptions,
+        _ttl: &Duration,
+        _attr: &fuser::FileAttr,
+        _generation: u64,
+        reply: ReplyCreate,
+    ) -> Result<(), ReplyCreate> {
+        Err(reply)
+    }
+
     /// Convert FUSE flags to OpenOptions
     fn fuse_flags_to_options(&self, flags: i32) -> OpenOptions {
         use libc::{O_APPEND, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY};
@@ -3271,6 +3420,22 @@ impl fuser::Filesystem for AgentFsFuse {
                         // and a sibling rustc had previously stat'd the
                         // not-yet-existing path.
                         self.invalidate_entry(parent, name.as_bytes());
+                        // Set up passthrough at CREATE time so the first
+                        // WRITE to the new file bypasses our userspace
+                        // round-trip.  Fall back to the regular CREATE
+                        // reply if passthrough is off, unsupported, or
+                        // the backing path can't be opened.
+                        let user_path = self
+                            .inode_to_path(ino)
+                            .map(|p| self.path_from_bytes(p).to_path_buf())
+                            .unwrap_or_default();
+                        let ttl = self.entry_ttl;
+                        let reply = match self.try_passthrough_create(
+                            ino, &user_path, handle_id, &options, &ttl, &fuse_attr, 0, reply,
+                        ) {
+                            Ok(()) => return,
+                            Err(reply) => reply,
+                        };
                         reply.created(
                             &self.entry_ttl,
                             &fuse_attr,

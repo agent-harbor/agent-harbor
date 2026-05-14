@@ -6100,7 +6100,7 @@ checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 [[package]]
 name = "fuser"
 version = "0.16.0"
-source = "git+https://github.com/blocksense-network/fuser?branch=agent-harbor#53a2d7db5e52a998aff25d94b0955d7ec3bd4adb"
+source = "git+https://github.com/blocksense-network/fuser?branch=agent-harbor#342cb464cb9a66453467207d46593b26fd3bd8e8"
 dependencies = [
  "bitflags 2.11.0",
  "libc",
