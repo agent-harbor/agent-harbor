@@ -1550,7 +1550,7 @@ Implemented M9 session convenience endpoint:
 
 Implemented M10 session branching endpoint:
 
-- `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. Full timeline listing, seeking, bookmarks, recording download, and summarization remain planned for M12.
+- `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
 
   Request:
 
@@ -2264,7 +2264,7 @@ The following table maps "chat operations" onto the existing session endpoints:
 | Send a follow-up message            | [`POST /api/v1/sessions/{id}/prompt`](#send-prompt-to-existing-session)                                         |
 | Stream live messages                | [`GET /api/v1/sessions/{id}/events`](#logs-and-events) (SSE; user/agent/tool events appear in order)            |
 | Browse history                      | [`GET /api/v1/sessions/{id}/events/history`](#paginated-event-history)                                          |
-| Branch the conversation             | `POST /api/v1/sessions/{id}/branch` for snapshot-backed M10 forks; richer timeline controls remain M12          |
+| Branch the conversation             | `POST /api/v1/sessions/{id}/branch` or `POST /api/v1/sessions/{id}/session-branch` for timeline branches        |
 | Attach files / images to a message  | `prompt` content blocks (`{ "type": "image", … }`, `{ "type": "resource", … }`); no separate attachments API    |
 | Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)               |
 | Autocomplete (files, commands, …)   | [`GET /api/v1/repositories/{id}/autocomplete`](#repository-autocomplete) with optional `session_id` query param |
@@ -2273,7 +2273,12 @@ Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface 
 
 #### Session Timeline and Time-Travel
 
-> **Status: Planned except for the M10 minimal branch endpoint.** `POST /api/v1/sessions/{id}/branch` is implemented for snapshot-backed forking from a stable `snapshotId` or minimal `momentId`. No handlers exist in `ah-rest-server` for the broader session time-travel endpoints in this section: `/timeline`, `/fs-snapshots`, `/moments`, `/seek`, `/session-branch`, `/summarize`, `/sessions/{id}/branches`, or `/recording`. The `GET .../workspace/download` and `POST .../workspace/snapshot` endpoints described later in this section are likewise planned. This does not apply to the implemented M8 task-management branch surface at `/api/v1/branches`.
+Status: Implemented in M12 for timeline listing, AgentFS-backed session
+filesystem snapshots, user moments, read-only seek views, session
+branch-from-moment, session branch listing, deterministic summarization, and
+recording download. `POST /api/v1/sessions/{id}/branch` remains supported for
+the M10 snapshot-backed fork contract; M12 clients can use the richer sibling
+`POST /api/v1/sessions/{id}/session-branch`.
 
 Endpoints for session history navigation, branching, and time-travel functionality:
 
@@ -2287,10 +2292,8 @@ Endpoints for session history navigation, branching, and time-travel functionali
     "durationSec": 1234.5,
     "currentTime": 567.8,
     "recording": {
-      "format": "cast",
-      "uri": "s3://bucket/session-recordings/01HVZ6K9T1N8S6M3V3Q3F0X5B7.cast",
-      "width": 120,
-      "height": 30,
+      "format": "ahr-json",
+      "uri": "/api/v1/sessions/01HVZ6K9T1N8S6M3V3Q3F0X5B7/recording",
       "hasInput": true
     },
     "moments": [
@@ -2316,11 +2319,13 @@ Endpoints for session history navigation, branching, and time-travel functionali
         "id": "s1",
         "ts": 12.4,
         "label": "post-clone",
-        "provider": "btrfs",
+        "provider": "agentfs",
         "snapshot": {
           "id": "repo@tt-001",
-          "mount": "/.snapshots/repo@tt-001",
-          "size_bytes": 10485760
+          "contentId": "ah1s:...",
+          "mount": "/workspace",
+          "sizeBytes": 10485760,
+          "createdAt": "2025-01-01T12:00:12Z"
         },
         "branchable": true
       },
@@ -2328,11 +2333,13 @@ Endpoints for session history navigation, branching, and time-travel functionali
         "id": "s2",
         "ts": 45.7,
         "label": "tests-passed",
-        "provider": "btrfs",
+        "provider": "agentfs",
         "snapshot": {
           "id": "repo@tt-002",
-          "mount": "/.snapshots/repo@tt-002",
-          "size_bytes": 10485760
+          "contentId": "ah1s:...",
+          "mount": "/workspace",
+          "sizeBytes": 10485760,
+          "createdAt": "2025-01-01T12:00:45Z"
         },
         "branchable": true
       }
@@ -2358,12 +2365,15 @@ Endpoints for session history navigation, branching, and time-travel functionali
     "id": "s3",
     "ts": 123.45,
     "label": "manual-snapshot",
-    "provider": "btrfs",
+    "provider": "agentfs",
     "snapshot": {
       "id": "repo@tt-003",
-      "mount": "/.snapshots/repo@tt-003",
-      "size_bytes": 10485760
-    }
+      "contentId": "ah1s:...",
+      "mount": "/workspace",
+      "sizeBytes": 10485760,
+      "createdAt": "2025-01-01T12:02:03Z"
+    },
+    "branchable": true
   }
   ```
 
@@ -2386,8 +2396,10 @@ Endpoints for session history navigation, branching, and time-travel functionali
     "id": "m3",
     "ts": 123.45,
     "label": "checkpoint",
-    "kind": "manual",
-    "type": "milestone"
+    "kind": "moment",
+    "type": "milestone",
+    "fsSnapshotId": "s3",
+    "snapshotId": "s3"
   }
   ```
 
@@ -2410,9 +2422,15 @@ Endpoints for session history navigation, branching, and time-travel functionali
   {
     "seekTime": 45.67,
     "fsSnapshotId": "s2",
+    "snapshotId": "s2",
     "mountPath": "/tmp/ah-seek-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
     "playerPaused": true,
-    "workspaceView": "readonly"
+    "workspaceView": "readonly",
+    "snapshot": {
+      "kind": "snapshot",
+      "id": "s2",
+      "contentId": "ah1s:..."
+    }
   }
   ```
 
@@ -2437,11 +2455,16 @@ Endpoints for session history navigation, branching, and time-travel functionali
     "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B8",
     "name": "fix-auth-alternative",
     "parentSessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+    "parentSessionIds": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
     "branchFromTs": 45.67,
     "fsSnapshotId": "s2",
     "injectedMessageId": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B9",
     "workspaceMount": "/tmp/ah-branch-01HVZ6K9T1N8S6M3V3Q3F0X5B8",
-    "status": "provisioning"
+    "status": "queued",
+    "snapshotId": "s2",
+    "branchId": "branch-01HVZ6K9",
+    "baseSnapshot": { "kind": "snapshot", "id": "s2", "contentId": "ah1s:..." },
+    "headSnapshot": { "kind": "snapshot", "id": "s2", "contentId": "ah1s:..." }
   }
   ```
 
@@ -2456,15 +2479,16 @@ Endpoints for session history navigation, branching, and time-travel functionali
         "id": "s1",
         "ts": 12.4,
         "label": "post-clone",
-        "provider": "btrfs",
+        "provider": "agentfs",
         "snapshot": {
           "id": "repo@tt-001",
-          "mount": "/.snapshots/repo@tt-001",
-          "size_bytes": 10485760,
-          "created_at": "2025-01-01T12:00:12Z"
+          "contentId": "ah1s:...",
+          "mount": "/workspace",
+          "sizeBytes": 10485760,
+          "createdAt": "2025-01-01T12:00:12Z"
         },
         "branchable": true,
-        "used_in_branches": ["01HVZ6K9T1N8S6M3V3Q3F0X5B8"]
+        "usedInBranches": ["01HVZ6K9T1N8S6M3V3Q3F0X5B8"]
       }
     ],
     "total": 1
@@ -2481,8 +2505,8 @@ Endpoints for session history navigation, branching, and time-travel functionali
 
   ```json
   {
-    "prompt": "Fix authentication logic using JWT tokens instead of sessions",
-    "maxLength": 30,
+    "prompt": "Fix JWT auth refactor",
+    "maxLength": 32,
     "style": "kebab-case"
   }
   ```
@@ -2491,11 +2515,17 @@ Endpoints for session history navigation, branching, and time-travel functionali
 
   ```json
   {
-    "summary": "jwt-auth-refactor",
+    "summary": "fix-jwt-auth-refactor",
     "confidence": 0.85,
-    "alternatives": ["fix-jwt-auth", "jwt-authentication", "auth-jwt-migration"]
+    "alternatives": ["checkpoint", "tests passed"]
   }
   ```
+
+  Notes:
+  - `style: "kebab-case"` returns a deterministic lowercase slug suitable for
+    branch names.
+  - `style: "title"` returns title-cased text. Other styles return normalized
+    plain text.
 
 - `GET /api/v1/sessions/{id}/branches` → List all session branches (sub-sessions).
 
@@ -2508,11 +2538,12 @@ Endpoints for session history navigation, branching, and time-travel functionali
         "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B8",
         "name": "jwt-auth-refactor",
         "parentSessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-        "branchFromTs": 45.67,
-        "fsSnapshotId": "s2",
-        "injectedMessageId": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B9",
-        "createdAt": "2025-01-01T12:15:00Z",
-        "status": "running"
+        "parentSessionIds": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+        "momentId": "m2",
+        "snapshotId": "s2",
+        "branchId": "branch-01HVZ6K9",
+        "workspaceMount": "/tmp/ah-branch-01HVZ6K9T1N8S6M3V3Q3F0X5B8",
+        "status": "queued"
       }
     ],
     "total": 1
@@ -2523,15 +2554,17 @@ Endpoints for session history navigation, branching, and time-travel functionali
 
   Response `200 OK`:
 
+  Headers include `Content-Type: application/json`, `Content-Disposition:
+attachment; filename="session-{id}-recording.json"`,
+  `X-AH-Recording-Format: ahr-json`, `X-AH-Recording-Event-Count`, and
+  `X-AH-Recording-Moment-Count`.
+
   ```json
   {
-    "format": "cast",
-    "width": 120,
-    "height": 30,
+    "format": "ahr-json",
     "events": [
-      [12.34, "o", "git clone https://github.com/user/repo.git\r\n"],
-      [12.45, "o", "Cloning into 'repo'...\r\n"],
-      [45.67, "o", "Running tests...\r\n"]
+      { "ts": 12.34, "stream": "tool_use", "data": "Tool started: shell" },
+      { "ts": 45.67, "stream": "status", "data": "Status: completed" }
     ],
     "moments": [
       {
@@ -2546,7 +2579,6 @@ Endpoints for session history navigation, branching, and time-travel functionali
   Query parameters:
   - `startTime`: Start time in seconds (default: 0)
   - `endTime`: End time in seconds (default: session duration)
-  - `format`: Response format (`cast`, `ttyrec`) (default: cast)
 
 - `GET /api/v1/sessions/{id}/files/{filePath}/content` → Get full file content for diff viewer.
 
@@ -3438,12 +3470,12 @@ subset; see CLI.md):
   for whole-session diffs or `GET /api/v1/sessions/{id}/diff/{path}` for a
   single file. Computes the diff between the session's starting and ending snapshots.
 - `ah session timeline <SESSION_ID>` → `GET /api/v1/sessions/{id}/timeline`
-  (**planned**, M12).
+  (implemented in M12).
 - `ah session branch <SESSION_ID> <MOMENT>` → `POST /api/v1/sessions/{id}/branch`
   (implemented M10) — forks a new session from a stable moment or snapshot in
   the source.
 - `ah session snapshots <SESSION_ID>` → `GET /api/v1/sessions/{id}/fs-snapshots`
-  (**planned**, M12).
+  (implemented in M12).
 - `ah session run <SESSION_ID> <IDE>` → **local-only**, no REST. Emits
   an `agent-harbor://` deep link the local AH daemon resolves into an IDE launch
   (see [Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)).

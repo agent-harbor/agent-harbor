@@ -105,8 +105,13 @@ import type {
   SemanticSearchStatusResponse,
   SendInvitationRequest,
   Session,
+  CreateSessionFsSnapshotRequest,
+  CreateSessionMomentRequest,
   SessionBranchRequest,
+  SessionBranchFromMomentRequest,
+  SessionBranchFromMomentResponse,
   SessionBranchResponse,
+  SessionBranchesResponse,
   SessionDiffResponse,
   SessionEventHandler,
   SessionFileDiffQuery,
@@ -114,7 +119,18 @@ import type {
   SessionFileDocument,
   SessionFileMetadata,
   SessionFileQuery,
+  ListSessionFsSnapshotsQuery,
+  ListSessionFsSnapshotsResponse,
   SessionPromptResponse,
+  SessionRecordingQuery,
+  SessionRecordingResponse,
+  SessionSeekRequest,
+  SessionSeekResponse,
+  SessionSummarizeRequest,
+  SessionSummarizeResponse,
+  SessionTimelineResponse,
+  SessionFsSnapshot,
+  SessionMoment,
   SessionsListResponse,
   SignInRequest,
   SignInResponse,
@@ -1941,6 +1957,122 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(request),
     });
+  }
+
+  /**
+   * Returns the durable timeline for a session.
+   */
+  async getSessionTimeline(id: string): Promise<SessionTimelineResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/timeline`);
+  }
+
+  /**
+   * Lists filesystem snapshots on a session timeline.
+   */
+  async listSessionFsSnapshots(
+    id: string,
+    query?: ListSessionFsSnapshotsQuery,
+  ): Promise<ListSessionFsSnapshotsResponse> {
+    const params = new URLSearchParams();
+    if (query?.branchable !== undefined) {
+      params.set('branchable', query.branchable ? 'true' : 'false');
+    }
+    if (query?.limit !== undefined) {
+      params.set('limit', query.limit.toString());
+    }
+    const suffix = params.toString();
+    return this.request(
+      `/sessions/${encodeURIComponent(id)}/fs-snapshots${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
+  /**
+   * Creates a filesystem snapshot on a session timeline.
+   */
+  async createSessionFsSnapshot(
+    id: string,
+    request: CreateSessionFsSnapshotRequest,
+  ): Promise<SessionFsSnapshot> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/fs-snapshots`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Creates a named user moment and an associated branchable filesystem snapshot.
+   */
+  async createSessionMoment(
+    id: string,
+    request: CreateSessionMomentRequest,
+  ): Promise<SessionMoment> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/moments`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Resolves a read-only seek surface for a session timeline reference.
+   */
+  async seekSession(id: string, request: SessionSeekRequest): Promise<SessionSeekResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/seek`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Branches a session from a timeline timestamp, moment, or snapshot.
+   */
+  async branchSessionFromMoment(
+    id: string,
+    request: SessionBranchFromMomentRequest,
+  ): Promise<SessionBranchFromMomentResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/session-branch`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Lists child session branches in the session DAG.
+   */
+  async listSessionBranches(id: string): Promise<SessionBranchesResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/branches`);
+  }
+
+  /**
+   * Produces a deterministic lightweight session summary.
+   */
+  async summarizeSession(
+    id: string,
+    request: SessionSummarizeRequest,
+  ): Promise<SessionSummarizeResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/summarize`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Downloads durable session recording data reconstructed from AHR events.
+   */
+  async downloadSessionRecording(
+    id: string,
+    query?: SessionRecordingQuery,
+  ): Promise<SessionRecordingResponse> {
+    const params = new URLSearchParams();
+    if (query?.startTime !== undefined) {
+      params.set('startTime', query.startTime.toString());
+    }
+    if (query?.endTime !== undefined) {
+      params.set('endTime', query.endTime.toString());
+    }
+    const suffix = params.toString();
+    return this.request(
+      `/sessions/${encodeURIComponent(id)}/recording${suffix ? `?${suffix}` : ''}`,
+    );
   }
 
   /**

@@ -12,7 +12,9 @@
 //! for each phase of the loop (implementation, coordinator, reviewer, supervisor).
 
 use crate::ServerResult;
-use crate::agentfs_snapshots::{CreateAgentFsBranch, safe_agentfs_snapshot_relative_path};
+use crate::agentfs_snapshots::{
+    CreateAgentFsBranch, CreateAgentFsSnapshot, safe_agentfs_snapshot_relative_path,
+};
 use crate::ahr_events;
 use crate::conversation_export;
 use crate::error::ServerError;
@@ -21,7 +23,9 @@ use crate::handlers::tasks::validate_workspace_path;
 use crate::models::InternalSession;
 use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
-use ah_local_db::{TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext};
+use ah_local_db::{
+    FsSnapshotRecord, FsSnapshotStore, TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext,
+};
 use ah_rest_api_contract::*;
 use axum::{
     Extension, Json,
@@ -36,9 +40,11 @@ use axum::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{self, json};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use std::{convert::Infallible, pin::Pin};
@@ -68,6 +74,634 @@ fn child_workspace_path(parent_workspace: &str, child_session_id: &str) -> Serve
 
     let base = parent_workspace.parent().map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     Ok(base.join(".ah-session-branches").join(child_session_id))
+}
+
+fn seek_workspace_path(
+    session: &Session,
+    snapshot_id: &str,
+    state: &AppState,
+) -> ServerResult<PathBuf> {
+    let safe_snapshot_id = safe_agentfs_snapshot_relative_path(snapshot_id)?;
+    if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
+        return Ok(recordings_dir.join(&session.id).join("seek").join(safe_snapshot_id));
+    }
+
+    let workspace = PathBuf::from(&session.workspace.mount_path);
+    if !workspace.is_absolute() {
+        return Err(ServerError::BadRequest(format!(
+            "session workspace '{}' is not absolute",
+            workspace.display()
+        )));
+    }
+    let base = workspace.parent().map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    Ok(base.join(".ah-session-seek").join(&session.id).join(safe_snapshot_id))
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineSnapshotMetadata {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    moment_id: Option<String>,
+    #[serde(default)]
+    event_index: Option<usize>,
+    #[serde(default)]
+    event_timestamp: Option<u64>,
+    #[serde(default)]
+    snapshot_id: Option<String>,
+    #[serde(default)]
+    content_id: Option<String>,
+    #[serde(rename = "type", default)]
+    type_: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TimelineData {
+    session: Session,
+    events: Vec<SessionEvent>,
+    snapshots: Vec<SnapshotMetadata>,
+    fs_snapshots: Vec<SessionFsSnapshot>,
+    moments: Vec<SessionMoment>,
+    base_time: DateTime<Utc>,
+    duration_sec: f64,
+}
+
+fn parse_timeline_metadata(record: &FsSnapshotRecord) -> TimelineSnapshotMetadata {
+    record
+        .metadata
+        .as_deref()
+        .and_then(|metadata| serde_json::from_str(metadata).ok())
+        .unwrap_or_default()
+}
+
+fn timeline_metadata_keyed_by_ref(
+    records: &[FsSnapshotRecord],
+) -> HashMap<String, TimelineSnapshotMetadata> {
+    let mut metadata = HashMap::new();
+    for record in records {
+        let parsed = parse_timeline_metadata(record);
+        if let Some(ref_id) = record.ref_.as_deref() {
+            metadata.insert(ref_id.to_string(), parsed.clone());
+        }
+        if let Some(snapshot_id) = parsed.snapshot_id.as_deref() {
+            metadata.insert(snapshot_id.to_string(), parsed.clone());
+        }
+        if let Some(content_id) = parsed.content_id.as_deref() {
+            metadata.insert(content_id.to_string(), parsed);
+        }
+    }
+    metadata
+}
+
+fn datetime_from_millis(timestamp: u64) -> Option<DateTime<Utc>> {
+    DateTime::<Utc>::from_timestamp_millis(timestamp as i64)
+}
+
+fn relative_seconds(base_time: DateTime<Utc>, time: DateTime<Utc>) -> f64 {
+    let millis = (time - base_time).num_milliseconds().max(0);
+    millis as f64 / 1000.0
+}
+
+fn choose_base_time(
+    session: &InternalSession,
+    events: &[SessionEvent],
+    snapshots: &[SnapshotMetadata],
+) -> DateTime<Utc> {
+    let mut candidates = vec![session.created_at];
+    if let Some(started_at) = session.session.started_at {
+        candidates.push(started_at);
+    }
+    if let Some(first_event_time) =
+        events.iter().filter_map(|event| datetime_from_millis(event.timestamp())).min()
+    {
+        candidates.push(first_event_time);
+    }
+    if let Some(first_snapshot_time) = snapshots.iter().map(|snapshot| snapshot.created_at).min() {
+        candidates.push(first_snapshot_time);
+    }
+    candidates.into_iter().min().unwrap_or_else(Utc::now)
+}
+
+fn event_kind(event: &SessionEvent) -> &'static str {
+    match event {
+        SessionEvent::Status(_) => "status",
+        SessionEvent::Log(_) => "log",
+        SessionEvent::Error(_) => "error",
+        SessionEvent::Thought(_) => "thought",
+        SessionEvent::ToolUse(_) => "tool_use",
+        SessionEvent::ToolResult(_) => "tool_result",
+        SessionEvent::FileEdit(_) => "file_edit",
+        SessionEvent::FileRead(_) => "file_read",
+        SessionEvent::Diff(_) => "diff",
+        SessionEvent::UserInput(_) => "user_input",
+        SessionEvent::Plan(_) => "plan",
+        SessionEvent::TurnComplete(_) => "turn_complete",
+        SessionEvent::Workspace(_) => "workspace",
+        SessionEvent::SubAgent(_) => "sub_agent",
+        SessionEvent::Delegation(_) => "delegation",
+        SessionEvent::Orchestration(_) => "orchestration",
+        SessionEvent::LlmRequest(_) => "llm_request",
+        SessionEvent::ContextFiles(_) => "context_files",
+    }
+}
+
+fn event_label(event: &SessionEvent) -> String {
+    match event {
+        SessionEvent::Status(event) => format!("Status: {}", event.status),
+        SessionEvent::Log(event) => {
+            let message = String::from_utf8_lossy(&event.message);
+            let trimmed = message.trim();
+            if trimmed.is_empty() {
+                "Log entry".to_string()
+            } else {
+                trimmed.chars().take(80).collect()
+            }
+        }
+        SessionEvent::Error(event) => {
+            let message = String::from_utf8_lossy(&event.message);
+            format!(
+                "Error: {}",
+                message.trim().chars().take(80).collect::<String>()
+            )
+        }
+        SessionEvent::Thought(_) => "Agent reasoning".to_string(),
+        SessionEvent::ToolUse(event) => {
+            let tool = String::from_utf8_lossy(&event.tool_name);
+            format!("Tool started: {tool}")
+        }
+        SessionEvent::ToolResult(event) => {
+            let tool = String::from_utf8_lossy(&event.tool_name);
+            format!("Tool finished: {tool}")
+        }
+        SessionEvent::FileEdit(event) => {
+            let path = String::from_utf8_lossy(&event.file_path);
+            format!("Edited {path}")
+        }
+        SessionEvent::FileRead(event) => {
+            let path = String::from_utf8_lossy(&event.file_path);
+            format!("Read {path}")
+        }
+        SessionEvent::Diff(_) => "Filesystem diff captured".to_string(),
+        SessionEvent::UserInput(event) => {
+            let input = String::from_utf8_lossy(&event.content);
+            format!(
+                "User input: {}",
+                input.trim().chars().take(64).collect::<String>()
+            )
+        }
+        SessionEvent::Plan(_) => "Plan updated".to_string(),
+        SessionEvent::TurnComplete(event) => {
+            let reason = String::from_utf8_lossy(&event.stop_reason);
+            format!("Turn complete: {reason}")
+        }
+        SessionEvent::Workspace(event) => format!("Workspace {:?}", event.status),
+        SessionEvent::SubAgent(event) => {
+            let sub_agent = String::from_utf8_lossy(&event.sub_agent_id);
+            format!("Sub-agent {sub_agent}")
+        }
+        SessionEvent::Delegation(event) => {
+            let kind = String::from_utf8_lossy(&event.kind);
+            format!("Delegation {kind}")
+        }
+        SessionEvent::Orchestration(event) => {
+            let kind = String::from_utf8_lossy(&event.kind);
+            format!("Orchestration {kind}")
+        }
+        SessionEvent::LlmRequest(event) => {
+            let model = String::from_utf8_lossy(&event.model);
+            format!("LLM request {model}")
+        }
+        SessionEvent::ContextFiles(event) => {
+            let kind = String::from_utf8_lossy(&event.kind);
+            format!("Context files {kind}")
+        }
+    }
+}
+
+fn slugify_label(label: &str) -> String {
+    let mut slug = String::new();
+    let mut previous_dash = false;
+    for ch in label.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            previous_dash = false;
+        } else if !previous_dash && !slug.is_empty() {
+            slug.push('-');
+            previous_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "moment".to_string()
+    } else {
+        slug.chars().take(48).collect()
+    }
+}
+
+fn slugify_summary(label: &str, max_length: usize) -> String {
+    let mut slug = String::new();
+    let mut previous_dash = false;
+    for ch in label.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            previous_dash = false;
+        } else if !previous_dash && !slug.is_empty() {
+            slug.push('-');
+            previous_dash = true;
+        }
+
+        if slug.chars().count() >= max_length {
+            break;
+        }
+    }
+
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "session-summary".to_string()
+    } else {
+        slug
+    }
+}
+
+fn recording_download_filename(session_id: &str) -> String {
+    let safe_session_id = session_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    format!("session-{safe_session_id}-recording.json")
+}
+
+fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<HeaderValue> {
+    HeaderValue::from_str(value.as_ref())
+        .map_err(|err| ServerError::Internal(format!("invalid {name} header value: {err}")))
+}
+
+async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
+    let Ok(mut events) = state.session_store.get_session_events(session_id).await else {
+        return Vec::new();
+    };
+
+    if events.is_empty() {
+        if let Some(ref recordings_dir) = state.config.recordings_dir {
+            let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+            if let Ok(ahr_events) = ahr_events::reconstruct_session_events(&events_path) {
+                events = ahr_events;
+            }
+        }
+    }
+
+    events
+}
+
+async fn session_snapshot_records(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Vec<FsSnapshotRecord>> {
+    let store = FsSnapshotStore::new(state.db.pool(), tenant_ctx);
+    store
+        .list_by_session(session_id)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to load session snapshots: {err}")))
+}
+
+async fn event_anchor_for_session(
+    state: &AppState,
+    session_id: &str,
+) -> (Option<usize>, Option<u64>) {
+    let events = load_session_events(state, session_id).await;
+    events
+        .iter()
+        .enumerate()
+        .next_back()
+        .map(|(idx, event)| (Some(idx), Some(event.timestamp())))
+        .unwrap_or((None, None))
+}
+
+async fn persist_timeline_snapshot_record(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    snapshot: &SnapshotMetadata,
+    metadata: TimelineSnapshotMetadata,
+) -> ServerResult<()> {
+    let store = FsSnapshotStore::new(state.db.pool(), tenant_ctx);
+    let record = FsSnapshotRecord {
+        id: 0,
+        session_id: session_id.to_string(),
+        ts: snapshot.created_at.to_rfc3339(),
+        provider: "agentfs".to_string(),
+        ref_: Some(snapshot.id.clone()),
+        path: Some(snapshot.workspace_path.clone()),
+        parent_id: None,
+        metadata: Some(serde_json::to_string(&metadata).map_err(|err| {
+            ServerError::Internal(format!("failed to serialize snapshot metadata: {err}"))
+        })?),
+    };
+    store.insert(&record).await.map_err(|err| {
+        ServerError::Internal(format!("failed to persist timeline snapshot: {err}"))
+    })?;
+    Ok(())
+}
+
+fn nearest_snapshot_for_event(
+    event_timestamp: u64,
+    snapshots: &[SnapshotMetadata],
+) -> Option<&SnapshotMetadata> {
+    let event_time = datetime_from_millis(event_timestamp)?;
+    snapshots
+        .iter()
+        .filter(|snapshot| snapshot.created_at <= event_time)
+        .max_by(|left, right| left.created_at.cmp(&right.created_at))
+        .or_else(|| snapshots.first())
+}
+
+async fn build_timeline_data(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<TimelineData> {
+    let internal_session = state
+        .session_store
+        .get_session(session_id)
+        .await?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+
+    let mut events = load_session_events(state, session_id).await;
+    events.sort_by_key(SessionEvent::timestamp);
+
+    let mut snapshots = state
+        .agentfs_snapshots
+        .list_snapshots(&ListSnapshotsQuery {
+            workspace_path: None,
+            session_id: Some(session_id.to_string()),
+            branch_id: None,
+        })?
+        .snapshots;
+    snapshots.sort_by(|left, right| {
+        left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id))
+    });
+
+    let records = session_snapshot_records(state, tenant_ctx, session_id).await?;
+    let metadata_by_ref = timeline_metadata_keyed_by_ref(&records);
+    let base_time = choose_base_time(&internal_session, &events, &snapshots);
+
+    let branches = state
+        .session_store
+        .list_sessions(&FilterQuery {
+            status: None,
+            agent: None,
+            project_id: None,
+            tenant_id: None,
+            task_id: None,
+        })
+        .await
+        .unwrap_or_default();
+    let mut branches_by_snapshot: HashMap<String, Vec<String>> = HashMap::new();
+    for branch in branches {
+        if branch
+            .forked_from
+            .as_ref()
+            .is_some_and(|fork| fork.parent_session_id == session_id)
+        {
+            if let Some(fork) = branch.forked_from.as_ref() {
+                branches_by_snapshot
+                    .entry(fork.snapshot.id.clone())
+                    .or_default()
+                    .push(branch.id.clone());
+            }
+        }
+    }
+
+    let mut fs_snapshots = Vec::new();
+    for snapshot in &snapshots {
+        let metadata = metadata_by_ref
+            .get(&snapshot.id)
+            .or_else(|| metadata_by_ref.get(&snapshot.content_id))
+            .cloned()
+            .unwrap_or_default();
+        let label = metadata
+            .label
+            .clone()
+            .or_else(|| snapshot.name.clone())
+            .unwrap_or_else(|| snapshot.id.clone());
+        let moment_id = metadata.moment_id.clone().or_else(|| snapshot.name.clone());
+        fs_snapshots.push(SessionFsSnapshot {
+            id: snapshot.id.clone(),
+            ts: relative_seconds(base_time, snapshot.created_at),
+            label,
+            provider: "agentfs".to_string(),
+            snapshot: SessionFsSnapshotRef {
+                id: snapshot.id.clone(),
+                content_id: snapshot.content_id.clone(),
+                mount: Some(snapshot.workspace_path.clone()),
+                size_bytes: snapshot.size_bytes,
+                created_at: snapshot.created_at,
+            },
+            branchable: true,
+            used_in_branches: branches_by_snapshot.get(&snapshot.id).cloned().unwrap_or_default(),
+            description: metadata.description.clone(),
+            kind: metadata.kind.clone().or_else(|| Some("snapshot".to_string())),
+            moment_id,
+            event_index: metadata.event_index,
+            event_timestamp: metadata.event_timestamp,
+        });
+    }
+
+    let mut moments = Vec::new();
+    let mut moment_ids = HashSet::new();
+    for (idx, event) in events.iter().enumerate() {
+        let timestamp = event.timestamp();
+        let event_time = datetime_from_millis(timestamp).unwrap_or(base_time);
+        let snapshot = nearest_snapshot_for_event(timestamp, &snapshots);
+        let id = format!("event-{idx}");
+        moment_ids.insert(id.clone());
+        moments.push(SessionMoment {
+            id,
+            ts: relative_seconds(base_time, event_time),
+            label: event_label(event),
+            kind: "event".to_string(),
+            type_: event_kind(event).to_string(),
+            description: None,
+            fs_snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
+            snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
+            event_index: Some(idx),
+            event_timestamp: Some(timestamp),
+        });
+    }
+
+    for snapshot in &fs_snapshots {
+        let moment_id = snapshot.moment_id.clone().unwrap_or_else(|| snapshot.id.clone());
+        if !moment_ids.insert(moment_id.clone()) {
+            continue;
+        }
+        let kind = snapshot.kind.clone().unwrap_or_else(|| "snapshot".to_string());
+        moments.push(SessionMoment {
+            id: moment_id,
+            ts: snapshot.ts,
+            label: snapshot.label.clone(),
+            kind: kind.clone(),
+            type_: if kind == "moment" {
+                "user".to_string()
+            } else {
+                "snapshot".to_string()
+            },
+            description: snapshot.description.clone(),
+            fs_snapshot_id: Some(snapshot.id.clone()),
+            snapshot_id: Some(snapshot.id.clone()),
+            event_index: snapshot.event_index,
+            event_timestamp: snapshot.event_timestamp,
+        });
+    }
+
+    moments.sort_by(|left, right| {
+        left.ts
+            .partial_cmp(&right.ts)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    let duration_sec = fs_snapshots
+        .iter()
+        .map(|snapshot| snapshot.ts)
+        .chain(moments.iter().map(|moment| moment.ts))
+        .fold(0.0_f64, f64::max);
+
+    Ok(TimelineData {
+        session: internal_session.session,
+        events,
+        snapshots,
+        fs_snapshots,
+        moments,
+        base_time,
+        duration_sec,
+    })
+}
+
+fn timeline_response(data: &TimelineData) -> SessionTimelineResponse {
+    let has_input = data
+        .events
+        .iter()
+        .any(|event| matches!(event, SessionEvent::UserInput(_) | SessionEvent::Log(_)));
+    SessionTimelineResponse {
+        session_id: data.session.id.clone(),
+        duration_sec: data.duration_sec,
+        current_time: data.duration_sec,
+        recording: Some(SessionTimelineRecording {
+            format: "ahr-json".to_string(),
+            uri: Some(format!("/api/v1/sessions/{}/recording", data.session.id)),
+            width: None,
+            height: None,
+            has_input,
+        }),
+        moments: data.moments.clone(),
+        fs_snapshots: data.fs_snapshots.clone(),
+    }
+}
+
+fn snapshot_ts_from_timeline(data: &TimelineData, snapshot_id: &str) -> f64 {
+    data.fs_snapshots
+        .iter()
+        .find(|entry| entry.id == snapshot_id || entry.snapshot.content_id == snapshot_id)
+        .map(|entry| entry.ts)
+        .unwrap_or(data.duration_sec)
+}
+
+fn find_snapshot_by_id<'a>(
+    snapshots: &'a [SnapshotMetadata],
+    id: &str,
+) -> Option<&'a SnapshotMetadata> {
+    snapshots.iter().find(|snapshot| snapshot.id == id || snapshot.content_id == id)
+}
+
+fn find_snapshot_by_moment<'a>(
+    data: &'a TimelineData,
+    moment_id: &str,
+) -> Option<&'a SnapshotMetadata> {
+    if let Some(moment) = data.moments.iter().find(|moment| moment.id == moment_id) {
+        if let Some(snapshot_id) =
+            moment.fs_snapshot_id.as_deref().or(moment.snapshot_id.as_deref())
+        {
+            if let Some(snapshot) = find_snapshot_by_id(&data.snapshots, snapshot_id) {
+                return Some(snapshot);
+            }
+        }
+    }
+    data.snapshots.iter().find(|snapshot| {
+        snapshot.id == moment_id
+            || snapshot.content_id == moment_id
+            || snapshot.name.as_deref() == Some(moment_id)
+    })
+}
+
+fn find_snapshot_by_ts(data: &TimelineData, ts: f64) -> Option<&SnapshotMetadata> {
+    let target_millis = (ts.max(0.0) * 1000.0).round() as i64;
+    let target_time = data.base_time + chrono::Duration::milliseconds(target_millis);
+    data.snapshots
+        .iter()
+        .filter(|snapshot| snapshot.created_at <= target_time)
+        .max_by(|left, right| left.created_at.cmp(&right.created_at))
+        .or_else(|| data.snapshots.first())
+}
+
+async fn resolve_timeline_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    snapshot_id: Option<&str>,
+    fs_snapshot_id: Option<&str>,
+    moment_id: Option<&str>,
+    ts: Option<f64>,
+) -> ServerResult<(TimelineData, SnapshotMetadata, f64)> {
+    let data = build_timeline_data(state, tenant_ctx, session_id).await?;
+    let snapshot = if let Some(id) = fs_snapshot_id.or(snapshot_id) {
+        find_snapshot_by_id(&data.snapshots, id).cloned()
+    } else if let Some(moment_id) = moment_id {
+        find_snapshot_by_moment(&data, moment_id).cloned()
+    } else if let Some(ts) = ts {
+        find_snapshot_by_ts(&data, ts).cloned()
+    } else {
+        data.snapshots.last().cloned()
+    }
+    .ok_or_else(|| {
+        if data.snapshots.is_empty() {
+            ServerError::NotFound(format!(
+                "no filesystem snapshots exist for session '{}'",
+                session_id
+            ))
+        } else {
+            ServerError::NotFound("timeline reference did not resolve to a snapshot".to_string())
+        }
+    })?;
+
+    if snapshot.session_id.as_deref() != Some(session_id) {
+        return Err(ServerError::BadRequest(format!(
+            "snapshot '{}' does not belong to session '{}'",
+            snapshot.id, session_id
+        )));
+    }
+
+    let seek_ts = if let Some(ts) = ts {
+        ts.max(0.0)
+    } else {
+        snapshot_ts_from_timeline(&data, &snapshot.id)
+    };
+    Ok((data, snapshot, seek_ts))
 }
 
 async fn resolve_branch_snapshot(
@@ -359,28 +993,21 @@ pub async fn get_session(
     }
 }
 
-/// Create a child session from a persisted AgentFS snapshot or minimal moment ID.
-///
-/// `POST /api/v1/sessions/{id}/branch`
-///
-/// M10 deliberately resolves only stable persisted references. The child
-/// workspace is restored from that snapshot before an AgentFS branch is created,
-/// so later parent workspace changes cannot leak into the fork.
-pub async fn branch_session(
-    Extension(tenant_ctx): Extension<TenantContext>,
-    State(state): State<AppState>,
-    Path(parent_session_id): Path<String>,
-    Json(request): Json<SessionBranchRequest>,
-) -> ServerResult<(StatusCode, Json<SessionBranchResponse>)> {
+async fn create_session_branch_from_request(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    parent_session_id: &str,
+    request: SessionBranchRequest,
+) -> ServerResult<SessionBranchResponse> {
     use ah_local_db::models::SessionStore as DbSessionStore;
 
     let parent = state
         .session_store
-        .get_session(&parent_session_id)
+        .get_session(parent_session_id)
         .await?
-        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.clone()))?;
+        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
 
-    let snapshot = resolve_branch_snapshot(&state, &parent_session_id, &request).await?;
+    let snapshot = resolve_branch_snapshot(state, parent_session_id, &request).await?;
     let child_session_id = uuid::Uuid::new_v4().to_string();
     let workspace_path =
         child_workspace_path(&parent.session.workspace.mount_path, &child_session_id)?;
@@ -436,10 +1063,10 @@ pub async fn branch_session(
         status: SessionStatus::Queued,
         started_at: None,
         ended_at: None,
-        parent_session_ids: vec![parent_session_id.clone()],
+        parent_session_ids: vec![parent_session_id.to_string()],
         continues_from: None,
         forked_from: Some(SessionForkPoint {
-            parent_session_id: parent_session_id.clone(),
+            parent_session_id: parent_session_id.to_string(),
             moment_id: request.moment_id.clone(),
             snapshot: snapshot_reference(&snapshot),
             branch_id: Some(branch.id.clone()),
@@ -463,11 +1090,11 @@ pub async fn branch_session(
         observed_timeline: None,
     };
 
-    let db_session_store = DbSessionStore::new(state.db.pool(), &tenant_ctx);
+    let db_session_store = DbSessionStore::new(state.db.pool(), tenant_ctx);
     let parent_record = db_session_store
-        .get(&parent_session_id)
+        .get(parent_session_id)
         .await?
-        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.clone()))?;
+        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
     let labels = if parent.session.task.labels.is_empty() {
         None
     } else {
@@ -498,29 +1125,429 @@ pub async fn branch_session(
         })?;
     state
         .session_store
-        .register_parent_session(&child_session_id, &parent_session_id)
+        .register_parent_session(&child_session_id, parent_session_id)
         .await
         .map_err(|err| {
             ServerError::Internal(format!("failed to register session DAG parent: {err}"))
         })?;
 
+    Ok(SessionBranchResponse {
+        id: child_session_id,
+        name: Some(branch_name),
+        parent_session_id: parent_session_id.to_string(),
+        parent_session_ids: vec![parent_session_id.to_string()],
+        moment_id: request.moment_id,
+        snapshot_id: snapshot.id,
+        branch_id: branch.id,
+        base_snapshot,
+        head_snapshot,
+        workspace_mount,
+        status: SessionStatus::Queued,
+        injected_message_id,
+    })
+}
+
+/// Create a child session from a persisted AgentFS snapshot or minimal moment ID.
+///
+/// `POST /api/v1/sessions/{id}/branch`
+///
+/// The child workspace is restored from that snapshot before an AgentFS branch
+/// is created, so later parent workspace changes cannot leak into the fork.
+pub async fn branch_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(parent_session_id): Path<String>,
+    Json(request): Json<SessionBranchRequest>,
+) -> ServerResult<(StatusCode, Json<SessionBranchResponse>)> {
+    let response =
+        create_session_branch_from_request(&state, &tenant_ctx, &parent_session_id, request)
+            .await?;
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// Return the durable session timeline from persisted events and AgentFS snapshots.
+pub async fn get_session_timeline(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<SessionTimelineResponse>> {
+    let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    Ok(Json(timeline_response(&data)))
+}
+
+/// List filesystem snapshots associated with a session timeline.
+pub async fn list_session_fs_snapshots(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ListSessionFsSnapshotsQuery>,
+) -> ServerResult<Json<ListSessionFsSnapshotsResponse>> {
+    let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    let mut snapshots: Vec<_> = data
+        .fs_snapshots
+        .into_iter()
+        .filter(|snapshot| query.branchable != Some(true) || snapshot.branchable)
+        .collect();
+    let total = snapshots.len();
+    if let Some(limit) = query.limit {
+        snapshots.truncate(limit.min(200));
+    }
+    Ok(Json(ListSessionFsSnapshotsResponse { snapshots, total }))
+}
+
+/// Create a named filesystem snapshot for a session timeline.
+pub async fn create_session_fs_snapshot(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<CreateSessionFsSnapshotRequest>,
+) -> ServerResult<(StatusCode, Json<SessionFsSnapshot>)> {
+    let internal_session = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+    let label = request
+        .label
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or_else(|| format!("Snapshot {}", Utc::now().format("%H:%M:%S")));
+    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+        workspace_path: internal_session.session.workspace.mount_path.clone(),
+        session_id: Some(session_id.clone()),
+        branch_id: internal_session.session.agentfs_branch_id.clone(),
+        name: Some(label.clone()),
+    })?;
+    let (event_index, event_timestamp) = event_anchor_for_session(&state, &session_id).await;
+    persist_timeline_snapshot_record(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        &snapshot,
+        TimelineSnapshotMetadata {
+            kind: Some("snapshot".to_string()),
+            label: Some(label),
+            description: request.description,
+            moment_id: snapshot.name.clone(),
+            event_index,
+            event_timestamp,
+            snapshot_id: Some(snapshot.id.clone()),
+            content_id: Some(snapshot.content_id.clone()),
+            type_: Some("snapshot".to_string()),
+        },
+    )
+    .await?;
+
+    let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    let snapshot_entry = data
+        .fs_snapshots
+        .into_iter()
+        .find(|entry| entry.id == snapshot.id)
+        .ok_or_else(|| {
+            ServerError::Internal(format!(
+                "created snapshot '{}' was not returned by timeline",
+                snapshot.id
+            ))
+        })?;
+    Ok((StatusCode::CREATED, Json(snapshot_entry)))
+}
+
+/// Create a user-named moment and an associated branchable filesystem snapshot.
+pub async fn create_session_moment(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<CreateSessionMomentRequest>,
+) -> ServerResult<(StatusCode, Json<SessionMoment>)> {
+    let internal_session = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+    let label = request
+        .label
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or_else(|| "Moment".to_string());
+    let moment_id = format!(
+        "moment-{}-{}",
+        slugify_label(&label),
+        Utc::now().timestamp_millis()
+    );
+    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+        workspace_path: internal_session.session.workspace.mount_path.clone(),
+        session_id: Some(session_id.clone()),
+        branch_id: internal_session.session.agentfs_branch_id.clone(),
+        name: Some(moment_id.clone()),
+    })?;
+    let (event_index, event_timestamp) = event_anchor_for_session(&state, &session_id).await;
+    persist_timeline_snapshot_record(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        &snapshot,
+        TimelineSnapshotMetadata {
+            kind: Some("moment".to_string()),
+            label: Some(label),
+            description: request.description,
+            moment_id: Some(moment_id.clone()),
+            event_index,
+            event_timestamp,
+            snapshot_id: Some(snapshot.id.clone()),
+            content_id: Some(snapshot.content_id.clone()),
+            type_: request.type_.or_else(|| Some("user".to_string())),
+        },
+    )
+    .await?;
+
+    let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    let moment = data.moments.into_iter().find(|entry| entry.id == moment_id).ok_or_else(|| {
+        ServerError::Internal(format!(
+            "created moment '{}' was not returned by timeline",
+            moment_id
+        ))
+    })?;
+    Ok((StatusCode::CREATED, Json(moment)))
+}
+
+/// Seek to a timeline moment/snapshot through a read-only view response.
+pub async fn seek_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<SessionSeekRequest>,
+) -> ServerResult<Json<SessionSeekResponse>> {
+    let (data, snapshot, seek_time) = resolve_timeline_snapshot(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        request.snapshot_id.as_deref(),
+        request.fs_snapshot_id.as_deref(),
+        request.moment_id.as_deref(),
+        request.ts,
+    )
+    .await?;
+    let mount_path = seek_workspace_path(&data.session, &snapshot.id, &state)?;
+    state.agentfs_snapshots.materialize_snapshot(&snapshot.id, &mount_path)?;
+    Ok(Json(SessionSeekResponse {
+        seek_time,
+        fs_snapshot_id: snapshot.id.clone(),
+        snapshot_id: snapshot.id.clone(),
+        mount_path: mount_path.to_string_lossy().to_string(),
+        player_paused: request.pause_player.unwrap_or(true),
+        workspace_view: "readonly".to_string(),
+        snapshot: snapshot_reference(&snapshot),
+    }))
+}
+
+/// Create a branch from a timeline timestamp, moment, or snapshot.
+pub async fn branch_session_from_moment(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(parent_session_id): Path<String>,
+    Json(request): Json<SessionBranchFromMomentRequest>,
+) -> ServerResult<(StatusCode, Json<SessionBranchFromMomentResponse>)> {
+    let (data, snapshot, branch_from_ts) = resolve_timeline_snapshot(
+        &state,
+        &tenant_ctx,
+        &parent_session_id,
+        request.snapshot_id.as_deref(),
+        request.fs_snapshot_id.as_deref(),
+        request.moment_id.as_deref(),
+        request.from_ts,
+    )
+    .await?;
+    let branch_request = SessionBranchRequest {
+        snapshot_id: Some(snapshot.id.clone()),
+        moment_id: request.moment_id.clone().or_else(|| {
+            data.fs_snapshots
+                .iter()
+                .find(|entry| entry.id == snapshot.id)
+                .and_then(|entry| entry.moment_id.clone())
+        }),
+        name: request.name,
+        injected_message: request.injected_message,
+    };
+    let branch =
+        create_session_branch_from_request(&state, &tenant_ctx, &parent_session_id, branch_request)
+            .await?;
     Ok((
         StatusCode::CREATED,
-        Json(SessionBranchResponse {
-            id: child_session_id,
-            name: Some(branch_name),
-            parent_session_id: parent_session_id.clone(),
-            parent_session_ids: vec![parent_session_id],
-            moment_id: request.moment_id,
-            snapshot_id: snapshot.id,
-            branch_id: branch.id,
-            base_snapshot,
-            head_snapshot,
-            workspace_mount,
-            status: SessionStatus::Queued,
-            injected_message_id,
+        Json(SessionBranchFromMomentResponse {
+            branch,
+            branch_from_ts,
+            fs_snapshot_id: snapshot.id,
         }),
     ))
+}
+
+/// List branches in the session DAG that fork from this session.
+pub async fn list_session_branches(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<SessionBranchesResponse>> {
+    if state.session_store.get_session(&session_id).await?.is_none() {
+        return Err(ServerError::SessionNotFound(session_id));
+    }
+    let sessions = state
+        .session_store
+        .list_sessions(&FilterQuery {
+            status: None,
+            agent: None,
+            project_id: None,
+            tenant_id: None,
+            task_id: None,
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to list sessions: {err}")))?;
+    let mut branches = Vec::new();
+    for session in sessions {
+        let Some(fork) = session.forked_from.as_ref() else {
+            continue;
+        };
+        if fork.parent_session_id != session_id {
+            continue;
+        }
+        branches.push(SessionBranchSummary {
+            id: session.id.clone(),
+            name: None,
+            parent_session_id: fork.parent_session_id.clone(),
+            parent_session_ids: session.parent_session_ids.clone(),
+            moment_id: fork.moment_id.clone(),
+            snapshot_id: fork.snapshot.id.clone(),
+            branch_id: session.agentfs_branch_id.clone().or_else(|| fork.branch_id.clone()),
+            status: session.status.clone(),
+            workspace_mount: session.workspace.mount_path.clone(),
+        });
+    }
+    branches.sort_by(|left, right| left.id.cmp(&right.id));
+    let total = branches.len();
+    Ok(Json(SessionBranchesResponse { branches, total }))
+}
+
+/// Produce a deterministic lightweight summary for a session.
+pub async fn summarize_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<SessionSummarizeRequest>,
+) -> ServerResult<Json<SessionSummarizeResponse>> {
+    let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    let source = request
+        .prompt
+        .filter(|prompt| !prompt.trim().is_empty())
+        .unwrap_or_else(|| data.session.task.prompt.clone());
+    let max_length = request.max_length.unwrap_or(80).clamp(16, 240);
+    let mut summary = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    if summary.chars().count() > max_length {
+        summary = summary.chars().take(max_length).collect::<String>();
+        while summary.ends_with(char::is_whitespace)
+            || matches!(
+                summary.chars().last(),
+                Some('.') | Some(',') | Some(';') | Some(':')
+            )
+        {
+            summary.pop();
+        }
+        summary.push_str("...");
+    }
+    if request.style.as_deref() == Some("kebab-case") {
+        summary = slugify_summary(&summary, max_length);
+    } else if request.style.as_deref() == Some("title") {
+        summary = summary
+            .split_whitespace()
+            .map(|word| {
+                let mut chars = word.chars();
+                chars
+                    .next()
+                    .map(|first| {
+                        first
+                            .to_uppercase()
+                            .chain(chars.flat_map(char::to_lowercase))
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let alternatives =
+        data.moments.iter().rev().take(3).map(|moment| moment.label.clone()).collect();
+    Ok(Json(SessionSummarizeResponse {
+        summary,
+        confidence: if data.events.is_empty() && data.snapshots.is_empty() {
+            0.5
+        } else {
+            0.85
+        },
+        alternatives,
+    }))
+}
+
+/// Download durable session recording data reconstructed from AHR events.
+pub async fn download_session_recording(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<SessionRecordingQuery>,
+) -> ServerResult<Response> {
+    let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    let events = data
+        .events
+        .iter()
+        .map(|event| {
+            let event_ts = datetime_from_millis(event.timestamp()).unwrap_or(data.base_time);
+            SessionRecordingEvent {
+                ts: relative_seconds(data.base_time, event_ts),
+                stream: event_kind(event).to_string(),
+                data: event_label(event),
+            }
+        })
+        .filter(|event| query.start_time.is_none_or(|start| event.ts >= start))
+        .filter(|event| query.end_time.is_none_or(|end| event.ts <= end))
+        .collect::<Vec<_>>();
+    let response = SessionRecordingResponse {
+        format: "ahr-json".to_string(),
+        width: None,
+        height: None,
+        moments: data.moments,
+        events,
+    };
+    let event_count = response.events.len().to_string();
+    let moment_count = response.moments.len().to_string();
+    let body = serde_json::to_vec(&response).map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to encode session recording response: {err}"
+        ))
+    })?;
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        CONTENT_DISPOSITION,
+        named_header_value(
+            "content-disposition",
+            format!(
+                "attachment; filename=\"{}\"",
+                recording_download_filename(&session_id)
+            ),
+        )?,
+    );
+    headers.insert(
+        "x-ah-session-id",
+        named_header_value("x-ah-session-id", &session_id)?,
+    );
+    headers.insert(
+        "x-ah-recording-format",
+        HeaderValue::from_static("ahr-json"),
+    );
+    headers.insert(
+        "x-ah-recording-event-count",
+        named_header_value("x-ah-recording-event-count", event_count)?,
+    );
+    headers.insert(
+        "x-ah-recording-moment-count",
+        named_header_value("x-ah-recording-moment-count", moment_count)?,
+    );
+
+    Ok((StatusCode::OK, headers, Body::from(body)).into_response())
 }
 
 /// Get a snapshot-backed diff for a session.

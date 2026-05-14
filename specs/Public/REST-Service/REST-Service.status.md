@@ -576,36 +576,39 @@ The production server task lifecycle has been fully implemented with comprehensi
 
 ## Milestone 11: Production Server - Timeline and Time-Travel
 
-**Status**: Not Started
+**Status**: Partially Implemented through Complete REST M12
 
 Note: the narrower M10 endpoint `POST /api/v1/sessions/{id}/branch` is
 implemented for snapshot-backed forks from a stable `snapshotId` or minimal
-`momentId`. The `/session-branch` endpoint and full timeline/time-travel
-surface below remain planned.
+`momentId`. Complete REST M12 implements the session timeline/time-travel
+REST surface below for AgentFS-backed manual snapshots, user moments, read-only
+seek views, branch-from-moment, branch listing, deterministic summarization,
+and recording download. Automatic AgentFS snapshot creation at tool boundaries
+remains outside this status milestone's completed surface.
 
 ### Deliverables
 
-- [ ] Implement GET /api/v1/sessions/{id}/timeline
-- [ ] Implement POST /api/v1/sessions/{id}/fs-snapshots
-- [ ] Implement POST /api/v1/sessions/{id}/moments
-- [ ] Implement POST /api/v1/sessions/{id}/seek
-- [ ] Implement POST /api/v1/sessions/{id}/session-branch
-- [ ] Implement GET /api/v1/sessions/{id}/fs-snapshots
+- [x] Implement GET /api/v1/sessions/{id}/timeline
+- [x] Implement POST /api/v1/sessions/{id}/fs-snapshots
+- [x] Implement POST /api/v1/sessions/{id}/moments
+- [x] Implement POST /api/v1/sessions/{id}/seek
+- [x] Implement POST /api/v1/sessions/{id}/session-branch
+- [x] Implement GET /api/v1/sessions/{id}/fs-snapshots
 - [ ] Filesystem snapshot creation at tool boundaries
-- [ ] Recording integration for timeline generation
-- [ ] Snapshot mounting for inspection
-- [ ] Session branching from snapshots
+- [x] Recording integration for timeline generation
+- [x] Snapshot mounting for inspection
+- [x] Session branching from snapshots
 
 ### Verification
 
-- [ ] Timeline includes moments and fs_snapshots
-- [ ] Manual snapshots created on demand
+- [x] Timeline includes moments and fs_snapshots
+- [x] Manual snapshots created on demand
 - [ ] Automatic snapshots created at tool boundaries
-- [ ] Seek operation mounts snapshot read-only
-- [ ] Session branching creates new session from snapshot
-- [ ] Branched sessions start from snapshot state
-- [ ] Recording data includes timing and events
-- [ ] Snapshot metadata includes size and provider details
+- [x] Seek operation exposes a read-only snapshot view without mutating the active session
+- [x] Session branching creates new session from snapshot
+- [x] Branched sessions start from snapshot state
+- [x] Recording data includes timing and events
+- [x] Snapshot metadata includes size and provider details
 
 ### Test Strategy
 

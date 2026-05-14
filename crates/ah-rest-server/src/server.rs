@@ -289,8 +289,41 @@ impl Server {
                 get(handlers::sessions::get_session_diff),
             )
             .route(
+                "/sessions/:id/timeline",
+                get(handlers::sessions::get_session_timeline),
+            )
+            .route(
+                "/sessions/:id/fs-snapshots",
+                get(handlers::sessions::list_session_fs_snapshots),
+            )
+            .route(
+                "/sessions/:id/fs-snapshots",
+                post(handlers::sessions::create_session_fs_snapshot),
+            )
+            .route(
+                "/sessions/:id/moments",
+                post(handlers::sessions::create_session_moment),
+            )
+            .route("/sessions/:id/seek", post(handlers::sessions::seek_session))
+            .route(
                 "/sessions/:id/branch",
                 post(handlers::sessions::branch_session),
+            )
+            .route(
+                "/sessions/:id/session-branch",
+                post(handlers::sessions::branch_session_from_moment),
+            )
+            .route(
+                "/sessions/:id/branches",
+                get(handlers::sessions::list_session_branches),
+            )
+            .route(
+                "/sessions/:id/summarize",
+                post(handlers::sessions::summarize_session),
+            )
+            .route(
+                "/sessions/:id/recording",
+                get(handlers::sessions::download_session_recording),
             )
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route("/sessions/:id", put(handlers::sessions::update_session))

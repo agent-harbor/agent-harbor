@@ -519,25 +519,25 @@ from M9 rather than reparsing a full unified diff in the WebUI.
 
 ** M12: Session timeline and time-travel
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M7 M8
    :END:
 
 *** Deliverables
-- [ ] Add timeline, filesystem snapshots, user moments, seek, session
+- [X] Add timeline, filesystem snapshots, user moments, seek, session
   branches, summarize, and recording download endpoints.
-- [ ] Persist event-to-snapshot references needed by the timeline scrubber.
-- [ ] Wire Task Details timeline scrubber and session-branch-from-moment flow.
-- [ ] Remove planned-status admonitions from API.md only after the endpoints
+- [X] Persist event-to-snapshot references needed by the timeline scrubber.
+- [X] Wire Task Details timeline scrubber and session-branch-from-moment flow.
+- [X] Remove planned-status admonitions from API.md only after the endpoints
   ship.
 
 *** Verification
 - test_name: test_session_timeline_seek_round_trip
   description: Seeking to a prior moment reproduces the expected filesystem state and seeking back restores head state.
-  status: pending
+  status: passed
 - test_name: e2e_complete_rest_m12_time_travel_and_branch
   description: Long task records named moments, restarts the server, scrubs the persisted timeline by REST, verifies read-only seek state, and forks from a selected moment without mutating the running branch.
-  status: pending
+  status: passed
 
 *** Implementation Details
 Timeline data should be derived from durable session events and AgentFS

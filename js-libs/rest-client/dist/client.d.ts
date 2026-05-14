@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionBranchRequest, SessionBranchResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, SessionPromptResponse, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Checks if the code is running in an Electron renderer process.
  *
@@ -911,6 +911,42 @@ export declare class ApiClient {
      * Branches a session from a persisted AgentFS snapshot or minimal moment ID.
      */
     branchSession(id: string, request: SessionBranchRequest): Promise<SessionBranchResponse>;
+    /**
+     * Returns the durable timeline for a session.
+     */
+    getSessionTimeline(id: string): Promise<SessionTimelineResponse>;
+    /**
+     * Lists filesystem snapshots on a session timeline.
+     */
+    listSessionFsSnapshots(id: string, query?: ListSessionFsSnapshotsQuery): Promise<ListSessionFsSnapshotsResponse>;
+    /**
+     * Creates a filesystem snapshot on a session timeline.
+     */
+    createSessionFsSnapshot(id: string, request: CreateSessionFsSnapshotRequest): Promise<SessionFsSnapshot>;
+    /**
+     * Creates a named user moment and an associated branchable filesystem snapshot.
+     */
+    createSessionMoment(id: string, request: CreateSessionMomentRequest): Promise<SessionMoment>;
+    /**
+     * Resolves a read-only seek surface for a session timeline reference.
+     */
+    seekSession(id: string, request: SessionSeekRequest): Promise<SessionSeekResponse>;
+    /**
+     * Branches a session from a timeline timestamp, moment, or snapshot.
+     */
+    branchSessionFromMoment(id: string, request: SessionBranchFromMomentRequest): Promise<SessionBranchFromMomentResponse>;
+    /**
+     * Lists child session branches in the session DAG.
+     */
+    listSessionBranches(id: string): Promise<SessionBranchesResponse>;
+    /**
+     * Produces a deterministic lightweight session summary.
+     */
+    summarizeSession(id: string, request: SessionSummarizeRequest): Promise<SessionSummarizeResponse>;
+    /**
+     * Downloads durable session recording data reconstructed from AHR events.
+     */
+    downloadSessionRecording(id: string, query?: SessionRecordingQuery): Promise<SessionRecordingResponse>;
     /**
      * Reads bytes from a task-management AgentFS branch head snapshot.
      */

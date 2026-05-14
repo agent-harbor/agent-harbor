@@ -65,11 +65,13 @@ import { SemanticSearchPanel } from '../../../components/task-details/SemanticSe
 import { ContextFilesPanel } from '../../../components/task-details/ContextFilesPanel';
 import { SessionBreadcrumbs } from '../../../components/task-details/SessionBreadcrumbs';
 import { ManagerPopupHeader } from '../../../components/task-details/ManagerPopupHeader';
+import { SessionTimelineScrubber } from '../../../components/task-details/SessionTimelineScrubber';
 import { useSessionDetails } from '../../../hooks/useSessionDetails';
 import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../../hooks/useManagerFollowup';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
+import type { SessionTimeline as ScrubberTimeline } from '../../../viewmodel/timeline-vm';
 import type {
   FeedbackResponseItem,
   ConversationExportDownloadFormat,
@@ -81,6 +83,7 @@ import type {
   SessionEvent,
   SnapshotDiffFileStat,
   SnapshotDiffResponse,
+  SessionTimelineResponse,
 } from '../../../lib/api';
 import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
@@ -164,6 +167,12 @@ export default function TaskDetailsPage() {
     position: number;
     momentId: string;
   } | null>(null);
+  const [timelineSeek, setTimelineSeek] = createSignal<{
+    momentId: string;
+    snapshotId: string;
+    mountPath: string;
+  } | null>(null);
+  const [timelineBusyMoment, setTimelineBusyMoment] = createSignal<string | null>(null);
   const [filePreviews, setFilePreviews] = createSignal<Record<string, FilePreviewState>>({});
 
   // Fetch the task's session DAG so session-scoped actions can target the
@@ -240,6 +249,8 @@ export default function TaskDetailsPage() {
       lastFocusedSessionId = sessionId;
       setSelectedBranchId(null);
       setPendingBranchPoint(null);
+      setTimelineSeek(null);
+      setTimelineBusyMoment(null);
     }
   });
 
@@ -255,6 +266,39 @@ export default function TaskDetailsPage() {
   });
 
   const branchOptions = createMemo<AgentFsBranchInfo[]>(() => branchData()?.branches ?? []);
+
+  const [sessionTimelineData, { refetch: refetchSessionTimeline }] = createResource(
+    focusedSessionId,
+    async sessionId => {
+      if (!sessionId) return null;
+      try {
+        return await apiClient.getSessionTimeline(sessionId);
+      } catch {
+        return null;
+      }
+    },
+  );
+
+  const scrubberTimeline = createMemo<ScrubberTimeline | null>(() => {
+    const timeline: SessionTimelineResponse | null | undefined = sessionTimelineData();
+    if (!timeline || timeline.moments.length === 0) return null;
+    const currentMomentId =
+      timelineSeek()?.momentId ?? timeline.moments[timeline.moments.length - 1]?.id ?? '';
+    return {
+      moments: timeline.moments.map(moment => ({
+        id: moment.id,
+        sessionId: timeline.sessionId,
+        label: moment.label,
+        timestamp: new Date(Math.max(0, moment.ts) * 1000).toISOString(),
+        ...((moment.fsSnapshotId ?? moment.snapshotId)
+          ? { snapshotId: moment.fsSnapshotId ?? moment.snapshotId }
+          : {}),
+        isBranchPoint: Boolean(moment.fsSnapshotId ?? moment.snapshotId),
+      })),
+      currentMomentId,
+      totalDuration: timeline.durationSec,
+    };
+  });
 
   // Fetch milestone progress from the REST API
   const [milestoneData] = createResource(taskId, async id => {
@@ -310,13 +354,22 @@ export default function TaskDetailsPage() {
 
   const sessionFileBrowsingTarget = createMemo(() => {
     if (selectedBranchId()) return undefined;
-    return focusedSessionId();
+    const sessionId = focusedSessionId();
+    if (!sessionId) return undefined;
+    return {
+      sessionId,
+      snapshotId: timelineSeek()?.snapshotId,
+    };
   });
 
-  const [sessionFilesData] = createResource(sessionFileBrowsingTarget, async sessionId => {
-    if (!sessionId) return null;
+  const [sessionFilesData] = createResource(sessionFileBrowsingTarget, async target => {
+    if (!target) return null;
     try {
-      return await apiClient.listSessionFiles(sessionId, { page: 1, perPage: 100 });
+      return await apiClient.listSessionFiles(target.sessionId, {
+        page: 1,
+        perPage: 100,
+        ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
+      });
     } catch {
       return null;
     }
@@ -453,7 +506,8 @@ export default function TaskDetailsPage() {
     const sessionId = focusedSessionId();
     if (!sessionId) return undefined;
     const paths = (diffModifiedFiles() ?? []).filter(matchesFileFilters).map(file => file.path);
-    return paths.length > 0 ? { sessionId, paths } : undefined;
+    const snapshotId = timelineSeek()?.snapshotId;
+    return paths.length > 0 ? { sessionId, paths, snapshotId } : undefined;
   });
 
   const [sessionFileDiffs, setSessionFileDiffs] = createSignal<Record<string, string>>({});
@@ -472,7 +526,11 @@ export default function TaskDetailsPage() {
     void Promise.all(
       source.paths.map(async path => {
         try {
-          const response = await apiClient.diffSessionFile(source.sessionId, path);
+          const response = await apiClient.diffSessionFile(
+            source.sessionId,
+            path,
+            source.snapshotId ? { snapshotId: source.snapshotId } : undefined,
+          );
           return [path, response.diff] as const;
         } catch {
           return [path, ''] as const;
@@ -531,7 +589,7 @@ export default function TaskDetailsPage() {
     try {
       const branchPoint = pendingBranchPoint();
       if (branchPoint) {
-        const response = await apiClient.branchSession(sessionId, {
+        const response = await apiClient.branchSessionFromMoment(sessionId, {
           momentId: branchPoint.momentId,
           name: `branch-${branchPoint.position}`,
           injectedMessage: text,
@@ -540,6 +598,7 @@ export default function TaskDetailsPage() {
         setSelectedBranchId(response.branchId);
         setPendingBranchPoint(null);
         refetchTaskSessions();
+        refetchSessionTimeline();
         setPromptSubmissionState('confirmed');
         window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
         return;
@@ -556,6 +615,40 @@ export default function TaskDetailsPage() {
 
   const handleTimelineBranch = (position: number, momentId?: string) => {
     if (!momentId) return;
+    setPendingBranchPoint({ position, momentId });
+    setSelectedBranchId(null);
+  };
+
+  const handleScrubberMomentClick = async (momentId: string) => {
+    const sessionId = focusedSessionId();
+    if (!sessionId || timelineBusyMoment()) return;
+    setTimelineBusyMoment(momentId);
+    try {
+      const response = await apiClient.seekSession(sessionId, {
+        momentId,
+        pausePlayer: true,
+        mountReadonly: true,
+      });
+      setTimelineSeek({
+        momentId,
+        snapshotId: response.snapshotId,
+        mountPath: response.mountPath,
+      });
+      setSelectedBranchId(null);
+      setFilePreviews({});
+    } catch (error) {
+      console.error('Failed to seek session timeline:', error);
+    } finally {
+      setTimelineBusyMoment(null);
+    }
+  };
+
+  const handleScrubberBranch = (momentId: string) => {
+    const timeline = scrubberTimeline();
+    const position = Math.max(
+      1,
+      (timeline?.moments.findIndex(moment => moment.id === momentId) ?? 0) + 1,
+    );
     setPendingBranchPoint({ position, momentId });
     setSelectedBranchId(null);
   };
@@ -589,9 +682,15 @@ export default function TaskDetailsPage() {
 
     updateFilePreview(file.path, { loading: true });
     try {
-      const metadata = await apiClient.getSessionFileMetadata(sessionId, file.path);
+      const snapshotId = timelineSeek()?.snapshotId;
+      const metadata = await apiClient.getSessionFileMetadata(
+        sessionId,
+        file.path,
+        snapshotId ? { snapshotId } : undefined,
+      );
       const document = await apiClient.readSessionFile(sessionId, file.path, {
         range: 'bytes=0-4095',
+        ...(snapshotId ? { snapshotId } : {}),
       });
       const contentType = document.contentType ?? metadata.contentType;
       const binary = metadata.binary || !contentType?.startsWith('text/');
@@ -1122,6 +1221,29 @@ export default function TaskDetailsPage() {
                 </h3>
                 <MilestoneDetailView data={milestoneData() ?? null} />
               </div>
+            </Show>
+            <Show when={scrubberTimeline()}>
+              {timeline => (
+                <div class="border-b border-bdr px-3 py-3">
+                  <SessionTimelineScrubber
+                    timeline={timeline()}
+                    onMomentClick={momentId => void handleScrubberMomentClick(momentId)}
+                    onCreateBranch={handleScrubberBranch}
+                    disabled={timelineBusyMoment() !== null || sessionTimelineData.loading}
+                  />
+                  <Show when={timelineSeek()}>
+                    {seek => (
+                      <div
+                        class="mt-2 truncate text-[11px] text-muted"
+                        data-testid="timeline-seek-readonly"
+                        title={seek().mountPath}
+                      >
+                        Read-only snapshot {seek().snapshotId}
+                      </div>
+                    )}
+                  </Show>
+                </div>
+              )}
             </Show>
             <ActivityTimeline
               sessionId={focusedSessionId() ?? ''}

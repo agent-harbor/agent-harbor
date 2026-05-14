@@ -1570,6 +1570,91 @@ export class ApiClient {
         });
     }
     /**
+     * Returns the durable timeline for a session.
+     */
+    async getSessionTimeline(id) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/timeline`);
+    }
+    /**
+     * Lists filesystem snapshots on a session timeline.
+     */
+    async listSessionFsSnapshots(id, query) {
+        const params = new URLSearchParams();
+        if (query?.branchable !== undefined) {
+            params.set('branchable', query.branchable ? 'true' : 'false');
+        }
+        if (query?.limit !== undefined) {
+            params.set('limit', query.limit.toString());
+        }
+        const suffix = params.toString();
+        return this.request(`/sessions/${encodeURIComponent(id)}/fs-snapshots${suffix ? `?${suffix}` : ''}`);
+    }
+    /**
+     * Creates a filesystem snapshot on a session timeline.
+     */
+    async createSessionFsSnapshot(id, request) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/fs-snapshots`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Creates a named user moment and an associated branchable filesystem snapshot.
+     */
+    async createSessionMoment(id, request) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/moments`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Resolves a read-only seek surface for a session timeline reference.
+     */
+    async seekSession(id, request) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/seek`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Branches a session from a timeline timestamp, moment, or snapshot.
+     */
+    async branchSessionFromMoment(id, request) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/session-branch`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Lists child session branches in the session DAG.
+     */
+    async listSessionBranches(id) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/branches`);
+    }
+    /**
+     * Produces a deterministic lightweight session summary.
+     */
+    async summarizeSession(id, request) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/summarize`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Downloads durable session recording data reconstructed from AHR events.
+     */
+    async downloadSessionRecording(id, query) {
+        const params = new URLSearchParams();
+        if (query?.startTime !== undefined) {
+            params.set('startTime', query.startTime.toString());
+        }
+        if (query?.endTime !== undefined) {
+            params.set('endTime', query.endTime.toString());
+        }
+        const suffix = params.toString();
+        return this.request(`/sessions/${encodeURIComponent(id)}/recording${suffix ? `?${suffix}` : ''}`);
+    }
+    /**
      * Reads bytes from a task-management AgentFS branch head snapshot.
      */
     async readAgentFsBranchFile(id, path, range) {

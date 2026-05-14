@@ -94,8 +94,26 @@ endpoints:
     scenarios: [complete-rest-m11-binary-file-preview]
   - endpoint: GET /api/v1/sessions/{id}/diff
     scenarios: [complete-rest-m9-task-details-snapshot-diff]
+  - endpoint: GET /api/v1/sessions/{id}/timeline
+    scenarios: [complete-rest-m12-time-travel-and-branch]
+  - endpoint: GET /api/v1/sessions/{id}/fs-snapshots
+    scenarios: [complete-rest-m12-time-travel-and-branch]
+  - endpoint: POST /api/v1/sessions/{id}/fs-snapshots
+    scenarios: [complete-rest-m12-time-travel-and-branch]
+  - endpoint: POST /api/v1/sessions/{id}/moments
+    scenarios: [complete-rest-m12-time-travel-and-branch]
+  - endpoint: POST /api/v1/sessions/{id}/seek
+    scenarios: [complete-rest-m12-time-travel-and-branch]
   - endpoint: POST /api/v1/sessions/{id}/branch
     scenarios: [complete-rest-m10-session-forking]
+  - endpoint: POST /api/v1/sessions/{id}/session-branch
+    scenarios: [complete-rest-m12-time-travel-and-branch]
+  - endpoint: GET /api/v1/sessions/{id}/branches
+    scenarios: [complete-rest-m12-time-travel-and-branch]
+  - endpoint: POST /api/v1/sessions/{id}/summarize
+    scenarios: [complete-rest-m12-time-travel-and-branch]
+  - endpoint: GET /api/v1/sessions/{id}/recording
+    scenarios: [complete-rest-m12-time-travel-and-branch]
   - endpoint: PUT /api/v1/sessions/{id}
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: DELETE /api/v1/sessions/{id}

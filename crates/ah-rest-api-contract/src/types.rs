@@ -4169,8 +4169,9 @@ pub struct CreateAgentFsBranchRequest {
 
 /// Request body for `POST /api/v1/sessions/{id}/branch`.
 ///
-/// M10 intentionally accepts only stable persisted fork references. Full
-/// timeline listing, seeking, bookmarks, and recording downloads are M12.
+/// Accepts stable persisted fork references. M12 adds the sibling
+/// `/session-branch` endpoint with timestamp and moment resolution while this
+/// M10 route remains supported for existing clients.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -4227,6 +4228,336 @@ pub struct SessionBranchResponse {
     /// Message ID for the optional injected prompt when one was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injected_message_id: Option<String>,
+}
+
+// =============================================================================
+// Session Timeline and Time-Travel API Types
+// =============================================================================
+
+/// Recording descriptor embedded in `GET /api/v1/sessions/{id}/timeline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTimelineRecording {
+    /// Recording format available from `/recording`.
+    pub format: String,
+    /// Relative URI for downloading replay data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// Optional video width when a cast recording is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    /// Optional video height when a cast recording is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u16>,
+    /// True when user input or prompt events are present in the durable stream.
+    #[serde(default)]
+    pub has_input: bool,
+}
+
+/// Snapshot reference shown on a session timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFsSnapshotRef {
+    /// Local AgentFS snapshot ID.
+    pub id: String,
+    /// Content-addressed `ah1s:` identifier.
+    pub content_id: String,
+    /// Optional materialized/mount path associated with this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<String>,
+    /// Total bytes hashed for file and symlink payloads.
+    pub size_bytes: u64,
+    /// Snapshot creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Filesystem snapshot entry shown on a session timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFsSnapshot {
+    /// Stable external snapshot ID. This is the AgentFS snapshot ID.
+    pub id: String,
+    /// Relative timeline timestamp in seconds.
+    pub ts: f64,
+    /// Human-readable label.
+    pub label: String,
+    /// Snapshot provider, currently `agentfs`.
+    pub provider: String,
+    /// Snapshot reference and content metadata.
+    pub snapshot: SessionFsSnapshotRef,
+    /// Whether the snapshot can be used as a branch point.
+    pub branchable: bool,
+    /// Session branch IDs that used this snapshot as a fork point.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_in_branches: Vec<String>,
+    /// Optional description supplied when the snapshot/moment was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Timeline entry kind such as `snapshot`, `moment`, or `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// User moment associated with this snapshot, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_id: Option<String>,
+    /// Durable session event index associated with this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_index: Option<usize>,
+    /// Durable session event timestamp associated with this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_timestamp: Option<u64>,
+}
+
+/// User-visible moment on a session timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMoment {
+    /// Stable moment ID.
+    pub id: String,
+    /// Relative timeline timestamp in seconds.
+    pub ts: f64,
+    /// Human-readable label.
+    pub label: String,
+    /// Moment kind, e.g. `event`, `user`, `snapshot`.
+    pub kind: String,
+    /// Client-friendly moment type label.
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// Optional description supplied by the user or inferred from an event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Associated AgentFS snapshot ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_snapshot_id: Option<String>,
+    /// Alias for `fsSnapshotId` used by existing UI code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    /// Durable event index for event-derived moments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_index: Option<usize>,
+    /// Durable event timestamp for event-derived moments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_timestamp: Option<u64>,
+}
+
+/// Response for `GET /api/v1/sessions/{id}/timeline`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTimelineResponse {
+    pub session_id: String,
+    pub duration_sec: f64,
+    pub current_time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<SessionTimelineRecording>,
+    #[serde(default)]
+    pub moments: Vec<SessionMoment>,
+    #[serde(default)]
+    pub fs_snapshots: Vec<SessionFsSnapshot>,
+}
+
+/// Request body for `POST /api/v1/sessions/{id}/fs-snapshots`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionFsSnapshotRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Query parameters for `GET /api/v1/sessions/{id}/fs-snapshots`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionFsSnapshotsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branchable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Response for `GET /api/v1/sessions/{id}/fs-snapshots`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionFsSnapshotsResponse {
+    #[serde(default)]
+    pub snapshots: Vec<SessionFsSnapshot>,
+    pub total: usize,
+}
+
+/// Request body for `POST /api/v1/sessions/{id}/moments`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionMomentRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub type_: Option<String>,
+}
+
+/// Request body for read-only session timeline seeking.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSeekRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_readonly: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_player: Option<bool>,
+}
+
+/// Response for `POST /api/v1/sessions/{id}/seek`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSeekResponse {
+    pub seek_time: f64,
+    pub fs_snapshot_id: String,
+    pub snapshot_id: String,
+    pub mount_path: String,
+    pub player_paused: bool,
+    pub workspace_view: String,
+    pub snapshot: SnapshotReference,
+}
+
+/// Request body for `POST /api/v1/sessions/{id}/session-branch`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchFromMomentRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_ts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injected_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_summarize: Option<bool>,
+}
+
+/// Response for `POST /api/v1/sessions/{id}/session-branch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchFromMomentResponse {
+    #[serde(flatten)]
+    pub branch: SessionBranchResponse,
+    pub branch_from_ts: f64,
+    pub fs_snapshot_id: String,
+}
+
+/// Session DAG branch summary for `GET /api/v1/sessions/{id}/branches`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub parent_session_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_session_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_id: Option<String>,
+    pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    pub status: SessionStatus,
+    pub workspace_mount: String,
+}
+
+/// Response for `GET /api/v1/sessions/{id}/branches`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchesResponse {
+    #[serde(default)]
+    pub branches: Vec<SessionBranchSummary>,
+    pub total: usize,
+}
+
+/// Request body for `POST /api/v1/sessions/{id}/summarize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummarizeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+}
+
+/// Response for `POST /api/v1/sessions/{id}/summarize`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummarizeResponse {
+    pub summary: String,
+    pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
+}
+
+/// Query parameters for `GET /api/v1/sessions/{id}/recording`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecordingQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<f64>,
+}
+
+/// One event in the session recording download response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecordingEvent {
+    pub ts: f64,
+    pub stream: String,
+    pub data: String,
+}
+
+/// Response for `GET /api/v1/sessions/{id}/recording`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecordingResponse {
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u16>,
+    #[serde(default)]
+    pub events: Vec<SessionRecordingEvent>,
+    #[serde(default)]
+    pub moments: Vec<SessionMoment>,
 }
 
 /// AgentFS branch reference used in branch-derived responses.

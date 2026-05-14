@@ -328,6 +328,107 @@ impl RestClient {
         self.post(&url, request).await
     }
 
+    /// Return the durable session timeline for time-travel UI surfaces.
+    pub async fn get_session_timeline(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<SessionTimelineResponse> {
+        let url = format!("/api/v1/sessions/{}/timeline", session_id);
+        self.get(&url).await
+    }
+
+    /// List branchable filesystem snapshots associated with a session timeline.
+    pub async fn list_session_fs_snapshots(
+        &self,
+        session_id: &str,
+        query: Option<&ListSessionFsSnapshotsQuery>,
+    ) -> RestClientResult<ListSessionFsSnapshotsResponse> {
+        let mut url =
+            self.base_url.join(&format!("/api/v1/sessions/{}/fs-snapshots", session_id))?;
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
+    /// Create a named filesystem snapshot for a session timeline.
+    pub async fn create_session_fs_snapshot(
+        &self,
+        session_id: &str,
+        request: &CreateSessionFsSnapshotRequest,
+    ) -> RestClientResult<SessionFsSnapshot> {
+        let url = format!("/api/v1/sessions/{}/fs-snapshots", session_id);
+        self.post(&url, request).await
+    }
+
+    /// Create a user moment and its associated branchable filesystem snapshot.
+    pub async fn create_session_moment(
+        &self,
+        session_id: &str,
+        request: &CreateSessionMomentRequest,
+    ) -> RestClientResult<SessionMoment> {
+        let url = format!("/api/v1/sessions/{}/moments", session_id);
+        self.post(&url, request).await
+    }
+
+    /// Resolve a read-only seek view for a session timeline reference.
+    pub async fn seek_session(
+        &self,
+        session_id: &str,
+        request: &SessionSeekRequest,
+    ) -> RestClientResult<SessionSeekResponse> {
+        let url = format!("/api/v1/sessions/{}/seek", session_id);
+        self.post(&url, request).await
+    }
+
+    /// Branch a session from a timeline moment, timestamp, or snapshot.
+    pub async fn branch_session_from_moment(
+        &self,
+        session_id: &str,
+        request: &SessionBranchFromMomentRequest,
+    ) -> RestClientResult<SessionBranchFromMomentResponse> {
+        let url = format!("/api/v1/sessions/{}/session-branch", session_id);
+        self.post(&url, request).await
+    }
+
+    /// List child branches in the session DAG.
+    pub async fn list_session_branches(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<SessionBranchesResponse> {
+        let url = format!("/api/v1/sessions/{}/branches", session_id);
+        self.get(&url).await
+    }
+
+    /// Produce a deterministic lightweight summary for a session.
+    pub async fn summarize_session(
+        &self,
+        session_id: &str,
+        request: &SessionSummarizeRequest,
+    ) -> RestClientResult<SessionSummarizeResponse> {
+        let url = format!("/api/v1/sessions/{}/summarize", session_id);
+        self.post(&url, request).await
+    }
+
+    /// Download durable session recording data reconstructed from AHR events.
+    pub async fn download_session_recording(
+        &self,
+        session_id: &str,
+        query: Option<&SessionRecordingQuery>,
+    ) -> RestClientResult<SessionRecordingResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/recording", session_id))?;
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
     /// Read bytes from the selected AgentFS branch head snapshot.
     pub async fn read_agentfs_branch_file(
         &self,

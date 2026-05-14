@@ -3479,6 +3479,162 @@ export interface SessionBranchResponse {
   injectedMessageId?: string;
 }
 
+export interface SessionTimelineRecording {
+  format: string;
+  uri?: string;
+  width?: number;
+  height?: number;
+  hasInput: boolean;
+}
+
+export interface SessionFsSnapshotRef {
+  id: string;
+  contentId: string;
+  mount?: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface SessionFsSnapshot {
+  id: string;
+  ts: number;
+  label: string;
+  provider: string;
+  snapshot: SessionFsSnapshotRef;
+  branchable: boolean;
+  usedInBranches: string[];
+  description?: string;
+  kind?: string;
+  momentId?: string;
+  eventIndex?: number;
+  eventTimestamp?: number;
+}
+
+export interface SessionMoment {
+  id: string;
+  ts: number;
+  label: string;
+  kind: string;
+  type: string;
+  description?: string;
+  fsSnapshotId?: string;
+  snapshotId?: string;
+  eventIndex?: number;
+  eventTimestamp?: number;
+}
+
+export interface SessionTimelineResponse {
+  sessionId: string;
+  durationSec: number;
+  currentTime: number;
+  recording?: SessionTimelineRecording;
+  moments: SessionMoment[];
+  fsSnapshots: SessionFsSnapshot[];
+}
+
+export interface CreateSessionFsSnapshotRequest {
+  label?: string;
+  description?: string;
+}
+
+export interface ListSessionFsSnapshotsQuery {
+  branchable?: boolean;
+  limit?: number;
+}
+
+export interface ListSessionFsSnapshotsResponse {
+  snapshots: SessionFsSnapshot[];
+  total: number;
+}
+
+export interface CreateSessionMomentRequest {
+  label?: string;
+  description?: string;
+  type?: string;
+}
+
+export interface SessionSeekRequest {
+  ts?: number;
+  fsSnapshotId?: string;
+  snapshotId?: string;
+  momentId?: string;
+  mountReadonly?: boolean;
+  pausePlayer?: boolean;
+}
+
+export interface SessionSeekResponse {
+  seekTime: number;
+  fsSnapshotId: string;
+  snapshotId: string;
+  mountPath: string;
+  playerPaused: boolean;
+  workspaceView: string;
+  snapshot: SnapshotReference;
+}
+
+export interface SessionBranchFromMomentRequest {
+  fromTs?: number;
+  fsSnapshotId?: string;
+  snapshotId?: string;
+  momentId?: string;
+  name?: string;
+  injectedMessage?: string;
+  autoSummarize?: boolean;
+}
+
+export interface SessionBranchFromMomentResponse extends SessionBranchResponse {
+  branchFromTs?: number;
+  fsSnapshotId?: string;
+}
+
+export interface SessionBranchSummary {
+  id: string;
+  name?: string;
+  parentSessionId: string;
+  parentSessionIds: string[];
+  momentId?: string;
+  snapshotId: string;
+  branchId?: string;
+  status: SessionStatus;
+  workspaceMount: string;
+}
+
+export interface SessionBranchesResponse {
+  branches: SessionBranchSummary[];
+  total: number;
+}
+
+export interface SessionSummarizeRequest {
+  prompt?: string;
+  maxLength?: number;
+  style?: string;
+}
+
+export interface SessionSummarizeResponse {
+  summary: string;
+  confidence: number;
+  alternatives: string[];
+}
+
+export interface SessionRecordingQuery {
+  startTime?: number;
+  endTime?: number;
+}
+
+export interface SessionRecordingEvent {
+  ts: number;
+  stream: string;
+  data: string;
+}
+
+export interface SessionRecordingResponse {
+  format: string;
+  width?: number;
+  height?: number;
+  events: SessionRecordingEvent[];
+  moments: SessionMoment[];
+}
+
 export interface AgentFsBranchReference {
   kind: 'branch';
   id: string;

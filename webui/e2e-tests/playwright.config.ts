@@ -172,6 +172,7 @@ export default defineConfig({
         '**/complete-rest-m9-task-details-snapshot-diff.spec.ts',
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
+        '**/complete-rest-m12-time-travel-and-branch.spec.ts',
         '**/spec-suggestions.spec.ts',
       ],
     },
