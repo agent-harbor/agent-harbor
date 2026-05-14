@@ -323,8 +323,11 @@ pub struct FsCore {
     pub(crate) snapshots: Mutex<HashMap<SnapshotId, Snapshot>>,
     pub(crate) branches: Mutex<HashMap<BranchId, Branch>>,
     handles: Mutex<HashMap<HandleId, Handle>>,
-    next_node_id: Mutex<u64>,
-    next_handle_id: Mutex<u64>,
+    // Monotonic counters; never contended for read+modify because every
+    // path that bumps them already holds an unrelated mutable lock, so
+    // a relaxed atomic suffices and we drop the per-call mutex acquisition.
+    next_node_id: std::sync::atomic::AtomicU64,
+    next_handle_id: std::sync::atomic::AtomicU64,
     #[cfg(feature = "events")]
     next_subscription_id: Mutex<u64>,
     pub(crate) process_branches: Mutex<HashMap<u32, BranchId>>, // Process ID -> Branch ID mapping
@@ -394,8 +397,8 @@ impl FsCore {
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(3),
-            next_handle_id: Mutex::new(1),
+            next_node_id: std::sync::atomic::AtomicU64::new(3),
+            next_handle_id: std::sync::atomic::AtomicU64::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()), // No processes initially bound
@@ -477,8 +480,8 @@ impl FsCore {
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(3),
-            next_handle_id: Mutex::new(1),
+            next_node_id: std::sync::atomic::AtomicU64::new(3),
+            next_handle_id: std::sync::atomic::AtomicU64::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()),
@@ -616,17 +619,11 @@ impl FsCore {
     }
 
     fn allocate_node_id(&self) -> NodeId {
-        let mut next_id = self.next_node_id.lock().unwrap();
-        let id = NodeId(*next_id);
-        *next_id += 1;
-        id
+        NodeId(self.next_node_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
     fn allocate_handle_id(&self) -> HandleId {
-        let mut next_id = self.next_handle_id.lock().unwrap();
-        let id = HandleId::new(*next_id);
-        *next_id += 1;
-        id
+        HandleId::new(self.next_handle_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
     fn current_timestamp() -> i64 {
@@ -929,6 +926,16 @@ impl FsCore {
     /// calls will find it. If it doesn't exist in either layer, returns Ok(())
     /// and lets the caller's own resolve produce the appropriate error.
     fn ensure_overlay_copy_up(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // When the branch has no overlay configured, there's no lower layer to
+        // copy up from — every following step (resolve_path,
+        // should_fallback_to_lower) is a no-op that still pays a path walk and
+        // lock acquisition.  Skipping the body here saves that work for every
+        // modifying op in the HostFs configuration (the common bench case),
+        // where this is called from create / mkdir / unlink / rmdir / rename /
+        // setattr / setxattr / removexattr / link.
+        if !self.is_overlay_enabled() {
+            return Ok(());
+        }
         // Already materialised in the VFS — nothing to do.
         match self.resolve_path(pid, path) {
             Ok(_) => return Ok(()),
@@ -1370,27 +1377,35 @@ impl FsCore {
         let Some(user) = self.user_for_process(pid) else {
             return Err(FsError::AccessDenied);
         };
-        let branch_id = self.branch_for_process(pid);
-        let groups_hash = Self::groups_identity_hash(&user.groups);
         let nodes = self.nodes.lock().unwrap();
         let dir_node = nodes.get(&dir_id).ok_or(FsError::NotFound)?;
-        let mode_str = format!("{:#o}", dir_node.mode);
-        debug!(
-            target: "agentfs::permissions",
-            event = "ensure_search_permission",
-            pid = pid.as_u32(),
-            branch = %branch_id,
-            dir_id = dir_id.0,
-            mode = %mode_str,
-            dir_uid = dir_node.uid,
-            dir_gid = dir_node.gid,
-            node_ctime = dir_node.times.ctime,
-            node_ctime_nsec = dir_node.times.ctime_nsec,
-            user_uid = user.uid,
-            user_gid = user.gid,
-            user_groups = ?user.groups,
-            user_groups_hash = format_args!("{:016x}", groups_hash)
-        );
+        // Skip the per-call branch-id lookup + groups hashing + mode
+        // formatting unless someone is actually subscribed to the
+        // permissions trace.  Path resolution calls this for every
+        // intermediate component, so on a deep path with logging off
+        // we shave several lock acquisitions and a couple of small
+        // allocations per LOOKUP/GETATTR.
+        if self.permissions_log_enabled() {
+            let branch_id = self.branch_for_process(pid);
+            let groups_hash = Self::groups_identity_hash(&user.groups);
+            let mode_str = format!("{:#o}", dir_node.mode);
+            debug!(
+                target: "agentfs::permissions",
+                event = "ensure_search_permission",
+                pid = pid.as_u32(),
+                branch = %branch_id,
+                dir_id = dir_id.0,
+                mode = %mode_str,
+                dir_uid = dir_node.uid,
+                dir_gid = dir_node.gid,
+                node_ctime = dir_node.times.ctime,
+                node_ctime_nsec = dir_node.times.ctime_nsec,
+                user_uid = user.uid,
+                user_gid = user.gid,
+                user_groups = ?user.groups,
+                user_groups_hash = format_args!("{:016x}", groups_hash)
+            );
+        }
         if self.allowed_for_user(dir_node, &user, false, false, true) {
             Ok(())
         } else {
@@ -3661,6 +3676,35 @@ impl FsCore {
         }
     }
 
+    /// Closure-based event emission: the `EventKind` is only built when
+    /// the tracker is actually enabled.  Callers that would otherwise
+    /// allocate (e.g. `to_string_lossy().to_string()` on a PathBuf) save
+    /// the allocation when no one is listening.
+    #[inline]
+    fn emit_event_lazy(&self, build: impl FnOnce() -> EventKind) {
+        if !self.config.track_events {
+            return;
+        }
+        let event = build();
+        let subscriptions = self.event_subscriptions.lock().unwrap();
+        for sink in subscriptions.values() {
+            sink.on_event(&event);
+        }
+    }
+
+    /// Returns the path to store in a newly-created `Handle`, but
+    /// avoids the `to_path_buf()` allocation entirely when event
+    /// tracking is disabled — the path is only ever read on event
+    /// emission, so an empty PathBuf is fine when no events fire.
+    #[inline]
+    fn handle_path_for_events(&self, path: &Path) -> PathBuf {
+        if self.config.track_events {
+            path.to_path_buf()
+        } else {
+            PathBuf::new()
+        }
+    }
+
     fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
@@ -4088,7 +4132,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id: file_node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::File {
                 options: opts.clone(),
                 deleted: false,
@@ -4100,10 +4144,12 @@ impl FsCore {
         // Clear any whiteout at this path since we're creating a new file here
         self.clear_whiteout(pid, path);
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
+        // Emit event (only builds the EventKind when track_events is on,
+        // skipping the unconditional path-to-string allocation otherwise).
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(handle_id)
     }
@@ -4165,7 +4211,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id: file_node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::File {
                 options: opts.clone(),
                 deleted: false,
@@ -4174,10 +4220,12 @@ impl FsCore {
 
         self.handles.lock().unwrap().insert(handle_id, handle);
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
+        // Emit event (lazy — skips the path-to-string allocation when
+        // event tracking is disabled).
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(handle_id)
     }
@@ -4245,7 +4293,7 @@ impl FsCore {
                 let handle = Handle {
                     id: handle_id,
                     node_id,
-                    path: path.to_path_buf(),
+                    path: self.handle_path_for_events(path),
                     kind: HandleType::File {
                         options: opts.clone(),
                         deleted: false,
@@ -4353,7 +4401,7 @@ impl FsCore {
                 let handle = Handle {
                     id: handle_id,
                     node_id,
-                    path: path.to_path_buf(),
+                    path: self.handle_path_for_events(path),
                     kind: HandleType::File {
                         options: opts.clone(),
                         deleted: false,
@@ -5831,10 +5879,12 @@ impl FsCore {
         // Clear any whiteout at this path since we're creating a new directory here
         self.clear_whiteout(pid, path);
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
+        // Emit event (lazy — skips the path-to-string allocation when
+        // event tracking is disabled).
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -5901,10 +5951,12 @@ impl FsCore {
 
         self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
+        // Emit event (lazy — skips the path-to-string allocation when
+        // event tracking is disabled).
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -6269,7 +6321,7 @@ impl FsCore {
                     let handle = Handle {
                         id: handle_id,
                         node_id,
-                        path: path.to_path_buf(),
+                        path: self.handle_path_for_events(path),
                         kind: HandleType::Directory {
                             position: 0,
                             entries,
@@ -6323,7 +6375,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
                 position: 0,
                 entries: entries.into_iter().map(|(entry, _)| entry).collect(),
@@ -8744,10 +8796,11 @@ impl FsCore {
 
         self.link_child_into_parent(parent_id, &link_name, symlink_node_id)?;
 
-        // Emit event
-        let path_str = linkpath.to_string_lossy().to_string();
+        // Emit event (lazy).
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: linkpath.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -8852,10 +8905,11 @@ impl FsCore {
             }
         }
 
-        // Emit event
-        let path_str = new_path.to_string_lossy().to_string();
+        // Emit event (lazy).
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: new_path.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -9543,7 +9597,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
                 position: 0,
                 entries,
