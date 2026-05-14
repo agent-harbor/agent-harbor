@@ -20,6 +20,38 @@ use crate::config::BackstoreMode;
 use crate::error::FsResult;
 use crate::{Backstore, ContentId, FsError, types::FallocateMode};
 
+/// A backing-file handle suitable for FUSE passthrough (FUSE_DEV_IOC_BACKING_OPEN).
+///
+/// Two variants so backends can opt to share an already-cached fd
+/// for read-only consumers (avoiding a per-OPEN `open(2)` syscall),
+/// while still handing out a fresh `Owned` fd for write-intent
+/// consumers that need exclusive access to the open-file description.
+pub enum PassthroughBackingHandle {
+    /// A fresh `File` owned by the caller.  Released on drop.
+    Owned(File),
+    /// A shared handle from the backend's handle cache.  The
+    /// underlying fd is reused across concurrent passthrough opens
+    /// of the same content (with the kernel internally dup'ing it
+    /// at `FUSE_DEV_IOC_BACKING_OPEN` time, so subsequent file
+    /// operations don't share the open-file description).
+    Shared(Arc<Mutex<File>>),
+}
+
+impl PassthroughBackingHandle {
+    /// Invoke a closure with a `&File` regardless of the variant.
+    /// For `Shared`, takes the mutex briefly; for `Owned`, is a
+    /// straight borrow.
+    pub fn with_file<T>(&self, f: impl FnOnce(&File) -> T) -> T {
+        match self {
+            Self::Owned(file) => f(file),
+            Self::Shared(handle) => {
+                let file = handle.lock().unwrap();
+                f(&file)
+            }
+        }
+    }
+}
+
 pub trait StorageBackend: Send + Sync + std::any::Any {
     /// Downcast support for runtime type checks (e.g., DeviceAllocatorBackend).
     fn as_any(&self) -> &dyn std::any::Any;
@@ -67,6 +99,28 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     /// Default returns None. Backends with file-based storage override this.
     fn get_content_path(&self, _id: ContentId) -> Option<std::path::PathBuf> {
         None
+    }
+
+    /// Open a backing fd suitable for FUSE passthrough.  Default impl
+    /// opens a fresh `Owned` fd against `get_content_path`; backends
+    /// with a handle cache override this to return `Shared` for the
+    /// read-only case (avoiding a syscall per passthrough OPEN).
+    fn open_backing_file_for_passthrough(
+        &self,
+        id: ContentId,
+        write_intent: bool,
+        append: bool,
+    ) -> FsResult<PassthroughBackingHandle> {
+        let path = self.get_content_path(id).ok_or(FsError::Unsupported)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        if write_intent {
+            options.write(true);
+        }
+        if append {
+            options.append(true);
+        }
+        options.open(&path).map(PassthroughBackingHandle::Owned).map_err(io_to_fs_error)
     }
 
     /// Seal an entire content tree (recursive sealing for snapshots). Default no-op.
@@ -631,6 +685,38 @@ impl StorageBackend for HostFsBackend {
     fn get_content_path(&self, id: ContentId) -> Option<std::path::PathBuf> {
         Some(self.content_path(id))
     }
+
+    fn open_backing_file_for_passthrough(
+        &self,
+        id: ContentId,
+        write_intent: bool,
+        append: bool,
+    ) -> FsResult<PassthroughBackingHandle> {
+        // Writers and append-mode openers always get a fresh fd: each
+        // FUSE passthrough OPEN expects an open-file description with
+        // its own seek pointer, and `append` semantics in particular
+        // require an O_APPEND fd the LRU cache (opened R+W without
+        // O_APPEND) can't represent.
+        if write_intent || append {
+            let path = self.content_path(id);
+            let mut options = OpenOptions::new();
+            options.read(true);
+            options.write(true);
+            if append {
+                options.append(true);
+            }
+            return options
+                .open(&path)
+                .map(PassthroughBackingHandle::Owned)
+                .map_err(io_to_fs_error);
+        }
+        // Read-only path can ride the LRU handle cache.  The kernel
+        // dup's the fd internally at FUSE_DEV_IOC_BACKING_OPEN time
+        // so sharing the cached fd across concurrent passthrough
+        // opens is safe.
+        self.get_or_open_handle(id).map(PassthroughBackingHandle::Shared)
+    }
+
     fn read(&self, id: ContentId, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
         let handle = self.get_or_open_handle(id)?;
         let mut file = handle.lock().unwrap();

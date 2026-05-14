@@ -95,8 +95,6 @@ use ssz::{Decode, Encode};
 // every op.
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::ffi::{OsStr, OsString};
-#[cfg(target_os = "linux")]
-use std::fs::OpenOptions as StdOpenOptions;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -1706,49 +1704,38 @@ impl AgentFsFuse {
             return Err(reply);
         }
 
-        let Some(path) = self.core.handle_backing_path(handle_id) else {
-            debug!(
-                target: "agentfs::fuse",
-                ino,
-                fh = handle_id.0,
-                path = %user_path.display(),
-                reason = "missing_content",
-                "passthrough skipped (no backing file path)"
-            );
-            self.passthrough_metrics.record_missing_path();
-            return Err(reply);
-        };
-
-        let mut opts = StdOpenOptions::new();
-        opts.read(true);
-        if options.write || options.append || options.truncate {
-            opts.write(true);
-        }
-        if options.append {
-            opts.append(true);
-        }
-
-        let file = match opts.open(&path) {
+        // Ask the storage backend for a passthrough-capable fd.  For
+        // read-only opens the backend may return a `Shared` handle
+        // from its LRU handle cache, skipping a per-OPEN `open(2)`
+        // syscall; write-intent and append opens always get a fresh
+        // `Owned` fd.
+        let file = match self.core.open_passthrough_backing_file(handle_id, options) {
             Ok(f) => f,
+            Err(FsError::Unsupported) => {
+                // Backend doesn't store content as files (e.g. in-memory
+                // backstore) — passthrough not applicable here.
+                debug!(
+                    target: "agentfs::fuse",
+                    ino,
+                    fh = handle_id.0,
+                    path = %user_path.display(),
+                    reason = "missing_content",
+                    "passthrough skipped (no backing file path)"
+                );
+                self.passthrough_metrics.record_missing_path();
+                return Err(reply);
+            }
             Err(err) => {
                 debug!(
                     target: "agentfs::fuse",
                     ino,
                     fh = handle_id.0,
                     path = %user_path.display(),
-                    backing = %path.display(),
-                    %err,
+                    ?err,
                     reason = "open_failed",
                     "passthrough backing open failed"
                 );
                 self.passthrough_metrics.record_open_failed();
-                warn!(
-                    target: "agentfs::fuse",
-                    fh = handle_id.0,
-                    path = %path.display(),
-                    %err,
-                    "failed to open backing file for passthrough"
-                );
                 return Err(reply);
             }
         };
@@ -1765,7 +1752,7 @@ impl AgentFsFuse {
         {
             Arc::clone(existing)
         } else {
-            let backing_id = match reply.open_backing(&file) {
+            let backing_id = match file.with_file(|f| reply.open_backing(f)) {
                 Ok(id) => id,
                 Err(err) => {
                     debug!(
@@ -1773,7 +1760,6 @@ impl AgentFsFuse {
                         ino,
                         fh = handle_id.0,
                         path = %user_path.display(),
-                        backing = %path.display(),
                         %err,
                         reason = "ioctl_failed",
                         "open_backing ioctl failed"
@@ -1817,7 +1803,6 @@ impl AgentFsFuse {
                 ino,
                 fh,
                 path = %user_path.display(),
-                backing = %path.display(),
                 writable,
                 "passthrough enabled"
             );
@@ -1886,30 +1871,19 @@ impl AgentFsFuse {
             return Err(reply);
         }
 
-        let Some(path) = self.core.handle_backing_path(handle_id) else {
-            self.passthrough_metrics.record_missing_path();
-            return Err(reply);
-        };
-
-        let mut opts = StdOpenOptions::new();
-        opts.read(true);
-        if options.write || options.append || options.truncate {
-            opts.write(true);
-        }
-        if options.append {
-            opts.append(true);
-        }
-
-        let file = match opts.open(&path) {
+        let file = match self.core.open_passthrough_backing_file(handle_id, options) {
             Ok(f) => f,
+            Err(FsError::Unsupported) => {
+                self.passthrough_metrics.record_missing_path();
+                return Err(reply);
+            }
             Err(err) => {
                 debug!(
                     target: "agentfs::fuse",
                     ino,
                     fh = handle_id.0,
                     path = %user_path.display(),
-                    backing = %path.display(),
-                    %err,
+                    ?err,
                     reason = "open_failed",
                     "passthrough backing open failed (create)"
                 );
@@ -1923,7 +1897,7 @@ impl AgentFsFuse {
         {
             Arc::clone(existing)
         } else {
-            let backing_id = match reply.open_backing(&file) {
+            let backing_id = match file.with_file(|f| reply.open_backing(f)) {
                 Ok(id) => id,
                 Err(err) => {
                     debug!(
@@ -1931,7 +1905,6 @@ impl AgentFsFuse {
                         ino,
                         fh = handle_id.0,
                         path = %user_path.display(),
-                        backing = %path.display(),
                         %err,
                         reason = "ioctl_failed",
                         "open_backing ioctl failed (create)"
@@ -1969,7 +1942,6 @@ impl AgentFsFuse {
                 ino,
                 fh,
                 path = %user_path.display(),
-                backing = %path.display(),
                 writable,
                 "passthrough enabled on create"
             );

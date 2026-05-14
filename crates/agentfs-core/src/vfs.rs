@@ -5648,6 +5648,22 @@ impl FsCore {
         self.storage.get_content_path(content_id)
     }
 
+    /// Open a passthrough-capable backing file for the content behind
+    /// `handle_id`.  The returned `PassthroughBackingHandle` may be
+    /// `Owned` (fresh fd, used for write-intent and append opens) or
+    /// `Shared` (Arc'd entry from the backend's handle cache, used
+    /// for read-only opens to skip the per-OPEN syscall).
+    pub fn open_passthrough_backing_file(
+        &self,
+        handle_id: HandleId,
+        options: &OpenOptions,
+    ) -> FsResult<crate::storage::PassthroughBackingHandle> {
+        let (_, _, content_id) = self.handle_stream_info(handle_id)?;
+        let write_intent = options.write || options.truncate;
+        self.storage
+            .open_backing_file_for_passthrough(content_id, write_intent, options.append)
+    }
+
     /// Refresh the stored length metadata for a file handle from the backing storage.
     /// Refresh the in-memory `stream.size` from disk for the node's default
     /// stream, but only if the backstore has a real backing path (i.e. the
