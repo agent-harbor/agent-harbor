@@ -26,7 +26,7 @@ pub enum Msg {
 #[derive(Debug, Clone)]
 pub enum NetMsg {
     /// Server-sent event from SSE stream
-    Sse(SessionEvent),
+    Sse(Box<SessionEvent>),
     /// REST API response (success)
     RestSuccess(RestSuccessMsg),
     /// REST API error

@@ -1170,9 +1170,7 @@ fn task_event_to_session_event(
                 message_count: *message_count,
                 response_summary: response_summary.clone().into_bytes(),
                 has_tool_calls: *has_tool_calls,
-                usage: usage
-                    .as_ref()
-                    .map(ah_rest_api_contract::types::TokenUsage::from),
+                usage: usage.as_deref().map(ah_rest_api_contract::types::TokenUsage::from),
                 is_session_tied: *is_session_tied,
                 timestamp: ts.timestamp_millis() as u64,
             },

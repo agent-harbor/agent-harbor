@@ -925,9 +925,7 @@ impl ah_core::RestApiClient for MockRestClient {
                                 message_count,
                                 response_summary: response_summary.into_bytes(),
                                 has_tool_calls,
-                                usage: usage
-                                    .as_ref()
-                                    .map(ah_rest_api_contract::TokenUsage::from),
+                                usage: usage.as_deref().map(ah_rest_api_contract::TokenUsage::from),
                                 is_session_tied,
                                 timestamp,
                             },

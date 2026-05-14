@@ -17,8 +17,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Bidirectional socket message
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 #[ssz(enum_behaviour = "union")]
+#[allow(clippy::large_enum_variant)]
 pub enum TaskManagerMessage {
     /// Recorder → task manager: live session event (status/log/tool/etc)
+    ///
+    /// Keep this payload inline: the SSZ derive used for this IPC union does
+    /// not implement `Decode` for `Box<T>`, so boxing this variant would break
+    /// the task-manager socket codec.
     SessionEvent(SessionEvent),
     /// Task manager → recorder: raw bytes to inject into the running PTY
     InjectInput(Vec<u8>),

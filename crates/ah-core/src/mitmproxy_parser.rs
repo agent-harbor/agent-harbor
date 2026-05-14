@@ -187,7 +187,7 @@ fn parse_single_dump(dir: &Path) -> crate::Result<Option<ObservedEvent>> {
         message_count,
         response_summary,
         has_tool_calls,
-        usage,
+        usage: usage.map(Box::new),
     };
 
     let event = ObservedEvent::with_timestamps(
@@ -323,8 +323,10 @@ fn extract_token_usage(body: &Option<serde_json::Value>) -> Option<TokenUsage> {
         ..TokenUsage::default()
     };
 
-    token_usage.input_tokens =
-        get_u64_any(usage, &["input_tokens", "prompt_tokens", "promptTokenCount"]);
+    token_usage.input_tokens = get_u64_any(
+        usage,
+        &["input_tokens", "prompt_tokens", "promptTokenCount"],
+    );
     token_usage.output_tokens = get_u64_any(
         usage,
         &["output_tokens", "completion_tokens", "candidatesTokenCount"],
@@ -345,20 +347,25 @@ fn extract_token_usage(body: &Option<serde_json::Value>) -> Option<TokenUsage> {
         ],
     );
     token_usage.cache_read_input_tokens = get_u64_any(usage, &["cache_read_input_tokens"]);
-    token_usage.cache_creation_input_tokens =
-        get_u64_any(usage, &["cache_creation_input_tokens"]);
+    token_usage.cache_creation_input_tokens = get_u64_any(usage, &["cache_creation_input_tokens"]);
     token_usage.cache_creation_ephemeral_5m_input_tokens = get_nested_u64_any(
         usage,
         &[
             &["cache_creation", "ephemeral_5m_input_tokens"],
-            &["cache_creation_input_tokens_details", "ephemeral_5m_input_tokens"],
+            &[
+                "cache_creation_input_tokens_details",
+                "ephemeral_5m_input_tokens",
+            ],
         ],
     );
     token_usage.cache_creation_ephemeral_1h_input_tokens = get_nested_u64_any(
         usage,
         &[
             &["cache_creation", "ephemeral_1h_input_tokens"],
-            &["cache_creation_input_tokens_details", "ephemeral_1h_input_tokens"],
+            &[
+                "cache_creation_input_tokens_details",
+                "ephemeral_1h_input_tokens",
+            ],
         ],
     );
     token_usage.cached_content_tokens = get_u64_any(usage, &["cachedContentTokenCount"]);
@@ -459,10 +466,7 @@ fn push_modality_details(
     };
 
     for item in items {
-        let modality = item
-            .get("modality")
-            .and_then(|value| value.as_str())
-            .unwrap_or("unknown");
+        let modality = item.get("modality").and_then(|value| value.as_str()).unwrap_or("unknown");
         let tokens = item
             .get("tokenCount")
             .or_else(|| item.get("token_count"))
@@ -793,11 +797,7 @@ mod tests {
         let events = parse_mitmproxy_dumps(tmp.path()).unwrap();
         assert_eq!(events.len(), 1);
 
-        if let ObservedEventKind::LlmRequest {
-            usage,
-            ..
-        } = &events[0].kind
-        {
+        if let ObservedEventKind::LlmRequest { usage, .. } = &events[0].kind {
             let usage = usage.as_ref().expect("gemini usage metadata");
             assert_eq!(usage.input_tokens, Some(50));
             assert_eq!(usage.output_tokens, Some(25));

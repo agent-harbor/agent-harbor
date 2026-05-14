@@ -1021,8 +1021,12 @@ fn llm_api_call_data(
         String::from_utf8_lossy(response_body).chars().take(500).collect::<String>();
     let response_json = parsed_response_json(response_body);
     let usage = response_json.as_ref().and_then(response_usage_object);
-    let input_tokens =
-        usage.and_then(|usage| usage_count(usage, &["input_tokens", "prompt_tokens", "promptTokenCount"]));
+    let input_tokens = usage.and_then(|usage| {
+        usage_count(
+            usage,
+            &["input_tokens", "prompt_tokens", "promptTokenCount"],
+        )
+    });
     let output_tokens = usage.and_then(|usage| {
         usage_count(
             usage,
@@ -1044,9 +1048,9 @@ fn llm_api_call_data(
 }
 
 fn parsed_response_json(response_body: &[u8]) -> Option<serde_json::Value> {
-    serde_json::from_slice(response_body)
-        .ok()
-        .or_else(|| stream_usage_json(response_body).map(|usage| serde_json::json!({ "usage": usage })))
+    serde_json::from_slice(response_body).ok().or_else(|| {
+        stream_usage_json(response_body).map(|usage| serde_json::json!({ "usage": usage }))
+    })
 }
 
 fn response_usage_object(response: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -1078,7 +1082,7 @@ fn stream_usage_json(response_body: &[u8]) -> Option<serde_json::Value> {
         merge_stream_usage_object(&event, &mut merged);
     }
 
-    (!merged.is_empty()).then(|| serde_json::Value::Object(merged))
+    (!merged.is_empty()).then_some(serde_json::Value::Object(merged))
 }
 
 fn merge_stream_usage_object(
@@ -1145,8 +1149,14 @@ mod tests {
         assert_eq!(usage["total_tokens"], 300);
         assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 120);
         assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 40);
-        assert_eq!(usage["completion_tokens_details"]["accepted_prediction_tokens"], 8);
-        assert_eq!(usage["completion_tokens_details"]["rejected_prediction_tokens"], 3);
+        assert_eq!(
+            usage["completion_tokens_details"]["accepted_prediction_tokens"],
+            8
+        );
+        assert_eq!(
+            usage["completion_tokens_details"]["rejected_prediction_tokens"],
+            3
+        );
     }
 
     #[test]

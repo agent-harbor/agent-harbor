@@ -472,7 +472,7 @@ pub enum ObservedEventKind {
         has_tool_calls: bool,
         /// Exhaustive provider token usage, when available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<TokenUsage>,
+        usage: Option<Box<TokenUsage>>,
     },
 }
 
@@ -1033,11 +1033,11 @@ mod tests {
             message_count: 5,
             response_summary: "I'll analyze the code and...".to_string(),
             has_tool_calls: false,
-            usage: Some(TokenUsage::from_counts(
+            usage: Some(Box::new(TokenUsage::from_counts(
                 TokenUsageSource::ProxyResponse,
                 1500,
                 350,
-            )),
+            ))),
         };
         let json = serde_json::to_string(&llm_request).expect("Failed to serialize LlmRequest");
         assert!(json.contains("\"type\":\"llm_request\""));
@@ -1055,10 +1055,7 @@ mod tests {
             assert_eq!(message_count, 5);
             assert_eq!(response_summary, "I'll analyze the code and...");
             assert!(!has_tool_calls);
-            assert_eq!(
-                usage.and_then(|usage| usage.total_tokens),
-                Some(1850)
-            );
+            assert_eq!(usage.and_then(|usage| usage.total_tokens), Some(1850));
         } else {
             panic!("Expected LlmRequest variant");
         }
@@ -1075,11 +1072,7 @@ mod tests {
             .expect("Failed to serialize LlmRequest with tools");
         let deserialized2: ObservedEventKind =
             serde_json::from_str(&json2).expect("Failed to deserialize LlmRequest");
-        if let ObservedEventKind::LlmRequest {
-            has_tool_calls,
-            ..
-        } = deserialized2
-        {
+        if let ObservedEventKind::LlmRequest { has_tool_calls, .. } = deserialized2 {
             assert!(has_tool_calls);
         } else {
             panic!("Expected LlmRequest variant");

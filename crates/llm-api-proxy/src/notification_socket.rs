@@ -539,6 +539,9 @@ async fn handle_client_connection(
     Ok(())
 }
 
+/// Boxed broadcast send error for expected-event notifications.
+pub type ExpectedEventSendError = Box<broadcast::error::SendError<ExpectedEventRequest>>;
+
 /// Send an expected event through the broadcast channel.
 ///
 /// This is a convenience function for publishing events. It handles the
@@ -556,7 +559,7 @@ async fn handle_client_connection(
 pub fn send_expected_event(
     tx: &broadcast::Sender<ExpectedEventRequest>,
     event: ExpectedEventData,
-) -> Result<(), broadcast::error::SendError<ExpectedEventRequest>> {
+) -> Result<(), ExpectedEventSendError> {
     let request = ExpectedEventRequest::Event(event);
     match tx.send(request) {
         Ok(_) => Ok(()),
@@ -565,7 +568,7 @@ pub fn send_expected_event(
             if tx.receiver_count() == 0 {
                 Ok(())
             } else {
-                Err(e)
+                Err(Box::new(e))
             }
         }
     }
@@ -575,7 +578,7 @@ pub fn send_expected_event(
 pub fn send_tool_result_event(
     tx: &broadcast::Sender<ExpectedEventRequest>,
     event: ExpectedEventData,
-) -> Result<(), broadcast::error::SendError<ExpectedEventRequest>> {
+) -> Result<(), ExpectedEventSendError> {
     let request = ExpectedEventRequest::ToolResult(event);
     match tx.send(request) {
         Ok(_) => Ok(()),
@@ -583,7 +586,7 @@ pub fn send_tool_result_event(
             if tx.receiver_count() == 0 {
                 Ok(())
             } else {
-                Err(e)
+                Err(Box::new(e))
             }
         }
     }

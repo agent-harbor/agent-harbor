@@ -258,9 +258,9 @@ fn classify(event: &SessionEvent) -> (u64, bool) {
             e.usage
                 .as_ref()
                 .and_then(|usage| {
-                    usage.total_tokens.or_else(|| {
-                        Some(usage.input_tokens?.saturating_add(usage.output_tokens?))
-                    })
+                    usage
+                        .total_tokens
+                        .or_else(|| Some(usage.input_tokens?.saturating_add(usage.output_tokens?)))
                 })
                 .unwrap_or(0),
             true,

@@ -1128,11 +1128,7 @@ pub struct TokenUsage {
 
 impl TokenUsage {
     /// Build a minimal usage record from the legacy input/output counters.
-    pub fn from_counts(
-        source: TokenUsageSource,
-        input_tokens: u64,
-        output_tokens: u64,
-    ) -> Self {
+    pub fn from_counts(source: TokenUsageSource, input_tokens: u64, output_tokens: u64) -> Self {
         Self {
             source,
             input_tokens: Some(input_tokens),
@@ -1236,11 +1232,7 @@ impl From<&ah_rest_api_contract::types::TokenUsage> for TokenUsage {
             rejected_prediction_tokens: usage.rejected_prediction_tokens,
             tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
             server_web_search_requests: usage.server_web_search_requests,
-            modality_details: usage
-                .modality_details
-                .iter()
-                .map(ModalityTokenUsage::from)
-                .collect(),
+            modality_details: usage.modality_details.iter().map(ModalityTokenUsage::from).collect(),
             raw_provider_usage_json: usage
                 .raw_provider_usage_json
                 .as_ref()
@@ -1570,7 +1562,7 @@ pub enum SessionEvent {
         has_tool_calls: bool,
         /// Exhaustive provider token usage, when available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<TokenUsage>,
+        usage: Option<Box<TokenUsage>>,
         /// Whether this request is tied to the main session conversation
         /// (contains tool_results, matches main system prompt) vs an auxiliary
         /// request (summarization, context compression, etc.)

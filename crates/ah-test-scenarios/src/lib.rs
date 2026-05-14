@@ -97,7 +97,7 @@ pub enum Step {
     },
 
     /// Inject an SSE event
-    Sse { event: SessionEvent },
+    Sse { event: Box<SessionEvent> },
 
     /// Assert ViewModel state (legacy simple form)
     AssertVm {
@@ -320,7 +320,9 @@ impl ScenarioBuilder {
     }
 
     pub fn sse(self, event: SessionEvent) -> Self {
-        self.step(Step::Sse { event })
+        self.step(Step::Sse {
+            event: Box::new(event),
+        })
     }
 
     pub fn assert(self, assertions: Vec<VmAssertion>) -> Self {
