@@ -21,9 +21,9 @@ endpoints:
   - endpoint: GET /api/v1/tasks/{id}/sessions
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: POST /api/v1/tasks/{id}/pause
-    scenarios: [complete-rest-m2-pause-resume-task]
+    scenarios: [complete-rest-m2-pause-resume-task, complete-rest-m18-cli-blackbox-against-server]
   - endpoint: POST /api/v1/tasks/{id}/resume
-    scenarios: [complete-rest-m2-pause-resume-task]
+    scenarios: [complete-rest-m2-pause-resume-task, complete-rest-m18-cli-blackbox-against-server]
   - endpoint: POST /api/v1/tasks/{id}/stop
     scenarios: [complete-rest-m2-stop-stops-actionable-sessions]
   - endpoint: DELETE /api/v1/tasks/{id}
@@ -35,7 +35,8 @@ endpoints:
   - endpoint: GET /api/v1/tasks/{id}/feedback/{fid}
     scenarios: [complete-rest-m17-custom-form-feedback]
   - endpoint: POST /api/v1/tasks/{id}/feedback/{fid}/respond
-    scenarios: [complete-rest-m17-custom-form-feedback]
+    scenarios:
+      [complete-rest-m17-custom-form-feedback, complete-rest-m18-cli-blackbox-against-server]
   - endpoint: DELETE /api/v1/tasks/{id}/feedback/{fid}
     scenarios: [complete-rest-m17-custom-form-feedback]
   - endpoint: GET /api/v1/tasks/{id}/feedback/{fid}/content
@@ -59,7 +60,7 @@ endpoints:
   - endpoint: POST /api/v1/snapshots
     scenarios: [complete-rest-m7-snapshot-diff, complete-rest-m9-task-details-snapshot-diff]
   - endpoint: GET /api/v1/snapshots/{id}/diff
-    scenarios: [complete-rest-m7-snapshot-diff]
+    scenarios: [complete-rest-m7-snapshot-diff, complete-rest-m18-cli-blackbox-against-server]
   - endpoint: GET /api/v1/snapshots/{id}
     scenarios: [complete-rest-m7-snapshot-diff]
   - endpoint: DELETE /api/v1/snapshots/{id}
@@ -71,7 +72,7 @@ endpoints:
   - endpoint: GET /api/v1/branches/{id}/diff
     scenarios: [complete-rest-m8-branch-divergence, complete-rest-m9-task-details-snapshot-diff]
   - endpoint: GET /api/v1/branches/{id}/files/{path}
-    scenarios: [complete-rest-m8-branch-divergence]
+    scenarios: [complete-rest-m8-branch-divergence, complete-rest-m18-cli-blackbox-against-server]
   - endpoint: GET /api/v1/branches/{id}
     scenarios: [complete-rest-m8-branch-divergence]
   - endpoint: DELETE /api/v1/branches/{id}
@@ -133,7 +134,8 @@ endpoints:
   - endpoint: POST /api/v1/sessions/{id}/resume
     scenarios: [complete-rest-m2-pause-resume-task]
   - endpoint: POST /api/v1/sessions/{id}/prompt
-    scenarios: [complete-rest-m1-task-details-prompt-and-stop]
+    scenarios:
+      [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m18-cli-blackbox-against-server]
   - endpoint: GET /api/v1/sessions/{id}/logs
     scenarios: [complete-rest-m5-conversation-export-downloads]
   - endpoint: GET /api/v1/sessions/{id}/events
@@ -203,19 +205,47 @@ endpoints:
   - endpoint: GET /api/v1/platform/capabilities
     scenarios: [complete-rest-harness-foundation]
   - endpoint: GET /api/v1/manager/status
-    scenarios: [complete-rest-m19-sdk-token-inside-manager-agent]
+    scenarios:
+      [
+        complete-rest-m19-sdk-token-inside-manager-agent,
+        complete-rest-m18-cli-blackbox-against-server,
+      ]
   - endpoint: GET /api/v1/manager/channels
-    scenarios: [complete-rest-m19-sdk-token-inside-manager-agent]
+    scenarios:
+      [
+        complete-rest-m19-sdk-token-inside-manager-agent,
+        complete-rest-m18-cli-blackbox-against-server,
+      ]
   - endpoint: POST /api/v1/manager/channels
-    scenarios: [complete-rest-m19-sdk-token-inside-manager-agent]
+    scenarios:
+      [
+        complete-rest-m19-sdk-token-inside-manager-agent,
+        complete-rest-m18-cli-blackbox-against-server,
+      ]
   - endpoint: GET /api/v1/manager/channels/{id}
-    scenarios: [complete-rest-m19-sdk-token-inside-manager-agent]
+    scenarios:
+      [
+        complete-rest-m19-sdk-token-inside-manager-agent,
+        complete-rest-m18-cli-blackbox-against-server,
+      ]
   - endpoint: PATCH /api/v1/manager/channels/{id}
-    scenarios: [complete-rest-m19-sdk-token-inside-manager-agent]
+    scenarios:
+      [
+        complete-rest-m19-sdk-token-inside-manager-agent,
+        complete-rest-m18-cli-blackbox-against-server,
+      ]
   - endpoint: DELETE /api/v1/manager/channels/{id}
-    scenarios: [complete-rest-m19-sdk-token-inside-manager-agent]
+    scenarios:
+      [
+        complete-rest-m19-sdk-token-inside-manager-agent,
+        complete-rest-m18-cli-blackbox-against-server,
+      ]
   - endpoint: POST /api/v1/manager/channels/{id}/test
-    scenarios: [complete-rest-m19-sdk-token-inside-manager-agent]
+    scenarios:
+      [
+        complete-rest-m19-sdk-token-inside-manager-agent,
+        complete-rest-m18-cli-blackbox-against-server,
+      ]
   - endpoint: GET /api/v1/user/preferences
     scenarios: [complete-rest-harness-foundation]
   - endpoint: PUT /api/v1/user/preferences

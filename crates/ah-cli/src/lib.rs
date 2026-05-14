@@ -26,6 +26,7 @@ pub mod daemon;
 pub mod daemon_footprint;
 pub(crate) mod display_session;
 pub mod executor;
+pub mod feedback_cmd;
 pub mod gc;
 pub mod health;
 pub mod implement;
@@ -38,11 +39,14 @@ pub mod plan;
 pub(crate) mod provider_discovery;
 pub mod repo;
 pub mod research_cmd;
+pub mod rest_branch_cmd;
+pub mod rest_cli;
 pub mod review;
 pub mod sandbox;
 pub mod search;
 pub mod session_cmd;
 pub mod show_execution;
+pub mod snapshot_cmd;
 pub mod spec;
 pub mod starting_points;
 pub mod system;
@@ -192,6 +196,12 @@ pub enum Commands {
     Completions(completions::CompletionsArgs),
     /// Repository management commands
     Repo(repo::RepoArgs),
+    /// REST AgentFS snapshot commands
+    Snapshot(snapshot_cmd::SnapshotArgs),
+    /// REST AgentFS branch commands
+    Branch(rest_branch_cmd::RestBranchArgs),
+    /// Human feedback commands
+    Feedback(feedback_cmd::FeedbackArgs),
     /// Search project documentation
     Search(search::SearchArgs),
     /// Starting-point management commands
@@ -389,6 +399,9 @@ impl Cli {
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
+            Commands::Snapshot(_) => {}
+            Commands::Branch(_) => {}
+            Commands::Feedback(_) => {}
             Commands::Search(_) => {}
             Commands::Server(_) => {}
             Commands::Executor(_) => {}

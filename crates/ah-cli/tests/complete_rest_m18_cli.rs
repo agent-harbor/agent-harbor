@@ -1,0 +1,801 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs::{self, File, metadata},
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_rest_api_contract::{
+    CreateAgentFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, OutputConfig, RepoConfig,
+    RepoMode, RuntimeConfig, RuntimeType,
+};
+use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_server::{
+    Server, ServerConfig,
+    dependencies::{DefaultServerDependencies, TaskController},
+    state::AppState,
+};
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use axum::{
+    Json, Router,
+    extract::{Path as AxumPath, State},
+    routing::post,
+};
+use clap::CommandFactory;
+use serde_json::{Value, json};
+use serial_test::serial;
+use tokio::{net::TcpListener, task::JoinHandle};
+use uuid::Uuid;
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ah-cli-m18-{name}-{}.log", Uuid::new_v4()));
+        let file = File::create(&path).expect("create log file");
+        Self { path, file }
+    }
+
+    fn record(&mut self, msg: impl AsRef<str>) {
+        writeln!(self.file, "{}", msg.as_ref()).expect("write log line");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}
+
+struct RunningServer {
+    base_url: String,
+    handle: JoinHandle<()>,
+}
+
+impl RunningServer {
+    async fn stop(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+    }
+}
+
+struct CurrentDirGuard {
+    previous: PathBuf,
+}
+
+impl CurrentDirGuard {
+    fn enter(path: &Path) -> Result<Self> {
+        let previous = std::env::current_dir().context("read current dir")?;
+        std::env::set_current_dir(path)
+            .with_context(|| format!("set current dir to {}", path.display()))?;
+        Ok(Self { previous })
+    }
+}
+
+impl Drop for CurrentDirGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
+}
+
+struct NoopTaskController;
+
+#[async_trait]
+impl TaskController for NoopTaskController {
+    async fn stop_task(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn start_server(state: AppState) -> Result<RunningServer> {
+    let mut config = state.config.clone();
+    config.bind_addr = "127.0.0.1:0".parse()?;
+    config.enable_cors = true;
+
+    let server = Server::with_state(config, state).await?;
+    let bound = server.bind().await?;
+    let addr = bound.local_addr();
+    let base_url = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        bound.serve().await.expect("server should run");
+    });
+    wait_for_health(&base_url).await;
+
+    Ok(RunningServer { base_url, handle })
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = reqwest::Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn create_m18_server(temp: &Path) -> Result<RunningServer> {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(temp.join("recordings")),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config).await?;
+    let (mut state, abort_handles) = deps.into_state_with_abort_handles();
+    assert!(
+        abort_handles.is_empty(),
+        "M18 black-box test must not start task execution"
+    );
+    state.task_controller = Some(Arc::new(NoopTaskController));
+    start_server(state).await
+}
+
+fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
+    CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: prompt.to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace.to_string_lossy().to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+fn run_ah_json(ah_home: &Path, cwd: &Path, args: Vec<String>) -> Result<Value> {
+    let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        .args(&args)
+        .env("AH_HOME", ah_home)
+        .env("HOME", ah_home)
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .current_dir(cwd)
+        .output()
+        .with_context(|| format!("run ah {}", args.join(" ")))?;
+
+    if !output.status.success() {
+        bail!(
+            "ah {} failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+            args.join(" "),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "parse ah JSON stdout for {}\nstdout:\n{}\nstderr:\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+#[derive(Debug, Clone)]
+struct CapturedPrompt {
+    method: String,
+    session_id: String,
+    body: Value,
+}
+
+async fn capture_prompt(
+    State(captured): State<Arc<Mutex<Option<CapturedPrompt>>>>,
+    AxumPath(session_id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    *captured.lock().expect("capture prompt mutex") = Some(CapturedPrompt {
+        method: "POST".to_string(),
+        session_id: session_id.clone(),
+        body,
+    });
+    Json(json!({
+        "sessionId": session_id,
+        "accepted": true
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cli_session_prompt_remote_backend() -> Result<()> {
+    let mut log = TestLog::new("session-prompt-remote-backend");
+    let temp = tempfile::tempdir()?;
+    let captured = Arc::new(Mutex::new(None));
+    let app = Router::new()
+        .route("/api/v1/sessions/:id/prompt", post(capture_prompt))
+        .with_state(Arc::clone(&captured));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("mock prompt server");
+    });
+
+    let stdout = run_ah_json(
+        temp.path(),
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "prompt".into(),
+            "session-remote-1".into(),
+            "--message".into(),
+            "remote follow-up".into(),
+            "--remote-server".into(),
+            base_url.clone(),
+        ],
+    )?;
+    log.record(format!("stdout={stdout}"));
+
+    assert_eq!(stdout["sessionId"], "session-remote-1");
+    assert_eq!(stdout["accepted"], true);
+    let captured = captured
+        .lock()
+        .expect("capture prompt mutex")
+        .clone()
+        .expect("CLI should have sent a request to the remote backend");
+    assert_eq!(captured.method, "POST");
+    assert_eq!(captured.session_id, "session-remote-1");
+    assert_eq!(captured.body["prompt"], "remote follow-up");
+
+    handle.abort();
+    let _ = handle.await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
+    let mut log = TestLog::new("cli-blackbox-against-server");
+    let temp = tempfile::tempdir()?;
+    let _cwd_guard = CurrentDirGuard::enter(temp.path())?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("story.txt"), "base\n")?;
+
+    let server = create_m18_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(
+            &workspace,
+            "complete REST M18 CLI blackbox",
+        ))
+        .await?;
+    let task_id = task.task_id.clone();
+    let session_id = task.session_ids.first().expect("session id").clone();
+    log.record(format!("task_id={task_id} session_id={session_id}"));
+
+    let base = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: Some(workspace.to_string_lossy().to_string()),
+            session_id: Some(session_id.clone()),
+            branch_id: Some("m18-main".to_string()),
+            name: Some("base".to_string()),
+        })
+        .await?;
+    fs::write(workspace.join("story.txt"), "base\nhead\n")?;
+    let head = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: Some(workspace.to_string_lossy().to_string()),
+            session_id: Some(session_id.clone()),
+            branch_id: Some("m18-main".to_string()),
+            name: Some("head".to_string()),
+        })
+        .await?;
+    let branch = client
+        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+            from_snapshot: head.id.clone(),
+            name: Some("preview".to_string()),
+            session_id: Some(session_id.clone()),
+        })
+        .await?;
+    log.record(format!(
+        "base_snapshot={} head_snapshot={} branch={}",
+        base.id, head.id, branch.id
+    ));
+
+    let http = reqwest::Client::new();
+    let feedback = http
+        .post(format!(
+            "{}/api/v1/tasks/{task_id}/feedback",
+            server.base_url
+        ))
+        .json(&json!({
+            "type": "question",
+            "question": "Approve the CLI blackbox change?",
+            "sessionId": session_id
+        }))
+        .send()
+        .await?;
+    let feedback_status = feedback.status();
+    let feedback_text = feedback.text().await?;
+    assert!(
+        feedback_status.is_success(),
+        "feedback create failed: status={feedback_status} body={feedback_text}"
+    );
+    let feedback_body: Value = serde_json::from_str(&feedback_text)?;
+    let feedback_id = feedback_body["id"].as_str().expect("feedback id").to_string();
+    log.record(format!("feedback_id={feedback_id}"));
+
+    let ah_home = temp.path().join("ah-home");
+    fs::create_dir_all(&ah_home)?;
+
+    let prompt = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "prompt".into(),
+            session_id.clone(),
+            "--message".into(),
+            "blackbox follow-up".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(prompt["sessionId"], session_id);
+    assert_eq!(prompt["accepted"], true);
+
+    let paused = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "task".into(),
+            "pause".into(),
+            task_id.clone(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(paused["id"], task_id);
+    assert_eq!(paused["status"], "paused");
+    assert!(
+        paused["affectedSessions"]
+            .as_array()
+            .is_some_and(|sessions| !sessions.is_empty()),
+        "task pause should affect the running session: {paused}"
+    );
+
+    let resumed = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "task".into(),
+            "resume".into(),
+            task_id.clone(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(resumed["id"], task_id);
+    assert_eq!(resumed["status"], "running");
+
+    let diff = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "snapshot".into(),
+            "diff".into(),
+            head.id.clone(),
+            base.id.clone(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert!(
+        diff["filesChanged"].as_u64().unwrap_or_default() > 0,
+        "snapshot diff should report changed files: {diff}"
+    );
+    assert!(
+        diff["diff"].as_str().unwrap_or_default().contains("+head"),
+        "snapshot diff should include the edited line: {diff}"
+    );
+
+    let file = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "branch".into(),
+            "file".into(),
+            branch.id.clone(),
+            "story.txt".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(file["branchId"], branch.id);
+    assert_eq!(file["text"], "base\nhead\n");
+
+    let answered = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "feedback".into(),
+            "respond".into(),
+            feedback_id.clone(),
+            "--task".into(),
+            task_id.clone(),
+            "--text".into(),
+            "yes".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(answered["id"], feedback_id);
+    assert_eq!(answered["status"], "answered");
+    assert_eq!(answered["response"]["text"], "yes");
+
+    let manager_status = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "manager".into(),
+            "status".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(manager_status["online"], true);
+
+    let channel = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "manager".into(),
+            "channels".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+            "create".into(),
+            "--type".into(),
+            "cli".into(),
+        ],
+    )?;
+    assert_eq!(channel["id"], "cli");
+    assert_eq!(channel["channel_type"], "cli");
+
+    let channel_test = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "manager".into(),
+            "channels".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+            "test".into(),
+            "cli".into(),
+        ],
+    )?;
+    assert_eq!(channel_test["success"], true);
+
+    let deleted = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "manager".into(),
+            "channels".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+            "delete".into(),
+            "cli".into(),
+        ],
+    )?;
+    assert_eq!(deleted["removed"], "cli");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ParityRow {
+    status: String,
+    endpoint: String,
+    command: String,
+    notes: String,
+}
+
+#[test]
+fn verify_cli_rest_parity() -> Result<()> {
+    let root = repo_root();
+    let cli_rows = parse_parity_rows(&root.join("specs/Public/CLI.md"))?;
+    let api_rows = parse_parity_rows(&root.join("specs/Public/REST-Service/API.md"))?;
+
+    let cli_set: BTreeSet<_> = cli_rows.iter().cloned().collect();
+    let api_set: BTreeSet<_> = api_rows.iter().cloned().collect();
+    if cli_set != api_set {
+        let only_cli: Vec<_> = cli_set.difference(&api_set).collect();
+        let only_api: Vec<_> = api_set.difference(&cli_set).collect();
+        bail!(
+            "CLI/API parity tables disagree\nonly in CLI.md: {only_cli:#?}\nonly in API.md: {only_api:#?}"
+        );
+    }
+
+    let implemented_routes =
+        parse_server_routes(&root.join("crates/ah-rest-server/src/server.rs"))?;
+    assert_implemented_cli_examples_parse(&cli_rows)?;
+    for row in cli_rows {
+        match row.status.as_str() {
+            "implemented" => {
+                let Some((method, path)) = split_endpoint(&row.endpoint) else {
+                    bail!(
+                        "implemented CLI mapping has malformed endpoint `{}` for `{}`",
+                        row.endpoint,
+                        row.command
+                    );
+                };
+                if !implemented_routes.contains_key(&format!("{method} {path}")) {
+                    bail!(
+                        "implemented CLI mapping `{}` -> `{}` is not registered in server.rs",
+                        row.command,
+                        row.endpoint
+                    );
+                }
+            }
+            "planned" => {
+                if row.notes.trim().is_empty() || row.notes.trim() == "-" {
+                    bail!(
+                        "planned CLI mapping `{}` must include an explicit note",
+                        row.command
+                    );
+                }
+            }
+            other => bail!(
+                "unsupported CLI parity status `{other}` for command `{}`; use implemented or planned",
+                row.command
+            ),
+        }
+    }
+
+    Ok(())
+}
+
+fn assert_implemented_cli_examples_parse(rows: &[ParityRow]) -> Result<()> {
+    for row in rows {
+        if row.status != "implemented" {
+            continue;
+        }
+
+        let argv = example_cli_argv(&row.command);
+        if let Err(err) = ah_cli::Cli::command().try_get_matches_from(argv.clone()) {
+            bail!(
+                "implemented CLI mapping `{}` -> `{}` does not parse through clap\nargv: {:?}\n{}",
+                row.command,
+                row.endpoint,
+                argv,
+                err
+            );
+        }
+    }
+    Ok(())
+}
+
+fn example_cli_argv(command: &str) -> Vec<String> {
+    command
+        .split_whitespace()
+        .map(|token| match token {
+            "<URL>" => "http://127.0.0.1:9".to_string(),
+            "<TASK_ID>" => "task-m18".to_string(),
+            "<SESSION_ID>" => "session-m18".to_string(),
+            "<SNAPSHOT_ID>" => "snapshot-m18".to_string(),
+            "<AGAINST>" => "snapshot-base".to_string(),
+            "<BRANCH_ID>" => "branch-m18".to_string(),
+            "<FEEDBACK_ID>" => "feedback-m18".to_string(),
+            "<CHANNEL_ID>" => "cli".to_string(),
+            "<PATH>" => "story.txt".to_string(),
+            "<TYPE>" => "cli".to_string(),
+            "<FILE>" => "response.json".to_string(),
+            other if other.starts_with('<') && other.ends_with('>') => "value".to_string(),
+            other => other.to_string(),
+        })
+        .collect()
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn parse_parity_rows(path: &Path) -> Result<Vec<ParityRow>> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("read parity table from {}", path.display()))?;
+    let start_marker = "<!-- CLI_REST_PARITY:BEGIN -->";
+    let end_marker = "<!-- CLI_REST_PARITY:END -->";
+    let start = content
+        .find(start_marker)
+        .with_context(|| format!("{} is missing {start_marker}", path.display()))?;
+    let rest = &content[start + start_marker.len()..];
+    let end = rest
+        .find(end_marker)
+        .with_context(|| format!("{} is missing {end_marker}", path.display()))?;
+    let block = &rest[..end];
+    let mut rows = Vec::new();
+
+    for (line_index, line) in block.lines().enumerate() {
+        let line = line.trim();
+        if !line.starts_with('|') {
+            continue;
+        }
+        let columns: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+        if columns.len() != 4 {
+            bail!(
+                "{} parity table line {} has {} columns, expected 4: {}",
+                path.display(),
+                line_index + 1,
+                columns.len(),
+                line
+            );
+        }
+        if columns[0].eq_ignore_ascii_case("Status") || columns[0].starts_with("---") {
+            continue;
+        }
+        rows.push(ParityRow {
+            status: columns[0].to_string(),
+            endpoint: columns[1].to_string(),
+            command: columns[2].to_string(),
+            notes: columns[3].to_string(),
+        });
+    }
+
+    if rows.is_empty() {
+        bail!("{} parity table has no mapping rows", path.display());
+    }
+    Ok(rows)
+}
+
+fn split_endpoint(endpoint: &str) -> Option<(&str, &str)> {
+    let (method, path) = endpoint.split_once(' ')?;
+    Some((method.trim(), path.trim()))
+}
+
+fn parse_server_routes(path: &Path) -> Result<BTreeMap<String, String>> {
+    let content =
+        fs::read_to_string(path).with_context(|| format!("read routes from {}", path.display()))?;
+    let lines: Vec<_> = content.lines().collect();
+    let mut routes = BTreeMap::new();
+
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if !line.contains(".route(") {
+            index += 1;
+            continue;
+        }
+
+        let mut window = String::new();
+        let mut depth: isize = 0;
+        let mut end_index = index;
+        for (offset, next) in lines[index..].iter().enumerate() {
+            window.push_str(next);
+            window.push('\n');
+            for ch in next.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            end_index = index + offset;
+            if depth <= 0 {
+                break;
+            }
+        }
+
+        if let Some(route_path) = first_quoted_path(&window) {
+            for method in ["get", "post", "put", "patch", "delete"] {
+                if window.contains(&format!("{method}(")) {
+                    let endpoint = format!(
+                        "{} {}",
+                        method.to_ascii_uppercase(),
+                        normalize_route_path(&route_path)
+                    );
+                    routes.insert(endpoint, route_path.clone());
+                }
+            }
+        }
+
+        index = end_index + 1;
+    }
+
+    Ok(routes)
+}
+
+fn first_quoted_path(text: &str) -> Option<String> {
+    let first_quote = text.find('"')?;
+    let tail = &text[first_quote + 1..];
+    let second_quote = tail.find('"')?;
+    Some(tail[..second_quote].to_string())
+}
+
+fn normalize_route_path(path: &str) -> String {
+    let mut normalized = String::from("/api/v1");
+    for segment in path.trim_start_matches('/').split('/') {
+        normalized.push('/');
+        if let Some(name) = segment.strip_prefix(':') {
+            normalized.push('{');
+            normalized.push_str(name);
+            normalized.push('}');
+        } else if let Some(name) = segment.strip_prefix('*') {
+            normalized.push('{');
+            normalized.push_str(name);
+            normalized.push('}');
+        } else {
+            normalized.push_str(segment);
+        }
+    }
+    normalized
+}

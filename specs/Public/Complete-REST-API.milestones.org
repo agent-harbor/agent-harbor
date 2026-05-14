@@ -629,27 +629,27 @@ already owns the TypeScript and Python TaskOrchestrationSDK wrapper work.
 
 ** M18: CLI cleanup and REST parity
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2 M7 M8 M9 M10 M12 M17
    :END:
 
 *** Deliverables
-- [ ] Salvage session lifecycle commands from PR #420 where still compatible.
-- [ ] Rewrite CLI.md session/task sections to match the REST containment model.
-- [ ] Add snapshot, branch, diff, timeline, branch-from-session, feedback, and
+- [X] Salvage session lifecycle commands from PR #420 where still compatible.
+- [X] Rewrite CLI.md session/task sections to match the REST containment model.
+- [X] Add snapshot, branch, diff, timeline, branch-from-session, feedback, and
   manager-channel commands for the endpoints that exist by this point.
-- [ ] Add a CLI/REST parity lint that detects stale documented mappings.
+- [X] Add a CLI/REST parity lint that detects stale documented mappings.
 
 *** Verification
 - test_name: test_cli_session_prompt_remote_backend
   description: CLI session prompt sends POST /sessions/{id}/prompt through the remote backend.
-  status: pending
+  status: passed
 - test_name: e2e_complete_rest_m18_cli_blackbox_against_server
   description: Spawn the built ah CLI against a running REST server and exercise session prompt, task pause/resume, snapshot diff, branch file preview, feedback respond, and manager channel commands with --json output.
-  status: pending
+  status: passed
 - test_name: verify_cli_rest_parity
   description: CLI.md and API.md endpoint-command mappings agree, with planned entries explicitly annotated.
-  status: pending
+  status: passed
 
 *** Implementation Details
 Do not revive stale PR #420 diff or feedback shapes. Keep the backend split

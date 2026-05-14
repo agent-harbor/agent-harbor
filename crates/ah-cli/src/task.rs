@@ -35,6 +35,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use tui_testing::TestedTerminalProgram;
 
+use crate::rest_cli::{RestTargetArgs, print_json, write_stdout, write_stdout_line};
+
 // Re-export tui-testing types for convenience in tests
 // Removed unused re-export of TuiTestRunner
 
@@ -244,14 +246,55 @@ pub enum TaskCommands {
     Create(Box<TaskCreateArgs>),
     /// Get and display the current task with workflow processing
     Get(TaskGetArgs),
+    /// List sessions belonging to a task.
+    Sessions(TaskIdRestArgs),
+    /// Pause all actionable sessions belonging to a task.
+    Pause(TaskPauseArgs),
+    /// Resume all actionable sessions belonging to a task.
+    Resume(TaskResumeArgs),
+    /// Gracefully stop all actionable sessions belonging to a task.
+    Stop(TaskIdRestArgs),
+    /// Force-cancel all actionable sessions belonging to a task.
+    Cancel(TaskIdRestArgs),
+    /// Show the deprecated task-level workspace diff.
+    Diff(TaskIdRestArgs),
 }
 
 /// Arguments for getting/displaying the current task
 #[derive(Args)]
 pub struct TaskGetArgs {
+    /// Task ID to fetch from the REST server. Omit for the legacy local task prompt view.
+    pub task_id: Option<String>,
     /// Print environment variables in KEY=VALUE format instead of task content
     #[arg(long = "get-setup-env")]
     pub get_setup_env: bool,
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+}
+
+#[derive(Args)]
+pub struct TaskIdRestArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    pub task_id: String,
+}
+
+#[derive(Args)]
+pub struct TaskPauseArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    pub task_id: String,
+    #[arg(long)]
+    pub reason: Option<String>,
+}
+
+#[derive(Args)]
+pub struct TaskResumeArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    pub task_id: String,
+    #[arg(long)]
+    pub message: Option<String>,
 }
 
 /// Arguments for creating a new task
@@ -532,12 +575,20 @@ impl TaskCommands {
         global_config: Option<&str>,
         repo_override: Option<String>,
         fs_snapshots: crate::tui::FsSnapshotsType,
+        config: &crate::config::Config,
+        json: bool,
     ) -> Result<()> {
         match self {
             TaskCommands::Create(args) => {
                 (*args).run(global_config, repo_override, fs_snapshots).await
             }
-            TaskCommands::Get(args) => args.run(global_config).await,
+            TaskCommands::Get(args) => args.run(global_config, config, json).await,
+            TaskCommands::Sessions(args) => args.run_sessions(config, json).await,
+            TaskCommands::Pause(args) => args.run(config, json).await,
+            TaskCommands::Resume(args) => args.run(config, json).await,
+            TaskCommands::Stop(args) => args.run_stop(config, json).await,
+            TaskCommands::Cancel(args) => args.run_cancel(config, json).await,
+            TaskCommands::Diff(args) => args.run_diff(config, json).await,
         }
     }
 }
@@ -1988,7 +2039,21 @@ pub(crate) fn ah_binary_name() -> &'static str {
 
 impl TaskGetArgs {
     /// Execute the task retrieval and display
-    pub async fn run(self, _global_config: Option<&str>) -> Result<()> {
+    pub async fn run(
+        self,
+        _global_config: Option<&str>,
+        config: &crate::config::Config,
+        json: bool,
+    ) -> Result<()> {
+        if let Some(task_id) = self.task_id {
+            let target = self.rest.client(config)?;
+            let response = target.rest_client().get_task(&task_id).await?;
+            if json {
+                return print_json(&response);
+            }
+            return write_stdout_line(format!("{}\t{:?}", response.id, response.status));
+        }
+
         // Create VCS repository instance
         let repo = VcsRepo::new(".").context("Failed to initialize VCS repository")?;
 
@@ -2018,6 +2083,91 @@ impl TaskGetArgs {
         }
 
         Ok(())
+    }
+}
+
+impl TaskIdRestArgs {
+    async fn run_sessions(self, config: &crate::config::Config, json: bool) -> Result<()> {
+        let target = self.rest.client(config)?;
+        let response = target.rest_client().get_task_sessions(&self.task_id).await?;
+        if json {
+            print_json(&response)
+        } else {
+            for session in response.sessions {
+                write_stdout_line(format!("{}\t{:?}", session.id, session.status))?;
+            }
+            Ok(())
+        }
+    }
+
+    async fn run_stop(self, config: &crate::config::Config, json: bool) -> Result<()> {
+        let target = self.rest.client(config)?;
+        let response = target.rest_client().stop_task(&self.task_id).await?;
+        if json {
+            print_json(&response)
+        } else {
+            write_stdout_line(format!("stopped {}", response.id))
+        }
+    }
+
+    async fn run_cancel(self, config: &crate::config::Config, json: bool) -> Result<()> {
+        let target = self.rest.client(config)?;
+        let response = target.rest_client().cancel_task(&self.task_id).await?;
+        if json {
+            print_json(&response)
+        } else {
+            write_stdout_line(format!("cancelled {}", response.id))
+        }
+    }
+
+    async fn run_diff(self, config: &crate::config::Config, json: bool) -> Result<()> {
+        let target = self.rest.client(config)?;
+        let response = target.rest_client().get_task_diff(&self.task_id).await?;
+        if json {
+            print_json(&response)
+        } else {
+            write_stdout(response.diff)
+        }
+    }
+}
+
+impl TaskPauseArgs {
+    async fn run(self, config: &crate::config::Config, json: bool) -> Result<()> {
+        let target = self.rest.client(config)?;
+        let response = target
+            .rest_client()
+            .pause_task(
+                &self.task_id,
+                &ah_rest_api_contract::PauseTaskRequest {
+                    reason: self.reason,
+                },
+            )
+            .await?;
+        if json {
+            print_json(&response)
+        } else {
+            write_stdout_line(format!("paused {}", response.id))
+        }
+    }
+}
+
+impl TaskResumeArgs {
+    async fn run(self, config: &crate::config::Config, json: bool) -> Result<()> {
+        let target = self.rest.client(config)?;
+        let response = target
+            .rest_client()
+            .resume_task(
+                &self.task_id,
+                &ah_rest_api_contract::ResumeTaskRequest {
+                    message: self.message,
+                },
+            )
+            .await?;
+        if json {
+            print_json(&response)
+        } else {
+            write_stdout_line(format!("resumed {}", response.id))
+        }
     }
 }
 

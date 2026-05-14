@@ -1080,7 +1080,11 @@ impl RestClient {
 
         if status.is_success() {
             let text = response.text().await?;
-            serde_json::from_str(&text).map_err(RestClientError::from)
+            if text.trim().is_empty() {
+                serde_json::from_value(serde_json::Value::Null).map_err(RestClientError::from)
+            } else {
+                serde_json::from_str(&text).map_err(RestClientError::from)
+            }
         } else {
             let text = response.text().await?;
             match serde_json::from_str::<ProblemDetails>(&text) {

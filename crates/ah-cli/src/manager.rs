@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+use crate::config::Config;
+use crate::rest_cli::{RestTargetArgs, print_json_value};
+
 #[derive(Args)]
 pub struct ManagerArgs {
     #[command(subcommand)]
@@ -26,6 +29,8 @@ pub struct ManagerArgs {
 pub enum ManagerCommands {
     /// Run the Manager Agent to orchestrate a task through the full pipeline
     Run(ManagerRunArgs),
+    /// Query the REST manager status endpoint.
+    Status(ManagerStatusArgs),
     /// Register a communication channel with the workspace's Manager Agent
     Join {
         /// Channel type
@@ -57,7 +62,7 @@ pub enum ManagerCommands {
         to: Option<String>,
     },
     /// List registered communication channels
-    Channels,
+    Channels(ManagerChannelsArgs),
     /// Unregister a communication channel
     Leave {
         /// Channel type to unregister
@@ -66,6 +71,58 @@ pub enum ManagerCommands {
     },
     /// Trigger an on-demand heartbeat check
     Heartbeat,
+}
+
+#[derive(Args)]
+pub struct ManagerStatusArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+}
+
+#[derive(Args)]
+pub struct ManagerChannelsArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    #[command(subcommand)]
+    pub command: Option<ManagerChannelCommands>,
+}
+
+#[derive(Subcommand)]
+pub enum ManagerChannelCommands {
+    /// List registered manager communication channels.
+    List,
+    /// Create or replace a manager communication channel.
+    Create(ManagerChannelCreateArgs),
+    /// Show one channel.
+    Show(ManagerChannelIdArgs),
+    /// Update one channel's configuration.
+    Update(ManagerChannelUpdateArgs),
+    /// Delete one channel.
+    Delete(ManagerChannelIdArgs),
+    /// Send a test message through one channel.
+    Test(ManagerChannelIdArgs),
+}
+
+#[derive(Args)]
+pub struct ManagerChannelIdArgs {
+    pub id: String,
+}
+
+#[derive(Args)]
+pub struct ManagerChannelCreateArgs {
+    #[arg(long = "type")]
+    pub channel_type: String,
+    #[arg(long = "config", value_parser = parse_key_value)]
+    pub config: Vec<(String, String)>,
+}
+
+#[derive(Args)]
+pub struct ManagerChannelUpdateArgs {
+    pub id: String,
+    #[arg(long = "type")]
+    pub channel_type: Option<String>,
+    #[arg(long = "config", value_parser = parse_key_value)]
+    pub config: Vec<(String, String)>,
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -428,9 +485,27 @@ fn build_opaque_prompt(ah_lib: &AhLib, description: &str) -> anyhow::Result<Stri
     Ok(prompt_template.replace("{{TASK_DESCRIPTION}}", description))
 }
 
-pub async fn run(args: &ManagerArgs, workspace_root: &Path, ah_lib: &AhLib) -> anyhow::Result<()> {
+pub async fn run(
+    args: &ManagerArgs,
+    workspace_root: &Path,
+    ah_lib: &AhLib,
+    config: &Config,
+    json: bool,
+) -> anyhow::Result<()> {
     match &args.command {
         ManagerCommands::Run(run_args) => run_args.run(workspace_root, ah_lib).await?,
+        ManagerCommands::Status(status_args) => {
+            let target = status_args.rest.client(config)?;
+            let response: serde_json::Value = target.get_json("/api/v1/manager/status").await?;
+            if json {
+                print_json_value(response)?;
+            } else {
+                println!(
+                    "online: {}",
+                    response["online"].as_bool().unwrap_or_default()
+                );
+            }
+        }
         ManagerCommands::Join {
             channel_type,
             webhook_url,
@@ -466,31 +541,16 @@ pub async fn run(args: &ManagerArgs, workspace_root: &Path, ah_lib: &AhLib) -> a
 
             println!("Registered {} channel.", channel_type);
         }
-        ManagerCommands::Channels => {
-            let registry = ChannelRegistry::load(workspace_root);
-            if registry.channels.is_empty() {
-                println!("No communication channels registered.");
-                println!("Use 'ah manager join <channel-type>' to register one.");
+        ManagerCommands::Channels(channels_args) => {
+            if channels_args.rest.remote_server.is_some()
+                || config.startup().remote_server.is_some()
+                || config.network().service_base_url.is_some()
+                || std::env::var("AH_REMOTE_SERVER").is_ok()
+                || std::env::var("AH_REST_BASE_URL").is_ok()
+            {
+                run_remote_channels(channels_args, config, json).await?;
             } else {
-                println!("Registered channels:");
-                for (name, reg) in &registry.channels {
-                    println!("  {name}");
-                    println!("    Type: {}", reg.channel_type);
-                    println!("    Registered: {}", reg.registered_at);
-                    for (key, value) in &reg.config {
-                        // Mask sensitive values
-                        let display = if key.contains("token") || key.contains("secret") {
-                            if value.len() <= 8 {
-                                "****".to_string()
-                            } else {
-                                format!("{}...{}", &value[..4], &value[value.len() - 4..])
-                            }
-                        } else {
-                            value.clone()
-                        };
-                        println!("    {key}: {display}");
-                    }
-                }
+                run_local_channels(workspace_root, json)?;
             }
         }
         ManagerCommands::Leave { channel_type } => {
@@ -533,6 +593,120 @@ pub async fn run(args: &ManagerArgs, workspace_root: &Path, ah_lib: &AhLib) -> a
         }
     }
     Ok(())
+}
+
+fn run_local_channels(workspace_root: &Path, json: bool) -> anyhow::Result<()> {
+    let registry = ChannelRegistry::load(workspace_root);
+    if json {
+        let channels: Vec<_> = registry
+            .channels
+            .iter()
+            .map(|(name, reg)| {
+                serde_json::json!({
+                    "id": name,
+                    "channelType": reg.channel_type,
+                    "registeredAt": reg.registered_at,
+                    "config": mask_manager_config(&reg.config),
+                })
+            })
+            .collect();
+        print_json_value(serde_json::json!(channels))?;
+    } else if registry.channels.is_empty() {
+        println!("No communication channels registered.");
+        println!("Use 'ah manager join <channel-type>' to register one.");
+    } else {
+        println!("Registered channels:");
+        for (name, reg) in &registry.channels {
+            println!("  {name}");
+            println!("    Type: {}", reg.channel_type);
+            println!("    Registered: {}", reg.registered_at);
+            for (key, value) in mask_manager_config(&reg.config) {
+                println!("    {key}: {value}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_remote_channels(
+    args: &ManagerChannelsArgs,
+    config: &Config,
+    json: bool,
+) -> anyhow::Result<()> {
+    let target = args.rest.client(config)?;
+    let response: serde_json::Value = match &args.command {
+        None | Some(ManagerChannelCommands::List) => {
+            target.get_json("/api/v1/manager/channels").await?
+        }
+        Some(ManagerChannelCommands::Create(create)) => {
+            target
+                .post_json(
+                    "/api/v1/manager/channels",
+                    &serde_json::json!({
+                        "channel_type": create.channel_type,
+                        "config": create.config.iter().cloned().collect::<HashMap<_, _>>(),
+                    }),
+                )
+                .await?
+        }
+        Some(ManagerChannelCommands::Show(show)) => {
+            target.get_json(&format!("/api/v1/manager/channels/{}", show.id)).await?
+        }
+        Some(ManagerChannelCommands::Update(update)) => {
+            target
+                .patch_json(
+                    &format!("/api/v1/manager/channels/{}", update.id),
+                    &serde_json::json!({
+                        "channel_type": update.channel_type.clone().unwrap_or_default(),
+                        "config": update.config.iter().cloned().collect::<HashMap<_, _>>(),
+                    }),
+                )
+                .await?
+        }
+        Some(ManagerChannelCommands::Delete(delete)) => {
+            target.delete_json(&format!("/api/v1/manager/channels/{}", delete.id)).await?
+        }
+        Some(ManagerChannelCommands::Test(test)) => {
+            target.post_empty(&format!("/api/v1/manager/channels/{}/test", test.id)).await?
+        }
+    };
+
+    if json {
+        print_json_value(response)?;
+    } else if let Some(id) = response.get("id").and_then(serde_json::Value::as_str) {
+        println!("{id}");
+    } else {
+        println!("{response}");
+    }
+    Ok(())
+}
+
+fn parse_key_value(value: &str) -> Result<(String, String), String> {
+    let Some((key, value)) = value.split_once('=') else {
+        return Err("expected KEY=VALUE".to_string());
+    };
+    if key.trim().is_empty() {
+        return Err("key cannot be empty".to_string());
+    }
+    Ok((key.to_string(), value.to_string()))
+}
+
+fn mask_manager_config(config: &HashMap<String, String>) -> HashMap<String, String> {
+    config
+        .iter()
+        .map(|(key, value)| {
+            let display = if key.contains("token") || key.contains("secret") {
+                if value.len() <= 8 {
+                    "****".to_string()
+                } else {
+                    format!("{}...{}", &value[..4], &value[value.len() - 4..])
+                }
+            } else {
+                value.clone()
+            };
+            (key.clone(), display)
+        })
+        .collect()
 }
 
 #[cfg(test)]

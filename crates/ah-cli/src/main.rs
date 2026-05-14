@@ -151,7 +151,15 @@ async fn main() -> Result<()> {
         Commands::Config { subcommand } => subcommand.run(cli.config.as_deref()).await,
         Commands::Task { subcommand } => {
             let fs_snapshots = cli.fs_snapshots.unwrap_or_default();
-            subcommand.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
+            subcommand
+                .run(
+                    cli.config.as_deref(),
+                    cli.repo.clone(),
+                    fs_snapshots,
+                    &config_result.config,
+                    cli.json,
+                )
+                .await
         }
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {
             AgentCommands::Branch(ref args) => args.clone().run(cli.fs_snapshots).await,
@@ -243,6 +251,9 @@ async fn main() -> Result<()> {
         // for exhaustiveness.
         Commands::Completions(_) => unreachable!("completions handled before config loading"),
         Commands::Repo(args) => args.run(cli.config.as_deref()).await,
+        Commands::Snapshot(args) => args.run(&config_result.config, cli.json).await,
+        Commands::Branch(args) => args.run(&config_result.config, cli.json).await,
+        Commands::Feedback(args) => args.run(&config_result.config, cli.json).await,
         Commands::Search(ref args) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
@@ -265,7 +276,14 @@ async fn main() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::manager::run(args, &workspace_root, &ah_lib).await
+            ah_cli::manager::run(
+                args,
+                &workspace_root,
+                &ah_lib,
+                &config_result.config,
+                cli.json,
+            )
+            .await
         }
         Commands::Milestone(ref args) => {
             let repo_root =
@@ -276,7 +294,8 @@ async fn main() -> Result<()> {
         }
         Commands::StartingPoints(args) => args.run().await,
         Commands::Session { subcommand } => {
-            ah_cli::session_cmd::handle_session_command(subcommand).await
+            ah_cli::session_cmd::handle_session_command(subcommand, &config_result.config, cli.json)
+                .await
         }
         Commands::System { subcommand } => subcommand.run().await,
         Commands::Vm(args) => args.run(),

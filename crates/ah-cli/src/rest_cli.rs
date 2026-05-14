@@ -1,0 +1,293 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Shared helpers for CLI commands that are thin REST clients.
+
+use ah_rest_client::{AuthConfig, AuthMethod, RestClient};
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use reqwest::{Method, StatusCode, header::CONTENT_TYPE};
+use serde::{Serialize, de::DeserializeOwned};
+use std::io::{self, Write};
+use url::Url;
+
+use crate::config::Config;
+
+/// Common target/authentication flags for REST-backed CLI commands.
+#[derive(Debug, Clone, Default, Args)]
+pub struct RestTargetArgs {
+    /// Agent Harbor REST service base URL.
+    #[arg(long = "remote-server")]
+    pub remote_server: Option<String>,
+
+    /// API key for `Authorization: ApiKey ...`.
+    #[arg(long = "api-key")]
+    pub api_key: Option<String>,
+
+    /// Bearer token for `Authorization: Bearer ...`.
+    #[arg(long = "bearer-token")]
+    pub bearer_token: Option<String>,
+}
+
+/// Resolved REST target with both the typed low-level client and raw helpers.
+#[derive(Debug, Clone)]
+pub struct RestTarget {
+    client: RestClient,
+    http: reqwest::Client,
+    base_url: Url,
+    auth: AuthConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawDocument {
+    pub bytes: Vec<u8>,
+    pub status: StatusCode,
+    pub content_type: Option<String>,
+}
+
+impl RestTargetArgs {
+    pub fn client(&self, config: &Config) -> Result<RestTarget> {
+        RestTarget::from_args(self, config)
+    }
+}
+
+impl RestTarget {
+    pub fn from_args(args: &RestTargetArgs, config: &Config) -> Result<Self> {
+        if args.api_key.is_some() && args.bearer_token.is_some() {
+            bail!("cannot specify both --api-key and --bearer-token");
+        }
+
+        let base_url = resolve_base_url(args, config)?;
+        let auth = resolve_auth(args);
+        let client = RestClient::from_url(&base_url, auth.clone())
+            .with_context(|| format!("invalid REST base URL: {base_url}"))?;
+        let base_url = client.base_url().clone();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .context("failed to build REST HTTP client")?;
+
+        Ok(Self {
+            client,
+            http,
+            base_url,
+            auth,
+        })
+    }
+
+    pub fn rest_client(&self) -> &RestClient {
+        &self.client
+    }
+
+    pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.request_json(Method::GET, path, Option::<&()>::None).await
+    }
+
+    pub async fn post_json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        self.request_json(Method::POST, path, Some(body)).await
+    }
+
+    pub async fn patch_json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        self.request_json(Method::PATCH, path, Some(body)).await
+    }
+
+    pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.request_json(Method::DELETE, path, Option::<&()>::None).await
+    }
+
+    pub async fn post_empty(&self, path: &str) -> Result<serde_json::Value> {
+        self.request_json(Method::POST, path, Some(&serde_json::json!({}))).await
+    }
+
+    pub async fn delete_empty_ok(&self, path: &str) -> Result<serde_json::Value> {
+        self.request_json(Method::DELETE, path, Option::<&()>::None).await
+    }
+
+    pub async fn put_bytes_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<T> {
+        let url = self.url(path)?;
+        let mut req = self
+            .http
+            .put(url)
+            .headers(self.auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
+            .body(bytes);
+        if let Some(content_type) = content_type {
+            req = req.header(CONTENT_TYPE, content_type);
+        }
+        self.handle_json_response(req.send().await.context("REST request failed")?)
+            .await
+    }
+
+    pub async fn get_raw(&self, path: &str) -> Result<RawDocument> {
+        let response = self
+            .http
+            .get(self.url(path)?)
+            .headers(self.auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
+            .send()
+            .await
+            .context("REST request failed")?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            bail!("REST request failed with HTTP {status}: {text}");
+        }
+        let bytes = response.bytes().await.context("failed to read REST response")?.to_vec();
+        Ok(RawDocument {
+            bytes,
+            status,
+            content_type,
+        })
+    }
+
+    async fn request_json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<T> {
+        let mut request = self
+            .http
+            .request(method, self.url(path)?)
+            .headers(self.auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        self.handle_json_response(request.send().await.context("REST request failed")?)
+            .await
+    }
+
+    async fn handle_json_response<T: DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<T> {
+        let status = response.status();
+        let text = response.text().await.context("failed to read REST response")?;
+        if !status.is_success() {
+            bail!("REST request failed with HTTP {status}: {text}");
+        }
+        if text.trim().is_empty() {
+            serde_json::from_value(serde_json::Value::Null)
+                .context("REST response body was empty and could not be decoded")
+        } else {
+            serde_json::from_str(&text).with_context(|| {
+                format!("failed to decode REST JSON response from {status}: {text}")
+            })
+        }
+    }
+
+    fn url(&self, path: &str) -> Result<Url> {
+        if path.starts_with("http://") || path.starts_with("https://") {
+            Url::parse(path).context("invalid absolute REST URL")
+        } else {
+            self.base_url.join(path).context("invalid REST path")
+        }
+    }
+}
+
+pub fn print_json<T: Serialize>(value: &T) -> Result<()> {
+    write_stdout_line(&serde_json::to_string_pretty(value)?)
+}
+
+pub fn print_json_value(value: serde_json::Value) -> Result<()> {
+    write_stdout_line(&serde_json::to_string_pretty(&value)?)
+}
+
+pub fn write_stdout(text: impl AsRef<str>) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(text.as_ref().as_bytes()).context("failed to write stdout")
+}
+
+pub fn write_stdout_line(text: impl AsRef<str>) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(text.as_ref().as_bytes()).context("failed to write stdout")?;
+    stdout.write_all(b"\n").context("failed to write stdout")
+}
+
+pub fn encode_path_segment_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                encoded.push(*byte as char)
+            }
+            other => encoded.push_str(&format!("%{other:02X}")),
+        }
+    }
+    encoded
+}
+
+fn resolve_base_url(args: &RestTargetArgs, config: &Config) -> Result<String> {
+    let configured = args
+        .remote_server
+        .clone()
+        .or_else(|| config.startup().remote_server.clone())
+        .or_else(|| config.network().service_base_url.clone())
+        .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
+
+    let Some(base) = configured else {
+        bail!(
+            "REST command requires --remote-server, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server"
+        );
+    };
+
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        bail!(
+            "remote server names are not wired in this checkout; provide a raw http(s) URL instead of '{base}'"
+        );
+    }
+
+    Ok(base)
+}
+
+fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
+    if let Some(key) = args.api_key.clone().or_else(|| env_nonempty("AH_API_KEY")) {
+        AuthConfig {
+            method: AuthMethod::api_key(key),
+            tenant_id: None,
+        }
+    } else if let Some(token) = args
+        .bearer_token
+        .clone()
+        .or_else(|| env_nonempty("AH_JWT"))
+        .or_else(|| env_nonempty("AH_BEARER"))
+    {
+        AuthConfig {
+            method: AuthMethod::bearer(token),
+            tenant_id: None,
+        }
+    } else if let Some(key) = env_nonempty("AH_REST_TOKEN") {
+        AuthConfig {
+            method: AuthMethod::api_key(key),
+            tenant_id: None,
+        }
+    } else if let Some(token) = env_nonempty("AH_REST_BEARER") {
+        AuthConfig {
+            method: AuthMethod::bearer(token),
+            tenant_id: None,
+        }
+    } else {
+        AuthConfig::default()
+    }
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
