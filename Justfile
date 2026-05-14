@@ -1704,6 +1704,29 @@ enable-agent-iteration-on-daemon:
 disable-agent-iteration-on-daemon:
     @scripts/manage-agent-iteration-sudoers.sh disable
 
+# Install a sibling worktree-scoped sudoers drop-in granting
+# passwordless sudo for a narrow set of BPF / kernel-tracing tools —
+# `bpftrace`, `perf`, `bpftool`, `trace-cmd`, plus read-only `cat`,
+# `ls`, `dmesg` for `/proc/*` introspection.  Enables an AI coding
+# agent to attach kernel probes to the running `agentfs-fuse-host`
+# without re-authenticating for every probe attach, while keeping the
+# grant scoped to read-only kernel tracing.  See
+# `docs/contributors/how-to-debug-fuse-passthrough.md` for the
+# concrete probes used to debug the HostFs+passthrough EIO race.
+#
+# Complementary to `enable-agent-iteration-on-daemon`: that one lets
+# the agent restart the daemon; this one lets it inspect what the
+# kernel is doing to the daemon's FUSE host.  Enable both when
+# actively debugging the race; disable when done.
+enable-bpf-debug-on-daemon:
+    @cargo build --quiet --release -p ah-fs-snapshots-daemon
+    @scripts/manage-bpf-debug-sudoers.sh enable
+
+# Remove the BPF-debug sudoers drop-in installed by
+# `enable-bpf-debug-on-daemon`.  Idempotent.
+disable-bpf-debug-on-daemon:
+    @scripts/manage-bpf-debug-sudoers.sh disable
+
 # Run basic filesystem smoke tests against a mounted FUSE filesystem
 # Usage: just test-fuse-basic /mnt/agentfs
 # Note: Mount the filesystem first with: just mount-fuse /mnt/agentfs
