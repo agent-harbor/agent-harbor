@@ -282,6 +282,7 @@ if command -v systemd-run >/dev/null 2>&1; then
     --setenv=AH_DEV_MODE="${AH_DEV_MODE:-}" \
     --setenv=AGENTFS_HOSTFS_HANDLE_CACHE="${AGENTFS_HOSTFS_HANDLE_CACHE:-}" \
     --setenv=AGENTFS_FUSE_PASSTHROUGH="${AGENTFS_FUSE_PASSTHROUGH:-}" \
+    --setenv=AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
     --setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$REAL_UID}" \
     "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
     "${ALLOWED_ZFS_ARGS[@]}" \
@@ -300,6 +301,7 @@ else
       AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
       AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
       AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+      AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
       "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
       "${ALLOWED_ZFS_ARGS[@]}" \
       --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
@@ -313,6 +315,7 @@ else
       AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
       AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
       AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+      AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
       prlimit --nofile=131072:524288 --as=unlimited \
       choom -n -1000 -- \
       "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
