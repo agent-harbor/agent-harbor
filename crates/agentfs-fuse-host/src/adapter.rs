@@ -193,7 +193,16 @@ impl NotifierRegistration {
 // Linux-only passthrough handle (requires abi-7-40 feature for BackingId)
 #[cfg(target_os = "linux")]
 struct PassthroughHandle {
-    backing: BackingId,
+    /// Shared with `passthrough_inode_backings[ino]`.  Reference-counted so
+    /// concurrent opens of the *same* inode share one backing entry —
+    /// `fuse_inode_uncached_io_start` returns `-EBUSY` (which surfaces as
+    /// `openat(2) = -EIO`) when a second passthrough open arrives for an
+    /// inode that already has a *different* backing registered.  Reusing
+    /// the existing backing across opens sidesteps that race entirely;
+    /// the kernel-side `struct fuse_backing` only goes away when the
+    /// last handle is `RELEASE`d (BackingId Drop issues
+    /// `FUSE_DEV_IOC_BACKING_CLOSE`).
+    backing: Arc<BackingId>,
     writable: bool,
 }
 
@@ -372,6 +381,11 @@ pub struct AgentFsFuse {
     /// Active passthrough handles, keyed by FUSE file handle (Linux only)
     #[cfg(target_os = "linux")]
     passthrough_handles: HashMap<u64, PassthroughHandle>,
+    /// Per-inode shared backing entries.  Multiple `passthrough_handles`
+    /// for the same inode share one `Arc<BackingId>` from this map.  See
+    /// the comment on `PassthroughHandle::backing` for why.
+    #[cfg(target_os = "linux")]
+    passthrough_inode_backings: HashMap<u64, Arc<BackingId>>,
     #[cfg(target_os = "linux")]
     passthrough_metrics: PassthroughMetrics,
     /// Whether to emit per-write latency tracing
@@ -508,6 +522,8 @@ impl AgentFsFuse {
             passthrough_ready: false,
             #[cfg(target_os = "linux")]
             passthrough_handles: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            passthrough_inode_backings: HashMap::new(),
             #[cfg(target_os = "linux")]
             passthrough_metrics: PassthroughMetrics::default(),
             trace_writes,
@@ -1441,36 +1457,52 @@ impl AgentFsFuse {
             }
         };
 
-        let backing_id = match reply.open_backing(&file) {
-            Ok(id) => id,
-            Err(err) => {
-                debug!(
-                    target: "agentfs::fuse",
-                    ino,
-                    fh = handle_id.0,
-                    path = %user_path.display(),
-                    backing = %path.display(),
-                    %err,
-                    reason = "ioctl_failed",
-                    "open_backing ioctl failed"
-                );
-                self.passthrough_metrics.record_ioctl_failed();
-                warn!(
-                    target: "agentfs::fuse",
-                    fh = handle_id.0,
-                    %err,
-                    "open_backing ioctl failed"
-                );
-                if matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
-                    self.passthrough_ready = false;
+        // Reuse the existing per-inode backing if one is already registered.
+        // The kernel's `fuse_inode_uncached_io_start` rejects a second
+        // passthrough open with a *different* backing for the same inode
+        // (-EBUSY -> surfaces as `openat(2) = -EIO`).  By sharing one
+        // `Arc<BackingId>` across concurrent passthrough opens of the
+        // same inode we avoid that race entirely; the kernel sees the
+        // same `backing_id` on every reply and the per-inode check passes.
+        let backing_arc: Arc<BackingId> = if let Some(existing) =
+            self.passthrough_inode_backings.get(&ino)
+        {
+            Arc::clone(existing)
+        } else {
+            let backing_id = match reply.open_backing(&file) {
+                Ok(id) => id,
+                Err(err) => {
+                    debug!(
+                        target: "agentfs::fuse",
+                        ino,
+                        fh = handle_id.0,
+                        path = %user_path.display(),
+                        backing = %path.display(),
+                        %err,
+                        reason = "ioctl_failed",
+                        "open_backing ioctl failed"
+                    );
+                    self.passthrough_metrics.record_ioctl_failed();
                     warn!(
                         target: "agentfs::fuse",
-                        "Passthrough disabled after permission error (requires CAP_SYS_ADMIN on /dev/fuse connection)"
+                        fh = handle_id.0,
+                        %err,
+                        "open_backing ioctl failed"
                     );
-                    self.log_passthrough_stats();
+                    if matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+                        self.passthrough_ready = false;
+                        warn!(
+                            target: "agentfs::fuse",
+                            "Passthrough disabled after permission error (requires CAP_SYS_ADMIN on /dev/fuse connection)"
+                        );
+                        self.log_passthrough_stats();
+                    }
+                    return Err(reply);
                 }
-                return Err(reply);
-            }
+            };
+            let arc = Arc::new(backing_id);
+            self.passthrough_inode_backings.insert(ino, Arc::clone(&arc));
+            arc
         };
 
         let fh = handle_id.0;
@@ -1478,7 +1510,7 @@ impl AgentFsFuse {
         self.passthrough_handles.insert(
             fh,
             PassthroughHandle {
-                backing: backing_id,
+                backing: backing_arc,
                 writable,
             },
         );
@@ -2733,7 +2765,20 @@ impl fuser::Filesystem for AgentFsFuse {
             Err(_) => reply.error(EIO),
         }
         #[cfg(target_os = "linux")]
-        self.passthrough_handles.remove(&fh);
+        {
+            self.passthrough_handles.remove(&fh);
+            // If this was the last passthrough handle pointing at the
+            // per-inode backing, drop the inode-level entry too — that
+            // triggers `BackingId::drop` -> `FUSE_DEV_IOC_BACKING_CLOSE`
+            // and frees the kernel's `struct fuse_backing`.  Skipping
+            // this would leak one backing entry per inode for the
+            // lifetime of the mount.
+            if let Some(arc) = self.passthrough_inode_backings.get(&ino) {
+                if Arc::strong_count(arc) == 1 {
+                    self.passthrough_inode_backings.remove(&ino);
+                }
+            }
+        }
         self.untrack_handle(ino, fh);
     }
 

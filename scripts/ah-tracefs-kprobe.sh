@@ -48,7 +48,7 @@ validate_definition() {
   # Must reference a symbol from the allowlist.  Extend conservatively
   # if you need to probe additional functions for a specific
   # investigation.
-  local allowed_re='fuse_passthrough_(read|write)_iter|fuse_passthrough_open|fuse_backing_(open|close|get|put|free)|fuse_finish_open|fuse_open_common|fuse_do_open|make_bad_inode'
+  local allowed_re='fuse_passthrough_(read|write)_iter|fuse_passthrough_open|fuse_backing_(open|close|get|put|free)|fuse_finish_open|fuse_open_common|fuse_do_open|fuse_file_(io_open|io_release|cached_io_open)|fuse_inode_uncached_io_(start|end)|fuse_open$|make_bad_inode'
   if ! echo "$def" | grep -qE "$allowed_re"; then
     echo "ERROR: definition does not reference an allowed symbol." >&2
     echo "       Allowed (regex): $allowed_re" >&2

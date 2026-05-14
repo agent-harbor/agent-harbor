@@ -88,18 +88,21 @@ pub struct CachePolicy {
 }
 
 fn default_enable_passthrough() -> bool {
-    // TODO(passthrough-race): set back to `true` once the cross-process EIO
-    // race that surfaces under heavy concurrency (32+ procs × 50 iters of
-    // CREATE+WRITE+CLOSE → OPEN+READ on a HostFs backstore) is understood
-    // and fixed.  Symptom: kernel returns EIO on `read(2)` against a
-    // passthrough-opened fd; FUSE adapter logs are clean (no WARN/ERROR),
-    // suggesting the kernel marks the FUSE inode bad via `fuse_make_bad`
-    // somewhere.  `direct_io = true` alone (without passthrough) handles
-    // the same workload without EIO, so disabling passthrough by default
-    // is a safe regression-free state.  All passthrough wiring stays in
-    // place; set `enable_passthrough: true` explicitly via FsConfig (or
-    // re-enable here) to engage it.
-    false
+    // Re-enabled after the cross-process EIO race was identified and
+    // fixed.  Root cause: the kernel's `fuse_inode_uncached_io_start`
+    // returns `-EBUSY` when a second passthrough open arrives for an
+    // inode that already has a *different* `struct fuse_backing`
+    // registered — the FUSE adapter was creating one backing per
+    // `fh` (via `FUSE_DEV_IOC_BACKING_OPEN`), so two concurrent opens
+    // of the same path produced two backing ids and the second open
+    // failed.  The adapter now reuses one `Arc<BackingId>` per inode
+    // across concurrent opens (`PassthroughHandle::backing` /
+    // `AgentFsFuse::passthrough_inode_backings`).  Verified with the
+    // standalone reproducer (`scripts/ah-fuse-passthrough-repro.sh`)
+    // and the integration test
+    // (`crates/agentfs-fuse-host/tests/daemon_passthrough_tests.rs`):
+    // 10 fresh-mount runs × 32 procs × 50 iters now pass cleanly.
+    true
 }
 
 impl Default for CachePolicy {
