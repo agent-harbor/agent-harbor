@@ -199,6 +199,13 @@ Channel registration is workspace-scoped: each workspace's Manager Agent maintai
 
 When a Manager Agent joins a channel, it begins routing notifications and feedback requests through that channel according to the user's [notification preferences](Communication-Channels.md).
 
+At runtime, the Manager Agent itself does not receive full REST credentials or
+channel-registration knobs. Manager sessions are launched with `AH_SDK_TOKEN`
+and `AH_SDK_BASE_URL` only, and communicate through the task-scoped
+TaskOrchestrationSDK. The SDK exposes `channels.notify` for outbound messages;
+creating, updating, testing, and deleting channels remains a user/admin REST or
+CLI operation.
+
 ## WebUI Follow-Up Surface
 
 The Manager Agent does not run continuously — it wakes on heartbeats and on user input. The WebUI exposes a dedicated, always-available affordance for the second case so users can steer the Manager between heartbeats without leaving the task they are currently inspecting.

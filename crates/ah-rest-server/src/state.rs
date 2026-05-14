@@ -11,6 +11,7 @@ use crate::{
     fleet_assignment::DynamicHostRegistry,
     models::SessionStore,
     sandbox_defaults::SandboxHostCapacityProvider,
+    sdk_auth::SdkTokenIssuer,
     tray_metrics::TokenRateAggregator,
 };
 use ah_domain_types::AgentCatalog;
@@ -146,4 +147,7 @@ pub struct AppState {
     /// When absent, `format=pdf` returns 501 and platform capabilities report
     /// `pdfExport: false`.
     pub pdf_renderer: Option<Arc<dyn ConversationPdfRenderer>>,
+
+    /// Signer/verifier for task-scoped Manager SDK credentials.
+    pub sdk_tokens: Arc<SdkTokenIssuer>,
 }

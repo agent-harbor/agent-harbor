@@ -71,6 +71,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
             ah_rest_server::state::TaskContextFileRegistry::new(),
         ),
         pdf_renderer: None,
+        sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

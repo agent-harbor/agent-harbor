@@ -301,6 +301,27 @@ Select when: task describes a new product/major system, no existing spec covers 
 | Existing specs     | N/A            | Cover the task | Partial        | Partial        | No coverage     |
 | Output             | Code changes   | Code + status  | Research + code| Variable       | Spec + code     |
 
+# Manager SDK Tool Surface
+
+When this manager session is launched by REST it receives only `AH_SDK_TOKEN`
+and `AH_SDK_BASE_URL` for Agent Harbor API access. Use the
+TaskOrchestrationSDK surface only:
+
+- discover SDK capabilities
+- spawn task-scoped sub-sessions
+- subscribe to session events
+- read task/session/milestone state
+- read/write loop-state with ETag conflict handling
+- append milestone entries
+- read/write/append/search manager memory
+- use context-files and feedback APIs already scoped to this task
+- send outbound notifications with `channels.notify`
+
+Do not create tasks or change infrastructure knobs such as agents, runtimes,
+sandbox, fleet, executor hosts, user preferences, channel registrations, admin
+state, credentials, or billing. Those choices were made before manager launch
+and are intentionally unavailable through the SDK.
+
 # Output Format
 
 You MUST create a JSON file at /tmp/startup_decision.json with your analysis.

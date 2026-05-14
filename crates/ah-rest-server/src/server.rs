@@ -152,6 +152,12 @@ impl Server {
             .layer(axum::middleware::from_fn_with_state(
                 create_tenant_layer(tenant_config),
                 tenant_middleware,
+            ))
+            // SDK auth middleware: when an AhSdkToken is present, validate its
+            // task scope and reject any endpoint outside the SDK allowlist.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::sdk_auth::sdk_auth_middleware,
             ));
 
         // API routes
@@ -160,6 +166,8 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
+            // Manager-facing TaskOrchestrationSDK discovery
+            .route("/sdk", get(handlers::sdk::discover_sdk))
             // Task management
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
@@ -171,6 +179,16 @@ impl Server {
             .route(
                 "/tasks/:id/sessions",
                 get(handlers::tasks::get_task_sessions),
+            )
+            // Manager-facing TaskOrchestrationSDK task subset
+            .route(
+                "/tasks/:id/sub-sessions",
+                post(handlers::sdk::spawn_sub_session),
+            )
+            .route("/tasks/:id/loop-state", get(handlers::sdk::read_loop_state))
+            .route(
+                "/tasks/:id/loop-state",
+                put(handlers::sdk::write_loop_state),
             )
             // POST /tasks/{id}/pause - pause a task
             .route("/tasks/:id/pause", post(handlers::tasks::pause_task))
@@ -272,6 +290,26 @@ impl Server {
             .route(
                 "/tasks/:id/milestones",
                 get(handlers::milestones::get_task_milestones),
+            )
+            .route(
+                "/tasks/:id/milestones/append",
+                post(handlers::sdk::append_milestone_entry),
+            )
+            .route(
+                "/tasks/:id/memory/search",
+                post(handlers::sdk::search_memory),
+            )
+            .route(
+                "/tasks/:id/memory/:filename",
+                get(handlers::sdk::read_memory),
+            )
+            .route(
+                "/tasks/:id/memory/:filename",
+                put(handlers::sdk::write_memory),
+            )
+            .route(
+                "/tasks/:id/memory/:filename/append",
+                post(handlers::sdk::append_memory),
             )
             // Task-associated context files (loop-driver-managed workspace files)
             .route(
@@ -503,6 +541,10 @@ impl Server {
             .route(
                 "/manager/channels/:id/test",
                 post(handlers::manager_channels::test_channel),
+            )
+            .route(
+                "/manager/notifications",
+                post(handlers::sdk::send_notification),
             )
             // User preferences
             .route("/user/preferences", get(handlers::user::get_preferences))

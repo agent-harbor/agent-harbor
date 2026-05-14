@@ -1,0 +1,792 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    collections::HashMap,
+    env,
+    fs::{self, File, metadata},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_rest_api_contract::{
+    CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
+    RuntimeType, TaskExecutorRequest,
+};
+use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_server::{
+    Server, ServerConfig, dependencies::DefaultServerDependencies, sdk_auth::SdkTokenIssuer,
+    state::AppState,
+};
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use serial_test::serial;
+use tokio::{process::Command, task::JoinHandle};
+use uuid::Uuid;
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let mut path = env::temp_dir();
+        path.push(format!("ah-rest-m19-{name}-{}.log", Uuid::new_v4()));
+        let file = File::create(&path).expect("create log file");
+        Self { path, file }
+    }
+
+    fn record(&mut self, msg: impl AsRef<str>) {
+        writeln!(self.file, "{}", msg.as_ref()).expect("write log line");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: impl AsRef<str>) -> Self {
+        let previous = env::var(key).ok();
+        // These tests are marked `serial` when process environment changes are
+        // required, which avoids cross-test races around the unsafe env APIs.
+        unsafe {
+            env::set_var(key, value.as_ref());
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(previous) = &self.previous {
+                env::set_var(self.key, previous);
+            } else {
+                env::remove_var(self.key);
+            }
+        }
+    }
+}
+
+struct RunningServer {
+    base_url: String,
+    sdk_issuer: Arc<SdkTokenIssuer>,
+    handle: JoinHandle<()>,
+    _port_env: Option<EnvGuard>,
+}
+
+impl RunningServer {
+    fn api_url(&self, path: &str) -> String {
+        format!("{}/api/v1{path}", self.base_url)
+    }
+
+    fn mint_sdk_token(&self, task_id: &str) -> anyhow::Result<String> {
+        Ok(self.sdk_issuer.mint_manager_token(task_id)?)
+    }
+
+    async fn stop(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+    }
+}
+
+async fn start_server(state: AppState, expose_port_env: bool) -> anyhow::Result<RunningServer> {
+    let config = state.config.clone();
+    let sdk_issuer = Arc::clone(&state.sdk_tokens);
+    let server = Server::with_state(config, state).await?;
+    let bound = server.bind().await?;
+    let addr = bound.local_addr();
+    let port_env =
+        expose_port_env.then(|| EnvGuard::set("AH_SERVER_PORT", addr.port().to_string()));
+    let base_url = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        bound.serve().await.expect("server should run");
+    });
+    wait_for_health(&base_url).await;
+
+    Ok(RunningServer {
+        base_url,
+        sdk_issuer,
+        handle,
+        _port_env: port_env,
+    })
+}
+
+async fn create_m19_server(temp: &Path, expose_port_env: bool) -> anyhow::Result<RunningServer> {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(temp.join("recordings")),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config).await?;
+    let (state, abort_handles) = deps.into_state_with_abort_handles();
+    assert!(
+        abort_handles.is_empty(),
+        "M19 read-only server dependencies should not start task execution"
+    );
+    start_server(state, expose_port_env).await
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn create_workspace(temp: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let workspace = temp.join(name);
+    fs::create_dir_all(&workspace)?;
+    fs::write(
+        workspace.join("Complete-REST-API.milestones.org"),
+        "* Complete REST API\n** M19: TaskOrchestrationSDK manager-facing REST subset\n",
+    )?;
+    Ok(workspace)
+}
+
+fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
+    CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: prompt.to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace.to_string_lossy().to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+async fn create_task(
+    server: &RunningServer,
+    workspace: &Path,
+    prompt: &str,
+) -> anyhow::Result<CreateTaskResponse> {
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    Ok(client.create_task(&sample_task_request(workspace, prompt)).await?)
+}
+
+async fn sdk_request(
+    http: &Client,
+    method: Method,
+    url: String,
+    token: &str,
+    body: Option<Value>,
+) -> anyhow::Result<reqwest::Response> {
+    let mut request =
+        http.request(method, url).header("Authorization", format!("AhSdkToken {token}"));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    Ok(request.send().await?)
+}
+
+async fn assert_sdk_status(
+    http: &Client,
+    method: Method,
+    url: String,
+    token: &str,
+    expected: StatusCode,
+) -> anyhow::Result<()> {
+    let status = sdk_request(http, method, url, token, None).await?.status();
+    assert_eq!(status, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sdk_scope_rejects_non_sdk_endpoint() -> anyhow::Result<()> {
+    let mut log = TestLog::new("scope-rejects-non-sdk");
+    let temp = tempfile::tempdir()?;
+    let workspace_a = create_workspace(temp.path(), "workspace-a")?;
+    let workspace_b = create_workspace(temp.path(), "workspace-b")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task_a = create_task(&server, &workspace_a, "M19 scope task A").await?;
+    let task_b = create_task(&server, &workspace_b, "M19 scope task B").await?;
+    let token = server.mint_sdk_token(&task_a.task_id)?;
+    let http = Client::new();
+    log.record(format!(
+        "task_a={} task_b={} token_len={}",
+        task_a.task_id,
+        task_b.task_id,
+        token.len()
+    ));
+
+    let discovery = sdk_request(&http, Method::GET, server.api_url("/sdk"), &token, None).await?;
+    assert_eq!(discovery.status(), StatusCode::OK);
+    let discovery_json: Value = discovery.json().await?;
+    assert_eq!(discovery_json["taskId"], task_a.task_id);
+
+    let representative_non_sdk = vec![
+        (Method::GET, "/tasks".to_string()),
+        (Method::POST, "/tasks".to_string()),
+        (Method::GET, "/agents".to_string()),
+        (Method::GET, "/snapshots".to_string()),
+        (Method::GET, "/manager/channels".to_string()),
+        (Method::GET, "/user/preferences".to_string()),
+        (Method::POST, "/sessions/not-owned/pause".to_string()),
+        (Method::POST, format!("/tasks/{}/pause", task_a.task_id)),
+    ];
+    for (method, path) in representative_non_sdk {
+        assert_sdk_status(
+            &http,
+            method,
+            server.api_url(&path),
+            &token,
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+    }
+
+    assert_sdk_status(
+        &http,
+        Method::GET,
+        server.api_url(&format!("/tasks/{}/loop-state", task_b.task_id)),
+        &token,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    let task_b_session = task_b.session_ids.first().expect("task B should have a session");
+    assert_sdk_status(
+        &http,
+        Method::GET,
+        server.api_url(&format!("/sessions/{task_b_session}/events")),
+        &token,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sdk_loop_state_etag_conflict() -> anyhow::Result<()> {
+    let mut log = TestLog::new("loop-state-etag-conflict");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 loop-state task").await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+
+    let read = sdk_request(
+        &http,
+        Method::GET,
+        server.api_url(&format!("/tasks/{}/loop-state", task.task_id)),
+        &token,
+        None,
+    )
+    .await?;
+    assert_eq!(read.status(), StatusCode::OK);
+    let state: Value = read.json().await?;
+    let original_etag = state["etag"]
+        .as_str()
+        .expect("loop-state read should return an ETag")
+        .to_string();
+    log.record(format!(
+        "task_id={} original_etag={original_etag}",
+        task.task_id
+    ));
+
+    let url = server.api_url(&format!("/tasks/{}/loop-state", task.task_id));
+    let left = {
+        let http = http.clone();
+        let token = token.clone();
+        let etag = original_etag.clone();
+        let url = url.clone();
+        async move {
+            http.put(url)
+                .header("Authorization", format!("AhSdkToken {token}"))
+                .header("If-Match", etag)
+                .json(&json!({"phase": "left"}))
+                .send()
+                .await
+                .map(|response| response.status())
+        }
+    };
+    let right = {
+        let http = http.clone();
+        let token = token.clone();
+        let etag = original_etag.clone();
+        async move {
+            http.put(url)
+                .header("Authorization", format!("AhSdkToken {token}"))
+                .header("If-Match", etag)
+                .json(&json!({"phase": "right"}))
+                .send()
+                .await
+                .map(|response| response.status())
+        }
+    };
+    let (left_status, right_status) = tokio::join!(left, right);
+    let statuses = vec![left_status?, right_status?];
+    log.record(format!("concurrent_write_statuses={statuses:?}"));
+    assert_eq!(
+        statuses.iter().filter(|status| **status == StatusCode::OK).count(),
+        1
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::PRECONDITION_FAILED)
+            .count(),
+        1
+    );
+
+    let persisted_before_restart: Value = sdk_request(
+        &http,
+        Method::GET,
+        server.api_url(&format!("/tasks/{}/loop-state", task.task_id)),
+        &token,
+        None,
+    )
+    .await?
+    .json()
+    .await?;
+    let persisted_phase = persisted_before_restart["stateJson"]["phase"]
+        .as_str()
+        .expect("winning loop-state phase should persist")
+        .to_string();
+    server.stop().await;
+
+    let restarted = create_m19_server(temp.path(), false).await?;
+    let restarted_token = restarted.mint_sdk_token(&task.task_id)?;
+    let persisted_after_restart: Value = sdk_request(
+        &http,
+        Method::GET,
+        restarted.api_url(&format!("/tasks/{}/loop-state", task.task_id)),
+        &restarted_token,
+        None,
+    )
+    .await?
+    .json()
+    .await?;
+    assert_eq!(
+        persisted_after_restart["stateJson"]["phase"],
+        persisted_phase.as_str()
+    );
+    restarted.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn e2e_complete_rest_m19_sdk_token_inside_manager_agent() -> anyhow::Result<()> {
+    let mut log = TestLog::new("sdk-token-inside-manager-agent");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let result_path = temp.path().join("manager-result.json");
+    let script_path = temp.path().join("manager-harness-m19.js");
+    fs::write(
+        &script_path,
+        r#"
+const fs = require('node:fs');
+
+(async () => {
+  const resultPath = process.env.M19_MANAGER_RESULT;
+  const sdkToken = process.env.AH_SDK_TOKEN;
+  const sdkBaseUrl = process.env.AH_SDK_BASE_URL;
+  const ahEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('AH_')));
+  const fullRestVars = ['AH_API_KEY', 'AH_REST_TOKEN', 'AH_API_TOKEN', 'AH_JWT_TOKEN'];
+  const fullRestPresent = fullRestVars.filter((key) => process.env[key]);
+  const headers = { Authorization: `AhSdkToken ${sdkToken}` };
+  const discovery = await fetch(`${sdkBaseUrl}/sdk`, { headers });
+  const discoveryJson = await discovery.json();
+  const loopState = await fetch(`${sdkBaseUrl}/tasks/${discoveryJson.taskId}/loop-state`, { headers });
+  const forbidden = await fetch(`${sdkBaseUrl}/tasks`, { headers });
+  const result = {
+    hasSdkToken: Boolean(sdkToken),
+    sdkBaseUrl,
+    discoveryStatus: discovery.status,
+    taskId: discoveryJson.taskId,
+    loopStateStatus: loopState.status,
+    forbiddenStatus: forbidden.status,
+    ahEnvKeys: Object.keys(ahEnv).sort(),
+    fullRestPresent,
+  };
+  fs.writeFileSync(resultPath, JSON.stringify(result, null, 2));
+  if (!result.hasSdkToken || result.discoveryStatus !== 200 || result.loopStateStatus !== 200 || result.forbiddenStatus !== 403 || fullRestPresent.length !== 0) {
+    process.exit(1);
+  }
+})().catch((error) => {
+  fs.writeFileSync(process.env.M19_MANAGER_RESULT, JSON.stringify({ error: String(error), stack: error.stack }, null, 2));
+  process.exit(1);
+});
+"#,
+    )?;
+    let _script_guard = EnvGuard::set("AH_MANAGER_HARNESS_SCRIPT", script_path.to_string_lossy());
+    let _result_guard = EnvGuard::set("M19_MANAGER_RESULT", result_path.to_string_lossy());
+    let server = create_m19_server(temp.path(), true).await?;
+
+    let mut request = sample_task_request(&workspace, "M19 manager harness SDK env");
+    request.task_executor = Some(TaskExecutorRequest::manager_harness());
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client.create_task(&request).await?;
+    log.record(format!(
+        "task_id={} result={}",
+        task.task_id,
+        result_path.display()
+    ));
+
+    let result = wait_for_json_file(&result_path, Duration::from_secs(15)).await?;
+    log.record(serde_json::to_string_pretty(&result)?);
+    assert_eq!(result["taskId"], task.task_id);
+    assert_eq!(result["hasSdkToken"], true);
+    assert_eq!(result["discoveryStatus"], 200);
+    assert_eq!(result["loopStateStatus"], 200);
+    assert_eq!(result["forbiddenStatus"], 403);
+    assert_eq!(result["fullRestPresent"].as_array().unwrap().len(), 0);
+    let ah_env_keys = result["ahEnvKeys"].as_array().expect("ahEnvKeys");
+    assert_eq!(
+        ah_env_keys.as_slice(),
+        &[json!("AH_SDK_BASE_URL"), json!("AH_SDK_TOKEN")]
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn e2e_complete_rest_m19_planning_loop() -> anyhow::Result<()> {
+    let mut log = TestLog::new("planning-loop");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 planning loop").await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let sdk_base_url = format!("{}/api/v1", server.base_url);
+    log.record(format!(
+        "task_id={} sdk_base_url={sdk_base_url}",
+        task.task_id
+    ));
+
+    let ts_result = temp.path().join("ts-driver-result.json");
+    let ts_driver = temp.path().join("m19-ts-driver.ts");
+    write_ts_driver(&ts_driver, &repo_root())?;
+    run_ts_driver(&ts_driver, &sdk_base_url, &token, &ts_result, &mut log).await?;
+    let ts_json = read_json_file(&ts_result)?;
+    assert_driver_result(&ts_json, "ts", &task.task_id);
+
+    let py_result = temp.path().join("py-driver-result.json");
+    let py_driver = temp.path().join("m19_python_driver.py");
+    write_python_driver(&py_driver, &repo_root())?;
+    run_python_driver(&py_driver, &sdk_base_url, &token, &py_result, &mut log).await?;
+    let py_json = read_json_file(&py_result)?;
+    assert_driver_result(&py_json, "python", &task.task_id);
+
+    server.stop().await;
+
+    let restarted = create_m19_server(temp.path(), false).await?;
+    let restarted_token = restarted.mint_sdk_token(&task.task_id)?;
+    let final_state = sdk_request(
+        &Client::new(),
+        Method::GET,
+        restarted.api_url(&format!("/tasks/{}/loop-state", task.task_id)),
+        &restarted_token,
+        None,
+    )
+    .await?
+    .json::<Value>()
+    .await?;
+    assert_eq!(final_state["stateJson"]["driver"], "python");
+    assert_eq!(final_state["stateJson"]["restarted"], true);
+
+    restarted.stop().await;
+    Ok(())
+}
+
+async fn wait_for_json_file(path: &Path, timeout: Duration) -> anyhow::Result<Value> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if path.exists() {
+            return read_json_file(path);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("timed out waiting for {}", path.display());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn read_json_file(path: &Path) -> anyhow::Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crate should be under crates/ah-rest-server")
+        .to_path_buf()
+}
+
+fn write_ts_driver(path: &Path, repo_root: &Path) -> anyhow::Result<()> {
+    let module = format!(
+        "file://{}",
+        repo_root.join("js-libs/sdk/src/index.ts").display()
+    );
+    fs::write(
+        path,
+        format!(
+            r#"
+import fs from 'node:fs';
+import {{ LoopStateConflict, SdkScopeViolation, TaskOrchestrationSDK }} from '{module}';
+
+async function main() {{
+  const sdk = new TaskOrchestrationSDK({{
+    baseUrl: process.env.AH_SDK_BASE_URL,
+    token: process.env.AH_SDK_TOKEN,
+  }});
+  const capabilities = await sdk.discover();
+  if (!capabilities.capabilities.includes('spawnSession') || !capabilities.capabilities.includes('writeLoopState')) {{
+    throw new Error(`missing SDK capabilities: ${{capabilities.capabilities.join(',')}}`);
+  }}
+  const session = await sdk.spawnSession({{ role: 'implementation', prompt: 'TypeScript SDK planning loop implementation session' }});
+  const before = await sdk.readLoopState();
+  const write = await sdk.writeLoopState({{ driver: 'ts', restarted: false, sessionId: session.id }}, before.etag);
+  try {{
+    await sdk.writeLoopState({{ stale: true }}, before.etag);
+    throw new Error('stale loop-state write unexpectedly succeeded');
+  }} catch (error) {{
+    if (!(error instanceof LoopStateConflict)) {{
+      throw error;
+    }}
+  }}
+  const restarted = new TaskOrchestrationSDK({{
+    baseUrl: process.env.AH_SDK_BASE_URL,
+    token: process.env.AH_SDK_TOKEN,
+  }});
+  const persisted = await restarted.readLoopState();
+  if (persisted.stateJson.driver !== 'ts') {{
+    throw new Error('loop-state did not persist across SDK restart');
+  }}
+  await restarted.appendMilestoneEntry({{
+    type: 'manager_note',
+    milestoneId: 'M19',
+    payload: {{ driver: 'ts', sessionId: session.id }},
+  }});
+  await restarted.memory.write('notes.md', 'typescript planning memory');
+  await restarted.memory.append('notes.md', '\nsub-session=' + session.id);
+  const memory = await restarted.memory.read('notes.md');
+  const matches = await restarted.memory.search('typescript');
+  const notification = await restarted.channels.notify({{
+    category: 'status',
+    urgency: 'low',
+    title: 'M19 TypeScript',
+    body: 'planning loop driver finished',
+  }});
+  const forbidden = await restarted.rawRequest('/tasks', {{ method: 'POST', body: JSON.stringify({{ prompt: 'blocked' }}) }});
+  if (forbidden.status !== 403) {{
+    throw new SdkScopeViolation(`expected full REST endpoint to be forbidden, got ${{forbidden.status}}`, forbidden.status);
+  }}
+  fs.writeFileSync(process.env.M19_DRIVER_RESULT, JSON.stringify({{
+    driver: 'ts',
+    taskId: capabilities.taskId,
+    sessionId: session.id,
+    writeEtag: write.etag,
+    persisted,
+    memory,
+    matches,
+    notification,
+    forbiddenStatus: forbidden.status,
+  }}, null, 2));
+}}
+
+main();
+"#
+        ),
+    )?;
+    Ok(())
+}
+
+async fn run_ts_driver(
+    driver: &Path,
+    sdk_base_url: &str,
+    token: &str,
+    result: &Path,
+    log: &mut TestLog,
+) -> anyhow::Result<()> {
+    let output = Command::new("yarn")
+        .arg("tsx")
+        .arg(driver)
+        .current_dir(repo_root())
+        .env("AH_SDK_BASE_URL", sdk_base_url)
+        .env("AH_SDK_TOKEN", token)
+        .env("M19_DRIVER_RESULT", result)
+        .output()
+        .await?;
+    log.record(format!("ts status={}", output.status));
+    log.record(String::from_utf8_lossy(&output.stdout));
+    log.record(String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "TypeScript SDK driver failed");
+    Ok(())
+}
+
+fn write_python_driver(path: &Path, repo_root: &Path) -> anyhow::Result<()> {
+    let sdk_path = repo_root.join("python-libs/agent-harbor-sdk");
+    fs::write(
+        path,
+        format!(
+            r#"
+import json
+import os
+import sys
+sys.path.insert(0, {sdk_path:?})
+from agent_harbor import LoopStateConflict, SdkScopeViolation, TaskOrchestrationSDK
+
+sdk = TaskOrchestrationSDK()
+capabilities = sdk.discover()
+if 'spawnSession' not in capabilities['capabilities'] or 'writeLoopState' not in capabilities['capabilities']:
+    raise RuntimeError(f"missing SDK capabilities: {{capabilities['capabilities']}}")
+session = sdk.spawn_session(role='implementation', prompt='Python SDK planning loop implementation session')
+before = sdk.read_loop_state()
+write = sdk.write_loop_state({{'driver': 'python', 'restarted': False, 'sessionId': session['id']}}, before.etag)
+try:
+    sdk.write_loop_state({{'stale': True}}, before.etag)
+    raise RuntimeError('stale loop-state write unexpectedly succeeded')
+except LoopStateConflict:
+    pass
+restarted = TaskOrchestrationSDK()
+persisted_before = restarted.read_loop_state()
+if persisted_before.state_json.get('driver') != 'python':
+    raise RuntimeError('loop-state did not persist across SDK restart')
+write_restart = restarted.write_loop_state({{'driver': 'python', 'restarted': True, 'sessionId': session['id']}}, persisted_before.etag)
+persisted = restarted.read_loop_state()
+restarted.append_milestone_entry(entry_type='manager_note', milestone_id='M19', payload={{'driver': 'python', 'sessionId': session['id']}})
+restarted.memory.write('python-notes.md', 'python planning memory')
+restarted.memory.append('python-notes.md', '\nsub-session=' + session['id'])
+memory = restarted.memory.read('python-notes.md')
+matches = restarted.memory.search('python')
+notification = restarted.channels.notify(category='status', urgency='low', title='M19 Python', body='planning loop driver finished')
+try:
+    restarted.request('/tasks', method='POST', body={{'prompt': 'blocked'}})
+    raise RuntimeError('full REST endpoint unexpectedly succeeded')
+except SdkScopeViolation as error:
+    forbidden_status = error.status
+with open(os.environ['M19_DRIVER_RESULT'], 'w', encoding='utf-8') as handle:
+    json.dump({{
+        'driver': 'python',
+        'taskId': capabilities['taskId'],
+        'sessionId': session['id'],
+        'writeEtag': write['etag'],
+        'writeRestartEtag': write_restart['etag'],
+        'persisted': {{'stateJson': persisted.state_json, 'etag': persisted.etag}},
+        'memory': memory,
+        'matches': matches,
+        'notification': notification,
+        'forbiddenStatus': forbidden_status,
+    }}, handle, indent=2)
+"#,
+            sdk_path = sdk_path.to_string_lossy()
+        ),
+    )?;
+    Ok(())
+}
+
+async fn run_python_driver(
+    driver: &Path,
+    sdk_base_url: &str,
+    token: &str,
+    result: &Path,
+    log: &mut TestLog,
+) -> anyhow::Result<()> {
+    let sdk_path = repo_root().join("python-libs/agent-harbor-sdk");
+    let output = Command::new("python3")
+        .arg(driver)
+        .env("PYTHONPATH", sdk_path)
+        .env("AH_SDK_BASE_URL", sdk_base_url)
+        .env("AH_SDK_TOKEN", token)
+        .env("M19_DRIVER_RESULT", result)
+        .output()
+        .await?;
+    log.record(format!("python status={}", output.status));
+    log.record(String::from_utf8_lossy(&output.stdout));
+    log.record(String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "Python SDK driver failed");
+    Ok(())
+}
+
+fn assert_driver_result(result: &Value, expected_driver: &str, task_id: &str) {
+    assert_eq!(result["driver"], expected_driver);
+    assert_eq!(result["taskId"], task_id);
+    assert_eq!(result["forbiddenStatus"], 403);
+    assert!(result["sessionId"].as_str().unwrap().len() > 10);
+    assert!(result["writeEtag"].as_str().unwrap().starts_with('"'));
+    assert!(result["memory"]["filename"].as_str().unwrap().ends_with(".md"));
+    assert!(
+        result["matches"]
+            .as_array()
+            .expect("matches array")
+            .iter()
+            .any(|item| item["score"].as_f64().unwrap_or_default() > 0.0)
+    );
+    assert!(result["notification"]["delivered"].is_boolean());
+    assert_eq!(result["persisted"]["stateJson"]["driver"], expected_driver);
+}

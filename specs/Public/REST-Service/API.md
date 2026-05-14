@@ -2028,6 +2028,66 @@ On failure:
 }
 ```
 
+##### Manager SDK Notifications
+
+- `POST /api/v1/manager/notifications`
+
+Task-scoped Manager SDK endpoint. Requires `Authorization: AhSdkToken <token>`.
+The server resolves the active communication channel and returns whether the
+notification was delivered.
+
+Request:
+
+```json
+{
+  "category": "status",
+  "urgency": "low",
+  "title": "M19 status",
+  "body": "Planning loop iteration completed",
+  "links": [{ "label": "Task", "href": "agent-harbor://tasks/t-123" }]
+}
+```
+
+Response `200 OK`:
+
+```json
+{
+  "id": "msg-01HVZ...",
+  "delivered": true,
+  "error": null
+}
+```
+
+#### TaskOrchestrationSDK
+
+Manager agents use raw HTTP with `Authorization: AhSdkToken <token>` or the
+thin TypeScript/Python wrappers described in
+[Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md). SDK tokens are
+task-scoped: any endpoint outside this allowlist returns `403`, as does any SDK
+endpoint addressed to another task or another task's session.
+
+M19 limitation: SDK tokens carry task scope but not tenant claims. Multi-tenant
+deployments currently resolve `AhSdkToken` requests through the default tenant
+context; tenant-bound SDK tokens are future work.
+
+- `GET /api/v1/sdk` - discover SDK version, task id, and capabilities.
+- `POST /api/v1/tasks/{id}/sub-sessions` - spawn a task-scoped sub-session
+  using infrastructure choices inherited from the task.
+- `GET /api/v1/tasks/{id}/loop-state` - read task loop state. The response body
+  includes `stateJson` and `etag`, and the HTTP response carries the same ETag.
+- `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires
+  `If-Match`; stale values return `412 Precondition Failed`.
+- `POST /api/v1/tasks/{id}/milestones/append` - append a typed SDK entry to the
+  task's `*.milestones.org` file.
+- `GET /api/v1/tasks/{id}/memory/{filename}` - read manager memory.
+- `PUT /api/v1/tasks/{id}/memory/{filename}` - atomically replace manager
+  memory.
+- `POST /api/v1/tasks/{id}/memory/{filename}/append` - append manager memory.
+- `POST /api/v1/tasks/{id}/memory/search` - search manager memory files.
+
+Memory filenames must match `^[a-z0-9][a-z0-9-]{0,62}\.md$`. The server
+enforces a 1 MiB per-file cap and a 50 MiB per-task memory workspace cap.
+
 #### Semantic Search
 
 Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search over project documentation stored in `.ah/semantic-index.db`).
@@ -3507,6 +3567,16 @@ claims that an endpoint exists.
 | implemented | PATCH /api/v1/manager/channels/{id}                     | ah manager channels update <CHANNEL_ID>                                     | -                                                                                |
 | implemented | DELETE /api/v1/manager/channels/{id}                    | ah manager channels delete <CHANNEL_ID>                                     | -                                                                                |
 | implemented | POST /api/v1/manager/channels/{id}/test                 | ah manager channels test <CHANNEL_ID>                                       | -                                                                                |
+| implemented | GET /api/v1/sdk                                         | none                                                                        | TaskOrchestrationSDK capability discovery                                        |
+| implemented | POST /api/v1/tasks/{id}/sub-sessions                    | none                                                                        | TaskOrchestrationSDK task-scoped sub-session spawn                               |
+| implemented | GET /api/v1/tasks/{id}/loop-state                       | none                                                                        | TaskOrchestrationSDK loop-state read with ETag                                   |
+| implemented | PUT /api/v1/tasks/{id}/loop-state                       | none                                                                        | TaskOrchestrationSDK loop-state write with If-Match                              |
+| implemented | POST /api/v1/tasks/{id}/milestones/append               | none                                                                        | TaskOrchestrationSDK milestone append                                            |
+| implemented | GET /api/v1/tasks/{id}/memory/{filename}                | none                                                                        | TaskOrchestrationSDK manager memory read                                         |
+| implemented | PUT /api/v1/tasks/{id}/memory/{filename}                | none                                                                        | TaskOrchestrationSDK manager memory replace                                      |
+| implemented | POST /api/v1/tasks/{id}/memory/{filename}/append        | none                                                                        | TaskOrchestrationSDK manager memory append                                       |
+| implemented | POST /api/v1/tasks/{id}/memory/search                   | none                                                                        | TaskOrchestrationSDK manager memory search                                       |
+| implemented | POST /api/v1/manager/notifications                      | none                                                                        | TaskOrchestrationSDK outbound notification                                       |
 | planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume              |
 | planned     | none                                                    | ah session attach <SESSION_ID>                                              | Local multiplexer attach has no REST endpoint or CLI implementation in M18       |
 | planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18 |

@@ -203,6 +203,26 @@ Select SPEC_WRITING when:
 | Clear requirements | Yes               | Yes               | No                | Partially        | No (to be defined)|
 | Existing specs     | N/A               | Cover the task    | Partial coverage  | Partial          | No coverage       |
 | Output             | Code changes      | Code + status     | Research + code   | Variable         | Spec + code       |
+
+# Manager SDK Tool Surface
+
+When this startup or manager session is launched by REST, Agent Harbor API
+access is limited to the task-scoped TaskOrchestrationSDK. The process receives
+\`AH_SDK_TOKEN\` and \`AH_SDK_BASE_URL\`; use SDK capabilities only:
+
+- discover capabilities
+- spawn task-scoped sub-sessions
+- subscribe to session events
+- read task/session/milestone state
+- read/write loop-state with ETag conflict handling
+- append milestone entries
+- read/write/append/search manager memory
+- use task-scoped context-files and feedback APIs
+- send outbound notifications with \`channels.notify\`
+
+Do not create tasks or mutate infrastructure knobs such as agents, runtimes,
+sandbox, fleet, executor hosts, user preferences, channel registrations, admin
+state, credentials, or billing. Those decisions are made before manager launch.
 `;
 
 /**

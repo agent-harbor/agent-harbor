@@ -789,6 +789,8 @@ impl TaskExecutor for AgentHarborExecutor {
         // Set working directory
         cmd.current_dir(&config.working_dir);
 
+        scrub_agent_harbor_env(&mut cmd);
+
         // Add environment variables from the Node.js command (e.g., ELECTRON_RUN_AS_NODE)
         for (key, value) in &self.nodejs_command.env_vars {
             cmd.env(key, value);
@@ -1009,6 +1011,8 @@ impl TaskExecutor for ManagerHarnessExecutor {
         // Set working directory
         cmd.current_dir(&config.working_dir);
 
+        scrub_agent_harbor_env(&mut cmd);
+
         // Add environment variables from the Node.js command (e.g., ELECTRON_RUN_AS_NODE)
         for (key, value) in &self.nodejs_command.env_vars {
             cmd.env(key, value);
@@ -1063,6 +1067,14 @@ impl TaskExecutor for ManagerHarnessExecutor {
 
     fn description(&self) -> &'static str {
         "Orchestrated execution via the manager harness"
+    }
+}
+
+fn scrub_agent_harbor_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AH_") {
+            cmd.env_remove(key);
+        }
     }
 }
 

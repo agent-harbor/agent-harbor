@@ -87,6 +87,24 @@ endpoints:
     scenarios: [complete-rest-m19-planning-loop]
   - endpoint: POST /api/v1/tasks/{id}/context-files/{name}/append
     scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: GET /api/v1/sdk
+    scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: POST /api/v1/tasks/{id}/sub-sessions
+    scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: GET /api/v1/tasks/{id}/loop-state
+    scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: PUT /api/v1/tasks/{id}/loop-state
+    scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: POST /api/v1/tasks/{id}/milestones/append
+    scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: GET /api/v1/tasks/{id}/memory/{filename}
+    scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: PUT /api/v1/tasks/{id}/memory/{filename}
+    scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: POST /api/v1/tasks/{id}/memory/{filename}/append
+    scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: POST /api/v1/tasks/{id}/memory/search
+    scenarios: [complete-rest-m19-planning-loop]
   - endpoint: POST /api/v1/sessions
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/sessions
@@ -246,6 +264,8 @@ endpoints:
         complete-rest-m19-sdk-token-inside-manager-agent,
         complete-rest-m18-cli-blackbox-against-server,
       ]
+  - endpoint: POST /api/v1/manager/notifications
+    scenarios: [complete-rest-m19-planning-loop]
   - endpoint: GET /api/v1/user/preferences
     scenarios: [complete-rest-harness-foundation]
   - endpoint: PUT /api/v1/user/preferences

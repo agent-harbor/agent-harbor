@@ -79,6 +79,7 @@ async fn spawn_export_server(
         tray_metrics: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer,
+        sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
     };
 
     let server = Server::with_state(config, state).await?;

@@ -1,0 +1,986 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Manager-facing TaskOrchestrationSDK REST subset.
+
+use crate::error::{ServerError, ServerResult};
+use crate::models::InternalSession;
+use crate::sdk_auth::SdkAuthContext;
+use crate::state::AppState;
+use ah_core::channel_registry::ChannelRegistry;
+use ah_core::communication::{ChannelMessage, ChannelRouter, MessageId, Urgency};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{TaskId, TaskLaunchParamsRecord, TaskStore, TenantContext};
+use ah_rest_api_contract::{
+    FilterQuery, RuntimeConfig, RuntimeType, Session, SessionLinks, SessionStatus, TaskInfo,
+    TaskSessionInfo, VcsInfo, WorkspaceInfo,
+};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use tokio::sync::Mutex as AsyncMutex;
+
+const SDK_VERSION: &str = "1.0";
+const MEMORY_FILE_LIMIT_BYTES: u64 = 1024 * 1024;
+const MEMORY_WORKSPACE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
+static LOOP_STATE_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
+    OnceLock::new();
+
+const SDK_CAPABILITIES: &[&str] = &[
+    "spawnSession",
+    "pauseSession",
+    "resumeSession",
+    "stopSession",
+    "cancelSession",
+    "branchSession",
+    "subscribeEvents",
+    "readTask",
+    "readTaskSessions",
+    "readMilestones",
+    "appendMilestoneEntry",
+    "readLoopState",
+    "writeLoopState",
+    "contextFiles",
+    "feedback",
+    "memory",
+    "channels.notify",
+];
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkCapabilitiesResponse {
+    version: &'static str,
+    task_id: String,
+    capabilities: &'static [&'static str],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnSubSessionRequest {
+    role: String,
+    prompt: String,
+    #[serde(default)]
+    parent_session_ids: Vec<String>,
+    #[serde(default)]
+    continues_from: Option<String>,
+    #[serde(default)]
+    compaction_prompt: Option<String>,
+    #[serde(default)]
+    labels: HashMap<String, String>,
+    #[serde(default)]
+    metadata: Value,
+    #[serde(default)]
+    timeout_minutes: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopStateReadResponse {
+    state_json: Value,
+    etag: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LoopStateWriteResponse {
+    etag: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppendMilestoneEntryRequest {
+    #[serde(rename = "type")]
+    entry_type: String,
+    milestone_id: String,
+    #[serde(default)]
+    payload: Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppendMilestoneEntryResponse {
+    file: String,
+    milestone_id: String,
+    entry_type: String,
+    appended_bytes: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemoryWriteRequest {
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemoryAppendRequest {
+    entry: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemorySearchRequest {
+    query: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryFileResponse {
+    filename: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    size: u64,
+    etag: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemorySearchResponse {
+    results: Vec<MemorySearchMatch>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemorySearchMatch {
+    filename: String,
+    snippet: String,
+    score: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NotificationLink {
+    label: String,
+    href: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendNotificationRequest {
+    category: String,
+    urgency: String,
+    title: String,
+    body: String,
+    #[serde(default)]
+    links: Vec<NotificationLink>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendNotificationResponse {
+    id: String,
+    delivered: bool,
+    error: Option<String>,
+}
+
+pub async fn discover_sdk(
+    Extension(sdk): Extension<SdkAuthContext>,
+) -> ServerResult<Json<SdkCapabilitiesResponse>> {
+    Ok(Json(SdkCapabilitiesResponse {
+        version: SDK_VERSION,
+        task_id: sdk.task_id,
+        capabilities: SDK_CAPABILITIES,
+    }))
+}
+
+pub async fn spawn_sub_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Json(request): Json<SpawnSubSessionRequest>,
+) -> ServerResult<(StatusCode, Json<TaskSessionInfo>)> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    validate_sub_session_role(&request.role)?;
+    if request.prompt.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "sub-session prompt cannot be empty".to_string(),
+        ));
+    }
+
+    let task = task_record(&state, &tenant_ctx, &task_id).await?;
+    let existing = task_sessions(&state, &task_id).await?;
+    let template = existing.first();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now();
+    let workspace_path = task
+        .workspace_path
+        .clone()
+        .or_else(|| template.map(|session| session.workspace.mount_path.clone()))
+        .unwrap_or_else(|| ".".to_string());
+
+    let mut labels = request.labels;
+    labels.insert("sdk.role".to_string(), request.role.clone());
+    if let Some(timeout_minutes) = request.timeout_minutes {
+        labels.insert(
+            "sdk.timeoutMinutes".to_string(),
+            timeout_minutes.to_string(),
+        );
+    }
+    if !request.metadata.is_null() {
+        labels.insert(
+            "sdk.metadata".to_string(),
+            serde_json::to_string(&request.metadata).unwrap_or_else(|_| "{}".to_string()),
+        );
+    }
+
+    let prompt = request
+        .compaction_prompt
+        .as_ref()
+        .map(|compaction| format!("{compaction}\n\n{}", request.prompt))
+        .unwrap_or_else(|| request.prompt.clone());
+
+    let session = Session {
+        id: session_id.clone(),
+        tenant_id: template.and_then(|session| session.tenant_id.clone()),
+        project_id: template.and_then(|session| session.project_id.clone()),
+        task: TaskInfo {
+            prompt: prompt.clone(),
+            attachments: HashMap::new(),
+            labels: labels.clone(),
+        },
+        agent: template.map(|session| session.agent.clone()).unwrap_or_else(default_agent),
+        runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
+        workspace: WorkspaceInfo {
+            snapshot_provider: template
+                .map(|session| session.workspace.snapshot_provider.clone())
+                .unwrap_or_else(|| "in_place".to_string()),
+            mount_path: workspace_path.clone(),
+            host: template.and_then(|session| session.workspace.host.clone()),
+            devcontainer_details: template
+                .and_then(|session| session.workspace.devcontainer_details.clone()),
+        },
+        vcs: template.map(|session| session.vcs.clone()).unwrap_or_else(|| VcsInfo {
+            repo_url: None,
+            branch: None,
+            commit: None,
+        }),
+        sandbox: template.and_then(|session| session.sandbox.clone()),
+        llm_provider: template.and_then(|session| session.llm_provider.clone()),
+        status: SessionStatus::Queued,
+        started_at: None,
+        ended_at: None,
+        parent_session_ids: request.parent_session_ids.clone(),
+        continues_from: request.continues_from.clone(),
+        forked_from: None,
+        agentfs_branch_id: None,
+        base_snapshot: None,
+        head_snapshot: None,
+        links: SessionLinks {
+            self_link: format!("/api/v1/sessions/{session_id}"),
+            events: format!("/api/v1/sessions/{session_id}/events"),
+            logs: format!("/api/v1/sessions/{session_id}/logs"),
+        },
+    };
+
+    let launch_params = TaskLaunchParamsRecord {
+        id: 0,
+        session_id: session_id.clone(),
+        prompt: prompt.clone(),
+        repo_url: session.vcs.repo_url.clone(),
+        branch: session.vcs.branch.clone(),
+        commit: session.vcs.commit.clone(),
+        delivery: None,
+        instances: Some(1),
+        labels: if labels.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&labels).unwrap_or_default())
+        },
+        browser_automation: 1,
+        browser_profile: None,
+        chatgpt_username: None,
+        codex_workspace: Some(workspace_path),
+    };
+
+    let internal = InternalSession {
+        session: session.clone(),
+        created_at: now,
+        updated_at: now,
+        logs: Vec::new(),
+        events: vec![ah_rest_api_contract::SessionEvent::status(
+            SessionStatus::Queued,
+            now.timestamp_millis() as u64,
+        )],
+        observed_timeline: None,
+    };
+    state
+        .session_store
+        .insert_session(internal, Some(task_id.clone()), Some(launch_params))
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to create sub-session: {err}")))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(TaskSessionInfo {
+            id: session_id,
+            role: Some(request.role),
+            iteration: None,
+            status: session.status.to_string(),
+            started_at: String::new(),
+            ended_at: None,
+            parent_session_ids: session.parent_session_ids,
+            continues_from: session.continues_from,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: None,
+            head_snapshot: None,
+            prompt: Some(prompt),
+        }),
+    ))
+}
+
+pub async fn read_loop_state(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Response> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    let path = loop_state_path(&state, &tenant_ctx, &task_id).await?;
+    let (state_json, etag) = read_loop_state_file(&path).await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag)
+            .map_err(|err| ServerError::Internal(format!("invalid ETag: {err}")))?,
+    );
+    Ok((
+        StatusCode::OK,
+        headers,
+        Json(LoopStateReadResponse { state_json, etag }),
+    )
+        .into_response())
+}
+
+pub async fn write_loop_state(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    Json(new_state): Json<Value>,
+) -> ServerResult<Response> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    let path = loop_state_path(&state, &tenant_ctx, &task_id).await?;
+    let lock = loop_state_lock(&path)?;
+    let _guard = lock.lock().await;
+    let (_, current_etag) = read_loop_state_file(&path).await?;
+    let if_match = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ServerError::BadRequest("If-Match header is required".to_string()))?;
+    if if_match.trim() != "*" && if_match.trim() != current_etag {
+        return Err(ServerError::PreconditionFailed(format!(
+            "If-Match '{}' does not match current loop-state ETag '{}'",
+            if_match.trim(),
+            current_etag
+        )));
+    }
+
+    let bytes = serde_json::to_vec_pretty(&new_state)
+        .map_err(|err| ServerError::BadRequest(format!("invalid loop state JSON: {err}")))?;
+    write_atomic(&path, &bytes)
+        .map_err(|err| ServerError::Internal(format!("failed to write loop-state: {err}")))?;
+    let etag = etag_for_bytes(&bytes);
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag)
+            .map_err(|err| ServerError::Internal(format!("invalid ETag: {err}")))?,
+    );
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        Json(LoopStateWriteResponse { etag }),
+    )
+        .into_response())
+}
+
+pub async fn append_milestone_entry(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Json(request): Json<AppendMilestoneEntryRequest>,
+) -> ServerResult<Json<AppendMilestoneEntryResponse>> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    validate_milestone_entry_type(&request.entry_type)?;
+    let task = task_record(&state, &tenant_ctx, &task_id).await?;
+    let workspace = task_workspace(&task, &task_id)?;
+    let file = find_milestone_file(&workspace, &request.milestone_id)?;
+    let entry = format_milestone_entry(&request)?;
+    insert_milestone_entry(&file, &request.milestone_id, &entry)?;
+
+    Ok(Json(AppendMilestoneEntryResponse {
+        file: file.strip_prefix(&workspace).unwrap_or(&file).to_string_lossy().to_string(),
+        milestone_id: request.milestone_id,
+        entry_type: request.entry_type,
+        appended_bytes: entry.len(),
+    }))
+}
+
+pub async fn read_memory(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path((task_id, filename)): Path<(String, String)>,
+) -> ServerResult<Json<MemoryFileResponse>> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
+    let content = tokio::fs::read_to_string(&path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ServerError::NotFound(format!("memory file '{filename}' not found"))
+        } else {
+            ServerError::Internal(format!("failed to read memory file: {err}"))
+        }
+    })?;
+    let size = content.len() as u64;
+    Ok(Json(MemoryFileResponse {
+        filename,
+        etag: etag_for_bytes(content.as_bytes()),
+        content: Some(content),
+        size,
+    }))
+}
+
+pub async fn write_memory(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path((task_id, filename)): Path<(String, String)>,
+    Json(request): Json<MemoryWriteRequest>,
+) -> ServerResult<Json<MemoryFileResponse>> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
+    enforce_memory_size(&path, request.content.as_bytes()).await?;
+    write_atomic(&path, request.content.as_bytes())
+        .map_err(|err| ServerError::Internal(format!("failed to write memory file: {err}")))?;
+    Ok(Json(MemoryFileResponse {
+        filename,
+        size: request.content.len() as u64,
+        etag: etag_for_bytes(request.content.as_bytes()),
+        content: None,
+    }))
+}
+
+pub async fn append_memory(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path((task_id, filename)): Path<(String, String)>,
+    Json(request): Json<MemoryAppendRequest>,
+) -> ServerResult<Json<MemoryFileResponse>> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
+    let mut bytes = tokio::fs::read(&path).await.unwrap_or_default();
+    bytes.extend_from_slice(request.entry.as_bytes());
+    enforce_memory_size(&path, &bytes).await?;
+    write_atomic(&path, &bytes)
+        .map_err(|err| ServerError::Internal(format!("failed to append memory file: {err}")))?;
+    Ok(Json(MemoryFileResponse {
+        filename,
+        size: bytes.len() as u64,
+        etag: etag_for_bytes(&bytes),
+        content: None,
+    }))
+}
+
+pub async fn search_memory(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Json(request): Json<MemorySearchRequest>,
+) -> ServerResult<Json<MemorySearchResponse>> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    if request.query.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "memory search query cannot be empty".to_string(),
+        ));
+    }
+    let memory_dir = memory_dir(&state, &tenant_ctx, &task_id).await?;
+    let query = request.query.to_lowercase();
+    let mut results = Vec::new();
+
+    let entries = match std::fs::read_dir(&memory_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Json(MemorySearchResponse {
+                results: Vec::new(),
+            }));
+        }
+        Err(err) => {
+            return Err(ServerError::Internal(format!(
+                "failed to read memory directory: {err}"
+            )));
+        }
+    };
+
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            ServerError::Internal(format!("failed to read memory directory entry: {err}"))
+        })?;
+        let path = entry.path();
+        let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !path.is_file() || !is_valid_memory_filename(filename) {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let lower = content.to_lowercase();
+        let Some(idx) = lower.find(&query) else {
+            continue;
+        };
+        results.push(MemorySearchMatch {
+            filename: filename.to_string(),
+            snippet: snippet_around(&content, idx, request.query.len()),
+            score: 1.0,
+        });
+    }
+
+    results.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.filename.cmp(&right.filename))
+    });
+    results.truncate(request.limit.unwrap_or(5).min(25));
+    Ok(Json(MemorySearchResponse { results }))
+}
+
+pub async fn send_notification(
+    Extension(_sdk): Extension<SdkAuthContext>,
+    Json(request): Json<SendNotificationRequest>,
+) -> ServerResult<Json<SendNotificationResponse>> {
+    if request.title.trim().is_empty() || request.body.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "notification title and body are required".to_string(),
+        ));
+    }
+
+    let id = MessageId::new();
+    let mut content = request.body;
+    if !request.links.is_empty() {
+        content.push_str("\n\n");
+        for link in request.links {
+            content.push_str(&format!("- [{}]({})\n", link.label, link.href));
+        }
+    }
+
+    let message = ChannelMessage {
+        id: id.clone(),
+        content,
+        urgency: parse_urgency(&request.urgency)?,
+        title: Some(request.title),
+        category: Some(request.category),
+        conversation: None,
+    };
+
+    let registry = ChannelRegistry::load(&workspace_root());
+    let router = ChannelRouter::from_registry(&registry);
+    match router.route(&message) {
+        Ok(message_id) => Ok(Json(SendNotificationResponse {
+            id: message_id.0,
+            delivered: true,
+            error: None,
+        })),
+        Err(err) => Ok(Json(SendNotificationResponse {
+            id: id.0,
+            delivered: false,
+            error: Some(err.to_string()),
+        })),
+    }
+}
+
+fn ensure_sdk_task(sdk: &SdkAuthContext, task_id: &str) -> ServerResult<()> {
+    if sdk.task_id == task_id {
+        Ok(())
+    } else {
+        Err(ServerError::Forbidden(
+            "SDK token is scoped to a different task".to_string(),
+        ))
+    }
+}
+
+async fn task_record(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<ah_local_db::TaskRecord> {
+    TaskStore::new(state.db.pool(), tenant_ctx)
+        .get(&TaskId(task_id.to_string()))
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to load task: {err}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))
+}
+
+fn task_workspace(task: &ah_local_db::TaskRecord, task_id: &str) -> ServerResult<PathBuf> {
+    let Some(workspace) = task.workspace_path.as_ref() else {
+        return Err(ServerError::BadRequest(format!(
+            "Task {task_id} has no workspace path configured"
+        )));
+    };
+    Ok(PathBuf::from(workspace))
+}
+
+async fn task_sessions(state: &AppState, task_id: &str) -> ServerResult<Vec<Session>> {
+    state
+        .session_store
+        .list_sessions(&FilterQuery {
+            status: None,
+            agent: None,
+            project_id: None,
+            tenant_id: None,
+            task_id: Some(task_id.to_string()),
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to list task sessions: {err}")))
+}
+
+fn default_agent() -> AgentChoice {
+    AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    }
+}
+
+fn default_runtime() -> RuntimeConfig {
+    RuntimeConfig {
+        runtime_type: RuntimeType::Local,
+        devcontainer_path: None,
+        resources: None,
+    }
+}
+
+fn validate_sub_session_role(role: &str) -> ServerResult<()> {
+    match role {
+        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning" => {
+            Ok(())
+        }
+        _ => Err(ServerError::BadRequest(format!(
+            "unsupported SDK sub-session role '{role}'"
+        ))),
+    }
+}
+
+fn loop_state_file(workspace: &FsPath) -> PathBuf {
+    workspace.join(".ah").join("loop-state").join("loop-state.json")
+}
+
+fn loop_state_lock(path: &FsPath) -> ServerResult<Arc<AsyncMutex<()>>> {
+    let registry = LOOP_STATE_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = registry
+        .lock()
+        .map_err(|_| ServerError::Internal("loop-state lock registry poisoned".to_string()))?;
+    Ok(Arc::clone(
+        guard.entry(path.to_path_buf()).or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    ))
+}
+
+async fn loop_state_path(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<PathBuf> {
+    let task = task_record(state, tenant_ctx, task_id).await?;
+    Ok(loop_state_file(&task_workspace(&task, task_id)?))
+}
+
+async fn read_loop_state_file(path: &FsPath) -> ServerResult<(Value, String)> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => b"{}".to_vec(),
+        Err(err) => {
+            return Err(ServerError::Internal(format!(
+                "failed to read loop-state: {err}"
+            )));
+        }
+    };
+    let state_json = serde_json::from_slice(&bytes)
+        .map_err(|err| ServerError::BadRequest(format!("loop-state is not valid JSON: {err}")))?;
+    Ok((state_json, etag_for_bytes(&bytes)))
+}
+
+fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp.ah-sdk-write");
+    {
+        let mut file =
+            std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+fn etag_for_bytes(bytes: &[u8]) -> String {
+    format!("\"{}\"", blake3::hash(bytes).to_hex())
+}
+
+fn validate_milestone_entry_type(entry_type: &str) -> ServerResult<()> {
+    match entry_type {
+        "deliverable_marked_done"
+        | "milestone_started"
+        | "milestone_completed"
+        | "manager_note"
+        | "supervisor_decision" => Ok(()),
+        _ => Err(ServerError::BadRequest(format!(
+            "unsupported milestone entry type '{entry_type}'"
+        ))),
+    }
+}
+
+fn find_milestone_file(workspace: &FsPath, milestone_id: &str) -> ServerResult<PathBuf> {
+    let mut candidates = Vec::new();
+    discover_milestone_files(workspace, &mut candidates, 0)?;
+    if candidates.is_empty() {
+        return Err(ServerError::NotFound(
+            "no .milestones.org file found for task".to_string(),
+        ));
+    }
+
+    for candidate in &candidates {
+        if let Ok(content) = std::fs::read_to_string(candidate) {
+            if content.contains(&format!("** {milestone_id}:")) {
+                return Ok(candidate.clone());
+            }
+        }
+    }
+    Ok(candidates.remove(0))
+}
+
+fn discover_milestone_files(
+    dir: &FsPath,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+) -> ServerResult<()> {
+    if depth > 10 || !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir).map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to read milestone directory '{}': {err}",
+            dir.display()
+        ))
+    })? {
+        let entry = entry.map_err(|err| {
+            ServerError::Internal(format!("failed to read milestone directory entry: {err}"))
+        })?;
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            discover_milestone_files(&path, out, depth + 1)?;
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".milestones.org"))
+        {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+fn format_milestone_entry(request: &AppendMilestoneEntryRequest) -> ServerResult<String> {
+    let payload = serde_json::to_string(&request.payload)
+        .map_err(|err| ServerError::BadRequest(format!("invalid milestone payload: {err}")))?;
+    Ok(format!(
+        "\n*** SDK Entry {}\n    - type: {}\n      milestone_id: {}\n      timestamp: {}\n      payload: {}\n",
+        chrono::Utc::now().to_rfc3339(),
+        request.entry_type,
+        request.milestone_id,
+        chrono::Utc::now().to_rfc3339(),
+        payload,
+    ))
+}
+
+fn insert_milestone_entry(file: &FsPath, milestone_id: &str, entry: &str) -> ServerResult<()> {
+    let content = std::fs::read_to_string(file).map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to read milestone file '{}': {err}",
+            file.display()
+        ))
+    })?;
+    let heading = format!("** {milestone_id}:");
+    let new_content = if let Some(start) = content.find(&heading) {
+        let after_heading = start + heading.len();
+        let next = content[after_heading..]
+            .find("\n** ")
+            .map(|idx| after_heading + idx)
+            .unwrap_or(content.len());
+        let mut output = String::with_capacity(content.len() + entry.len());
+        output.push_str(&content[..next]);
+        output.push_str(entry);
+        output.push_str(&content[next..]);
+        output
+    } else {
+        let mut output = content;
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(entry);
+        output
+    };
+    write_atomic(file, new_content.as_bytes()).map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to append milestone entry to '{}': {err}",
+            file.display()
+        ))
+    })
+}
+
+async fn memory_dir(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<PathBuf> {
+    let task = task_record(state, tenant_ctx, task_id).await?;
+    Ok(task_workspace(&task, task_id)?.join(".ah").join("memory"))
+}
+
+async fn memory_file_path(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    filename: &str,
+) -> ServerResult<PathBuf> {
+    if !is_valid_memory_filename(filename) {
+        return Err(ServerError::BadRequest(format!(
+            "memory filename '{filename}' must match ^[a-z0-9][a-z0-9-]{{0,62}}\\.md$"
+        )));
+    }
+    Ok(memory_dir(state, tenant_ctx, task_id).await?.join(filename))
+}
+
+fn is_valid_memory_filename(filename: &str) -> bool {
+    let Some(stem) = filename.strip_suffix(".md") else {
+        return false;
+    };
+    if stem.is_empty() || stem.len() > 63 {
+        return false;
+    }
+    let mut chars = stem.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+async fn enforce_memory_size(path: &FsPath, bytes: &[u8]) -> ServerResult<()> {
+    if bytes.len() as u64 > MEMORY_FILE_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "memory file exceeds {} bytes",
+            MEMORY_FILE_LIMIT_BYTES
+        )));
+    }
+    let dir = path.parent().ok_or_else(|| {
+        ServerError::Internal(format!("memory path '{}' has no parent", path.display()))
+    })?;
+    let total_without_current = memory_tree_size(dir, Some(path))?;
+    if total_without_current + bytes.len() as u64 > MEMORY_WORKSPACE_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "memory workspace exceeds {} bytes",
+            MEMORY_WORKSPACE_LIMIT_BYTES
+        )));
+    }
+    Ok(())
+}
+
+fn memory_tree_size(dir: &FsPath, exclude: Option<&FsPath>) -> ServerResult<u64> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir).map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to read memory directory '{}': {err}",
+            dir.display()
+        ))
+    })? {
+        let entry = entry.map_err(|err| {
+            ServerError::Internal(format!("failed to read memory directory entry: {err}"))
+        })?;
+        let path = entry.path();
+        if exclude.is_some_and(|excluded| path == excluded) {
+            continue;
+        }
+        if path.is_file() {
+            total += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        }
+    }
+    Ok(total)
+}
+
+fn snippet_around(content: &str, byte_idx: usize, query_len: usize) -> String {
+    let start = content[..byte_idx].char_indices().rev().nth(80).map_or(0, |(idx, _)| idx);
+    let end_seed = byte_idx.saturating_add(query_len);
+    let end = content[end_seed..]
+        .char_indices()
+        .nth(80)
+        .map_or(content.len(), |(idx, _)| end_seed + idx);
+    content[start..end].trim().to_string()
+}
+
+fn parse_urgency(value: &str) -> ServerResult<Urgency> {
+    match value {
+        "low" => Ok(Urgency::Low),
+        "medium" | "normal" => Ok(Urgency::Normal),
+        "high" => Ok(Urgency::High),
+        "critical" => Ok(Urgency::Critical),
+        other => Err(ServerError::BadRequest(format!(
+            "unsupported notification urgency '{other}'"
+        ))),
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_filename_defense_matches_sdk_spec() {
+        assert!(is_valid_memory_filename("decisions.md"));
+        assert!(is_valid_memory_filename("m19-notes.md"));
+        assert!(!is_valid_memory_filename("../decisions.md"));
+        assert!(!is_valid_memory_filename("Decisions.md"));
+        assert!(!is_valid_memory_filename("decisions.txt"));
+        assert!(!is_valid_memory_filename("-bad.md"));
+        assert!(!is_valid_memory_filename(&format!("{}.md", "a".repeat(64))));
+    }
+
+    #[test]
+    fn snippet_is_bounded() {
+        let snippet = snippet_around("alpha beta gamma delta", 6, 4);
+        assert!(snippet.contains("beta"));
+        assert!(snippet.len() <= "alpha beta gamma delta".len());
+    }
+}

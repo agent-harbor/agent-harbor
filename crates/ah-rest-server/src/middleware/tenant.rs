@@ -184,6 +184,12 @@ fn resolve_tenant_from_jwt(
                 return Err(TenantError::Unauthorized("Invalid API key".to_string()));
             }
         }
+        Some(auth) if auth.starts_with("AhSdkToken ") => {
+            // SDK credentials are validated and task-scoped by the SDK auth
+            // middleware. They execute in the default tenant until tenant-bound
+            // SDK tokens land.
+            return Ok(TenantContext::default());
+        }
         _ => {
             return Err(TenantError::Unauthorized(
                 "Missing or invalid Authorization header. Multi-tenant mode requires Bearer JWT token.".to_string(),

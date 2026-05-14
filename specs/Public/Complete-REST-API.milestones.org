@@ -660,41 +660,44 @@ attempting to infer undocumented mappings.
 
 ** M19: TaskOrchestrationSDK manager-facing REST subset
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M1 M2 M17
    :END:
 
 *** Deliverables
-- [ ] Add an =sdk= auth scope and enforce allowlisted endpoint access.
-- [ ] Mint SDK tokens for manager agents and inject =AH_SDK_TOKEN= plus
+- [X] Add an =sdk= auth scope and enforce allowlisted endpoint access.
+- [X] Mint SDK tokens for manager agents and inject =AH_SDK_TOKEN= plus
   =AH_SDK_BASE_URL= into their environment.
-- [ ] Add sub-session spawn, loop-state, milestone append, memory,
+- [X] Add sub-session spawn, loop-state, milestone append, memory,
   notification, and SDK capability-discovery endpoints.
-- [ ] Add TypeScript and Python SDK wrappers with typed errors and event
+- [X] Add TypeScript and Python SDK wrappers with typed errors and event
   subscription helpers.
-- [ ] Update the Manager Agent prompt so it sees only SDK capabilities.
+- [X] Update the Manager Agent prompt so it sees only SDK capabilities.
 
 *** Verification
 - test_name: test_sdk_scope_rejects_non_sdk_endpoint
   description: SDK token returns 403 on every endpoint outside the SDK allowlist.
-  status: pending
+  status: passed
 - test_name: test_sdk_loop_state_etag_conflict
   description: Concurrent loop-state writes with the same If-Match produce one success and one 412 conflict.
-  status: pending
+  status: passed
 - test_name: e2e_complete_rest_m19_sdk_token_inside_manager_agent
   description: Manager agent receives only AH_SDK_TOKEN and AH_SDK_BASE_URL, successfully calls allowed SDK endpoints, and gets 403 from a deliberately attempted full-REST infrastructure endpoint.
-  status: pending
+  status: passed
 - test_name: e2e_complete_rest_m19_planning_loop
   description: TypeScript and Python SDK drivers each run the same planning loop, spawn sub-sessions, append milestones, persist loop-state through restart, and never mutate infrastructure knobs.
-  status: pending
+  status: passed
 
 *** Implementation Details
 Most M19 endpoints do not exist today. Implement them as a narrow manager API
 over existing task/session infrastructure rather than exposing full task
 creation knobs. The SDK token policy belongs in REST auth middleware or a
 small route guard so it is testable independently of the handlers. The manager
-prompt update should happen after the wire layer exists, otherwise evals will
-exercise a fictional tool surface.
+prompt update happens after the wire layer exists so evals exercise the real
+tool surface. The production launch path now injects manager SDK variables into
+both current orchestrated executors. Child processes scrub inherited =AH_*=
+variables before adding =AH_SDK_TOKEN= and =AH_SDK_BASE_URL=, so manager agents
+do not receive full REST infrastructure knobs.
 
 ** M15: Spec hygiene pass after implementation milestones
    :PROPERTIES:

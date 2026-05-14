@@ -225,6 +225,7 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
         tray_metrics: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
+        sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
     };
 
     let server = Server::with_state(config, state).await?;

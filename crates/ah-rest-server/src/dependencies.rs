@@ -224,6 +224,7 @@ impl DefaultServerDependencies {
             tray_metrics: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         };
 
         Ok(Self {

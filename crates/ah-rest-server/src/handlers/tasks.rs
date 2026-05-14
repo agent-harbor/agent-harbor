@@ -459,6 +459,19 @@ pub async fn create_task(
                 executor_config = executor_config.llm_provider(llm.clone());
             }
 
+            let sdk_base_url =
+                crate::sdk_auth::sdk_base_url_for_state(&state).ok_or_else(|| {
+                    ServerError::Internal(
+                        "Cannot mint manager SDK token without a resolvable REST server port"
+                            .to_string(),
+                    )
+                })?;
+            executor_config = executor_config.env_vars(crate::sdk_auth::manager_sdk_environment(
+                &state.sdk_tokens,
+                &task_id,
+                &sdk_base_url,
+            )?);
+
             // Forward the ACP agent command from the first agent config, if present.
             if let Some(acp_cmd) =
                 request.agents.first().and_then(|a| a.acp_stdio_launch_command.as_ref())
@@ -578,6 +591,19 @@ pub async fn create_task(
             if let Some(ref llm) = request.llm_provider {
                 executor_config = executor_config.llm_provider(llm.clone());
             }
+
+            let sdk_base_url =
+                crate::sdk_auth::sdk_base_url_for_state(&state).ok_or_else(|| {
+                    ServerError::Internal(
+                        "Cannot mint manager SDK token without a resolvable REST server port"
+                            .to_string(),
+                    )
+                })?;
+            executor_config = executor_config.env_vars(crate::sdk_auth::manager_sdk_environment(
+                &state.sdk_tokens,
+                &task_id,
+                &sdk_base_url,
+            )?);
 
             // Pass the startup session ID so the manager harness includes it as
             // parentSessionId in all sub-session creation requests.

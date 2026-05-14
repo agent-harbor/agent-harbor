@@ -28,6 +28,7 @@ pub mod mock_control_store;
 pub mod mock_dependencies;
 pub mod models;
 pub mod sandbox_defaults;
+pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;
 pub mod services;

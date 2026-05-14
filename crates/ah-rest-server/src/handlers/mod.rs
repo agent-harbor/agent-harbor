@@ -22,6 +22,7 @@ pub mod platform;
 pub mod projects;
 pub mod recording;
 pub mod repositories;
+pub mod sdk;
 pub mod semantic_search;
 pub mod sessions;
 pub mod snapshots;

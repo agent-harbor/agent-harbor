@@ -92,7 +92,6 @@ its reasoning: which strategy, which role, what prompt, when to stop.
        │  writeLoopState / readLoopState                  │
        │  contextFiles.{list,get,put,append,delete}       │
        │  memory.{search,read,write}                      │
-       │  semanticSearch(query)                           │
        │  channels.notify(category, body)                 │
        │  sse.subscribe(sessionId)                        │
        └──────────────────────────────────────────────────┘
@@ -310,9 +309,10 @@ trip a `413` and have to summarize.
 ### Semantic search
 
 Already exposed on the full API at `POST /api/v1/semantic-search`.
-The SDK wraps it with a default `limit: 5` matching the Manager's
-context budget and routes results through the same ranking as the
-WebUI's semantic-search panel.
+M19 does not expose it through the TaskOrchestrationSDK because the
+full endpoint accepts a caller-provided workspace path. The manager
+SDK's implemented search surface is `memory.search`, which inherits
+the task workspace and cannot be pointed at another task.
 
 ### Communication channels
 
@@ -365,16 +365,20 @@ credential** that:
   onboarding endpoints, user preferences, billing).
 
 The credential is passed to the agent process via an environment
-variable (`AH_SDK_TOKEN`) that the language wrappers pick up
-automatically. Agents that bypass the wrappers and use raw HTTP must
-set the `Authorization: AhSdkToken <token>` header themselves.
+variable (`AH_SDK_TOKEN`) plus `AH_SDK_BASE_URL`, both of which the
+language wrappers pick up automatically. Agents that bypass the
+wrappers and use raw HTTP must set the `Authorization: AhSdkToken
+<token>` header themselves.
 
-A Manager Agent cannot mint additional tokens. If it spawns
-sub-sessions, the server issues each sub-session its **own** scoped
-token with a still narrower scope: implementation/reviewer/etc.
-sessions can read the milestone file and context files but cannot
-spawn further sessions or send notifications. Only the Manager has
-loop-driver privileges.
+A Manager Agent cannot mint additional tokens. M19 mints only the
+manager's task-scoped token. Narrower per-sub-session SDK tokens for
+implementation/reviewer/etc. sessions are future work; those tokens
+will allow reading milestone/context state without granting session
+spawn, notifications, or loop-driver privileges.
+
+M19 limitation: SDK tokens are task-scoped but not tenant-claim-scoped.
+In multi-tenant mode, `AhSdkToken` requests are resolved through the
+default tenant context until tenant-bound SDK issuance lands.
 
 ## Loop driver patterns the SDK supports
 
@@ -486,6 +490,10 @@ Both wrappers:
   (`SdkScopeViolation` if the Manager somehow ends up holding a token
   on a non-SDK endpoint; `LoopStateConflict` if `writeLoopState` 412s).
 
+The M19 implementation provides the TypeScript wrapper as the
+`@agent-harbor/sdk` workspace package (`js-libs/sdk`) and the Python wrapper as
+the small `agent_harbor` package under `python-libs/agent-harbor-sdk`.
+
 ## Mapping to the full REST API
 
 Every SDK call lands on exactly one full-REST endpoint. The mapping
@@ -506,7 +514,6 @@ debugging any REST client.
 | `contextFiles.*`                   | `GET/PUT/POST/DELETE /api/v1/tasks/{tid}/context-files/*`    | —                                                                |
 | `feedback.*`                       | the [feedback endpoint family](REST-Service/API.md#feedback) | —                                                                |
 | `memory.*`                         | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                |
-| `semanticSearch`                   | `POST /api/v1/semantic-search`                               | `limit` defaulted; workspace inherited                           |
 | `channels.notify`                  | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                            |
 
 ## Capability discovery
@@ -537,10 +544,7 @@ managed channels disables `channels.notify`).
     "contextFiles",
     "feedback",
     "memory",
-    "semanticSearch",
-    "channels.notify",
-    "contextBudget",
-    "requestCompaction"
+    "channels.notify"
   ],
   "limits": {
     "memoryPerFileBytes": 1048576,

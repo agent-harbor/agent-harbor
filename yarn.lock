@@ -134,6 +134,16 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@agent-harbor/sdk@workspace:js-libs/sdk":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/sdk@workspace:js-libs/sdk"
+  dependencies:
+    "@types/node": "npm:^24.10.1"
+    typescript: "npm:5.9.3"
+    vitest: "npm:^3.1.4"
+  languageName: unknown
+  linkType: soft
+
 "@agent-harbor/sse-client@workspace:*, @agent-harbor/sse-client@workspace:js-libs/sse-client":
   version: 0.0.0-use.local
   resolution: "@agent-harbor/sse-client@workspace:js-libs/sse-client"

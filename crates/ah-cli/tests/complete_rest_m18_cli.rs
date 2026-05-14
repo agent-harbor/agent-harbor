@@ -626,6 +626,9 @@ fn assert_implemented_cli_examples_parse(rows: &[ParityRow]) -> Result<()> {
         if row.status != "implemented" {
             continue;
         }
+        if row.command == "none" {
+            continue;
+        }
 
         let argv = example_cli_argv(&row.command);
         if let Err(err) = ah_cli::Cli::command().try_get_matches_from(argv.clone()) {
