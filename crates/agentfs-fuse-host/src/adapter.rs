@@ -1480,7 +1480,17 @@ impl AgentFsFuse {
                 "passthrough enabled"
             );
             self.passthrough_metrics.record_success();
-            reply.opened_passthrough(fh, self.open_flags(), &state.backing);
+            // CRITICAL: do NOT set `FOPEN_DIRECT_IO` alongside `FOPEN_PASSTHROUGH`.
+            // The kernel's `fuse_passthrough_read_iter` checks `IOCB_DIRECT` and
+            // routes to its alignment-required direct path when set — which
+            // returns `EIO` for any read whose offset/size aren't multiples of
+            // `FUSE_PASSTHROUGH_DIRECT_IO_SIZE` (512 on Linux 6.12).  For our
+            // small-file workload (e.g. 4–8 byte stress files in
+            // `daemon_passthrough_tests`) every read tripped that and the
+            // kernel surfaced `EIO` on the second read after EOF.  Passthrough
+            // already bypasses the kernel page cache, so `DIRECT_IO` here is
+            // both redundant and actively harmful — drop it.
+            reply.opened_passthrough(fh, 0, &state.backing);
             Ok(())
         } else {
             Err(reply)

@@ -266,6 +266,10 @@ UNIT_TRACK_FILE="$SOCKET_PATH.unit"
 # HostFs+passthrough EIO race without modifying the global default.
 if [ -e "/tmp/ah-fuse-enable-passthrough" ]; then
   AGENTFS_FUSE_ENABLE_PASSTHROUGH=1
+  # Bump the daemon (and propagated fuse-host) log level to debug while
+  # the passthrough sentinel is present so per-handle passthrough
+  # decisions show up in `agentfs-fuse-host.log`.
+  : "${AH_DAEMON_LOG_LEVEL:=debug}"
 fi
 if command -v systemd-run >/dev/null 2>&1; then
   # Best-effort cleanup of the legacy fixed-name unit, in case an older
