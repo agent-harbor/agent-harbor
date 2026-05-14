@@ -701,30 +701,34 @@ do not receive full REST infrastructure knobs.
 
 ** M15: Spec hygiene pass after implementation milestones
    :PROPERTIES:
-   :status: planned
-   :depends_on: M9 M11 M12
+   :status: completed
+   :depends_on: M0 M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M17 M18 M19
    :END:
 
 *** Deliverables
-- [ ] Remove =Status: Planned= admonitions only for API sections whose
+- [X] Remove =Status: Planned= admonitions only for API sections whose
   handlers and tests have actually shipped.
-- [ ] Keep Tool Execution Pipelines marked planned unless a separate design and
+- [X] Keep Tool Execution Pipelines marked planned unless a separate design and
   milestone file exists.
-- [ ] Verify API.md has no stale TODOs or endpoint examples that contradict the
+- [X] Verify API.md has no stale TODOs or endpoint examples that contradict the
   contract types.
 
 *** Verification
 - test_name: verify_rest_api_planned_status_annotations
   description: API.md planned-status annotations either point to an active milestone or are removed after implementation lands.
-  status: pending
+  status: passed
 - test_name: verify_rest_api_no_todo_markers
   description: API.md contains no unresolved TODO markers.
-  status: pending
+  status: passed
 
 *** Implementation Details
 This milestone is intentionally after the feature work it cleans up. Avoid
 removing planned markers early just to make the document look complete; those
 markers are useful until the server and tests exist.
+M15 leaves Tool Execution Pipelines planned because the corresponding REST
+routes are not registered, rewrites stale milestone-progress examples to match
+the shipped response contract, and adds doc-validation tests for planned-status
+annotations and unresolved TODO markers.
 
 ** M16: Coverage and parity final gate
    :PROPERTIES:

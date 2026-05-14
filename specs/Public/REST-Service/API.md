@@ -110,19 +110,16 @@ WebUI clients call this on startup to gate platform-only UI (executor provisioni
 
 - `POST /api/v1/tasks`
 
-Request (multi-modal prompt, ACP-compatible):
+Request (current `CreateTaskRequest` contract):
 
 ```json
 {
   "tenantId": "acme",
   "projectId": "storefront",
-  "prompt": [
-    { "type": "text", "text": "Fix flaky checkout tests and show failing output." },
-    { "type": "image", "uri": "https://assets.acme.dev/checkout-screenshot.png" }
-  ],
+  "prompt": "Fix flaky checkout tests and show failing output.",
   "repo": {
     "mode": "git",
-    "url": "git@github.com:acme/storefront.git",
+    "url": "https://github.com/acme/storefront.git",
     "branch": "feature/agent-task",
     "commit": null
   },
@@ -136,10 +133,13 @@ Request (multi-modal prompt, ACP-compatible):
   },
   "agents": [
     {
-      "agent": { "software": "claude", "version": "latest" },
-      "model": "sonnet",
+      "type": "claude",
+      "version": "latest",
       "count": 1,
-      "settings": { "maxTokens": 8000 }
+      "settings": {
+        "model": "sonnet",
+        "maxTokens": 8000
+      }
     }
   ],
   "sandbox": {
@@ -162,7 +162,7 @@ Request (multi-modal prompt, ACP-compatible):
     "targetBranch": "main"
   },
   "fleet": {
-    "mode": "multi-os",
+    "mode": "multiOs",
     "shape": {
       "linux": { "min": 1, "max": 2 },
       "macos": { "min": 1, "max": 1 },
@@ -176,7 +176,7 @@ Request (multi-modal prompt, ACP-compatible):
     }
   },
   "labels": { "priority": "p2" },
-  "webhooks": [{ "event": "session.completed", "url": "https://hooks.acme.dev/agents" }]
+  "webhooks": []
 }
 ```
 
@@ -202,7 +202,7 @@ The `workspace` field on this request configures workspace-level _execution pref
 
 Notes:
 
-- `prompt` mirrors ACP `session/prompt` content blocks: `text`, `image` (by URI or base64), `audio`, and `resource` are allowed. A legacy string `prompt` is still accepted for backward compatibility and is treated as a single `{ "type": "text" }` block.
+- `prompt` is a required non-empty text string in the current REST contract. Use `contextFiles` or `taskContextFiles` for additional workspace context; multi-modal ACP content blocks are not accepted by REST task creation.
 
 - `output` is a required field that configures agent output behavior. See [Output-Modes.md](../Output-Modes.md) for the full definition of each option; this request accepts the following JSON fields:
   - `format`: one of `"text"`, `"basic-text"`, `"json"`, `"stream-json"` (default: `"text"`).
@@ -210,27 +210,30 @@ Notes:
   - `nonInteractive`: boolean (default: `false`).
   - `strict`: boolean (optional, default: `false`). When `true`, the server returns `400 Bad Request` if the requested combination cannot be honored natively by the selected agent (rather than silently falling back to the closest supported combination).
 
-- `agents` (required): Array of agent configurations for task execution. Each agent entry includes:
-  - `agent`: Agent software specification
-    - `software`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`, `"cloud-jules"`)
-    - `version`: Version string (e.g., `"latest"`, `"1.0.0"`)
-  - `model`: Model identifier string (e.g., `"sonnet"`, `"gpt-5"`, `"claude-3.5-sonnet"`)
+- `agents` (required): Array of agent configurations for task execution. REST clients should use the client JSON shape:
+  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`, `"cloud-jules"`)
+  - `version`: Version string (e.g., `"latest"`, `"1.0.0"`)
+  - `settings.model`: Model identifier string (e.g., `"sonnet"`, `"gpt-5"`, `"claude-3.5-sonnet"`)
   - `count`: Number of instances to spawn (default: 1)
-  - `settings`: Agent-specific key-value settings
+  - `settings`: Agent-specific key-value settings; `model` is promoted to the typed model field internally
   - `displayName` (optional): Display name for UI purposes
   - `acpStdioLaunchCommand` (optional): Custom ACP agent command for `acp` agent type. This allows spawning custom ACP-compatible agents via stdio.
     - `binary`: Path to the executable (e.g., `"mock-agent"`)
     - `args`: Array of arguments (e.g., `["--scenario", "/path/to/scenario.yaml"]`)
     - Alternative: String form accepted (e.g., `"mock-agent --scenario /path/to/scenario.yaml"`)
+  - Generated Rust/OpenAPI clients may also use the native shape `{ "agent": { "software": "Acp", "version": "latest" }, "model": "mock-agent", ... }`, where `software` uses the generated enum names.
 
   **Example with custom ACP agent:**
 
   ```json
   "agents": [
     {
-      "agent": { "software": "acp", "version": "latest" },
-      "model": "mock-agent",
+      "type": "acp",
+      "version": "latest",
       "count": 1,
+      "settings": {
+        "model": "mock-agent"
+      },
       "acpStdioLaunchCommand": {
         "binary": "mock-agent",
         "args": ["--scenario", "/path/to/scenario.yaml"]
@@ -322,7 +325,7 @@ Notes:
 - `fleet` is an optional field that configures multi-OS fleet execution (see [Multi-OS Testing](../Multi-OS-Testing.md)):
   - `mode`: Fleet execution mode
     - `"single"` (default): Execute on a single executor
-    - `"multi-os"`: Execute with a leader and one or more followers across multiple OSes
+    - `"multiOs"`: Execute with a leader and one or more followers across multiple OSes
   - `shape`: OS requirements with min/max counts. The server selects available executors matching these constraints.
     - Each OS key (`linux`, `macos`, `windows`) can specify:
       - `min`: Minimum required executors (hard requirement, task fails if unmet)
@@ -373,7 +376,7 @@ Note: `task_id` is a stable identifier for the task as a whole. A single task ma
 
 Note: When multiple agent configurations are specified or when agent configurations have `count > 1`, multiple sessions are created and `session_ids` will contain multiple IDs.
 
-When `fleet.mode: "multi-os"` is specified, the response includes fleet assignment:
+When `fleet.mode: "multiOs"` is specified, the response includes fleet assignment:
 
 ```json
 {
@@ -712,33 +715,28 @@ Request:
 
 ```json
 {
-  "prompt": [
-    { "type": "text", "text": "rerun the failing checkout tests and paste the failure output" },
-    { "type": "image", "uri": "https://assets.acme.dev/failure.png" }
-  ]
+  "prompt": "rerun the failing checkout tests and paste the failure output"
 }
 ```
 
 Behavior:
 
-- Appends the message to the session log stream and forwards it to the recorder/task controller as injected input so the running agent receives it immediately (mirrors `session/prompt` over ACP).
-- If the session is paused, the server responds `409 Conflict` and does not enqueue the prompt.
-- If the session is completed/failed/cancelled, the server responds `410 Gone`.
+- Appends the message to the session log stream and forwards it to the recorder/task controller as injected input so the running agent receives it immediately.
+- If the session is paused, the server responds `400 Bad Request` and does not enqueue the prompt.
 - Rate limited per tenant/project (same bucket as `session/prompt` over ACP); bodies are capped at 16 KiB to align with recorder guardrails.
 
 Compatibility:
 
-- Legacy `message` (string) requests remain supported and are coerced to `prompt: [{ "type": "text", "text": message }]`.
+- Legacy `message` (string) requests remain supported as an alias for `prompt`.
 
 Responses:
 
-- `202 Accepted` with echo payload:
+- `200 OK` with echo payload:
 
 ```json
 {
   "sessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-  "accepted": true,
-  "ts": "2025-12-04T12:00:00Z"
+  "accepted": true
 }
 ```
 
@@ -747,7 +745,7 @@ Responses:
 Notes:
 
 - This endpoint is transport-parity with ACP `session/prompt`; IDE/TUI clients can use REST when ACP is unavailable.
-- Binary payloads are not supported; attach files via existing workspace/upload or chat attachment APIs.
+- Binary payloads are not supported; attach files via existing workspace/upload APIs and reference them from the text prompt.
 
 #### Logs and Events
 
@@ -1350,7 +1348,7 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
 
 #### Milestone Progress
 
-Endpoints for tracking task progress through milestones parsed from `.milestones.org` files.
+Endpoints for tracking task progress through milestones parsed from `.milestones.org` files. The response is grouped by milestone file because a workspace can contain more than one plan.
 
 - `GET /api/v1/tasks/{id}/milestones` → Get milestone progress for a task.
 
@@ -1362,51 +1360,48 @@ Endpoints for tracking task progress through milestones parsed from `.milestones
     "files": [
       {
         "path": "specs/Public/Unified-E2E-Implementation.milestones.org",
-        "lastModified": "2025-09-30T17:20:00Z"
+        "title": "Unified E2E Implementation",
+        "currentMilestone": "M2",
+        "status": "active",
+        "lastUpdated": "2026-05-12",
+        "milestones": [
+          {
+            "id": "M1",
+            "title": "Project setup and scaffolding",
+            "status": "completed",
+            "deliverables": { "done": 2, "total": 2 },
+            "verifications": { "passing": 1, "failing": 0, "pending": 0 }
+          },
+          {
+            "id": "M2",
+            "title": "Core implementation",
+            "status": "in_progress",
+            "deliverables": { "done": 1, "total": 3 },
+            "verifications": { "passing": 1, "failing": 0, "pending": 1 }
+          },
+          {
+            "id": "M3",
+            "title": "Testing and review",
+            "status": "planned",
+            "deliverables": { "done": 0, "total": 2 },
+            "verifications": { "passing": 0, "failing": 0, "pending": 1 }
+          }
+        ],
+        "summary": {
+          "totalMilestones": 3,
+          "completedMilestones": 1,
+          "progressPercent": 33,
+          "currentMilestoneTitle": "Core implementation"
+        }
       }
     ],
-    "milestones": [
-      {
-        "id": "M1",
-        "title": "Project setup and scaffolding",
-        "status": "DONE",
-        "deliverables": [
-          { "title": "Initialize project structure", "status": "DONE" },
-          { "title": "Configure CI pipeline", "status": "DONE" }
-        ]
-      },
-      {
-        "id": "M2",
-        "title": "Core implementation",
-        "status": "IN-PROGRESS",
-        "deliverables": [
-          { "title": "Implement auth module", "status": "DONE" },
-          { "title": "Implement user management", "status": "TODO" },
-          { "title": "Add integration tests", "status": "TODO" }
-        ]
-      },
-      {
-        "id": "M3",
-        "title": "Testing and review",
-        "status": "TODO",
-        "deliverables": [
-          { "title": "End-to-end tests", "status": "TODO" },
-          { "title": "Code review", "status": "TODO" }
-        ]
-      }
-    ],
-    "summary": {
-      "total": 3,
-      "done": 1,
-      "inProgress": 1,
-      "todo": 1,
-      "percentComplete": 33
-    },
     "pendingFeedback": [
       {
-        "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
-        "title": "Approve implementation strategy",
-        "milestone": "M2"
+        "feedbackId": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
+        "feedbackType": "confirmation",
+        "question": "Approve implementation strategy",
+        "createdAt": "2026-05-12T10:00:00Z",
+        "status": "pending"
       }
     ]
   }
@@ -1414,7 +1409,8 @@ Endpoints for tracking task progress through milestones parsed from `.milestones
 
   Notes:
   - Milestone data is parsed from `.milestones.org` files in the task workspace.
-  - `summary` provides aggregate counts across all milestones.
+  - Each file has its own `summary` with aggregate counts across that file's milestones.
+  - `deliverables` and `verifications` are count objects, not per-item arrays.
   - `pendingFeedback` lists feedback requests that are blocking milestone progress.
 
 #### Task Diff
@@ -1887,7 +1883,7 @@ Endpoints for querying registered executor hosts and fleet availability.
 
   Notes:
   - This endpoint does not reserve executors; it only checks availability.
-  - Use this before `POST /api/v1/tasks` with `fleet.mode: "multi-os"` to pre-validate fleet requirements.
+  - Use this before `POST /api/v1/tasks` with `fleet.mode: "multiOs"` to pre-validate fleet requirements.
 
 #### Manager Agent
 
@@ -2330,7 +2326,7 @@ The following table maps "chat operations" onto the existing session endpoints:
 | Stream live messages                | [`GET /api/v1/sessions/{id}/events`](#logs-and-events) (SSE; user/agent/tool events appear in order)            |
 | Browse history                      | [`GET /api/v1/sessions/{id}/events/history`](#paginated-event-history)                                          |
 | Branch the conversation             | `POST /api/v1/sessions/{id}/branch` or `POST /api/v1/sessions/{id}/session-branch` for timeline branches        |
-| Attach files / images to a message  | `prompt` content blocks (`{ "type": "image", … }`, `{ "type": "resource", … }`); no separate attachments API    |
+| Attach files / images to a message  | Use workspace/upload APIs and reference those files from the text prompt; REST prompt bodies are text-only      |
 | Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)               |
 | Autocomplete (files, commands, …)   | [`GET /api/v1/repositories/{id}/autocomplete`](#repository-autocomplete) with optional `session_id` query param |
 
@@ -3186,6 +3182,8 @@ The endpoints require a `StartingPointProvider` to be configured on the server; 
 
 Drafts allow users to save incomplete task configurations for later completion and persistence across browser sessions.
 
+> **Status: Stub.** These routes are registered for WebUI form persistence, but the current server does not persist draft records: list returns an empty `items` array, create returns a placeholder draft id string, and get/update/delete return `400 Bad Request` until draft storage lands.
+
 - `POST /api/v1/drafts` → Create a new draft task
 
   Request:
@@ -3202,7 +3200,10 @@ Drafts allow users to save incomplete task configurations for later completion a
       {
         "type": "claude-code",
         "version": "latest",
-        "count": 1
+        "count": 1,
+        "settings": {
+          "model": "sonnet"
+        }
       }
     ],
     "runtime": {
@@ -3210,18 +3211,19 @@ Drafts allow users to save incomplete task configurations for later completion a
     },
     "delivery": {
       "mode": "pr"
+    },
+    "output": {
+      "format": "text",
+      "flavor": "native",
+      "nonInteractive": false
     }
   }
   ```
 
-  Response `201 Created`:
+  Current stub response `200 OK`:
 
   ```json
-  {
-    "id": "draft-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-    "createdAt": "2025-01-01T12:00:00Z",
-    "updatedAt": "2025-01-01T12:00:00Z"
-  }
+  "draft-123"
   ```
 
 - `GET /api/v1/drafts` → List user's draft tasks
@@ -3230,18 +3232,7 @@ Drafts allow users to save incomplete task configurations for later completion a
 
   ```json
   {
-    "items": [
-      {
-        "id": "draft-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-        "prompt": "Implement user authentication...",
-        "repo": { "mode": "git", "url": "...", "branch": "main" },
-        "agent": { "type": "claude-code", "version": "latest" },
-        "runtime": { "type": "devcontainer" },
-        "delivery": { "mode": "pr" },
-        "createdAt": "2025-01-01T12:00:00Z",
-        "updatedAt": "2025-01-01T12:00:00Z"
-      }
-    ]
+    "items": []
   }
   ```
 
@@ -3486,9 +3477,9 @@ curl -X POST "$BASE/api/v1/tasks" \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "Refactor build pipeline to reduce flakiness.",
-    "repo": {"mode": "git", "url": "git@github.com:acme/storefront.git", "branch": "agent/refactor"},
+    "repo": {"mode": "git", "url": "https://github.com/acme/storefront.git", "branch": "agent/refactor"},
     "runtime": {"type": "devcontainer"},
-    "agents": [{"type": "openhands", "version": "latest", "count": 1}],
+    "agents": [{"type": "claude", "version": "latest", "count": 1, "settings": {"model": "sonnet"}}],
     "output": {"format": "text", "flavor": "native", "nonInteractive": false}
   }'
 ```
@@ -3499,9 +3490,8 @@ The CLI surface — its full command catalogue, flag conventions, and
 output formats — is specified in [CLI.md](../CLI.md). This table
 gives the REST mapping for the commands a CLI user can invoke
 against a running server. Commands marked **planned** are documented
-in CLI.md but back endpoints that have not yet shipped; the
-[Complete-REST-API milestone plan](../Complete-REST-API.milestones.org)
-§M18 tracks the cleanup work.
+in CLI.md but are intentionally local-only, unsupported, or not wired to a
+CLI command yet.
 
 The following table is machine-readable and must match the table in CLI.md.
 Commands marked `planned` are explicit non-implemented/local-only entries, not
@@ -3588,7 +3578,9 @@ Task-scoped commands:
 
 - `POST /api/v1/tasks` is the REST creation endpoint (the response carries
   `task_id` and an array of `session_ids` the user can subscribe to). Direct
-  `ah task create --remote-server <URL>` submission remains planned in M18.
+  `ah task create --remote-server <URL>` submission is not wired by M18; use
+  HTTP `POST /api/v1/tasks` or a REST client until a future CLI milestone adds
+  a direct command.
 - `ah task get <TASK_ID>` → `GET /api/v1/tasks/{id}`.
 - `ah task sessions <TASK_ID>` → `GET /api/v1/tasks/{id}/sessions`
   (the session DAG).
@@ -3600,8 +3592,7 @@ Task-scoped commands:
   [§Task-level Pause / Resume / Stop](#task-level-pause--resume--stop)).
 - `ah task cancel <TASK_ID>` → `DELETE /api/v1/tasks/{id}`.
 
-Session-scoped commands (PR #420 adds the lifecycle / inspection
-subset; see CLI.md):
+Session-scoped commands (M18 implements the lifecycle / inspection subset; see CLI.md):
 
 - `ah session list` → `GET /api/v1/sessions?task_id=...`.
 - `ah session show <SESSION_ID>` (alias `get`) → `GET /api/v1/sessions/{id}`.
@@ -3612,7 +3603,7 @@ subset; see CLI.md):
 - `ah session pause|resume|stop <SESSION_ID>` (`stop` alias `cancel`) →
   `POST /api/v1/sessions/{id}/{pause,resume,stop}`.
 - `ah session files <SESSION_ID>` → `GET /api/v1/sessions/{id}/files`
-  (snapshot-backed file list implemented in M11; CLI wiring may lag the REST surface).
+  (snapshot-backed file list implemented in M11; CLI command implemented in M18).
 - `ah session diff <SESSION_ID> [PATH]` → `GET /api/v1/sessions/{id}/diff`
   for whole-session diffs or `GET /api/v1/sessions/{id}/diff/{path}` for a
   single file. Computes the diff between the session's starting and ending snapshots.
@@ -3632,15 +3623,15 @@ subset; see CLI.md):
 Snapshot- and branch-scoped commands:
 
 - `ah snapshot list [--branch <BRANCH_ID> | --session <SESSION_ID>]` →
-  `GET /api/v1/snapshots` (REST endpoint implemented in M7; CLI command planned).
+  `GET /api/v1/snapshots` (REST endpoint implemented in M7; CLI command implemented in M18).
 - `ah snapshot create --branch <BRANCH_ID>` → `POST /api/v1/snapshots`.
 - `ah snapshot diff <A> <B>` → `GET /api/v1/snapshots/{a}/diff?against={b}`
-  (REST endpoint implemented in M7; CLI command planned).
+  (REST endpoint implemented in M7; CLI command implemented in M18).
 - `ah branch list [--task <TASK_ID>]` → `GET /api/v1/branches`.
 - `ah branch create --from-snapshot <SNAPSHOT_ID>` → `POST /api/v1/branches`.
 - `ah branch diff <BRANCH_ID>` → `GET /api/v1/branches/{id}/diff`.
 
-Feedback commands (planned, M17):
+Feedback commands (REST endpoints implemented in M17; CLI commands implemented in M18):
 
 - `ah feedback list [--task <TASK_ID>]` → `GET /api/v1/tasks/{id}/feedback`.
 - `ah feedback show <FEEDBACK_ID>` → `GET /api/v1/tasks/{id}/feedback/{fid}`.

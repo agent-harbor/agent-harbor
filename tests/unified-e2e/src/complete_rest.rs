@@ -603,6 +603,152 @@ pub fn verify_coverage_matrix(matrix_path: &Path, server_rs_path: &Path) -> Resu
     Ok(())
 }
 
+/// Verify that planned-status notes in the REST API spec are still accurate.
+pub fn verify_rest_api_planned_status_annotations(
+    api_path: &Path,
+    server_rs_path: &Path,
+    milestone_path: &Path,
+) -> Result<()> {
+    let content = std::fs::read_to_string(api_path)
+        .with_context(|| format!("failed to read {}", api_path.display()))?;
+    let implemented = implemented_endpoints_from_server_rs(server_rs_path)?;
+    let milestone_statuses = complete_rest_milestone_statuses(milestone_path)?;
+    let lines: Vec<&str> = content.lines().collect();
+    let mut errors = Vec::new();
+
+    match markdown_section_by_heading(&lines, "Tool Execution Pipelines") {
+        Some(section) => {
+            let section_body = lines[section.start..section.end].join("\n");
+            if !section_body.contains("Status: Planned") {
+                errors.push(format!(
+                    "{}:{} section `Tool Execution Pipelines` must stay marked `Status: Planned` until REST routes are registered",
+                    api_path.display(),
+                    section.start + 1
+                ));
+            }
+            if !has_unimplemented_rationale(&section_body) {
+                errors.push(format!(
+                    "{}:{} section `Tool Execution Pipelines` is planned but lacks an explicit unimplemented rationale",
+                    api_path.display(),
+                    section.start + 1
+                ));
+            }
+        }
+        None => errors.push(format!(
+            "{}: missing `Tool Execution Pipelines` section",
+            api_path.display()
+        )),
+    }
+
+    for (idx, line) in lines.iter().enumerate() {
+        if line.contains("Status: Planned") {
+            let section = markdown_section_for_line(&lines, idx);
+            let section_body = lines[section.start..section.end].join("\n");
+            let endpoints = endpoint_mentions(&section_body);
+            let implemented_mentions: Vec<_> = endpoints
+                .iter()
+                .filter(|endpoint| implemented.contains(*endpoint))
+                .map(endpoint_label)
+                .collect();
+            if !implemented_mentions.is_empty() {
+                errors.push(format!(
+                    "{}:{} section `{}` is still marked `Status: Planned`, but these endpoints are registered in ah-rest-server: {}",
+                    api_path.display(),
+                    idx + 1,
+                    section.heading,
+                    implemented_mentions.join(", ")
+                ));
+            }
+
+            let refs = milestone_refs(line);
+            if !refs.is_empty()
+                && refs.iter().all(|id| is_completed_milestone(&milestone_statuses, id))
+            {
+                errors.push(format!(
+                    "{}:{} `Status: Planned` cites only completed milestones: {}",
+                    api_path.display(),
+                    idx + 1,
+                    refs.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+
+            let explicit_unimplemented = has_unimplemented_rationale(&section_body);
+            let has_active_milestone = milestone_refs(&section_body)
+                .iter()
+                .any(|id| is_active_or_planned_milestone(&milestone_statuses, id));
+            if !explicit_unimplemented && !has_active_milestone {
+                errors.push(format!(
+                    "{}:{} section `{}` has `Status: Planned` without an active/planned milestone reference or explicit unimplemented rationale",
+                    api_path.display(),
+                    idx + 1,
+                    section.heading
+                ));
+            }
+        }
+
+        if has_stale_planned_milestone_phrase(line) {
+            let refs = milestone_refs(line);
+            if !refs.is_empty()
+                && refs.iter().all(|id| is_completed_milestone(&milestone_statuses, id))
+            {
+                errors.push(format!(
+                    "{}:{} planned text cites only completed milestones: {}",
+                    api_path.display(),
+                    idx + 1,
+                    refs.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
+    }
+
+    Ok(())
+}
+
+/// Verify that API.md does not contain unresolved uppercase TODO markers.
+pub fn verify_rest_api_no_todo_markers(api_path: &Path) -> Result<()> {
+    let content = std::fs::read_to_string(api_path)
+        .with_context(|| format!("failed to read {}", api_path.display()))?;
+    let mut errors = Vec::new();
+
+    for (idx, line) in content.lines().enumerate() {
+        if has_unresolved_todo_marker(line) && !is_allowed_todo_literal(line) {
+            errors.push(format!(
+                "{}:{} contains unresolved TODO marker: {}",
+                api_path.display(),
+                idx + 1,
+                line.trim()
+            ));
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
+    }
+
+    Ok(())
+}
+
+fn has_unresolved_todo_marker(line: &str) -> bool {
+    line.match_indices("TODO").any(|(idx, _)| {
+        let before = line[..idx].chars().next_back();
+        let after = line[idx + "TODO".len()..].chars().next();
+        before.is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+            && after.is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+    })
+}
+
+fn is_allowed_todo_literal(line: &str) -> bool {
+    // No intentional `TODO` literals are currently allowed in API.md. If the
+    // REST contract ever needs one as literal example data, add the exact line
+    // here with a narrow rationale instead of weakening the marker check.
+    const ALLOWED_TODO_LITERALS: &[&str] = &[];
+    ALLOWED_TODO_LITERALS.contains(&line.trim())
+}
+
 fn implemented_endpoints_from_server_rs(path: &Path) -> Result<BTreeSet<Endpoint>> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
@@ -645,6 +791,184 @@ fn implemented_endpoints_from_server_rs(path: &Path) -> Result<BTreeSet<Endpoint
         path.display()
     );
     Ok(endpoints)
+}
+
+fn endpoint_label(endpoint: &Endpoint) -> String {
+    format!("{} {}", endpoint.method, endpoint.path)
+}
+
+#[derive(Debug)]
+struct MarkdownSection {
+    heading: String,
+    start: usize,
+    end: usize,
+}
+
+fn markdown_section_for_line(lines: &[&str], line_index: usize) -> MarkdownSection {
+    let (start, level, heading) = lines[..=line_index]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, line)| {
+            markdown_heading(line).map(|(level, heading)| (idx, level, heading))
+        })
+        .unwrap_or((0, 0, "(document)".to_string()));
+
+    let end = if level == 0 {
+        lines.len()
+    } else {
+        lines
+            .iter()
+            .enumerate()
+            .skip(line_index + 1)
+            .find_map(|(idx, line)| {
+                markdown_heading(line)
+                    .and_then(|(next_level, _)| (next_level <= level).then_some(idx))
+            })
+            .unwrap_or(lines.len())
+    };
+
+    MarkdownSection {
+        heading,
+        start,
+        end,
+    }
+}
+
+fn markdown_section_by_heading(lines: &[&str], heading: &str) -> Option<MarkdownSection> {
+    lines.iter().enumerate().find_map(|(idx, line)| {
+        markdown_heading(line)
+            .filter(|(_, found_heading)| found_heading == heading)
+            .map(|_| markdown_section_for_line(lines, idx))
+    })
+}
+
+fn markdown_heading(line: &str) -> Option<(usize, String)> {
+    let trimmed = line.trim_start();
+    let level = trimmed.chars().take_while(|ch| *ch == '#').count();
+    if level == 0 || !trimmed[level..].starts_with(' ') {
+        return None;
+    }
+    Some((level, trimmed[level..].trim().to_string()))
+}
+
+fn has_unimplemented_rationale(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("unimplemented")
+        || lower.contains("not yet handled")
+        || lower.contains("not yet exposed")
+        || lower.contains("not implemented")
+}
+
+fn endpoint_mentions(section_body: &str) -> Vec<Endpoint> {
+    const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+    let mut endpoints = Vec::new();
+
+    for line in section_body.lines() {
+        for method in METHODS {
+            let needle = format!("{method} /api");
+            let mut offset = 0;
+            while let Some(relative) = line[offset..].find(&needle) {
+                let start = offset + relative;
+                let rest = &line[start..];
+                let mut parts = rest.split_whitespace();
+                let Some(parsed_method) = parts.next() else {
+                    break;
+                };
+                let Some(raw_path) = parts.next() else {
+                    break;
+                };
+                let path = raw_path.trim_matches(|ch: char| {
+                    matches!(ch, '`' | '\'' | '"' | ',' | '.' | ')' | '(')
+                });
+                if let Ok(endpoint) = Endpoint::parse(&format!("{parsed_method} {path}")) {
+                    endpoints.push(endpoint);
+                }
+                offset = start + needle.len();
+            }
+        }
+    }
+
+    endpoints.sort();
+    endpoints.dedup();
+    endpoints
+}
+
+fn complete_rest_milestone_statuses(path: &Path) -> Result<BTreeMap<String, String>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let mut statuses = BTreeMap::new();
+    let mut current_milestone: Option<String> = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("** M") {
+            let id_digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            current_milestone = (!id_digits.is_empty()).then(|| format!("M{id_digits}"));
+            continue;
+        }
+        if let (Some(id), Some(status)) =
+            (current_milestone.as_ref(), trimmed.strip_prefix(":status:"))
+        {
+            statuses.insert(id.clone(), status.trim().to_ascii_lowercase());
+        }
+    }
+
+    anyhow::ensure!(
+        !statuses.is_empty(),
+        "no Complete REST milestone statuses parsed from {}",
+        path.display()
+    );
+    Ok(statuses)
+}
+
+fn milestone_refs(text: &str) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] == b'M'
+            && index + 1 < bytes.len()
+            && bytes[index + 1].is_ascii_digit()
+            && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric())
+        {
+            let mut end = index + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                refs.insert(text[index..end].to_string());
+            }
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+
+    refs
+}
+
+fn has_stale_planned_milestone_phrase(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("planned, m")
+        || lower.contains("planned in m")
+        || lower.contains("planned (m")
+        || lower.contains("planned by m")
+}
+
+fn is_completed_milestone(statuses: &BTreeMap<String, String>, id: &str) -> bool {
+    matches!(
+        statuses.get(id).map(String::as_str),
+        Some("completed" | "done")
+    )
+}
+
+fn is_active_or_planned_milestone(statuses: &BTreeMap<String, String>, id: &str) -> bool {
+    matches!(
+        statuses.get(id).map(String::as_str),
+        Some("planned" | "active" | "in_progress" | "in-progress" | "implemented")
+    )
 }
 
 fn extract_route_path(snippet: &str) -> Option<String> {
