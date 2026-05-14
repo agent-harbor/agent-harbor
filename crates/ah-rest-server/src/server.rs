@@ -17,6 +17,7 @@ use crate::state::AppState;
 use crate::{acp::AcpGateway, config::ServerConfig, error::ServerError};
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     http::HeaderValue,
     middleware::from_fn,
     routing::{delete, get, patch, post, put},
@@ -205,10 +206,36 @@ impl Server {
                 "/tasks/:id/feedback/:fid",
                 delete(handlers::feedback::withdraw_feedback),
             )
-            // GET /tasks/{id}/feedback/{fid}/content/* - serve feedback HTML content
+            // GET /tasks/{id}/feedback/{fid}/content - list feedback content
+            .route(
+                "/tasks/:id/feedback/:fid/content",
+                get(handlers::feedback::list_feedback_content),
+            )
+            // GET /tasks/{id}/feedback/{fid}/content/ - serve custom form index
+            .route(
+                "/tasks/:id/feedback/:fid/content/",
+                get(handlers::feedback::serve_feedback_content_index),
+            )
+            // GET /tasks/{id}/feedback/{fid}/content/* - serve feedback content
             .route(
                 "/tasks/:id/feedback/:fid/content/*path",
                 get(handlers::feedback::serve_feedback_content),
+            )
+            // PUT /tasks/{id}/feedback/{fid}/content/* - upload feedback content
+            .route(
+                "/tasks/:id/feedback/:fid/content/*path",
+                put(handlers::feedback::put_feedback_content)
+                    .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            )
+            // DELETE /tasks/{id}/feedback/{fid}/content/* - delete feedback content
+            .route(
+                "/tasks/:id/feedback/:fid/content/*path",
+                delete(handlers::feedback::delete_feedback_content),
+            )
+            // GET /feedback-client.js - custom-form iframe helper
+            .route(
+                "/feedback-client.js",
+                get(handlers::feedback::serve_feedback_client_js),
             )
             // Research threads (sessions as research threads)
             .route(

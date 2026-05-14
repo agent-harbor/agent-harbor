@@ -1447,7 +1447,28 @@ export type FeedbackPriority = 'low' | 'normal' | 'high' | 'critical';
 /**
  * Types of feedback that can be requested.
  */
-export type FeedbackType = 'question' | 'options' | 'confirmation' | 'information';
+export type FeedbackType = 'question' | 'options' | 'confirmation' | 'information' | 'custom_form';
+
+/**
+ * Attachment media kinds for rich feedback.
+ */
+export type FeedbackAttachmentType = 'image' | 'video' | 'url';
+
+/**
+ * Rich media or external link attached to a feedback request.
+ */
+export interface FeedbackAttachment {
+  /** Attachment kind */
+  type: FeedbackAttachmentType;
+  /** Relative feedback content path or external URL */
+  src: string;
+  /** Optional width hint */
+  width?: number;
+  /** Optional height hint */
+  height?: number;
+  /** Optional display caption */
+  caption?: string;
+}
 
 /**
  * Option for multiple-choice feedback.
@@ -1459,6 +1480,8 @@ export interface FeedbackOption {
   label: string;
   /** Optional description */
   description?: string;
+  /** Optional attachments shown with this option */
+  attachments?: FeedbackAttachment[];
 }
 
 /**
@@ -3052,6 +3075,44 @@ export interface FeedbackLinks {
 }
 
 /**
+ * Request body for creating a task-scoped feedback request.
+ */
+export interface CreateFeedbackRequest {
+  /** Type of feedback being requested */
+  type?: FeedbackType;
+  /** The question or message */
+  question: string;
+  /** Options for multiple choice */
+  options?: FeedbackOption[];
+  /** Rich media or external resources */
+  attachments?: FeedbackAttachment[];
+  /** Agent-supplied structured context */
+  context?: unknown;
+  /** Optional session ID that created this request */
+  sessionId?: string;
+  /** Optional content directory metadata */
+  contentDir?: string;
+  /** Human-friendly timeout metadata */
+  timeout?: string;
+  /** Optional expiration timestamp */
+  expiresAt?: string;
+}
+
+/**
+ * Response from creating a feedback request.
+ */
+export interface CreateFeedbackResponse {
+  /** Feedback request ID */
+  id: string;
+  /** Task ID */
+  taskId: string;
+  /** Initial feedback status */
+  status: FeedbackStatus;
+  /** Links to related resources */
+  links: FeedbackLinks;
+}
+
+/**
  * Feedback request details as returned by the REST API list/get endpoints.
  *
  * This is distinct from the existing `FeedbackRequest` type which represents
@@ -3070,12 +3131,20 @@ export interface FeedbackResponseItem {
   question: string;
   /** Options for multiple choice */
   options?: FeedbackOption[];
+  /** Rich media or external resources */
+  attachments?: FeedbackAttachment[];
+  /** Agent-supplied structured context */
+  context?: unknown;
   /** Path to content directory */
   contentDir?: string;
   /** Current status */
   status: FeedbackStatus;
   /** User's response (if answered) */
   response?: unknown;
+  /** Optional user response comment */
+  comment?: string;
+  /** Human-friendly timeout metadata */
+  timeout?: string;
   /** ISO 8601 creation timestamp */
   createdAt: string;
   /** ISO 8601 last update timestamp */
@@ -3106,6 +3175,8 @@ export interface FeedbackListResponse {
 export interface RespondToFeedbackRequest {
   /** The user's response value */
   response: unknown;
+  /** Optional user response comment */
+  comment?: string;
 }
 
 /**
@@ -3122,6 +3193,50 @@ export interface RespondToFeedbackResponse {
   status: FeedbackStatus;
   /** Human-readable message */
   message?: string;
+  /** Stored response payload */
+  response: unknown;
+  /** Optional user response comment */
+  comment?: string;
+}
+
+/**
+ * Metadata for one feedback content file.
+ */
+export interface FeedbackContentFile {
+  /** Relative path within the feedback content directory */
+  path: string;
+  /** File size in bytes */
+  sizeBytes: number;
+  /** Server-derived trusted MIME type */
+  contentType: string;
+  /** Weak content identifier */
+  etag: string;
+  /** Optional last-modified timestamp */
+  lastModified?: string;
+}
+
+/**
+ * Response from listing feedback content files.
+ */
+export interface FeedbackContentListResponse {
+  /** Feedback request ID */
+  feedbackId: string;
+  /** Task ID */
+  taskId: string;
+  /** Files under the feedback content directory */
+  items: FeedbackContentFile[];
+  /** Total number of files */
+  total: number;
+  /** Aggregate size in bytes */
+  totalSizeBytes: number;
+}
+
+/**
+ * Response from uploading feedback content.
+ */
+export interface FeedbackContentPutResponse {
+  /** Stored file metadata */
+  file: FeedbackContentFile;
 }
 
 // =============================================================================

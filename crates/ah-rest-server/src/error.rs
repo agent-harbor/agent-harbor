@@ -53,6 +53,9 @@ pub enum ServerError {
     #[error("Unsupported media type: {0}")]
     UnsupportedMediaType(String),
 
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
     #[error("Internal server error: {0}")]
     Internal(String),
 
@@ -151,6 +154,13 @@ impl ServerError {
                 problem_type: "https://docs.example.com/errors/unsupported-media-type".to_string(),
                 title: "Unsupported Media Type".to_string(),
                 status: Some(StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::PayloadTooLarge(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/payload-too-large".to_string(),
+                title: "Payload Too Large".to_string(),
+                status: Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),
             },

@@ -1008,7 +1008,7 @@ async fn test_ultimate_e2e() {
     let feedback_id =
         fb_body["id"].as_str().expect("Feedback response must include id").to_string();
     assert_eq!(fb_body["status"].as_str(), Some("pending"));
-    assert_eq!(fb_body["task_id"].as_str(), Some(task_id.as_str()));
+    assert_eq!(fb_body["taskId"].as_str(), Some(task_id.as_str()));
     info!("Layer 4: Feedback created: id={}", feedback_id);
 
     // List feedback — should have 1 pending item.

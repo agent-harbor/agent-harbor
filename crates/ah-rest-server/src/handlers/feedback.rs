@@ -11,25 +11,102 @@
 //! - GET /api/v1/tasks/{id}/feedback/{fid} - Get feedback request details
 //! - POST /api/v1/tasks/{id}/feedback/{fid}/respond - Submit response
 //! - DELETE /api/v1/tasks/{id}/feedback/{fid} - Withdraw request
-//! - GET /api/v1/tasks/{id}/feedback/{fid}/content/*path - Serve feedback content (stub)
+//! - GET /api/v1/tasks/{id}/feedback/{fid}/content - List feedback content
+//! - GET/PUT/DELETE /api/v1/tasks/{id}/feedback/{fid}/content/*path - Manage feedback content
+//! - GET /api/v1/feedback-client.js - Serve custom-form iframe helper
 
 use crate::error::{ServerError, ServerResult};
+use crate::handlers::file_content::raw_file_response;
 use crate::state::AppState;
 use ah_local_db::{
     CreateFeedbackRequestParams, FeedbackRequestFilter, FeedbackRequestId, FeedbackRequestRecord,
-    FeedbackRequestStore, TenantContext,
+    FeedbackRequestStore, TaskId, TaskStore, TenantContext,
 };
 use ah_rest_api_contract::{
-    CreateFeedbackRequest, CreateFeedbackResponse, FeedbackFilterQuery, FeedbackLinks,
-    FeedbackListResponse, FeedbackResponse, RespondToFeedbackRequest, RespondToFeedbackResponse,
-    WithdrawFeedbackResponse,
+    CreateFeedbackRequest, CreateFeedbackResponse, FeedbackAttachment, FeedbackContentFile,
+    FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackFilterQuery, FeedbackLinks,
+    FeedbackListResponse, FeedbackResponse, FeedbackType, RespondToFeedbackRequest,
+    RespondToFeedbackResponse, SessionEvent, SessionLogLevel, WithdrawFeedbackResponse,
 };
 use axum::{
     Extension, Json,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, Query, State},
-    response::Response,
+    http::{
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+        header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE},
+    },
+    response::{IntoResponse, Response},
 };
+use chrono::{DateTime, SecondsFormat, Utc};
+use std::{
+    fs,
+    path::{Component, Path as FsPath, PathBuf},
+    time::UNIX_EPOCH,
+};
+use tracing::warn;
+
+const FEEDBACK_CONTENT_FILE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
+const FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES: u64 = 500 * 1024 * 1024;
+const FEEDBACK_CONTENT_MAX_PATH_BYTES: usize = 1024;
+const FEEDBACK_CONTENT_CSP: &str = "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'";
+const FEEDBACK_CONTENT_CACHE_CONTROL: &str = "private, no-store";
+const FEEDBACK_CLIENT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const FEEDBACK_CLIENT_VERSION: &str = "1.0.0";
+const FEEDBACK_PROTOCOL: &str = "ah.feedback.v1";
+
+const FEEDBACK_CLIENT_JS: &str = r#"(function () {
+  'use strict';
+  const protocol = 'ah.feedback.v1';
+  const version = '1.0.0';
+  const match = window.location.pathname.match(/\/tasks\/([^/]+)\/feedback\/([^/]+)\/content(?:\/|$)/);
+  const taskId = match ? decodeURIComponent(match[1]) : '';
+  const feedbackId = match ? decodeURIComponent(match[2]) : '';
+  const initHandlers = [];
+  let initialized = false;
+  function envelope(type, payload) {
+    const message = { protocol, version, type, feedbackId };
+    if (payload !== undefined) message.payload = payload;
+    return message;
+  }
+  function post(type, payload) {
+    window.parent.postMessage(envelope(type, payload), '*');
+  }
+  window.addEventListener('message', function (event) {
+    const data = event.data;
+    if (!data || data.protocol !== protocol || data.feedbackId !== feedbackId || data.type !== 'ah.feedback.init') return;
+    initialized = true;
+    initHandlers.forEach(function (handler) {
+      handler(data.payload || {}, event);
+    });
+  });
+  window.AhFeedback = {
+    protocol,
+    version,
+    taskId,
+    feedbackId,
+    ready: function () { post('ah.feedback.ready'); },
+    resize: function (payload) { post('ah.feedback.resize', payload || {}); },
+    submit: function (response) { post('ah.feedback.submit', { response }); },
+    cancel: function () { post('ah.feedback.cancel'); },
+    log: function (level, message) { post('ah.feedback.log', { level: level || 'info', message: String(message || '') }); },
+    onInit: function (handler) { if (typeof handler === 'function') initHandlers.push(handler); }
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { window.AhFeedback.ready(); }, { once: true });
+  } else {
+    window.AhFeedback.ready();
+  }
+  let readyAttempts = 0;
+  const readyTimer = window.setInterval(function () {
+    if (initialized || readyAttempts >= 20) {
+      window.clearInterval(readyTimer);
+      return;
+    }
+    readyAttempts += 1;
+    window.AhFeedback.ready();
+  }, 250);
+}());"#;
 
 // =============================================================================
 // Type conversions between ah_rest_api_contract and ah_local_db
@@ -44,6 +121,7 @@ fn contract_to_db_feedback_type(
         ah_rest_api_contract::FeedbackType::Options => ah_local_db::FeedbackType::Options,
         ah_rest_api_contract::FeedbackType::Confirmation => ah_local_db::FeedbackType::Confirmation,
         ah_rest_api_contract::FeedbackType::Information => ah_local_db::FeedbackType::Information,
+        ah_rest_api_contract::FeedbackType::CustomForm => ah_local_db::FeedbackType::CustomForm,
     }
 }
 
@@ -56,6 +134,7 @@ fn db_to_contract_feedback_type(
         ah_local_db::FeedbackType::Options => ah_rest_api_contract::FeedbackType::Options,
         ah_local_db::FeedbackType::Confirmation => ah_rest_api_contract::FeedbackType::Confirmation,
         ah_local_db::FeedbackType::Information => ah_rest_api_contract::FeedbackType::Information,
+        ah_local_db::FeedbackType::CustomForm => ah_rest_api_contract::FeedbackType::CustomForm,
     }
 }
 
@@ -78,35 +157,57 @@ fn build_feedback_links(
     task_id: &str,
     feedback_id: &str,
     content_dir: &Option<String>,
+    feedback_type: FeedbackType,
+    attachments: Option<&[FeedbackAttachment]>,
 ) -> FeedbackLinks {
     let base = format!("/api/v1/tasks/{}/feedback/{}", task_id, feedback_id);
+    let needs_content_link = content_dir.is_some()
+        || matches!(feedback_type, FeedbackType::CustomForm)
+        || attachments
+            .unwrap_or_default()
+            .iter()
+            .any(|attachment| is_relative_attachment_src(&attachment.src));
     FeedbackLinks {
         self_link: base.clone(),
         respond: format!("{}/respond", base),
-        content: content_dir.as_ref().map(|_| format!("{}/content", base)),
+        content: needs_content_link.then(|| format!("{}/content/", base)),
     }
 }
 
 /// Convert a FeedbackRequestRecord to a FeedbackResponse.
 fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResponse {
     let id_str = record.id.0.to_string();
-    let links = build_feedback_links(&record.task_id, &id_str, &record.content_dir);
 
     // Convert db options (serde_json::Value) to contract options (Vec<FeedbackOption>)
     let options = record.options.as_ref().and_then(|v| {
         serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackOption>>(v.clone()).ok()
     });
+    let attachments = record.attachments.as_ref().and_then(|v| {
+        serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackAttachment>>(v.clone()).ok()
+    });
+    let feedback_type = db_to_contract_feedback_type(&record.feedback_type);
+    let links = build_feedback_links(
+        &record.task_id,
+        &id_str,
+        &record.content_dir,
+        feedback_type,
+        attachments.as_deref(),
+    );
 
     FeedbackResponse {
         id: id_str,
         task_id: record.task_id.clone(),
-        session_id: None, // session_id is not stored in the DB record
-        feedback_type: db_to_contract_feedback_type(&record.feedback_type),
+        session_id: record.session_id.clone(),
+        feedback_type,
         question: record.question.clone(),
         options,
+        attachments,
+        context: record.context.clone(),
         content_dir: record.content_dir.clone(),
         status: db_to_contract_status(&record.status),
         response: record.response.clone(),
+        comment: record.response_comment.clone(),
+        timeout: record.timeout.clone(),
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),
         expires_at: record.expires_at.clone(),
@@ -122,6 +223,359 @@ fn parse_feedback_id(feedback_id: &str) -> ServerResult<FeedbackRequestId> {
         .map_err(|_| ServerError::BadRequest(format!("Invalid feedback ID: '{}'", feedback_id)))
 }
 
+fn is_relative_attachment_src(src: &str) -> bool {
+    !(src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:"))
+}
+
+fn serialize_optional_json<T: serde::Serialize>(
+    value: Option<&T>,
+    field: &str,
+) -> ServerResult<Option<serde_json::Value>> {
+    value
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| ServerError::Internal(format!("Failed to serialize {field}: {e}")))
+}
+
+fn parse_record_options(
+    record: &FeedbackRequestRecord,
+) -> Option<Vec<ah_rest_api_contract::FeedbackOption>> {
+    record.options.as_ref().and_then(|value| {
+        serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackOption>>(value.clone()).ok()
+    })
+}
+
+fn normalize_feedback_content_path(raw_path: &str) -> ServerResult<PathBuf> {
+    if raw_path.is_empty() {
+        return Err(ServerError::BadRequest(
+            "Feedback content path cannot be empty".to_string(),
+        ));
+    }
+    if raw_path.len() > FEEDBACK_CONTENT_MAX_PATH_BYTES {
+        return Err(ServerError::BadRequest(format!(
+            "Feedback content path exceeds {FEEDBACK_CONTENT_MAX_PATH_BYTES} bytes"
+        )));
+    }
+    if raw_path.starts_with('/') || raw_path.contains('\\') {
+        return Err(ServerError::BadRequest(
+            "Feedback content path must be relative and use forward slashes".to_string(),
+        ));
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in FsPath::new(raw_path).components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part.to_str().ok_or_else(|| {
+                    ServerError::BadRequest("Feedback content path must be valid UTF-8".to_string())
+                })?;
+                if part.is_empty() || part == "." || part == ".." {
+                    return Err(ServerError::BadRequest(
+                        "Feedback content path contains an unsafe segment".to_string(),
+                    ));
+                }
+                if !part
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+                {
+                    return Err(ServerError::BadRequest(
+                        "Feedback content path contains disallowed characters".to_string(),
+                    ));
+                }
+                normalized.push(part);
+            }
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(ServerError::BadRequest(
+                    "Feedback content path contains an unsafe segment".to_string(),
+                ));
+            }
+        }
+    }
+
+    if normalized.as_os_str().is_empty() {
+        return Err(ServerError::BadRequest(
+            "Feedback content path cannot be empty".to_string(),
+        ));
+    }
+
+    Ok(normalized)
+}
+
+fn feedback_content_type(path: &FsPath) -> ServerResult<&'static str> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            ServerError::UnsupportedMediaType(
+                "Feedback content files must have an allowed extension".to_string(),
+            )
+        })?;
+
+    match extension.as_str() {
+        "html" | "htm" => Ok("text/html; charset=utf-8"),
+        "js" | "mjs" => Ok("application/javascript; charset=utf-8"),
+        "css" => Ok("text/css; charset=utf-8"),
+        "json" => Ok("application/json; charset=utf-8"),
+        "txt" => Ok("text/plain; charset=utf-8"),
+        "csv" => Ok("text/csv; charset=utf-8"),
+        "png" => Ok("image/png"),
+        "jpg" | "jpeg" => Ok("image/jpeg"),
+        "gif" => Ok("image/gif"),
+        "webp" => Ok("image/webp"),
+        "svg" => Ok("image/svg+xml"),
+        "mp4" => Ok("video/mp4"),
+        "webm" => Ok("video/webm"),
+        _ => Err(ServerError::UnsupportedMediaType(format!(
+            "Feedback content extension '.{extension}' is not allowed"
+        ))),
+    }
+}
+
+fn response_with_feedback_content_headers(
+    mut response: Response,
+    cache_control: &'static str,
+) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(FEEDBACK_CONTENT_CSP),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    response
+}
+
+fn response_with_feedback_client_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(FEEDBACK_CLIENT_CACHE_CONTROL),
+    );
+    headers.insert(
+        HeaderName::from_static("x-ah-feedback-protocol"),
+        HeaderValue::from_static(FEEDBACK_PROTOCOL),
+    );
+    headers.insert(
+        HeaderName::from_static("x-ah-feedback-client-version"),
+        HeaderValue::from_static(FEEDBACK_CLIENT_VERSION),
+    );
+    response
+}
+
+async fn feedback_content_root(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    feedback_id: &str,
+) -> ServerResult<(FeedbackRequestRecord, PathBuf)> {
+    let fid = parse_feedback_id(feedback_id)?;
+    let feedback_store = FeedbackRequestStore::new(state.db.pool(), tenant_ctx);
+    let record = feedback_store
+        .get(fid)
+        .await?
+        .ok_or_else(|| ServerError::FeedbackNotFound(feedback_id.to_string()))?;
+
+    if record.task_id != task_id {
+        return Err(ServerError::FeedbackNotFound(feedback_id.to_string()));
+    }
+
+    let task_store = TaskStore::new(state.db.pool(), tenant_ctx);
+    let task = task_store
+        .get(&TaskId(task_id.to_string()))
+        .await?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
+    let workspace_path = task.workspace_path.ok_or_else(|| {
+        ServerError::BadRequest("Feedback content requires a task workspace_path".to_string())
+    })?;
+
+    let root = PathBuf::from(workspace_path)
+        .join(".ah")
+        .join("feedback")
+        .join(task_id)
+        .join(feedback_id);
+    Ok((record, root))
+}
+
+fn io_to_server_error(err: std::io::Error, action: &str) -> ServerError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        ServerError::NotFound(format!(
+            "Feedback content not found while attempting to {action}"
+        ))
+    } else {
+        ServerError::Internal(format!("Failed to {action} feedback content: {err}"))
+    }
+}
+
+fn ensure_regular_file(path: &FsPath, action: &str) -> ServerResult<std::fs::Metadata> {
+    let metadata = fs::symlink_metadata(path).map_err(|err| io_to_server_error(err, action))?;
+    if metadata.file_type().is_symlink() {
+        return Err(ServerError::Forbidden(
+            "Feedback content may not be served through symlinks".to_string(),
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(ServerError::NotFound(
+            "Feedback content path is not a file".to_string(),
+        ));
+    }
+    Ok(metadata)
+}
+
+fn etag_for_metadata(metadata: &std::fs::Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    format!("W/\"{}-{modified}\"", metadata.len())
+}
+
+fn last_modified_for_metadata(metadata: &std::fs::Metadata) -> Option<String> {
+    metadata.modified().ok().map(|modified| {
+        DateTime::<Utc>::from(modified).to_rfc3339_opts(SecondsFormat::Millis, true)
+    })
+}
+
+fn content_file_metadata(
+    absolute_path: &FsPath,
+    relative_path: String,
+    metadata: &std::fs::Metadata,
+) -> ServerResult<FeedbackContentFile> {
+    Ok(FeedbackContentFile {
+        path: relative_path,
+        size_bytes: metadata.len(),
+        content_type: feedback_content_type(absolute_path)?.to_string(),
+        etag: etag_for_metadata(metadata),
+        last_modified: last_modified_for_metadata(metadata),
+    })
+}
+
+fn relative_path_for_listing(root: &FsPath, path: &FsPath) -> ServerResult<String> {
+    let relative = path.strip_prefix(root).map_err(|err| {
+        ServerError::Internal(format!("Failed to compute feedback content path: {err}"))
+    })?;
+    let value = relative.to_str().ok_or_else(|| {
+        ServerError::BadRequest("Feedback content path must be valid UTF-8".to_string())
+    })?;
+    Ok(value.replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
+fn list_content_files(root: &FsPath) -> ServerResult<(Vec<FeedbackContentFile>, u64)> {
+    if !root.exists() {
+        return Ok((Vec::new(), 0));
+    }
+
+    fn visit(
+        root: &FsPath,
+        dir: &FsPath,
+        items: &mut Vec<FeedbackContentFile>,
+        total_size: &mut u64,
+    ) -> ServerResult<()> {
+        let entries = fs::read_dir(dir).map_err(|err| io_to_server_error(err, "list"))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| io_to_server_error(err, "list"))?;
+            let path = entry.path();
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|err| io_to_server_error(err, "list"))?;
+            if metadata.file_type().is_symlink() {
+                return Err(ServerError::Forbidden(
+                    "Feedback content directories may not contain symlinks".to_string(),
+                ));
+            }
+            if metadata.is_dir() {
+                visit(root, &path, items, total_size)?;
+            } else if metadata.is_file() {
+                *total_size = total_size.saturating_add(metadata.len());
+                let relative_path = relative_path_for_listing(root, &path)?;
+                items.push(content_file_metadata(&path, relative_path, &metadata)?);
+            }
+        }
+        Ok(())
+    }
+
+    let mut items = Vec::new();
+    let mut total_size = 0;
+    visit(root, root, &mut items, &mut total_size)?;
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((items, total_size))
+}
+
+fn directory_total_size(root: &FsPath) -> ServerResult<u64> {
+    let (_, total_size) = list_content_files(root)?;
+    Ok(total_size)
+}
+
+fn content_list_response(
+    task_id: &str,
+    feedback_id: &str,
+    root: &FsPath,
+) -> ServerResult<FeedbackContentListResponse> {
+    let (items, total_size_bytes) = list_content_files(root)?;
+    let total = items.len();
+    Ok(FeedbackContentListResponse {
+        feedback_id: feedback_id.to_string(),
+        task_id: task_id.to_string(),
+        items,
+        total,
+        total_size_bytes,
+    })
+}
+
+fn content_file_path(root: &FsPath, raw_path: &str) -> ServerResult<(PathBuf, PathBuf)> {
+    let relative_path = normalize_feedback_content_path(raw_path)?;
+    let absolute_path = root.join(&relative_path);
+    Ok((relative_path, absolute_path))
+}
+
+async fn record_feedback_response_event(
+    state: &AppState,
+    record: &FeedbackRequestRecord,
+    response: &serde_json::Value,
+    comment: Option<&str>,
+) {
+    let Some(session_id) = &record.session_id else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "event": "feedback_responded",
+        "taskId": record.task_id,
+        "feedbackId": record.id.0.to_string(),
+        "type": db_to_contract_feedback_type(&record.feedback_type),
+        "response": response,
+        "comment": comment,
+    });
+    let event = SessionEvent::log(
+        SessionLogLevel::Info,
+        payload.to_string(),
+        None,
+        Utc::now().timestamp_millis() as u64,
+    );
+    if let Err(err) = state.session_store.add_session_event(session_id, event).await {
+        warn!(
+            session_id = %session_id,
+            feedback_id = %record.id.0,
+            error = %err,
+            "failed to record feedback response session event"
+        );
+    }
+}
+
 // =============================================================================
 // Feedback Endpoints
 // =============================================================================
@@ -135,26 +589,22 @@ pub async fn create_feedback_for_task(
     Path(task_id): Path<String>,
     Json(request): Json<CreateFeedbackRequest>,
 ) -> ServerResult<Json<CreateFeedbackResponse>> {
-    if request.question.trim().is_empty() {
-        return Err(ServerError::BadRequest(
-            "Question cannot be empty".to_string(),
-        ));
-    }
+    request.validate_contract().map_err(ServerError::BadRequest)?;
 
     // Convert options from Vec<FeedbackOption> to serde_json::Value
-    let options_json = request
-        .options
-        .as_ref()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|e| ServerError::Internal(format!("Failed to serialize options: {}", e)))?;
+    let options_json = serialize_optional_json(request.options.as_ref(), "options")?;
+    let attachments_json = serialize_optional_json(request.attachments.as_ref(), "attachments")?;
 
     let params = CreateFeedbackRequestParams {
         task_id: task_id.clone(),
         feedback_type: contract_to_db_feedback_type(&request.feedback_type),
         question: request.question.clone(),
         options: options_json,
+        attachments: attachments_json,
+        context: request.context.clone(),
+        session_id: request.session_id.clone(),
         content_dir: request.content_dir.clone(),
+        timeout: request.timeout.clone(),
         expires_at: request.expires_at.clone(),
     };
 
@@ -162,7 +612,14 @@ pub async fn create_feedback_for_task(
     let record = store.create(&params).await?;
 
     let id_str = record.id.0.to_string();
-    let links = build_feedback_links(&task_id, &id_str, &record.content_dir);
+    let attachments = request.attachments.as_deref();
+    let links = build_feedback_links(
+        &task_id,
+        &id_str,
+        &record.content_dir,
+        request.feedback_type,
+        attachments,
+    );
 
     Ok(Json(CreateFeedbackResponse {
         id: id_str,
@@ -198,6 +655,7 @@ pub async fn list_feedback_for_task(
         task_id: Some(task_id.clone()),
         status: status_filter,
         feedback_type: type_filter,
+        session_id: filters.session_id.clone(),
         limit: filters.limit,
         offset: filters.offset,
     };
@@ -266,13 +724,24 @@ pub async fn respond_to_feedback(
         )));
     }
 
-    let record = store.respond(fid, request.response).await?;
+    let feedback_type = db_to_contract_feedback_type(&existing.feedback_type);
+    let options = parse_record_options(&existing);
+    request
+        .validate_for_feedback(feedback_type, options.as_deref())
+        .map_err(ServerError::BadRequest)?;
+
+    let response_payload = request.response.clone();
+    let comment = request.comment.clone();
+    let record = store.respond(fid, response_payload.clone(), comment.clone()).await?;
+    record_feedback_response_event(&state, &record, &response_payload, comment.as_deref()).await;
 
     Ok(Json(RespondToFeedbackResponse {
         id: record.id.0.to_string(),
         task_id: record.task_id,
         status: db_to_contract_status(&record.status),
         message: Some("Feedback response recorded successfully".to_string()),
+        response: response_payload,
+        comment,
     }))
 }
 
@@ -314,17 +783,179 @@ pub async fn withdraw_feedback(
     }))
 }
 
-/// Serve feedback HTML content - STUB
+/// List files in a feedback content directory.
+///
+/// GET /api/v1/tasks/{id}/feedback/{fid}/content
+pub async fn list_feedback_content(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, feedback_id)): Path<(String, String)>,
+) -> ServerResult<Response> {
+    let (_record, root) =
+        feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
+    let list = content_list_response(&task_id, &feedback_id, &root)?;
+    let response = Json(list).into_response();
+    Ok(response_with_feedback_content_headers(
+        response,
+        FEEDBACK_CONTENT_CACHE_CONTROL,
+    ))
+}
+
+/// Serve either the custom-form index.html or the JSON file list.
+///
+/// GET /api/v1/tasks/{id}/feedback/{fid}/content/
+pub async fn serve_feedback_content_index(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, feedback_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    let (_record, root) =
+        feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
+    let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok()).unwrap_or_default();
+    if accept.contains("application/json") {
+        let list = content_list_response(&task_id, &feedback_id, &root)?;
+        let response = Json(list).into_response();
+        return Ok(response_with_feedback_content_headers(
+            response,
+            FEEDBACK_CONTENT_CACHE_CONTROL,
+        ));
+    }
+
+    serve_feedback_content_path(&headers, &root, "index.html")
+}
+
+/// Serve one feedback content file.
 ///
 /// GET /api/v1/tasks/{id}/feedback/{fid}/content/*path
 pub async fn serve_feedback_content(
-    State(_state): State<AppState>,
-    Path((_task_id, _feedback_id, _path)): Path<(String, String, String)>,
-) -> Response<Body> {
-    Response::builder()
-        .status(501)
-        .body(Body::from(
-            "Feedback content serving is not yet implemented.",
-        ))
-        .unwrap()
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, feedback_id, path)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    let (_record, root) =
+        feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
+    serve_feedback_content_path(&headers, &root, &path)
+}
+
+fn serve_feedback_content_path(
+    headers: &HeaderMap,
+    root: &FsPath,
+    raw_path: &str,
+) -> ServerResult<Response> {
+    let (_relative_path, absolute_path) = content_file_path(root, raw_path)?;
+    let metadata = ensure_regular_file(&absolute_path, "serve")?;
+    if metadata.len() > FEEDBACK_CONTENT_FILE_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "Feedback content file exceeds {} bytes",
+            FEEDBACK_CONTENT_FILE_LIMIT_BYTES
+        )));
+    }
+    let content_type = feedback_content_type(&absolute_path)?;
+    let bytes = fs::read(&absolute_path).map_err(|err| io_to_server_error(err, "serve"))?;
+    let response = raw_file_response(
+        headers,
+        bytes,
+        content_type,
+        metadata.len(),
+        &[("etag", etag_for_metadata(&metadata))],
+    )?;
+    Ok(response_with_feedback_content_headers(
+        response,
+        FEEDBACK_CONTENT_CACHE_CONTROL,
+    ))
+}
+
+/// Store or replace one feedback content file.
+///
+/// PUT /api/v1/tasks/{id}/feedback/{fid}/content/*path
+pub async fn put_feedback_content(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, feedback_id, path)): Path<(String, String, String)>,
+    body: Bytes,
+) -> ServerResult<Json<FeedbackContentPutResponse>> {
+    let (_record, root) =
+        feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
+    let (relative_path, absolute_path) = content_file_path(&root, &path)?;
+    feedback_content_type(&absolute_path)?;
+
+    let body_len = body.len() as u64;
+    if body_len > FEEDBACK_CONTENT_FILE_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "Feedback content file exceeds {} bytes",
+            FEEDBACK_CONTENT_FILE_LIMIT_BYTES
+        )));
+    }
+
+    if let Ok(existing_metadata) = fs::symlink_metadata(&absolute_path) {
+        if existing_metadata.file_type().is_symlink() {
+            return Err(ServerError::Forbidden(
+                "Feedback content may not overwrite symlinks".to_string(),
+            ));
+        }
+        if !existing_metadata.is_file() {
+            return Err(ServerError::BadRequest(
+                "Feedback content path must target a file".to_string(),
+            ));
+        }
+    }
+
+    let previous_size = fs::symlink_metadata(&absolute_path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .unwrap_or_default();
+    let projected_total = directory_total_size(&root)?
+        .saturating_sub(previous_size)
+        .saturating_add(body_len);
+    if projected_total > FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "Feedback content directory exceeds {} bytes",
+            FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES
+        )));
+    }
+
+    if let Some(parent) = absolute_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| io_to_server_error(err, "create directory for"))?;
+    }
+    fs::write(&absolute_path, &body).map_err(|err| io_to_server_error(err, "write"))?;
+    let metadata = ensure_regular_file(&absolute_path, "stat")?;
+    let file = content_file_metadata(
+        &absolute_path,
+        relative_path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
+        &metadata,
+    )?;
+
+    Ok(Json(FeedbackContentPutResponse { file }))
+}
+
+/// Delete one feedback content file.
+///
+/// DELETE /api/v1/tasks/{id}/feedback/{fid}/content/*path
+pub async fn delete_feedback_content(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, feedback_id, path)): Path<(String, String, String)>,
+) -> ServerResult<StatusCode> {
+    let (_record, root) =
+        feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
+    let (_relative_path, absolute_path) = content_file_path(&root, &path)?;
+    let _metadata = ensure_regular_file(&absolute_path, "delete")?;
+    fs::remove_file(&absolute_path).map_err(|err| io_to_server_error(err, "delete"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Serve the stable versioned helper used by custom feedback forms.
+///
+/// GET /api/v1/feedback-client.js
+pub async fn serve_feedback_client_js() -> Response<Body> {
+    let response = (
+        StatusCode::OK,
+        Body::from(FEEDBACK_CLIENT_JS.as_bytes().to_vec()),
+    )
+        .into_response();
+    response_with_feedback_client_headers(response)
 }

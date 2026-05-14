@@ -1328,6 +1328,9 @@ pub enum FeedbackType {
     Confirmation,
     /// Informational message, no response expected.
     Information,
+    /// Agent-provided rich form hosted from the feedback content directory.
+    #[serde(rename = "custom_form", alias = "customform")]
+    CustomForm,
 }
 
 impl std::fmt::Display for FeedbackType {
@@ -1337,6 +1340,7 @@ impl std::fmt::Display for FeedbackType {
             FeedbackType::Options => write!(f, "options"),
             FeedbackType::Confirmation => write!(f, "confirmation"),
             FeedbackType::Information => write!(f, "information"),
+            FeedbackType::CustomForm => write!(f, "custom_form"),
         }
     }
 }
@@ -1350,6 +1354,7 @@ impl FromStr for FeedbackType {
             "options" => Ok(FeedbackType::Options),
             "confirmation" => Ok(FeedbackType::Confirmation),
             "information" => Ok(FeedbackType::Information),
+            "custom_form" | "customform" => Ok(FeedbackType::CustomForm),
             _ => Err(format!("Unknown feedback type: {}", s)),
         }
     }
@@ -1422,12 +1427,22 @@ pub struct FeedbackRequestRecord {
     pub question: String,
     /// JSON array of options (for FeedbackType::Options)
     pub options: Option<serde_json::Value>,
+    /// JSON array of rich feedback attachments.
+    pub attachments: Option<serde_json::Value>,
+    /// Agent-supplied structured context.
+    pub context: Option<serde_json::Value>,
+    /// Optional session ID that created the request.
+    pub session_id: Option<String>,
     /// Path to directory containing HTML content (relative to .ah/feedback/)
     pub content_dir: Option<String>,
+    /// Human-friendly timeout metadata supplied by the agent.
+    pub timeout: Option<String>,
     /// Current status of this feedback request
     pub status: FeedbackStatus,
     /// User's response (JSON value)
     pub response: Option<serde_json::Value>,
+    /// Optional user comment submitted with the response.
+    pub response_comment: Option<String>,
     /// Timestamp when this request was created (ISO 8601 format)
     pub created_at: String,
     /// Timestamp when this request was last updated (ISO 8601 format)
@@ -1462,8 +1477,16 @@ pub struct CreateFeedbackRequestParams {
     pub question: String,
     /// Options for multiple choice (FeedbackType::Options)
     pub options: Option<serde_json::Value>,
+    /// Rich media or links attached to the feedback request.
+    pub attachments: Option<serde_json::Value>,
+    /// Agent-supplied structured context.
+    pub context: Option<serde_json::Value>,
+    /// Optional session ID that created this request.
+    pub session_id: Option<String>,
     /// Path to directory containing HTML content
     pub content_dir: Option<String>,
+    /// Human-friendly timeout metadata supplied by the agent.
+    pub timeout: Option<String>,
     /// Optional expiration timestamp
     pub expires_at: Option<String>,
 }
@@ -1475,6 +1498,8 @@ pub struct UpdateFeedbackRequestParams {
     pub status: Option<FeedbackStatus>,
     /// User's response
     pub response: Option<serde_json::Value>,
+    /// Optional user comment submitted with the response.
+    pub response_comment: Option<String>,
 }
 
 /// Filter options for listing feedback requests.
@@ -1486,6 +1511,8 @@ pub struct FeedbackRequestFilter {
     pub status: Option<FeedbackStatus>,
     /// Filter by feedback type
     pub feedback_type: Option<FeedbackType>,
+    /// Filter by session ID
+    pub session_id: Option<String>,
     /// Maximum number of results to return
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
@@ -1522,14 +1549,18 @@ impl<'a> FeedbackRequestStore<'a> {
     ) -> crate::Result<FeedbackRequestRecord> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
+        let attachments_json =
+            params.attachments.as_ref().map(serde_json::to_string).transpose()?;
+        let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
 
         let row = sqlx::query(
             r#"
             INSERT INTO feedback_requests (
                 tenant_id, task_id, feedback_type, question, options,
-                content_dir, status, created_at, updated_at, expires_at
+                attachments, context, session_id, content_dir, timeout,
+                status, created_at, updated_at, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) RETURNING id
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) RETURNING id
             "#,
         )
         .bind(self.tenant.tenant_id().as_str())
@@ -1537,7 +1568,11 @@ impl<'a> FeedbackRequestStore<'a> {
         .bind(params.feedback_type.to_string())
         .bind(&params.question)
         .bind(&options_json)
+        .bind(&attachments_json)
+        .bind(&context_json)
+        .bind(&params.session_id)
         .bind(&params.content_dir)
+        .bind(&params.timeout)
         .bind(&now)
         .bind(&now)
         .bind(&params.expires_at)
@@ -1558,7 +1593,8 @@ impl<'a> FeedbackRequestStore<'a> {
         let row = sqlx::query(
             r#"
             SELECT id, task_id, feedback_type, question, options,
-                   content_dir, status, response, created_at, updated_at, expires_at
+                   attachments, context, session_id, content_dir, timeout,
+                   status, response, response_comment, created_at, updated_at, expires_at
             FROM feedback_requests WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -1597,16 +1633,18 @@ impl<'a> FeedbackRequestStore<'a> {
             None => current.response,
         };
         let response_json = response.as_ref().map(serde_json::to_string).transpose()?;
+        let response_comment = params.response_comment.clone().or(current.response_comment);
 
         sqlx::query(
             r#"
             UPDATE feedback_requests
-            SET status = ?, response = ?, updated_at = ?
+            SET status = ?, response = ?, response_comment = ?, updated_at = ?
             WHERE id = ? AND tenant_id = ?
             "#,
         )
         .bind(status.to_string())
         .bind(&response_json)
+        .bind(&response_comment)
         .bind(&now)
         .bind(id.0)
         .bind(self.tenant.tenant_id().as_str())
@@ -1625,7 +1663,8 @@ impl<'a> FeedbackRequestStore<'a> {
         let rows = sqlx::query(
             r#"
             SELECT id, task_id, feedback_type, question, options,
-                   content_dir, status, response, created_at, updated_at, expires_at
+                   attachments, context, session_id, content_dir, timeout,
+                   status, response, response_comment, created_at, updated_at, expires_at
             FROM feedback_requests
             WHERE task_id = ? AND tenant_id = ?
             ORDER BY created_at DESC
@@ -1654,7 +1693,8 @@ impl<'a> FeedbackRequestStore<'a> {
         // Always include tenant_id filter for security
         let mut sql = String::from(
             "SELECT id, task_id, feedback_type, question, options, \
-             content_dir, status, response, created_at, updated_at, expires_at \
+             attachments, context, session_id, content_dir, timeout, \
+             status, response, response_comment, created_at, updated_at, expires_at \
              FROM feedback_requests WHERE tenant_id = ?",
         );
 
@@ -1668,6 +1708,10 @@ impl<'a> FeedbackRequestStore<'a> {
 
         if filter.feedback_type.is_some() {
             sql.push_str(" AND feedback_type = ?");
+        }
+
+        if filter.session_id.is_some() {
+            sql.push_str(" AND session_id = ?");
         }
 
         sql.push_str(" ORDER BY created_at DESC");
@@ -1705,6 +1749,10 @@ impl<'a> FeedbackRequestStore<'a> {
             query = query.bind(feedback_type.to_string());
         }
 
+        if let Some(ref session_id) = filter.session_id {
+            query = query.bind(session_id);
+        }
+
         let rows = query.fetch_all(self.pool).await?;
 
         let mut result = Vec::new();
@@ -1724,7 +1772,8 @@ impl<'a> FeedbackRequestStore<'a> {
         let rows = sqlx::query(
             r#"
             SELECT id, task_id, feedback_type, question, options,
-                   content_dir, status, response, created_at, updated_at, expires_at
+                   attachments, context, session_id, content_dir, timeout,
+                   status, response, response_comment, created_at, updated_at, expires_at
             FROM feedback_requests
             WHERE task_id = ? AND status = 'pending' AND tenant_id = ?
             ORDER BY created_at ASC
@@ -1771,6 +1820,7 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         id: FeedbackRequestId,
         response: serde_json::Value,
+        response_comment: Option<String>,
     ) -> crate::Result<FeedbackRequestRecord> {
         // Verify the request is pending
         let request = self
@@ -1790,6 +1840,7 @@ impl<'a> FeedbackRequestStore<'a> {
             &UpdateFeedbackRequestParams {
                 status: Some(FeedbackStatus::Answered),
                 response: Some(response),
+                response_comment,
             },
         )
         .await
@@ -1821,13 +1872,16 @@ impl<'a> FeedbackRequestStore<'a> {
     /// Helper function to map a database row to a FeedbackRequestRecord.
     ///
     /// Expected column order:
-    /// id, task_id, feedback_type, question, options, content_dir, status,
-    /// response, created_at, updated_at, expires_at
+    /// id, task_id, feedback_type, question, options, attachments, context,
+    /// session_id, content_dir, timeout, status, response, response_comment,
+    /// created_at, updated_at, expires_at
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
-        let status_str: String = row.try_get(6)?;
-        let response_str: Option<String> = row.try_get(7)?;
+        let attachments_str: Option<String> = row.try_get(5)?;
+        let context_str: Option<String> = row.try_get(6)?;
+        let status_str: String = row.try_get(10)?;
+        let response_str: Option<String> = row.try_get(11)?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -1836,12 +1890,17 @@ impl<'a> FeedbackRequestStore<'a> {
                 .unwrap_or(FeedbackType::Question),
             question: row.try_get(3)?,
             options: options_str.and_then(|s| serde_json::from_str(&s).ok()),
-            content_dir: row.try_get(5)?,
+            attachments: attachments_str.and_then(|s| serde_json::from_str(&s).ok()),
+            context: context_str.and_then(|s| serde_json::from_str(&s).ok()),
+            session_id: row.try_get(7)?,
+            content_dir: row.try_get(8)?,
+            timeout: row.try_get(9)?,
             status: FeedbackStatus::from_str(&status_str).unwrap_or(FeedbackStatus::Pending),
             response: response_str.and_then(|s| serde_json::from_str(&s).ok()),
-            created_at: row.try_get(8)?,
-            updated_at: row.try_get(9)?,
-            expires_at: row.try_get(10)?,
+            response_comment: row.try_get(12)?,
+            created_at: row.try_get(13)?,
+            updated_at: row.try_get(14)?,
+            expires_at: row.try_get(15)?,
         })
     }
 }
@@ -2595,7 +2654,11 @@ mod tests {
                 feedback_type: FeedbackType::Question,
                 question: "What is your favorite color?".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: Some("test/content".to_string()),
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2635,7 +2698,11 @@ mod tests {
                 feedback_type: FeedbackType::Options,
                 question: "Choose an option".to_string(),
                 options: Some(options.clone()),
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2661,7 +2728,11 @@ mod tests {
                 feedback_type: FeedbackType::Confirmation,
                 question: "Do you approve?".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2672,12 +2743,16 @@ mod tests {
 
         // Respond to the feedback
         let response = serde_json::json!(true);
-        let updated = feedback_store.respond(feedback.id, response.clone()).await.unwrap();
+        let updated = feedback_store
+            .respond(feedback.id, response.clone(), Some("approved".to_string()))
+            .await
+            .unwrap();
 
         assert_eq!(updated.status, FeedbackStatus::Answered);
         assert!(updated.is_terminal());
         assert!(!updated.is_pending());
         assert_eq!(updated.response, Some(response));
+        assert_eq!(updated.response_comment, Some("approved".to_string()));
     }
 
     #[tokio::test]
@@ -2695,7 +2770,11 @@ mod tests {
                 feedback_type: FeedbackType::Question,
                 question: "Test question".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2703,12 +2782,14 @@ mod tests {
 
         // First response succeeds
         feedback_store
-            .respond(feedback.id, serde_json::json!("First answer"))
+            .respond(feedback.id, serde_json::json!("First answer"), None)
             .await
             .unwrap();
 
         // Second response should fail
-        let result = feedback_store.respond(feedback.id, serde_json::json!("Second answer")).await;
+        let result = feedback_store
+            .respond(feedback.id, serde_json::json!("Second answer"), None)
+            .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Cannot respond"));
     }
@@ -2728,7 +2809,11 @@ mod tests {
                 feedback_type: FeedbackType::Information,
                 question: "FYI: something happened".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2757,7 +2842,11 @@ mod tests {
                 feedback_type: FeedbackType::Question,
                 question: "Task 1 Question 1".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2768,7 +2857,11 @@ mod tests {
                 feedback_type: FeedbackType::Confirmation,
                 question: "Task 1 Question 2".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2781,7 +2874,11 @@ mod tests {
                 feedback_type: FeedbackType::Options,
                 question: "Task 2 Question 1".to_string(),
                 options: Some(serde_json::json!([{"id": "a", "label": "A"}])),
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2813,7 +2910,11 @@ mod tests {
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 1".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2824,7 +2925,11 @@ mod tests {
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 2".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2835,14 +2940,18 @@ mod tests {
                 feedback_type: FeedbackType::Question,
                 question: "Question 3".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
             .unwrap();
 
         // Respond to fb1 and withdraw fb2
-        feedback_store.respond(fb1.id, serde_json::json!("answer")).await.unwrap();
+        feedback_store.respond(fb1.id, serde_json::json!("answer"), None).await.unwrap();
         feedback_store.withdraw(fb2.id).await.unwrap();
 
         // List pending - should only get 1
@@ -2869,7 +2978,11 @@ mod tests {
                 feedback_type: FeedbackType::Question,
                 question: "Q1".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2880,12 +2993,16 @@ mod tests {
                 feedback_type: FeedbackType::Options,
                 question: "Q2".to_string(),
                 options: Some(serde_json::json!([])),
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
             .unwrap();
-        feedback_store.respond(fb2.id, serde_json::json!("a")).await.unwrap();
+        feedback_store.respond(fb2.id, serde_json::json!("a"), None).await.unwrap();
 
         // Filter by task_id
         let filter = FeedbackRequestFilter {
@@ -2930,7 +3047,11 @@ mod tests {
                 feedback_type: FeedbackType::Question,
                 question: "To be deleted".to_string(),
                 options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
                 content_dir: None,
+                timeout: None,
                 expires_at: None,
             })
             .await
@@ -2954,9 +3075,14 @@ mod tests {
             feedback_type: FeedbackType::Question,
             question: "test".to_string(),
             options: None,
+            attachments: None,
+            context: None,
+            session_id: None,
             content_dir: None,
+            timeout: None,
             status: FeedbackStatus::Pending,
             response: None,
+            response_comment: None,
             created_at: "2025-01-01".to_string(),
             updated_at: "2025-01-01".to_string(),
             expires_at: None,

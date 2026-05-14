@@ -152,7 +152,7 @@ export default function TaskDetailsPage() {
   const taskId = createMemo(() => params['id']);
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
-  const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(false);
+  const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
@@ -319,6 +319,10 @@ export default function TaskDetailsPage() {
     } catch {
       return null;
     }
+  });
+
+  onMount(() => {
+    void refetchFeedback();
   });
 
   const diffTarget = createMemo(() => {
@@ -571,7 +575,7 @@ export default function TaskDetailsPage() {
     });
   });
 
-  const handleFeedbackRespond = async (feedbackId: string, response: Record<string, unknown>) => {
+  const handleFeedbackRespond = async (feedbackId: string, response: unknown) => {
     const id = taskId();
     if (!id) return;
     try {
@@ -1058,7 +1062,7 @@ export default function TaskDetailsPage() {
           <Show when={pendingFeedbackCount() > 0}>
             <FeedbackBadge
               pendingCount={pendingFeedbackCount()}
-              onClick={() => setShowFeedbackPanel(prev => !prev)}
+              onClick={() => setShowFeedbackPanel(!showFeedbackPanel())}
             />
             <span class="text-muted text-xs flex-shrink-0">
               {pendingFeedbackCount()} pending feedback request
@@ -1198,9 +1202,13 @@ export default function TaskDetailsPage() {
                   {item => (
                     <FeedbackResponse
                       feedbackId={item.id}
+                      taskId={item.taskId}
                       feedbackType={item.type}
                       question={item.question}
                       {...(item.options != null ? { options: item.options } : {})}
+                      {...(item.attachments != null ? { attachments: item.attachments } : {})}
+                      {...(item.context != null ? { context: item.context } : {})}
+                      {...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {})}
                       {...(item.links?.content != null ? { contentUrl: item.links.content } : {})}
                       onRespond={handleFeedbackRespond}
                     />

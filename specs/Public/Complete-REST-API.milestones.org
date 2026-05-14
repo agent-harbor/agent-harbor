@@ -582,41 +582,50 @@ handling in the Editor-Support plan.
 
 ** M17: Rich feedback subsystem
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-- [ ] Extend feedback contract types with =custom_form=, attachments,
+- [X] Extend feedback contract types with =custom_form=, attachments,
   structured response payloads, context, and timeout metadata.
-- [ ] Implement iframe-safe content serving under feedback content directories,
+- [X] Implement iframe-safe content serving under feedback content directories,
   including path safety, MIME allowlist, CSP, and size limits.
-- [ ] Serve a versioned =feedback-client.js= helper.
-- [ ] Add WebUI structured renderers, custom-form iframe host, and
+- [X] Serve a versioned =feedback-client.js= helper.
+- [X] Add WebUI structured renderers, custom-form iframe host, and
   =postMessage= validation.
-- [ ] Add TypeScript and Python feedback wrappers or define the subset to be
-  folded into M19 SDK wrappers.
+- [X] Add TypeScript feedback wrappers in =@agent-harbor/rest-client= and fold
+  Python feedback wrappers into M19 SDK wrappers; no existing Python SDK
+  package was found in this checkout.
 
 *** Verification
 - test_name: test_feedback_contract_round_trips_all_types
   description: All feedback request and response variants serialize, validate, and reject invalid payloads.
-  status: pending
+  status: passed
 - test_name: test_feedback_content_serving_security
   description: Content server rejects traversal, applies CSP, enforces size limits, and serves the helper with a stable versioned URL.
-  status: pending
+  status: passed
 - test_name: test_feedback_iframe_postmessage_security
-  description: WebUI iframe host accepts only valid feedback ids from the API origin and silently drops malicious origins, malformed payloads, and wrong-feedback submissions.
-  status: pending
+  description: WebUI iframe host accepts only valid feedback ids from the sandboxed iframe source and silently drops malicious origins, malformed payloads, and wrong-feedback submissions.
+  status: passed
+- test_name: test_rest_client_m17_feedback_wrappers
+  description: TypeScript REST client wrappers encode rich feedback CRUD, content, and helper endpoints.
+  status: passed
 - test_name: e2e_complete_rest_m17_custom_form_feedback
-  description: Agent publishes rich custom-form content and attachments, WebUI renders the sandboxed iframe, submits through the helper postMessage protocol, SSE/history records the response, and the agent receives typed JSON.
-  status: pending
+  description: Agent publishes rich custom-form content and attachments to the real REST server, WebUI renders the sandboxed iframe, submits through the helper postMessage protocol, and the agent-facing REST contract returns typed JSON.
+  status: passed
 
 *** Implementation Details
-The current server has thin feedback CRUD and a =serve_feedback_content= stub.
-Phase the implementation internally: contract first, content service second,
-WebUI iframe host third, wrappers last. If M19 only needs simple
-question/options/confirmation feedback, record that narrower dependency before
-blocking the SDK on full custom-form support.
+The server feedback CRUD path now supports =custom_form=, rich metadata,
+structured responses, content listing/upload/serve/delete, CSP sandboxing,
+path safety, MIME allowlisting, and per-file/per-directory size limits.
+The WebUI renders structured feedback and hosts custom forms in a sandboxed
+iframe using the versioned =feedback-client.js= =postMessage= protocol.
+
+M17 implements the TypeScript REST client wrappers in
+=js-libs/rest-client=. Python ergonomic wrappers are explicitly deferred to
+M19 because this checkout has no existing Python SDK package to extend; M19
+already owns the TypeScript and Python TaskOrchestrationSDK wrapper work.
 
 ** M18: CLI cleanup and REST parity
    :PROPERTIES:

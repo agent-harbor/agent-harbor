@@ -24,7 +24,7 @@ const FeedbackResponseStory = (props: {
   options?: Array<{ id: string; label: string }>;
   contentUrl?: string;
 }) => {
-  const handleRespond = (feedbackId: string, response: Record<string, unknown>) => {
+  const handleRespond = (feedbackId: string, response: unknown) => {
     console.log('Responded to feedback:', feedbackId, response);
   };
 

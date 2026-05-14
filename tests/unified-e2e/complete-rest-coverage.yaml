@@ -38,7 +38,15 @@ endpoints:
     scenarios: [complete-rest-m17-custom-form-feedback]
   - endpoint: DELETE /api/v1/tasks/{id}/feedback/{fid}
     scenarios: [complete-rest-m17-custom-form-feedback]
+  - endpoint: GET /api/v1/tasks/{id}/feedback/{fid}/content
+    scenarios: [complete-rest-m17-custom-form-feedback]
   - endpoint: GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}
+    scenarios: [complete-rest-m17-custom-form-feedback]
+  - endpoint: PUT /api/v1/tasks/{id}/feedback/{fid}/content/{path}
+    scenarios: [complete-rest-m17-custom-form-feedback]
+  - endpoint: DELETE /api/v1/tasks/{id}/feedback/{fid}/content/{path}
+    scenarios: [complete-rest-m17-custom-form-feedback]
+  - endpoint: GET /api/v1/feedback-client.js
     scenarios: [complete-rest-m17-custom-form-feedback]
   - endpoint: GET /api/v1/tasks/{id}/research-threads
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]

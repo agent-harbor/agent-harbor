@@ -48,6 +48,9 @@ function sanitizeFilenameComponent(value) {
     const sanitized = value.replace(/[^a-zA-Z0-9._-]/g, '-');
     return sanitized.length > 0 ? sanitized : 'unknown';
 }
+function encodeRelativePath(path) {
+    return path.split('/').map(encodeURIComponent).join('/');
+}
 function filenameFromContentDisposition(value) {
     if (!value) {
         return undefined;
@@ -1192,6 +1195,19 @@ export class ApiClient {
     // Feedback Operations (REST API - Task-scoped)
     // ===========================================================================
     /**
+     * Creates a feedback request for a task.
+     *
+     * @param taskId - Task ID
+     * @param request - Feedback request data
+     * @returns Created feedback request metadata
+     */
+    async createFeedback(taskId, request) {
+        return this.request(`/tasks/${taskId}/feedback`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
      * Lists feedback requests for a task.
      *
      * @param taskId - Task ID
@@ -1204,12 +1220,24 @@ export class ApiClient {
             searchParams.set('status', params.status);
         if (params?.type)
             searchParams.set('type', params.type);
+        if (params?.sessionId)
+            searchParams.set('sessionId', params.sessionId);
         if (params?.limit)
             searchParams.set('limit', params.limit.toString());
         if (params?.offset)
             searchParams.set('offset', params.offset.toString());
         const query = searchParams.toString();
         return this.request(`/tasks/${taskId}/feedback${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Gets one task-scoped feedback request.
+     *
+     * @param taskId - Task ID
+     * @param feedbackId - Feedback request ID
+     * @returns Feedback request details
+     */
+    async getFeedback(taskId, feedbackId) {
+        return this.request(`/tasks/${taskId}/feedback/${feedbackId}`);
     }
     /**
      * Responds to a feedback request (task-scoped).
@@ -1224,6 +1252,56 @@ export class ApiClient {
             method: 'POST',
             body: JSON.stringify(request),
         });
+    }
+    /**
+     * Withdraws one feedback request.
+     *
+     * @param taskId - Task ID
+     * @param feedbackId - Feedback request ID
+     */
+    async deleteFeedback(taskId, feedbackId) {
+        return this.request(`/tasks/${taskId}/feedback/${feedbackId}`, {
+            method: 'DELETE',
+        });
+    }
+    /**
+     * Lists files under a feedback content directory.
+     */
+    async listFeedbackContent(taskId, feedbackId) {
+        return this.request(`/tasks/${taskId}/feedback/${feedbackId}/content`, {
+            headers: { Accept: 'application/json' },
+        });
+    }
+    /**
+     * Uploads or replaces one feedback content file.
+     */
+    async putFeedbackContent(taskId, feedbackId, path, body, contentType = 'application/octet-stream') {
+        return this.request(`/tasks/${taskId}/feedback/${feedbackId}/content/${encodeRelativePath(path)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': contentType },
+            body,
+        });
+    }
+    /**
+     * Reads one feedback content file as a raw response.
+     */
+    async getFeedbackContent(taskId, feedbackId, path) {
+        return this.requestRaw(`/tasks/${taskId}/feedback/${feedbackId}/content/${encodeRelativePath(path)}`);
+    }
+    /**
+     * Deletes one feedback content file.
+     */
+    async deleteFeedbackContent(taskId, feedbackId, path) {
+        await this.request(`/tasks/${taskId}/feedback/${feedbackId}/content/${encodeRelativePath(path)}`, {
+            method: 'DELETE',
+        });
+    }
+    /**
+     * Fetches the stable custom-form iframe helper script.
+     */
+    async getFeedbackClientScript() {
+        const response = await this.requestRaw('/feedback-client.js');
+        return response.text();
     }
     // ===========================================================================
     // Workspace Operations

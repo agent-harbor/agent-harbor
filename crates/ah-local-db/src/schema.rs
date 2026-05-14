@@ -166,12 +166,22 @@ pub mod feedback_requests {
     pub const QUESTION: &str = "question";
     /// JSON array of options (for feedback_type = 'options')
     pub const OPTIONS: &str = "options";
+    /// JSON array of rich media or external resources attached to the request
+    pub const ATTACHMENTS: &str = "attachments";
+    /// JSON object containing agent-supplied structured context
+    pub const CONTEXT: &str = "context";
+    /// Optional session that created the request
+    pub const SESSION_ID: &str = "session_id";
     /// Path to directory containing HTML content
     pub const CONTENT_DIR: &str = "content_dir";
+    /// Human-friendly timeout metadata supplied by the agent
+    pub const TIMEOUT: &str = "timeout";
     /// Status: pending, answered, expired, withdrawn
     pub const STATUS: &str = "status";
     /// User's response (JSON value)
     pub const RESPONSE: &str = "response";
+    /// Optional user comment submitted with the response
+    pub const RESPONSE_COMMENT: &str = "response_comment";
     pub const CREATED_AT: &str = "created_at";
     pub const UPDATED_AT: &str = "updated_at";
     /// Optional expiration timestamp

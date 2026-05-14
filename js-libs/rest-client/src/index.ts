@@ -128,6 +128,8 @@ export type {
   // Feedback types
   FeedbackPriority,
   FeedbackType,
+  FeedbackAttachmentType,
+  FeedbackAttachment,
   FeedbackOption,
   FeedbackRequest,
   FeedbackResponse,
@@ -212,9 +214,14 @@ export type {
   // Feedback list/respond types (REST API)
   FeedbackStatus,
   FeedbackLinks,
+  CreateFeedbackRequest,
+  CreateFeedbackResponse,
   FeedbackResponseItem,
   RespondToFeedbackRequest,
   RespondToFeedbackResponse,
+  FeedbackContentFile,
+  FeedbackContentListResponse,
+  FeedbackContentPutResponse,
   // Feature catalog types
   FeatureEntry,
   FeatureStatusCounts,

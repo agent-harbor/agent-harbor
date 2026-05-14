@@ -562,9 +562,13 @@ if 'sidebar' in result['selectedOptions']:
   null origin) but the WebUI fetches with the user's session cookies
   and embeds the response in the iframe via a same-origin URL, so the
   user's view is gated by the WebUI's own auth.
-- **Origin check on postMessage.** The WebUI verifies the
-  `event.origin` matches the API base URL before processing any
-  message. Messages from any other origin are dropped silently.
+- **Origin/source check on postMessage.** Because the feedback iframe
+  runs without `allow-same-origin`, the browser reports an opaque
+  `"null"` origin. The WebUI verifies that origin, verifies
+  `event.source` is the hosted iframe window, and then verifies the
+  protocol, version, and feedback id before processing any message.
+  Messages from any other origin/source or for any other feedback id
+  are dropped silently.
 
 ## Persistence and audit
 
