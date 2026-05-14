@@ -26,6 +26,29 @@ performance win for parallel build workloads. It is wired end-to-end
 but disabled by default in `agentfs-core/src/config.rs::default_enable_passthrough`
 pending the fix described below.
 
+## Quick reproducer outside the cargo test harness
+
+`scripts/ah-fuse-passthrough-repro.sh` runs the same 32×50 stress
+workload as the cargo test but as plain bash, with each `cat`
+wrapped in `strace`. The strace log of any failing iter is kept
+under `/tmp/ah-fuse-repro-strace-FAIL_*.log` — invaluable when
+debugging because the EIO surfaces at the `openat(2)` syscall, not
+at `read(2)`.
+
+```bash
+# Opt the daemon into passthrough
+touch /tmp/ah-fuse-enable-passthrough
+sudo scripts/stop-ah-fs-snapshots-daemon.sh
+sudo scripts/start-ah-fs-snapshots-daemon.sh
+
+# Mount HostFs at a known location
+daemonctl fuse mount --backstore hostfs --hostfs-root /tmp/repro-backing \
+    --mount-point /tmp/repro-mount --allow-other
+
+# Reproduce
+scripts/ah-fuse-passthrough-repro.sh
+```
+
 ## How to reproduce the race
 
 The integration test `crates/agentfs-fuse-host/tests/daemon_passthrough_tests.rs`
@@ -95,29 +118,46 @@ files that never appear. Userspace FUSE-host logs are clean during
 the failing run (no `WARN`/`ERROR`), which is the strongest evidence
 that the `EIO` originates in the kernel rather than the adapter.
 
-## Fixes already landed (incomplete)
+## Fixes already landed
 
-These reduce the failure rate but don't eliminate it:
-
-- **RELEASE-time `notify_inval_inode`** for writable passthrough
-  handles (`crates/agentfs-fuse-host/src/adapter.rs::maybe_refresh_passthrough_metadata`).
-  Passthrough writes bypass our `fn write` handler entirely — the
-  kernel writes straight to the backing fd — so the inode-attr
-  invalidation the non-passthrough WRITE handler issues never fires
-  for these handles.
-- **Fresh `fs::metadata`** in `getattr_in_branch` when the storage
-  backstore has a real backing path (`agentfs-core/src/vfs.rs::
-refresh_node_backing_size_if_passthrough`). Closes the same race
-  for any `stat(2)` between the writer's last passthrough write and
-  the (delayed) async `notify_inval_inode` landing.
+- **Drop `FOPEN_DIRECT_IO` from the passthrough open reply**
+  (`5c9cc595e`). The combination triggered the kernel's
+  alignment-required direct-IO path inside
+  `fuse_passthrough_read_iter`, which returns `EIO` for any read
+  whose offset/size aren't multiples of
+  `FUSE_PASSTHROUGH_DIRECT_IO_SIZE` (512 on Linux 6.12).
+- **Drop async `notify_inval_inode` after passthrough RELEASE**
+  (`c15ff6989`). strace showed the EIO surfacing at `openat(2)`
+  during the open dispatch, and the only correlating signal was
+  the burst of `notify_inval_inode` traffic from this hook.
+  Removing it took the failure rate from ~100 % at low iterations
+  down to a fresh-mount-only flake at higher iterations.
+- **Fresh `fs::metadata` in `getattr_in_branch`** for HostFs-backed
+  nodes (`refresh_node_backing_size_if_passthrough`). Covers
+  cross-process size visibility without depending on async inval.
 
 ## What still doesn't work
 
-The cascading failure described above persists even with both fixes
-above active. The remaining hypothesis is that the kernel marks the
-FUSE inode bad (`fuse_make_bad`) somewhere in the passthrough setup
-or read path under heavy concurrency, but the userspace adapter has
-no visibility into that decision.
+The 32-process stress still fails on **fresh mounts** specifically:
+
+- 10 consecutive fresh-mount runs → 0/10 pass; 1–4 real
+  `openat(2) = -1 EIO` per run, the remaining failures cascade
+  from those.
+- 15 consecutive runs on the **same warm mount** (reusing the
+  existing FUSE-host process) → 15/15 pass.
+- 1- and 2-process variants pass cleanly even on fresh mounts.
+
+So the residual race is concurrency × mount-cold-state. We've
+ruled out:
+
+- The earlier `fuse_make_bad`/`inode_wrong_type` hypothesis (no
+  `make_bad_inode` events in `function_graph` traces).
+- Backing-filesystem-same-as-FUSE-mount (race persists even when
+  backing is on ZFS and FUSE mount on tmpfs — different superblocks).
+- Userspace `try_passthrough_open` failures (debug logs show every
+  open successfully reaches `passthrough enabled`).
+- The async inval being responsible (already removed — the residual
+  flake is independent of it).
 
 ## Next investigation step: BPF probes
 
