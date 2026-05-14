@@ -1243,8 +1243,7 @@ mod tests {
                 message_count: 5,
                 response_summary: "I'll analyze the code.".to_string(),
                 has_tool_calls: false,
-                input_tokens: Some(1000),
-                output_tokens: Some(200),
+                usage: None,
             },
             0,
         );
@@ -1273,8 +1272,7 @@ mod tests {
                 message_count: 3,
                 response_summary: "Sure, let me help.".to_string(),
                 has_tool_calls: true,
-                input_tokens: None,
-                output_tokens: None,
+                usage: None,
             },
             0,
         );

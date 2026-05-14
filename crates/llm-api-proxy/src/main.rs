@@ -4444,6 +4444,7 @@ fn broadcast_llm_api_call_openai(
         has_tool_calls,
         input_tokens,
         output_tokens,
+        raw_usage_json: usage.and_then(|u| serde_json::to_vec(u).ok()).unwrap_or_default(),
         response_summary: response_summary.as_bytes().to_vec(),
         received_at_ns: now_ns,
     };
@@ -4536,6 +4537,7 @@ fn broadcast_llm_api_call_anthropic(
         has_tool_calls,
         input_tokens,
         output_tokens,
+        raw_usage_json: usage.and_then(|u| serde_json::to_vec(u).ok()).unwrap_or_default(),
         response_summary: response_summary.as_bytes().to_vec(),
         received_at_ns: now_ns,
     };

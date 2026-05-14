@@ -120,6 +120,8 @@ pub struct LlmApiCallData {
     pub input_tokens: u64,
     /// Output token count (0 if unavailable)
     pub output_tokens: u64,
+    /// Raw provider usage object JSON, if the proxy observed one.
+    pub raw_usage_json: Vec<u8>,
     /// Response summary (UTF-8, first 500 chars of text content)
     pub response_summary: Vec<u8>,
     /// Timestamp when the response was received (ns since epoch)
@@ -934,6 +936,7 @@ mod tests {
             has_tool_calls: false,
             input_tokens: 1500,
             output_tokens: 350,
+            raw_usage_json: br#"{"input_tokens":1500,"output_tokens":350}"#.to_vec(),
             response_summary: b"I'll analyze the code structure...".to_vec(),
             received_at_ns: 1_706_300_000_000_000_000,
         };
@@ -954,6 +957,10 @@ mod tests {
         assert_eq!(decoded.input_tokens, 1500);
         assert_eq!(decoded.output_tokens, 350);
         assert_eq!(
+            std::str::from_utf8(&decoded.raw_usage_json).unwrap(),
+            r#"{"input_tokens":1500,"output_tokens":350}"#
+        );
+        assert_eq!(
             decoded.response_summary_str().unwrap(),
             "I'll analyze the code structure..."
         );
@@ -969,6 +976,7 @@ mod tests {
             has_tool_calls: true,
             input_tokens: 500,
             output_tokens: 200,
+            raw_usage_json: br#"{"prompt_tokens":500,"completion_tokens":200}"#.to_vec(),
             response_summary: b"Let me read that file.".to_vec(),
             received_at_ns: 1_706_400_000_000_000_000,
         };

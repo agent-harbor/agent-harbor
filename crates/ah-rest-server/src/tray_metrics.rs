@@ -244,7 +244,7 @@ fn current_unix_ms() -> u64 {
 
 /// Classify a `SessionEvent` into `(token_delta, is_activity)`.
 ///
-/// Token-bearing variants: `LlmRequest` (input + output) and
+/// Token-bearing variants: `LlmRequest` (`TokenUsage`) and
 /// `TurnComplete` (input + output). Both come from the LLM API
 /// response so they avoid double-counting per the contract in
 /// `Agent-Harbor-GUI.md`.
@@ -254,7 +254,17 @@ fn current_unix_ms() -> u64 {
 /// `Workspace`, `SubAgent`, `Delegation`, `Orchestration`, `Error`.
 fn classify(event: &SessionEvent) -> (u64, bool) {
     match event {
-        SessionEvent::LlmRequest(e) => (e.input_tokens.saturating_add(e.output_tokens), true),
+        SessionEvent::LlmRequest(e) => (
+            e.usage
+                .as_ref()
+                .and_then(|usage| {
+                    usage.total_tokens.or_else(|| {
+                        Some(usage.input_tokens?.saturating_add(usage.output_tokens?))
+                    })
+                })
+                .unwrap_or(0),
+            true,
+        ),
         SessionEvent::TurnComplete(e) => (e.input_tokens.saturating_add(e.output_tokens), true),
         // Treat any other variant as evidence the agent is doing
         // something. This keeps `idleSinceMs` tracking even when token

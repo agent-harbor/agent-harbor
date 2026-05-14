@@ -21,6 +21,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::observed_events::{ObservedEvent, ObservedEventKind, ObservedEventTimeline};
+use crate::task_manager::{ModalityTokenUsage, TokenUsage, TokenUsagePhase, TokenUsageSource};
 
 /// Known LLM API host suffixes used to filter mitmproxy captures.
 const LLM_API_HOSTS: &[&str] = &[
@@ -168,7 +169,7 @@ fn parse_single_dump(dir: &Path) -> crate::Result<Option<ObservedEvent>> {
     // Extract fields for LlmRequest event
     let model = extract_model(&response_body);
     let (response_summary, has_tool_calls) = extract_response_summary(&response_body);
-    let (input_tokens, output_tokens) = extract_token_counts(&response_body);
+    let usage = extract_token_usage(&response_body);
     let message_count = extract_message_count(&request_body);
 
     // Timestamps
@@ -186,8 +187,7 @@ fn parse_single_dump(dir: &Path) -> crate::Result<Option<ObservedEvent>> {
         message_count,
         response_summary,
         has_tool_calls,
-        input_tokens,
-        output_tokens,
+        usage,
     };
 
     let event = ObservedEvent::with_timestamps(
@@ -304,27 +304,178 @@ fn extract_response_summary(body: &Option<serde_json::Value>) -> (String, bool) 
     (String::new(), false)
 }
 
-/// Extract token counts from a response body.
+/// Extract the provider token-usage superset from a response body.
 ///
-/// Handles both Anthropic (`usage.input_tokens`/`usage.output_tokens`) and
-/// OpenAI (`usage.prompt_tokens`/`usage.completion_tokens`) formats.
-fn extract_token_counts(body: &Option<serde_json::Value>) -> (Option<u64>, Option<u64>) {
-    let Some(usage) = body.as_ref().and_then(|v| v.get("usage")) else {
-        return (None, None);
+/// Provider references:
+/// - OpenAI Chat/Responses usage fields:
+///   https://platform.openai.com/docs/api-reference/chat/object
+/// - Anthropic Messages usage fields:
+///   https://docs.anthropic.com/en/api/messages
+/// - Gemini `UsageMetadata` fields:
+///   https://ai.google.dev/api/generate-content#UsageMetadata
+fn extract_token_usage(body: &Option<serde_json::Value>) -> Option<TokenUsage> {
+    let response = body.as_ref()?;
+    let usage = response_usage_object(response)?;
+
+    let mut token_usage = TokenUsage {
+        source: TokenUsageSource::ProxyResponse,
+        raw_provider_usage_json: serde_json::to_string(usage).ok(),
+        ..TokenUsage::default()
     };
 
-    // Anthropic: input_tokens / output_tokens
-    let input = usage
-        .get("input_tokens")
-        .or_else(|| usage.get("prompt_tokens"))
-        .and_then(|v| v.as_u64());
+    token_usage.input_tokens =
+        get_u64_any(usage, &["input_tokens", "prompt_tokens", "promptTokenCount"]);
+    token_usage.output_tokens = get_u64_any(
+        usage,
+        &["output_tokens", "completion_tokens", "candidatesTokenCount"],
+    );
+    token_usage.total_tokens =
+        get_u64_any(usage, &["total_tokens", "totalTokenCount"]).or_else(|| {
+            token_usage
+                .input_tokens
+                .zip(token_usage.output_tokens)
+                .map(|(input, output)| input.saturating_add(output))
+        });
 
-    let output = usage
-        .get("output_tokens")
-        .or_else(|| usage.get("completion_tokens"))
-        .and_then(|v| v.as_u64());
+    token_usage.input_cached_tokens = get_nested_u64_any(
+        usage,
+        &[
+            &["input_tokens_details", "cached_tokens"],
+            &["prompt_tokens_details", "cached_tokens"],
+        ],
+    );
+    token_usage.cache_read_input_tokens = get_u64_any(usage, &["cache_read_input_tokens"]);
+    token_usage.cache_creation_input_tokens =
+        get_u64_any(usage, &["cache_creation_input_tokens"]);
+    token_usage.cache_creation_ephemeral_5m_input_tokens = get_nested_u64_any(
+        usage,
+        &[
+            &["cache_creation", "ephemeral_5m_input_tokens"],
+            &["cache_creation_input_tokens_details", "ephemeral_5m_input_tokens"],
+        ],
+    );
+    token_usage.cache_creation_ephemeral_1h_input_tokens = get_nested_u64_any(
+        usage,
+        &[
+            &["cache_creation", "ephemeral_1h_input_tokens"],
+            &["cache_creation_input_tokens_details", "ephemeral_1h_input_tokens"],
+        ],
+    );
+    token_usage.cached_content_tokens = get_u64_any(usage, &["cachedContentTokenCount"]);
 
-    (input, output)
+    token_usage.input_audio_tokens = get_nested_u64_any(
+        usage,
+        &[
+            &["input_tokens_details", "audio_tokens"],
+            &["prompt_tokens_details", "audio_tokens"],
+        ],
+    );
+    token_usage.output_audio_tokens = get_nested_u64_any(
+        usage,
+        &[
+            &["output_tokens_details", "audio_tokens"],
+            &["completion_tokens_details", "audio_tokens"],
+        ],
+    );
+    token_usage.output_reasoning_tokens = get_nested_u64_any(
+        usage,
+        &[
+            &["output_tokens_details", "reasoning_tokens"],
+            &["completion_tokens_details", "reasoning_tokens"],
+        ],
+    );
+    token_usage.output_thoughts_tokens = get_u64_any(usage, &["thoughtsTokenCount"]);
+    token_usage.accepted_prediction_tokens = get_nested_u64_any(
+        usage,
+        &[&["completion_tokens_details", "accepted_prediction_tokens"]],
+    );
+    token_usage.rejected_prediction_tokens = get_nested_u64_any(
+        usage,
+        &[&["completion_tokens_details", "rejected_prediction_tokens"]],
+    );
+    token_usage.tool_use_prompt_tokens = get_u64_any(usage, &["toolUsePromptTokenCount"]);
+    token_usage.server_web_search_requests =
+        get_nested_u64_any(usage, &[&["server_tool_use", "web_search_requests"]]);
+
+    push_modality_details(
+        &mut token_usage.modality_details,
+        usage,
+        "promptTokensDetails",
+        TokenUsagePhase::Input,
+    );
+    push_modality_details(
+        &mut token_usage.modality_details,
+        usage,
+        "cacheTokensDetails",
+        TokenUsagePhase::Cache,
+    );
+    push_modality_details(
+        &mut token_usage.modality_details,
+        usage,
+        "candidatesTokensDetails",
+        TokenUsagePhase::Output,
+    );
+    push_modality_details(
+        &mut token_usage.modality_details,
+        usage,
+        "toolUsePromptTokensDetails",
+        TokenUsagePhase::ToolInput,
+    );
+
+    Some(token_usage)
+}
+
+fn response_usage_object(response: &serde_json::Value) -> Option<&serde_json::Value> {
+    response
+        .get("usage")
+        .or_else(|| response.get("usageMetadata"))
+        .or_else(|| response.get("message").and_then(|message| message.get("usage")))
+}
+
+fn get_u64_any(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| value.get(*key).and_then(|value| value.as_u64()))
+}
+
+fn get_nested_u64(value: &serde_json::Value, path: &[&str]) -> Option<u64> {
+    let mut current = value;
+    for segment in path {
+        current = current.get(*segment)?;
+    }
+    current.as_u64()
+}
+
+fn get_nested_u64_any(value: &serde_json::Value, paths: &[&[&str]]) -> Option<u64> {
+    paths.iter().find_map(|path| get_nested_u64(value, path))
+}
+
+fn push_modality_details(
+    details: &mut Vec<ModalityTokenUsage>,
+    usage: &serde_json::Value,
+    field: &str,
+    phase: TokenUsagePhase,
+) {
+    let Some(items) = usage.get(field).and_then(|value| value.as_array()) else {
+        return;
+    };
+
+    for item in items {
+        let modality = item
+            .get("modality")
+            .and_then(|value| value.as_str())
+            .unwrap_or("unknown");
+        let tokens = item
+            .get("tokenCount")
+            .or_else(|| item.get("token_count"))
+            .and_then(|value| value.as_u64());
+
+        if let Some(tokens) = tokens {
+            details.push(ModalityTokenUsage {
+                phase,
+                modality: modality.to_string(),
+                tokens,
+            });
+        }
+    }
 }
 
 /// Extract the number of messages from the request body.
@@ -455,7 +606,16 @@ mod tests {
             ],
             "usage": {
                 "input_tokens": 150,
-                "output_tokens": 75
+                "output_tokens": 75,
+                "cache_creation_input_tokens": 20,
+                "cache_read_input_tokens": 10,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 12,
+                    "ephemeral_1h_input_tokens": 8
+                },
+                "server_tool_use": {
+                    "web_search_requests": 2
+                }
             }
         });
 
@@ -481,16 +641,24 @@ mod tests {
             message_count,
             response_summary,
             has_tool_calls,
-            input_tokens,
-            output_tokens,
+            usage,
         } = &event.kind
         {
             assert_eq!(model, "claude-sonnet-4-20250514");
             assert_eq!(*message_count, 3);
             assert!(response_summary.contains("I'll help you with your code."));
             assert!(*has_tool_calls);
-            assert_eq!(*input_tokens, Some(150));
-            assert_eq!(*output_tokens, Some(75));
+            let usage = usage.as_ref().expect("token usage");
+            assert_eq!(usage.input_tokens, Some(150));
+            assert_eq!(usage.output_tokens, Some(75));
+            assert_eq!(usage.source, TokenUsageSource::ProxyResponse);
+            assert_eq!(usage.total_tokens, Some(225));
+            assert_eq!(usage.cache_creation_input_tokens, Some(20));
+            assert_eq!(usage.cache_read_input_tokens, Some(10));
+            assert_eq!(usage.cache_creation_ephemeral_5m_input_tokens, Some(12));
+            assert_eq!(usage.cache_creation_ephemeral_1h_input_tokens, Some(8));
+            assert_eq!(usage.server_web_search_requests, Some(2));
+            assert!(usage.raw_provider_usage_json.is_some());
         } else {
             panic!("Expected LlmRequest kind");
         }
@@ -522,7 +690,18 @@ mod tests {
             }],
             "usage": {
                 "prompt_tokens": 200,
-                "completion_tokens": 100
+                "completion_tokens": 100,
+                "total_tokens": 300,
+                "prompt_tokens_details": {
+                    "cached_tokens": 120,
+                    "audio_tokens": 5
+                },
+                "completion_tokens_details": {
+                    "reasoning_tokens": 40,
+                    "audio_tokens": 7,
+                    "accepted_prediction_tokens": 8,
+                    "rejected_prediction_tokens": 3
+                }
             }
         });
 
@@ -544,16 +723,99 @@ mod tests {
             message_count,
             response_summary,
             has_tool_calls,
-            input_tokens,
-            output_tokens,
+            usage,
         } = &events[0].kind
         {
             assert_eq!(model, "gpt-4o-2024-05-13");
             assert_eq!(*message_count, 2);
             assert_eq!(response_summary, "Here is the function you requested.");
             assert!(!*has_tool_calls);
-            assert_eq!(*input_tokens, Some(200));
-            assert_eq!(*output_tokens, Some(100));
+            let usage = usage.as_ref().expect("token usage");
+            assert_eq!(usage.input_tokens, Some(200));
+            assert_eq!(usage.output_tokens, Some(100));
+            assert_eq!(usage.total_tokens, Some(300));
+            assert_eq!(usage.input_cached_tokens, Some(120));
+            assert_eq!(usage.input_audio_tokens, Some(5));
+            assert_eq!(usage.output_reasoning_tokens, Some(40));
+            assert_eq!(usage.output_audio_tokens, Some(7));
+            assert_eq!(usage.accepted_prediction_tokens, Some(8));
+            assert_eq!(usage.rejected_prediction_tokens, Some(3));
+        } else {
+            panic!("Expected LlmRequest kind");
+        }
+    }
+
+    #[test]
+    fn test_parse_gemini_usage_metadata() {
+        let tmp = TempDir::new().unwrap();
+
+        let request_body = serde_json::json!({
+            "model": "gemini-2.5-pro",
+            "contents": [{"role": "user", "parts": [{"text": "Summarize this image"}]}]
+        });
+
+        let response_body = serde_json::json!({
+            "model": "gemini-2.5-pro",
+            "candidates": [],
+            "usageMetadata": {
+                "promptTokenCount": 50,
+                "candidatesTokenCount": 25,
+                "totalTokenCount": 90,
+                "cachedContentTokenCount": 7,
+                "thoughtsTokenCount": 15,
+                "toolUsePromptTokenCount": 4,
+                "promptTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 30},
+                    {"modality": "IMAGE", "tokenCount": 20}
+                ],
+                "cacheTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 7}
+                ],
+                "candidatesTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 25}
+                ],
+                "toolUsePromptTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 4}
+                ]
+            }
+        });
+
+        create_dump_dir(
+            tmp.path(),
+            "20241115_120200_1700000120000",
+            "generativelanguage.googleapis.com",
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            Some(&request_body),
+            Some(&response_body),
+            200,
+        );
+
+        let events = parse_mitmproxy_dumps(tmp.path()).unwrap();
+        assert_eq!(events.len(), 1);
+
+        if let ObservedEventKind::LlmRequest {
+            usage,
+            ..
+        } = &events[0].kind
+        {
+            let usage = usage.as_ref().expect("gemini usage metadata");
+            assert_eq!(usage.input_tokens, Some(50));
+            assert_eq!(usage.output_tokens, Some(25));
+            assert_eq!(usage.total_tokens, Some(90));
+            assert_eq!(usage.cached_content_tokens, Some(7));
+            assert_eq!(usage.output_thoughts_tokens, Some(15));
+            assert_eq!(usage.tool_use_prompt_tokens, Some(4));
+            assert_eq!(usage.modality_details.len(), 5);
+            assert!(usage.modality_details.iter().any(|detail| {
+                detail.phase == TokenUsagePhase::Input
+                    && detail.modality == "IMAGE"
+                    && detail.tokens == 20
+            }));
+            assert!(usage.modality_details.iter().any(|detail| {
+                detail.phase == TokenUsagePhase::ToolInput
+                    && detail.modality == "TEXT"
+                    && detail.tokens == 4
+            }));
         } else {
             panic!("Expected LlmRequest kind");
         }
@@ -670,8 +932,7 @@ mod tests {
                 message_count: 1,
                 response_summary: "response".to_string(),
                 has_tool_calls: false,
-                input_tokens: Some(100),
-                output_tokens: Some(50),
+                usage: None,
             },
             t200,
             Some(Utc.timestamp_opt(201, 0).unwrap()),

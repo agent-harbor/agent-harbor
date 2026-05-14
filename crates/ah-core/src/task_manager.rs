@@ -1060,6 +1060,231 @@ pub struct PipelineSegmentStatus {
     pub output_bytes: usize,
 }
 
+/// Provenance for token usage figures attached to an LLM request event.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenUsageSource {
+    /// No provenance is known. Used only for backward-compatible defaults.
+    #[default]
+    Unknown,
+    /// Counts were reported by the model provider response or native agent session file.
+    ProviderReported,
+    /// Counts were decoded from a native third-party agent session file.
+    SessionFile,
+    /// Counts were extracted from a plaintext response captured by Agent Harbor's proxy/MITM path.
+    ProxyResponse,
+    /// Counts were estimated locally with a tokenizer rather than reported by the provider.
+    TokenizerEstimate,
+}
+
+/// Phase of an LLM exchange for modality-specific token details.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenUsagePhase {
+    Input,
+    Cache,
+    Output,
+    ToolInput,
+}
+
+/// Modality-specific token detail as reported by providers such as Gemini.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModalityTokenUsage {
+    pub phase: TokenUsagePhase,
+    pub modality: String,
+    pub tokens: u64,
+}
+
+/// Provider-token-usage superset captured for an LLM API exchange.
+///
+/// This is intentionally a superset of the usage fields currently exposed by
+/// OpenAI, Anthropic, and Gemini/Vertex. Unknown future provider fields are
+/// preserved in `raw_provider_usage_json` so AHR remains forward-compatible.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TokenUsage {
+    pub source: TokenUsageSource,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub input_cached_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub cache_creation_ephemeral_5m_input_tokens: Option<u64>,
+    pub cache_creation_ephemeral_1h_input_tokens: Option<u64>,
+    pub cached_content_tokens: Option<u64>,
+    pub input_audio_tokens: Option<u64>,
+    pub output_audio_tokens: Option<u64>,
+    pub output_reasoning_tokens: Option<u64>,
+    pub output_thoughts_tokens: Option<u64>,
+    pub accepted_prediction_tokens: Option<u64>,
+    pub rejected_prediction_tokens: Option<u64>,
+    pub tool_use_prompt_tokens: Option<u64>,
+    pub server_web_search_requests: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modality_details: Vec<ModalityTokenUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_provider_usage_json: Option<String>,
+}
+
+impl TokenUsage {
+    /// Build a minimal usage record from the legacy input/output counters.
+    pub fn from_counts(
+        source: TokenUsageSource,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> Self {
+        Self {
+            source,
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            total_tokens: Some(input_tokens.saturating_add(output_tokens)),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&ah_rest_api_contract::types::TokenUsageSource> for TokenUsageSource {
+    fn from(source: &ah_rest_api_contract::types::TokenUsageSource) -> Self {
+        match source {
+            ah_rest_api_contract::types::TokenUsageSource::Unknown => Self::Unknown,
+            ah_rest_api_contract::types::TokenUsageSource::ProviderReported => {
+                Self::ProviderReported
+            }
+            ah_rest_api_contract::types::TokenUsageSource::SessionFile => Self::SessionFile,
+            ah_rest_api_contract::types::TokenUsageSource::ProxyResponse => Self::ProxyResponse,
+            ah_rest_api_contract::types::TokenUsageSource::TokenizerEstimate => {
+                Self::TokenizerEstimate
+            }
+        }
+    }
+}
+
+impl From<&TokenUsageSource> for ah_rest_api_contract::types::TokenUsageSource {
+    fn from(source: &TokenUsageSource) -> Self {
+        match source {
+            TokenUsageSource::Unknown => Self::Unknown,
+            TokenUsageSource::ProviderReported => Self::ProviderReported,
+            TokenUsageSource::SessionFile => Self::SessionFile,
+            TokenUsageSource::ProxyResponse => Self::ProxyResponse,
+            TokenUsageSource::TokenizerEstimate => Self::TokenizerEstimate,
+        }
+    }
+}
+
+impl From<&ah_rest_api_contract::types::TokenUsagePhase> for TokenUsagePhase {
+    fn from(phase: &ah_rest_api_contract::types::TokenUsagePhase) -> Self {
+        match phase {
+            ah_rest_api_contract::types::TokenUsagePhase::Input => Self::Input,
+            ah_rest_api_contract::types::TokenUsagePhase::Cache => Self::Cache,
+            ah_rest_api_contract::types::TokenUsagePhase::Output => Self::Output,
+            ah_rest_api_contract::types::TokenUsagePhase::ToolInput => Self::ToolInput,
+        }
+    }
+}
+
+impl From<&TokenUsagePhase> for ah_rest_api_contract::types::TokenUsagePhase {
+    fn from(phase: &TokenUsagePhase) -> Self {
+        match phase {
+            TokenUsagePhase::Input => Self::Input,
+            TokenUsagePhase::Cache => Self::Cache,
+            TokenUsagePhase::Output => Self::Output,
+            TokenUsagePhase::ToolInput => Self::ToolInput,
+        }
+    }
+}
+
+impl From<&ah_rest_api_contract::types::ModalityTokenUsage> for ModalityTokenUsage {
+    fn from(detail: &ah_rest_api_contract::types::ModalityTokenUsage) -> Self {
+        Self {
+            phase: TokenUsagePhase::from(&detail.phase),
+            modality: String::from_utf8_lossy(&detail.modality).to_string(),
+            tokens: detail.tokens,
+        }
+    }
+}
+
+impl From<&ModalityTokenUsage> for ah_rest_api_contract::types::ModalityTokenUsage {
+    fn from(detail: &ModalityTokenUsage) -> Self {
+        Self {
+            phase: ah_rest_api_contract::types::TokenUsagePhase::from(&detail.phase),
+            modality: detail.modality.as_bytes().to_vec(),
+            tokens: detail.tokens,
+        }
+    }
+}
+
+impl From<&ah_rest_api_contract::types::TokenUsage> for TokenUsage {
+    fn from(usage: &ah_rest_api_contract::types::TokenUsage) -> Self {
+        Self {
+            source: TokenUsageSource::from(&usage.source),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            input_cached_tokens: usage.input_cached_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_creation_ephemeral_5m_input_tokens: usage
+                .cache_creation_ephemeral_5m_input_tokens,
+            cache_creation_ephemeral_1h_input_tokens: usage
+                .cache_creation_ephemeral_1h_input_tokens,
+            cached_content_tokens: usage.cached_content_tokens,
+            input_audio_tokens: usage.input_audio_tokens,
+            output_audio_tokens: usage.output_audio_tokens,
+            output_reasoning_tokens: usage.output_reasoning_tokens,
+            output_thoughts_tokens: usage.output_thoughts_tokens,
+            accepted_prediction_tokens: usage.accepted_prediction_tokens,
+            rejected_prediction_tokens: usage.rejected_prediction_tokens,
+            tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
+            server_web_search_requests: usage.server_web_search_requests,
+            modality_details: usage
+                .modality_details
+                .iter()
+                .map(ModalityTokenUsage::from)
+                .collect(),
+            raw_provider_usage_json: usage
+                .raw_provider_usage_json
+                .as_ref()
+                .map(|json| String::from_utf8_lossy(json).to_string()),
+        }
+    }
+}
+
+impl From<&TokenUsage> for ah_rest_api_contract::types::TokenUsage {
+    fn from(usage: &TokenUsage) -> Self {
+        Self {
+            source: ah_rest_api_contract::types::TokenUsageSource::from(&usage.source),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            input_cached_tokens: usage.input_cached_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_creation_ephemeral_5m_input_tokens: usage
+                .cache_creation_ephemeral_5m_input_tokens,
+            cache_creation_ephemeral_1h_input_tokens: usage
+                .cache_creation_ephemeral_1h_input_tokens,
+            cached_content_tokens: usage.cached_content_tokens,
+            input_audio_tokens: usage.input_audio_tokens,
+            output_audio_tokens: usage.output_audio_tokens,
+            output_reasoning_tokens: usage.output_reasoning_tokens,
+            output_thoughts_tokens: usage.output_thoughts_tokens,
+            accepted_prediction_tokens: usage.accepted_prediction_tokens,
+            rejected_prediction_tokens: usage.rejected_prediction_tokens,
+            tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
+            server_web_search_requests: usage.server_web_search_requests,
+            modality_details: usage
+                .modality_details
+                .iter()
+                .map(ah_rest_api_contract::types::ModalityTokenUsage::from)
+                .collect(),
+            raw_provider_usage_json: usage
+                .raw_provider_usage_json
+                .as_ref()
+                .map(|json| json.as_bytes().to_vec()),
+        }
+    }
+}
+
 /// Session event types corresponding to SSE events from API.md
 ///
 /// These events represent the lifecycle and activity of an agent session,
@@ -1343,10 +1568,9 @@ pub enum SessionEvent {
         response_summary: String,
         /// Whether the response included tool calls
         has_tool_calls: bool,
-        /// Input token count
-        input_tokens: u64,
-        /// Output token count
-        output_tokens: u64,
+        /// Exhaustive provider token usage, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
         /// Whether this request is tied to the main session conversation
         /// (contains tool_results, matches main system prompt) vs an auxiliary
         /// request (summarization, context compression, etc.)

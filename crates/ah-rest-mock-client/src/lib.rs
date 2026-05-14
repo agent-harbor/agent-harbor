@@ -916,8 +916,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             message_count,
                             response_summary,
                             has_tool_calls,
-                            input_tokens,
-                            output_tokens,
+                            usage,
                             is_session_tied,
                             ..
                         } => ah_rest_api_contract::SessionEvent::LlmRequest(
@@ -926,8 +925,9 @@ impl ah_core::RestApiClient for MockRestClient {
                                 message_count,
                                 response_summary: response_summary.into_bytes(),
                                 has_tool_calls,
-                                input_tokens,
-                                output_tokens,
+                                usage: usage
+                                    .as_ref()
+                                    .map(ah_rest_api_contract::TokenUsage::from),
                                 is_session_tied,
                                 timestamp,
                             },

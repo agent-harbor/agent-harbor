@@ -1423,6 +1423,132 @@ pub struct SessionDelegationEvent {
     pub timestamp: u64,
 }
 
+/// Provenance for token usage figures attached to an LLM request event.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum TokenUsageSource {
+    Unknown,
+    ProviderReported,
+    SessionFile,
+    ProxyResponse,
+    TokenizerEstimate,
+}
+
+impl Default for TokenUsageSource {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+
+/// Phase of an LLM exchange for modality-specific token details.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum TokenUsagePhase {
+    Input,
+    Cache,
+    Output,
+    ToolInput,
+}
+
+/// Modality-specific token detail as reported by providers such as Gemini.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ModalityTokenUsage {
+    pub phase: TokenUsagePhase,
+    pub modality: Vec<u8>,
+    pub tokens: u64,
+}
+
+/// Provider-token-usage superset captured for an LLM API exchange.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TokenUsage {
+    pub source: TokenUsageSource,
+    #[serde(rename = "inputTokens", skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(rename = "outputTokens", skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(rename = "totalTokens", skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(rename = "inputCachedTokens", skip_serializing_if = "Option::is_none")]
+    pub input_cached_tokens: Option<u64>,
+    #[serde(rename = "cacheReadInputTokens", skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(rename = "cacheCreationInputTokens", skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(
+        rename = "cacheCreationEphemeral5mInputTokens",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_creation_ephemeral_5m_input_tokens: Option<u64>,
+    #[serde(
+        rename = "cacheCreationEphemeral1hInputTokens",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_creation_ephemeral_1h_input_tokens: Option<u64>,
+    #[serde(rename = "cachedContentTokens", skip_serializing_if = "Option::is_none")]
+    pub cached_content_tokens: Option<u64>,
+    #[serde(rename = "inputAudioTokens", skip_serializing_if = "Option::is_none")]
+    pub input_audio_tokens: Option<u64>,
+    #[serde(rename = "outputAudioTokens", skip_serializing_if = "Option::is_none")]
+    pub output_audio_tokens: Option<u64>,
+    #[serde(rename = "outputReasoningTokens", skip_serializing_if = "Option::is_none")]
+    pub output_reasoning_tokens: Option<u64>,
+    #[serde(rename = "outputThoughtsTokens", skip_serializing_if = "Option::is_none")]
+    pub output_thoughts_tokens: Option<u64>,
+    #[serde(rename = "acceptedPredictionTokens", skip_serializing_if = "Option::is_none")]
+    pub accepted_prediction_tokens: Option<u64>,
+    #[serde(rename = "rejectedPredictionTokens", skip_serializing_if = "Option::is_none")]
+    pub rejected_prediction_tokens: Option<u64>,
+    #[serde(rename = "toolUsePromptTokens", skip_serializing_if = "Option::is_none")]
+    pub tool_use_prompt_tokens: Option<u64>,
+    #[serde(rename = "serverWebSearchRequests", skip_serializing_if = "Option::is_none")]
+    pub server_web_search_requests: Option<u64>,
+    #[serde(rename = "modalityDetails", default, skip_serializing_if = "Vec::is_empty")]
+    pub modality_details: Vec<ModalityTokenUsage>,
+    #[serde(rename = "rawProviderUsageJson", skip_serializing_if = "Option::is_none")]
+    pub raw_provider_usage_json: Option<Vec<u8>>,
+}
+
+impl Default for TokenUsage {
+    fn default() -> Self {
+        Self {
+            source: TokenUsageSource::Unknown,
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: None,
+            input_cached_tokens: None,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+            cache_creation_ephemeral_5m_input_tokens: None,
+            cache_creation_ephemeral_1h_input_tokens: None,
+            cached_content_tokens: None,
+            input_audio_tokens: None,
+            output_audio_tokens: None,
+            output_reasoning_tokens: None,
+            output_thoughts_tokens: None,
+            accepted_prediction_tokens: None,
+            rejected_prediction_tokens: None,
+            tool_use_prompt_tokens: None,
+            server_web_search_requests: None,
+            modality_details: Vec::new(),
+            raw_provider_usage_json: None,
+        }
+    }
+}
+
 /// LLM API request event — captured when request tracking is enabled
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -1436,10 +1562,8 @@ pub struct SessionLlmRequestEvent {
     pub response_summary: Vec<u8>,
     #[serde(rename = "hasToolCalls")]
     pub has_tool_calls: bool,
-    #[serde(rename = "inputTokens")]
-    pub input_tokens: u64,
-    #[serde(rename = "outputTokens")]
-    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     #[serde(rename = "isSessionTied")]
     pub is_session_tied: bool,
     pub timestamp: u64,

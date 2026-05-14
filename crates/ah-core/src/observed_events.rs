@@ -68,6 +68,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::task_manager::TokenUsage;
+#[cfg(test)]
+use crate::task_manager::TokenUsageSource;
+
 /// Container for a sequence of observed events from agent execution.
 ///
 /// The timeline maintains an ordered list of events along with metadata about
@@ -466,10 +470,9 @@ pub enum ObservedEventKind {
         response_summary: String,
         /// Whether the response contained tool calls
         has_tool_calls: bool,
-        /// Token counts if available
-        input_tokens: Option<u64>,
-        /// Output token count
-        output_tokens: Option<u64>,
+        /// Exhaustive provider token usage, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
     },
 }
 
@@ -1030,8 +1033,11 @@ mod tests {
             message_count: 5,
             response_summary: "I'll analyze the code and...".to_string(),
             has_tool_calls: false,
-            input_tokens: Some(1500),
-            output_tokens: Some(350),
+            usage: Some(TokenUsage::from_counts(
+                TokenUsageSource::ProxyResponse,
+                1500,
+                350,
+            )),
         };
         let json = serde_json::to_string(&llm_request).expect("Failed to serialize LlmRequest");
         assert!(json.contains("\"type\":\"llm_request\""));
@@ -1042,16 +1048,17 @@ mod tests {
             message_count,
             response_summary,
             has_tool_calls,
-            input_tokens,
-            output_tokens,
+            usage,
         } = deserialized
         {
             assert_eq!(model, "claude-sonnet-4-20250514");
             assert_eq!(message_count, 5);
             assert_eq!(response_summary, "I'll analyze the code and...");
             assert!(!has_tool_calls);
-            assert_eq!(input_tokens, Some(1500));
-            assert_eq!(output_tokens, Some(350));
+            assert_eq!(
+                usage.and_then(|usage| usage.total_tokens),
+                Some(1850)
+            );
         } else {
             panic!("Expected LlmRequest variant");
         }
@@ -1062,8 +1069,7 @@ mod tests {
             message_count: 3,
             response_summary: "Let me read that file.".to_string(),
             has_tool_calls: true,
-            input_tokens: None,
-            output_tokens: None,
+            usage: None,
         };
         let json2 = serde_json::to_string(&llm_request_tools)
             .expect("Failed to serialize LlmRequest with tools");
@@ -1071,14 +1077,10 @@ mod tests {
             serde_json::from_str(&json2).expect("Failed to deserialize LlmRequest");
         if let ObservedEventKind::LlmRequest {
             has_tool_calls,
-            input_tokens,
-            output_tokens,
             ..
         } = deserialized2
         {
             assert!(has_tool_calls);
-            assert_eq!(input_tokens, None);
-            assert_eq!(output_tokens, None);
         } else {
             panic!("Expected LlmRequest variant");
         }

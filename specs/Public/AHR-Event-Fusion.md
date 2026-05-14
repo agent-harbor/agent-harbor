@@ -52,6 +52,44 @@ hasn't appeared in the session timeline yet (or vice versa).
 
 ## Design
 
+### Recent Progress: LLM Exchange and Token Usage Capture
+
+The proxy/MITM path now records completed LLM API exchanges as a single
+`LlmRequest` event rather than separate request and response events. This
+matches the current design decision: a completed exchange is the natural unit
+for storing model metadata, request shape, response summary, tool-call
+presence, and provider usage.
+
+`LlmRequest` stores token accounting only in an optional `TokenUsage` payload
+instead of duplicating top-level `input_tokens` and `output_tokens` mirrors.
+`TokenUsage` is intentionally a provider superset:
+
+- OpenAI fields: prompt/completion/input/output/total tokens, cached input
+  tokens, input/output audio tokens, output reasoning tokens, and accepted or
+  rejected prediction tokens.
+- Anthropic fields: input/output tokens, cache creation tokens, cache read
+  tokens, ephemeral 5-minute and 1-hour cache creation counters, and server
+  tool-use counters such as web-search requests.
+- Gemini/Vertex fields: prompt/candidate/total tokens, cached-content tokens,
+  thoughts tokens, tool-use prompt tokens, and modality-specific token details
+  for prompt/cache/candidate/tool phases.
+- Forward compatibility: the raw provider usage object is preserved as JSON so
+  new provider counters are not lost before the AHR schema grows first-class
+  fields for them.
+
+The raw TLS MITM proxy now emits the provider usage object in
+`LlmApiCallData.raw_usage_json` when it sees JSON responses or streaming SSE
+chunks with usage payloads. The mitmproxy dump parser converts captured
+plaintext responses into `ObservedEventKind::LlmRequest` and populates the
+exhaustive `TokenUsage` fields for OpenAI, Anthropic, and Gemini-style
+responses.
+
+This makes `ccusage`/`ccusage-codex`-style reporting implementable directly on
+top of AHR recordings. The preferred path is to translate native session files
+and proxy/MITM observations into AHR events, then compute usage reports from
+the AHR event stream instead of maintaining separate provider-specific log
+readers.
+
 ### Lazy Snapshot Record Writing
 
 `RecSnapshot` records are NOT written when the snapshot is taken. They are
@@ -430,6 +468,8 @@ The fusion algorithm should be tested at three levels:
      daemon at controlled timestamps
    - Verify the AHR file contains records in the correct order
    - Verify snapshot anchor_byte and indicator_line values
+   - Verify proxy/MITM plaintext captures populate `LlmRequest.usage`,
+     including raw provider usage JSON and provider-specific token counters
 
 3. **E2E tests** with real agents:
    - Run Claude Code / Codex through a scenario with sub-agents

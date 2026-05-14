@@ -3332,8 +3332,7 @@ fn task_event_to_session_event(
             message_count,
             response_summary,
             has_tool_calls,
-            input_tokens,
-            output_tokens,
+            usage,
             is_session_tied,
             ts,
         } => Some(ApiSessionEvent::LlmRequest(
@@ -3342,8 +3341,9 @@ fn task_event_to_session_event(
                 message_count: *message_count,
                 response_summary: response_summary.clone().into_bytes(),
                 has_tool_calls: *has_tool_calls,
-                input_tokens: *input_tokens,
-                output_tokens: *output_tokens,
+                usage: usage
+                    .as_ref()
+                    .map(ah_rest_api_contract::types::TokenUsage::from),
                 is_session_tied: *is_session_tied,
                 timestamp: ts.timestamp_millis() as u64,
             },

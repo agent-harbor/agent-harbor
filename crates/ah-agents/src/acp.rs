@@ -648,17 +648,25 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
         }],
         SessionEvent::LlmRequest {
             model,
-            input_tokens,
-            output_tokens,
+            usage,
             is_session_tied,
             ..
-        } => vec![AgentEvent::Log {
-            level: "info".into(),
-            message: format!(
-                "[llm_request] {} ({}/{} tokens, session_tied={})",
-                model, input_tokens, output_tokens, is_session_tied
-            ),
-        }],
+        } => {
+            let token_summary = usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens.zip(usage.output_tokens))
+                .map(|(input_tokens, output_tokens)| {
+                    format!("{input_tokens}/{output_tokens} tokens")
+                })
+                .unwrap_or_else(|| "tokens unavailable".to_string());
+            vec![AgentEvent::Log {
+                level: "info".into(),
+                message: format!(
+                    "[llm_request] {} ({}, session_tied={})",
+                    model, token_summary, is_session_tied
+                ),
+            }]
+        }
         SessionEvent::ContextFiles {
             kind, total_count, ..
         } => vec![AgentEvent::Log {

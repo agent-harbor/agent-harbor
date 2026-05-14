@@ -101,13 +101,22 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.kind),
             evt.description.as_ref().map(|d| bytes_to_string(d)).unwrap_or_default()
         )),
-        ApiSessionEvent::LlmRequest(evt) => agent_chunk(&format!(
-            "[llm_request] {} ({}/{} tokens, session_tied={})",
-            bytes_to_string(&evt.model),
-            evt.input_tokens,
-            evt.output_tokens,
-            evt.is_session_tied,
-        )),
+        ApiSessionEvent::LlmRequest(evt) => {
+            let token_summary = evt
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens.zip(usage.output_tokens))
+                .map(|(input_tokens, output_tokens)| {
+                    format!("{input_tokens}/{output_tokens} tokens")
+                })
+                .unwrap_or_else(|| "tokens unavailable".to_string());
+            agent_chunk(&format!(
+                "[llm_request] {} ({}, session_tied={})",
+                bytes_to_string(&evt.model),
+                token_summary,
+                evt.is_session_tied,
+            ))
+        }
         ApiSessionEvent::ContextFiles(evt) => agent_chunk(&format!(
             "[context] {}: {} files",
             bytes_to_string(&evt.kind),
@@ -575,27 +584,34 @@ pub fn task_event_to_notification(
             message_count,
             response_summary,
             has_tool_calls,
-            input_tokens,
-            output_tokens,
+            usage,
             is_session_tied,
             ts,
-        } => (
-            agent_chunk(&format!(
-                "[llm_request] {} ({}/{} tokens, session_tied={})",
-                model, input_tokens, output_tokens, is_session_tied
-            )),
-            json!({
+        } => {
+            let token_summary = usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens.zip(usage.output_tokens))
+                .map(|(input_tokens, output_tokens)| {
+                    format!("{input_tokens}/{output_tokens} tokens")
+                })
+                .unwrap_or_else(|| "tokens unavailable".to_string());
+            (
+                agent_chunk(&format!(
+                    "[llm_request] {} ({}, session_tied={})",
+                    model, token_summary, is_session_tied
+                )),
+                json!({
                 "type": "llm_request",
                 "model": model,
                 "messageCount": message_count,
                 "responseSummary": response_summary,
                 "hasToolCalls": has_tool_calls,
-                "inputTokens": input_tokens,
-                "outputTokens": output_tokens,
+                "usage": usage,
                 "isSessionTied": is_session_tied,
                 "timestamp": ts.timestamp_millis(),
-            }),
-        ),
+                }),
+            )
+        }
     };
 
     SessionNotification {
@@ -1003,8 +1019,7 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "messageCount": evt.message_count,
             "responseSummary": bytes_to_string(&evt.response_summary),
             "hasToolCalls": evt.has_tool_calls,
-            "inputTokens": evt.input_tokens,
-            "outputTokens": evt.output_tokens,
+            "usage": evt.usage.as_ref(),
             "isSessionTied": evt.is_session_tied,
             "timestamp": evt.timestamp,
         }),

@@ -382,13 +382,21 @@ impl AgentStatusArgs {
                 } else {
                     "auxiliary"
                 };
+                let (input_tokens, output_tokens) = e
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.input_tokens.zip(usage.output_tokens))
+                    .map(|(input_tokens, output_tokens)| {
+                        (input_tokens.to_string(), output_tokens.to_string())
+                    })
+                    .unwrap_or_else(|| ("?".to_string(), "?".to_string()));
                 println!(
                     "[{}] LLM_REQUEST {} [{}] (in={}, out={}, msgs={}, tools={})",
                     timestamp,
                     model,
                     tied,
-                    e.input_tokens,
-                    e.output_tokens,
+                    input_tokens,
+                    output_tokens,
                     e.message_count,
                     e.has_tool_calls
                 );

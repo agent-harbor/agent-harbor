@@ -1019,15 +1019,156 @@ fn llm_api_call_data(
         .unwrap_or(0);
     let response_summary =
         String::from_utf8_lossy(response_body).chars().take(500).collect::<String>();
+    let response_json = parsed_response_json(response_body);
+    let usage = response_json.as_ref().and_then(response_usage_object);
+    let input_tokens =
+        usage.and_then(|usage| usage_count(usage, &["input_tokens", "prompt_tokens", "promptTokenCount"]));
+    let output_tokens = usage.and_then(|usage| {
+        usage_count(
+            usage,
+            &["output_tokens", "completion_tokens", "candidatesTokenCount"],
+        )
+    });
 
     LlmApiCallData {
         session_id: capture.origin_host.as_bytes().to_vec(),
         model: model.as_bytes().to_vec(),
         message_count,
         has_tool_calls: false,
-        input_tokens: 0,
-        output_tokens: 0,
+        input_tokens: input_tokens.unwrap_or(0),
+        output_tokens: output_tokens.unwrap_or(0),
+        raw_usage_json: usage.and_then(|usage| serde_json::to_vec(usage).ok()).unwrap_or_default(),
         response_summary: response_summary.into_bytes(),
         received_at_ns: Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+    }
+}
+
+fn parsed_response_json(response_body: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice(response_body)
+        .ok()
+        .or_else(|| stream_usage_json(response_body).map(|usage| serde_json::json!({ "usage": usage })))
+}
+
+fn response_usage_object(response: &serde_json::Value) -> Option<&serde_json::Value> {
+    response
+        .get("usage")
+        .or_else(|| response.get("usageMetadata"))
+        .or_else(|| response.get("message").and_then(|message| message.get("usage")))
+}
+
+fn usage_count(usage: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| usage.get(*key).and_then(|value| value.as_u64()))
+}
+
+fn stream_usage_json(response_body: &[u8]) -> Option<serde_json::Value> {
+    let text = std::str::from_utf8(response_body).ok()?;
+    let mut merged = serde_json::Map::new();
+
+    for line in text.lines() {
+        let Some(data) = line.trim_start().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        merge_stream_usage_object(&event, &mut merged);
+    }
+
+    (!merged.is_empty()).then(|| serde_json::Value::Object(merged))
+}
+
+fn merge_stream_usage_object(
+    event: &serde_json::Value,
+    merged: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let usage = event
+        .get("usage")
+        .or_else(|| event.get("usageMetadata"))
+        .or_else(|| event.get("message").and_then(|message| message.get("usage")));
+    let Some(usage) = usage.and_then(|usage| usage.as_object()) else {
+        return;
+    };
+
+    for (key, value) in usage {
+        merged.insert(key.clone(), value.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_capture() -> MitmCapture {
+        MitmCapture {
+            origin_host: "api.test.local".to_string(),
+            upstream_url: "https://api.test.local/v1/messages".to_string(),
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            status: 200,
+            request_body_bytes: 0,
+            response_body_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn llm_api_call_data_preserves_detailed_json_usage() {
+        let request = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+        let response = br#"{
+            "usage": {
+                "prompt_tokens": 200,
+                "completion_tokens": 100,
+                "total_tokens": 300,
+                "prompt_tokens_details": {
+                    "cached_tokens": 120,
+                    "audio_tokens": 5
+                },
+                "completion_tokens_details": {
+                    "reasoning_tokens": 40,
+                    "audio_tokens": 7,
+                    "accepted_prediction_tokens": 8,
+                    "rejected_prediction_tokens": 3
+                }
+            },
+            "choices": []
+        }"#;
+
+        let data = llm_api_call_data(&test_capture(), request, response);
+        assert_eq!(data.input_tokens, 200);
+        assert_eq!(data.output_tokens, 100);
+
+        let usage: serde_json::Value =
+            serde_json::from_slice(&data.raw_usage_json).expect("raw usage json");
+        assert_eq!(usage["total_tokens"], 300);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 120);
+        assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 40);
+        assert_eq!(usage["completion_tokens_details"]["accepted_prediction_tokens"], 8);
+        assert_eq!(usage["completion_tokens_details"]["rejected_prediction_tokens"], 3);
+    }
+
+    #[test]
+    fn llm_api_call_data_merges_stream_usage_chunks() {
+        let request = br#"{"model":"claude-test","messages":[{"role":"user","content":"hi"}]}"#;
+        let response = br#"event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4}}}
+
+event: message_delta
+data: {"type":"message_delta","usage":{"output_tokens":3}}
+
+data: [DONE]
+"#;
+
+        let data = llm_api_call_data(&test_capture(), request, response);
+        assert_eq!(data.input_tokens, 10);
+        assert_eq!(data.output_tokens, 3);
+
+        let usage: serde_json::Value =
+            serde_json::from_slice(&data.raw_usage_json).expect("raw usage json");
+        assert_eq!(usage["input_tokens"], 10);
+        assert_eq!(usage["cache_read_input_tokens"], 4);
+        assert_eq!(usage["output_tokens"], 3);
     }
 }

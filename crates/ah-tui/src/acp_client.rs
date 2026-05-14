@@ -477,14 +477,22 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         )),
         CoreSessionEvent::LlmRequest {
             model,
-            input_tokens,
-            output_tokens,
+            usage,
             is_session_tied,
             ..
-        } => Some(format!(
-            "[llm_request] {} ({}/{} tokens, session_tied={})",
-            model, input_tokens, output_tokens, is_session_tied
-        )),
+        } => {
+            let token_summary = usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens.zip(usage.output_tokens))
+                .map(|(input_tokens, output_tokens)| {
+                    format!("{input_tokens}/{output_tokens} tokens")
+                })
+                .unwrap_or_else(|| "tokens unavailable".to_string());
+            Some(format!(
+                "[llm_request] {} ({}, session_tied={})",
+                model, token_summary, is_session_tied
+            ))
+        }
     }
 }
 
@@ -1153,8 +1161,7 @@ fn task_event_to_session_event(
             message_count,
             response_summary,
             has_tool_calls,
-            input_tokens,
-            output_tokens,
+            usage,
             is_session_tied,
             ts,
         } => Some(SessionEvent::LlmRequest(
@@ -1163,8 +1170,9 @@ fn task_event_to_session_event(
                 message_count: *message_count,
                 response_summary: response_summary.clone().into_bytes(),
                 has_tool_calls: *has_tool_calls,
-                input_tokens: *input_tokens,
-                output_tokens: *output_tokens,
+                usage: usage
+                    .as_ref()
+                    .map(ah_rest_api_contract::types::TokenUsage::from),
                 is_session_tied: *is_session_tied,
                 timestamp: ts.timestamp_millis() as u64,
             },
