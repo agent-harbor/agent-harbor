@@ -3675,14 +3675,21 @@ capability surface and the knobs it auto-fills.
 are daemon REST/SSE clients with their own dedicated endpoints — most
 notably:
 
-- `POST /api/v1/sessions/{taskId}/sandbox-retarget` — OS-level live-retarget
-  of the running editor's working copy to a different branch (Linux
-  `open_tree+move_mount`, Windows `NtSetInformationProcess`, macOS FSKit
-  volume swap; per-OS probes characterize the behaviour first).
-- `POST /api/v1/sessions/{taskId}/sandbox-diff?from=&to=` — read-only
-  branch-diff manifest for cross-task preview without a mount swap.
-- `POST /api/v1/sessions/{taskId}/checkpoint` — checkpoint the agent's
-  working state with a user-supplied message.
+- `POST /api/v1/sessions/{taskId}/sandbox-retarget` — compute the
+  editor-refresh branch change manifest from the caller's current branch to
+  the task/session's current AgentFS branch. Current M3 implementations return
+  `retargeted: false` with `retarget_status: "manifest-only"` because
+  OS-level live retarget remains future/probe-gated; they do not pretend a
+  mount or process retarget occurred.
+- `POST /api/v1/sessions/{taskId}/sandbox-diff?from=<branchId>&to=<branchId>` —
+  read-only branch-diff manifest for cross-task preview without a retarget
+  attempt.
+- `POST /api/v1/sessions/{taskId}/stash?editor_pid=<pid>&path=<path>` —
+  store raw dirty-buffer bytes under
+  `.ah/stash/<task-id>/<sanitized-basename>/<editor_pid>.buf`.
+- `GET /api/v1/sessions/{taskId}/stash?editor_pid=<pid>&path=<path>` —
+  retrieve the same raw bytes. The `editor_pid` is part of the lookup key, so
+  one editor process cannot read another editor process's stashed buffer.
 - `GET /api/v1/branches/{branchId}/files/{path}` — single-file content for
   VS Code's `FileSystemProvider` cross-task preview. This is implemented by
   the M8 task-management branch surface; the Editor-Support work consumes it
@@ -3695,6 +3702,35 @@ notably:
 The editor PRDs live at [Editor-Support/](../Editor-Support/) (VS Code,
 Emacs, Vim/Neovim) and the implementation plan at
 [Editor-Support/Editor-Support.milestones.org](../Editor-Support/Editor-Support.milestones.org).
+
+Sandbox-retarget request:
+
+```json
+{ "editor_pid": 4242, "current_branch_id": "ah1b-current" }
+```
+
+Sandbox-retarget and sandbox-diff response shape:
+
+```json
+{
+  "from_branch": "ah1b-current",
+  "to_branch": "ah1b-next",
+  "retargeted": false,
+  "retarget_status": "manifest-only",
+  "retarget_message": "Change manifest computed; OS-level editor retarget is not implemented in this build and remains probe-gated.",
+  "changes": [
+    { "path": "src/lex/tokenizer.rs", "kind": "modified" },
+    { "path": "src/lex/peekable.rs", "kind": "added" },
+    { "path": "src/lex/old.rs", "kind": "deleted" },
+    { "path": "tests/fixtures", "kind": "tree-replaced" }
+  ]
+}
+```
+
+`sandbox-diff` uses the same response shape and always reports
+`retargeted: false` with `retarget_status: "not-requested"`. Manifest entry
+`kind` values are exactly `added`, `modified`, `deleted`, and
+`tree-replaced`.
 
 SSE event taxonomy for sessions:
 

@@ -321,7 +321,7 @@
 
 ** M3: REST API extensions — change-manifest endpoints
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M1 M2
    :END:
 
@@ -339,27 +339,27 @@
       =RetargetVM= consumes (=added=, =modified=, =deleted=, =tree-replaced=).
 
 *** Deliverables
-    - [ ] =POST /api/v1/sessions/<task-id>/sandbox-retarget= — request:
+    - [X] =POST /api/v1/sessions/<task-id>/sandbox-retarget= — request:
       ={ editor_pid, current_branch_id }=; response: the change manifest plus
       bookkeeping (=from_branch=, =to_branch=, =retargeted=).
-    - [ ] =POST /api/v1/sessions/<task-id>/sandbox-diff= (=?from=<id>&to=<id>=) —
+    - [X] =POST /api/v1/sessions/<task-id>/sandbox-diff= (=?from=<id>&to=<id>=) —
       returns the same manifest without performing a retarget; used by Model C.
-    - [ ] =POST /api/v1/sessions/<task-id>/stash= — stores a buffer's dirty
+    - [X] =POST /api/v1/sessions/<task-id>/stash= — stores a buffer's dirty
       contents under =.ah/stash/<task-id>/<basename>= keyed by =editor_pid=;
       used by Model B's graceful-refresh stash mode.
-    - [ ] OpenAPI spec entries + integration into =specs/Public/REST-Service/API.md=.
-    - [ ] Document that branch file preview is an external dependency provided
+    - [X] OpenAPI spec entries + integration into =specs/Public/REST-Service/API.md=.
+    - [X] Document that branch file preview is an external dependency provided
       by Complete-REST-API M8, not an editor-owned endpoint.
 
 *** Verification
     - test_name: e2e_rest_sandbox_diff_two_branches
-      file: tests/ide-e2e/rest_api.rs
+      file: tests/ide-e2e/harness/tests/rest_api.rs
       description: ScenarioHarness spawns two branches with overlapping edits; sandbox-diff returns a manifest with the expected added/modified/deleted entries
-      status: pending
+      status: passed
     - test_name: e2e_rest_stash_round_trip
-      file: tests/ide-e2e/rest_api.rs
+      file: tests/ide-e2e/harness/tests/rest_api.rs
       description: POST stash followed by GET retrieves identical bytes; PID-keyed isolation prevents cross-editor leakage
-      status: pending
+      status: passed
 
 ** M4: VS Code extension scaffold + daemon discovery + status bar
    :PROPERTIES:

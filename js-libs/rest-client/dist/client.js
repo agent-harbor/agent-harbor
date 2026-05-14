@@ -1598,6 +1598,91 @@ export class ApiClient {
         return this.request(`/sessions/${encodeURIComponent(id)}/diff`);
     }
     /**
+     * Computes a branch change manifest for editor refresh without retargeting.
+     */
+    async sandboxDiff(id, from, to) {
+        const params = new URLSearchParams({ from, to });
+        return this.request(`/sessions/${encodeURIComponent(id)}/sandbox-diff?${params.toString()}`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+        });
+    }
+    /**
+     * Computes an editor retarget manifest. M3 servers return manifest-only
+     * responses until live OS-level retarget support is enabled.
+     */
+    async sandboxRetarget(id, request) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/sandbox-retarget`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Stores raw dirty-buffer bytes in the task-scoped editor stash.
+     */
+    async stashSessionBuffer(id, editorPid, path, bytes) {
+        const params = new URLSearchParams({
+            editor_pid: editorPid.toString(),
+            path,
+        });
+        const response = await this.fetchFn(`${this.baseUrl}/sessions/${encodeURIComponent(id)}/stash?${params.toString()}`, {
+            method: 'POST',
+            headers: {
+                ...this.headers,
+                'Content-Type': 'application/octet-stream',
+            },
+            body: bytes,
+        });
+        if (!response.ok) {
+            throw await ApiClientError.fromResponse(response);
+        }
+        return (await response.json());
+    }
+    /**
+     * Reads raw dirty-buffer bytes from the editor stash for one OS editor PID.
+     */
+    async readStashedSessionBuffer(id, editorPid, path, range) {
+        const params = new URLSearchParams({
+            editor_pid: editorPid.toString(),
+            path,
+        });
+        const headers = { ...this.headers };
+        if (range) {
+            headers['Range'] = range;
+        }
+        const response = await this.fetchFn(`${this.baseUrl}/sessions/${encodeURIComponent(id)}/stash?${params.toString()}`, { headers });
+        if (!response.ok && response.status !== 416) {
+            throw await ApiClientError.fromResponse(response);
+        }
+        const document = {
+            blob: await response.blob(),
+            status: response.status,
+            headers: response.headers,
+        };
+        const contentType = response.headers.get('content-type');
+        if (contentType)
+            document.contentType = contentType;
+        const contentLength = parseOptionalInteger(response.headers.get('content-length'));
+        if (contentLength !== undefined)
+            document.contentLength = contentLength;
+        const contentRange = response.headers.get('content-range');
+        if (contentRange)
+            document.contentRange = contentRange;
+        const acceptRanges = response.headers.get('accept-ranges');
+        if (acceptRanges)
+            document.acceptRanges = acceptRanges;
+        const taskId = response.headers.get('x-ah-task-id');
+        if (taskId)
+            document.taskId = taskId;
+        const stashEditorPid = response.headers.get('x-ah-editor-pid');
+        if (stashEditorPid)
+            document.editorPid = stashEditorPid;
+        const basename = response.headers.get('x-ah-stash-basename');
+        if (basename)
+            document.basename = basename;
+        return document;
+    }
+    /**
      * Lists files modified between a session's base and selected/head snapshot.
      */
     async listSessionFiles(id, query) {

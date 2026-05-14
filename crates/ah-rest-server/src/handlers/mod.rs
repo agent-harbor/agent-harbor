@@ -8,6 +8,7 @@ pub mod capabilities;
 pub mod context_files;
 pub mod delta;
 pub mod drafts;
+pub mod editor_support;
 pub mod executors;
 pub mod feedback;
 pub mod file_content;

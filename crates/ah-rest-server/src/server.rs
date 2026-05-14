@@ -354,6 +354,23 @@ impl Server {
                 get(handlers::sessions::get_session_diff),
             )
             .route(
+                "/sessions/:id/sandbox-retarget",
+                post(handlers::editor_support::sandbox_retarget),
+            )
+            .route(
+                "/sessions/:id/sandbox-diff",
+                post(handlers::editor_support::sandbox_diff),
+            )
+            .route(
+                "/sessions/:id/stash",
+                get(handlers::editor_support::get_stash_buffer),
+            )
+            .route(
+                "/sessions/:id/stash",
+                post(handlers::editor_support::stash_buffer)
+                    .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            )
+            .route(
                 "/sessions/:id/timeline",
                 get(handlers::sessions::get_session_timeline),
             )

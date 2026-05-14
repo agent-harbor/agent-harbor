@@ -52,13 +52,15 @@ Every editor extension implements, at minimum, the following surface — derived
 
 ## The retarget protocol
 
-`POST /api/v1/sessions/<task-id>/sandbox-retarget` — request `{ editor_pid: number, current_branch_id: string }`. Response (proposed shape): [status:proposed]
+`POST /api/v1/sessions/<task-id>/sandbox-retarget` — request `{ editor_pid: number, current_branch_id: string }`. Response shape: [status:implemented]
 
 ```jsonc
 {
-  "retargeted": true,
   "from_branch": "<old-id>",
   "to_branch": "<new-id>",
+  "retargeted": false,
+  "retarget_status": "manifest-only",
+  "retarget_message": "Change manifest computed; OS-level editor retarget is not implemented in this build and remains probe-gated.",
   "changes": [
     { "path": "src/lex/tokenizer.rs", "kind": "modified" },
     { "path": "src/lex/peekable.rs", "kind": "added" },
@@ -68,6 +70,13 @@ Every editor extension implements, at minimum, the following surface — derived
 }
 ```
 
+M3 implements manifest computation. OS-level live retarget remains a future,
+probe-gated action, so current servers truthfully return `retargeted: false`
+with `retarget_status: "manifest-only"` for `sandbox-retarget`. The separate
+`POST /api/v1/sessions/<task-id>/sandbox-diff?from=<branch-a>&to=<branch-b>`
+endpoint exposes the same manifest without attempting any retarget and returns
+`retarget_status: "not-requested"`.
+
 Every editor extension consumes the same `changes` array. The mapping to editor commands is straightforward and listed in each PRD's _Graceful refresh_ section:
 
 | change kind     | What the extension does                                                                                                                              |
@@ -76,8 +85,6 @@ Every editor extension consumes the same `changes` array. The mapping to editor 
 | `added`         | No buffer to refresh; refresh file-explorer parent dir; signal LSP `Created`.                                                                        |
 | `deleted`       | Close the open buffer (if any), with a stash-or-discard prompt if dirty; refresh file-explorer parent dir; signal LSP `Deleted`.                     |
 | `tree-replaced` | Treat as bulk `modified` for all known-visited paths under the subtree, plus a file-explorer refresh of the subtree root.                            |
-
-A separate `POST /api/v1/sessions/<task-id>/sandbox-diff?from=<branch-a>&to=<branch-b>` endpoint exposes the same manifest without performing the retarget, for the read-only cross-task preview use case.
 
 ### Why an out-of-band manifest
 

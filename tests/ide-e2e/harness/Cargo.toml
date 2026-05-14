@@ -29,4 +29,8 @@ uuid = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
+ah-domain-types = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-rest-client = { workspace = true }
+ah-rest-server = { workspace = true }
 serial_test = { workspace = true }

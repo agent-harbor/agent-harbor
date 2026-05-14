@@ -4925,6 +4925,90 @@ pub struct SessionDiffResponse {
     pub files: Vec<SnapshotDiffFileStat>,
 }
 
+// =============================================================================
+// Editor Support API Types
+// =============================================================================
+
+/// File-level change kind returned by editor-support manifest endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum EditorChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    TreeReplaced,
+}
+
+/// One path entry in an editor-support branch change manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EditorChangeManifestEntry {
+    pub path: String,
+    pub kind: EditorChangeKind,
+}
+
+/// Request body for `POST /api/v1/sessions/{taskId}/sandbox-retarget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SandboxRetargetRequest {
+    #[cfg_attr(feature = "utoipa", schema(minimum = 1))]
+    pub editor_pid: u32,
+    pub current_branch_id: String,
+}
+
+/// Retarget execution status for editor-support manifest endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxRetargetStatus {
+    NotRequested,
+    ManifestOnly,
+    Retargeted,
+}
+
+/// Response body for sandbox retarget/diff editor-support endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SandboxRetargetResponse {
+    pub from_branch: String,
+    pub to_branch: String,
+    pub retargeted: bool,
+    pub retarget_status: SandboxRetargetStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retarget_message: Option<String>,
+    pub changes: Vec<EditorChangeManifestEntry>,
+}
+
+/// Query parameters for `POST /api/v1/sessions/{taskId}/sandbox-diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SandboxDiffQuery {
+    pub from: String,
+    pub to: String,
+}
+
+/// Query parameters for editor-support stash upload and retrieval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EditorStashQuery {
+    #[cfg_attr(feature = "utoipa", schema(minimum = 1))]
+    pub editor_pid: u32,
+    pub path: String,
+}
+
+/// Response body for `POST /api/v1/sessions/{taskId}/stash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EditorStashResponse {
+    pub task_id: String,
+    #[cfg_attr(feature = "utoipa", schema(minimum = 1))]
+    pub editor_pid: u32,
+    pub basename: String,
+    pub size_bytes: u64,
+    pub stored: bool,
+}
+
 /// Query parameters for `GET /api/v1/sessions/{id}/files`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

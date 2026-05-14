@@ -63,6 +63,20 @@ pub struct SessionFileDocument {
     pub path: Option<String>,
 }
 
+/// Raw editor stash bytes returned by `GET /api/v1/sessions/{id}/stash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorStashDocument {
+    pub bytes: Vec<u8>,
+    pub status: StatusCode,
+    pub content_type: Option<String>,
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+    pub accept_ranges: Option<String>,
+    pub task_id: Option<String>,
+    pub editor_pid: Option<String>,
+    pub basename: Option<String>,
+}
+
 /// REST API client for agent-harbor service
 #[derive(Debug, Clone)]
 pub struct RestClient {
@@ -261,6 +275,113 @@ impl RestClient {
     pub async fn diff_session(&self, session_id: &str) -> RestClientResult<SessionDiffResponse> {
         let url = format!("/api/v1/sessions/{}/diff", session_id);
         self.get(&url).await
+    }
+
+    /// Compute a branch change manifest for editor refresh without retargeting.
+    pub async fn sandbox_diff(
+        &self,
+        id: &str,
+        from: &str,
+        to: &str,
+    ) -> RestClientResult<SandboxRetargetResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/sandbox-diff", id))?;
+        url.query_pairs_mut().append_pair("from", from).append_pair("to", to);
+        self.post(url.as_ref(), &()).await
+    }
+
+    /// Compute an editor retarget manifest.
+    ///
+    /// Current M3 servers return `retargeted=false` with a manifest-only status
+    /// until live OS-level retarget support is probe-gated on.
+    pub async fn sandbox_retarget(
+        &self,
+        id: &str,
+        request: &SandboxRetargetRequest,
+    ) -> RestClientResult<SandboxRetargetResponse> {
+        let url = format!("/api/v1/sessions/{}/sandbox-retarget", id);
+        self.post(&url, request).await
+    }
+
+    /// Store raw dirty-buffer bytes in the editor stash for one OS editor PID.
+    pub async fn stash_session_buffer(
+        &self,
+        id: &str,
+        editor_pid: u32,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> RestClientResult<EditorStashResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/stash", id))?;
+        url.query_pairs_mut()
+            .append_pair("editor_pid", &editor_pid.to_string())
+            .append_pair("path", path);
+        let mut request = self
+            .http_client
+            .post(url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(bytes);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+
+        let response = request.send().await?;
+        self.handle_response(response).await
+    }
+
+    /// Read raw dirty-buffer bytes from the editor stash for one OS editor PID.
+    pub async fn read_stashed_session_buffer(
+        &self,
+        id: &str,
+        editor_pid: u32,
+        path: &str,
+    ) -> RestClientResult<EditorStashDocument> {
+        self.read_stashed_session_buffer_with_range(id, editor_pid, path, None).await
+    }
+
+    /// Read raw editor-stash bytes with an optional Range header.
+    pub async fn read_stashed_session_buffer_with_range(
+        &self,
+        id: &str,
+        editor_pid: u32,
+        path: &str,
+        range: Option<&str>,
+    ) -> RestClientResult<EditorStashDocument> {
+        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/stash", id))?;
+        url.query_pairs_mut()
+            .append_pair("editor_pid", &editor_pid.to_string())
+            .append_pair("path", path);
+        let mut request = self.http_client.get(url);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+        if !(status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) {
+            let text = response.text().await?;
+            return match serde_json::from_str::<ProblemDetails>(&text) {
+                Ok(problem) => Err(RestClientError::ServerError {
+                    status,
+                    details: Box::new(problem),
+                }),
+                Err(_) => Err(RestClientError::UnexpectedResponse(text)),
+            };
+        }
+
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await?.to_vec();
+        Ok(EditorStashDocument {
+            bytes,
+            status,
+            content_type: header_to_string(&headers, CONTENT_TYPE.as_str()),
+            content_length: header_to_string(&headers, CONTENT_LENGTH.as_str())
+                .and_then(|value| value.parse().ok()),
+            content_range: header_to_string(&headers, CONTENT_RANGE.as_str()),
+            accept_ranges: header_to_string(&headers, ACCEPT_RANGES.as_str()),
+            task_id: header_to_string(&headers, "X-AH-Task-Id"),
+            editor_pid: header_to_string(&headers, "X-AH-Editor-Pid"),
+            basename: header_to_string(&headers, "X-AH-Stash-Basename"),
+        })
     }
 
     /// List files modified between a session's base and selected/head snapshot.

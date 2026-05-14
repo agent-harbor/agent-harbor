@@ -3340,6 +3340,43 @@ export interface SessionDiffResponse {
     linesRemoved: number;
     files: SnapshotDiffFileStat[];
 }
+export type EditorChangeKind = 'added' | 'modified' | 'deleted' | 'tree-replaced';
+export interface EditorChangeManifestEntry {
+    path: string;
+    kind: EditorChangeKind;
+}
+export interface SandboxRetargetRequest {
+    editor_pid: number;
+    current_branch_id: string;
+}
+export type SandboxRetargetStatus = 'not-requested' | 'manifest-only' | 'retargeted';
+export interface SandboxRetargetResponse {
+    from_branch: string;
+    to_branch: string;
+    retargeted: boolean;
+    retarget_status: SandboxRetargetStatus;
+    retarget_message?: string;
+    changes: EditorChangeManifestEntry[];
+}
+export interface EditorStashResponse {
+    task_id: string;
+    editor_pid: number;
+    basename: string;
+    size_bytes: number;
+    stored: boolean;
+}
+export interface EditorStashDocument {
+    blob: Blob;
+    status: number;
+    contentType?: string;
+    contentLength?: number;
+    contentRange?: string;
+    acceptRanges?: string;
+    taskId?: string;
+    editorPid?: string;
+    basename?: string;
+    headers: Headers;
+}
 export interface ListSessionFilesQuery {
     status?: string;
     path?: string;

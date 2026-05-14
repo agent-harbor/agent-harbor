@@ -1268,6 +1268,82 @@
           }
         }
       },
+      "EditorChangeKind": {
+        "type": "string",
+        "description": "File-level change kind returned by editor-support manifest endpoints.",
+        "enum": [
+          "added",
+          "modified",
+          "deleted",
+          "tree-replaced"
+        ]
+      },
+      "EditorChangeManifestEntry": {
+        "type": "object",
+        "description": "One path entry in an editor-support branch change manifest.",
+        "required": [
+          "path",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/EditorChangeKind"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "EditorStashQuery": {
+        "type": "object",
+        "description": "Query parameters for editor-support stash upload and retrieval.",
+        "required": [
+          "editor_pid",
+          "path"
+        ],
+        "properties": {
+          "editor_pid": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "EditorStashResponse": {
+        "type": "object",
+        "description": "Response body for `POST /api/v1/sessions/{taskId}/stash`.",
+        "required": [
+          "task_id",
+          "editor_pid",
+          "basename",
+          "size_bytes",
+          "stored"
+        ],
+        "properties": {
+          "basename": {
+            "type": "string"
+          },
+          "editor_pid": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "stored": {
+            "type": "boolean"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        }
+      },
       "EventType": {
         "type": "string",
         "description": "Session event types for SSE streaming",
@@ -3436,6 +3512,84 @@
           "devcontainer",
           "local",
           "disabled"
+        ]
+      },
+      "SandboxDiffQuery": {
+        "type": "object",
+        "description": "Query parameters for `POST /api/v1/sessions/{taskId}/sandbox-diff`.",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        }
+      },
+      "SandboxRetargetRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/sessions/{taskId}/sandbox-retarget`.",
+        "required": [
+          "editor_pid",
+          "current_branch_id"
+        ],
+        "properties": {
+          "current_branch_id": {
+            "type": "string"
+          },
+          "editor_pid": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1
+          }
+        }
+      },
+      "SandboxRetargetResponse": {
+        "type": "object",
+        "description": "Response body for sandbox retarget/diff editor-support endpoints.",
+        "required": [
+          "from_branch",
+          "to_branch",
+          "retargeted",
+          "retarget_status",
+          "changes"
+        ],
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EditorChangeManifestEntry"
+            }
+          },
+          "from_branch": {
+            "type": "string"
+          },
+          "retarget_message": {
+            "type": "string",
+            "nullable": true
+          },
+          "retarget_status": {
+            "$ref": "#/components/schemas/SandboxRetargetStatus"
+          },
+          "retargeted": {
+            "type": "boolean"
+          },
+          "to_branch": {
+            "type": "string"
+          }
+        }
+      },
+      "SandboxRetargetStatus": {
+        "type": "string",
+        "description": "Retarget execution status for editor-support manifest endpoints.",
+        "enum": [
+          "not-requested",
+          "manifest-only",
+          "retargeted"
         ]
       },
       "Session": {
