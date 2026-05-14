@@ -70,6 +70,7 @@ fn test_sandbox_process_is_pid_1() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -148,6 +149,7 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -281,6 +283,7 @@ fn test_sandbox_user_has_real_uid() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -340,6 +343,7 @@ fn test_sandbox_basic_command_execution() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -399,6 +403,7 @@ fn test_sandbox_environment_variables() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -467,6 +472,7 @@ fn test_sandbox_tmp_isolation() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -543,6 +549,7 @@ fn test_sandbox_secrets_protection() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -635,6 +642,7 @@ fn test_sandbox_cannot_write_to_etc() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -753,6 +761,7 @@ fn test_sandbox_can_write_to_project_directory() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -855,6 +864,7 @@ fn test_sandbox_getpwuid_works() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -990,6 +1000,7 @@ fn test_sandbox_getgrgid_works() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1083,6 +1094,7 @@ fn test_sandbox_user_env_vars() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1161,6 +1173,7 @@ fn test_sandbox_not_running_as_root_with_subuid() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1226,6 +1239,7 @@ fn test_sandbox_no_new_privs_set() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1305,6 +1319,7 @@ fn test_sandbox_sudo_blocked_by_no_new_privs() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1382,6 +1397,7 @@ fn test_sandbox_capbnd_is_empty() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1457,6 +1473,7 @@ fn test_sandbox_capamb_is_empty() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1534,6 +1551,7 @@ fn test_sandbox_sensitive_paths_survive_remount_attempt() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1609,6 +1627,7 @@ fn test_sandbox_docker_socket_inaccessible() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1690,6 +1709,7 @@ fn test_sandbox_docker_socket_symlink_blocked() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1786,6 +1806,7 @@ fn test_sandbox_dev_fuse_hidden_without_allow_containers() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false, // Explicitly false: /dev/fuse should be hidden
         init_files: vec![],
     };
@@ -1897,6 +1918,7 @@ fn test_sandbox_escape_blocked_by_no_new_privs() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };

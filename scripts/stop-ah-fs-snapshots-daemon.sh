@@ -71,24 +71,36 @@ find_daemon_pid() {
 }
 
 cleanup_transient_unit() {
-  # Even when the daemon process is already gone, the transient
-  # systemd unit file lingers in `/run/systemd/transient/` on some
-  # systemd versions despite `--collect`.  That blocks
-  # `systemd-run --unit=<same name>` on the next start with
-  # "Unit … was already loaded or has a fragment file."  Force-clean.
-  local unit="ah-fs-snapshots-daemon-$REAL_UID.service"
-  if [ "$(id -u)" = "0" ]; then
-    # Script was invoked via outer sudo — already root, skip nested sudo.
-    systemctl reset-failed "$unit" 2>/dev/null || true
-    systemctl stop "$unit" 2>/dev/null || true
-    rm -f "/run/systemd/transient/$unit" 2>/dev/null || true
-    systemctl daemon-reload 2>/dev/null || true
-  else
-    sudo systemctl reset-failed "$unit" 2>/dev/null || true
-    sudo systemctl stop "$unit" 2>/dev/null || true
-    sudo rm -f "/run/systemd/transient/$unit" 2>/dev/null || true
-    sudo systemctl daemon-reload 2>/dev/null || true
+  # Tear down the transient systemd unit launched by start-ah-fs-snapshots-daemon.
+  # Newer start scripts pick a unique unit name per launch and persist it next
+  # to the socket; older versions used a fixed name (kept as fallback).
+  local sudo_prefix=()
+  if [ "$(id -u)" != "0" ]; then
+    sudo_prefix=(sudo)
   fi
+  local units=()
+  if [ -r "$SOCKET_PATH.unit" ]; then
+    local recorded
+    recorded="$(cat "$SOCKET_PATH.unit" 2>/dev/null || true)"
+    [ -n "$recorded" ] && units+=("$recorded")
+  fi
+  # Always also try the legacy fixed-name unit for backward compatibility.
+  units+=("ah-fs-snapshots-daemon-$REAL_UID.service")
+
+  local unit
+  for unit in "${units[@]}"; do
+    # `--no-block` so we don't wait when defunct FUSE-host children remain
+    # stuck in the unit's cgroup (systemd keeps the unit "deactivating" until
+    # PID 1 reaps them; we don't need to block on that).
+    "${sudo_prefix[@]}" systemctl reset-failed "$unit" 2>/dev/null || true
+    "${sudo_prefix[@]}" systemctl stop --no-block "$unit" 2>/dev/null || true
+    # If the unit is stuck "deactivating", force SIGKILL on every cgroup
+    # member so systemd gives up faster.
+    "${sudo_prefix[@]}" systemctl kill --kill-who=all --signal=SIGKILL "$unit" 2>/dev/null || true
+    "${sudo_prefix[@]}" rm -f "/run/systemd/transient/$unit" 2>/dev/null || true
+  done
+  "${sudo_prefix[@]}" systemctl daemon-reload 2>/dev/null || true
+  "${sudo_prefix[@]}" rm -f "$SOCKET_PATH.unit" 2>/dev/null || true
 }
 
 if ! daemon_is_running; then

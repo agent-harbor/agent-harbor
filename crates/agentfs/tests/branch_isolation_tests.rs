@@ -146,6 +146,7 @@ echo "SANDBOX_TEST_SUCCESS"
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -283,6 +284,7 @@ fi
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };

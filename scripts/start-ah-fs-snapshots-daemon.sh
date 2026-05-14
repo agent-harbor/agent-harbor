@@ -130,15 +130,36 @@ if ! sudo -n true >/dev/null 2>&1; then
   fi
 fi
 
+# ── Reclaim root-owned target artefacts ─────────────────────────────────────
+# Previous runs of this script (before the "build as $SUDO_USER" fix) may have
+# left target/ artefacts owned by root, which would block the user-side cargo
+# build below.  Idempotently restore ownership when running as root via sudo.
+if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
+  TARGET_DIR="$REPO_ROOT/target/$BUILD_MODE"
+  if [ -d "$TARGET_DIR" ] && find "$TARGET_DIR" -user 0 -print -quit 2>/dev/null | grep -q .; then
+    echo "Reclaiming root-owned artefacts under $TARGET_DIR for $SUDO_USER ..."
+    chown -R --from=0 "$SUDO_USER:$SUDO_GID" "$TARGET_DIR" 2>/dev/null || true
+  fi
+fi
+
 # ── Build ────────────────────────────────────────────────────────────────────
 if [ "$DO_BUILD" = "1" ]; then
   CARGO_FLAGS=()
   [ "$BUILD_MODE" = "release" ] && CARGO_FLAGS+=(--release)
 
   echo "Building daemon binaries ($BUILD_MODE)..."
-  cargo build "${CARGO_FLAGS[@]}" --package ah-fs-snapshots-daemon --bins
-  cargo build "${CARGO_FLAGS[@]}" --package agentfs-daemon
-  cargo build "${CARGO_FLAGS[@]}" --package agentfs-fuse-host --features fuse
+  # When invoked via sudo (e.g. NOPASSWD dev workflow), `id -u`==0.  Running
+  # `cargo build` as root would write target/ artefacts root-owned, breaking
+  # subsequent user-side rebuilds (and `cargo` itself if its rust-toolchain
+  # resolves a per-user toolchain).  Drop back to the original user for
+  # the build step so artefacts stay owned by the invoking developer.
+  CARGO_PREFIX=()
+  if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
+    CARGO_PREFIX=(sudo -u "$SUDO_USER" -H -E)
+  fi
+  "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package ah-fs-snapshots-daemon --bins
+  "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-daemon
+  "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-fuse-host --features fuse
 fi
 
 if [ ! -x "$DAEMON_BIN" ]; then
@@ -230,10 +251,19 @@ ALLOWED_ZFS_ARGS+=(--allowed-zfs-dataset "$ZFS_POOL/test_dataset")
 # so no `sudo -b` is needed.  If a previous launch left the transient unit
 # in a failed/inactive state, reset+stop it so the new invocation can
 # claim the same unit name.
-UNIT_NAME="ah-fs-snapshots-daemon-$REAL_UID.service"
+# Unique unit name per launch so we don't collide with a stuck previous
+# transient unit whose cgroup still has unreaped zombie FUSE-host children
+# (those keep systemd's deactivating state until init reaps them, and any
+# new ExecStart on the same unit name gets caught by the pending stop job's
+# eventual SIGKILL).  Stop script reads the chosen name from $SOCKET_PATH.unit.
+UNIT_TAG="$(date +%s)-$$"
+UNIT_NAME="ah-fs-snapshots-daemon-$REAL_UID-$UNIT_TAG.service"
+UNIT_TRACK_FILE="$SOCKET_PATH.unit"
 if command -v systemd-run >/dev/null 2>&1; then
-  sudo systemctl reset-failed "$UNIT_NAME" 2>/dev/null || true
-  sudo systemctl stop "$UNIT_NAME" 2>/dev/null || true
+  # Best-effort cleanup of the legacy fixed-name unit, in case an older
+  # script version left it around.  Not required for correctness.
+  sudo systemctl reset-failed "ah-fs-snapshots-daemon-$REAL_UID.service" 2>/dev/null || true
+  sudo systemctl stop --no-block "ah-fs-snapshots-daemon-$REAL_UID.service" 2>/dev/null || true
   sudo systemd-run \
     --system \
     --slice=system.slice \
@@ -254,6 +284,8 @@ if command -v systemd-run >/dev/null 2>&1; then
     "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
     "${ALLOWED_ZFS_ARGS[@]}" \
     --allowed-btrfs-path "$CACHE_DIR/btrfs_mount"
+  # Record which unit name was used so the stop script can target it.
+  printf '%s\n' "$UNIT_NAME" | sudo tee "$UNIT_TRACK_FILE" >/dev/null
 else
   # Fallback for systems without systemd-run.
   if [ "$OS_NAME" = "Darwin" ]; then

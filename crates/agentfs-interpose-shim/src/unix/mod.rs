@@ -568,6 +568,18 @@ static FSEVENTS_STREAM_ID_COUNTER: std::sync::atomic::AtomicU64 =
 /// Default is `false` - set to `true` only after successful handshake.
 static EVER_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// PID that owns the current `STREAM` connection.
+///
+/// After `fork(2)`, the child process inherits the parent's open file
+/// descriptors — including the daemon socket — but multiple processes
+/// sharing a single unix-stream socket interleave their request/response
+/// frames and corrupt the protocol (the symptom is `EPIPE`/`Broken pipe`
+/// once the daemon detects an unparseable frame and closes the
+/// connection).  We store the PID alongside the stream and force a
+/// reconnect when the current process discovers it no longer matches —
+/// this gives each forked child its own private socket.
+static LAST_STREAM_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 const LOG_PREFIX: &str = "[agentfs-interpose]";
 const ENV_ENABLED: &str = "AGENTFS_INTERPOSE_ENABLED";
 const ENV_SOCKET: &str = "AGENTFS_INTERPOSE_SOCKET";
@@ -1496,6 +1508,7 @@ fn initialize() {
             } else {
                 log_message("STREAM already set in ctor");
             }
+            LAST_STREAM_PID.store(std::process::id(), std::sync::atomic::Ordering::SeqCst);
 
             // Mark that we successfully connected - this affects fallback behavior.
             // If EVER_CONNECTED is false and STREAM is None, syscalls fall back to native.
@@ -1766,6 +1779,23 @@ fn send_request<F, T>(request: Request, extract_response: F) -> Result<T, String
 where
     F: Fn(Response) -> Option<T>,
 {
+    // Detect post-fork: the inherited socket FD is now shared between
+    // parent and child; if both processes hit the daemon concurrently
+    // their frames interleave and the connection is unusable.  Force a
+    // private reconnect for the new PID before continuing.
+    let current_pid = std::process::id();
+    let last_pid = LAST_STREAM_PID.load(std::sync::atomic::Ordering::SeqCst);
+    if last_pid != 0 && last_pid != current_pid {
+        log_message(&format!(
+            "pid changed ({} -> {}) - reconnecting AgentFS socket for forked child",
+            last_pid, current_pid
+        ));
+        // Best-effort reconnect; on failure, fall through to the normal
+        // "STREAM not set" handling.
+        let _ = try_reconnect_to_daemon();
+        LAST_STREAM_PID.store(current_pid, std::sync::atomic::Ordering::SeqCst);
+    }
+
     let stream_arc = match STREAM.lock().unwrap().as_ref().map(Arc::clone) {
         Some(arc) => arc,
         None => {
@@ -1852,6 +1882,7 @@ fn try_reconnect_to_daemon() -> Result<(), String> {
                         let mut stream_guard = STREAM.lock().unwrap();
                         *stream_guard = Some(Arc::clone(&stream_arc));
                     }
+                    LAST_STREAM_PID.store(std::process::id(), std::sync::atomic::Ordering::SeqCst);
 
                     log_message("Successfully reconnected to daemon");
 

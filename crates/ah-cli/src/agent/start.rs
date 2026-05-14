@@ -1309,6 +1309,7 @@ impl AgentStartArgs {
                     net_isolation: true, // Network isolation enabled by default
                     allow_internet: allow_network, // Internet access via slirp4netns if requested
                     agentfs_overlay: None, // AgentFS bind-mount not configured for agent start
+                    agentfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
                     init_files: vec![],
                 };

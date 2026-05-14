@@ -35,6 +35,7 @@ async fn test_sandbox_integration() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -194,6 +195,7 @@ async fn test_cgroups_integration() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -532,6 +534,7 @@ async fn test_filesystem_isolation_overlay() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -678,6 +681,7 @@ async fn test_filesystem_isolation_readonly_mount() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -849,6 +853,7 @@ async fn test_init_files_visible_in_sandbox() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![(context_path.to_string(), context_content.to_string())],
     };

@@ -908,6 +908,18 @@ impl SandboxRunArgs {
                     ));
                 }
 
+                // When the AgentFS interpose driver is active, its
+                // per-session runtime dir (containing the daemon socket) is
+                // exported via `AGENTFS_INTERPOSE_RUNTIME_DIR`.  Forward it
+                // to sandbox-core so the directory survives any tmpfs
+                // shadowing applied to its parent (typically `/run` when
+                // `init_files` target `/run/ah/sandbox-context`).  Without
+                // this preservation step the LD_PRELOAD shim inside the
+                // sandbox cannot reach the daemon's unix socket and every
+                // path operation fails with EIO.
+                let agentfs_interpose_runtime_dir =
+                    std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR").ok().filter(|s| !s.is_empty());
+
                 ProcessConfig {
                     command,
                     working_dir: Some(sandbox_working_dir.to_string_lossy().to_string()),
@@ -916,6 +928,7 @@ impl SandboxRunArgs {
                     net_isolation: true,
                     allow_internet: allow_network,
                     agentfs_overlay: agentfs_overlay_config,
+                    agentfs_interpose_runtime_dir,
                     allow_containers,
                     init_files,
                 }

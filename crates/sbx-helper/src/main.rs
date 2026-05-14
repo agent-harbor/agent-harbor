@@ -141,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
         net_isolation: true, // Network isolation enabled by default
         allow_internet: args.allow_network, // Internet access via slirp4netns if --allow-network
         agentfs_overlay: None, // No AgentFS overlay for sbx-helper (not using fs-snapshots)
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false, // Container workloads disabled by default in sbx-helper
         init_files: vec![],
     };

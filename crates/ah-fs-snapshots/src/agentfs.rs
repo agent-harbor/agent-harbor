@@ -3487,9 +3487,24 @@ mod runtime {
                 .unwrap_or_default();
 
             if socket_hint.is_empty() && runtime_hint.is_empty() {
+                // Default to creating the ephemeral runtime dir under
+                // XDG_RUNTIME_DIR (e.g. `/run/user/$UID/...`) rather than
+                // `/tmp`, so the socket is reachable inside Linux sandboxes
+                // that remount `/tmp` as a private tmpfs.  `/run/user/$UID`
+                // is owned by the invoking user and inherited as-is across
+                // mount/PID namespaces created by sandbox-core (it is not
+                // shadowed by the sandbox's tmpfs).
+                let runtime_base: PathBuf = std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .and_then(|p| {
+                        let dir = p.join("agentfs-interpose-sessions");
+                        std::fs::create_dir_all(&dir).ok().map(|_| dir)
+                    })
+                    .unwrap_or_else(std::env::temp_dir);
                 let temp_dir = tempfile::Builder::new()
                     .prefix("agentfs-driver-")
-                    .tempdir()
+                    .tempdir_in(&runtime_base)
                     .context("failed to create AgentFS runtime directory")?;
                 let socket_path = temp_dir.path().join("agentfs.sock");
                 socket_hint = socket_path.to_string_lossy().into_owned().into_bytes();

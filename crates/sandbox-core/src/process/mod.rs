@@ -102,6 +102,13 @@ pub struct ProcessConfig {
     /// When set, the snapshot/overlay mount will be bind-mounted to the working directory
     /// to provide filesystem isolation while maintaining path consistency.
     pub agentfs_overlay: Option<AgentFsOverlayConfig>,
+    /// Host directory containing the AgentFS interpose driver's per-session
+    /// socket (e.g. `$XDG_RUNTIME_DIR/agentfs-interpose-sessions/agentfs-driver-XYZ`).
+    /// When set, the sandbox preserves this path across any tmpfs shadow
+    /// applied to its parent (typically `/run` when init_files target
+    /// `/run/ah/...`), so the LD_PRELOAD shim inside the sandbox can still
+    /// reach the unix socket and forward path syscalls to the daemon.
+    pub agentfs_interpose_runtime_dir: Option<String>,
     /// Whether container workloads (e.g., nested Docker, Podman) are allowed.
     /// When `false` (default), `/dev/fuse` is hidden in addition to the always-prohibited
     /// devices (Docker sockets, `/dev/mem`, `/dev/kmem`, `/dev/port`).
@@ -141,12 +148,13 @@ impl Default for ProcessConfig {
             command: vec!["/bin/sh".to_string()],
             working_dir: None,
             env: Vec::new(),
-            tmpfs_size: None,        // Uses default "256m" when None
-            net_isolation: true,     // Network is isolated by default for security
-            allow_internet: false,   // No internet access by default
-            agentfs_overlay: None,   // No AgentFS overlay by default
-            allow_containers: false, // Container workloads disabled by default
-            init_files: Vec::new(),  // No init files by default
+            tmpfs_size: None,                    // Uses default "256m" when None
+            net_isolation: true,                 // Network is isolated by default for security
+            allow_internet: false,               // No internet access by default
+            agentfs_overlay: None,               // No AgentFS overlay by default
+            agentfs_interpose_runtime_dir: None, // No interpose runtime dir by default
+            allow_containers: false,             // Container workloads disabled by default
+            init_files: Vec::new(),              // No init files by default
         }
     }
 }
@@ -1374,17 +1382,28 @@ impl ProcessManager {
             // the tmpfs is mounted.  A simple bind would re-bind from the
             // (now empty) tmpfs and miss the FUSE data underneath.
             let mut preserve_moves: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+            // Collect every host path we need to keep visible across the
+            // upcoming tmpfs shadows: the AgentFS-FUSE mount root (when set)
+            // and the agentfs-interpose driver runtime dir (when set).  Each
+            // entry is the path on the *outer* filesystem we must re-expose
+            // inside the sandbox at the same path.
+            let mut paths_to_preserve: Vec<std::path::PathBuf> = Vec::new();
             if let Some(overlay) = &self.config.agentfs_overlay {
-                let fuse_root = std::path::PathBuf::from(&overlay.fuse_mount_path);
+                paths_to_preserve.push(std::path::PathBuf::from(&overlay.fuse_mount_path));
+            }
+            if let Some(interpose_dir) = &self.config.agentfs_interpose_runtime_dir {
+                paths_to_preserve.push(std::path::PathBuf::from(interpose_dir));
+            }
+            for target in &paths_to_preserve {
                 for root in &tmpfs_roots {
-                    if fuse_root.starts_with(root) && fuse_root != *root {
+                    if target.starts_with(root) && target != root {
                         // Rescue path lives in /tmp which already has its own
-                        // private tmpfs.  Use the FUSE root's basename plus
+                        // private tmpfs.  Use the target's basename plus
                         // the process PID to avoid collisions with anything
                         // the sandboxed program might create.
                         let rescue = std::path::PathBuf::from(format!(
                             "/tmp/.ah-preserve-{}-{}",
-                            fuse_root.file_name().and_then(|s| s.to_str()).unwrap_or("fuse"),
+                            target.file_name().and_then(|s| s.to_str()).unwrap_or("preserve"),
                             std::process::id()
                         ));
                         if let Err(e) = std::fs::create_dir_all(&rescue) {
@@ -1395,11 +1414,11 @@ impl ProcessManager {
                             );
                             continue;
                         }
-                        // Recursive bind-mount the FUSE into our rescue dir.
+                        // Recursive bind-mount the source into our rescue dir.
                         // MS_MOVE on the FUSE itself fails with EINVAL inside
                         // a user namespace; bind+move via our own mount works.
                         if let Err(e) = mount(
-                            Some(fuse_root.as_path()),
+                            Some(target.as_path()),
                             rescue.as_path(),
                             None::<&str>,
                             MsFlags::MS_BIND | MsFlags::MS_REC,
@@ -1407,13 +1426,13 @@ impl ProcessManager {
                         ) {
                             warn!(
                                 "Failed to rbind {} -> {} (preserve): {}",
-                                fuse_root.display(),
+                                target.display(),
                                 rescue.display(),
                                 e
                             );
                             continue;
                         }
-                        preserve_moves.push((rescue, fuse_root.clone()));
+                        preserve_moves.push((rescue, target.clone()));
                         break;
                     }
                 }
@@ -2276,7 +2295,8 @@ mod tests {
             net_isolation: true,                  // Test network isolation enabled
             allow_internet: false,                // Test no internet access
             agentfs_overlay: None,                // Test no AgentFS overlay
-            allow_containers: false,              // Test containers disabled
+            agentfs_interpose_runtime_dir: None,
+            allow_containers: false, // Test containers disabled
             init_files: vec![],
         };
         let manager = ProcessManager::with_config(config.clone());
@@ -2305,6 +2325,7 @@ mod tests {
                 branch_view_path: "/tmp/agentfs".to_string(),
                 branch_id: Some("test-branch-123".to_string()),
             }),
+            agentfs_interpose_runtime_dir: None,
             init_files: vec![],
         };
         let manager = ProcessManager::with_config(config);

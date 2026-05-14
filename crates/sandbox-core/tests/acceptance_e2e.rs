@@ -82,6 +82,7 @@ fn run_sandboxed_command(command: Vec<String>, ns_config: NamespaceConfig) -> Re
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -280,6 +281,7 @@ fn test_sandbox_environment_passthrough() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1365,6 +1367,7 @@ fn test_concurrent_sandboxes() {
                     net_isolation: true,
                     allow_internet: false,
                     agentfs_overlay: None,
+                    agentfs_interpose_runtime_dir: None,
                     allow_containers: false,
                     init_files: vec![],
                 };
@@ -1552,6 +1555,7 @@ fn test_sandbox_error_handling_no_userns() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };
@@ -1575,6 +1579,7 @@ fn test_sandbox_error_handling_empty_command() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
     };

@@ -172,6 +172,14 @@ fn default_writable_carveouts() -> Vec<PathBuf> {
     {
         carveouts.push(PathBuf::from("/tmp"));
         carveouts.push(PathBuf::from("/var/tmp"));
+        // /dev contains device files like /dev/null, /dev/zero, /dev/tty
+        // that build tools and shells open for both read AND write
+        // (e.g. `sh -c 'cmd >/dev/null'`).  Without /dev as a writable
+        // carve-out, the default ReadOnlyPassthrough policy makes every
+        // write-to-/dev/null fail with "Read-only filesystem", which
+        // the shim surfaces as EIO and breaks essentially any
+        // build that uses shell redirection.
+        carveouts.push(PathBuf::from("/dev"));
     }
 
     carveouts

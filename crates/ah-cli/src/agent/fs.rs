@@ -705,7 +705,8 @@ impl AgentFsCommands {
                 net_isolation: true,             // Enable network isolation
                 allow_internet: false,           // No internet by default
                 agentfs_overlay: None,           // Branch path is already the AgentFS mount
-                allow_containers: false,         // Container workloads disabled by default
+                agentfs_interpose_runtime_dir: None,
+                allow_containers: false, // Container workloads disabled by default
                 init_files: vec![],
             };
 
