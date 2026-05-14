@@ -80,6 +80,12 @@ done
 TOOL_PATHS+=("/bin/cat" "/usr/bin/cat" "/run/current-system/sw/bin/cat")
 TOOL_PATHS+=("/bin/ls" "/usr/bin/ls" "/run/current-system/sw/bin/ls")
 TOOL_PATHS+=("/bin/dmesg" "/usr/bin/dmesg" "/run/current-system/sw/bin/dmesg")
+# A scoped helper that installs / lists / removes kprobes via
+# `/sys/kernel/tracing/kprobe_events` and toggles their `enable`
+# files.  The helper validates each argument against an allowlist so
+# granting NOPASSWD on it can't be used as a generic privilege
+# escalation primitive (unlike granting `sudo tee` or `sudo sh -c`).
+TOOL_PATHS+=("$REPO_ROOT/scripts/ah-tracefs-kprobe.sh")
 
 # De-duplicate while preserving order.
 declare -A SEEN
