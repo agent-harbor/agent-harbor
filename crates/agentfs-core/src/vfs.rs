@@ -2270,6 +2270,15 @@ impl FsCore {
         let user_opt = self.user_for_process(pid);
         match self.resolve_path_impl(branch, path, user_opt) {
             Ok((node_id, _)) => {
+                // For backstores that support FUSE passthrough (e.g. HostFs),
+                // writes can bypass our `WRITE` handler — the kernel writes
+                // straight to the backing fd and our in-memory `stream.size`
+                // stays at the value captured at CREATE / last refresh.  A
+                // sibling process doing `stat(2)` then reads the stale size
+                // and (with the kernel page cache short-circuit) gets a
+                // zero-length read.  Refresh from disk here so every
+                // getattr reflects the backing file's authoritative size.
+                self.refresh_node_backing_size_if_passthrough(node_id);
                 let attrs = self.get_node_attributes(node_id)?;
                 Ok(attrs)
             }
@@ -5586,6 +5595,49 @@ impl FsCore {
     }
 
     /// Refresh the stored length metadata for a file handle from the backing storage.
+    /// Refresh the in-memory `stream.size` from disk for the node's default
+    /// stream, but only if the backstore has a real backing path (i.e. the
+    /// path-from-content-id route is non-None).  Best-effort: any error is
+    /// silently swallowed because this is invoked from the getattr hot path
+    /// and we don't want a transient stat failure to mask a real attr
+    /// lookup.
+    pub(crate) fn refresh_node_backing_size_if_passthrough(&self, node_id: NodeId) {
+        let content_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let Some(node) = nodes.get(&node_id) else {
+                return;
+            };
+            let NodeKind::File { streams } = &node.kind else {
+                return;
+            };
+            let Some(stream) = streams.get("") else {
+                return;
+            };
+            stream.content_id
+        };
+        let Some(path) = self.storage.get_content_path(content_id) else {
+            return;
+        };
+        let Ok(metadata) = fs::metadata(&path) else {
+            return;
+        };
+        let len = metadata.len();
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let Some(node) = nodes.get_mut(&node_id) else {
+            return;
+        };
+        let NodeKind::File { streams } = &mut node.kind else {
+            return;
+        };
+        if let Some(stream) = streams.get_mut("") {
+            if stream.size != len {
+                stream.size = len;
+                stream.mark_dirty();
+            }
+        }
+    }
+
     pub fn refresh_backing_len(&self, handle_id: HandleId) -> FsResult<()> {
         let (node_id, stream_name, content_id) = self.handle_stream_info(handle_id)?;
         let path = self.storage.get_content_path(content_id).ok_or(FsError::Unsupported)?;

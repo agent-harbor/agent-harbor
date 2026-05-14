@@ -1314,7 +1314,7 @@ impl AgentFsFuse {
     }
 
     #[cfg(target_os = "linux")]
-    fn maybe_refresh_passthrough_metadata(&self, fh: u64) {
+    fn maybe_refresh_passthrough_metadata(&self, ino: u64, fh: u64) {
         if !self.passthrough_writable(fh) {
             return;
         }
@@ -1326,11 +1326,21 @@ impl AgentFsFuse {
                 "failed to refresh metadata for passthrough handle"
             );
         }
+        // Passthrough writes bypass `fn write` entirely (the kernel writes
+        // directly to the backing fd), so the inode-metadata invalidation
+        // path that the non-passthrough WRITE handler runs is never
+        // exercised for these handles.  Without an explicit inval here, a
+        // sibling process opening the file after RELEASE/FLUSH/FSYNC sees
+        // the stale `size = 0` cached at CREATE and reads zero bytes
+        // (cross-process empty-read race that surfaces as the "sibling
+        // never appeared" / "got '' want ..." failures in the
+        // daemon_passthrough_tests stress).
+        self.invalidate_inode_metadata(ino);
     }
 
     #[cfg(not(target_os = "linux"))]
     #[allow(dead_code)] // Stub to maintain API parity with Linux
-    fn maybe_refresh_passthrough_metadata(&self, _fh: u64) {
+    fn maybe_refresh_passthrough_metadata(&self, _ino: u64, _fh: u64) {
         // Passthrough not supported on macOS
     }
 
@@ -2688,7 +2698,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
-            self.maybe_refresh_passthrough_metadata(fh);
+            self.maybe_refresh_passthrough_metadata(ino, fh);
         }
 
         let handle_id = HandleId(fh);
@@ -3728,7 +3738,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
-            self.maybe_refresh_passthrough_metadata(fh);
+            self.maybe_refresh_passthrough_metadata(ino, fh);
         }
 
         match self.core.fsync(&client_pid, handle_id, datasync) {
@@ -3749,7 +3759,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
-            self.maybe_refresh_passthrough_metadata(fh);
+            self.maybe_refresh_passthrough_metadata(ino, fh);
         }
 
         reply.ok();

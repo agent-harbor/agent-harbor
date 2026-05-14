@@ -659,7 +659,16 @@ fn build_fs_config(
     // pending the cross-process EIO race investigation — see
     // `default_enable_passthrough` in agentfs-core/config.rs).  All
     // passthrough wiring is in place; flip the default back on once the
-    // residual race is fixed.
+    // residual race is fixed.  For controlled reproduction while we hunt
+    // that race, `AGENTFS_FUSE_ENABLE_PASSTHROUGH=1` on the daemon's
+    // environment opts the daemon-managed mount into passthrough without
+    // touching the global default that real workloads rely on.
+    if std::env::var("AGENTFS_FUSE_ENABLE_PASSTHROUGH")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        config.cache.enable_passthrough = true;
+    }
     config.backstore = backstore_from_request(&request.backstore, tmpfs_root)?;
     // Set default ownership to the requesting user so files are accessible
     config.security.default_uid = request.uid;
