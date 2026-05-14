@@ -150,7 +150,12 @@ impl TlsMitmProxy {
                     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_der)),
                 )
                 .context("build MITM TLS server config")?;
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        // Prefer the conservative HTTP/1.1 path for agent smoke capture. The
+        // HTTP/2 implementation can parse setup traffic, but real agent clients
+        // aggressively reset/cancel auxiliary streams and currently expose
+        // connection-lifecycle edge cases that are not needed for plaintext MITM
+        // capture because the provider APIs all support HTTP/1.1.
+        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
         let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
         let plaintext_recorder = match config.plaintext_dir {
@@ -422,17 +427,34 @@ where
     let mut connection = h2::server::handshake(stream).await.context("accept h2 connection")?;
 
     while let Some(request) = connection.accept().await {
-        let (request, respond) = request.context("accept h2 request")?;
-        handle_h2_request(
-            request,
-            respond,
-            routes.clone(),
-            http_client.clone(),
-            capture_tx.clone(),
-            event_tx.clone(),
-            plaintext_recorder.clone(),
-        )
-        .await?;
+        let (request, respond) = match request {
+            Ok(request) => request,
+            Err(error) => {
+                tracing::warn!(%error, "raw TLS MITM HTTP/2 stream accept failed");
+                break;
+            }
+        };
+        let routes = routes.clone();
+        let http_client = http_client.clone();
+        let capture_tx = capture_tx.clone();
+        let event_tx = event_tx.clone();
+        let plaintext_recorder = plaintext_recorder.clone();
+
+        tokio::spawn(async move {
+            if let Err(error) = handle_h2_request(
+                request,
+                respond,
+                routes,
+                http_client,
+                capture_tx,
+                event_tx,
+                plaintext_recorder,
+            )
+            .await
+            {
+                tracing::warn!(%error, "raw TLS MITM HTTP/2 stream failed");
+            }
+        });
     }
 
     Ok(())
@@ -628,23 +650,26 @@ where
         }
         headers.push((name, value));
     }
-    if let Some(encoding) = transfer_encoding {
-        if encoding.to_ascii_lowercase().contains("chunked") {
-            bail!("raw TLS MITM does not support chunked request bodies yet");
-        }
-    }
-
     let body_start = header_end + 4;
-    let mut body = buffer[body_start..].to_vec();
-    if body.len() < content_length {
-        body.resize(content_length, 0);
-        reader
-            .read_exact(&mut body[buffer.len() - body_start..])
-            .await
-            .context("read HTTP request body")?;
+    let is_chunked = transfer_encoding
+        .as_deref()
+        .map(|encoding| encoding.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    let body = if is_chunked {
+        read_chunked_http11_body(reader, buffer[body_start..].to_vec()).await?
     } else {
-        body.truncate(content_length);
-    }
+        let mut body = buffer[body_start..].to_vec();
+        if body.len() < content_length {
+            body.resize(content_length, 0);
+            reader
+                .read_exact(&mut body[buffer.len() - body_start..])
+                .await
+                .context("read HTTP request body")?;
+        } else {
+            body.truncate(content_length);
+        }
+        body
+    };
 
     let host = host
         .or_else(|| host_from_absolute_target(&target))
@@ -659,14 +684,87 @@ where
     })
 }
 
+async fn read_chunked_http11_body<R>(reader: &mut R, mut buffer: Vec<u8>) -> Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut body = Vec::new();
+    loop {
+        let line_end = read_until_crlf(reader, &mut buffer).await?;
+        let line = buffer[..line_end].to_vec();
+        buffer.drain(..line_end + 2);
+        let line = std::str::from_utf8(&line).context("chunk size line is not UTF-8")?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .with_context(|| format!("invalid chunk size {size_text:?}"))?;
+
+        if size == 0 {
+            loop {
+                let trailer_end = read_until_crlf(reader, &mut buffer).await?;
+                buffer.drain(..trailer_end + 2);
+                if trailer_end == 0 {
+                    return Ok(body);
+                }
+            }
+        }
+
+        if body.len().saturating_add(size) > MAX_BODY_BYTES {
+            bail!("HTTP body exceeds {} bytes", MAX_BODY_BYTES);
+        }
+        ensure_buffered(reader, &mut buffer, size + 2).await?;
+        if &buffer[size..size + 2] != b"\r\n" {
+            bail!("chunk data is not followed by CRLF");
+        }
+        body.extend_from_slice(&buffer[..size]);
+        buffer.drain(..size + 2);
+    }
+}
+
+async fn read_until_crlf<R>(reader: &mut R, buffer: &mut Vec<u8>) -> Result<usize>
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        if let Some(pos) = buffer.windows(2).position(|window| window == b"\r\n") {
+            return Ok(pos);
+        }
+        if buffer.len() > MAX_BODY_BYTES {
+            bail!("chunked HTTP request metadata exceeds {} bytes", MAX_BODY_BYTES);
+        }
+        let mut chunk = [0_u8; 4096];
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            bail!("connection closed while reading chunked HTTP request body");
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+}
+
+async fn ensure_buffered<R>(reader: &mut R, buffer: &mut Vec<u8>, needed: usize) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    while buffer.len() < needed {
+        let mut chunk = [0_u8; 4096];
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            bail!("connection closed while reading chunked HTTP request body");
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    Ok(())
+}
+
 fn upstream_url(base_url: &str, target: &str) -> Result<reqwest::Url> {
-    if let Ok(url) = reqwest::Url::parse(target) {
-        return Ok(url);
+    if target.starts_with("http://") || target.starts_with("https://") {
+        if let Ok(url) = reqwest::Url::parse(target) {
+            return Ok(url);
+        }
     }
 
     let base = reqwest::Url::parse(base_url)
         .with_context(|| format!("invalid upstream base URL {}", base_url))?;
-    base.join(target.trim_start_matches('/'))
+    base.join(target)
         .with_context(|| format!("join upstream base {} and target {}", base_url, target))
 }
 
@@ -709,6 +807,9 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
 }
 
 fn should_forward_request_header(name: &str) -> bool {
+    if name.starts_with(':') {
+        return false;
+    }
     !matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
@@ -725,6 +826,9 @@ fn should_forward_request_header(name: &str) -> bool {
 }
 
 fn should_forward_response_header(name: &str) -> bool {
+    if name.starts_with(':') {
+        return false;
+    }
     !matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
@@ -1180,5 +1284,37 @@ data: [DONE]
         assert_eq!(usage["input_tokens"], 10);
         assert_eq!(usage["cache_read_input_tokens"], 4);
         assert_eq!(usage["output_tokens"], 3);
+    }
+
+    #[tokio::test]
+    async fn read_http11_request_decodes_chunked_body() {
+        let raw = b"POST /v1/messages HTTP/1.1\r\nhost: api.test.local\r\ntransfer-encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=value\r\npedia\r\n0\r\nx-trailer: ignored\r\n\r\n";
+        let mut reader = std::io::Cursor::new(raw.to_vec());
+
+        let request = read_http11_request(&mut reader).await.unwrap();
+
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/v1/messages");
+        assert_eq!(request.host, "api.test.local");
+        assert_eq!(request.body, b"Wikipedia");
+    }
+
+    #[test]
+    fn request_header_forwarding_drops_http2_pseudo_headers() {
+        assert!(!should_forward_request_header(":authority"));
+        assert!(!should_forward_request_header(":method"));
+        assert!(should_forward_request_header("x-goog-api-client"));
+    }
+
+    #[test]
+    fn upstream_url_preserves_origin_form_paths_with_colons() {
+        let url =
+            upstream_url("https://cloudcode-pa.googleapis.com", "/v1internal:loadCodeAssist")
+                .unwrap();
+
+        assert_eq!(
+            url.as_str(),
+            "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+        );
     }
 }
