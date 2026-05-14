@@ -90,6 +90,50 @@ and proxy/MITM observations into AHR events, then compute usage reports from
 the AHR event stream instead of maintaining separate provider-specific log
 readers.
 
+### Recent Progress: Transparent MITM Prototype
+
+The monitoring prototype now has a manual smoke harness for real third-party
+agents:
+
+```text
+just test-mitm-{claude,codex,cursor,gemini,opencode} [mode]
+```
+
+Supported modes are:
+
+- `ah`: launch `ah <agent>` under `llm-api-proxy raw-tls-mitm-launch`.
+- `mitmproxy-local`: launch through mitmproxy's macOS/Linux local capture mode.
+- `mitmproxy-connect`: run mitmproxy as a reverse proxy and redirect
+  `connect(2)` to it with the AH command-trace shim.
+
+The harness prints the agent response, the capture artifact directory, and
+aggregate plaintext/capture counts. Successful child execution with zero
+plaintext capture is now treated as a failed smoke test, so false-positive
+"the agent answered" runs are visible immediately.
+
+Current macOS findings:
+
+- OpenCode works through the integrated `ah` + native connect-redirection +
+  `llm-api-proxy` path when routed to `opencode.ai`.
+- Claude Code works through `mitmproxy-local`; the Node shim misses the actual
+  LLM request path, and native preload changes Claude auth behavior.
+- Codex produces plaintext through the integrated path, but the current
+  WebSocket path rejects the MITM certificate and the local account rejects the
+  configured `gpt-5.1-codex` model.
+- Gemini produces plaintext through the Node connect shim when routed to
+  `cloudcode-pa.googleapis.com`, but `llm-api-proxy` still fails forwarding
+  the Code Assist `loadCodeAssist` request.
+- Cursor now propagates `--model auto` through the AH launcher, but native
+  preload still breaks auth and PID-targeted `mitmproxy-local` misses the
+  network process when launched through AH.
+
+The main design consequence is that `AHR-Event-Fusion` should treat the LLM
+proxy as a pluggable observation source with per-agent transport policy rather
+than assuming one universal monitoring mechanism. The production target remains
+AH-owned TLS MITM events flowing into `LlmRequest`, but launch policy must choose
+between explicit proxying, local transparent capture, Node connect redirection,
+or native connect redirection per agent/runtime/version.
+
 ### Lazy Snapshot Record Writing
 
 `RecSnapshot` records are NOT written when the snapshot is taken. They are

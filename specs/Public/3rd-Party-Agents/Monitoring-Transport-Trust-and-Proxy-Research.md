@@ -1,6 +1,6 @@
 # Monitoring Transport Trust Injection and Transparent Proxy Feasibility
 
-<!-- cspell:words HTTPX mitmdump uprobes SSLKEYLOGFILE Redirector redirector confdir connectx badssl -->
+<!-- cspell:words HTTPX mitmdump uprobes SSLKEYLOGFILE Redirector redirector confdir connectx badssl cloudcode gaxios rustls -->
 
 **Status (as of 2026-05-13):** research findings, implementation guidance, and
 local-capture prototype notes.
@@ -258,6 +258,57 @@ Regression coverage:
   the payload.
 - The same test file proves that shim injection without
   `AH_CMDTRACE_CONNECT_REDIRECTS` connects to the original destination.
+
+### 2026-05-14 AH smoke harness observations
+
+The manual smoke harness now prefers launching agents through `ah` instead of
+direct vendor CLIs:
+
+```text
+just test-mitm-claude [ah|mitmproxy-local|mitmproxy-connect]
+just test-mitm-codex [ah|mitmproxy-local|mitmproxy-connect]
+just test-mitm-cursor [ah|mitmproxy-local|mitmproxy-connect]
+just test-mitm-gemini [ah|mitmproxy-local|mitmproxy-connect]
+just test-mitm-opencode [ah|mitmproxy-local|mitmproxy-connect]
+```
+
+The default `ah` mode launches `ah <agent>` under `llm-api-proxy
+raw-tls-mitm-launch`. The harness isolates `AH_HOME`, preserves the real
+`HOME`/`XDG_CONFIG_HOME` for the vendor agent, prints the child response, and
+prints aggregate capture stats. A run where the child exits successfully but no
+plaintext was captured now fails by default; set
+`AH_MITM_ALLOW_EMPTY_CAPTURE=1` only for diagnostic runs.
+
+The raw launcher now accepts repeated `--origin` values. The harness resolves
+all current DNS answers for the routed host and emits one native redirect rule
+per IP address. This is required for Cloudflare/Google/AWS-backed services
+because `connect(2)` sees literal socket addresses, not hostnames.
+
+Observed macOS results:
+
+| Agent   | Best observed path | Result | Notes |
+| ------- | ------------------ | ------ | ----- |
+| Claude Code | `mitmproxy-local` | Passes | The child answered and mitmproxy dumped plaintext flows. The Node connect shim preserves auth but misses the real Claude request path because current Claude Code performs LLM traffic outside the Node helper process. Native `DYLD_INSERT_LIBRARIES` injection changes Claude auth behavior and is not acceptable as a default. |
+| OpenCode | `ah` | Passes | The integrated `ah` + native connect redirect + `llm-api-proxy` path captured plaintext. The default routed host for this machine is `opencode.ai`, not `api.openai.com`. |
+| Codex CLI | `ah` captures but child fails | Partial | Native connect redirect captures substantial plaintext for `chatgpt.com`, but the WebSocket path rejects the MITM certificate (`rustls`/native Codex trust behavior) and this account rejects the configured `gpt-5.1-codex` model. `mitmproxy-local` also fails on Codex trust. |
+| Gemini CLI | `ah` captures but child fails | Partial | Gemini uses `cloudcode-pa.googleapis.com` in the current OAuth/Code Assist mode. The Node connect shim plus `NODE_EXTRA_CA_CERTS` reaches the API and captures plaintext, but `llm-api-proxy` currently returns a 502 for the `loadCodeAssist` request. Do not set `SSL_CERT_FILE`/`CURL_CA_BUNDLE` for Gemini; that broke OAuth refresh. |
+| Cursor CLI | no complete capture yet | Blocked | AH can launch Cursor successfully when `--model auto` is propagated. Native preload still breaks Cursor auth. `mitmproxy-local` captures flows when targeting `cursor-agent` directly, but AH-wrapped local PID capture misses the actual network process, likely because the request is made by a spawned child process. |
+
+Implementation implications:
+
+- `mitmproxy-local` is the practical near-term path for Claude on macOS because
+  it avoids dynamic-library injection into Claude's Bun/native request path.
+- Native connect redirection is viable for OpenCode and as a diagnostic for
+  Codex/Gemini, but it is not behavior-preserving for every macOS agent.
+- Node connect redirection is useful only when the request path is actually
+  Node's `net`/`tls` stack. It is insufficient for current Claude Code.
+- Process-local CA injection must remain per-agent and per-runtime. `NODE_EXTRA_CA_CERTS`
+  worked for Gemini's Node request path, while `SSL_CERT_FILE` was harmful for
+  that same agent's OAuth flow.
+- PID-targeted `mitmproxy-local` is not enough for agents that fork/spawn the
+  process that performs the LLM request. Cursor needs process-tree targeting,
+  process-name local capture, or an AH-owned launch point closer to the actual
+  `cursor-agent` network process.
 
 ### 2026-05-13 mitmproxy local-capture launcher milestone
 
