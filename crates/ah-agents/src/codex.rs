@@ -48,6 +48,10 @@ pub fn credential_paths() -> Vec<PathBuf> {
         // Authentication file (as defined in Codex Rust code)
         // Contains OAuth tokens or API key for ChatGPT/OpenAI authentication
         PathBuf::from(".codex/auth.json"),
+        // User Codex configuration. This can contain the account-compatible
+        // default model/profile; omitting it makes AH force behavior that does
+        // not match a working direct `codex exec` invocation.
+        PathBuf::from(".codex/config.toml"),
     ]
 }
 
@@ -144,6 +148,99 @@ impl CodexAgent {
         let access_token = tokens.get("access_token").and_then(|v| v.as_str())?;
         let id_token = tokens.get("id_token").and_then(|v| v.as_str())?;
         Some((access_token, id_token))
+    }
+
+    fn auth_json_extract_access_token_and_account(
+        parsed: &serde_json::Value,
+    ) -> Option<(&str, Option<&str>)> {
+        if let Some(oauth) = parsed.get("oauth") {
+            let access_token = oauth.get("access_token").and_then(|v| v.as_str())?;
+            let account_id = Self::auth_json_extract_account_id(oauth);
+            return Some((access_token, account_id));
+        }
+
+        let tokens = parsed.get("tokens")?;
+        let access_token = tokens.get("access_token").and_then(|v| v.as_str())?;
+        let account_id = Self::auth_json_extract_account_id(tokens);
+        Some((access_token, account_id))
+    }
+
+    fn auth_json_extract_account_id(section: &serde_json::Value) -> Option<&str> {
+        section
+            .get("account_id")
+            .or_else(|| section.get("chatgpt_account_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    async fn configure_no_websocket_provider(
+        cmd: &mut Command,
+        codex_home: &Path,
+    ) -> AgentResult<()> {
+        let auth_path = codex_home.join("auth.json");
+        let auth_json = match tokio::fs::read_to_string(&auth_path).await {
+            Ok(auth_json) => auth_json,
+            Err(error) => {
+                warn!(
+                    auth_path = %auth_path.display(),
+                    error = %error,
+                    "Cannot configure Codex HTTP-only provider because auth.json is unavailable"
+                );
+                return Ok(());
+            }
+        };
+        let parsed: serde_json::Value = match serde_json::from_str(&auth_json) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                warn!(
+                    auth_path = %auth_path.display(),
+                    error = %error,
+                    "Cannot configure Codex HTTP-only provider because auth.json is invalid"
+                );
+                return Ok(());
+            }
+        };
+        let Some((access_token, account_id)) =
+            Self::auth_json_extract_access_token_and_account(&parsed)
+        else {
+            warn!(
+                auth_path = %auth_path.display(),
+                "Cannot configure Codex HTTP-only provider because auth.json has no ChatGPT access token"
+            );
+            return Ok(());
+        };
+
+        const TOKEN_ENV: &str = "AH_CODEX_OPENAI_ACCESS_TOKEN";
+        const ACCOUNT_ENV: &str = "AH_CODEX_CHATGPT_ACCOUNT_ID";
+        const PROVIDER_ID: &str = "agent_harbor_openai_http";
+
+        cmd.env(TOKEN_ENV, access_token);
+        if let Some(account_id) = account_id {
+            cmd.env(ACCOUNT_ENV, account_id);
+        }
+
+        let env_http_headers = if account_id.is_some() {
+            format!(
+                "{{ \"ChatGPT-Account-ID\" = \"{ACCOUNT_ENV}\", \"OpenAI-Organization\" = \"OPENAI_ORGANIZATION\", \"OpenAI-Project\" = \"OPENAI_PROJECT\" }}"
+            )
+        } else {
+            "{ \"OpenAI-Organization\" = \"OPENAI_ORGANIZATION\", \"OpenAI-Project\" = \"OPENAI_PROJECT\" }".to_string()
+        };
+
+        // The built-in `openai` provider hardwires `supports_websockets = true`
+        // and Codex rejects overriding reserved built-in provider ids. A
+        // monitored smoke run can instead select a temporary custom provider
+        // with the same OpenAI Responses endpoint and bearer auth, where the
+        // default custom-provider capability leaves WebSockets disabled.
+        cmd.arg("-c");
+        cmd.arg(format!(
+            "model_providers.{PROVIDER_ID}={{ name = \"Agent Harbor ChatGPT HTTP\", base_url = \"https://chatgpt.com/backend-api/codex\", env_key = \"{TOKEN_ENV}\", wire_api = \"responses\", env_http_headers = {env_http_headers} }}"
+        ));
+        cmd.arg("-c");
+        cmd.arg(format!("model_provider=\"{PROVIDER_ID}\""));
+
+        Ok(())
     }
 
     /// Read the Codex auth file from a provided HOME directory.
@@ -653,9 +750,18 @@ impl AgentExecutor for CodexAgent {
                 .unwrap_or_else(|| "None".to_string())
         );
 
-        // Set up CODEX_HOME and copy credentials
-        let codex_home =
-            prepare_session_codex_home(&config.home_dir, config.copy_credentials).await?;
+        let using_custom_home = std::env::var("HOME")
+            .map(|system_home| std::path::Path::new(&system_home) != config.home_dir)
+            .unwrap_or(true);
+
+        // Set up CODEX_HOME and copy credentials only when Agent Harbor is
+        // actually isolating HOME. Host-home mode must not mutate Codex's
+        // native setup files just to skip onboarding.
+        let codex_home = if using_custom_home {
+            prepare_session_codex_home(&config.home_dir, config.copy_credentials).await?
+        } else {
+            config.home_dir.join(".codex")
+        };
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
 
@@ -664,12 +770,14 @@ impl AgentExecutor for CodexAgent {
             Self::configure_mcp_servers(&config, &mut cmd);
         }
 
-        // Set CODEX_HOME directory (already prepared by prepare_session_codex_home above)
-        cmd.env("CODEX_HOME", &codex_home);
-        // Ensure Codex reads config from the session home rather than inheriting
-        // potentially incompatible settings from the user's global home.
-        cmd.env("HOME", &config.home_dir);
-        cmd.env("USERPROFILE", &config.home_dir);
+        if using_custom_home {
+            // Set CODEX_HOME directory (already prepared by prepare_session_codex_home above)
+            cmd.env("CODEX_HOME", &codex_home);
+            // Ensure Codex reads config from the session home rather than inheriting
+            // potentially incompatible settings from the user's global home.
+            cmd.env("HOME", &config.home_dir);
+            cmd.env("USERPROFILE", &config.home_dir);
+        }
 
         // Set current directory
         cmd.current_dir(&config.working_dir);
@@ -777,30 +885,45 @@ impl AgentExecutor for CodexAgent {
             cmd.arg("--no-alt-screen");
         }
 
-        // Add model specification
-        let mut model = config.model.as_deref().unwrap_or("gpt-5.2-codex");
-        model = model.strip_prefix("openai/").unwrap_or(model);
-        model = match model {
-            // Back-compat: older Agent Harbor versions used this alias. Newer Codex
-            // backends may resolve it to unsupported variants for ChatGPT auth.
-            "gpt-5-codex" => "gpt-5.2-codex",
-            other => other,
-        };
+        // Add model specification only when AH was explicitly asked to choose
+        // one. Otherwise let Codex read `$CODEX_HOME/config.toml`, matching a
+        // direct `codex exec` invocation for ChatGPT-account users whose
+        // account-compatible model is configured there.
+        if let Some(requested_model) = config.model.as_deref() {
+            let mut model = requested_model.strip_prefix("openai/").unwrap_or(requested_model);
+            model = match model {
+                // Back-compat: older Agent Harbor versions used this alias. Newer Codex
+                // backends may resolve it to unsupported variants for ChatGPT auth.
+                "gpt-5-codex" => "gpt-5.2-codex",
+                other => other,
+            };
 
-        let normalized_model = normalize_model_id_for_launch(model);
-        if normalized_model != model {
-            warn!(
-                requested_model = model,
-                normalized_model = normalized_model,
-                "Normalizing Codex model id before launch"
-            );
-            model = normalized_model;
+            let normalized_model = normalize_model_id_for_launch(model);
+            if normalized_model != model {
+                warn!(
+                    requested_model = model,
+                    normalized_model = normalized_model,
+                    "Normalizing Codex model id before launch"
+                );
+                model = normalized_model;
+            }
+            cmd.arg("--model");
+            cmd.arg(model);
         }
-        cmd.arg("--model");
-        cmd.arg(model);
 
         if config.web_search {
             cmd.arg("--search");
+        }
+
+        if std::env::var("AH_CODEX_DISABLE_WEBSOCKETS")
+            .map(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+        {
+            Self::configure_no_websocket_provider(&mut cmd, &codex_home).await?;
+            for feature in ["responses_websockets", "responses_websockets_v2"] {
+                cmd.arg("--disable");
+                cmd.arg(feature);
+            }
         }
 
         // Configure output format
@@ -1251,6 +1374,112 @@ mod tests {
         let model_flag_idx =
             args.iter().position(|arg| arg == "--model").expect("--model should be present");
         assert_eq!(args[model_flag_idx + 1], "gpt-5.2-codex");
+    }
+
+    /// Verifies AH does not invent a Codex model when the user did not provide one.
+    /// In that case Codex should use `$CODEX_HOME/config.toml` and its native defaults.
+    #[tokio::test]
+    async fn test_prepare_launch_without_model_uses_codex_native_default() {
+        use tempfile::TempDir;
+
+        let _openai_guard = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_guard = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("test");
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            !args.iter().any(|arg| arg == "--model"),
+            "Codex launch must not pass --model unless the user supplied one: {args:?}"
+        );
+    }
+
+    /// Verifies monitored smoke launches can disable Codex WebSocket side
+    /// channels without changing normal Codex defaults.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_can_disable_codex_websockets() {
+        use tempfile::TempDir;
+
+        let _websocket_guard = EnvVarGuard::set("AH_CODEX_DISABLE_WEBSOCKETS", "1");
+        let _openai_guard = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_guard = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let codex_home = temp_home.path().join(".codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("auth.json"),
+            r#"{"tokens":{"access_token":"test-access-token","id_token":"test-id-token","refresh_token":"test-refresh-token","account_id":"test-account"}}"#,
+        )
+        .unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("test");
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets_v2")
+        );
+        assert!(
+            args.iter().any(|arg| arg.contains(
+                "model_providers.agent_harbor_openai_http={ name = \"Agent Harbor ChatGPT HTTP\", base_url = \"https://chatgpt.com/backend-api/codex\""
+            )),
+            "Codex monitored launch should select a custom HTTP-only provider: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "model_provider=\"agent_harbor_openai_http\""),
+            "Codex monitored launch should select the custom HTTP-only provider: {args:?}"
+        );
+
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().to_string(),
+                        v.to_string_lossy().to_string(),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            env_map.get("AH_CODEX_OPENAI_ACCESS_TOKEN"),
+            Some(&"test-access-token".to_string())
+        );
+        assert_eq!(
+            env_map.get("AH_CODEX_CHATGPT_ACCOUNT_ID"),
+            Some(&"test-account".to_string())
+        );
     }
 
     /// Verifies custom API endpoints are passed via both legacy environment

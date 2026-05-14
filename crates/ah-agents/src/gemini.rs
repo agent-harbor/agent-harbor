@@ -566,16 +566,15 @@ impl AgentExecutor for GeminiAgent {
             None
         };
 
-        // Read authentication type from settings.json after credentials have been copied
-        let auth_type = if config.copy_credentials || using_custom_home {
-            self.get_auth_type(&config.home_dir).await?
-        } else {
-            None
-        };
+        // Read authentication type from whichever HOME this launch will use.
+        // In host-home mode config.home_dir is the caller's real HOME.
+        let auth_type = self.get_auth_type(&config.home_dir).await?;
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
 
-        cmd.env("HOME", &config.home_dir);
+        if using_custom_home {
+            cmd.env("HOME", &config.home_dir);
+        }
 
         cmd.current_dir(&config.working_dir);
 

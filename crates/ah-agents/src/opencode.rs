@@ -62,10 +62,25 @@ pub fn credential_paths() -> Vec<PathBuf> {
 /// These paths are relative to the HOME directory.
 pub fn config_paths() -> Vec<PathBuf> {
     vec![
-        // Global configuration file
+        // Current XDG global configuration files.
+        PathBuf::from(".config/opencode/opencode.jsonc"),
         PathBuf::from(".config/opencode/.opencode.json"),
         PathBuf::from(".config/opencode/opencode.json"),
+        // Legacy/global configuration paths documented by OpenCode.
+        PathBuf::from(".opencode/opencode.jsonc"),
+        PathBuf::from(".opencode.jsonc"),
     ]
+}
+
+/// State paths for OpenCode that affect non-interactive model/provider choice.
+///
+/// OpenCode stores the TUI's recent/favorite model selection in
+/// `$XDG_STATE_HOME/opencode/model.json` (defaulting to
+/// `$HOME/.local/state/opencode/model.json`). The SQLite database is created
+/// and migrated by OpenCode itself; copying this state file is enough to keep
+/// isolated smoke launches aligned with the user's normal model selection.
+pub fn state_paths() -> Vec<PathBuf> {
+    vec![PathBuf::from(".local/state/opencode/model.json")]
 }
 
 fn snapshot_command_argv(snapshot_cmd: &str) -> AgentResult<(String, Vec<String>)> {
@@ -158,6 +173,16 @@ pub async fn prepare_session_opencode_home(
                 {
                     debug!(
                         "Failed to copy OpenCode config (may not exist in system home): {}",
+                        e
+                    );
+                }
+
+                let state_paths = state_paths();
+                if let Err(e) =
+                    crate::credentials::copy_files(&state_paths, &system_home, session_home).await
+                {
+                    debug!(
+                        "Failed to copy OpenCode state (may not exist in system home): {}",
                         e
                     );
                 }
@@ -411,8 +436,16 @@ impl AgentExecutor for OpenCode {
                 .unwrap_or_else(|| "None".to_string())
         );
 
-        // Prepare session directory and copy credentials
-        prepare_session_opencode_home(&config.home_dir, config.copy_credentials).await?;
+        let using_custom_home = std::env::var("HOME")
+            .map(|system_home| std::path::Path::new(&system_home) != config.home_dir)
+            .unwrap_or(true);
+
+        // Prepare session directory and copy credentials only when using an
+        // isolated HOME. Host-home launches should use OpenCode's native
+        // credentials, config and state directly.
+        if using_custom_home {
+            prepare_session_opencode_home(&config.home_dir, config.copy_credentials).await?;
+        }
 
         // Install PostToolUse snapshot hook as an OpenCode plugin if requested.
         // OpenCode supports plugins in `.opencode/plugin/` that can hook into
@@ -433,8 +466,14 @@ impl AgentExecutor for OpenCode {
             cmd.arg("run");
         }
 
-        // Set custom HOME directory
-        cmd.env("HOME", &config.home_dir);
+        // Set custom HOME/XDG directories only for isolated-home launches.
+        if using_custom_home {
+            cmd.env("HOME", &config.home_dir);
+            cmd.env("XDG_DATA_HOME", config.home_dir.join(".local/share"));
+            cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
+            cmd.env("XDG_STATE_HOME", config.home_dir.join(".local/state"));
+            cmd.env("XDG_CACHE_HOME", config.home_dir.join(".cache"));
+        }
 
         // Set current directory
         cmd.current_dir(&config.working_dir);
@@ -677,6 +716,13 @@ mod tests {
         let paths = config_paths();
         assert!(paths.contains(&PathBuf::from(".config/opencode/.opencode.json")));
         assert!(paths.contains(&PathBuf::from(".config/opencode/opencode.json")));
+    }
+
+    /// Verifies state_paths includes OpenCode's model selection state.
+    #[test]
+    fn test_state_paths() {
+        let paths = state_paths();
+        assert!(paths.contains(&PathBuf::from(".local/state/opencode/model.json")));
     }
 
     /// Verifies opencode data directory created in session home.

@@ -46,6 +46,171 @@ fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
+async fn home_has_valid_oauth_credentials(home: &Path) -> bool {
+    for rel_path in credential_paths() {
+        let path = home.join(rel_path);
+        if let Ok(content) = tokio::fs::read_to_string(&path).await {
+            if is_valid_oauth_credentials_json(&content) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+async fn home_has_native_claude_config(home: &Path) -> bool {
+    let path = home.join(".claude.json");
+    let Ok(content) = tokio::fs::read_to_string(&path).await else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
+
+    value
+        .get("oauthAccount")
+        .and_then(|account| account.as_object())
+        .is_some_and(|account| !account.is_empty())
+        || value
+            .get("primaryApiKey")
+            .and_then(|key| key.as_str())
+            .is_some_and(|key| !key.trim().is_empty())
+}
+
+#[cfg(target_os = "macos")]
+async fn retrieve_macos_keychain_credentials_json() -> Option<String> {
+    let mut cmd = Command::new("/usr/bin/security");
+    cmd.args([
+        "find-generic-password",
+        "-s",
+        "Claude Code-credentials",
+        "-w",
+    ]);
+    if let Some(real_home) = ah_core::resolve_real_user_home() {
+        cmd.env("HOME", real_home);
+    }
+    for key in [
+        "DYLD_INSERT_LIBRARIES",
+        "LD_PRELOAD",
+        "AH_CMDTRACE_CONNECT_REDIRECTS",
+        "AH_NODE_CONNECT_REDIRECTS",
+        "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
+        "AH_NODE_CONNECT_REDIRECT_DEBUG",
+        "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
+        "AH_NODE_CONNECT_REDIRECT_LOG",
+    ] {
+        cmd.env_remove(key);
+    }
+
+    let output = cmd.output().await.ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let json_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    is_valid_oauth_credentials_json(&json_str).then_some(json_str)
+}
+
+#[cfg(target_os = "macos")]
+async fn materialize_macos_keychain_credentials(session_home: &Path) -> AgentResult<bool> {
+    let json_str = if let Ok(path) = std::env::var("AH_CLAUDE_CREDENTIALS_JSON_FILE") {
+        match fs::read_to_string(&path).await {
+            Ok(content) if is_valid_oauth_credentials_json(&content) => Some(content),
+            Ok(_) => {
+                debug!("Ignoring invalid Claude credentials JSON file {}", path);
+                None
+            }
+            Err(e) => {
+                return Err(AgentError::CredentialCopyFailed(format!(
+                    "Failed to read Claude credentials JSON file {}: {}",
+                    path, e
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let json_str = match json_str {
+        Some(json_str) => json_str,
+        None => {
+            let Some(json_str) = retrieve_macos_keychain_credentials_json().await else {
+                return Ok(false);
+            };
+            json_str
+        }
+    };
+
+    let credentials_path = session_home.join(".claude").join(".credentials.json");
+    if let Some(parent) = credentials_path.parent() {
+        fs::create_dir_all(parent).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to create Claude credentials directory {:?}: {}",
+                parent, e
+            ))
+        })?;
+    }
+
+    match fs::remove_file(&credentials_path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(AgentError::CredentialCopyFailed(format!(
+                "Failed to remove existing Claude credentials file {:?}: {}",
+                credentials_path, e
+            )));
+        }
+    }
+
+    fs::write(&credentials_path, json_str).await.map_err(|e| {
+        AgentError::CredentialCopyFailed(format!(
+            "Failed to materialize Claude Keychain credentials at {:?}: {}",
+            credentials_path, e
+        ))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) =
+            std::fs::set_permissions(&credentials_path, std::fs::Permissions::from_mode(0o600))
+        {
+            warn!(
+                "Failed to restrict Claude credential permissions at {:?}: {}",
+                credentials_path, e
+            );
+        }
+    }
+
+    Ok(true)
+}
+
+async fn projected_claude_auth_token() -> AgentResult<Option<String>> {
+    let Some(path) = std::env::var_os("AH_CLAUDE_CREDENTIALS_JSON_FILE") else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(path);
+    let content = fs::read_to_string(&path).await.map_err(|e| {
+        AgentError::CredentialCopyFailed(format!(
+            "Failed to read projected Claude credentials {:?}: {}",
+            path, e
+        ))
+    })?;
+    let credentials: ClaudeCredentials = serde_json::from_str(&content).map_err(|e| {
+        AgentError::CredentialCopyFailed(format!(
+            "Failed to parse projected Claude credentials {:?}: {}",
+            path, e
+        ))
+    })?;
+    let token = credentials.claude_ai_oauth.access_token.trim();
+    if token.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(token.to_string()))
+}
+
 /// Promote valid credential files from session HOME to real HOME when real HOME has none.
 ///
 /// This enables "login once from Agent Harbor" — credentials written during an interactive
@@ -206,7 +371,14 @@ pub async fn prepare_session_claude_home(
                 // See: credential persistence design in plan docs.
                 promote_session_credentials_to_real_home(session_home, &system_home).await;
 
-                let paths = credential_paths();
+                let projected_credentials =
+                    std::env::var_os("AH_CLAUDE_CREDENTIALS_JSON_FILE").is_some();
+                let paths: Vec<PathBuf> = credential_paths()
+                    .into_iter()
+                    .filter(|path| {
+                        !(projected_credentials && path == &PathBuf::from(".claude.json"))
+                    })
+                    .collect();
                 if let Err(e) =
                     crate::credentials::symlink_files(&paths, &system_home, session_home).await
                 {
@@ -223,6 +395,29 @@ pub async fn prepare_session_claude_home(
                             "Failed to copy Claude credentials (may not exist in system home): {}",
                             e
                         );
+                    }
+                }
+
+                #[cfg(target_os = "macos")]
+                if projected_credentials
+                    || (!home_has_native_claude_config(session_home).await
+                        && !home_has_valid_oauth_credentials(session_home).await)
+                {
+                    match materialize_macos_keychain_credentials(session_home).await {
+                        Ok(true) => {
+                            info!(
+                                "Materialized Claude Code Keychain credentials into session HOME"
+                            );
+                        }
+                        Ok(false) => {
+                            debug!("No valid Claude Code Keychain credentials found");
+                        }
+                        Err(e) => {
+                            debug!(
+                                "Failed to materialize Claude Code Keychain credentials: {}",
+                                e
+                            );
+                        }
                     }
                 }
 
@@ -966,8 +1161,11 @@ impl AgentExecutor for ClaudeAgent {
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
 
-        // Set custom HOME directory
-        cmd.env("HOME", &config.home_dir);
+        // Set custom HOME directory only for isolated-home launches. In
+        // host-home mode Claude should use its native credentials/config.
+        if using_custom_home {
+            cmd.env("HOME", &config.home_dir);
+        }
 
         // Set current directory
         cmd.current_dir(&config.working_dir);
@@ -987,44 +1185,52 @@ impl AgentExecutor for ClaudeAgent {
             cmd.env(key, value);
         }
 
+        let mut has_auth_env_override = {
+            const KEYS: &[&str] = &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_API_KEY_FILE",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ];
+
+            KEYS.iter().any(|key| {
+                config
+                    .env_vars
+                    .iter()
+                    .find(|(k, _)| k == *key)
+                    .map(|(_, v)| !v.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        std::env::var(key).map(|v| !v.trim().is_empty()).unwrap_or(false)
+                    })
+            })
+        };
+
+        if config.api_key.is_none() && !has_auth_env_override {
+            if let Some(token) = projected_claude_auth_token().await? {
+                cmd.env("ANTHROPIC_AUTH_TOKEN", token);
+                has_auth_env_override = true;
+            }
+        }
+
         // Authentication preflight: avoid launching non-interactive sessions that will block or fail
         // due to missing credentials. For interactive sessions we defer to Claude Code's own login
         // flow.
-        if config.api_key.is_none() && !config.interactive {
-            let has_auth_env_override = {
-                const KEYS: &[&str] = &[
-                    "ANTHROPIC_API_KEY",
-                    "ANTHROPIC_API_KEY_FILE",
-                    "ANTHROPIC_AUTH_TOKEN",
-                    "CLAUDE_CODE_OAUTH_TOKEN",
-                ];
-
-                KEYS.iter().any(|key| {
-                    config
-                        .env_vars
-                        .iter()
-                        .find(|(k, _)| k == *key)
-                        .map(|(_, v)| !v.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            std::env::var(key).map(|v| !v.trim().is_empty()).unwrap_or(false)
-                        })
-                })
-            };
-
-            if !has_auth_env_override
-                && self.retrieve_credentials(Some(&config.home_dir)).await?.is_none()
-            {
-                return Err(AgentError::CredentialCopyFailed(format!(
-                    "No Claude authentication found for non-interactive run (HOME={:?}).\n\
+        if config.api_key.is_none()
+            && !config.interactive
+            && !has_auth_env_override
+            && !home_has_native_claude_config(&config.home_dir).await
+            && self.retrieve_credentials(Some(&config.home_dir)).await?.is_none()
+        {
+            return Err(AgentError::CredentialCopyFailed(format!(
+                "No Claude authentication found for non-interactive run (HOME={:?}).\n\
                     \n\
                     To authenticate:\n\
                     - Launch an interactive Claude session from Agent Harbor (once) to complete OAuth login\n\
                     - Or run `claude` interactively in a terminal\n\
                     - Or provide an API key: ANTHROPIC_API_KEY, ANTHROPIC_API_KEY_FILE\n\
                     - Or use a setup token: `claude setup-token` / CLAUDE_CODE_OAUTH_TOKEN",
-                    config.home_dir
-                )));
-            }
+                config.home_dir
+            )));
         }
 
         // Configure stdio - inherit from parent for interactive mode, pipe for non-interactive
@@ -2777,6 +2983,158 @@ mod tests {
     /// Valid OAuth credentials JSON used across promotion tests.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     const VALID_CREDS: &str = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"sk-ant-ort01-test","expiresAt":9999999999999,"scopes":["user:inference"],"subscriptionType":null}}"#;
+
+    /// macOS Claude Code can use native account state from `.claude.json`
+    /// without a separate `.claude/.credentials.json` OAuth file.
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn test_native_claude_config_detects_oauth_account_state() {
+        use tempfile::TempDir;
+
+        let home = TempDir::new().unwrap();
+        tokio::fs::write(
+            home.path().join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"account","emailAddress":"user@example.com"}}"#,
+        )
+        .await
+        .unwrap();
+
+        assert!(home_has_native_claude_config(home.path()).await);
+    }
+
+    /// Onboarding-skip configuration is not authentication and must not block
+    /// Keychain credential materialization into an isolated session HOME.
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn test_onboarding_config_is_not_native_claude_auth() {
+        use tempfile::TempDir;
+
+        let home = TempDir::new().unwrap();
+        tokio::fs::write(
+            home.path().join(".claude.json"),
+            r#"{"hasCompletedOnboarding":true,"customApiKeyResponses":{"approved":[],"rejected":[]}}"#,
+        )
+        .await
+        .unwrap();
+
+        assert!(!home_has_native_claude_config(home.path()).await);
+    }
+
+    /// Projected Keychain credentials are converted to a process-scoped
+    /// ANTHROPIC_AUTH_TOKEN so Claude Code does not need native Keychain access
+    /// under the connect-redirection shim.
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    #[serial_test::serial(env)]
+    async fn test_projected_credentials_injected_as_auth_token() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _anthropic_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+        let _anthropic_file_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY_FILE");
+        let _anthropic_auth_guard = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let _oauth_guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+
+        let projected = TempDir::new().unwrap();
+        let projected_path = projected.path().join("credentials.json");
+        tokio::fs::write(&projected_path, VALID_CREDS).await.unwrap();
+        let _projected_guard = EnvVarGuard::set("AH_CLAUDE_CREDENTIALS_JSON_FILE", &projected_path);
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let cmd = agent
+            .prepare_launch(AgentLaunchConfig {
+                home_dir: temp_home.path().to_path_buf(),
+                working_dir: temp_work.path().to_path_buf(),
+                prompt: Some("test".to_string()),
+                api_key: None,
+                api_server: None,
+                model: None,
+                interactive: false,
+                unrestricted: false,
+                web_search: false,
+                copy_credentials: false,
+                env_vars: vec![],
+                snapshot_cmd: None,
+                mcp_servers: vec![],
+                acp_binary: None,
+                acp_stdio_command: None,
+                output_config: ah_domain_types::AgentOutputConfig::default(),
+                task_manager_socket: None,
+                skill_files: vec![],
+            })
+            .await
+            .unwrap();
+
+        let auth_token = cmd
+            .as_std()
+            .get_envs()
+            .find_map(|(key, value)| {
+                (key == std::ffi::OsStr::new("ANTHROPIC_AUTH_TOKEN"))
+                    .then(|| value.map(|v| v.to_string_lossy().to_string()))
+                    .flatten()
+            })
+            .expect("projected credentials should set ANTHROPIC_AUTH_TOKEN");
+        assert_eq!(auth_token, "sk-ant-oat01-test");
+    }
+
+    /// Projected Keychain credentials must replace a session symlink without
+    /// writing through to the real HOME credential file.
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn test_projected_keychain_credentials_replace_session_symlink_only() {
+        use std::os::unix::fs::symlink;
+        use tempfile::TempDir;
+
+        let session_tmp = TempDir::new().unwrap();
+        let real_tmp = TempDir::new().unwrap();
+        let projected_tmp = TempDir::new().unwrap();
+
+        let session_creds = session_tmp.path().join(".claude/.credentials.json");
+        tokio::fs::create_dir_all(session_creds.parent().unwrap()).await.unwrap();
+        let real_creds = real_tmp.path().join(".claude/.credentials.json");
+        tokio::fs::create_dir_all(real_creds.parent().unwrap()).await.unwrap();
+
+        let stale_real_creds = r#"{"claudeAiOauth":{"accessToken":"stale","refreshToken":"stale","expiresAt":9999999999999,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        tokio::fs::write(&real_creds, stale_real_creds).await.unwrap();
+        symlink(&real_creds, &session_creds).unwrap();
+
+        let projected_creds = projected_tmp.path().join("credentials.json");
+        tokio::fs::write(&projected_creds, VALID_CREDS).await.unwrap();
+
+        let old_projected = std::env::var_os("AH_CLAUDE_CREDENTIALS_JSON_FILE");
+        unsafe {
+            std::env::set_var("AH_CLAUDE_CREDENTIALS_JSON_FILE", &projected_creds);
+        }
+        let result = materialize_macos_keychain_credentials(session_tmp.path()).await;
+        if let Some(value) = old_projected {
+            unsafe {
+                std::env::set_var("AH_CLAUDE_CREDENTIALS_JSON_FILE", value);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("AH_CLAUDE_CREDENTIALS_JSON_FILE");
+            }
+        }
+
+        assert!(result.unwrap());
+        assert_eq!(
+            tokio::fs::read_to_string(&session_creds).await.unwrap(),
+            VALID_CREDS
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&real_creds).await.unwrap(),
+            stale_real_creds
+        );
+        assert!(
+            !std::fs::symlink_metadata(&session_creds).unwrap().file_type().is_symlink(),
+            "projected credentials should replace the session symlink with a real file"
+        );
+    }
 
     /// Session HOME has valid credentials; real HOME has none → credentials
     /// are promoted to real HOME and a symlink is created in session HOME.

@@ -56,6 +56,7 @@ fn test_vm_args() -> ah_cli::agent::start::AgentStartArgs {
         llm_api_proxy_url: None,
         working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
         fs_snapshots: ah_cli::tui::FsSnapshotsType::Auto,
+        home_isolation: ah_cli::agent::start::HomeIsolationMode::Isolated,
         cwd: None,
         acp_agent_cmd: None,
         from_snapshot: None,

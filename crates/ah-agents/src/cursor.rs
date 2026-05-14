@@ -96,6 +96,18 @@ impl CursorAgent {
         cmd.env("NODE_OPTIONS", node_options);
     }
 
+    fn transient_file_credentials_home() -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!(
+            "ah-cursor-file-credentials-{}-{}",
+            std::process::id(),
+            nonce
+        ))
+    }
+
     /// Force Cursor's bundled credential helper to use file credentials.
     ///
     /// Cursor's macOS build uses the Keychain for `--auth-token` by default,
@@ -128,6 +140,125 @@ impl CursorAgent {
         Ok(())
     }
 
+    fn write_file_credentials(
+        home_dir: &Path,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        api_key: Option<&str>,
+    ) -> AgentResult<()> {
+        let credential_dir = home_dir.join(".config").join("cursor");
+        std::fs::create_dir_all(&credential_dir).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Cursor file credential directory {:?}: {}",
+                credential_dir, e
+            ))
+        })?;
+
+        let mut auth = serde_json::Map::new();
+        auth.insert(
+            "accessToken".to_string(),
+            serde_json::Value::String(access_token.to_string()),
+        );
+        if let Some(refresh_token) = refresh_token.filter(|token| !token.trim().is_empty()) {
+            auth.insert(
+                "refreshToken".to_string(),
+                serde_json::Value::String(refresh_token.to_string()),
+            );
+        }
+        if let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) {
+            auth.insert(
+                "apiKey".to_string(),
+                serde_json::Value::String(api_key.to_string()),
+            );
+        }
+
+        let auth_path = credential_dir.join("auth.json");
+        let content =
+            serde_json::to_string_pretty(&serde_json::Value::Object(auth)).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to serialize Cursor file credentials: {}",
+                    e
+                ))
+            })?;
+        std::fs::write(&auth_path, content).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write Cursor file credentials {:?}: {}",
+                auth_path, e
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).map_err(
+                |e| {
+                    AgentError::ConfigCreationFailed(format!(
+                        "Failed to secure Cursor file credentials {:?}: {}",
+                        auth_path, e
+                    ))
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_macos_keychain_secret(service: &str) -> Option<String> {
+        let mut command = std::process::Command::new("/usr/bin/security");
+        command.args([
+            "find-generic-password",
+            "-a",
+            "cursor-user",
+            "-s",
+            service,
+            "-w",
+        ]);
+        if let Some(real_home) = ah_core::resolve_real_user_home() {
+            command.env("HOME", real_home);
+        }
+        for name in [
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_FORCE_FLAT_NAMESPACE",
+            "AH_CMDTRACE_CONNECT_REDIRECTS",
+            "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
+            "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
+            "AH_NODE_CONNECT_REDIRECTS",
+            "AH_NODE_CONNECT_REDIRECT_LOG",
+            "AH_NODE_CONNECT_REDIRECT_DEBUG",
+        ] {
+            command.env_remove(name);
+        }
+
+        let output = command.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let secret = String::from_utf8(output.stdout).ok()?;
+        let secret = secret.trim().to_string();
+        (!secret.is_empty()).then_some(secret)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn configure_macos_keychain_file_credentials(home_dir: &Path) -> AgentResult<bool> {
+        let Some(access_token) = Self::read_macos_keychain_secret("cursor-access-token") else {
+            return Ok(false);
+        };
+        let refresh_token = Self::read_macos_keychain_secret("cursor-refresh-token");
+        let api_key = Self::read_macos_keychain_secret("cursor-api-key");
+
+        Self::write_file_credentials(
+            home_dir,
+            &access_token,
+            refresh_token.as_deref(),
+            api_key.as_deref(),
+        )?;
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn configure_macos_keychain_file_credentials(_home_dir: &Path) -> AgentResult<bool> {
+        Ok(false)
+    }
+
     /// Write the minimal Cursor CLI config needed for the local mock server.
     ///
     /// Cursor's agent stream prefers HTTP/2 unless `network.useHttp1ForAgent`
@@ -142,23 +273,24 @@ impl CursorAgent {
                 cursor_dir, e
             ))
         })?;
+        let xdg_cursor_dir = home_dir.join(".config").join("cursor");
 
         let config_path = cursor_dir.join("cli-config.json");
-        let mut config = std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-            .and_then(|value| value.as_object().cloned())
+        let xdg_config_path = xdg_cursor_dir.join("cli-config.json");
+        let mut config = [&config_path, &xdg_config_path]
+            .iter()
+            .find_map(|path| {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+                    .and_then(|value| value.as_object().cloned())
+            })
             .unwrap_or_default();
 
-        config.insert("version".to_string(), serde_json::json!(1));
-        config.insert(
-            "approvalMode".to_string(),
-            serde_json::json!("unrestricted"),
-        );
-        config.insert(
-            "hasChangedDefaultModel".to_string(),
-            serde_json::json!(false),
-        );
+        config.entry("version".to_string()).or_insert_with(|| serde_json::json!(1));
+        config
+            .entry("approvalMode".to_string())
+            .or_insert_with(|| serde_json::json!("unrestricted"));
 
         let mut permissions = config
             .remove("permissions")
@@ -197,7 +329,6 @@ impl CursorAgent {
             })?;
         Self::write_mock_cli_config_file(&config_path, &content)?;
 
-        let xdg_cursor_dir = home_dir.join(".config").join("cursor");
         std::fs::create_dir_all(&xdg_cursor_dir).map_err(|e| {
             AgentError::ConfigCreationFailed(format!(
                 "Failed to create Cursor XDG config directory {:?}: {}",
@@ -221,6 +352,19 @@ impl CursorAgent {
     /// Set up Cursor CLI configuration for authentication
     async fn setup_auth_config(&self, home_dir: &Path, api_key: Option<&str>) -> AgentResult<()> {
         debug!("Setting up Cursor CLI authentication configuration");
+
+        if let Some(system_home) = ah_core::resolve_real_user_home() {
+            let paths = self.credential_paths();
+            if !paths.is_empty() {
+                if let Err(e) = crate::credentials::copy_files(&paths, &system_home, home_dir).await
+                {
+                    debug!(
+                        "Failed to copy Cursor CLI credential/config files from real home: {}",
+                        e
+                    );
+                }
+            }
+        }
 
         // Create Cursor configuration directory structure
         let cursor_config_dir = Self::get_cursor_global_storage_path(home_dir);
@@ -501,9 +645,12 @@ impl AgentExecutor for CursorAgent {
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
 
-        // Set custom HOME directory
-        cmd.env("HOME", &config.home_dir);
-        cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
+        // Set custom HOME/XDG only for isolated-home launches. Host-home
+        // launches should use Cursor's native credentials/config unchanged.
+        if using_custom_home {
+            cmd.env("HOME", &config.home_dir);
+            cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
+        }
 
         // Set current directory
         cmd.current_dir(&config.working_dir);
@@ -520,6 +667,30 @@ impl AgentExecutor for CursorAgent {
 
         let cursor_endpoint =
             std::env::var("CURSOR_API_ENDPOINT").ok().or_else(|| config.api_server.clone());
+        let mut file_credentials_home: Option<PathBuf> = None;
+        let can_use_file_credentials = !using_custom_home || config.copy_credentials;
+        let should_project_keychain_credentials = if using_custom_home {
+            config.copy_credentials
+                && (config.api_key.is_none()
+                    || Self::env_flag("AH_CURSOR_PROJECT_KEYCHAIN_CREDENTIALS"))
+        } else {
+            Self::env_flag("AH_CURSOR_PROJECT_KEYCHAIN_CREDENTIALS")
+        };
+        let projected_keychain_credentials =
+            if can_use_file_credentials && should_project_keychain_credentials {
+                let credentials_home = if using_custom_home {
+                    config.home_dir.clone()
+                } else {
+                    Self::transient_file_credentials_home()
+                };
+                let projected = Self::configure_macos_keychain_file_credentials(&credentials_home)?;
+                if projected {
+                    file_credentials_home = Some(credentials_home);
+                }
+                projected
+            } else {
+                false
+            };
         let auth_token = std::env::var("CURSOR_AUTH_TOKEN")
             .ok()
             .or_else(|| cursor_endpoint.as_ref().and(config.api_key.clone()));
@@ -553,15 +724,37 @@ impl AgentExecutor for CursorAgent {
             cmd.env(key, value);
         }
 
-        let force_file_credentials =
-            Self::env_flag("AH_CURSOR_FORCE_FILE_CREDENTIALS") || auth_token.is_some();
+        let force_file_credentials = can_use_file_credentials
+            && (Self::env_flag("AH_CURSOR_FORCE_FILE_CREDENTIALS")
+                || auth_token.is_some()
+                || projected_keychain_credentials);
         if force_file_credentials {
-            Self::configure_file_credentials_preload(&config.home_dir, &mut cmd)?;
+            let credentials_home = file_credentials_home.get_or_insert_with(|| {
+                if using_custom_home {
+                    config.home_dir.clone()
+                } else {
+                    Self::transient_file_credentials_home()
+                }
+            });
+            if let Some(auth_token) = &auth_token {
+                Self::write_file_credentials(
+                    credentials_home,
+                    auth_token,
+                    None,
+                    config.api_key.as_deref(),
+                )?;
+            }
+            Self::configure_file_credentials_preload(credentials_home, &mut cmd)?;
+            if !using_custom_home {
+                cmd.env("XDG_CONFIG_HOME", credentials_home.join(".config"));
+            }
         }
 
-        if Self::env_flag("AH_CURSOR_FORCE_HTTP1_AGENT")
-            || force_file_credentials
-            || cursor_endpoint.is_some()
+        if using_custom_home
+            && config.copy_credentials
+            && (Self::env_flag("AH_CURSOR_FORCE_HTTP1_AGENT")
+                || force_file_credentials
+                || cursor_endpoint.is_some())
         {
             Self::configure_mock_cli_config(&config.home_dir)?;
         }
@@ -692,7 +885,11 @@ impl AgentExecutor for CursorAgent {
     }
 
     fn credential_paths(&self) -> Vec<PathBuf> {
-        vec![]
+        vec![
+            PathBuf::from(".cursor/cli-config.json"),
+            PathBuf::from(".cursor/agent-cli-state.json"),
+            PathBuf::from(".config/cursor/cli-config.json"),
+        ]
     }
 }
 
@@ -996,6 +1193,43 @@ mod tests {
         assert_eq!(agent.name(), "cursor-cli");
     }
 
+    /// Verifies AH copies Cursor CLI's own login/config files into isolated homes.
+    #[test]
+    fn test_cursor_credential_paths_include_cli_config() {
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let paths = agent.credential_paths();
+
+        assert!(paths.contains(&PathBuf::from(".cursor/cli-config.json")));
+        assert!(paths.contains(&PathBuf::from(".cursor/agent-cli-state.json")));
+        assert!(paths.contains(&PathBuf::from(".config/cursor/cli-config.json")));
+    }
+
+    /// Verifies Cursor file credentials are written where the file-credential
+    /// preload expects them after it makes Cursor's credential helper use the
+    /// Linux/XDG path logic in an isolated HOME.
+    #[test]
+    fn test_cursor_file_credentials_written_for_preload() {
+        let temp = tempfile::tempdir().unwrap();
+
+        CursorAgent::write_file_credentials(
+            temp.path(),
+            "access-token",
+            Some("refresh-token"),
+            Some("api-key"),
+        )
+        .unwrap();
+
+        let auth_path = temp.path().join(".config/cursor/auth.json");
+        let auth: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(auth_path).unwrap()).unwrap();
+
+        assert_eq!(auth["accessToken"], "access-token");
+        assert_eq!(auth["refreshToken"], "refresh-token");
+        assert_eq!(auth["apiKey"], "api-key");
+    }
+
     /// Verifies mock-endpoint launches use Cursor's native endpoint/auth flags.
     #[tokio::test]
     #[serial_test::serial(env)]
@@ -1066,6 +1300,55 @@ mod tests {
         let xdg_cli_config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(xdg_cli_config_path).unwrap()).unwrap();
         assert_eq!(xdg_cli_config["network"]["useHttp1ForAgent"], true);
+    }
+
+    /// Verifies host-home launches can force Cursor file credentials without
+    /// writing auth files into the user's real HOME.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_cursor_host_home_file_credentials_use_transient_xdg() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().expect("host home");
+        let _home_guard = EnvVarGuard::set("HOME", host_home.path().to_str().unwrap());
+        let _auth_guard = EnvVarGuard::set("CURSOR_AUTH_TOKEN", "test-token");
+        let _api_guard = EnvVarGuard::remove("CURSOR_API_KEY");
+        let _node_options_guard = EnvVarGuard::remove("NODE_OPTIONS");
+        let _file_creds_guard = EnvVarGuard::set("AH_CURSOR_FORCE_FILE_CREDENTIALS", "1");
+        let _project_guard = EnvVarGuard::remove("AH_CURSOR_PROJECT_KEYCHAIN_CREDENTIALS");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("Say hi.");
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().to_string(),
+                        value.to_string_lossy().to_string(),
+                    )
+                })
+            })
+            .collect();
+
+        assert!(
+            !envs.contains_key("HOME"),
+            "host-home Cursor launch must not override HOME"
+        );
+        let xdg_config_home =
+            PathBuf::from(envs.get("XDG_CONFIG_HOME").expect("transient XDG_CONFIG_HOME set"));
+        assert_ne!(xdg_config_home, host_home.path().join(".config"));
+        assert!(xdg_config_home.join("cursor/auth.json").exists());
+        assert!(!host_home.path().join(".config/cursor/auth.json").exists());
     }
 
     /// Verifies regular interactive TUI launches keep Cursor out of `--print`

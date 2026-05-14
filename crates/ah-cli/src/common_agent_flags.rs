@@ -32,7 +32,7 @@ use clap::Args;
 use ah_domain_types::mcp::{McpServerConfig, McpTransportType};
 use ah_domain_types::{AgentSoftware, AgentUiStyle, OutputFormat, TaskExecutorEngine};
 
-use crate::agent::start::AgentStartArgs;
+use crate::agent::start::{AgentStartArgs, HomeIsolationMode};
 use crate::tui::FsSnapshotsType;
 
 // ---------------------------------------------------------------------------
@@ -252,6 +252,10 @@ pub struct CommonAgentFlags {
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
 
+    /// Controls whether third-party agents run with an Agent Harbor managed HOME.
+    #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
+    pub home_isolation: HomeIsolationMode,
+
     /// Restore workspace from filesystem snapshot
     #[arg(long, conflicts_with = "starting_point")]
     pub from_snapshot: Option<String>,
@@ -345,6 +349,7 @@ impl CommonAgentFlags {
             llm_api_proxy_url: self.llm_api_proxy_url,
             working_copy: self.working_copy,
             fs_snapshots: self.fs_snapshots,
+            home_isolation: self.home_isolation,
             cwd: self.cwd,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
@@ -425,6 +430,7 @@ mod tests {
             use_desktop_skill: false,
             working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
             fs_snapshots: FsSnapshotsType::Auto,
+            home_isolation: HomeIsolationMode::Isolated,
             from_snapshot: None,
             starting_point: None,
             task_executor: TaskExecutorEngine::Native,
@@ -788,6 +794,18 @@ mod tests {
             args.cwd,
             Some(PathBuf::from("/tmp/test")),
             "cwd should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn home_isolation_flag_propagated() {
+        let mut flags = default_flags();
+        flags.home_isolation = HomeIsolationMode::Host;
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.home_isolation,
+            HomeIsolationMode::Host,
+            "home_isolation should be propagated to AgentStartArgs"
         );
     }
 

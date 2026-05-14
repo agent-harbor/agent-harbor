@@ -95,6 +95,21 @@ pub fn is_already_isolated_workspace(path: &Path) -> bool {
     ISOLATION_PATH_PATTERNS.iter().any(|pattern| path_str.contains(pattern))
 }
 
+/// Controls whether Agent Harbor runs third-party agents with an isolated HOME.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum HomeIsolationMode {
+    /// Use an Agent Harbor managed HOME under AH_HOME.
+    Isolated,
+    /// Use the caller's normal HOME and skip isolated-home preparation.
+    Host,
+}
+
+impl HomeIsolationMode {
+    pub fn enabled(self) -> bool {
+        matches!(self, Self::Isolated)
+    }
+}
+
 /// Agent start command arguments
 #[derive(Args, Clone)]
 pub struct AgentStartArgs {
@@ -169,6 +184,15 @@ pub struct AgentStartArgs {
     /// Filesystem snapshot provider to use
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
+
+    /// Controls whether third-party agents run with an Agent Harbor managed HOME.
+    ///
+    /// `isolated` copies/projects credentials into an AH-owned HOME and may
+    /// write agent setup files there. `host` preserves the caller's HOME and
+    /// skips isolated-home preparation; requested MCP/skill configuration may
+    /// still be applied to the native agent configuration.
+    #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
+    pub home_isolation: HomeIsolationMode,
 
     /// Working directory for agent execution
     #[arg(long)]
@@ -1581,7 +1605,14 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         resolved_credentials: &ResolvedCredentials,
     ) -> anyhow::Result<AgentLaunchConfig> {
-        let home_dir = self.build_home_dir(agent_software)?;
+        let home_isolation_enabled = self.home_isolation.enabled();
+        let home_dir = if home_isolation_enabled {
+            self.build_home_dir(agent_software)?
+        } else {
+            dirs::home_dir().ok_or_else(|| {
+                anyhow::anyhow!("Could not determine HOME for --home-isolation host")
+            })?
+        };
         let mut config = AgentLaunchConfig::new(&home_dir);
 
         // Set prompt if provided
@@ -1623,24 +1654,49 @@ impl AgentStartArgs {
             }
         }
 
-        // Handle credential copying based on resolution result
-        match resolved_credentials {
-            ResolvedCredentials::Account(account) => {
-                // Copy credentials from registry to agent home directory
-                self.copy_registry_credentials(account.as_ref(), &home_dir).await?;
+        // Handle credential copying based on resolution result. Host-home mode
+        // must never materialize registry credentials into the user's real HOME.
+        if home_isolation_enabled {
+            match resolved_credentials {
+                ResolvedCredentials::Account(account) => {
+                    // Copy credentials from registry to agent home directory
+                    self.copy_registry_credentials(account.as_ref(), &home_dir).await?;
 
-                // Disable default credential copying since we've already set them up
-                config = config.copy_credentials(false);
+                    // Disable default credential copying since we've already set them up
+                    config = config.copy_credentials(false);
 
-                tracing::info!(
-                    account = %account.name,
-                    agent = ?account.agent,
-                    "Using stored credential account"
-                );
+                    tracing::info!(
+                        account = %account.name,
+                        agent = ?account.agent,
+                        "Using stored credential account"
+                    );
+                }
+                ResolvedCredentials::EnvironmentFallback => {
+                    // Enable default credential copying (fallback to env vars / system credentials)
+                    config = config.copy_credentials(self.llm_api.is_none());
+                }
             }
-            ResolvedCredentials::EnvironmentFallback => {
-                // Enable default credential copying (fallback to env vars / system credentials)
-                config = config.copy_credentials(self.llm_api.is_none());
+        } else {
+            match resolved_credentials {
+                ResolvedCredentials::Account(account) => {
+                    if self.account.is_some() {
+                        anyhow::bail!(
+                            "--home-isolation host cannot use stored credential account '{}' because \
+                             Agent Harbor would have to materialize those credentials in the real HOME; \
+                             omit --account or use --home-isolation isolated",
+                            account.name
+                        );
+                    }
+                    tracing::info!(
+                        account = %account.name,
+                        agent = ?account.agent,
+                        "--home-isolation host ignoring implicit stored credential account"
+                    );
+                    config = config.copy_credentials(false);
+                }
+                ResolvedCredentials::EnvironmentFallback => {
+                    config = config.copy_credentials(false);
+                }
             }
         }
 
@@ -1709,43 +1765,33 @@ impl AgentStartArgs {
             config = config.task_manager_socket(socket_path.clone());
         }
 
-        // Set model based on agent type and precedence rules
+        // Set model only when the user supplied a generic or agent-specific
+        // model flag. Otherwise preserve the third-party agent's own default
+        // and any model configured in that agent's native config files.
         let model = match agent_software {
             AgentSoftware::Codex => {
-                // codex-model takes precedence over model
-                self.codex_model
-                    .clone()
-                    .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| "gpt-5.1-codex".to_string())
+                // codex-model takes precedence over model.
+                self.codex_model.clone().or_else(|| self.model.clone())
             }
             AgentSoftware::Claude => {
                 // claude-model takes precedence over model
-                self.claude_model
-                    .clone()
-                    .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| "opus".to_string())
+                self.claude_model.clone().or_else(|| self.model.clone())
             }
             AgentSoftware::Copilot => {
                 // copilot-model takes precedence over model
-                self.copilot_model
-                    .clone()
-                    .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| "claude-sonnet-4.5".to_string())
+                self.copilot_model.clone().or_else(|| self.model.clone())
             }
 
             AgentSoftware::Gemini => {
                 // gemini-model takes precedence over model
-                self.gemini_model
-                    .clone()
-                    .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| "gemini-2.5-pro".to_string())
+                self.gemini_model.clone().or_else(|| self.model.clone())
             }
-            AgentSoftware::Acp => self.model.clone().unwrap_or_default(),
+            AgentSoftware::Acp => self.model.clone(),
             // For other agents, use the general model flag or None
-            _ => self.model.clone().unwrap_or_default(),
+            _ => self.model.clone(),
         };
 
-        if !model.is_empty() {
+        if let Some(model) = model {
             config = config.model(model);
         }
 
@@ -3980,6 +4026,88 @@ mod tests {
         assert_eq!(launch.args, vec!["--flag-a", "foo"]);
     }
 
+    /// Verifies host home-isolation preserves the real HOME and disables
+    /// fallback credential copying.
+    #[tokio::test]
+    async fn home_isolation_host_uses_real_home_without_copying_credentials() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--home-isolation",
+            "host",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await
+            .expect("host-home config builds");
+
+        assert_eq!(
+            config.home_dir,
+            dirs::home_dir().expect("tests need a real HOME")
+        );
+        assert!(
+            !config.copy_credentials,
+            "host-home mode must not copy credentials into the real HOME"
+        );
+    }
+
+    /// Verifies AH preserves native third-party agent model defaults unless the
+    /// user explicitly provides `--model` or an agent-specific model flag.
+    #[tokio::test]
+    async fn agent_start_does_not_invent_default_models() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        for (agent_arg, software) in [
+            ("codex", AgentSoftware::Codex),
+            ("claude", AgentSoftware::Claude),
+            ("copilot", AgentSoftware::Copilot),
+            ("gemini", AgentSoftware::Gemini),
+        ] {
+            let wrapper = Wrapper::parse_from([
+                "cmd",
+                "--agent",
+                agent_arg,
+                "--prompt",
+                "hello",
+                "--non-interactive",
+            ]);
+
+            let config = wrapper
+                .args
+                .build_agent_config(software, &ResolvedCredentials::EnvironmentFallback)
+                .await
+                .expect("config builds");
+
+            assert!(
+                config.model.is_none(),
+                "AH must not synthesize a default model for {agent_arg}"
+            );
+        }
+    }
+
     /// Verifies custom LLM API launches do not depend on ambient stored credentials.
     #[tokio::test]
     async fn custom_llm_api_uses_placeholder_credentials_without_copying() {
@@ -4248,6 +4376,7 @@ mod tests {
             llm_api_proxy_url: None,
             working_copy: WorkingCopyMode::Isolated,
             fs_snapshots: FsSnapshotsType::Auto,
+            home_isolation: HomeIsolationMode::Isolated,
             cwd: None,
             acp_agent_cmd: None,
             from_snapshot: None,
@@ -4348,6 +4477,7 @@ mod tests {
             llm_api_proxy_url: None,
             working_copy: WorkingCopyMode::Isolated,
             fs_snapshots: FsSnapshotsType::Auto,
+            home_isolation: HomeIsolationMode::Isolated,
             cwd: None,
             acp_agent_cmd: None,
             from_snapshot: None,
