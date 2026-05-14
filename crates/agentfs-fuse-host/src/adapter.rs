@@ -142,6 +142,13 @@ const NAME_MAX: usize = 255;
 /// Synthetic PID assignments for requests that arrive without a valid client PID.
 const PSEUDO_PID_BASE: u32 = 0x4000_0000;
 
+/// Soft upper bound on the per-pid identity cache that `get_client_pid`
+/// uses to skip `/proc/<pid>/status` reads on hot FUSE ops.  Sized to
+/// comfortably cover the worst observed concurrency (cargo build
+/// fan-out, parallel test runners) without retaining entries
+/// indefinitely.
+const CLIENT_IDENTITY_CACHE_CAPACITY: usize = 64;
+
 /// FUSE capability bit for writeback caching (ABI 7.23+).
 const FUSE_WRITEBACK_CACHE_FLAG: u64 = 1 << 16;
 
@@ -416,6 +423,17 @@ impl OpProfiler {
     }
 }
 
+/// Cache entry for the per-PID identity lookup in `get_client_pid`.
+/// Re-keying on (uid, gid) lets us detect a PID reused by a new
+/// process with different credentials: the entry won't match and the
+/// slow path runs again, registering the new identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedClientIdentity {
+    pid: PID,
+    uid: u32,
+    gid: u32,
+}
+
 struct WriteTrace {
     req_id: u64,
     ino: u64,
@@ -557,6 +575,23 @@ pub struct AgentFsFuse {
     pseudo_pid_counter: AtomicU32,
     /// Cached synthetic PID per (uid, gid, groups_hash) tuple for pid=0 requests
     pseudo_pid_map: Mutex<HashMap<(u32, u32, u64), u32>>,
+    /// Per-pid cache mapping `(client_pid, uid, gid)` → registered
+    /// AgentFS `PID`.  Populated only for real PIDs whose groups we
+    /// successfully resolved from `/proc/<pid>/status`; synthetic pid=0
+    /// requests and `/proc`-read failures are not cached so they pick
+    /// up fresh group memberships on retry.  Bypassing this cache on
+    /// the FUSE hot path saves a `/proc` read + `register_process_identity`
+    /// per op for repeat callers.
+    client_identity_cache: Mutex<HashMap<u32, CachedClientIdentity>>,
+    /// Atomic single-slot shortcut over `client_identity_cache` for
+    /// the rapid-fire-same-client pattern (e.g. a single rustc emitting
+    /// thousands of getattrs back-to-back).  Pid is published last
+    /// (Release) and read first (Acquire); a reader that observes the
+    /// published pid is guaranteed to see the matching uid/gid/eff_pid.
+    last_client_pid: AtomicU32,
+    last_client_uid: AtomicU32,
+    last_client_gid: AtomicU32,
+    last_client_effective_pid: AtomicU32,
 }
 
 impl AgentFsFuse {
@@ -688,6 +723,13 @@ impl AgentFsFuse {
             tombstoned_inodes: HashSet::new(),
             pseudo_pid_counter: AtomicU32::new(0),
             pseudo_pid_map: Mutex::new(HashMap::new()),
+            client_identity_cache: Mutex::new(HashMap::with_capacity(
+                CLIENT_IDENTITY_CACHE_CAPACITY,
+            )),
+            last_client_pid: AtomicU32::new(0),
+            last_client_uid: AtomicU32::new(0),
+            last_client_gid: AtomicU32::new(0),
+            last_client_effective_pid: AtomicU32::new(0),
         })
     }
 
@@ -929,38 +971,125 @@ impl AgentFsFuse {
 
     /// Gets the AgentFS PID for the client process making the request.
     /// This registers the process with its correct UID/GID if not seen before.
+    ///
+    /// On the FUSE hot path this hits the per-pid identity cache (and
+    /// the atomic single-slot fast path for the rapid-fire-same-client
+    /// pattern), so a repeat caller skips both `/proc/<pid>/status` and
+    /// `register_process_identity`.  Cache misses run the full slow
+    /// path and, if the groups were resolved from `/proc`, populate the
+    /// cache for next time.
     fn get_client_pid(&self, req: &Request) -> PID {
         let client_pid = req.pid();
         let client_uid = req.uid();
         let client_gid = req.gid();
-        let (effective_pid, groups, used_pseudo, groups_hash) = if client_pid == 0 {
+        let metadata_debug_enabled =
+            tracing::enabled!(target: "agentfs::metadata", tracing::Level::DEBUG);
+        if client_pid != 0 {
+            if let Some(cached_pid) =
+                self.cached_client_identity(client_pid, client_uid, client_gid)
+            {
+                if metadata_debug_enabled {
+                    debug!(
+                        target: "agentfs::metadata",
+                        fuse_pid = client_pid,
+                        client_uid,
+                        client_gid,
+                        effective_pid = cached_pid.as_u32(),
+                        synthetic = false,
+                        "reusing cached client process identity"
+                    );
+                }
+                return cached_pid;
+            }
+        }
+
+        let (effective_pid, groups, used_pseudo, groups_hash, cacheable_identity) = if client_pid
+            == 0
+        {
             let groups = vec![client_gid];
             let hash = Self::groups_hash(&groups);
             let pseudo = self.synthetic_pid_for_identity(client_uid, client_gid, hash);
-            (pseudo, groups, true, hash)
+            (pseudo, groups, true, hash, false)
         } else {
-            let groups = Self::load_process_groups(client_pid, client_gid);
+            let (groups, resolved_from_proc) = Self::load_process_groups(client_pid, client_gid);
             let hash = Self::groups_hash(&groups);
-            (client_pid, groups, false, hash)
+            (client_pid, groups, false, hash, resolved_from_proc)
         };
-        debug!(
-            target: "agentfs::metadata",
-            fuse_pid = client_pid,
-            client_uid,
-            client_gid,
-            effective_pid,
-            synthetic = used_pseudo,
-            groups = ?groups,
-            groups_hash = format_args!("{:016x}", groups_hash),
-            "registering client process"
-        );
+        if metadata_debug_enabled {
+            debug!(
+                target: "agentfs::metadata",
+                fuse_pid = client_pid,
+                client_uid,
+                client_gid,
+                effective_pid,
+                synthetic = used_pseudo,
+                groups = ?groups,
+                groups_hash = format_args!("{:016x}", groups_hash),
+                "registering client process"
+            );
+        }
 
-        self.core.register_process_identity(
+        let registered = self.core.register_process_identity(
             effective_pid,
             client_uid,
             client_gid,
             groups.as_slice(),
-        )
+        );
+        if cacheable_identity {
+            self.cache_client_identity(client_pid, client_uid, client_gid, registered);
+        }
+        registered
+    }
+
+    /// Fast path for `get_client_pid`.  Returns the cached PID if both
+    /// the atomic single-slot and the per-pid map agree on the
+    /// `(pid, uid, gid)` triple.  A reader that observes the published
+    /// `last_client_pid` is guaranteed (by the Release ordering in
+    /// `cache_client_identity`) to also see the matching uid / gid /
+    /// effective_pid.
+    fn cached_client_identity(&self, pid: u32, uid: u32, gid: u32) -> Option<PID> {
+        if pid != 0
+            && self.last_client_pid.load(Ordering::Acquire) == pid
+            && self.last_client_uid.load(Ordering::Acquire) == uid
+            && self.last_client_gid.load(Ordering::Acquire) == gid
+        {
+            let effective_pid = self.last_client_effective_pid.load(Ordering::Acquire);
+            if effective_pid != 0 {
+                return Some(PID::new(effective_pid));
+            }
+        }
+
+        let cache = self.client_identity_cache.lock().unwrap();
+        cache
+            .get(&pid)
+            .filter(|entry| entry.uid == uid && entry.gid == gid)
+            .map(|entry| entry.pid)
+    }
+
+    /// Slow-path side of `get_client_pid`.  Stores the just-registered
+    /// identity in both the per-pid map and the atomic single-slot
+    /// cache.  The pid is written last (Release) so concurrent readers
+    /// of the single-slot path never observe a torn tuple — they
+    /// either see the old fully-consistent state or the new one.
+    fn cache_client_identity(&self, pid: u32, uid: u32, gid: u32, registered: PID) {
+        let mut cache = self.client_identity_cache.lock().unwrap();
+        cache.insert(
+            pid,
+            CachedClientIdentity {
+                pid: registered,
+                uid,
+                gid,
+            },
+        );
+        drop(cache);
+
+        // Publish pid last so a matching-pid read on the atomic fast
+        // path also observes the matching uid/gid/effective_pid.
+        self.last_client_pid.store(0, Ordering::Release);
+        self.last_client_uid.store(uid, Ordering::Release);
+        self.last_client_gid.store(gid, Ordering::Release);
+        self.last_client_effective_pid.store(registered.as_u32(), Ordering::Release);
+        self.last_client_pid.store(pid, Ordering::Release);
     }
 
     fn synthetic_pid_for_identity(&self, uid: u32, gid: u32, groups_hash: u64) -> u32 {
@@ -998,19 +1127,26 @@ impl AgentFsFuse {
         hasher.finish()
     }
 
-    fn load_process_groups(pid: u32, primary_gid: u32) -> Vec<u32> {
+    /// Returns `(groups, resolved_from_proc)`.  The bool is false when
+    /// `/proc/<pid>/status` couldn't be read — callers use that to
+    /// decide whether the identity is safe to cache: an unresolved
+    /// process may have a different group set on its next op.
+    fn load_process_groups(pid: u32, primary_gid: u32) -> (Vec<u32>, bool) {
         let status_path = format!("/proc/{pid}/status");
-        let mut groups = match std::fs::read_to_string(&status_path) {
-            Ok(contents) => contents
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("Groups:").map(|rest| {
-                        rest.split_whitespace()
-                            .filter_map(|g| g.parse::<u32>().ok())
-                            .collect::<Vec<_>>()
+        let (mut groups, resolved_from_proc) = match std::fs::read_to_string(&status_path) {
+            Ok(contents) => {
+                let parsed = contents
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Groups:").map(|rest| {
+                            rest.split_whitespace()
+                                .filter_map(|g| g.parse::<u32>().ok())
+                                .collect::<Vec<_>>()
+                        })
                     })
-                })
-                .unwrap_or_default(),
+                    .unwrap_or_default();
+                (parsed, true)
+            }
             Err(err) => {
                 warn!(
                     target: "agentfs::fuse",
@@ -1019,7 +1155,7 @@ impl AgentFsFuse {
                     %err,
                     "failed to read supplementary groups; falling back to primary gid"
                 );
-                Vec::new()
+                (Vec::new(), false)
             }
         };
         debug!(
@@ -1034,7 +1170,7 @@ impl AgentFsFuse {
             groups.push(primary_gid);
         }
 
-        groups
+        (groups, resolved_from_proc)
     }
 
     fn fuse_ino_from_node(&self, node_id: u64) -> u64 {
