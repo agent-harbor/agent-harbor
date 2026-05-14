@@ -260,17 +260,6 @@ UNIT_TAG="$(date +%s)-$$"
 UNIT_NAME="ah-fs-snapshots-daemon-$REAL_UID-$UNIT_TAG.service"
 UNIT_TRACK_FILE="$SOCKET_PATH.unit"
 
-# Dev toggles read from sentinel files so they survive `sudo` env scrubbing
-# even when the caller doesn't have `Defaults env_keep` for these vars.
-# Touch the file to enable; rm to disable.  Used when debugging the
-# HostFs+passthrough EIO race without modifying the global default.
-if [ -e "/tmp/ah-fuse-enable-passthrough" ]; then
-  AGENTFS_FUSE_ENABLE_PASSTHROUGH=1
-  # Bump the daemon (and propagated fuse-host) log level to debug while
-  # the passthrough sentinel is present so per-handle passthrough
-  # decisions show up in `agentfs-fuse-host.log`.
-  : "${AH_DAEMON_LOG_LEVEL:=debug}"
-fi
 if command -v systemd-run >/dev/null 2>&1; then
   # Best-effort cleanup of the legacy fixed-name unit, in case an older
   # script version left it around.  Not required for correctness.
@@ -292,7 +281,6 @@ if command -v systemd-run >/dev/null 2>&1; then
     --setenv=AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
     --setenv=AH_DEV_MODE="${AH_DEV_MODE:-}" \
     --setenv=AGENTFS_HOSTFS_HANDLE_CACHE="${AGENTFS_HOSTFS_HANDLE_CACHE:-}" \
-    --setenv=AGENTFS_FUSE_ENABLE_PASSTHROUGH="${AGENTFS_FUSE_ENABLE_PASSTHROUGH:-}" \
     --setenv=AGENTFS_FUSE_PASSTHROUGH="${AGENTFS_FUSE_PASSTHROUGH:-}" \
     --setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$REAL_UID}" \
     "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \

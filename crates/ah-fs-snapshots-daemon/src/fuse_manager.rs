@@ -655,20 +655,11 @@ fn build_fs_config(
     // and `AGENTFS_FUSE_DIRECT_IO=0` (or `direct_io: false` in a JSON
     // config) opts out for read-mostly workloads.
     config.cache.direct_io = true;
-    // `enable_passthrough` follows the FsConfig default (currently `false`
-    // pending the cross-process EIO race investigation — see
-    // `default_enable_passthrough` in agentfs-core/config.rs).  All
-    // passthrough wiring is in place; flip the default back on once the
-    // residual race is fixed.  For controlled reproduction while we hunt
-    // that race, `AGENTFS_FUSE_ENABLE_PASSTHROUGH=1` on the daemon's
-    // environment opts the daemon-managed mount into passthrough without
-    // touching the global default that real workloads rely on.
-    if std::env::var("AGENTFS_FUSE_ENABLE_PASSTHROUGH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        config.cache.enable_passthrough = true;
-    }
+    // `enable_passthrough` follows the FsConfig default
+    // (`default_enable_passthrough = true` since the per-inode
+    // BackingId-sharing fix in commit `087411533` closed the
+    // cross-process EIO race).  Use `AGENTFS_FUSE_PASSTHROUGH=0` on
+    // the adapter's environment as a kill switch for ad-hoc opt-outs.
     config.backstore = backstore_from_request(&request.backstore, tmpfs_root)?;
     // Set default ownership to the requesting user so files are accessible
     config.security.default_uid = request.uid;

@@ -90,7 +90,7 @@ Cmnd_Alias AH_ITER_${WORKSPACE_ID_ALIAS} = $REPO_ROOT/scripts/start-ah-fs-snapsh
 # that the user's daemonctl resolves to.  Without this, the daemon
 # would bind at the un-suffixed system-wide path while the user's
 # tools query the worktree-suffixed one — a silent split-brain.
-Defaults!AH_ITER_${WORKSPACE_ID_ALIAS} env_keep += "AH_DEV_MODE AH_DAEMON_LOG_LEVEL AH_DAEMON_RUST_LOG AGENTFS_FUSE_ENABLE_PASSTHROUGH AGENTFS_FUSE_PASSTHROUGH AGENTFS_FUSE_BACKSTORE AGENTFS_FUSE_HOSTFS_ROOT"
+Defaults!AH_ITER_${WORKSPACE_ID_ALIAS} env_keep += "AH_DEV_MODE AH_DAEMON_LOG_LEVEL AH_DAEMON_RUST_LOG AGENTFS_FUSE_PASSTHROUGH AGENTFS_FUSE_BACKSTORE AGENTFS_FUSE_HOSTFS_ROOT"
 $USER_NAME ALL=(root) NOPASSWD: AH_ITER_${WORKSPACE_ID_ALIAS}
 EOF
 
