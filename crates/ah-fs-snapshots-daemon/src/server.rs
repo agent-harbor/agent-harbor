@@ -30,6 +30,17 @@ use ah_sandbox_macos::{SbplBuilder, apply_builder};
 #[cfg(target_os = "macos")]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 
+/// Credentials of the peer process connected over the Unix socket
+/// (from SO_PEERCRED).  Used by privileged operations like the btrfs
+/// clone to chown the result back to the requesting user instead of
+/// leaving root-owned files that the sandbox's user namespace would
+/// see as `nobody`.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerCred {
+    pub uid: u32,
+    pub gid: u32,
+}
+
 // SSZ encoding/decoding functions for daemon communication
 fn encode_ssz(data: &impl ssz::Encode) -> Vec<u8> {
     data.as_ssz_bytes()
@@ -310,9 +321,40 @@ async fn handle_client(
         "Handling new client connection"
     );
 
-    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, getsockopt, recvmsg, sockopt};
     use std::io::IoSliceMut;
     use std::os::unix::io::AsRawFd;
+
+    // Capture peer credentials before any reads. Used by privileged
+    // operations (e.g. btrfs clone) to chown the result back to the
+    // requesting user — without this, the daemon's systemd unit (which
+    // strips SUDO_USER) leaves clones owned by root, and the sandbox's
+    // user namespace sees them as `nobody` and blocks writes.
+    let peer_cred: Option<PeerCred> = match getsockopt(&socket, sockopt::PeerCredentials) {
+        Ok(cred) => {
+            debug!(
+                operation = "handle_client_peer_cred",
+                session_id = %session_id,
+                peer_uid = cred.uid(),
+                peer_gid = cred.gid(),
+                peer_pid = cred.pid(),
+                "Captured peer credentials from socket"
+            );
+            Some(PeerCred {
+                uid: cred.uid(),
+                gid: cred.gid(),
+            })
+        }
+        Err(e) => {
+            warn!(
+                operation = "handle_client_peer_cred_failed",
+                session_id = %session_id,
+                error = %e,
+                "Failed to read peer credentials; privileged ops will fall back to SUDO_USER env"
+            );
+            None
+        }
+    };
 
     let mut raw_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
     let mut initial_bytes: Vec<u8> = Vec::new();
@@ -401,7 +443,13 @@ async fn handle_client(
     // Process the request
     debug!(operation = "handle_client_process_request", session_id = %session_id, "Processing request through daemon state");
     let response = state
-        .process_request(request, session_id.clone(), raw_fds, active_sessions)
+        .process_request(
+            request,
+            session_id.clone(),
+            raw_fds,
+            active_sessions,
+            peer_cred,
+        )
         .await;
     debug!(operation = "handle_client_request_processed", session_id = %session_id, "Request processed successfully");
 
@@ -581,6 +629,7 @@ impl DaemonState {
         session_id: String,
         fds: Vec<std::os::unix::io::RawFd>,
         active_sessions: ActiveSessions,
+        peer_cred: Option<PeerCred>,
     ) -> Response {
         info!(operation = "process_request", request = ?request, "Processing request");
 
@@ -646,7 +695,7 @@ impl DaemonState {
                 if let Err(msg) = self.validate_btrfs_path(&destination_str) {
                     return Response::error(msg);
                 }
-                handle_btrfs_clone(source_str, destination_str).await
+                handle_btrfs_clone(source_str, destination_str, peer_cred).await
             }
             Request::SnapshotBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
@@ -657,7 +706,7 @@ impl DaemonState {
                 if let Err(msg) = self.validate_btrfs_path(&destination_str) {
                     return Response::error(msg);
                 }
-                handle_btrfs_snapshot(source_str, destination_str).await
+                handle_btrfs_snapshot(source_str, destination_str, peer_cred).await
             }
             Request::DeleteBtrfs(target) => {
                 let target_str = String::from_utf8_lossy(&target).to_string();

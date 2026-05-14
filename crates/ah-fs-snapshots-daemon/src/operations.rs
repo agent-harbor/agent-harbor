@@ -5,6 +5,7 @@
 
 use crate::fuse_manager::AgentfsFuseManager;
 use crate::interpose_manager::AgentfsInterposeManager;
+use crate::server::PeerCred;
 use crate::types::{
     AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Response,
 };
@@ -379,7 +380,11 @@ pub async fn handle_zfs_unmount(dataset: String) -> Response {
     }
 }
 
-pub async fn handle_btrfs_clone(source: String, destination: String) -> Response {
+pub async fn handle_btrfs_clone(
+    source: String,
+    destination: String,
+    peer_cred: Option<PeerCred>,
+) -> Response {
     debug!(operation = "btrfs_clone", source = %source, destination = %destination, "Creating Btrfs subvolume snapshot");
 
     // Validate that the source subvolume exists
@@ -395,8 +400,25 @@ pub async fn handle_btrfs_clone(source: String, destination: String) -> Response
     // Execute btrfs subvolume snapshot with elevated privileges
     match run_privileged_command("btrfs", &["subvolume", "snapshot", &source, &destination]).await {
         Ok(_) => {
-            // Set ownership to the user who started the daemon
-            if let Some(user) = get_sudo_user() {
+            // Set ownership to the requesting peer. `btrfs subvolume snapshot`
+            // run by root produces a clone with the top-level directory owned
+            // by root, which the sandbox's user namespace (where only the
+            // peer's uid is mapped) sees as `nobody` and rejects writes to.
+            // Prefer the peer's SO_PEERCRED uid; fall back to SUDO_USER for
+            // legacy stdin-mode invocations that don't have a peer socket.
+            if let Some(cred) = peer_cred {
+                let owner = format!("{}:{}", cred.uid, cred.gid);
+                if let Err(e) = run_privileged_command("chown", &["-R", &owner, &destination]).await
+                {
+                    warn!(
+                        operation = "btrfs_clone_chown",
+                        destination = %destination,
+                        owner = %owner,
+                        error = %e,
+                        "Failed to chown btrfs clone to peer; sandbox writes will likely fail"
+                    );
+                }
+            } else if let Some(user) = get_sudo_user() {
                 let _ = run_privileged_command("chown", &["-R", &user, &destination]).await;
             }
             Response::success_with_path(destination)
@@ -411,9 +433,13 @@ pub async fn handle_btrfs_clone(source: String, destination: String) -> Response
     }
 }
 
-pub async fn handle_btrfs_snapshot(source: String, destination: String) -> Response {
+pub async fn handle_btrfs_snapshot(
+    source: String,
+    destination: String,
+    peer_cred: Option<PeerCred>,
+) -> Response {
     // For Btrfs, clone and snapshot are the same operation (subvolume snapshot)
-    handle_btrfs_clone(source, destination).await
+    handle_btrfs_clone(source, destination, peer_cred).await
 }
 
 pub async fn handle_btrfs_delete(target: String) -> Response {

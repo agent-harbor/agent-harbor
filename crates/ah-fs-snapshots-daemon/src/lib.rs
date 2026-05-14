@@ -96,6 +96,7 @@ mod tests {
             "test-session".to_string(),
             Vec::new(),
             active_sessions,
+            None,
         ));
         match response {
             Response::Success(_) => {} // Expected

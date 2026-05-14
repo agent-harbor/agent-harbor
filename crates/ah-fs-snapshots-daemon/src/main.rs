@@ -498,6 +498,7 @@ async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
                 "stdin-session".to_string(),
                 Vec::new(),
                 active_sessions.clone(),
+                None,
             )
             .await;
         debug!(operation = "stdin_request_processed", request_count = %request_count, "Request processed by daemon state");
