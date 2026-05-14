@@ -5564,6 +5564,16 @@ computer-use-linux-substrate:
 test-unified-e2e *args:
     AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e {{args}}
 
+# Make sure the persistent AgentFS-FUSE test mount the bench harness
+# expects (`~/.cache/agent-harbor/fuse_mount`) is mounted via the daemon.
+# The bench's `_find_fuse_mount` falls back to that path when the daemon's
+# default mount point doesn't have a `.agentfs/control` shim, so without
+# this step the `ah-agentfs-fuse` config can't probe the FUSE host and
+# fails with EACCES on the workspace's chdir.  Idempotent: a no-op if
+# the mount is already healthy at that path.
+bench-ah-mount-fuse:
+    bash scripts/bench-mount-fuse.sh
+
 # Run CI-tier benchmarks (~2 min): lua, synthetic-read, synthetic-write
 bench-ah-ci *args:
     python3 bench/ah_bench.py --tier ci --mode sandbox {{args}}
