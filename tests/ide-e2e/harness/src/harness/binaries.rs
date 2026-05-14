@@ -1,0 +1,176 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use tracing::info;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkspaceBinary {
+    package: &'static str,
+    bin: &'static str,
+    env_var: &'static str,
+}
+
+fn workspace_binary(name: &str) -> Option<WorkspaceBinary> {
+    match name {
+        "ah" => Some(WorkspaceBinary {
+            package: "ah-cli",
+            bin: "ah",
+            env_var: "AH_BIN",
+        }),
+        "llm-api-proxy" => Some(WorkspaceBinary {
+            package: "llm-api-proxy",
+            bin: "llm-api-proxy",
+            env_var: "LLM_API_PROXY_BIN",
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn workspace_root() -> Result<PathBuf> {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .find(|path| path.join("Justfile").exists())
+        .map(Path::to_path_buf)
+        .context("ide-e2e harness must live under the workspace root")
+}
+
+fn target_dir() -> Result<PathBuf> {
+    Ok(std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root().map(|root| root.join(&path)).unwrap_or_else(|_| path)
+            }
+        })
+        .unwrap_or_else(|| {
+            workspace_root()
+                .map(|root| root.join("target"))
+                .unwrap_or_else(|_| PathBuf::from("target"))
+        }))
+}
+
+fn executable_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn cargo_bin_env_name(binary: &str) -> String {
+    format!("CARGO_BIN_EXE_{binary}")
+}
+
+fn target_binary_path(binary: &str) -> Result<PathBuf> {
+    Ok(target_dir()?.join("debug").join(executable_name(binary)))
+}
+
+fn release_binary_path(binary: &str) -> Result<PathBuf> {
+    Ok(target_dir()?.join("release").join(executable_name(binary)))
+}
+
+fn find_built_binary(binary: &str) -> Result<Option<PathBuf>> {
+    let candidates = [target_binary_path(binary)?, release_binary_path(binary)?];
+    Ok(candidates.into_iter().find(|path| is_executable_file(path)))
+}
+
+pub(crate) fn resolve_or_build_workspace_binary(name: &str) -> Result<PathBuf> {
+    let spec = workspace_binary(name)
+        .with_context(|| format!("no workspace binary specification for `{name}`"))?;
+
+    if let Some(path) = std::env::var_os(spec.env_var) {
+        let path = PathBuf::from(path);
+        if is_executable_file(&path) {
+            return Ok(path);
+        }
+        bail!(
+            "{} points to a missing or non-executable path: {}",
+            spec.env_var,
+            path.display()
+        );
+    }
+
+    let cargo_env = cargo_bin_env_name(spec.bin);
+    if let Some(path) = std::env::var_os(&cargo_env) {
+        let path = PathBuf::from(path);
+        if is_executable_file(&path) {
+            return Ok(path);
+        }
+        bail!(
+            "{cargo_env} points to a missing or non-executable path: {}",
+            path.display()
+        );
+    }
+
+    if let Some(path) = find_built_binary(spec.bin)? {
+        return Ok(path);
+    }
+
+    build_workspace_binary(spec)?;
+
+    let path = target_binary_path(spec.bin)?;
+    if !is_executable_file(&path) {
+        bail!(
+            "cargo build completed but required binary `{}` was not found at {}",
+            spec.bin,
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+fn build_workspace_binary(spec: WorkspaceBinary) -> Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let args = ["build", "-p", spec.package, "--bin", spec.bin];
+
+    info!(
+        binary = spec.bin,
+        command = %format!("{} {}", PathBuf::from(&cargo).display(), args.join(" ")),
+        "building required workspace binary"
+    );
+
+    let output = Command::new(&cargo)
+        .args(args)
+        .current_dir(workspace_root()?)
+        .output()
+        .with_context(|| format!("run cargo build for required binary `{}`", spec.bin))?;
+
+    if !output.status.success() {
+        bail!(
+            "failed to build required binary `{}` with `cargo {}` (status: {})\nstdout:\n{}\nstderr:\n{}",
+            spec.bin,
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}

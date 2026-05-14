@@ -222,7 +222,7 @@
 
 ** M1: Shared test crate =tests/ide-e2e/harness/= scaffold
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on:
    :END:
 
@@ -239,32 +239,35 @@
       and teardown with no real editor attached.
 
 *** Deliverables
-    - [ ] =tests/ide-e2e/harness/Cargo.toml=
-    - [ ] =src/host/editor_host.rs= — =EditorHost= trait with =keys=, =execute=,
+    - [X] =tests/ide-e2e/harness/Cargo.toml=
+    - [X] =src/host/editor_host.rs= — =EditorHost= trait with =keys=, =execute=,
       =eval<T>=, =screen=, =normalized_screen=.
-    - [ ] =src/harness/scenario_harness.rs= — spawns =ah webui=, =LlmMockServer=,
+    - [X] =src/harness/scenario_harness.rs= — spawns =ah webui=, =LlmMockServer=,
       optional fleet executors; reads scenario YAML; posts kick-off prompt;
       tears everything down on drop.
-    - [ ] =src/page_objects/mod.rs= — empty module stubs for =SidePanel=,
+    - [X] =src/page_objects/mod.rs= — empty module stubs for =SidePanel=,
       =HeaderRow=, =ActiveTasksSection=, =FocusedTaskHeader=, =ActivityTimeline=,
       =ActivityCard=, =TaskEntryView=, =ReplyOverlay=, =Notifications=.
-    - [ ] =src/lib.rs= re-exports plus a =#[scenario_test]= attribute macro
+    - [X] =src/lib.rs= re-exports plus a =#[scenario_test]= attribute macro
       that wraps =#[tokio::test]= with harness lifecycle.
-    - [ ] Add to workspace =Cargo.toml=.
+    - [X] Add to workspace =Cargo.toml=.
 
 *** Verification
     - test_name: test_scenario_harness_lifecycle
       description: Spawn ScenarioHarness with an empty scenario YAML; verify daemon is reachable on the announced port and LlmMockServer responds to /health
-      status: pending
+      status: passed 2026-05-14
     - test_name: test_editor_host_trait_compiles
       description: A no-op MockEditorHost implementation compiles and exposes the full trait surface
-      status: pending
+      status: passed 2026-05-14
     - test_name: test_editor_e2e_evidence_bundle_contract
       description: A deliberately failing editor scenario writes one evidence directory containing daemon logs, editor logs, scenario YAML, request ids, screen/DOM snapshot, and workspace hashes while console output remains compact
-      status: pending
+      status: passed 2026-05-14
     - test_name: test_scenario_harness_uses_real_daemon_not_mock_rest
       description: Harness exposes only a real daemon base URL to editor hosts; tests cannot satisfy REST/SSE assertions by injecting a fake per-test REST surface
-      status: pending
+      status: passed 2026-05-14
+    - test_name: test_scenario_test_attribute_macro_wraps_tokio_test
+      description: =#[scenario_test]= expands to a Tokio test and provides a live real-daemon ScenarioHarness
+      status: passed 2026-05-14
 
 ** M2: Initial scenario YAML library — kick-off scenarios
    :PROPERTIES:

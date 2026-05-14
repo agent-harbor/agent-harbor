@@ -1,0 +1,32 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ide-e2e-harness"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+ah-scenario-format = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+ide-e2e-harness-macros = { path = "../harness-macros" }
+libc = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tui-testing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+which = { workspace = true }
+
+[dev-dependencies]
+serial_test = { workspace = true }

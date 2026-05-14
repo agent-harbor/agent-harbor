@@ -1,0 +1,16 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: m1_macro_empty
+tags: [ide-e2e, m1]
+acp:
+  capabilities:
+    loadSession: false
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+    mcpCapabilities:
+      http: false
+      sse: false
+timeline: []

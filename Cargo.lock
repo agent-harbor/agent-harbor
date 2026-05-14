@@ -6967,6 +6967,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 
 [[package]]
+name = "ide-e2e-harness"
+version = "0.1.0"
+dependencies = [
+ "ah-scenario-format",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "ide-e2e-harness-macros",
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "serial_test",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tui-testing",
+ "url",
+ "uuid",
+ "which 7.0.3",
+]
+
+[[package]]
+name = "ide-e2e-harness-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

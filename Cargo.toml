@@ -174,6 +174,8 @@ members = [
   "tests/fleet-connectivity-harness-local",
   "tests/fleet-connectivity-harness-local",
   "tests/fs-snapshots-test-harness",
+  "tests/ide-e2e/harness",
+  "tests/ide-e2e/harness-macros",
   "tests/network-enforcement",
   "tests/overlay-enforcement",
   # Integration tests
