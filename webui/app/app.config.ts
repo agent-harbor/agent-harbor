@@ -11,6 +11,7 @@ import solidSvg from 'vite-plugin-solid-svg';
 import { checker } from 'vite-plugin-checker';
 
 const configDir = dirname(fileURLToPath(import.meta.url));
+const sharedSourceRoot = resolve(configDir, '../shared/src');
 
 // Suppress specific SolidJS Start warnings in quiet mode
 if (process.env['QUIET_MODE'] === 'true') {
@@ -70,11 +71,25 @@ export default defineConfig({
       'import.meta.env.VITE_AH_PLATFORM': JSON.stringify(process.env['AH_PLATFORM'] || 'false'),
     },
     resolve: {
-      alias: {
-        '@agent-harbor/platform': resolve(configDir, '../../platform'),
-        '@agent-harbor/rest-client': resolve(configDir, '../../js-libs/rest-client/src/index.ts'),
-        '@agent-harbor/sse-client': resolve(configDir, '../../js-libs/sse-client/src/index.ts'),
-      },
+      alias: [
+        { find: '@agent-harbor/platform', replacement: resolve(configDir, '../../platform') },
+        {
+          find: '@agent-harbor/rest-client',
+          replacement: resolve(configDir, '../../js-libs/rest-client/src/index.ts'),
+        },
+        {
+          find: '@agent-harbor/sse-client',
+          replacement: resolve(configDir, '../../js-libs/sse-client/src/index.ts'),
+        },
+        {
+          find: /^@agent-harbor\/webui-shared$/,
+          replacement: resolve(sharedSourceRoot, 'index.ts'),
+        },
+        {
+          find: /^@agent-harbor\/webui-shared\/(.*)$/,
+          replacement: `${sharedSourceRoot}/$1`,
+        },
+      ],
     },
     plugins: [
       tailwindcss(),

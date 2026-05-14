@@ -1,14 +1,6 @@
 /**
- * Copyright 2025 Schelling Point Labs Inc
+ * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-export {
-  FileIcon,
-  getFileType,
-  getFileTypeColor,
-  type FileIconProps,
-  type FileType,
-  type FileIconSize,
-} from './FileIcon';
-export { default } from './FileIcon';
+export * from '@agent-harbor/webui-shared/components/common/FileIcon/index';

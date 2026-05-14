@@ -1,0 +1,219 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Milestone Progress ViewModel
+ *
+ * Pure presentation ViewModel for milestone progress display. Encapsulates all
+ * formatting logic: progress percentages, status icons, milestone labels,
+ * deliverable counts, and verification summaries.
+ *
+ * **Architecture Pattern**: This is a pure ViewModel with no SolidJS or
+ * framework dependencies. All calculations are synchronous and derive state
+ * from a MilestoneProgressResponse. Can be tested entirely without a browser
+ * or DOM.
+ */
+
+import type { MilestoneProgressResponse, MilestoneFileProgress, MilestoneDetail } from '../api.js';
+
+// =============================================================================
+// Pure helper functions
+// =============================================================================
+
+/**
+ * Returns a text-based status icon for a milestone status.
+ *
+ * @param status - Milestone status string
+ * @returns A single-character text icon
+ */
+export const getStatusIcon = (status: string): string => {
+  switch (status) {
+    case 'completed':
+      return '\u2713'; // ✓
+    case 'in_progress':
+      return '\u2192'; // →
+    case 'planned':
+      return '\u25CB'; // ○
+    case 'blocked':
+      return '\u2715'; // ✕
+    default:
+      return '\u25CB'; // ○
+  }
+};
+
+/**
+ * Returns a Tailwind border color class for a milestone status.
+ *
+ * @param status - Milestone status string
+ * @returns Tailwind CSS border color class
+ */
+export const getStatusColor = (status: string): string => {
+  switch (status) {
+    case 'completed':
+      return 'border-green-500';
+    case 'in_progress':
+      return 'border-cyan-400';
+    case 'planned':
+      return 'border-gray-600';
+    case 'blocked':
+      return 'border-red-500';
+    default:
+      return 'border-gray-600';
+  }
+};
+
+/**
+ * Formats deliverable counts into a compact display string.
+ *
+ * @param done - Number of completed deliverables
+ * @param total - Total number of deliverables
+ * @returns Formatted string like "3/7 deliverables"
+ */
+export const formatDeliverableCounts = (done: number, total: number): string => {
+  return `${done}/${total} deliverables`;
+};
+
+/**
+ * Formats verification counts into a compact display string.
+ *
+ * @param passing - Number of passing tests
+ * @param failing - Number of failing tests
+ * @param pending - Number of pending tests
+ * @returns Formatted string like "2 passing, 1 failing, 3 pending"
+ */
+export const formatVerificationCounts = (
+  passing: number,
+  failing: number,
+  pending: number,
+): string => {
+  const parts: string[] = [];
+  if (passing > 0) parts.push(`${passing} passing`);
+  if (failing > 0) parts.push(`${failing} failing`);
+  if (pending > 0) parts.push(`${pending} pending`);
+  if (parts.length === 0) return 'no tests';
+  return parts.join(', ');
+};
+
+// =============================================================================
+// Milestone Item Interface (output from VM)
+// =============================================================================
+
+/**
+ * Formatted milestone data for rendering in the detail view.
+ */
+export interface MilestoneItem {
+  /** Milestone ID (e.g. "M1") */
+  id: string;
+  /** Milestone title */
+  title: string;
+  /** Raw status string */
+  status: string;
+  /** Text status icon */
+  statusIcon: string;
+  /** Tailwind border color class */
+  statusColor: string;
+  /** Formatted deliverable count string */
+  deliverableText: string;
+  /** Formatted verification count string */
+  verificationText: string;
+  /** Number of completed deliverables */
+  deliverablesDone: number;
+  /** Total number of deliverables */
+  deliverablesTotal: number;
+}
+
+// =============================================================================
+// ViewModel Class
+// =============================================================================
+
+/**
+ * ViewModel for milestone progress display.
+ *
+ * Takes a MilestoneProgressResponse (or null) and exposes computed getters
+ * for progress bars, labels, and formatted milestone items.
+ *
+ * This class is framework-agnostic and can be tested as a plain TypeScript
+ * class without any DOM, SolidJS, or browser APIs.
+ */
+export class MilestoneProgressVM {
+  private data: MilestoneProgressResponse | null;
+
+  constructor(data: MilestoneProgressResponse | null) {
+    this.data = data;
+  }
+
+  /** The primary milestone file (first in the list), or null. */
+  private get primaryFile(): MilestoneFileProgress | null {
+    if (!this.data || this.data.files.length === 0) return null;
+    return this.data.files[0] ?? null;
+  }
+
+  /** Overall progress percentage (0-100). */
+  get progressPercent(): number {
+    const file = this.primaryFile;
+    if (!file) return 0;
+    return file.summary.progressPercent;
+  }
+
+  /**
+   * Progress text like "2/5 milestones".
+   */
+  get progressText(): string {
+    const file = this.primaryFile;
+    if (!file) return '0/0 milestones';
+    return `${file.summary.completedMilestones}/${file.summary.totalMilestones} milestones`;
+  }
+
+  /**
+   * Current milestone label like "M1: Core Implementation (3/7 deliverables)".
+   * Returns null if no current milestone is set.
+   */
+  get currentMilestoneLabel(): string | null {
+    const file = this.primaryFile;
+    if (!file || !file.currentMilestone) return null;
+
+    const currentMs = file.milestones.find(m => m.id === file.currentMilestone);
+    if (!currentMs) {
+      // Fallback: just show the ID and summary title
+      return file.summary.currentMilestoneTitle
+        ? `${file.currentMilestone}: ${file.summary.currentMilestoneTitle}`
+        : file.currentMilestone;
+    }
+
+    return `${currentMs.id}: ${currentMs.title} (${formatDeliverableCounts(currentMs.deliverables.done, currentMs.deliverables.total)})`;
+  }
+
+  /**
+   * Array of formatted milestone items for the detail view.
+   */
+  get milestoneItems(): MilestoneItem[] {
+    const file = this.primaryFile;
+    if (!file) return [];
+
+    return file.milestones.map((m: MilestoneDetail) => ({
+      id: m.id,
+      title: m.title,
+      status: m.status,
+      statusIcon: getStatusIcon(m.status),
+      statusColor: getStatusColor(m.status),
+      deliverableText: formatDeliverableCounts(m.deliverables.done, m.deliverables.total),
+      verificationText: formatVerificationCounts(
+        m.verifications.passing,
+        m.verifications.failing,
+        m.verifications.pending,
+      ),
+      deliverablesDone: m.deliverables.done,
+      deliverablesTotal: m.deliverables.total,
+    }));
+  }
+
+  /** Whether there is any data to display. */
+  get hasData(): boolean {
+    return this.primaryFile !== null;
+  }
+
+  /** All milestone files (for multi-file scenarios). */
+  get files(): MilestoneFileProgress[] {
+    return this.data?.files ?? [];
+  }
+}

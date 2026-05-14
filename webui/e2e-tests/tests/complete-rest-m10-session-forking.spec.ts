@@ -37,6 +37,25 @@ type SessionBranchResponse = {
   headSnapshot: { kind: 'snapshot'; id: string; contentId: string };
 };
 
+type TaskSessionListItem = {
+  id: string;
+  role: string;
+  status: string;
+  started_at: string;
+  ended_at: string;
+  parentSessionIds?: string[];
+  forkedFrom?: {
+    parentSessionId: string;
+    momentId?: string;
+    snapshot: SessionBranchResponse['baseSnapshot'];
+    branchId: string;
+  };
+  agentfsBranchId?: string;
+  baseSnapshot?: SessionBranchResponse['baseSnapshot'];
+  headSnapshot?: SessionBranchResponse['headSnapshot'];
+  workspace: { snapshotProvider: 'agentfs'; mountPath: string };
+};
+
 async function postApi<T>(path: string, body: unknown): Promise<T> {
   const response = await fetch(`http://localhost:3001/api/v1${path}`, {
     method: 'POST',
@@ -232,7 +251,7 @@ test.describe('Complete REST M10 Session Forking', () => {
 
     let branchRequest: SessionBranchRequest | undefined;
     let branchResponse: SessionBranchResponse | undefined;
-    const sessions = [
+    const sessions: TaskSessionListItem[] = [
       {
         id: parentSessionId,
         role: 'implementation',
@@ -278,7 +297,7 @@ test.describe('Complete REST M10 Session Forking', () => {
       });
     });
 
-    await page.route(`**/api/v1/sessions/${parentSessionId}/branch`, async route => {
+    await page.route(`**/api/v1/sessions/${parentSessionId}/session-branch`, async route => {
       const request = route.request();
       branchRequest = JSON.parse(request.postData() ?? '{}') as SessionBranchRequest;
       const url = new URL(request.url());
@@ -404,7 +423,7 @@ test.describe('Complete REST M10 Session Forking', () => {
       await expect(page.getByTestId('instructions-card')).toHaveAttribute('data-fork-mode', 'true');
 
       const branchPosted = page.waitForResponse(response =>
-        response.url().includes(`/api/v1/sessions/${parentSessionId}/branch`),
+        response.url().includes(`/api/v1/sessions/${parentSessionId}/session-branch`),
       );
       await page.getByTestId('instructions-input').fill('try alternate ending');
       await page.getByTestId('submit-button').click();

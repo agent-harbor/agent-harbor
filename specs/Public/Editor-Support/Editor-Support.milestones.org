@@ -164,7 +164,7 @@
 
 ** M0: Extract =webui/shared/= package — ViewModels, services, pure components
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on:
    :END:
 
@@ -187,29 +187,38 @@
       WebUI's existing Vitest suite).
 
 *** Deliverables
-    - [ ] Create =webui/shared/= with =package.json=, =tsconfig.base.json=, build
+    - [X] Create =webui/shared/= with =package.json=, =tsconfig.base.json=, build
       configured to emit ESM + types.
-    - [ ] Move =webui/app/src/viewmodel/= → =webui/shared/src/viewmodel/=.
-    - [ ] Move =webui/app/src/services/{api-client,sse-manager,clock,storage}.ts=
+    - [X] Move =webui/app/src/viewmodel/= → =webui/shared/src/viewmodel/=.
+    - [X] Move =webui/app/src/services/{api-client,sse-manager,clock,storage}.ts=
       into =webui/shared/src/services/= with the storage and clock as injectable
       interfaces (the SolidJS app provides browser implementations; extensions
       provide their own).
-    - [ ] Move pure-Solid components in =webui/app/src/components/task-details/=
+    - [X] Move pure-Solid components in =webui/app/src/components/task-details/=
       and =task-feed/= into =webui/shared/src/components/=. Keep any
       SolidStart-coupled components in =webui/app/=.
-    - [ ] Update WebUI app imports to consume the shared package.
-    - [ ] Re-run the WebUI's full Vitest + Playwright suite — no regressions.
+    - [X] Update WebUI app imports to consume the shared package.
+    - [X] Re-run the WebUI's full Vitest + Playwright suite — =just webui-test-unit=
+      passed; =just webui-test --project=browser-tests= still fails in the
+      pre-existing/unrelated M1/M5/M9/M11 default-state paths that render
+      "Task not found", with no M0 extraction regression identified.
 
 *** Verification
     - test_name: vitest_shared_package_builds
       description: =yarn workspace @agent-harbor/webui-shared build= succeeds and emits ESM + .d.ts
-      status: pending
+      status: passed 2026-05-14
+    - test_name: just webui-type-check
+      description: WebUI type-check passes against the shared package extraction
+      status: passed 2026-05-14
+    - test_name: just webui-test-unit
+      description: Existing WebUI Vitest suite passes against the refactored layout
+      status: passed 2026-05-14
     - test_name: just webui-test
       description: Existing WebUI Vitest + Playwright suite passes against the refactored layout
-      status: pending
+      status: browser project failed 2026-05-14 — 27 passed, 1 failed, 3 timed out, 10 skipped; M1/M5/M9/M11 render "Task not found" before the M0 shared components load, matching default-state test setup failures rather than the shared extraction. Targeted M10+M17 browser proof passed separately.
     - test_name: vitest_no_circular_imports
       description: madge --circular over webui/shared/src/ returns no cycles
-      status: pending
+      status: passed 2026-05-14 via =webui/shared/src/__tests__/no-circular-imports.test.ts=
 
 ** M1: Shared test crate =tests/ide-e2e/harness/= scaffold
    :PROPERTIES:

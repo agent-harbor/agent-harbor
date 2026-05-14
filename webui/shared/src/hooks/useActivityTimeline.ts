@@ -1,0 +1,654 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * SSE-to-ViewModel Adapter Hook: useActivityTimeline
+ *
+ * This hook bridges SSE events to the ActivityTimelineVM, providing reactive
+ * state management for the agent activity timeline component.
+ *
+ * **Architecture Pattern**: The hook subscribes to SSE events for a session,
+ * converts them to the format expected by ActivityTimelineVM, and maintains
+ * reactive SolidJS signals for the View layer to consume.
+ *
+ * **Key Responsibilities**:
+ * - Subscribe to SSE events for a session
+ * - Convert SSE events (ThinkingEvent, ToolExecutionEvent, FileEditEvent, etc.)
+ *   to ActivityCard format
+ * - Manage ActivityTimelineVM lifecycle
+ * - Handle connection errors and reconnection
+ * - Provide loading and error states
+ *
+ * **Usage**:
+ * ```typescript
+ * const { timeline, isLoading, error, connectionState } = useActivityTimeline(sessionId);
+ *
+ * // Access timeline state
+ * const cards = timeline().cards;
+ * const isAutoFollowing = timeline().isAutoFollowing;
+ * ```
+ */
+
+import { createSignal, createEffect, onCleanup, createMemo, type Accessor } from 'solid-js';
+import type { SessionEventSubscriber } from '../lib/sse-manager.js';
+import {
+  type SessionEvent,
+  type ThinkingEvent,
+  type ToolExecutionEvent,
+  type FileEditEvent,
+  type SessionFileReadEvent,
+  type SessionUserInputEvent,
+  type SessionTurnCompleteEvent,
+  type LlmRequestEvent,
+  isThinkingEvent,
+  isToolExecutionEvent,
+  isFileEditEvent,
+  isFileReadEvent,
+  isUserInputEvent,
+  isTurnCompleteEvent,
+  isStatusEvent,
+  isLlmRequestEvent,
+  isSubAgentEvent,
+} from '../api.js';
+import { ActivityTimelineVM, type ActivityCard } from '../viewmodel/activity-timeline-vm.js';
+import { SubAgentCardVM } from '../viewmodel/sub-agent-card-vm.js';
+
+// =============================================================================
+// Types
+// =============================================================================
+
+/**
+ * Connection state for SSE subscription.
+ *
+ * - 'disconnected': Not connected to SSE
+ * - 'connecting': Attempting to connect
+ * - 'connected': Actively receiving events
+ * - 'reconnecting': Lost connection, attempting to reconnect
+ * - 'error': Connection failed with error
+ */
+export type SSEConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'error';
+
+/**
+ * Return type for the useActivityTimeline hook.
+ */
+export interface UseActivityTimelineResult {
+  /** Accessor to the ActivityTimelineVM instance */
+  timeline: Accessor<ActivityTimelineVM>;
+
+  /** Whether the hook is in initial loading state */
+  isLoading: Accessor<boolean>;
+
+  /** Current connection error (null if no error) */
+  error: Accessor<Error | null>;
+
+  /** Current SSE connection state */
+  connectionState: Accessor<SSEConnectionState>;
+
+  /** Trigger for reactive updates (incremented on each event) */
+  updateTrigger: Accessor<number>;
+
+  /** Manually trigger reconnection */
+  reconnect: () => void;
+}
+
+/**
+ * Options for the useActivityTimeline hook.
+ */
+export interface UseActivityTimelineOptions {
+  /** Initial events to populate the timeline (e.g., from SSR pre-population) */
+  initialEvents?: SessionEvent[];
+
+  /** Whether to auto-subscribe on mount (default: true) */
+  autoSubscribe?: boolean;
+
+  /** Callback when connection state changes */
+  onConnectionStateChange?: (state: SSEConnectionState) => void;
+
+  /** Callback when an error occurs */
+  onError?: (error: Error) => void;
+
+  /** Host-provided SSE subscription bridge. */
+  subscribeToSessionEvents?: SessionEventSubscriber;
+}
+
+// =============================================================================
+// Event Conversion Utilities
+// =============================================================================
+
+/**
+ * Generates a unique ID for an activity card based on event data.
+ *
+ * Uses timestamp, event type, and a deterministic event hash.
+ */
+function hashString(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function generateCardId(event: SessionEvent): string {
+  const ts = 'ts' in event ? event.ts : new Date().toISOString();
+  return `card-${event.type}-${ts}-${hashString(JSON.stringify(event))}`;
+}
+
+/**
+ * Converts a ThinkingEvent to ActivityCard content.
+ */
+function convertThinkingEvent(event: ThinkingEvent): ActivityCard {
+  return {
+    id: generateCardId(event),
+    type: 'thought',
+    timestamp: new Date(event.ts),
+    content: { text: event.thought },
+  };
+}
+
+/**
+ * Converts a ToolExecutionEvent to ActivityCard content.
+ *
+ * Handles tool execution with optional output metrics and pipeline stages.
+ */
+function convertToolExecutionEvent(event: ToolExecutionEvent): ActivityCard {
+  // Build command description from tool name and args
+  const command = buildCommandDescription(event);
+
+  return {
+    id: generateCardId(event),
+    type: 'ran',
+    timestamp: new Date(event.ts),
+    content: {
+      command,
+      output: event.tool_output ?? event.last_line ?? '',
+      exitCode: event.exit_code ?? 0,
+      duration: 0, // Duration not provided in SSE events; could be calculated from timestamps
+      // Extended properties from M0.3 event types
+      pipelineStages: event.pipeline_stages,
+      outputMetrics: event.output_metrics,
+    },
+  };
+}
+
+/**
+ * Builds a human-readable command description from tool execution event.
+ */
+function buildCommandDescription(event: ToolExecutionEvent): string {
+  const toolName = event.tool_name;
+  const args = event.tool_args;
+
+  // Special handling for common tools
+  if (toolName === 'bash' || toolName === 'shell') {
+    const cmd = args['command'] || args['cmd'] || '';
+    return typeof cmd === 'string' ? cmd : JSON.stringify(cmd);
+  }
+
+  if (toolName === 'read' || toolName === 'Read') {
+    const path = args['file_path'] || args['path'] || '';
+    return `Read ${path}`;
+  }
+
+  if (toolName === 'write' || toolName === 'Write') {
+    const path = args['file_path'] || args['path'] || '';
+    return `Write ${path}`;
+  }
+
+  if (toolName === 'edit' || toolName === 'Edit') {
+    const path = args['file_path'] || args['path'] || '';
+    return `Edit ${path}`;
+  }
+
+  // Default: tool_name with simplified args
+  const argStr = Object.keys(args).length > 0 ? ` (${Object.keys(args).join(', ')})` : '';
+  return `${toolName}${argStr}`;
+}
+
+/**
+ * Converts a FileEditEvent to ActivityCard content.
+ */
+function convertFileEditEvent(event: FileEditEvent): ActivityCard {
+  return {
+    id: generateCardId(event),
+    type: 'edited',
+    timestamp: new Date(event.ts),
+    content: {
+      files: [
+        {
+          path: event.file_path,
+          additions: event.lines_added ?? 0,
+          deletions: event.lines_removed ?? 0,
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * Converts a SessionFileReadEvent to ActivityCard content.
+ */
+function convertFileReadEvent(event: SessionFileReadEvent): ActivityCard {
+  return {
+    id: generateCardId(event),
+    type: 'read',
+    timestamp: new Date(event.ts),
+    content: {
+      files: [
+        {
+          path: event.file_path,
+          lineRange:
+            event.start_line && event.end_line
+              ? { start: event.start_line, end: event.end_line }
+              : undefined,
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * Converts a SessionUserInputEvent to ActivityCard content.
+ */
+function convertUserInputEvent(event: SessionUserInputEvent): ActivityCard {
+  return {
+    id: generateCardId(event),
+    type: 'user',
+    timestamp: new Date(event.ts),
+    content: {
+      message: event.content,
+      isConfirmed: true, // User input events from SSE are already confirmed
+    },
+  };
+}
+
+/**
+ * Converts a SessionTurnCompleteEvent to ActivityCard content.
+ */
+function convertTurnCompleteEvent(event: SessionTurnCompleteEvent): ActivityCard {
+  return {
+    id: generateCardId(event),
+    type: 'completed',
+    timestamp: new Date(event.ts),
+    content: {
+      summary: `Turn completed: ${event.stop_reason}`,
+      accomplishments: [
+        `Input tokens: ${event.input_tokens}`,
+        `Output tokens: ${event.output_tokens}`,
+      ],
+    },
+  };
+}
+
+/**
+ * Converts a LlmRequestEvent to ActivityCard content.
+ */
+function convertLlmRequestEvent(event: LlmRequestEvent): ActivityCard {
+  return {
+    id: `llm-request-${event.timestamp}`,
+    type: 'llm-request',
+    timestamp: new Date(event.timestamp),
+    content: {
+      model: event.model,
+      messageCount: event.messageCount,
+      responseSummary: event.responseSummary,
+      hasToolCalls: event.hasToolCalls,
+      inputTokens: event.inputTokens,
+      outputTokens: event.outputTokens,
+      isSessionTied: event.isSessionTied,
+      rawTimestamp: event.timestamp,
+    },
+  };
+}
+
+/**
+ * Converts an SSE SessionEvent to an ActivityCard.
+ *
+ * Returns null for events that don't map to activity cards (e.g., status, log, progress).
+ */
+export function convertSessionEventToCard(event: SessionEvent): ActivityCard | null {
+  if (isThinkingEvent(event)) {
+    return convertThinkingEvent(event);
+  }
+
+  if (isToolExecutionEvent(event)) {
+    return convertToolExecutionEvent(event);
+  }
+
+  if (isFileEditEvent(event)) {
+    return convertFileEditEvent(event);
+  }
+
+  if (isFileReadEvent(event)) {
+    return convertFileReadEvent(event);
+  }
+
+  if (isUserInputEvent(event)) {
+    return convertUserInputEvent(event);
+  }
+
+  if (isTurnCompleteEvent(event)) {
+    return convertTurnCompleteEvent(event);
+  }
+
+  if (isLlmRequestEvent(event)) {
+    return convertLlmRequestEvent(event);
+  }
+
+  // Plan events, diff events, status events, log events, and progress events
+  // are not converted to activity cards directly
+  return null;
+}
+
+// =============================================================================
+// Hook Implementation
+// =============================================================================
+
+/**
+ * React-style hook for SolidJS that manages SSE-to-ViewModel integration.
+ *
+ * Subscribes to SSE events for a session and maintains an ActivityTimelineVM
+ * that the View layer can use for rendering.
+ *
+ * @param sessionId - The session ID to subscribe to (or undefined to skip subscription)
+ * @param options - Configuration options
+ * @returns Object containing timeline, loading state, error state, and connection state
+ */
+export function useActivityTimeline(
+  sessionId: Accessor<string | undefined>,
+  options: UseActivityTimelineOptions = {},
+): UseActivityTimelineResult {
+  const {
+    initialEvents = [],
+    autoSubscribe = true,
+    onConnectionStateChange,
+    onError,
+    subscribeToSessionEvents,
+  } = options;
+
+  // Create the ActivityTimelineVM instance
+  // We use a mutable reference since the VM is stateful
+  const timelineVM = new ActivityTimelineVM({
+    onCardSelect: _cardId => {
+      // Trigger reactive update when selection changes
+      triggerUpdate();
+    },
+    onScrollRequest: _cardId => {
+      // View layer handles actual scrolling
+      triggerUpdate();
+    },
+    onAutoFollowChange: _isFollowing => {
+      triggerUpdate();
+    },
+    onForkChange: _position => {
+      triggerUpdate();
+    },
+    onSearchChange: _state => {
+      triggerUpdate();
+    },
+  });
+
+  // Sub-agent VM map: accumulates inner events per sub-agent
+  const subAgentVMs = new Map<string, SubAgentCardVM>();
+
+  // Reactive signals
+  const [isLoading, setIsLoading] = createSignal(true);
+  const [error, setError] = createSignal<Error | null>(null);
+  const [connectionState, setConnectionState] = createSignal<SSEConnectionState>('disconnected');
+  const [updateTrigger, setUpdateTrigger] = createSignal(0);
+
+  // Unsubscribe function ref
+  let unsubscribe: (() => void) | null = null;
+
+  let connectionCheckTimeout: ReturnType<typeof setTimeout> | null = null;
+
+  /**
+   * Trigger a reactive update.
+   */
+  function triggerUpdate() {
+    setUpdateTrigger(n => n + 1);
+  }
+
+  /**
+   * Update connection state and notify callback.
+   */
+  function updateConnectionState(state: SSEConnectionState) {
+    setConnectionState(state);
+    onConnectionStateChange?.(state);
+  }
+
+  /**
+   * Handle an SSE event by converting it and adding to the timeline.
+   */
+  function handleSSEEvent(event: SessionEvent) {
+    // Update connection state to connected on first event
+    if (connectionState() !== 'connected') {
+      updateConnectionState('connected');
+      setIsLoading(false);
+    }
+
+    // Handle status events separately (they don't create cards)
+    if (isStatusEvent(event)) {
+      // Status events might indicate session completion/failure
+      // which could be used to update UI state
+      triggerUpdate();
+      return;
+    }
+
+    // Handle sub-agent events: accumulate inner events per sub-agent,
+    // then create/update a single card per sub-agent ID.
+    if (isSubAgentEvent(event)) {
+      let vm = subAgentVMs.get(event.subAgentId);
+      if (!vm) {
+        vm = new SubAgentCardVM(event.subAgentId, event.parentSessionId);
+        subAgentVMs.set(event.subAgentId, vm);
+      }
+      vm.addEvent(event.innerEvent);
+
+      const subAgentCard: ActivityCard = {
+        id: `sub-agent-${event.subAgentId}`,
+        type: 'sub-agent',
+        timestamp: new Date(event.timestamp),
+        content: {
+          subAgentId: vm.subAgentId,
+          parentSessionId: vm.parentSessionId,
+          latestActivity: vm.latestActivity,
+          activityLines: vm.activityLines,
+          status: vm.status,
+          eventCount: vm.eventCount,
+          isActive: vm.isActive,
+        },
+      };
+
+      // Update in-place if already exists, otherwise add new
+      if (!timelineVM.updateCard(subAgentCard)) {
+        timelineVM.addCard(subAgentCard);
+      }
+      triggerUpdate();
+      resetConnectionCheck();
+      return;
+    }
+
+    // Convert event to activity card
+    const card = convertSessionEventToCard(event);
+    if (card) {
+      timelineVM.addCard(card);
+      triggerUpdate();
+    }
+
+    // Reset connection check timer
+    resetConnectionCheck();
+  }
+
+  /**
+   * Handle SSE connection error.
+   */
+  function handleSSEError(err: Error) {
+    setError(err);
+    updateConnectionState('error');
+    setIsLoading(false);
+    onError?.(err);
+  }
+
+  /**
+   * Reset the connection check timer.
+   *
+   * If no events are received within a timeout period, we consider
+   * the connection potentially stale.
+   */
+  function resetConnectionCheck() {
+    if (connectionCheckTimeout) {
+      clearTimeout(connectionCheckTimeout);
+    }
+
+    // After 30 seconds of no events, consider connection potentially stale
+    // (but don't disconnect - the session might just be idle)
+    connectionCheckTimeout = setTimeout(() => {
+      // Only warn if we were connected and haven't received events
+      if (connectionState() === 'connected') {
+        console.log('[useActivityTimeline] No events received for 30s - connection may be stale');
+      }
+    }, 30000);
+  }
+
+  /**
+   * Subscribe to SSE events for the session.
+   */
+  function subscribe(sid: string) {
+    // Clean up any existing subscription
+    if (unsubscribe) {
+      unsubscribe();
+      unsubscribe = null;
+    }
+
+    setIsLoading(true);
+    setError(null);
+    updateConnectionState('connecting');
+
+    try {
+      if (!subscribeToSessionEvents) {
+        setIsLoading(false);
+        updateConnectionState('disconnected');
+        return;
+      }
+
+      unsubscribe = subscribeToSessionEvents(sid, handleSSEEvent);
+
+      // Mark as connected after a brief delay if no events have arrived
+      // (the connection is open but may not have events yet)
+      setTimeout(() => {
+        if (connectionState() === 'connecting') {
+          updateConnectionState('connected');
+          setIsLoading(false);
+        }
+      }, 1000);
+    } catch (err) {
+      handleSSEError(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  /**
+   * Manually trigger reconnection.
+   */
+  function reconnect() {
+    const sid = sessionId();
+    if (sid) {
+      updateConnectionState('reconnecting');
+      subscribe(sid);
+    }
+  }
+
+  /**
+   * Clean up resources.
+   */
+  function cleanup() {
+    if (unsubscribe) {
+      unsubscribe();
+      unsubscribe = null;
+    }
+    if (connectionCheckTimeout) {
+      clearTimeout(connectionCheckTimeout);
+      connectionCheckTimeout = null;
+    }
+    updateConnectionState('disconnected');
+  }
+
+  // Initialize with initial events (e.g., from SSR pre-population)
+  if (initialEvents.length > 0) {
+    for (const event of initialEvents) {
+      const card = convertSessionEventToCard(event);
+      if (card) {
+        timelineVM.addCard(card);
+      }
+    }
+    setIsLoading(false);
+  }
+
+  // Effect to manage subscription based on sessionId changes
+  createEffect(() => {
+    const sid = sessionId();
+
+    if (sid && autoSubscribe) {
+      subscribe(sid);
+    } else {
+      cleanup();
+    }
+  });
+
+  // Cleanup on unmount
+  onCleanup(cleanup);
+
+  // Return a memo that always returns the same VM instance
+  // but triggers updates when the trigger signal changes
+  const timeline = createMemo(() => {
+    // Access trigger to establish dependency
+    updateTrigger();
+    return timelineVM;
+  });
+
+  return {
+    timeline,
+    isLoading,
+    error,
+    connectionState,
+    updateTrigger,
+    reconnect,
+  };
+}
+
+// =============================================================================
+// Utility Exports
+// =============================================================================
+
+/**
+ * Creates an ActivityTimelineVM pre-populated with events.
+ *
+ * Useful for testing or static rendering without SSE subscription.
+ */
+export function createTimelineFromEvents(events: SessionEvent[]): ActivityTimelineVM {
+  const vm = new ActivityTimelineVM({});
+
+  for (const event of events) {
+    const card = convertSessionEventToCard(event);
+    if (card) {
+      vm.addCard(card);
+    }
+  }
+
+  return vm;
+}
+
+/**
+ * Batch converts multiple SSE events to ActivityCards.
+ *
+ * Filters out events that don't map to cards.
+ */
+export function convertEventsToCards(events: SessionEvent[]): ActivityCard[] {
+  return events
+    .map(convertSessionEventToCard)
+    .filter((card): card is ActivityCard => card !== null);
+}

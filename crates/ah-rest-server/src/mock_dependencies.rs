@@ -1386,6 +1386,14 @@ impl SessionStore for AcpBridgeSessionStore {
         self.inner.store.list_sessions(filters).await
     }
 
+    async fn associate_session_with_task(
+        &self,
+        session_id: &str,
+        task_id: &str,
+    ) -> anyhow::Result<()> {
+        self.inner.store.associate_session_with_task(session_id, task_id).await
+    }
+
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         self.inner.store.add_session_event(session_id, event).await
     }

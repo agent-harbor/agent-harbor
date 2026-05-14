@@ -9,6 +9,8 @@ import devtools from 'solid-devtools/vite';
 import solidSvg from 'vite-plugin-solid-svg';
 import { resolve } from 'path';
 
+const sharedSourceRoot = resolve(__dirname, '../shared/src');
+
 export default defineConfig({
   plugins: [
     devtools({
@@ -23,11 +25,25 @@ export default defineConfig({
     setupFiles: ['./src/test/setup.ts'],
   },
   resolve: {
-    alias: {
-      '~': resolve(__dirname, './src'),
-      '@agent-harbor/platform': resolve(__dirname, '../../platform'),
-      '@agent-harbor/rest-client': resolve(__dirname, '../../js-libs/rest-client/src/index.ts'),
-      '@agent-harbor/sse-client': resolve(__dirname, '../../js-libs/sse-client/src/index.ts'),
-    },
+    alias: [
+      { find: '~', replacement: resolve(__dirname, './src') },
+      { find: '@agent-harbor/platform', replacement: resolve(__dirname, '../../platform') },
+      {
+        find: '@agent-harbor/rest-client',
+        replacement: resolve(__dirname, '../../js-libs/rest-client/src/index.ts'),
+      },
+      {
+        find: '@agent-harbor/sse-client',
+        replacement: resolve(__dirname, '../../js-libs/sse-client/src/index.ts'),
+      },
+      {
+        find: /^@agent-harbor\/webui-shared$/,
+        replacement: resolve(sharedSourceRoot, 'index.ts'),
+      },
+      {
+        find: /^@agent-harbor\/webui-shared\/(.*)$/,
+        replacement: `${sharedSourceRoot}/$1`,
+      },
+    ],
   },
 });

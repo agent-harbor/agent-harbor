@@ -691,6 +691,20 @@ pub async fn create_task(
             ServerError::Internal(format!("Failed to create session record: {}", e))
         })?;
 
+        state
+            .session_store
+            .associate_session_with_task(session_id, &task_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    error = %e,
+                    session_id = %session_id,
+                    task_id = %task_id,
+                    "Failed to associate session with task"
+                );
+                ServerError::Internal(format!("Failed to associate session with task: {}", e))
+            })?;
+
         // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
         let task_launch_params = TaskLaunchParamsRecord {
             id: 0, // Will be set by database

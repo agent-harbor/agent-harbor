@@ -171,6 +171,33 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@agent-harbor/webui-shared@workspace:*, @agent-harbor/webui-shared@workspace:webui/shared":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/webui-shared@workspace:webui/shared"
+  dependencies:
+    "@agent-harbor/rest-client": "workspace:*"
+    "@agent-harbor/sse-client": "workspace:*"
+    "@eslint/js": "npm:^9.36.0"
+    "@typescript-eslint/eslint-plugin": "npm:^8.44.0"
+    "@typescript-eslint/parser": "npm:^8.44.0"
+    effect: "npm:^3.21.0"
+    eslint: "npm:9.37.0"
+    eslint-config-prettier: "npm:^10.1.8"
+    eslint-plugin-prettier: "npm:^5.5.4"
+    knip: "npm:^5.64.1"
+    prettier: "npm:3.6.2"
+    prettier-plugin-tailwindcss: "npm:^0.6.14"
+    shiki: "npm:^3.0.0"
+    solid-js: "npm:^1.9.9"
+    tom-select: "npm:^2.4.3"
+    type-coverage: "npm:^2.29.7"
+    typescript: "npm:5.9.3"
+    vite: "npm:^7.1.9"
+    vite-plugin-solid: "npm:^2.11.9"
+    vitest: "npm:^3.2.4"
+  languageName: unknown
+  linkType: soft
+
 "@agentclientprotocol/sdk@npm:^0.8.0":
   version: 0.8.0
   resolution: "@agentclientprotocol/sdk@npm:0.8.0"
@@ -8021,6 +8048,7 @@ __metadata:
   dependencies:
     "@agent-harbor/rest-client": "workspace:*"
     "@agent-harbor/sse-client": "workspace:*"
+    "@agent-harbor/webui-shared": "workspace:*"
     "@effect/platform": "npm:^0.75.3"
     "@eslint/js": "npm:^9.37.0"
     "@solidjs/meta": "npm:^0.29.4"
@@ -22034,24 +22062,6 @@ __metadata:
   checksum: 10c0/9d36bdd76202c8116abbe152a00055ccd8a0099cb28fc17c01fa7bb2c8cffb9ca60e2ab0fe5f274ed6c45dc2633d8c39cf7ab050306c231904512ba9da4d8ab1
   languageName: node
   linkType: hard
-
-"shared@workspace:webui/shared":
-  version: 0.0.0-use.local
-  resolution: "shared@workspace:webui/shared"
-  dependencies:
-    "@eslint/js": "npm:^9.36.0"
-    "@typescript-eslint/eslint-plugin": "npm:^8.44.0"
-    "@typescript-eslint/parser": "npm:^8.44.0"
-    eslint: "npm:9.37.0"
-    eslint-config-prettier: "npm:^10.1.8"
-    eslint-plugin-prettier: "npm:^5.5.4"
-    knip: "npm:^5.64.1"
-    prettier: "npm:3.6.2"
-    prettier-plugin-tailwindcss: "npm:^0.6.14"
-    type-coverage: "npm:^2.29.7"
-    typescript: "npm:5.9.3"
-  languageName: unknown
-  linkType: soft
 
 "sharp@npm:^0.34.4":
   version: 0.34.5

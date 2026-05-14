@@ -171,6 +171,11 @@ pub struct TenantMockState {
     /// Events are stored when pushed so SSE clients connecting late can
     /// still receive all events (solves race condition with fast tasks).
     pub events: HashMap<String, Vec<SessionEvent>>,
+    /// Task ownership for sessions created through the REST task API.
+    ///
+    /// The mock-control store is not backed by the SQLite session table, so it
+    /// must mirror `sessions.task_id` in memory for task-scoped list endpoints.
+    pub session_task_ids: HashMap<String, String>,
     /// Draft tasks for this tenant.
     pub drafts: HashMap<String, DraftTask>,
     /// Captured requests for verification.
@@ -201,6 +206,16 @@ impl TenantMockState {
         self.broadcasters.insert(session_id, tx);
     }
 
+    /// Record that a session belongs to a task.
+    pub fn associate_session_with_task(&mut self, session_id: String, task_id: String) {
+        self.session_task_ids.insert(session_id, task_id);
+    }
+
+    /// Return the task associated with a session, if one was registered.
+    pub fn task_id_for_session(&self, session_id: &str) -> Option<&str> {
+        self.session_task_ids.get(session_id).map(String::as_str)
+    }
+
     /// Get a session by ID.
     pub fn get_session(&self, session_id: &str) -> Option<&Session> {
         self.sessions.get(session_id)
@@ -214,6 +229,7 @@ impl TenantMockState {
     /// Remove a session and its broadcaster.
     pub fn remove_session(&mut self, session_id: &str) -> Option<Session> {
         self.broadcasters.remove(session_id);
+        self.session_task_ids.remove(session_id);
         self.sessions.remove(session_id)
     }
 

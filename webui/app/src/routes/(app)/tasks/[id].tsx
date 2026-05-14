@@ -95,6 +95,11 @@ type SnapshotBackedDiffResponse =
   | AgentFsBranchDiffResponse
   | SessionDiffResponse;
 
+function toSessionMomentId(cardId: string | undefined): string | undefined {
+  if (!cardId) return undefined;
+  return cardId.startsWith('card-') ? `moment-${cardId.slice('card-'.length)}` : cardId;
+}
+
 function ExportButton(props: {
   label: string;
   testId: string;
@@ -619,8 +624,9 @@ export default function TaskDetailsPage() {
   };
 
   const handleTimelineBranch = (position: number, momentId?: string) => {
-    if (!momentId) return;
-    setPendingBranchPoint({ position, momentId });
+    const sessionMomentId = toSessionMomentId(momentId);
+    if (!sessionMomentId) return;
+    setPendingBranchPoint({ position, momentId: sessionMomentId });
     setSelectedBranchId(null);
   };
 

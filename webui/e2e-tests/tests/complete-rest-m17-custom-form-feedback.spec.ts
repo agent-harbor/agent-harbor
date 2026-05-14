@@ -76,6 +76,12 @@ async function postApi<T>(path: string, body: unknown): Promise<T> {
   return requestApi<T>('POST', path, body);
 }
 
+function copyBufferToArrayBuffer(buffer: Buffer): ArrayBuffer {
+  const copy = new Uint8Array(buffer.byteLength);
+  copy.set(buffer);
+  return copy.buffer;
+}
+
 function sessionBody(state: FeedbackState) {
   return {
     id: state.sessionId,
@@ -100,6 +106,7 @@ function sessionBody(state: FeedbackState) {
 async function proxyToRest(route: Route) {
   const request = route.request();
   const url = new URL(request.url());
+  const requestBody = request.postDataBuffer();
   const response = await fetch(`http://localhost:3001${url.pathname}${url.search}`, {
     method: request.method(),
     headers: {
@@ -108,7 +115,10 @@ async function proxyToRest(route: Route) {
         ? { 'Content-Type': request.headers()['content-type'] }
         : {}),
     },
-    body: ['GET', 'HEAD'].includes(request.method()) ? undefined : request.postDataBuffer(),
+    body:
+      ['GET', 'HEAD'].includes(request.method()) || requestBody == null
+        ? undefined
+        : copyBufferToArrayBuffer(requestBody),
   });
   const body = await response.arrayBuffer();
   await route.fulfill({
@@ -206,6 +216,14 @@ async function installRoutes(page: Page, state: FeedbackState) {
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({ sessionId: state.sessionId, branches: [] }),
+    });
+  });
+
+  await page.route('**/api/v1/branches?**', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ branches: [] }),
     });
   });
 

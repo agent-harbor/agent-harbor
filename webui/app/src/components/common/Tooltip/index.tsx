@@ -1,7 +1,6 @@
 /**
- * Copyright 2025 Schelling Point Labs Inc
+ * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-export { Tooltip, type TooltipProps, type TooltipPosition } from './Tooltip';
-export { default } from './Tooltip';
+export * from '@agent-harbor/webui-shared/components/common/Tooltip/index';

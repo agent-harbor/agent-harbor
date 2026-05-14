@@ -1,14 +1,87 @@
 {
-  "name": "shared",
+  "name": "@agent-harbor/webui-shared",
   "version": "0.2.0",
-  "description": "",
+  "description": "Shared SolidJS ViewModels, services, and pure WebUI components for Agent Harbor frontends",
   "type": "module",
-  "main": "index.js",
+  "sideEffects": false,
+  "main": "./dist/client/index.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "browser": "./dist/client/index.js",
+      "node": "./dist/server/index.js",
+      "import": "./dist/client/index.js",
+      "default": "./dist/client/index.js"
+    },
+    "./api": {
+      "types": "./dist/types/api.d.ts",
+      "browser": "./dist/client/api.js",
+      "node": "./dist/server/api.js",
+      "import": "./dist/client/api.js",
+      "default": "./dist/client/api.js"
+    },
+    "./components/*": {
+      "types": "./dist/types/components/*.d.ts",
+      "browser": "./dist/client/components/*.js",
+      "node": "./dist/server/components/*.js",
+      "import": "./dist/client/components/*.js",
+      "default": "./dist/client/components/*.js"
+    },
+    "./hooks/*": {
+      "types": "./dist/types/hooks/*.d.ts",
+      "browser": "./dist/client/hooks/*.js",
+      "node": "./dist/server/hooks/*.js",
+      "import": "./dist/client/hooks/*.js",
+      "default": "./dist/client/hooks/*.js"
+    },
+    "./lib/*": {
+      "types": "./dist/types/lib/*.d.ts",
+      "browser": "./dist/client/lib/*.js",
+      "node": "./dist/server/lib/*.js",
+      "import": "./dist/client/lib/*.js",
+      "default": "./dist/client/lib/*.js"
+    },
+    "./services/*": {
+      "types": "./dist/types/services/*.d.ts",
+      "browser": "./dist/client/services/*.js",
+      "node": "./dist/server/services/*.js",
+      "import": "./dist/client/services/*.js",
+      "default": "./dist/client/services/*.js"
+    },
+    "./state/*": {
+      "types": "./dist/types/state/*.d.ts",
+      "browser": "./dist/client/state/*.js",
+      "node": "./dist/server/state/*.js",
+      "import": "./dist/client/state/*.js",
+      "default": "./dist/client/state/*.js"
+    },
+    "./utils/*": {
+      "types": "./dist/types/utils/*.d.ts",
+      "browser": "./dist/client/utils/*.js",
+      "node": "./dist/server/utils/*.js",
+      "import": "./dist/client/utils/*.js",
+      "default": "./dist/client/utils/*.js"
+    },
+    "./viewmodel/*": {
+      "types": "./dist/types/viewmodel/*.d.ts",
+      "browser": "./dist/client/viewmodel/*.js",
+      "node": "./dist/server/viewmodel/*.js",
+      "import": "./dist/client/viewmodel/*.js",
+      "default": "./dist/client/viewmodel/*.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
   "scripts": {
+    "build": "rm -rf dist && SHARED_BUILD_TARGET=client vite build && SHARED_BUILD_TARGET=server vite build && tsc -p tsconfig.json --emitDeclarationOnly --outDir dist/types",
+    "clean": "rm -rf dist",
     "knip": "knip",
     "knip:strict": "knip --strict",
-    "type-coverage": "type-coverage",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "vitest run",
+    "type-coverage": "type-coverage"
   },
   "typeCoverage": {
     "atLeast": 95,
@@ -29,9 +102,21 @@
       "tests/**"
     ]
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "keywords": [
+    "agent-harbor",
+    "solidjs",
+    "viewmodels"
+  ],
+  "author": "Schelling Point Labs Inc",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "@agent-harbor/rest-client": "workspace:*",
+    "@agent-harbor/sse-client": "workspace:*",
+    "effect": "^3.21.0",
+    "shiki": "^3.0.0",
+    "solid-js": "^1.9.9",
+    "tom-select": "^2.4.3"
+  },
   "devDependencies": {
     "@eslint/js": "^9.36.0",
     "@typescript-eslint/eslint-plugin": "^8.44.0",
@@ -43,6 +128,9 @@
     "prettier": "3.6.2",
     "prettier-plugin-tailwindcss": "^0.6.14",
     "type-coverage": "^2.29.7",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "vite": "^7.1.9",
+    "vite-plugin-solid": "^2.11.9",
+    "vitest": "^3.2.4"
   }
 }

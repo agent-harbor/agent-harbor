@@ -2196,6 +2196,7 @@ website-lint:
 webui-build-libs:
     yarn workspace @agent-harbor/rest-client run build
     yarn workspace @agent-harbor/sse-client run build
+    yarn workspace @agent-harbor/webui-shared run build
 
 # Build WebUI application (SSR mode - default for development/testing)
 webui-build: webui-build-libs
@@ -2271,7 +2272,7 @@ webui-lint:
     yarn workspace ah-webui-e2e-tests run lint
 
 # Type check all WebUI projects
-webui-type-check:
+webui-type-check: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run type-check
 
 # Check for unused files/exports/dependencies in WebUI projects

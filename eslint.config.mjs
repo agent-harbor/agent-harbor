@@ -50,6 +50,8 @@ export default defineConfig(
             'js-libs/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'packages/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'webui/app/.storybook/*.{js,jsx,ts,tsx}',
+            'webui/shared/vite.config.ts',
+            'webui/shared/src/__tests__/*.ts',
             'apps/*/.storybook/*.{js,jsx,ts,tsx}',
             'scripts/*.ts',
             'scripts/extractors/*.ts',

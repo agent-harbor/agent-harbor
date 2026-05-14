@@ -58,6 +58,7 @@
   "dependencies": {
     "@agent-harbor/rest-client": "workspace:*",
     "@agent-harbor/sse-client": "workspace:*",
+    "@agent-harbor/webui-shared": "workspace:*",
     "@effect/platform": "^0.75.3",
     "@solidjs/meta": "^0.29.4",
     "@solidjs/router": "^0.15.0",

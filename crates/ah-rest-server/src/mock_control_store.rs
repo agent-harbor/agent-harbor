@@ -158,7 +158,7 @@ impl SessionStore for MockControlSessionStore {
     async fn insert_session(
         &self,
         session: InternalSession,
-        _task_id: Option<String>,
+        task_id: Option<String>,
         _launch_params: Option<ah_local_db::TaskLaunchParamsRecord>,
     ) -> anyhow::Result<()> {
         let session_id = session.session.id.clone();
@@ -182,9 +182,25 @@ impl SessionStore for MockControlSessionStore {
         {
             let mut tenant = self.mock_state.get_or_create_tenant(tenant_key.clone());
             tenant.add_session(session.session);
+            if let Some(task_id) = task_id {
+                tenant.associate_session_with_task(session_id.clone(), task_id);
+            }
             tenant.add_broadcaster(session_id.clone(), tx);
         }
         self.mock_state.register_session(session_id, tenant_key);
+        Ok(())
+    }
+
+    async fn associate_session_with_task(
+        &self,
+        session_id: &str,
+        task_id: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
+            if let Some(mut tenant) = self.mock_state.get_tenant_mut(&tenant_key) {
+                tenant.associate_session_with_task(session_id.to_string(), task_id.to_string());
+            }
+        }
         Ok(())
     }
 
@@ -247,7 +263,16 @@ impl SessionStore for MockControlSessionStore {
 
         if let Some(tenant) = self.mock_state.get_tenant(&tenant_key) {
             let status_filter = filters.status.as_deref();
-            Ok(tenant.get_sessions(status_filter))
+            let task_filter = filters.task_id.as_deref();
+            Ok(tenant
+                .get_sessions(status_filter)
+                .into_iter()
+                .filter(|session| {
+                    task_filter
+                        .map(|task_id| tenant.task_id_for_session(&session.id) == Some(task_id))
+                        .unwrap_or(true)
+                })
+                .collect())
         } else {
             Ok(Vec::new())
         }
@@ -291,5 +316,164 @@ impl SessionStore for MockControlSessionStore {
         let tenant_key = self.mock_state.get_tenant_key_for_session(session_id)?;
         let tenant = self.mock_state.get_tenant(&tenant_key)?;
         tenant.subscribe(session_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use chrono::Utc;
+    use std::collections::HashMap;
+
+    fn make_internal_session(session_id: &str) -> InternalSession {
+        let now = Utc::now();
+        InternalSession {
+            session: Session {
+                id: session_id.to_string(),
+                tenant_id: Some("default".to_string()),
+                project_id: None,
+                task: ah_rest_api_contract::TaskInfo {
+                    prompt: format!("prompt for {session_id}"),
+                    attachments: HashMap::new(),
+                    labels: HashMap::new(),
+                },
+                agent: AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Claude,
+                        version: "latest".to_string(),
+                    },
+                    model: "sonnet".to_string(),
+                    count: 1,
+                    settings: HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+                runtime: ah_rest_api_contract::RuntimeConfig {
+                    runtime_type: ah_rest_api_contract::RuntimeType::Local,
+                    devcontainer_path: None,
+                    resources: None,
+                },
+                workspace: ah_rest_api_contract::WorkspaceInfo {
+                    snapshot_provider: "git".to_string(),
+                    mount_path: "/tmp/workspace".to_string(),
+                    host: None,
+                    devcontainer_details: None,
+                },
+                vcs: ah_rest_api_contract::VcsInfo {
+                    repo_url: None,
+                    branch: None,
+                    commit: None,
+                },
+                sandbox: None,
+                llm_provider: None,
+                status: SessionStatus::Queued,
+                started_at: None,
+                ended_at: None,
+                parent_session_ids: vec![],
+                continues_from: None,
+                forked_from: None,
+                agentfs_branch_id: None,
+                base_snapshot: None,
+                head_snapshot: None,
+                links: ah_rest_api_contract::SessionLinks {
+                    self_link: format!("/api/v1/sessions/{session_id}"),
+                    events: format!("/api/v1/sessions/{session_id}/events"),
+                    logs: format!("/api/v1/sessions/{session_id}/logs"),
+                },
+            },
+            created_at: now,
+            updated_at: now,
+            logs: Vec::new(),
+            events: Vec::new(),
+            observed_timeline: None,
+        }
+    }
+
+    fn task_filter(task_id: &str) -> FilterQuery {
+        FilterQuery {
+            status: None,
+            agent: None,
+            project_id: None,
+            tenant_id: None,
+            task_id: Some(task_id.to_string()),
+        }
+    }
+
+    async fn listed_ids(store: &MockControlSessionStore, filters: &FilterQuery) -> Vec<String> {
+        let mut ids = store
+            .list_sessions(filters)
+            .await
+            .expect("list sessions")
+            .into_iter()
+            .map(|session| session.id)
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn task_scoped_list_sessions_uses_inserted_task_id() {
+        let store = MockControlSessionStore::new(MockControlState::new());
+
+        store
+            .insert_session(
+                make_internal_session("session-one"),
+                Some("task-one".to_string()),
+                None,
+            )
+            .await
+            .expect("insert session one");
+        store
+            .insert_session(
+                make_internal_session("session-two"),
+                Some("task-two".to_string()),
+                None,
+            )
+            .await
+            .expect("insert session two");
+
+        assert_eq!(
+            listed_ids(&store, &task_filter("task-one")).await,
+            vec!["session-one"]
+        );
+        assert_eq!(
+            listed_ids(&store, &task_filter("task-two")).await,
+            vec!["session-two"]
+        );
+        assert!(listed_ids(&store, &task_filter("missing-task")).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn task_scoped_list_sessions_uses_associated_task_id() {
+        let store = MockControlSessionStore::new(MockControlState::new());
+
+        store
+            .insert_session(make_internal_session("session-one"), None, None)
+            .await
+            .expect("insert session one");
+        store
+            .insert_session(make_internal_session("session-two"), None, None)
+            .await
+            .expect("insert session two");
+
+        store
+            .associate_session_with_task("session-one", "task-one")
+            .await
+            .expect("associate session one");
+        store
+            .associate_session_with_task("session-two", "task-two")
+            .await
+            .expect("associate session two");
+
+        assert_eq!(
+            listed_ids(&store, &task_filter("task-one")).await,
+            vec!["session-one"]
+        );
+        assert_eq!(
+            listed_ids(&store, &task_filter("task-two")).await,
+            vec!["session-two"]
+        );
+        assert!(listed_ids(&store, &task_filter("missing-task")).await.is_empty());
     }
 }

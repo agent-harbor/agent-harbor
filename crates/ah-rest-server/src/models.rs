@@ -102,6 +102,19 @@ pub trait SessionStore: Send + Sync {
         let _ = (task_id, launch_params);
         self.update_session(&session.session.id, &session).await
     }
+    /// Associate an already-created session with its task.
+    ///
+    /// Stores backed directly by the database already persist this relationship
+    /// when the REST task handler inserts `SessionRecord`s. In-memory stores
+    /// that keep their own indexes can override this to make task-scoped
+    /// session listing match the database-backed behavior.
+    async fn associate_session_with_task(
+        &self,
+        _session_id: &str,
+        _task_id: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()>;
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>>;
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;

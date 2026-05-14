@@ -37,6 +37,13 @@ function getSrcDir(): string {
 }
 
 /**
+ * Gets the absolute path to the shared WebUI package src directory.
+ */
+function getSharedSrcDir(): string {
+  return path.resolve(getSrcDir(), '..', '..', 'shared', 'src');
+}
+
+/**
  * Recursively finds all files matching a pattern in a directory.
  *
  * @param dir - Directory to search
@@ -76,6 +83,46 @@ function findFilesRecursive(dir: string, pattern: RegExp): string[] {
  */
 function readFile(filePath: string): string {
   return fs.readFileSync(filePath, 'utf-8');
+}
+
+function resolveSharedSubpath(subpath: string): string | undefined {
+  const basePath = path.join(getSharedSrcDir(), subpath);
+  const candidates = [
+    basePath,
+    `${basePath}.ts`,
+    `${basePath}.tsx`,
+    path.join(basePath, 'index.ts'),
+    path.join(basePath, 'index.tsx'),
+  ];
+
+  return candidates.find(candidate => fs.existsSync(candidate));
+}
+
+function resolveSourcePath(filePath: string): string {
+  if (!fs.existsSync(filePath)) {
+    const relativeToAppSrc = path.relative(getSrcDir(), filePath);
+    const sharedPath = path.join(getSharedSrcDir(), relativeToAppSrc);
+    return resolveSharedSubpath(path.relative(getSharedSrcDir(), sharedPath)) ?? filePath;
+  }
+
+  const content = readFile(filePath);
+  const sharedExport = content.match(
+    /export\s+(?:type\s+)?\*\s+from\s+['"]@agent-harbor\/webui-shared\/([^'"]+)['"]/,
+  );
+
+  if (!sharedExport?.[1]) {
+    return filePath;
+  }
+
+  return resolveSharedSubpath(sharedExport[1]) ?? filePath;
+}
+
+function sourceFileExists(filePath: string): boolean {
+  return fs.existsSync(resolveSourcePath(filePath));
+}
+
+function readSourceFile(filePath: string): string {
+  return readFile(resolveSourcePath(filePath));
 }
 
 // =============================================================================
@@ -300,9 +347,11 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
     const srcDir = getSrcDir();
     const vmPath = path.join(srcDir, 'viewmodel', 'activity-timeline-vm.ts');
 
-    expect(fs.existsSync(vmPath), `ActivityTimelineVM file should exist at ${vmPath}`).toBe(true);
+    expect(sourceFileExists(vmPath), `ActivityTimelineVM file should exist at ${vmPath}`).toBe(
+      true,
+    );
 
-    const content = readFile(vmPath);
+    const content = readSourceFile(vmPath);
 
     // Check for canonical term "ActivityCard" in type definitions or comments
     const hasActivityCard = /ActivityCard/i.test(content);
@@ -318,9 +367,9 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
     const srcDir = getSrcDir();
     const vmPath = path.join(srcDir, 'viewmodel', 'activity-card-vm.ts');
 
-    expect(fs.existsSync(vmPath), `ActivityCardVM file should exist at ${vmPath}`).toBe(true);
+    expect(sourceFileExists(vmPath), `ActivityCardVM file should exist at ${vmPath}`).toBe(true);
 
-    const content = readFile(vmPath);
+    const content = readSourceFile(vmPath);
 
     // Check for at least one execution kind term
     const hasExecutionKind = CANONICAL_TERMS.executionKinds.some(
@@ -347,12 +396,12 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
     for (const vmFile of VIEWMODEL_FILES) {
       const vmPath = path.join(vmDir, vmFile);
 
-      if (!fs.existsSync(vmPath)) {
+      if (!sourceFileExists(vmPath)) {
         // File doesn't exist, skip (will be caught by other tests)
         continue;
       }
 
-      const content = readFile(vmPath);
+      const content = readSourceFile(vmPath);
 
       // Check for file-level JSDoc comment (at the top of the file)
       const hasFileDocstring = /^\/\*\*\s*\n\s*\*\s+Copyright/m.test(content);
@@ -380,7 +429,7 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
     // Find activity-rows.ts file
     const activityRowsPath = path.join(stateDir, 'activity-rows.ts');
 
-    if (!fs.existsSync(activityRowsPath)) {
+    if (!sourceFileExists(activityRowsPath)) {
       // File may not exist in this structure, check for alternative
       const stateFiles = findFilesRecursive(stateDir, /activity.*\.ts$/);
       expect(
@@ -390,7 +439,7 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
       return;
     }
 
-    const content = readFile(activityRowsPath);
+    const content = readSourceFile(activityRowsPath);
 
     // Check for ActivityRow type definition
     const hasActivityRow = /(?:interface|type)\s+ActivityRow/.test(content);
@@ -405,9 +454,9 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
     const srcDir = getSrcDir();
     const vmPath = path.join(srcDir, 'viewmodel', 'hero-card-vm.ts');
 
-    expect(fs.existsSync(vmPath), `HeroCardVM file should exist at ${vmPath}`).toBe(true);
+    expect(sourceFileExists(vmPath), `HeroCardVM file should exist at ${vmPath}`).toBe(true);
 
-    const content = readFile(vmPath);
+    const content = readSourceFile(vmPath);
 
     // Check for hero card documentation terms
     const hasHeroTerms =
@@ -427,11 +476,11 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
     for (const vmFile of keyVMs) {
       const vmPath = path.join(vmDir, vmFile);
 
-      if (!fs.existsSync(vmPath)) {
+      if (!sourceFileExists(vmPath)) {
         continue;
       }
 
-      const content = readFile(vmPath);
+      const content = readSourceFile(vmPath);
 
       // Check for glossary reference in comments
       if (/Glossary/i.test(content) || /canonical\s+terminology/i.test(content)) {
@@ -447,15 +496,15 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
   });
 
   it('verifies canonical card type names in ActivityTimeline', () => {
-    const srcDir = getSrcDir();
+    const srcDir = getSharedSrcDir();
     const timelinePath = path.join(srcDir, 'components', 'task-details', 'ActivityTimeline.tsx');
 
     expect(
-      fs.existsSync(timelinePath),
-      `ActivityTimeline component should exist at ${timelinePath}`,
+      sourceFileExists(timelinePath),
+      `Shared ActivityTimeline component should exist at ${timelinePath}`,
     ).toBe(true);
 
-    const content = readFile(timelinePath);
+    const content = readSourceFile(timelinePath);
 
     // Check for canonical card type imports/usage
     const cardTypes = [
@@ -478,7 +527,7 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
 
     expect(
       missingCardTypes,
-      `ActivityTimeline should import all card types: ${missingCardTypes.join(', ')}`,
+      `Shared ActivityTimeline should import all card types: ${missingCardTypes.join(', ')}`,
     ).toHaveLength(0);
   });
 });
