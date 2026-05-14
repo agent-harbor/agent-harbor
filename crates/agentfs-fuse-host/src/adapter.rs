@@ -1326,16 +1326,30 @@ impl AgentFsFuse {
                 "failed to refresh metadata for passthrough handle"
             );
         }
-        // Passthrough writes bypass `fn write` entirely (the kernel writes
-        // directly to the backing fd), so the inode-metadata invalidation
-        // path that the non-passthrough WRITE handler runs is never
-        // exercised for these handles.  Without an explicit inval here, a
-        // sibling process opening the file after RELEASE/FLUSH/FSYNC sees
-        // the stale `size = 0` cached at CREATE and reads zero bytes
-        // (cross-process empty-read race that surfaces as the "sibling
-        // never appeared" / "got '' want ..." failures in the
-        // daemon_passthrough_tests stress).
-        self.invalidate_inode_metadata(ino);
+        // Intentionally NOT calling `invalidate_inode_metadata(ino)` here.
+        //
+        // History: an earlier version of this method issued an async
+        // `notify_inval_inode` after every passthrough RELEASE, on the
+        // theory that passthrough writes bypass `fn write` and so the
+        // kernel's cached attrs go stale.  In practice that inval was
+        // *itself* tripping the cross-process EIO race documented in
+        // `docs/contributors/how-to-debug-fuse-passthrough.md`:
+        // - Pre-removal: ~100 % of `daemon_passthrough_tests` stress
+        //   runs failed, with EIOs from `openat(2)` clustered at low
+        //   iterations (i3–i17).
+        // - Post-removal: ~20 % of runs fail at *high* iterations
+        //   (i39+) only, suggesting the residual flake is a different
+        //   bug at much higher load.
+        // strace traces showed the EIO surfacing at `openat(2)` (not
+        // at read), implying the kernel was marking the inode bad
+        // during the open dispatch — and the only thing differing
+        // between the failing/passing window was the burst of
+        // `notify_inval_inode` traffic from this hook.  Removing it
+        // does not regress cross-process size visibility because
+        // `getattr_in_branch` now does a fresh `fs::metadata` on the
+        // backing file before returning attrs (see
+        // `refresh_node_backing_size_if_passthrough`).
+        let _ = ino;
     }
 
     #[cfg(not(target_os = "linux"))]
