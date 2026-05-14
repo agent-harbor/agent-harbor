@@ -47,7 +47,7 @@ class AgentSpec:
     ca_support: str
     ca_envs: tuple[str, ...]
     redirector: str
-    smoke_model: str | None = None
+    preserve_home_by_default: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,7 +76,7 @@ AGENTS: dict[str, AgentSpec] = {
         default_host="api.anthropic.com",
         ca_support="Node runtime; NODE_EXTRA_CA_CERTS is expected to work.",
         ca_envs=("node",),
-        redirector="node",
+        redirector="native",
     ),
     "codex": AgentSpec(
         name="codex",
@@ -104,7 +104,6 @@ AGENTS: dict[str, AgentSpec] = {
         ca_support="Best effort; Cursor CLI CA injection support is not guaranteed.",
         ca_envs=("node", "curl"),
         redirector="native",
-        smoke_model="auto",
     ),
     "gemini": AgentSpec(
         name="gemini",
@@ -128,6 +127,55 @@ def env_first(*names: str) -> str | None:
         if value:
             return value
     return None
+
+
+def macos_keychain_secret(service: str, account: str | None = None) -> str | None:
+    if sys.platform != "darwin":
+        return None
+    command = [
+        "/usr/bin/security",
+        "find-generic-password",
+    ]
+    if account:
+        command.extend(["-a", account])
+    command.extend(
+        [
+            "-s",
+            service,
+            "-w",
+        ]
+    )
+    try:
+        result = subprocess.run(
+            command,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    secret = result.stdout.strip()
+    return secret or None
+
+
+def project_claude_keychain_credentials(env: dict[str, str], outdir: Path) -> None:
+    secret = macos_keychain_secret("Claude Code-credentials")
+    if not secret:
+        return
+    try:
+        payload = json.loads(secret)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(payload, dict) or not isinstance(payload.get("claudeAiOauth"), dict):
+        return
+    credentials_path = outdir / "claude-code-credentials.json"
+    credentials_path.write_text(secret)
+    credentials_path.chmod(0o600)
+    env["AH_CLAUDE_CREDENTIALS_JSON_FILE"] = str(credentials_path)
 
 
 def repo_root() -> Path:
@@ -206,13 +254,34 @@ def ah_agent_command(spec: AgentSpec, prompt: str) -> list[str]:
         "--fs-snapshots",
         "disable",
     ]
-    if (
-        model := env_first(f"{spec.name.upper()}_MODEL", "AH_MITM_MODEL")
-        or spec.smoke_model
-    ):
+    model = env_first(f"{spec.name.upper()}_MODEL", "AH_MITM_MODEL")
+    home_isolation = env_first("AH_MITM_HOME_ISOLATION")
+    normalized_home_isolation = home_isolation.strip().lower() if home_isolation else ""
+    host_home_isolation = normalized_home_isolation in {
+        "host",
+        "none",
+        "false",
+        "0",
+        "off",
+        "disabled",
+    }
+    if spec.name == "cursor" and host_home_isolation and model is None:
+        model = "auto"
+    if model:
         command.extend(["--model", model])
+    if home_isolation:
+        normalized = normalized_home_isolation
+        if host_home_isolation:
+            command.extend(["--home-isolation", "host"])
+        elif normalized in {"isolated", "true", "1", "on", "enabled"}:
+            command.extend(["--home-isolation", "isolated"])
+        else:
+            raise HarnessError(
+                "AH_MITM_HOME_ISOLATION must be one of: isolated, host"
+            )
     command.append(prompt)
-    if env_first("AH_MITM_PRESERVE_HOME", "AH_MITM_USE_REAL_HOME") != "0":
+    preserve_home = env_first("AH_MITM_PRESERVE_HOME", "AH_MITM_USE_REAL_HOME")
+    if preserve_home == "1" or (preserve_home is None and spec.preserve_home_by_default):
         home = Path.home()
         command.extend(["--", f"HOME={home}"])
         xdg_config_home = os.environ.get("XDG_CONFIG_HOME") or str(home / ".config")
@@ -724,8 +793,20 @@ def run_ah(
     if dry_run:
         print(" ".join(shlex.quote(part) for part in cmd))
         return 0
+    env = smoke_process_env(outdir)
+    if spec.name == "claude":
+        project_claude_keychain_credentials(env, outdir)
+    elif spec.name == "cursor":
+        env["AH_CURSOR_PROJECT_KEYCHAIN_CREDENTIALS"] = "1"
+        if token := macos_keychain_secret("cursor-access-token", account="cursor-user"):
+            env["CURSOR_AUTH_TOKEN"] = token
+            env["AH_CURSOR_FORCE_FILE_CREDENTIALS"] = "1"
+    elif spec.name == "codex":
+        env["AH_CODEX_DISABLE_WEBSOCKETS"] = "1"
+    elif spec.name == "gemini":
+        env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
     return subprocess.run(
-        cmd, timeout=child_timeout(), env=smoke_process_env(outdir)
+        cmd, timeout=child_timeout(), env=env
     ).returncode
 
 
