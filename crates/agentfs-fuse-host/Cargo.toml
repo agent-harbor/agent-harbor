@@ -30,6 +30,7 @@ fuse = ["dep:fuser"]
 [dependencies]
 agentfs-core = { workspace = true }
 agentfs-proto = { workspace = true }
+ahash = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 crossbeam-queue = "0.3"

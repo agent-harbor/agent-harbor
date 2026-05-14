@@ -307,6 +307,7 @@ name = "agentfs-core"
 version = "0.2.0"
 dependencies = [
  "agentfs-proto",
+ "ahash",
  "anyhow",
  "hex",
  "libc",
@@ -492,6 +493,7 @@ version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "agentfs-proto",
+ "ahash",
  "anyhow",
  "clap",
  "crossbeam-queue",

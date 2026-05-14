@@ -349,6 +349,7 @@ cargo-test-catalog = { path = "./crates/cargo-test-catalog" }
 ci-skip-tracker = { path = "./crates/ci-skip-tracker" }
 
 agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
+ahash = "0.8.12"
 anyhow = "1.0"
 assert_cmd = "2.0"
 async-trait = "0.1"

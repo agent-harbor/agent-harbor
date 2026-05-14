@@ -15,6 +15,7 @@ events = []
 
 [dependencies]
 agentfs-proto = { workspace = true }
+ahash = { workspace = true }
 anyhow = { workspace = true }
 hex = { workspace = true }
 lru = "0.12"

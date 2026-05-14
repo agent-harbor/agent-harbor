@@ -87,7 +87,13 @@ use libc::{
     ENOTDIR, ENOTEMPTY, ENOTSUP, EPERM, ESTALE, O_ACCMODE, c_int,
 };
 use ssz::{Decode, Encode};
-use std::collections::{HashMap, HashSet};
+// ahash's no-DoS-resistance HashMap is fine here: every map below is
+// keyed by inode / fh / pid / path-bytes from a trusted in-process
+// FUSE pipeline; we never ingest adversarial input.  In exchange we
+// get a noticeably cheaper hash on the metadata hot path (lookup,
+// getattr, open, create) that round-trips through these maps on
+// every op.
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::ffi::{OsStr, OsString};
 #[cfg(target_os = "linux")]
 use std::fs::OpenOptions as StdOpenOptions;

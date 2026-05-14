@@ -14,6 +14,7 @@ use crate::types::{BranchId, SnapshotId};
 use crate::vfs::{Branch, FsCore};
 use crate::vfs::{NodeId, NodeKind};
 use crate::{OpenOptions, PID};
+use ahash::AHashSet as HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -402,7 +403,7 @@ pub fn import_branch_archive<R: Read>(
                 name: None,
                 materialization_mode: crate::config::MaterializationMode::default(),
                 sealed_from_lower: false,
-                whiteouts: std::collections::HashSet::new(),
+                whiteouts: HashSet::new(),
             };
             core.branches.lock().unwrap().insert(branch_id, branch);
             branch_id
