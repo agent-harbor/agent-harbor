@@ -5574,6 +5574,17 @@ test-unified-e2e *args:
 bench-ah-mount-fuse:
     bash scripts/bench-mount-fuse.sh
 
+# Print the daemon-socket env-var incantation the bench needs.  The bench
+# binary resolves the daemon socket from its CWD's git worktree, which
+# from inside a bench-managed clone (e.g. `resources/bench-repos/agent-harbor-full/`)
+# resolves to a worktree-suffixed path no daemon is bound to.  Pinning
+# `AH_FS_SNAPSHOTS_DAEMON_SOCKET` makes every \`ah\` invocation talk to
+# the one daemon you actually have running.
+bench-ah-env:
+    @echo 'Run the bench with this prefix to reach the running daemon:'
+    @echo '  AH_DEV_MODE= AH_FS_SNAPSHOTS_DAEMON_SOCKET=/run/user/$$(id -u)/agentfsd/ah-fs-snapshots-daemon \'
+    @echo '    just bench-ah-ci [args]'
+
 # Run CI-tier benchmarks (~2 min): lua, synthetic-read, synthetic-write
 bench-ah-ci *args:
     python3 bench/ah_bench.py --tier ci --mode sandbox {{args}}
