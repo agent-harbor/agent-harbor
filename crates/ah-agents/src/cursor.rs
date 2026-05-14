@@ -566,6 +566,10 @@ impl AgentExecutor for CursorAgent {
             Self::configure_mock_cli_config(&config.home_dir)?;
         }
 
+        if let Some(model) = &config.model {
+            cmd.arg("--model").arg(model);
+        }
+
         // Configure output format based on output_config
         // Cursor supports: text (default), json, stream-json via --output-format
         // BasicText is handled above via --print flag
