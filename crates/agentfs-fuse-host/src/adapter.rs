@@ -266,6 +266,156 @@ struct PassthroughMetricsSnapshot {
     ioctl_failed: u64,
 }
 
+/// Per-op latency counter for the optional FUSE op profiler.  Updated
+/// from `OpProfileGuard::drop` so handlers don't need to plumb timing
+/// through their early-return paths — the guard records on scope exit.
+#[derive(Default)]
+struct OpProfileCounter {
+    count: AtomicU64,
+    total_nanos: AtomicU64,
+}
+
+impl OpProfileCounter {
+    fn record(&self, elapsed: Duration) {
+        let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        let count = self.count.load(Ordering::Relaxed);
+        let total_nanos = self.total_nanos.load(Ordering::Relaxed);
+        let avg_micros = if count == 0 {
+            0.0
+        } else {
+            total_nanos as f64 / count as f64 / 1_000.0
+        };
+        serde_json::json!({
+            "count": count,
+            "total_ms": total_nanos as f64 / 1_000_000.0,
+            "avg_us": avg_micros,
+        })
+    }
+}
+
+/// RAII guard returned by `OpProfiler::<op>()`.  Records the elapsed
+/// time into the corresponding counter on drop.  Handlers bind it to
+/// `let _profile = ...;` at function entry; the borrow ends on
+/// function return (covering every early-return branch).
+struct OpProfileGuard {
+    counter: Arc<OpProfileCounter>,
+    start: Instant,
+}
+
+impl OpProfileGuard {
+    fn new(counter: Arc<OpProfileCounter>) -> Self {
+        Self {
+            counter,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Drop for OpProfileGuard {
+    fn drop(&mut self) {
+        self.counter.record(self.start.elapsed());
+    }
+}
+
+/// Optional per-op latency profiler.  Enabled by setting
+/// `AGENTFS_FUSE_PROFILE_OPS_FILE=<path>` in the daemon's environment;
+/// on drop, the adapter writes a JSON snapshot (count / total_ms /
+/// avg_us per op) to that path.  When the env var is unset every
+/// `<op>()` call returns `None` and instrumentation is a no-op.
+struct OpProfiler {
+    output_path: Option<PathBuf>,
+    mkdir: Arc<OpProfileCounter>,
+    lookup: Arc<OpProfileCounter>,
+    getattr: Arc<OpProfileCounter>,
+    open: Arc<OpProfileCounter>,
+    create: Arc<OpProfileCounter>,
+    write: Arc<OpProfileCounter>,
+    flush: Arc<OpProfileCounter>,
+    fsync: Arc<OpProfileCounter>,
+    release: Arc<OpProfileCounter>,
+}
+
+impl OpProfiler {
+    fn from_env() -> Self {
+        Self {
+            output_path: std::env::var_os("AGENTFS_FUSE_PROFILE_OPS_FILE").map(PathBuf::from),
+            mkdir: Arc::new(OpProfileCounter::default()),
+            lookup: Arc::new(OpProfileCounter::default()),
+            getattr: Arc::new(OpProfileCounter::default()),
+            open: Arc::new(OpProfileCounter::default()),
+            create: Arc::new(OpProfileCounter::default()),
+            write: Arc::new(OpProfileCounter::default()),
+            flush: Arc::new(OpProfileCounter::default()),
+            fsync: Arc::new(OpProfileCounter::default()),
+            release: Arc::new(OpProfileCounter::default()),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.output_path.is_some()
+    }
+
+    fn start(counter: &Arc<OpProfileCounter>, enabled: bool) -> Option<OpProfileGuard> {
+        enabled.then(|| OpProfileGuard::new(Arc::clone(counter)))
+    }
+
+    fn mkdir(&self) -> Option<OpProfileGuard> {
+        Self::start(&self.mkdir, self.enabled())
+    }
+    fn lookup(&self) -> Option<OpProfileGuard> {
+        Self::start(&self.lookup, self.enabled())
+    }
+    fn getattr(&self) -> Option<OpProfileGuard> {
+        Self::start(&self.getattr, self.enabled())
+    }
+    fn open(&self) -> Option<OpProfileGuard> {
+        Self::start(&self.open, self.enabled())
+    }
+    fn create(&self) -> Option<OpProfileGuard> {
+        Self::start(&self.create, self.enabled())
+    }
+    fn write(&self) -> Option<OpProfileGuard> {
+        Self::start(&self.write, self.enabled())
+    }
+    fn flush(&self) -> Option<OpProfileGuard> {
+        Self::start(&self.flush, self.enabled())
+    }
+    fn fsync(&self) -> Option<OpProfileGuard> {
+        Self::start(&self.fsync, self.enabled())
+    }
+    fn release(&self) -> Option<OpProfileGuard> {
+        Self::start(&self.release, self.enabled())
+    }
+
+    fn write_snapshot(&self) {
+        let Some(path) = self.output_path.as_ref() else {
+            return;
+        };
+        let value = serde_json::json!({
+            "mkdir": self.mkdir.snapshot(),
+            "lookup": self.lookup.snapshot(),
+            "getattr": self.getattr.snapshot(),
+            "open": self.open.snapshot(),
+            "create": self.create.snapshot(),
+            "write": self.write.snapshot(),
+            "flush": self.flush.snapshot(),
+            "fsync": self.fsync.snapshot(),
+            "release": self.release.snapshot(),
+        });
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+}
+
 struct WriteTrace {
     req_id: u64,
     ino: u64,
@@ -388,6 +538,9 @@ pub struct AgentFsFuse {
     passthrough_inode_backings: HashMap<u64, Arc<BackingId>>,
     #[cfg(target_os = "linux")]
     passthrough_metrics: PassthroughMetrics,
+    /// Optional per-op latency profiler.  Enabled at construction by
+    /// `AGENTFS_FUSE_PROFILE_OPS_FILE=<path>`; otherwise inert.
+    op_profiler: OpProfiler,
     /// Whether to emit per-write latency tracing
     trace_writes: bool,
     /// Number of in-flight write requests (only tracked when tracing enabled)
@@ -526,6 +679,7 @@ impl AgentFsFuse {
             passthrough_inode_backings: HashMap::new(),
             #[cfg(target_os = "linux")]
             passthrough_metrics: PassthroughMetrics::default(),
+            op_profiler: OpProfiler::from_env(),
             trace_writes,
             inflight_writes,
             max_write_depth,
@@ -2047,6 +2201,7 @@ fn configure_congestion_threshold(
 
 impl Drop for AgentFsFuse {
     fn drop(&mut self) {
+        self.op_profiler.write_snapshot();
         self.log_passthrough_stats();
     }
 }
@@ -2177,6 +2332,7 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn lookup(&mut self, req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let _profile = self.op_profiler.lookup();
         let name_bytes = name.as_bytes();
 
         if name_bytes.len() > NAME_MAX {
@@ -2362,6 +2518,7 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn getattr(&mut self, req: &Request, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        let _profile = self.op_profiler.getattr();
         let client_pid = self.get_client_pid(req);
 
         let mut fh_candidate = fh.map(|fh_raw| (fh_raw, client_pid));
@@ -2503,6 +2660,7 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn open(&mut self, req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
+        let _profile = self.op_profiler.open();
         // Special handling for control file
         if ino == CONTROL_FILE_INO {
             reply.opened(0, self.open_flags()); // fh=0 for control file
@@ -2849,6 +3007,7 @@ impl fuser::Filesystem for AgentFsFuse {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        let _profile = self.op_profiler.write();
         // Control file is not writable
         if ino == CONTROL_FILE_INO {
             reply.error(EACCES);
@@ -2895,6 +3054,7 @@ impl fuser::Filesystem for AgentFsFuse {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let _profile = self.op_profiler.release();
         // Control file has no handle to release
         if ino == CONTROL_FILE_INO {
             reply.ok();
@@ -3315,6 +3475,7 @@ impl fuser::Filesystem for AgentFsFuse {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        let _profile = self.op_profiler.create();
         // Guard component length
         if name.as_bytes().len() > NAME_MAX {
             reply.error(ENAMETOOLONG);
@@ -3463,6 +3624,7 @@ impl fuser::Filesystem for AgentFsFuse {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        let _profile = self.op_profiler.mkdir();
         // Guard component length
         if name.as_bytes().len() > NAME_MAX {
             reply.error(ENAMETOOLONG);
@@ -3962,6 +4124,7 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn fsync(&mut self, req: &Request, ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+        let _profile = self.op_profiler.fsync();
         if ino == CONTROL_FILE_INO {
             reply.ok(); // No-op for control file
             return;
@@ -3985,6 +4148,7 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn flush(&mut self, _req: &Request, ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
+        let _profile = self.op_profiler.flush();
         let _ = fh; // used on Linux for passthrough
         if ino == CONTROL_FILE_INO {
             reply.ok(); // No-op for control file
