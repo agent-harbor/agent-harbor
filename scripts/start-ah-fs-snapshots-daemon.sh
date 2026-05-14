@@ -384,7 +384,7 @@ if [ "$AUTOMOUNT" = "1" ]; then
       exit 1
     fi
     [ "$BACKSTORE" = "hostfs" ] && mkdir -p "$HOSTFS_ROOT"
-    echo "Requesting AgentFS FUSE mount at $MOUNT_POINT via daemonctl (sudo)..."
+    echo "Requesting AgentFS FUSE mount at $MOUNT_POINT via daemonctl..."
     MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" fuse mount --mount-point "$MOUNT_POINT")
     [ "$ALLOW_OTHER" = "1" ] && MOUNT_CMD+=(--allow-other)
     [ "$ALLOW_ROOT" = "1" ] && MOUNT_CMD+=(--allow-root)
@@ -395,7 +395,15 @@ if [ "$AUTOMOUNT" = "1" ]; then
     hostfs) MOUNT_CMD+=(--hostfs-root "$HOSTFS_ROOT") ;;
     ramdisk) MOUNT_CMD+=(--ramdisk-size-mb "$RAMDISK_MB") ;;
     esac
-    if ! sudo "${MOUNT_CMD[@]}"; then
+    # The daemon attributes the new mount's virtual nodes (mount root,
+    # /branches, etc.) to `request.uid`/`request.gid`.  When this script
+    # is invoked via `sudo` (the agent-iteration drop-in) `id -u` is 0
+    # and daemonctl's `default_uid()` heuristic falls through to root,
+    # which makes the mount root unwritable for the real user.  Pass
+    # the real user's uid/gid explicitly so the bench (running as the
+    # real user) can create entries directly under the mount root.
+    MOUNT_CMD+=(--uid "$REAL_UID" --gid "$REAL_GID")
+    if ! "${MOUNT_CMD[@]}"; then
       echo "Daemon mount request failed; inspect the logs and rerun manually."
       exit 1
     fi
@@ -406,7 +414,7 @@ if [ "$AUTOMOUNT" = "1" ]; then
   else
     echo "Requesting AgentFS interpose mount via daemonctl..."
     MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" interpose mount --runtime-dir "$RUNTIME_INTERPOSE_DIR" --repo-root "${AGENTFS_REPO_ROOT:-$REPO_ROOT}")
-    if ! sudo "${MOUNT_CMD[@]}"; then
+    if ! "${MOUNT_CMD[@]}"; then
       echo "Daemon interpose mount request failed; inspect the logs and rerun manually."
       exit 1
     fi
