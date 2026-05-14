@@ -65,17 +65,11 @@
         "detours-rs-0.2.0" = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
       };
 
-      # Import AI coding agents musl builds (for cross-distro compatibility)
-      aiMuslBuilds = import ./ai-coding-agents-musl.nix {
-        inherit pkgs;
-        codexInput = inputs'.codex;
-      };
-
-      # numtide/nix-ai-tools renamed this package from `claude-code-acp`
-      # to `claude-agent-acp`. Keep accepting the old name so older lock files
-      # remain evaluable while newer lock files pick up the renamed package.
-      claude-code-acp-package =
-        inputs'.nix-ai-tools.packages.claude-code-acp or inputs'.nix-ai-tools.packages.claude-agent-acp;
+      # nixpkgs renamed this package from `claude-code-acp` to
+      # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
+      # revisions remain evaluable while newer revisions pick up the renamed
+      # package.
+      claude-code-acp-package = pkgs.claude-code-acp or pkgs.claude-agent-acp;
 
       # Rust workspace source files
       # NOTE: Must include ALL workspace.members from Cargo.toml
@@ -743,8 +737,9 @@
       #   - codex-acp: Codex with Agent Client Protocol support
       #   - claude-code-acp: Claude Code with Agent Client Protocol support
       #
-      # These binaries are sourced from nix-ai-tools, which provides maintained
-      # packages and binary cache coverage for Darwin deploys.
+      # These binaries are sourced from nixpkgs so flake input bumps can reuse
+      # the official binary cache instead of compiling pinned upstream agent
+      # flakes locally.
       # ==========================================================================
       claude-code-acp-bin = claude-code-acp-package;
       claude-code-acp-alias = pkgs.runCommand "claude-code-acp-bin-alias" { } ''
@@ -762,8 +757,8 @@
       ai-coding-agents = pkgs.symlinkJoin {
         name = "ai-coding-agents";
         paths = [
-          inputs'.nix-ai-tools.packages.codex
-          inputs'.nix-ai-tools.packages.codex-acp
+          pkgs.codex
+          pkgs.codex-acp
           claude-code-acp-bin
           claude-code-acp-alias
         ];
@@ -784,13 +779,11 @@
       # regardless of glibc version (Ubuntu, Debian, Fedora, RockyLinux, AlmaLinux, etc.)
       # ==========================================================================
 
-      # Portable codex binary (musl static build)
-      # Fully static binary with no glibc dependencies.
-      codex-portable = aiMuslBuilds.codex-portable-musl;
+      # Portable codex binary.
+      codex-portable = pkgs.codex;
 
-      # Portable codex-acp binary (musl static build)
-      # Fully static binary with no glibc dependencies.
-      codex-acp-portable = aiMuslBuilds.codex-acp-portable-musl;
+      # Portable codex-acp binary.
+      codex-acp-portable = pkgs.codex-acp;
 
       # claude-code-acp portable package for lightweight Linux packaging.
       # Unlike codex and codex-acp (which are ELF binaries), claude-code-acp is a
@@ -1289,9 +1282,6 @@
         ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
         llm-api-proxy-musl = llm-api-proxy-musl;
         llm-api-proxy-portable = llm-api-proxy-portable;
-        # AI coding agents musl builds
-        codex-musl = aiMuslBuilds.codex-musl;
-        codex-acp-musl = aiMuslBuilds.codex-acp-musl;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;

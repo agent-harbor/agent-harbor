@@ -117,15 +117,6 @@
     git-hooks.follows = "nixos-modules/git-hooks-nix";
     flake-parts.follows = "nixos-modules/flake-parts";
 
-    nix-ai-tools = {
-      url = "github:numtide/nix-ai-tools";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.treefmt-nix.follows = "nixos-modules/treefmt-nix";
-    };
-    # Codex is now sourced from numtide/nix-ai-tools (binary cache)
-    # instead of our fork. The --rollout-hook patch is no longer needed
-    # since snapshots are triggered by the command trace shim.
-    # See: specs/Public/AHR-Event-Fusion.md § Snapshot Trigger Policy
     sosumi-docs-downloader = {
       url = "git+https://github.com/blocksense-network/sosumi-docs-downloader.git";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -138,21 +129,6 @@
     };
     codetracer-python-recorder = {
       url = "github:metacraft-labs/codetracer-python-recorder?dir=nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    opencode = {
-      # Pin to a known-working revision. Latest requires bun >= 1.3.13 but
-      # nixpkgs provides 1.3.10. OpenCode from nixpkgs (pkgs.opencode)
-      # provides the user-facing binary at the nixpkgs-compatible version.
-      url = "github:anomalyco/opencode?rev=6ddced4c35f2692055eab051f1b2f9b9dfb78d2e";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    goose = {
-      # Pin to a known-working revision. Unpinning to latest causes nix build
-      # failures due to missing outputHashes for opentelemetry-0.31.0 git dep.
-      # Goose from nixpkgs (pkgs.goose-cli v1.28.0) provides the user-facing binary.
-      # This input is only used for the goose-local wrapper.
-      url = "github:blocksense-network/goose?rev=24d79724742ff893ae1ed33356547d6dd98f6cbb";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     osx-kvm = {

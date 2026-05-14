@@ -17,69 +17,22 @@
 # - containerRuntimes: Container runtime and orchestration tools (Linux-only)
 # - vaapiSupport: VA-API hardware video encoding support (Linux-only)
 
-{ inputs, lib, ... }:
+{ lib, ... }:
 {
   perSystem =
     {
       pkgs,
-      inputs',
       system,
       ...
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
-      # Creates a wrapper script that provides a `-local` suffixed binary for a flake input.
-      # This is useful for testing local/pinned versions of tools alongside nixpkgs versions.
-      #
-      # Arguments:
-      #   name: The name of the wrapper binary (e.g., "opencode-local")
-      #   executable: The path to the executable to wrap (use lib.getExe or explicit path)
-      #
-      # Example:
-      #   mkLocalWrapper "opencode-local" (lib.getExe inputs'.opencode.packages.default)
-      mkLocalWrapper =
-        name: executable:
-        pkgs.writeShellScriptBin name ''
-          exec ${executable} "$@"
-        '';
-
-      # Creates a wrapper for a flake input's default package, automatically resolving
-      # the executable path. Handles both modern `packages.default` and legacy
-      # `defaultPackage` outputs.
-      #
-      # Arguments:
-      #   name: The name of the wrapper binary (e.g., "opencode-local")
-      #   flakeInput: The flake input (from inputs, not inputs')
-      #
-      # Example:
-      #   mkFlakeInputWrapper "opencode-local" inputs.opencode
-      #   mkFlakeInputWrapper "goose-local" inputs.goose
-      mkFlakeInputWrapper =
-        name: flakeInput:
-        let
-          # Prefer packages.${system}.default, fall back to defaultPackage.${system}
-          pkg =
-            if flakeInput ? packages.${system}.default then
-              flakeInput.packages.${system}.default
-            else if flakeInput ? defaultPackage.${system} then
-              flakeInput.defaultPackage.${system}
-            else
-              throw "Flake input has neither packages.${system}.default nor defaultPackage.${system}";
-        in
-        mkLocalWrapper name (lib.getExe pkg);
-
-      # Wrapper for opencode from flake input (provides `opencode-local` binary)
-      opencode-local-wrapper = mkFlakeInputWrapper "opencode-local" inputs.opencode;
-
-      # Wrapper for goose from flake input (provides `goose-local` binary)
-      goose-local-wrapper = mkFlakeInputWrapper "goose-local" inputs.goose;
-
-      # numtide/nix-ai-tools renamed this package from `claude-code-acp`
-      # to `claude-agent-acp`. Keep accepting the old name so older lock files
-      # remain evaluable while newer lock files pick up the renamed package.
-      claude-code-acp-package =
-        inputs'.nix-ai-tools.packages.claude-code-acp or inputs'.nix-ai-tools.packages.claude-agent-acp;
+      # nixpkgs renamed this package from `claude-code-acp` to
+      # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
+      # revisions remain evaluable while newer revisions pick up the renamed
+      # package.
+      claude-code-acp-package = pkgs.claude-code-acp or pkgs.claude-agent-acp;
 
       # Claude Code with Playwright MCP pre-configured for browser automation
       # This wrapper sets up the Playwright MCP with nix-provided chromium browser
@@ -232,12 +185,9 @@
     in
     {
       legacyPackages = {
-        # Utility functions for creating local wrapper scripts
-        # Exposed for reuse by other modules
-        inherit mkLocalWrapper mkFlakeInputWrapper;
-
         # AI-powered coding assistants and related tools
-        # Includes both nixpkgs packages and external flake inputs
+        # Prefer nixpkgs packages so flake input bumps reuse the official binary
+        # cache instead of compiling pinned upstream agent flakes locally.
         aiCodingAgents =
           lib.optional (pkgs ? goose-cli) pkgs.goose-cli
           ++ [
@@ -246,18 +196,13 @@
             pkgs.opencode
             pkgs.qwen-code
             pkgs.cursor-cli
-            inputs'.nix-ai-tools.packages.codex
-            opencode-local-wrapper
-            goose-local-wrapper
+            pkgs.codex
             claude-with-playwright
-            inputs'.nix-ai-tools.packages.copilot-cli
-            inputs'.nix-ai-tools.packages.crush
-            # inputs'.nix-ai-tools.packages.groq-code-cli
-            inputs'.nix-ai-tools.packages.amp
+            pkgs.copilot-cli
+            pkgs.crush
+            pkgs.amp
             claude-code-acp-package
-            inputs'.nix-ai-tools.packages.codex-acp
-            inputs'.nix-ai-tools.packages.ccusage
-            inputs'.nix-ai-tools.packages.ccusage-codex
+            pkgs.codex-acp
           ]
           ++ pkgs.lib.optionals (system != "aarch64-linux") [
             pkgs.windsurf
