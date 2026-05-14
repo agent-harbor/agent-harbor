@@ -288,3 +288,43 @@ endpoints:
     scenarios: [complete-rest-m13-browser-open-ide-modes]
   - endpoint: POST /api/onboard/enable-fskit
     scenarios: [complete-rest-m13-browser-open-ide-modes]
+taskDetailsFeatures:
+  - feature: task-details-session-dag-and-selected-leaf
+    scenarios:
+      [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-session-prompt-and-stop
+    scenarios:
+      [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-conversation-export
+    scenarios:
+      [complete-rest-m5-conversation-export-downloads, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-snapshot-backed-diff
+    scenarios:
+      [complete-rest-m9-task-details-snapshot-diff, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-session-file-browsing
+    scenarios: [complete-rest-m11-binary-file-preview, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-agentfs-branch-selection
+    scenarios: [complete-rest-m8-branch-divergence, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-session-forking
+    scenarios: [complete-rest-m10-session-forking, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-timeline-seek-and-branch
+    scenarios:
+      [complete-rest-m12-time-travel-and-branch, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-open-ide-local-and-remote
+    scenarios: [complete-rest-m13-browser-open-ide-modes]
+  - feature: task-details-rich-feedback-completion
+    scenarios: [complete-rest-m17-custom-form-feedback, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-context-files-and-planning-loop
+    scenarios: [complete-rest-m19-planning-loop, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-milestone-progress
+    scenarios:
+      [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-semantic-search
+    scenarios: [complete-rest-m1-task-details-prompt-and-stop]
+  - feature: task-details-token-metrics
+    scenarios: [complete-rest-m1-task-details-prompt-and-stop]
+  - feature: task-details-research-threads-and-feature-map
+    scenarios:
+      [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m16-task-details-full-surface]
+  - feature: task-details-manager-sdk-sub-session-surface
+    scenarios: [complete-rest-m19-planning-loop]

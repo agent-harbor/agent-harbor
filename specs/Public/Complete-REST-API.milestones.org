@@ -732,28 +732,31 @@ annotations and unresolved TODO markers.
 
 ** M16: Coverage and parity final gate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0 M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M15 M17 M18 M19
    :END:
 
 *** Deliverables
-- [ ] Coverage matrix is green for every Task Details feature and implemented
+- [X] Coverage matrix is green for every Task Details feature and implemented
   REST endpoint.
-- [ ] Generated OpenAPI output validates against contract types.
-- [ ] Task Details page renders against a freshly spawned server without
+- [X] Generated OpenAPI output validates against contract types.
+- [X] Task Details page renders against a freshly spawned server without
   hand-seeded fixtures beyond scenario setup.
-- [ ] Every original API.md TODO is closed or moved to a separate tracked
+- [X] Every original API.md TODO is closed or moved to a separate tracked
   milestone.
 
 *** Verification
 - test_name: verify_complete_rest_coverage_matrix_green
   description: Coverage matrix has no missing implemented REST endpoints or Task Details features.
-  status: pending
+  status: passed
 - test_name: e2e_complete_rest_task_details_full_surface
   description: Fresh server, scripted multi-session task, browser Task Details, CLI spot checks, and final evidence bundle exercise the completed REST-backed surface from task creation through export and feedback completion.
-  status: pending
+  status: passed
 
 *** Implementation Details
-This is a gate, not a feature milestone. It should mostly run existing checks,
-fill missing coverage holes, and make the final implementation/spec parity
-review explicit.
+The final gate now has a strict coverage-matrix assertion for implemented REST
+endpoints and Task Details features, a generated OpenAPI contract equality
+check, and a fresh-server Task Details journey that creates a multi-session
+task, branches from a snapshot-backed moment, exercises browser prompt/stop,
+downloads conversation exports, completes feedback, runs CLI spot checks, and
+writes a compact evidence bundle.

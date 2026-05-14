@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use unified_e2e::complete_rest::{
-    CompleteRestHarness, verify_coverage_matrix,
+    CompleteRestHarness, verify_coverage_matrix, verify_coverage_matrix_green,
     verify_rest_api_no_todo_markers as check_rest_api_no_todo_markers,
     verify_rest_api_planned_status_annotations as check_rest_api_planned_status_annotations,
 };
@@ -58,6 +58,16 @@ fn verify_complete_rest_coverage_matrix() {
         &root.join("crates/ah-rest-server/src/server.rs"),
     )
     .expect("coverage matrix must cover every implemented REST endpoint");
+}
+
+#[test]
+fn verify_complete_rest_coverage_matrix_green() {
+    let root = repo_root();
+    verify_coverage_matrix_green(
+        &root.join("tests/unified-e2e/complete-rest-coverage.yaml"),
+        &root.join("crates/ah-rest-server/src/server.rs"),
+    )
+    .expect("M16 coverage matrix gate must cover all REST endpoints and Task Details features");
 }
 
 #[test]

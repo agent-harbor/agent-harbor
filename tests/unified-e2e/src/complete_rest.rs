@@ -524,6 +524,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 struct CoverageMatrix {
     version: u32,
     endpoints: Vec<CoverageEndpoint>,
+    #[serde(default)]
+    task_details_features: Vec<CoverageTaskDetailsFeature>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -532,6 +534,32 @@ struct CoverageEndpoint {
     endpoint: String,
     scenarios: Vec<String>,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CoverageTaskDetailsFeature {
+    feature: String,
+    scenarios: Vec<String>,
+}
+
+const REQUIRED_TASK_DETAILS_FEATURES: &[&str] = &[
+    "task-details-session-dag-and-selected-leaf",
+    "task-details-session-prompt-and-stop",
+    "task-details-conversation-export",
+    "task-details-snapshot-backed-diff",
+    "task-details-session-file-browsing",
+    "task-details-agentfs-branch-selection",
+    "task-details-session-forking",
+    "task-details-timeline-seek-and-branch",
+    "task-details-open-ide-local-and-remote",
+    "task-details-rich-feedback-completion",
+    "task-details-context-files-and-planning-loop",
+    "task-details-milestone-progress",
+    "task-details-semantic-search",
+    "task-details-token-metrics",
+    "task-details-research-threads-and-feature-map",
+    "task-details-manager-sdk-sub-session-surface",
+];
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Endpoint {
@@ -552,10 +580,33 @@ impl Endpoint {
             path: normalize_path(path),
         })
     }
+
+    fn display(&self) -> String {
+        format!("{} {}", self.method, self.path)
+    }
 }
 
 /// Verify the Complete REST coverage matrix against the implemented router.
 pub fn verify_coverage_matrix(matrix_path: &Path, server_rs_path: &Path) -> Result<()> {
+    let (matrix, implemented) = read_coverage_inputs(matrix_path, server_rs_path)?;
+    verify_endpoint_coverage(&matrix, &implemented)
+}
+
+/// Verify the final Complete REST coverage gate for M16.
+///
+/// This gate is stricter than [`verify_coverage_matrix`]: it requires complete
+/// implemented endpoint coverage and complete Task Details feature-surface
+/// coverage, with failure messages that name the missing endpoints or features.
+pub fn verify_coverage_matrix_green(matrix_path: &Path, server_rs_path: &Path) -> Result<()> {
+    let (matrix, implemented) = read_coverage_inputs(matrix_path, server_rs_path)?;
+    verify_endpoint_coverage(&matrix, &implemented)?;
+    verify_task_details_feature_coverage(&matrix)
+}
+
+fn read_coverage_inputs(
+    matrix_path: &Path,
+    server_rs_path: &Path,
+) -> Result<(CoverageMatrix, BTreeSet<Endpoint>)> {
     let matrix_yaml = std::fs::read_to_string(matrix_path)
         .with_context(|| format!("failed to read matrix {}", matrix_path.display()))?;
     let matrix: CoverageMatrix =
@@ -567,16 +618,23 @@ pub fn verify_coverage_matrix(matrix_path: &Path, server_rs_path: &Path) -> Resu
     );
 
     let implemented = implemented_endpoints_from_server_rs(server_rs_path)?;
+    Ok((matrix, implemented))
+}
+
+fn verify_endpoint_coverage(
+    matrix: &CoverageMatrix,
+    implemented: &BTreeSet<Endpoint>,
+) -> Result<()> {
     let mut mapped = BTreeMap::new();
     let mut errors = Vec::new();
 
-    for entry in matrix.endpoints {
+    for entry in &matrix.endpoints {
         if entry.scenarios.is_empty() {
             errors.push(format!("{} has no scenarios", entry.endpoint));
         }
         let endpoint = Endpoint::parse(&entry.endpoint)
             .with_context(|| format!("invalid matrix endpoint {}", entry.endpoint))?;
-        if mapped.insert(endpoint.clone(), entry.scenarios).is_some() {
+        if mapped.insert(endpoint.clone(), &entry.scenarios).is_some() {
             errors.push(format!("duplicate matrix endpoint {}", entry.endpoint));
         }
         if !implemented.contains(&endpoint) {
@@ -587,13 +645,57 @@ pub fn verify_coverage_matrix(matrix_path: &Path, server_rs_path: &Path) -> Resu
         }
     }
 
-    for endpoint in &implemented {
+    for endpoint in implemented {
         if !mapped.contains_key(endpoint) {
             errors.push(format!(
-                "implemented endpoint missing from Complete REST coverage matrix: {} {}",
-                endpoint.method, endpoint.path
+                "implemented REST endpoint missing from Complete REST coverage matrix: {}",
+                endpoint.display()
             ));
         }
+    }
+
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
+    }
+
+    Ok(())
+}
+
+fn verify_task_details_feature_coverage(matrix: &CoverageMatrix) -> Result<()> {
+    let mut covered = BTreeSet::new();
+    let mut duplicate = BTreeSet::new();
+    let mut empty_scenarios = Vec::new();
+
+    for entry in &matrix.task_details_features {
+        if !covered.insert(entry.feature.clone()) {
+            duplicate.insert(entry.feature.clone());
+        }
+        if entry.scenarios.is_empty() {
+            empty_scenarios.push(entry.feature.clone());
+        }
+    }
+
+    let mut errors = Vec::new();
+    if !duplicate.is_empty() {
+        errors.push(format!(
+            "Task Details feature coverage has duplicate features: {duplicate:#?}"
+        ));
+    }
+    if !empty_scenarios.is_empty() {
+        errors.push(format!(
+            "Task Details feature coverage has features without scenarios: {empty_scenarios:#?}"
+        ));
+    }
+
+    let required: BTreeSet<_> = REQUIRED_TASK_DETAILS_FEATURES
+        .iter()
+        .map(|feature| feature.to_string())
+        .collect();
+    let missing: Vec<_> = required.difference(&covered).cloned().collect();
+    if !missing.is_empty() {
+        errors.push(format!(
+            "coverage matrix is missing Task Details features: {missing:#?}"
+        ));
     }
 
     if !errors.is_empty() {

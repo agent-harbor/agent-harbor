@@ -262,10 +262,13 @@ import { createApiClient } from '@agent-harbor/rest-client';
 // API base URL - proxy-based architecture
 // The SSR server proxies all /api/v1/* requests to the access point daemon
 // Client uses relative URLs; SSR uses absolute localhost URLs
+const SSR_SERVER_URL =
+  typeof process !== 'undefined' ? process.env?.['SSR_SERVER_URL']?.replace(/\/$/, '') : undefined;
+
 const API_BASE =
   typeof window !== 'undefined'
     ? '/api/v1' // Browser: use proxy
-    : 'http://localhost:3001/api/v1'; // SSR: call SSR server's proxy
+    : `${SSR_SERVER_URL ?? 'http://localhost:3001'}/api/v1`; // SSR: call SSR server's proxy
 
 /**
  * Pre-configured API client instance for the webui.

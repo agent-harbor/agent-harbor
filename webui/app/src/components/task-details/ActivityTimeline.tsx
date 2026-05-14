@@ -983,6 +983,14 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     },
   });
 
+  const handleHeroStop = () => {
+    if (heroVM.canStop) {
+      heroVM.stop();
+      return;
+    }
+    props.onHeroStop?.();
+  };
+
   // Tick the hero timer every second while active
   const heroInterval = setInterval(() => {
     if (heroVM.state === 'active') {
@@ -1201,7 +1209,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
                 heroCardId: heroCardId(),
                 heroElapsedMs: heroElapsedMs(),
                 heroIsRunning: heroVM.state === 'active',
-                onHeroStop: () => heroVM.stop(),
+                onHeroStop: handleHeroStop,
               }
             : {})}
         />

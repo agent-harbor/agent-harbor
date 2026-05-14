@@ -98,14 +98,11 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
   const [textResponse, setTextResponse] = createSignal('');
   const [selectedOption, setSelectedOption] = createSignal<string | null>(null);
   const [iframeHeight, setIframeHeight] = createSignal(360);
+  const feedbackType = () => props.feedbackType.toLowerCase().replace('customform', 'custom_form');
   let iframeRef: HTMLIFrameElement | undefined;
 
   onMount(() => {
-    if (
-      props.feedbackType !== 'custom_form' ||
-      !props.contentUrl ||
-      typeof window === 'undefined'
-    ) {
+    if (feedbackType() !== 'custom_form' || !props.contentUrl || typeof window === 'undefined') {
       return;
     }
     const handler = createFeedbackMessageHandler({
@@ -162,7 +159,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
 
       <AttachmentList attachments={props.attachments} contentUrl={props.contentUrl} />
 
-      <Show when={props.feedbackType === 'custom_form' && props.contentUrl}>
+      <Show when={feedbackType() === 'custom_form' && props.contentUrl}>
         <iframe
           ref={iframeRef}
           src={props.contentUrl}
@@ -174,7 +171,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
       </Show>
 
       {/* Confirmation: Approve / Reject */}
-      <Show when={props.feedbackType === 'confirmation'}>
+      <Show when={feedbackType() === 'confirmation'}>
         <div class="flex gap-2 mt-2">
           <button
             onClick={() => handleConfirm(true)}
@@ -192,7 +189,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
       </Show>
 
       {/* Options: Radio buttons */}
-      <Show when={props.feedbackType === 'options' && props.options}>
+      <Show when={feedbackType() === 'options' && props.options}>
         <div class="mt-2">
           <For each={props.options}>
             {opt => (
@@ -227,18 +224,20 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
       </Show>
 
       {/* Question: Text area */}
-      <Show when={props.feedbackType === 'question'}>
+      <Show when={feedbackType() === 'question'}>
         <div class="mt-2">
           <textarea
             value={textResponse()}
             onInput={e => setTextResponse(e.currentTarget.value)}
             placeholder="Type your response..."
             class="bg-gray-800 border border-gray-700 text-gray-200 rounded p-2 text-sm w-full min-h-[80px] font-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+            data-testid="feedback-response-textarea"
           />
           <button
             onClick={handleTextSubmit}
             disabled={!textResponse()}
             class="mt-1 bg-cyan-500 hover:bg-cyan-400 text-gray-950 rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
+            data-testid="feedback-response-submit"
           >
             Submit
           </button>
@@ -246,7 +245,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
       </Show>
 
       {/* Information: Acknowledge */}
-      <Show when={props.feedbackType === 'information'}>
+      <Show when={feedbackType() === 'information'}>
         <button
           onClick={() => props.onRespond(props.feedbackId, { acknowledged: true })}
           class="mt-2 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"

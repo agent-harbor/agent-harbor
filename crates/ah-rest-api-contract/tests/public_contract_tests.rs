@@ -16,6 +16,73 @@ fn repo_root() -> PathBuf {
 }
 
 #[test]
+fn test_generated_openapi_output_validates_current_contract_types() {
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize generated OpenAPI schema");
+    let openapi_version = generated
+        .get("openapi")
+        .and_then(Value::as_str)
+        .expect("generated OpenAPI output must include an openapi version");
+    assert!(
+        openapi_version.starts_with("3."),
+        "generated OpenAPI output must be OpenAPI 3.x, got {openapi_version}"
+    );
+
+    let schemas = generated
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("generated OpenAPI output must contain components.schemas");
+    let required_contract_schemas = [
+        "CreateTaskRequest",
+        "CreateTaskResponse",
+        "TaskSessionsResponse",
+        "TaskSessionInfo",
+        "SessionPromptRequest",
+        "SessionPromptResponse",
+        "ConversationExportResponse",
+        "TaskDiffResponse",
+        "SessionDiffResponse",
+        "ListSessionFilesResponse",
+        "SessionFileDiffResponse",
+        "SessionTimelineResponse",
+        "SessionBranchFromMomentResponse",
+        "CreateFeedbackRequest",
+        "FeedbackResponse",
+        "FeedbackListResponse",
+        "RespondToFeedbackRequest",
+        "RespondToFeedbackResponse",
+        "ListContextFilesResponse",
+        "AppendContextFileRequest",
+        "UserPreferences",
+        "UpdatePreferencesRequest",
+        "ResearchThreadsResponse",
+        "FeatureCatalogResponse",
+    ];
+    let missing: Vec<_> = required_contract_schemas
+        .iter()
+        .copied()
+        .filter(|schema| !schemas.contains_key(*schema))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "generated OpenAPI output is missing current REST contract schemas: {missing:#?}"
+    );
+
+    let published_path = repo_root().join("public-repo/api/openapi.json");
+    let published: Value = serde_json::from_str(
+        &std::fs::read_to_string(&published_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", published_path.display())),
+    )
+    .unwrap_or_else(|err| panic!("parse {}: {err}", published_path.display()));
+    assert_eq!(
+        published,
+        generated,
+        "{} must match ah_rest_api_contract::openapi_schema()",
+        published_path.display()
+    );
+}
+
+#[test]
 fn test_workspace_config_public_contract_omits_execution_host_id() {
     let workspace = WorkspaceConfig {
         snapshot_preference: vec!["zfs".to_string(), "btrfs".to_string()],
