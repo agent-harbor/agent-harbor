@@ -1,0 +1,113 @@
+{
+  "name": "agent-harbor-vscode-extension",
+  "displayName": "Agent Harbor",
+  "description": "VS Code integration for the local Agent Harbor daemon.",
+  "version": "0.0.1",
+  "private": true,
+  "publisher": "agent-harbor",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/blocksense-network/agent-harbor.git",
+    "directory": "ide-plugins/vscode"
+  },
+  "engines": {
+    "vscode": "^1.107.0",
+    "node": ">=20.0.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:agentHarbor.daemon.showDiagnostics"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "clean": "rm -rf dist *.vsix",
+    "build:libs": "yarn workspace @agent-harbor/rest-client build && yarn workspace @agent-harbor/sse-client build",
+    "build:extension": "vite build --config vite.config.extension.ts",
+    "build:webview": "vite build --config vite.config.webview.ts",
+    "build": "yarn run build:libs && yarn run build:extension && yarn run build:webview",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/wdio/tsconfig.json --noEmit",
+    "test:unit": "yarn run build:libs && vitest run",
+    "test:wdio": "yarn run build && yarn run test:wdio:activation && yarn run test:wdio:daemon-discovery",
+    "test:wdio:activation": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/smoke/activation.e2e.ts",
+    "test:wdio:daemon-discovery": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/smoke/daemon-discovery.e2e.ts",
+    "vscode:package": "yarn run build && vsce package --out dist/agent-harbor-vscode.vsix --no-dependencies"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "agentHarbor.daemon.showDiagnostics",
+        "title": "Agent Harbor: Show Daemon Diagnostics",
+        "category": "Agent Harbor"
+      }
+    ],
+    "configuration": {
+      "title": "Agent Harbor",
+      "properties": {
+        "agentHarbor.daemonUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Override the auto-discovered daemon URL, for example `http://127.0.0.1:3001`."
+        },
+        "agentHarbor.autoStartDaemon": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "markdownDescription": "Launch `ah webui --background` when no daemon can be discovered."
+        },
+        "agentHarbor.ahPath": {
+          "type": "string",
+          "default": "ah",
+          "scope": "machine",
+          "markdownDescription": "Path to the `ah` binary used for daemon auto-start."
+        },
+        "agentHarbor.pidFilePath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "Override the production `webui.pid` discovery path. Intended for editor test harnesses and unusual installations."
+        },
+        "agentHarbor.probeIntervalMs": {
+          "type": "number",
+          "default": 1000,
+          "minimum": 250,
+          "scope": "machine",
+          "markdownDescription": "Daemon health/capabilities probe cadence in milliseconds."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "@agent-harbor/rest-client": "workspace:*",
+    "@agent-harbor/sse-client": "workspace:*",
+    "solid-js": "^1.9.12"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@types/vscode": "1.107.0",
+    "@vscode/vsce": "^3.9.1",
+    "@wdio/cli": "^8.46.0",
+    "@wdio/globals": "^8.46.0",
+    "@wdio/local-runner": "^8.46.0",
+    "@wdio/mocha-framework": "^8.46.0",
+    "@wdio/spec-reporter": "^8.43.0",
+    "@wdio/types": "^8.41.0",
+    "ts-node": "^10.9.2",
+    "typescript": "5.9.3",
+    "vite": "^7.1.9",
+    "vite-plugin-solid": "^2.11.9",
+    "vitest": "^3.2.4",
+    "wdio-vscode-service": "^6.1.4",
+    "webdriverio": "^8.46.0"
+  },
+  "ts-node": {
+    "compilerOptions": {
+      "module": "CommonJS",
+      "moduleResolution": "Node"
+    }
+  }
+}

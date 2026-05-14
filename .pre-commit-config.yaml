@@ -62,8 +62,8 @@ repos:
         entry: |
           bash -c 'set -e; limit="$LIMIT"; [ -z "$limit" ] && limit=1048576; rc=0; for f in "$@"; do [ -f "$f" ] || continue; sz=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f"); if [ "$sz" -gt "$limit" ]; then echo "File too large: $f ($sz bytes)"; rc=1; fi; done; exit $rc' --
         language: system
-        # Exclude vendored third-party files that exceed the size limit
-        exclude: ^third_party/detours-rs/
+        # Exclude vendored third-party files and source-controlled lockfiles that exceed the size limit.
+        exclude: (^third_party/detours-rs/|^yarn\.lock$)
         stages: [pre-commit, pre-push, manual]
         types: [file]
 

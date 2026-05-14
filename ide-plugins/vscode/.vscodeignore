@@ -1,0 +1,15 @@
+*.gitignore
+.gitignore
+src/**
+test/**
+*.ts
+*.map
+**/*.map
+tsconfig*.json
+vite.config.*.ts
+vitest.config.ts
+node_modules/**
+.tmp/**
+coverage/**
+test-results/**
+resources/**

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M3 REST API extensions after the verified M2 editor scenario library. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
+  :next_steps: Start M5 VS Code sidebar webview after the verified M4 extension scaffold. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
   :last_updated: 2026-05-14
-  :current_milestone: M3
-  :executive_summary: M0-M2 foundation is implemented through the shared harness and verified editor scenario library; editor milestones still require real-editor/real-daemon E2E evidence and live-retarget remains probe-gated.
+  :current_milestone: M5
+  :executive_summary: M0-M4 are implemented through the VS Code extension scaffold, daemon PID-file discovery, auto-start, and status-bar smoke coverage; richer editor UI milestones still require real-editor/real-daemon E2E evidence and live-retarget remains probe-gated.
   :END:
 
 * Introduction
@@ -363,7 +363,7 @@
 
 ** M4: VS Code extension scaffold + daemon discovery + status bar
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M0 M1 M2 M3
    :END:
 
@@ -379,29 +379,31 @@
       and =AH ✗ disconnected= otherwise.
 
 *** Deliverables
-    - [ ] =ide-plugins/vscode/package.json= — engines, activation events,
+    - [X] =ide-plugins/vscode/package.json= — engines, activation events,
       contribution points (status bar item, one command).
-    - [ ] =ide-plugins/vscode/vite.config.extension.ts= and
+    - [X] =ide-plugins/vscode/vite.config.extension.ts= and
       =vite.config.webview.ts= (the webview build is unused this milestone but
       scaffolded for M5).
-    - [ ] =src/extension.ts= — activation, daemon discovery via PID file,
+    - [X] =src/extension.ts= — activation, daemon discovery via PID file,
       health probe loop, status bar item.
-    - [ ] =src/daemon-client.ts= — REST + SSE wrappers around
+    - [X] =src/daemon-client.ts= — REST + SSE wrappers around
       =@agent-harbor/rest-client= / =@agent-harbor/sse-client=.
-    - [ ] Auto-launch fallback: when daemon absent and
+    - [X] Auto-launch fallback: when daemon absent and
       =agentHarbor.autoStartDaemon= is true, spawn =ah webui --background= and
       wait for the PID file.
-    - [ ] Justfile target =just ide-build-vscode-vsix=.
+    - [X] Justfile target =just ide-build-vscode-vsix=.
 
 *** Verification
     - test_name: e2e_vscode_activation_smoke
       file: ide-plugins/vscode/test/wdio/specs/smoke/activation.e2e.ts
       description: Install .vsix into a clean VS Code Insiders, discover the harness-started daemon via the PID file, call the real health/capabilities endpoints, and verify the status-bar item reflects daemon disconnect/reconnect without a mocked REST client
-      status: pending
+      status: passed 2026-05-14
+      note: Verified with WDIO against cached VS Code Insiders 1.121.0 under Xvfb. The spec uses a real harness-started =ah daemon serve= process, production PID-file discovery, production REST health/capabilities probes, and status-bar disconnect/reconnect assertions through the VS Code extension host.
     - test_name: e2e_vscode_daemon_auto_start
       file: ide-plugins/vscode/test/wdio/specs/smoke/daemon-discovery.e2e.ts
       description: With no daemon running, activation triggers auto-launch through the configured ah binary, writes/discovers the PID file, and status bar reports connected within 5 seconds; evidence records the spawned process id and port
-      status: pending
+      status: passed 2026-05-14
+      note: Verified with WDIO against cached VS Code Insiders 1.121.0 under Xvfb. The spec starts from a fresh PID-file path, launches the configured =ah= wrapper which execs the real debug =ah webui= path, verifies connected status through the extension host, and persists spawned/discovered PID and port evidence under ignored WDIO test-results.
 
 ** M5: VS Code sidebar webview + Active Tasks accordion + Activity Timeline (read-only)
    :PROPERTIES:
