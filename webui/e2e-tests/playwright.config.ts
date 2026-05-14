@@ -173,6 +173,7 @@ export default defineConfig({
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',
+        '**/complete-rest-m13-open-ide-modes.spec.ts',
         '**/spec-suggestions.spec.ts',
       ],
     },

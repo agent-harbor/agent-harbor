@@ -4863,6 +4863,16 @@ pub struct FeatureCatalogResponse {
 // User Preferences API Types
 // =============================================================================
 
+/// Supported IDE choices for local `agent-harbor://task/...` Open IDE actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum OpenIdePreference {
+    Vscode,
+    Cursor,
+    Windsurf,
+}
+
 /// User preferences for the dashboard and UI behavior.
 ///
 /// Each field is optional so that partial updates (merge semantics) are possible:
@@ -4880,6 +4890,9 @@ pub struct UserPreferences {
     /// Theme preference (e.g. "light", "dark", "system").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Preferred IDE for local `agent-harbor://task/...` Open IDE actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_ide_preference: Option<OpenIdePreference>,
 }
 
 /// Request body for `PUT /api/v1/user/preferences`.
@@ -4896,6 +4909,40 @@ pub struct UpdatePreferencesRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_preferences_open_ide_preference_roundtrip() {
+        let json = r#"{"open_ide_preference":"cursor","theme":"system"}"#;
+        let preferences: UserPreferences =
+            serde_json::from_str(json).expect("preferences JSON should parse");
+
+        assert_eq!(
+            preferences.open_ide_preference,
+            Some(OpenIdePreference::Cursor)
+        );
+        assert_eq!(preferences.theme.as_deref(), Some("system"));
+
+        let serialized =
+            serde_json::to_value(&preferences).expect("preferences should serialize to JSON");
+        assert_eq!(serialized["open_ide_preference"], "cursor");
+        assert_eq!(serialized["theme"], "system");
+        assert!(
+            serialized.get("auto_show_inbox").is_none(),
+            "unset optional preferences should remain omitted"
+        );
+    }
+
+    #[test]
+    fn user_preferences_reject_unknown_open_ide_preference() {
+        let err =
+            serde_json::from_str::<UserPreferences>(r#"{"open_ide_preference":"agent-harbor-fs"}"#)
+                .expect_err("unknown Open IDE preferences must not satisfy the REST contract");
+
+        assert!(
+            err.to_string().contains("unknown variant"),
+            "unexpected error for invalid Open IDE preference: {err}"
+        );
+    }
 
     /// Round-trip test for SubAgent event: serialize to JSON and deserialize back.
     #[test]

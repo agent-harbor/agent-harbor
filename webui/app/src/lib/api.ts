@@ -148,6 +148,9 @@ export type {
   // Conversation export types
   ConversationExportDownloadFormat,
   ConversationExportDocument,
+  // User preferences types
+  OpenIdePreference,
+  UserPreferences,
 } from '@agent-harbor/rest-client';
 
 // Re-export error classes

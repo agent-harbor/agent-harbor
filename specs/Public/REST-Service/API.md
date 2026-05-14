@@ -1732,13 +1732,16 @@ merge semantics: only the fields present in the request body are updated.
   ```json
   {
     "auto_show_inbox": true,
-    "theme": "dark"
+    "theme": "dark",
+    "open_ide_preference": "vscode"
   }
   ```
 
   Notes:
   - Returns an empty object `{}` when no preferences have been saved yet.
   - Fields that have never been set are omitted from the response.
+  - `open_ide_preference`, when set, is one of `vscode`, `cursor`, or `windsurf`
+    and is consumed by the client-side `agent-harbor://task/...` Open IDE flow.
 
 - `PUT /api/v1/user/preferences` - Update user preferences (merge).
 
@@ -1746,7 +1749,8 @@ merge semantics: only the fields present in the request body are updated.
 
   ```json
   {
-    "auto_show_inbox": false
+    "auto_show_inbox": false,
+    "open_ide_preference": "cursor"
   }
   ```
 
@@ -1755,7 +1759,8 @@ merge semantics: only the fields present in the request body are updated.
   ```json
   {
     "auto_show_inbox": false,
-    "theme": "dark"
+    "theme": "dark",
+    "open_ide_preference": "cursor"
   }
   ```
 

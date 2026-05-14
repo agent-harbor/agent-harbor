@@ -66,6 +66,7 @@ import { ContextFilesPanel } from '../../../components/task-details/ContextFiles
 import { SessionBreadcrumbs } from '../../../components/task-details/SessionBreadcrumbs';
 import { ManagerPopupHeader } from '../../../components/task-details/ManagerPopupHeader';
 import { SessionTimelineScrubber } from '../../../components/task-details/SessionTimelineScrubber';
+import { OpenInIdeButton } from '../../../components/task-details/OpenInIdeButton';
 import { useSessionDetails } from '../../../hooks/useSessionDetails';
 import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
@@ -1107,6 +1108,12 @@ export default function TaskDetailsPage() {
               {semanticIndexStatus()!.documentCount ?? 0} docs
             </span>
           </Show>
+
+          <OpenInIdeButton
+            taskId={taskId() ?? ''}
+            session={task() ?? null}
+            platformMode={capabilities().mode}
+          />
 
           <div class="flex items-center gap-1" data-testid="conversation-export-actions">
             <ExportButton

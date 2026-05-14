@@ -3337,6 +3337,8 @@ export interface ConversationExportDocument {
  *
  * All fields are optional to support partial updates (merge semantics).
  */
+export type OpenIdePreference = 'vscode' | 'cursor' | 'windsurf';
+
 export interface UserPreferences {
   /** Auto-show inbox when tasks need input */
   auto_show_inbox?: boolean;
@@ -3344,6 +3346,8 @@ export interface UserPreferences {
   agent_selection?: unknown;
   /** Theme preference (e.g. "light", "dark", "system") */
   theme?: string;
+  /** Preferred IDE for local `agent-harbor://task/...` Open IDE actions */
+  open_ide_preference?: OpenIdePreference;
 }
 
 /**

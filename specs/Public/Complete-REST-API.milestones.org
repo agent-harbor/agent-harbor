@@ -547,28 +547,31 @@ mutating an active branch without forking.
 
 ** M13: WebUI Open IDE button via local URL scheme
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-- [ ] Add an =OpenInIdeButton= that synthesizes =agent-harbor://task/...=
+- [X] Add an =OpenInIdeButton= that synthesizes =agent-harbor://task/...=
   links in local mode.
-- [ ] Show remote/hosted connection instructions instead of attempting server
+- [X] Show remote/hosted connection instructions instead of attempting server
   process launch.
-- [ ] Store IDE preference in user preferences.
-- [ ] Add no new server endpoint.
+- [X] Store IDE preference in user preferences.
+- [X] Add no new server endpoint.
 
 *** Verification
 - test_name: test_open_ide_deep_link_synthesis
   description: Deep-link helper produces correct local URLs for supported IDE and workspace shapes.
-  status: pending
+  status: passed
 - test_name: story_task_details_open_ide_local_and_remote
   description: Storybook covers local deep-link and remote instructions-popover variants.
-  status: pending
+  status: passed
 - test_name: e2e_complete_rest_m13_browser_open_ide_modes
   description: Browser-driven Task Details in local mode attempts an agent-harbor://task deep link without server calls, while hosted mode shows copyable SSH/remote IDE instructions and persists IDE preference.
-  status: pending
+  status: passed
+- test_name: complete_rest_m13_does_not_define_open_ide_endpoint
+  description: Regression guard proves no server-side Open IDE endpoint is registered or added to the coverage matrix.
+  status: passed
 
 *** Implementation Details
 This milestone is intentionally client-only. The REST spec already rejects a

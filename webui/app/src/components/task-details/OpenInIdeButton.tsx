@@ -1,0 +1,257 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
+
+import { apiClient, type Session, type UserPreferences } from '../../lib/api';
+import {
+  DEFAULT_OPEN_IDE_PREFERENCE,
+  OPEN_IDE_OPTIONS,
+  buildOpenIdeTaskUrl,
+  buildRemoteIdeInstructions,
+  isLocalConnectionMode,
+  normalizeOpenIdePreference,
+  type OpenIdeTaskLinkInput,
+  type OpenIdePreference,
+  type PlatformConnectionMode,
+} from '../../viewmodel/open-ide-vm';
+
+export interface OpenInIdePreferencesClient {
+  getUserPreferences(): Promise<UserPreferences>;
+  updateUserPreferences(preferences: Partial<UserPreferences>): Promise<UserPreferences>;
+}
+
+export interface OpenInIdeButtonProps {
+  taskId: string;
+  session?: Session | null;
+  platformMode: PlatformConnectionMode;
+  preferencesClient?: OpenInIdePreferencesClient;
+  initialIdePreference?: OpenIdePreference;
+  autoLoadPreference?: boolean;
+  openExternal?: (url: string) => void;
+  copyText?: (text: string) => Promise<void> | void;
+  controlId?: string;
+}
+
+function openExternalUrl(url: string): void {
+  if (typeof window === 'undefined') return;
+  window.open(url, '_self', 'noopener');
+}
+
+async function copyToClipboard(text: string): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.clipboard) return;
+  await navigator.clipboard.writeText(text);
+}
+
+export function OpenInIdeButton(props: OpenInIdeButtonProps) {
+  const preferencesClient = createMemo(() => props.preferencesClient ?? apiClient);
+  const [selectedIde, setSelectedIde] = createSignal<OpenIdePreference>(
+    normalizeOpenIdePreference(props.initialIdePreference ?? DEFAULT_OPEN_IDE_PREFERENCE),
+  );
+  const [remoteInstructionsOpen, setRemoteInstructionsOpen] = createSignal(false);
+  const [errorMessage, setErrorMessage] = createSignal<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = createSignal<string | null>(null);
+  const controlId = createMemo(() => props.controlId ?? 'open-ide-preference');
+
+  const sessionId = createMemo(() => props.session?.id ?? undefined);
+  const workspace = createMemo(() => props.session?.workspace ?? null);
+  const openInput = createMemo<OpenIdeTaskLinkInput>(() => {
+    const input: OpenIdeTaskLinkInput = {
+      taskId: props.taskId,
+      idePreference: selectedIde(),
+    };
+    const currentSessionId = sessionId();
+    const currentWorkspace = workspace();
+    if (currentSessionId !== undefined) input.sessionId = currentSessionId;
+    if (currentWorkspace !== null) input.workspace = currentWorkspace;
+    return input;
+  });
+
+  const remoteInstructions = createMemo(() => buildRemoteIdeInstructions(openInput()));
+
+  onMount(() => {
+    if (props.autoLoadPreference === false) return;
+    void preferencesClient()
+      .getUserPreferences()
+      .then(preferences => {
+        setSelectedIde(normalizeOpenIdePreference(preferences.open_ide_preference));
+      })
+      .catch(() => {
+        // Preference loading should never block the primary Open IDE action.
+      });
+  });
+
+  const persistIdePreference = (preference: OpenIdePreference) => {
+    if (selectedIde() === preference) return;
+    setSelectedIde(preference);
+    setErrorMessage(null);
+    void preferencesClient()
+      .updateUserPreferences({ open_ide_preference: preference })
+      .then(preferences => {
+        setSelectedIde(normalizeOpenIdePreference(preferences.open_ide_preference ?? preference));
+      })
+      .catch(error => {
+        setErrorMessage(error instanceof Error ? error.message : 'Failed to save IDE preference');
+      });
+  };
+
+  const handleOpenClick = () => {
+    setErrorMessage(null);
+    setCopyFeedback(null);
+    if (!isLocalConnectionMode(props.platformMode)) {
+      setRemoteInstructionsOpen(true);
+      return;
+    }
+
+    try {
+      const url = buildOpenIdeTaskUrl(openInput());
+      (props.openExternal ?? openExternalUrl)(url);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Failed to build IDE deep link');
+    }
+  };
+
+  const handleCopy = async (key: string, text: string) => {
+    setErrorMessage(null);
+    try {
+      await (props.copyText ?? copyToClipboard)(text);
+      setCopyFeedback(key);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Failed to copy command');
+    }
+  };
+
+  return (
+    <div class="relative flex items-center gap-1" data-testid="open-ide-control">
+      <label class="sr-only" for={controlId()}>
+        Preferred IDE
+      </label>
+      <select
+        id={controlId()}
+        class="rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+        value={selectedIde()}
+        onInput={event =>
+          persistIdePreference(normalizeOpenIdePreference(event.currentTarget.value))
+        }
+        onChange={event =>
+          persistIdePreference(normalizeOpenIdePreference(event.currentTarget.value))
+        }
+        data-testid="open-ide-preference"
+      >
+        <For each={OPEN_IDE_OPTIONS}>
+          {option => <option value={option.id}>{option.label}</option>}
+        </For>
+      </select>
+
+      <button
+        type="button"
+        class="inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+        onClick={handleOpenClick}
+        data-testid="open-ide-button"
+        aria-haspopup={isLocalConnectionMode(props.platformMode) ? undefined : 'dialog'}
+        aria-expanded={
+          isLocalConnectionMode(props.platformMode) ? undefined : remoteInstructionsOpen()
+        }
+      >
+        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M4 5a2 2 0 012-2h8l6 6v10a2 2 0 01-2 2H6a2 2 0 01-2-2V5z"
+          />
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 3v6h6" />
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 15l2 2 4-4" />
+        </svg>
+        <span>Open IDE</span>
+      </button>
+
+      <Show when={remoteInstructionsOpen()}>
+        <div
+          role="dialog"
+          aria-label="Remote IDE instructions"
+          class="absolute right-0 top-8 z-20 w-96 max-w-[calc(100vw-2rem)] rounded border border-bdr bg-surface-card p-3 shadow-xl"
+          data-testid="open-ide-remote-instructions"
+        >
+          <div class="mb-2 flex items-center justify-between gap-3">
+            <div>
+              <div class="text-xs font-semibold text-heading">Remote workspace</div>
+              <div class="text-[11px] text-muted">{remoteInstructions().host}</div>
+            </div>
+            <button
+              type="button"
+              class="rounded px-1.5 py-1 text-xs text-muted hover:bg-surface-hover hover:text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              onClick={() => setRemoteInstructionsOpen(false)}
+            >
+              Close
+            </button>
+          </div>
+
+          <div class="space-y-2 text-xs">
+            <div>
+              <div class="mb-1 text-[11px] uppercase text-muted">SSH</div>
+              <div class="flex items-center gap-2">
+                <code
+                  class="min-w-0 flex-1 overflow-x-auto rounded border border-bdr bg-surface-page px-2 py-1 text-[11px] text-primary"
+                  data-testid="open-ide-ssh-command"
+                >
+                  {remoteInstructions().sshCommand}
+                </code>
+                <button
+                  type="button"
+                  class="rounded border border-bdr px-2 py-1 text-[11px] text-secondary hover:text-brand"
+                  onClick={() => void handleCopy('ssh', remoteInstructions().sshCommand)}
+                  data-testid="copy-ssh-command"
+                >
+                  Copy
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div class="mb-1 text-[11px] uppercase text-muted">
+                {remoteInstructions().ide.label}
+              </div>
+              <div class="flex items-center gap-2">
+                <code
+                  class="min-w-0 flex-1 overflow-x-auto rounded border border-bdr bg-surface-page px-2 py-1 text-[11px] text-primary"
+                  data-testid="open-ide-remote-command"
+                >
+                  {remoteInstructions().ideCommand}
+                </code>
+                <button
+                  type="button"
+                  class="rounded border border-bdr px-2 py-1 text-[11px] text-secondary hover:text-brand"
+                  onClick={() => void handleCopy('ide', remoteInstructions().ideCommand)}
+                  data-testid="copy-remote-ide-command"
+                >
+                  Copy
+                </button>
+              </div>
+            </div>
+
+            <Show when={remoteInstructions().devcontainerName}>
+              <p class="text-[11px] text-muted" data-testid="open-ide-devcontainer-note">
+                Reopen the workspace in devcontainer {remoteInstructions().devcontainerName}.
+              </p>
+            </Show>
+
+            <Show when={copyFeedback()}>
+              <p class="text-[11px] text-brand" data-testid="open-ide-copy-feedback">
+                Copied {copyFeedback() === 'ssh' ? 'SSH command' : 'IDE command'}.
+              </p>
+            </Show>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={errorMessage()}>
+        <span class="text-xs text-status-error" data-testid="open-ide-error">
+          {errorMessage()}
+        </span>
+      </Show>
+    </div>
+  );
+}

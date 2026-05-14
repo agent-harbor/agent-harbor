@@ -344,6 +344,7 @@ export type {
   LeaderboardResponse,
   LeaderboardFilters,
   // User preferences types
+  OpenIdePreference,
   UserPreferences,
 } from './types.js';
 

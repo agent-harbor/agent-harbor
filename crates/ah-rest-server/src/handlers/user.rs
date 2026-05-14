@@ -99,6 +99,9 @@ pub async fn update_preferences(
     if body.preferences.theme.is_some() {
         existing.theme = body.preferences.theme;
     }
+    if body.preferences.open_ide_preference.is_some() {
+        existing.open_ide_preference = body.preferences.open_ide_preference;
+    }
 
     write_preferences(&existing)?;
     Ok(Json(existing))

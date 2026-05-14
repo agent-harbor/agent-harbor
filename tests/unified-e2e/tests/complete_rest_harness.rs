@@ -56,6 +56,38 @@ fn verify_complete_rest_coverage_matrix() {
     .expect("coverage matrix must cover every implemented REST endpoint");
 }
 
+#[test]
+fn complete_rest_m13_does_not_define_open_ide_endpoint() {
+    let root = repo_root();
+    let server_routes = std::fs::read_to_string(root.join("crates/ah-rest-server/src/server.rs"))
+        .expect("server routes should be readable");
+    let coverage_matrix =
+        std::fs::read_to_string(root.join("tests/unified-e2e/complete-rest-coverage.yaml"))
+            .expect("coverage matrix should be readable");
+    let forbidden_fragments = ["/open/ide", "/open-ide", "/ide/open", "/ide"];
+
+    for fragment in forbidden_fragments {
+        assert!(
+            !server_routes.contains(fragment),
+            "M13 is client-only; server.rs must not register an Open IDE endpoint containing {fragment}"
+        );
+    }
+
+    for line in coverage_matrix
+        .lines()
+        .filter(|line| line.trim_start().starts_with("- endpoint:"))
+    {
+        let endpoint = line.to_ascii_lowercase();
+        assert!(
+            !endpoint.contains("/open/ide")
+                && !endpoint.contains("/open-ide")
+                && !endpoint.contains("/ide/open")
+                && !endpoint.ends_with("/ide"),
+            "M13 must not add a fake REST coverage endpoint for Open IDE: {line}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_complete_rest_harness_captures_evidence_bundle() {
     let failing = r#"
