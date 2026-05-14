@@ -42,16 +42,37 @@ LOCAL_HOST = "127.0.0.1"
 class AgentSpec:
     name: str
     binaries: tuple[str, ...]
+    ah_command: str
     default_host: str
     ca_support: str
     ca_envs: tuple[str, ...]
     redirector: str
+    smoke_model: str | None = None
+
+
+@dataclass(frozen=True)
+class CaptureStats:
+    capture_events: int
+    capture_bytes: int
+    plaintext_files: int
+    plaintext_bytes: int
+    mitmproxy_flows: int
+    mitmproxy_plaintext_bytes: int
+
+    @property
+    def captured_plaintext(self) -> bool:
+        return (
+            self.capture_events > 0
+            or self.plaintext_files > 0
+            or self.mitmproxy_flows > 0
+        )
 
 
 AGENTS: dict[str, AgentSpec] = {
     "claude": AgentSpec(
         name="claude",
         binaries=("claude",),
+        ah_command="claude",
         default_host="api.anthropic.com",
         ca_support="Node runtime; NODE_EXTRA_CA_CERTS is expected to work.",
         ca_envs=("node",),
@@ -60,6 +81,7 @@ AGENTS: dict[str, AgentSpec] = {
     "codex": AgentSpec(
         name="codex",
         binaries=("codex",),
+        ah_command="codex",
         default_host="chatgpt.com",
         ca_support="Best effort; Codex trust-store behavior depends on the installed release/auth mode.",
         ca_envs=("node", "curl"),
@@ -68,7 +90,8 @@ AGENTS: dict[str, AgentSpec] = {
     "opencode": AgentSpec(
         name="opencode",
         binaries=("opencode", "opencode-local"),
-        default_host="api.openai.com",
+        ah_command="opencode",
+        default_host="opencode.ai",
         ca_support="Best effort; set AH_MITM_HOST/ROUTE to the provider actually configured for OpenCode.",
         ca_envs=("node", "curl"),
         redirector="native",
@@ -76,10 +99,21 @@ AGENTS: dict[str, AgentSpec] = {
     "cursor": AgentSpec(
         name="cursor",
         binaries=("cursor-agent",),
+        ah_command="cursor",
         default_host="api2.cursor.sh",
         ca_support="Best effort; Cursor CLI CA injection support is not guaranteed.",
         ca_envs=("node", "curl"),
         redirector="native",
+        smoke_model="auto",
+    ),
+    "gemini": AgentSpec(
+        name="gemini",
+        binaries=("gemini",),
+        ah_command="gemini",
+        default_host="cloudcode-pa.googleapis.com",
+        ca_support="Best effort; Gemini CLI endpoint and CA behavior depend on auth mode.",
+        ca_envs=("node",),
+        redirector="node",
     ),
 }
 
@@ -137,10 +171,92 @@ def which_agent(spec: AgentSpec) -> str:
     )
 
 
-def agent_command(spec: AgentSpec, binary: str, prompt: str) -> list[str]:
+def which_ah() -> str:
+    override = env_first("AH_MITM_AH_BIN", "AH_BIN")
+    if override:
+        return override
+
+    root = repo_root()
+    found = find_file(
+        [
+            root / "target" / "debug" / "ah",
+            root / "target" / "release" / "ah",
+        ]
+    )
+    if found:
+        return str(found)
+
+    resolved = shutil.which("ah")
+    if resolved:
+        return resolved
+
+    raise HarnessError("ah binary not found. Build it with: cargo build -p ah")
+
+
+def ah_agent_command(spec: AgentSpec, prompt: str) -> list[str]:
+    command = [
+        which_ah(),
+        spec.ah_command,
+        "--non-interactive",
+        "--no-record",
+        "--no-viewer",
+        "--no-sandbox",
+        "--working-copy",
+        "in-place",
+        "--fs-snapshots",
+        "disable",
+    ]
+    if (
+        model := env_first(f"{spec.name.upper()}_MODEL", "AH_MITM_MODEL")
+        or spec.smoke_model
+    ):
+        command.extend(["--model", model])
+    command.append(prompt)
+    if env_first("AH_MITM_PRESERVE_HOME", "AH_MITM_USE_REAL_HOME") != "0":
+        home = Path.home()
+        command.extend(["--", f"HOME={home}"])
+        xdg_config_home = os.environ.get("XDG_CONFIG_HOME") or str(home / ".config")
+        command.append(f"XDG_CONFIG_HOME={xdg_config_home}")
+    return command
+
+
+def smoke_process_env(outdir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    if env_first("AH_MITM_ISOLATE_AH_HOME") != "0":
+        env["AH_HOME"] = str(outdir / "ah-home")
+    enable_connect_debug(env, outdir)
+    return env
+
+
+def connect_debug_enabled() -> bool:
+    return env_first("AH_MITM_CONNECT_DEBUG") != "0"
+
+
+def enable_connect_debug(env: dict[str, str], outdir: Path) -> None:
+    if not connect_debug_enabled():
+        return
+    env.setdefault("AH_NODE_CONNECT_REDIRECT_DEBUG", "1")
+    env.setdefault(
+        "AH_NODE_CONNECT_REDIRECT_LOG",
+        str(outdir / "node-connect-redirect.log"),
+    )
+    env.setdefault("AH_CMDTRACE_CONNECT_REDIRECT_DEBUG", "1")
+    env.setdefault(
+        "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
+        str(outdir / "native-connect-redirect.log"),
+    )
+
+
+def agent_command(spec: AgentSpec, binary: str | None, prompt: str) -> list[str]:
     override = env_first("AH_MITM_AGENT_CMD")
     if override:
         return shlex.split(override)
+
+    if env_first("AH_MITM_DIRECT_AGENT") != "1":
+        return ah_agent_command(spec, prompt)
+
+    if binary is None:
+        binary = which_agent(spec)
 
     if spec.name == "claude":
         command = [binary, "--print"]
@@ -172,6 +288,13 @@ def agent_command(spec: AgentSpec, binary: str, prompt: str) -> list[str]:
         command.append(prompt)
         return command
 
+    if spec.name == "gemini":
+        command = [binary]
+        if model := env_first("GEMINI_MODEL", "AH_MITM_MODEL"):
+            command.extend(["--model", model])
+        command.extend(["-p", prompt])
+        return command
+
     raise HarnessError(f"unsupported agent: {spec.name}")
 
 
@@ -196,16 +319,33 @@ def parse_route(spec: AgentSpec) -> tuple[str, str]:
     return route_host, f"{route_host}={upstream}"
 
 
-def resolve_origin(route_host: str) -> str:
+def resolve_origins(route_host: str) -> list[str]:
     explicit = env_first("ORIGIN", "AH_MITM_ORIGIN")
     if explicit:
-        return explicit
+        origins = [origin.strip() for origin in explicit.split(",") if origin.strip()]
+        if not origins:
+            raise HarnessError(
+                "invalid empty ORIGIN/AH_MITM_ORIGIN; expected host:port"
+            )
+        return origins
 
     port = int(env_first("AH_MITM_ORIGIN_PORT") or "443")
     infos = socket.getaddrinfo(route_host, port, type=socket.SOCK_STREAM)
     ipv4 = [info for info in infos if info[0] == socket.AF_INET]
-    selected = (ipv4 or infos)[0][4]
-    return f"{selected[0]}:{selected[1]}"
+    ordered = ipv4 + [info for info in infos if info[0] != socket.AF_INET]
+    origins: list[str] = []
+    seen: set[str] = set()
+    for info in ordered:
+        selected = info[4]
+        origin = f"{selected[0]}:{selected[1]}"
+        if ":" in selected[0] and not selected[0].startswith("["):
+            origin = f"[{selected[0]}]:{selected[1]}"
+        if origin not in seen:
+            seen.add(origin)
+            origins.append(origin)
+    if not origins:
+        raise HarnessError(f"no socket addresses resolved for {route_host}")
+    return origins
 
 
 def find_file(candidates: Iterable[Path]) -> Path | None:
@@ -336,9 +476,10 @@ def prepend_node_options(env: dict[str, str], shim: Path) -> None:
     env["NODE_OPTIONS"] = require if not existing else f"{require} {existing}"
 
 
-def node_redirect_rules(origin: str, route_host: str, target: str) -> str:
-    rules = [f"{origin}={target}"]
-    origin_port = origin.rsplit(":", 1)[1] if ":" in origin else "443"
+def node_redirect_rules(origins: Sequence[str], route_host: str, target: str) -> str:
+    rules = [f"{origin}={target}" for origin in origins]
+    first_origin = origins[0] if origins else ""
+    origin_port = first_origin.rsplit(":", 1)[1] if ":" in first_origin else "443"
     normalized_host = route_host.strip().rstrip(".")
     rules.append(f"{normalized_host}:{origin_port}={target}")
     if origin_port != "443":
@@ -408,26 +549,143 @@ def child_timeout() -> float | None:
     return float(value)
 
 
+def output_snippet_limit() -> int:
+    value = env_first("AH_MITM_OUTPUT_SNIPPET_BYTES")
+    if not value:
+        return 4096
+    return max(0, int(value))
+
+
+def read_file_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
+def decode_snippet(data: bytes, limit: int) -> str:
+    if limit and len(data) > limit:
+        prefix = data[:limit].decode("utf-8", errors="replace").rstrip()
+        return f"{prefix}\n... truncated {len(data) - limit} byte(s)"
+    return data.decode("utf-8", errors="replace").rstrip()
+
+
+def print_log_snippet(label: str, path: Path) -> None:
+    data = read_file_bytes(path)
+    if not data:
+        print(f"{label}: <empty>")
+        return
+    snippet = decode_snippet(data, output_snippet_limit())
+    print(f"{label}:")
+    for line in snippet.splitlines() or [""]:
+        print(f"  {line}")
+
+
+def count_ndjson(path: Path) -> tuple[int, int]:
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return 0, 0
+
+    count = 0
+    with path.open("rb") as handle:
+        for line in handle:
+            if line.strip():
+                count += 1
+    return count, size
+
+
+def iter_regular_files(root: Path) -> Iterable[Path]:
+    if not root.is_dir():
+        return
+    for path in root.rglob("*"):
+        if path.is_file():
+            yield path
+
+
+def inside(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def capture_stats(outdir: Path) -> CaptureStats:
+    capture_events, capture_bytes = count_ndjson(outdir / "captures.ndjson")
+
+    plaintext_dir = outdir / "plaintext"
+    plaintext_files = list(iter_regular_files(plaintext_dir))
+    plaintext_bytes = sum(path.stat().st_size for path in plaintext_files)
+
+    mitmproxy_files: list[Path] = []
+    mitmproxy_flow_dirs: set[Path] = set()
+    for path in iter_regular_files(outdir):
+        if inside(path, plaintext_dir) or inside(path, outdir / "mitmproxy-state"):
+            continue
+        if path.name == "request.json":
+            mitmproxy_flow_dirs.add(path.parent)
+        if path.name.startswith(("request.", "response.")):
+            mitmproxy_files.append(path)
+
+    return CaptureStats(
+        capture_events=capture_events,
+        capture_bytes=capture_bytes,
+        plaintext_files=len(plaintext_files),
+        plaintext_bytes=plaintext_bytes,
+        mitmproxy_flows=len(mitmproxy_flow_dirs),
+        mitmproxy_plaintext_bytes=sum(path.stat().st_size for path in mitmproxy_files),
+    )
+
+
+def print_run_summary(outdir: Path, rc: int) -> CaptureStats:
+    print(f"child exit code: {rc}")
+    print_log_snippet("agent stdout", outdir / "child.stdout.log")
+    stderr = read_file_bytes(outdir / "child.stderr.log")
+    if stderr:
+        print_log_snippet("agent stderr", outdir / "child.stderr.log")
+
+    stats = capture_stats(outdir)
+    print("capture summary:")
+    print(
+        f"  captures.ndjson: {stats.capture_events} event(s), "
+        f"{stats.capture_bytes} byte(s)"
+    )
+    print(
+        f"  plaintext directory: {stats.plaintext_files} file(s), "
+        f"{stats.plaintext_bytes} byte(s), path: {outdir / 'plaintext'}"
+    )
+    print(
+        f"  mitmproxy flow dumps: {stats.mitmproxy_flows} flow(s), "
+        f"{stats.mitmproxy_plaintext_bytes} request/response byte(s)"
+    )
+    if stats.captured_plaintext:
+        print("capture status: captured plaintext observed")
+    else:
+        print("capture status: no captured plaintext observed")
+    return stats
+
+
 def run_ah(
     spec: AgentSpec,
     command: Sequence[str],
     outdir: Path,
     route: str,
-    origin: str,
+    origins: Sequence[str],
     dry_run: bool,
 ) -> int:
     llm_api_proxy = find_llm_api_proxy()
     cmd = [
         llm_api_proxy,
         "raw-tls-mitm-launch",
-        "--origin",
-        origin,
         "--out-dir",
         str(outdir),
         "--route",
         route,
         *ah_ca_flags(spec),
     ]
+    for origin in origins:
+        cmd.extend(["--origin", origin])
     if upstream_ca := env_first("AH_MITM_UPSTREAM_CA_CERT"):
         cmd.extend(["--upstream-ca-cert", upstream_ca])
 
@@ -460,13 +718,15 @@ def run_ah(
         mode="ah",
         command=cmd,
         route=route,
-        origin=origin,
-        extra=extra,
+        origin=",".join(origins),
+        extra={**extra, "origins": list(origins)},
     )
     if dry_run:
         print(" ".join(shlex.quote(part) for part in cmd))
         return 0
-    return subprocess.run(cmd, timeout=child_timeout()).returncode
+    return subprocess.run(
+        cmd, timeout=child_timeout(), env=smoke_process_env(outdir)
+    ).returncode
 
 
 def run_mitmproxy_local(
@@ -497,7 +757,10 @@ def run_mitmproxy_local(
                 outdir=outdir,
                 child_timeout_s=child_timeout(),
                 ssl_insecure=env_first("AH_MITM_SSL_INSECURE") == "1",
+                inject_node_extra_ca="node" in spec.ca_envs,
             ),
+            env=smoke_process_env(outdir),
+            cwd=repo_root(),
         )
     except MitmproxyLocalCaptureError as exc:
         print(f"mitmproxy-local failed: {exc}", file=sys.stderr)
@@ -514,7 +777,7 @@ def run_mitmproxy_connect(
     command: Sequence[str],
     outdir: Path,
     route: str,
-    origin: str,
+    origins: Sequence[str],
     dry_run: bool,
 ) -> int:
     mitmdump = shutil.which(env_first("MITMDUMP", "AH_MITMDUMP") or "mitmdump")
@@ -533,7 +796,9 @@ def run_mitmproxy_connect(
     confdir = outdir / "mitmproxy-state"
     confdir.mkdir(parents=True, exist_ok=True)
     ca_path = confdir / "mitmproxy-ca-cert.pem"
-    redirect_rule = f"{origin}={LOCAL_HOST}:{port}"
+    redirect_rule = ",".join(
+        f"{origin}={LOCAL_HOST}:{port}" for origin in origins
+    )
     mitm_cmd = [
         mitmdump,
         "--mode",
@@ -554,12 +819,13 @@ def run_mitmproxy_connect(
         mode="mitmproxy-connect",
         command=command,
         route=route,
-        origin=origin,
+        origin=",".join(origins),
         extra={
             "redirect_rule": redirect_rule,
             "redirector": spec.redirector,
             "mitmproxy_command": mitm_cmd,
             "route_host": route_host,
+            "origins": list(origins),
             "ca_support": spec.ca_support,
         },
     )
@@ -582,14 +848,14 @@ def run_mitmproxy_connect(
         if not wait_for_path(ca_path):
             raise HarnessError(f"mitmproxy CA was not created: {ca_path}")
 
-        child_env = os.environ.copy()
+        child_env = smoke_process_env(outdir)
         child_env["AH_CMDTRACE_ENABLED"] = "0"
         child_env["AH_MITMPROXY_CONNECT_OUT_DIR"] = str(outdir)
         inject_process_ca(child_env, ca_path, spec)
         if spec.redirector == "node":
             node_shim = find_node_connect_shim()
             child_env["AH_NODE_CONNECT_REDIRECTS"] = node_redirect_rules(
-                origin, route_host, f"{LOCAL_HOST}:{port}"
+                origins, route_host, f"{LOCAL_HOST}:{port}"
             )
             prepend_node_options(child_env, node_shim)
         else:
@@ -627,33 +893,33 @@ def main() -> int:
     outdir = out_dir(spec.name, args.mode)
     outdir.mkdir(parents=True, exist_ok=True)
     route_host = "<unresolved>"
-    origin: str | None = None
+    origins: list[str] = []
     rc = 1
     try:
-        binary = which_agent(spec)
         prompt = env_first("AH_MITM_PROMPT") or PROMPT
+        binary = which_agent(spec) if env_first("AH_MITM_DIRECT_AGENT") == "1" else None
         command = agent_command(spec, binary, prompt)
         route_host, route = parse_route(spec)
         if args.mode in {"ah", "mitmproxy-connect"}:
-            origin = resolve_origin(route_host)
+            origins = resolve_origins(route_host)
 
         print(f"agent: {spec.name}")
         print(f"mode: {args.mode}")
         print(f"route: {route}")
-        if origin:
-            print(f"origin redirect: {origin}")
+        if origins:
+            print(f"origin redirects: {', '.join(origins)}")
         print(f"capture output directory: {outdir}")
         if args.mode == "ah":
             print(f"plaintext request/response logs: {outdir / 'plaintext'}")
         print(f"CA support: {spec.ca_support}")
 
         if args.mode == "ah":
-            rc = run_ah(spec, command, outdir, route, origin or "", args.dry_run)
+            rc = run_ah(spec, command, outdir, route, origins, args.dry_run)
         elif args.mode == "mitmproxy-local":
             rc = run_mitmproxy_local(spec, command, outdir, route, args.dry_run)
         elif args.mode == "mitmproxy-connect":
             rc = run_mitmproxy_connect(
-                spec, command, outdir, route, origin or "", args.dry_run
+                spec, command, outdir, route, origins, args.dry_run
             )
         else:
             raise HarnessError(f"unsupported mode: {args.mode}")
@@ -662,6 +928,19 @@ def main() -> int:
         rc = 1
     finally:
         if outdir.exists():
+            if not args.dry_run:
+                stats = print_run_summary(outdir, rc)
+                if (
+                    rc == 0
+                    and not stats.captured_plaintext
+                    and env_first("AH_MITM_ALLOW_EMPTY_CAPTURE") != "1"
+                ):
+                    print(
+                        "error: child succeeded but no plaintext was captured "
+                        "(set AH_MITM_ALLOW_EMPTY_CAPTURE=1 to allow this)",
+                        file=sys.stderr,
+                    )
+                    rc = 1
             print(f"capture output directory: {outdir}")
     return rc
 

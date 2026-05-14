@@ -515,9 +515,9 @@ enum Commands {
     },
     /// Prototype launcher for one child command under command-trace connect redirection and raw TLS MITM.
     RawTlsMitmLaunch {
-        /// Explicit origin IP socket address to redirect, for example 93.184.216.34:443.
-        #[arg(long)]
-        origin: SocketAddr,
+        /// Explicit origin IP socket address to redirect, for example 93.184.216.34:443. Repeat for multiple DNS answers.
+        #[arg(long = "origin", value_name = "ADDR", action = clap::ArgAction::Append, required = true)]
+        origins: Vec<SocketAddr>,
 
         /// Host address to bind the local MITM listener to.
         #[arg(long, default_value = "127.0.0.1")]
@@ -679,7 +679,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         }
         Commands::RawTlsMitmLaunch {
-            origin,
+            origins,
             host,
             out_dir,
             routes,
@@ -691,7 +691,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
-                origin,
+                origins,
                 host,
                 out_dir,
                 routes,
@@ -756,7 +756,7 @@ fn init_tracing() {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_raw_tls_mitm_launch(
-    origin: SocketAddr,
+    origins: Vec<SocketAddr>,
     host: String,
     out_dir: PathBuf,
     route_args: Vec<String>,
@@ -771,6 +771,13 @@ async fn run_raw_tls_mitm_launch(
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "child command is required",
+        )
+        .into());
+    }
+    if origins.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "at least one --origin is required",
         )
         .into());
     }
@@ -818,11 +825,15 @@ async fn run_raw_tls_mitm_launch(
     let mitm_addr = proxy.local_addr()?;
     let proxy_task = tokio::spawn(proxy.run());
 
-    let redirect_rule = format!("{origin}={mitm_addr}");
+    let redirect_rule = origins
+        .iter()
+        .map(|origin| format!("{origin}={mitm_addr}"))
+        .collect::<Vec<_>>()
+        .join(",");
     let redirector = if let Some(path) = node_connect_shim {
         Redirector::Node {
             shim_path: path,
-            redirect_rules: node_connect_redirect_rules(origin, &routes, mitm_addr),
+            redirect_rules: node_connect_redirect_rules(&origins, &routes, mitm_addr),
         }
     } else {
         Redirector::Native {
@@ -831,7 +842,8 @@ async fn run_raw_tls_mitm_launch(
         }
     };
     let launcher_metadata = serde_json::json!({
-        "origin": origin.to_string(),
+        "origin": origins[0].to_string(),
+        "origins": origins.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
         "mitm_listener": mitm_addr.to_string(),
         "redirect_rule": redirect_rule,
         "ca_cert": ca_cert_path,
@@ -949,15 +961,17 @@ impl Redirector {
 }
 
 fn node_connect_redirect_rules(
-    origin: SocketAddr,
+    origins: &[SocketAddr],
     routes: &HashMap<String, MitmRoute>,
     mitm_addr: SocketAddr,
 ) -> String {
-    let mut rules = vec![format!("{origin}={mitm_addr}")];
+    let mut rules =
+        origins.iter().map(|origin| format!("{origin}={mitm_addr}")).collect::<Vec<_>>();
+    let port = origins.first().map(SocketAddr::port).unwrap_or(443);
     for host in routes.keys() {
-        let endpoint = route_host_endpoint(host, origin.port());
+        let endpoint = route_host_endpoint(host, port);
         rules.push(format!("{endpoint}={mitm_addr}"));
-        if origin.port() != 443 {
+        if port != 443 {
             rules.push(format!(
                 "{}:443={mitm_addr}",
                 host.trim().trim_end_matches('.')

@@ -3665,6 +3665,10 @@ test-mitm-opencode mode="ah":
 test-mitm-cursor mode="ah":
     just test-mitm-agent cursor "{{mode}}"
 
+# Manual Gemini CLI MITM smoke test.
+test-mitm-gemini mode="ah":
+    just test-mitm-agent gemini "{{mode}}"
+
 # Check for outdated dependencies
 outdated:
     cargo outdated

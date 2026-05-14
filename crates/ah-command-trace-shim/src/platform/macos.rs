@@ -9,6 +9,12 @@ use ctor::ctor;
 use stackable_hooks::enable_auto_propagation;
 use tracing::info;
 
+fn hide_preload_env_if_requested() {
+    if std::env::var_os("AH_CMDTRACE_HIDE_PRELOAD_ENV").is_some() {
+        std::env::remove_var("DYLD_INSERT_LIBRARIES");
+    }
+}
+
 /// Initialize the shim on library load
 #[ctor]
 fn initialize_shim() {
@@ -43,6 +49,8 @@ fn initialize_shim() {
         // No socket configured - skip hooks but auto-propagation is still active
         info!("[ah-command-trace-shim] Shim in propagation-only mode (no socket configured)");
     }
+
+    hide_preload_env_if_requested();
 }
 
 /// Check if the shim is enabled and ready

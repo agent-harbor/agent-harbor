@@ -13,12 +13,20 @@
 //! hook path, so this milestone redirects `connect()` only.
 
 use once_cell::sync::OnceCell;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Comma-separated redirect rules:
 /// `DEST_HOST:DEST_PORT=REDIRECT_HOST:REDIRECT_PORT`.
 pub const ENV_CONNECT_REDIRECTS: &str = "AH_CMDTRACE_CONNECT_REDIRECTS";
+
+/// Opt-in debug logging for smoke tests that need to discover unmatched
+/// destination sockets. This is intentionally disabled by default because it
+/// runs inside the interposed `connect(2)` path.
+pub const ENV_CONNECT_REDIRECT_DEBUG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG";
+pub const ENV_CONNECT_REDIRECT_LOG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_LOG";
 
 #[derive(Debug, Clone, Copy)]
 struct RedirectRule {
@@ -27,6 +35,7 @@ struct RedirectRule {
 }
 
 static REDIRECT_RULES: OnceCell<Option<Vec<RedirectRule>>> = OnceCell::new();
+static DEBUG_LOG_PATH: OnceCell<Option<String>> = OnceCell::new();
 
 /// Returns true when the redirect environment is present and parses cleanly.
 pub fn is_configured() -> bool {
@@ -114,7 +123,15 @@ pub unsafe fn redirected_sockaddr(
     }
 
     let requested = unsafe { socket_addr_from_sockaddr(addr, addrlen)? };
-    let rule = rules()?.iter().find(|rule| rule.from == requested)?;
+    let Some(rules) = rules() else {
+        log_connect(requested, None, "no-rules");
+        return None;
+    };
+    let Some(rule) = rules.iter().find(|rule| rule.from == requested) else {
+        log_connect(requested, None, "no-match");
+        return None;
+    };
+    log_connect(requested, Some(rule.to), "redirect");
     sockaddr_from_socket_addr(rule.to)
 }
 
@@ -198,4 +215,54 @@ fn sockaddr_from_socket_addr(addr: SocketAddr) -> Option<(Vec<u8>, libc::socklen
 fn bytes_of<T>(value: &T) -> Vec<u8> {
     let len = mem::size_of::<T>();
     unsafe { std::slice::from_raw_parts(value as *const T as *const u8, len).to_vec() }
+}
+
+fn debug_log_path() -> Option<&'static str> {
+    DEBUG_LOG_PATH.get_or_init(parse_debug_log_path).as_ref().map(String::as_str)
+}
+
+fn parse_debug_log_path() -> Option<String> {
+    if let Ok(path) = std::env::var(ENV_CONNECT_REDIRECT_LOG) {
+        if !path.trim().is_empty() {
+            return Some(path);
+        }
+    }
+
+    let enabled = std::env::var(ENV_CONNECT_REDIRECT_DEBUG)
+        .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+
+    for name in ["AH_RAW_TLS_MITM_OUT_DIR", "AH_MITMPROXY_CONNECT_OUT_DIR"] {
+        if let Ok(outdir) = std::env::var(name) {
+            if !outdir.trim().is_empty() {
+                return Some(format!("{outdir}/native-connect-redirect.log"));
+            }
+        }
+    }
+
+    None
+}
+
+fn log_connect(requested: SocketAddr, redirected: Option<SocketAddr>, result: &str) {
+    let Some(path) = debug_log_path() else {
+        return;
+    };
+
+    let redirected = redirected
+        .map(|addr| format!("\"{addr}\""))
+        .unwrap_or_else(|| "null".to_string());
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let _ = writeln!(
+        file,
+        "{{\"event\":\"connect\",\"pid\":{},\"requested\":\"{}\",\"redirected\":{},\"result\":\"{}\"}}",
+        std::process::id(),
+        requested,
+        redirected,
+        result
+    );
 }
