@@ -70,8 +70,30 @@ find_daemon_pid() {
   echo ""
 }
 
+cleanup_transient_unit() {
+  # Even when the daemon process is already gone, the transient
+  # systemd unit file lingers in `/run/systemd/transient/` on some
+  # systemd versions despite `--collect`.  That blocks
+  # `systemd-run --unit=<same name>` on the next start with
+  # "Unit … was already loaded or has a fragment file."  Force-clean.
+  local unit="ah-fs-snapshots-daemon-$REAL_UID.service"
+  if [ "$(id -u)" = "0" ]; then
+    # Script was invoked via outer sudo — already root, skip nested sudo.
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    systemctl stop "$unit" 2>/dev/null || true
+    rm -f "/run/systemd/transient/$unit" 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
+  else
+    sudo systemctl reset-failed "$unit" 2>/dev/null || true
+    sudo systemctl stop "$unit" 2>/dev/null || true
+    sudo rm -f "/run/systemd/transient/$unit" 2>/dev/null || true
+    sudo systemctl daemon-reload 2>/dev/null || true
+  fi
+}
+
 if ! daemon_is_running; then
   echo "AH filesystem snapshots daemon is not running (socket: $SOCKET_PATH)"
+  cleanup_transient_unit
   exit 0
 fi
 
@@ -94,6 +116,7 @@ if [ -z "$DAEMON_PID" ]; then
     echo "Cleaning up stale socket..."
     sudo rm -f "$SOCKET_PATH"
   fi
+  cleanup_transient_unit
   exit 0
 fi
 
@@ -112,6 +135,8 @@ fi
 
 # Graceful stop (SIGINT)
 sudo kill -INT "$DAEMON_PID" 2>/dev/null || true
+
+cleanup_transient_unit
 
 for _ in {1..10}; do
   if ! daemon_is_running; then

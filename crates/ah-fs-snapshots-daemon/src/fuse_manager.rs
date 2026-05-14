@@ -655,14 +655,11 @@ fn build_fs_config(
     // and `AGENTFS_FUSE_DIRECT_IO=0` (or `direct_io: false` in a JSON
     // config) opts out for read-mostly workloads.
     config.cache.direct_io = true;
-    // `enable_passthrough = true` is the FsConfig default; restated here
-    // for clarity.  The FUSE host negotiates `FUSE_PASSTHROUGH` at
-    // session init and gracefully falls back if the kernel rejects it
-    // (Linux < 6.9 or `CONFIG_FUSE_PASSTHROUGH=n`).  Per-handle
-    // passthrough is also a no-op for InMemory backstores
-    // (`handle_backing_path` returns None), so leaving it on is safe
-    // for every currently-supported backstore.
-    config.cache.enable_passthrough = true;
+    // `enable_passthrough` follows the FsConfig default (currently `false`
+    // pending the cross-process EIO race investigation — see
+    // `default_enable_passthrough` in agentfs-core/config.rs).  All
+    // passthrough wiring is in place; flip the default back on once the
+    // residual race is fixed.
     config.backstore = backstore_from_request(&request.backstore, tmpfs_root)?;
     // Set default ownership to the requesting user so files are accessible
     config.security.default_uid = request.uid;

@@ -88,7 +88,18 @@ pub struct CachePolicy {
 }
 
 fn default_enable_passthrough() -> bool {
-    true
+    // TODO(passthrough-race): set back to `true` once the cross-process EIO
+    // race that surfaces under heavy concurrency (32+ procs × 50 iters of
+    // CREATE+WRITE+CLOSE → OPEN+READ on a HostFs backstore) is understood
+    // and fixed.  Symptom: kernel returns EIO on `read(2)` against a
+    // passthrough-opened fd; FUSE adapter logs are clean (no WARN/ERROR),
+    // suggesting the kernel marks the FUSE inode bad via `fuse_make_bad`
+    // somewhere.  `direct_io = true` alone (without passthrough) handles
+    // the same workload without EIO, so disabling passthrough by default
+    // is a safe regression-free state.  All passthrough wiring stays in
+    // place; set `enable_passthrough: true` explicitly via FsConfig (or
+    // re-enable here) to engage it.
+    false
 }
 
 impl Default for CachePolicy {
@@ -101,7 +112,7 @@ impl Default for CachePolicy {
             auto_cache: true,
             writeback_cache: false,
             direct_io: false,
-            enable_passthrough: true,
+            enable_passthrough: default_enable_passthrough(),
         }
     }
 }
