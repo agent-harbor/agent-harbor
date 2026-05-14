@@ -1,0 +1,167 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: presence-change-mid-task
+description: Active notification route changes from Slack to Telegram while a task is running.
+tags: [ide-e2e, editor-support-m2, presence, notifications]
+
+repo:
+  init: true
+  branch: main
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M2 manager kickoff'
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'You are an Implementation Agent'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: 'You are the Supervisor Agent'
+
+timeline:
+  - role: manager_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M2 manager kickoff: presence changes mid task'
+        expectedResponse:
+          stopReason: end_turn
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 15
+            content: 'Manager accepted presence-change editor scenario with Slack as the initial route.'
+  - assert:
+      channelOutbound:
+        channel: slack
+        category: task_status
+        contentContains: 'started'
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 80
+        input: 'You are an Implementation Agent. Update notification route evidence for ide-task-presence-change.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will persist the route change evidence.'
+  - presenceChange:
+      activeChannel: telegram
+  - assert:
+      channelOutbound:
+        channel: telegram
+        category: task_status
+        contentContains: 'route changed'
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: presence-write-route
+      args:
+        path: .ah/notifications/route.txt
+        content: |
+          notification_route=telegram
+          status=complete
+      result: 'route evidence written'
+      status: ok
+  - role: implementation
+    agentEdits:
+      files:
+        - path: .ah/notifications/route.txt
+          mode: create
+          content: |
+            notification_route=telegram
+            status=complete
+          linesAdded: 2
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: supervisor
+    userInputs:
+      - relativeTime: 180
+        input: 'You are the Supervisor Agent. Verify final route for ide-task-presence-change.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Supervisor observed Telegram as the current notification route and completed the task.'
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: manager_agent
+    prompt: 'Editor M2 manager kickoff: presence changes mid task'
+    expectedResponseContains: 'Manager accepted presence-change editor scenario'
+  tasks:
+    - id: ide-task-presence-change
+      title: 'Presence route switch'
+      expectedStatus: completed
+      sessionIds:
+        - ide-session-presence-manager
+        - ide-session-presence-implementation
+        - ide-session-presence-supervisor
+      branchIds:
+        - branch-presence-telegram
+  sessions:
+    - id: ide-session-presence-manager
+      role: manager_agent
+      taskId: ide-task-presence-change
+      branchId: branch-presence-telegram
+    - id: ide-session-presence-implementation
+      role: implementation
+      taskId: ide-task-presence-change
+      branchId: branch-presence-telegram
+    - id: ide-session-presence-supervisor
+      role: supervisor
+      taskId: ide-task-presence-change
+      branchId: branch-presence-telegram
+  presenceChanges:
+    - atSequence: 3
+      from: slack
+      to: telegram
+      expectedHeaderText: 'Notifications routed to: Telegram'
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-presence-manager
+      type: user
+      textContains: 'presence changes mid task'
+    - sequence: 2
+      sessionId: ide-session-presence-manager
+      type: notification
+      textContains: 'Slack'
+    - sequence: 3
+      sessionId: ide-session-presence-implementation
+      type: presence_change
+      textContains: 'Telegram'
+    - sequence: 4
+      sessionId: ide-session-presence-implementation
+      type: edited
+      textContains: 'route.txt'
+    - sequence: 5
+      sessionId: ide-session-presence-supervisor
+      type: completed
+      textContains: 'Telegram'
+  branches:
+    - id: branch-presence-telegram
+      taskId: ide-task-presence-change
+      mountPath: /agentfs/branches/branch-presence-telegram
+      expectedFiles:
+        - path: .ah/notifications/route.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            notification_route=telegram
+            status=complete
+          contentSha256: 1339a98f5457ec47541f7358b36b8e7d0e5974d0f2f56f71c4e4ec6b15f1b377

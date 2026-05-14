@@ -1,0 +1,185 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: branch-switch-with-change-manifest
+description: Two parallel tasks with overlapping file edits and a daemon change manifest for focus switching.
+tags: [ide-e2e, editor-support-m2, branch-switch, manifest]
+
+repo:
+  init: true
+  branch: main
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M2 manager kickoff'
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'You are an Implementation Agent'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: 'You are the Supervisor Agent'
+
+timeline:
+  - role: manager_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M2 manager kickoff: branch switch with change manifest'
+        expectedResponse:
+          stopReason: end_turn
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 15
+            content: 'Manager accepted branch-switch editor scenario and created two comparable task branches.'
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 80
+        input: 'You are an Implementation Agent. Write branch A color state for ide-task-branch-a.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will write the blue branch state.'
+  - role: implementation
+    agentEdits:
+      files:
+        - path: src/theme.ts
+          mode: create
+          content: |
+            export const color = "blue";
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 180
+        input: 'You are an Implementation Agent. Write branch B color state for ide-task-branch-b.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I will write the green branch state and size option.'
+  - role: implementation
+    agentEdits:
+      files:
+        - path: src/theme.ts
+          mode: update
+          content: |
+            export const color = "green";
+            export const size = "compact";
+          linesAdded: 2
+          linesRemoved: 1
+      verifyWrite: true
+
+  - log: 'editor-focus-switch branch-switch-a -> branch-switch-b'
+  - status: branch_switch
+  - role: supervisor
+    userInputs:
+      - relativeTime: 280
+        input: 'You are the Supervisor Agent. Verify the branch switch manifest.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 300
+            content: 'Supervisor verified modified src/theme.ts and added size metadata in the change manifest.'
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: manager_agent
+    prompt: 'Editor M2 manager kickoff: branch switch with change manifest'
+    expectedResponseContains: 'Manager accepted branch-switch editor scenario'
+  tasks:
+    - id: ide-task-branch-a
+      title: 'Branch A theme'
+      expectedStatus: completed
+      sessionIds: [ide-session-branch-manager, ide-session-branch-a-implementation]
+      branchIds: [branch-switch-a]
+    - id: ide-task-branch-b
+      title: 'Branch B theme'
+      expectedStatus: completed
+      sessionIds: [ide-session-branch-b-implementation, ide-session-branch-switch-supervisor]
+      branchIds: [branch-switch-b]
+  sessions:
+    - id: ide-session-branch-manager
+      role: manager_agent
+      taskId: ide-task-branch-a
+      branchId: branch-switch-a
+    - id: ide-session-branch-a-implementation
+      role: implementation
+      taskId: ide-task-branch-a
+      branchId: branch-switch-a
+    - id: ide-session-branch-b-implementation
+      role: implementation
+      taskId: ide-task-branch-b
+      branchId: branch-switch-b
+    - id: ide-session-branch-switch-supervisor
+      role: supervisor
+      taskId: ide-task-branch-b
+      branchId: branch-switch-b
+  changeManifests:
+    - fromBranchId: branch-switch-a
+      toBranchId: branch-switch-b
+      changes:
+        - path: src/theme.ts
+          kind: modified
+        - path: src/theme.ts:size
+          kind: added
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-branch-manager
+      type: user
+      textContains: 'branch switch with change manifest'
+    - sequence: 2
+      sessionId: ide-session-branch-a-implementation
+      type: edited
+      textContains: 'blue'
+    - sequence: 3
+      sessionId: ide-session-branch-b-implementation
+      type: edited
+      textContains: 'green'
+    - sequence: 4
+      sessionId: ide-session-branch-switch-supervisor
+      type: branch_switch
+      textContains: 'branch-switch-a -> branch-switch-b'
+    - sequence: 5
+      sessionId: ide-session-branch-switch-supervisor
+      type: completed
+      textContains: 'change manifest'
+  branches:
+    - id: branch-switch-a
+      taskId: ide-task-branch-a
+      mountPath: /agentfs/branches/branch-switch-a
+      expectedFiles:
+        - path: src/theme.ts
+          hashAlgorithm: sha256
+          hashInput: |
+            export const color = "blue";
+          contentSha256: d1dc54994f675d80c28336443e50c69d6bd3ddd58351a4a4d95abcf9f6adb451
+    - id: branch-switch-b
+      taskId: ide-task-branch-b
+      mountPath: /agentfs/branches/branch-switch-b
+      expectedFiles:
+        - path: src/theme.ts
+          hashAlgorithm: sha256
+          hashInput: |
+            export const color = "green";
+            export const size = "compact";
+          contentSha256: 851592e67aa855ed36632e62d34a60a4802c2f087954845c45bd0293475c545a

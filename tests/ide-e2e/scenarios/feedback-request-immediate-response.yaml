@@ -1,0 +1,174 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: feedback-request-immediate-response
+description: Supervisor requests confirmation and the editor responds immediately through the reply overlay.
+tags: [ide-e2e, editor-support-m2, feedback, immediate]
+
+repo:
+  init: true
+  branch: main
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M2 manager kickoff'
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'You are an Implementation Agent'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: 'You are the Supervisor Agent'
+
+timeline:
+  - role: manager_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M2 manager kickoff: immediate feedback request'
+        expectedResponse:
+          stopReason: end_turn
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 15
+            content: 'Manager accepted immediate-feedback editor scenario and routed it to implementation.'
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 80
+        input: 'You are an Implementation Agent. Prepare the approval marker for ide-task-feedback-immediate.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will write the approval marker used by the supervisor.'
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: immediate-write-approval-marker
+      args:
+        path: .ah/feedback/immediate-response.txt
+        content: |
+          approved=true
+          next=wire-editor-reply
+      result: 'approval marker written'
+      status: ok
+  - role: implementation
+    agentEdits:
+      files:
+        - path: .ah/feedback/immediate-response.txt
+          mode: create
+          content: |
+            approved=true
+            next=wire-editor-reply
+          linesAdded: 2
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: supervisor
+    userInputs:
+      - relativeTime: 160
+        input: 'You are the Supervisor Agent. Request confirmation for ide-task-feedback-immediate.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 180
+            content: 'Supervisor is creating feedback request feedback-immediate-001 and will continue after the editor reply.'
+  - role: supervisor
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: immediate-feedback-request
+      args:
+        cmd: 'ah feedback ask --task ide-task-feedback-immediate --id feedback-immediate-001'
+      result: 'feedback-immediate-001 pending'
+      status: ok
+  - channelInbound:
+      channel: editor
+      sender: user
+      threadId: feedback-immediate-001
+      content: 'Approved from editor reply overlay'
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 240
+            content: 'Supervisor incorporated immediate editor approval and completed the task.'
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: manager_agent
+    prompt: 'Editor M2 manager kickoff: immediate feedback request'
+    expectedResponseContains: 'Manager accepted immediate-feedback editor scenario'
+  tasks:
+    - id: ide-task-feedback-immediate
+      title: 'Immediate feedback approval'
+      expectedStatus: completed
+      sessionIds:
+        - ide-session-feedback-immediate-manager
+        - ide-session-feedback-immediate-implementation
+        - ide-session-feedback-immediate-supervisor
+      branchIds:
+        - branch-feedback-immediate
+  sessions:
+    - id: ide-session-feedback-immediate-manager
+      role: manager_agent
+      taskId: ide-task-feedback-immediate
+      branchId: branch-feedback-immediate
+    - id: ide-session-feedback-immediate-implementation
+      role: implementation
+      taskId: ide-task-feedback-immediate
+      branchId: branch-feedback-immediate
+    - id: ide-session-feedback-immediate-supervisor
+      role: supervisor
+      taskId: ide-task-feedback-immediate
+      branchId: branch-feedback-immediate
+  feedbackRequests:
+    - id: feedback-immediate-001
+      taskId: ide-task-feedback-immediate
+      statusSequence: [pending, answered]
+      responseMode: immediate
+      responseText: 'Approved from editor reply overlay'
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-feedback-immediate-manager
+      type: user
+      textContains: 'immediate feedback request'
+    - sequence: 2
+      sessionId: ide-session-feedback-immediate-implementation
+      type: edited
+      textContains: 'immediate-response.txt'
+    - sequence: 3
+      sessionId: ide-session-feedback-immediate-supervisor
+      type: feedback_request
+      textContains: 'feedback-immediate-001'
+    - sequence: 4
+      sessionId: ide-session-feedback-immediate-supervisor
+      type: user
+      textContains: 'Approved from editor reply overlay'
+    - sequence: 5
+      sessionId: ide-session-feedback-immediate-supervisor
+      type: completed
+      textContains: 'immediate editor approval'
+  branches:
+    - id: branch-feedback-immediate
+      taskId: ide-task-feedback-immediate
+      mountPath: /agentfs/branches/branch-feedback-immediate
+      expectedFiles:
+        - path: .ah/feedback/immediate-response.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            approved=true
+            next=wire-editor-reply
+          contentSha256: b53d69da7001129ba68fda97b7f791e791ef483be5a7f6511c72726961c24b7a

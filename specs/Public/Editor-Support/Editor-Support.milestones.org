@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M0-M3 foundation first, including the editor E2E evidence contract. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
-  :last_updated: 2026-05-13
-  :current_milestone: M0
-  :executive_summary: Editor milestones now require real-editor/real-daemon E2E evidence; branch preview consumes Complete-REST-API M8 and live-retarget remains probe-gated.
+  :next_steps: Start M3 REST API extensions after the verified M2 editor scenario library. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
+  :last_updated: 2026-05-14
+  :current_milestone: M3
+  :executive_summary: M0-M2 foundation is implemented through the shared harness and verified editor scenario library; editor milestones still require real-editor/real-daemon E2E evidence and live-retarget remains probe-gated.
   :END:
 
 * Introduction
@@ -271,7 +271,7 @@
 
 ** M2: Initial scenario YAML library — kick-off scenarios
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M1
    :END:
 
@@ -288,36 +288,36 @@
       =LlmMockServer= producing the expected role-tagged response stream.
 
 *** Deliverables
-    - [ ] =tests/ide-e2e/scenarios/single-task-impl-then-review.yaml= — full
+    - [X] =tests/ide-e2e/scenarios/single-task-impl-then-review.yaml= — full
       Manager → Implementer → Coordinator → Reviewer → Supervisor pipeline for
       a one-milestone task, no feedback, no fleet.
-    - [ ] =tests/ide-e2e/scenarios/feedback-request-immediate-response.yaml= —
+    - [X] =tests/ide-e2e/scenarios/feedback-request-immediate-response.yaml= —
       adds a supervisor feedback request the test responds to immediately.
-    - [ ] =tests/ide-e2e/scenarios/feedback-request-delayed-response.yaml= —
+    - [X] =tests/ide-e2e/scenarios/feedback-request-delayed-response.yaml= —
       supervisor feedback request the test stalls before answering.
-    - [ ] =tests/ide-e2e/scenarios/presence-change-mid-task.yaml= — user's
+    - [X] =tests/ide-e2e/scenarios/presence-change-mid-task.yaml= — user's
       active channel switches Slack → Telegram mid-task.
-    - [ ] =tests/ide-e2e/scenarios/two-milestone-with-fleet.yaml= — two
+    - [X] =tests/ide-e2e/scenarios/two-milestone-with-fleet.yaml= — two
       milestones, three enrolled executors, fleet commands dispatched.
-    - [ ] =tests/ide-e2e/scenarios/branch-switch-with-change-manifest.yaml= —
+    - [X] =tests/ide-e2e/scenarios/branch-switch-with-change-manifest.yaml= —
       two parallel tasks with overlapping file edits; the user switches focus.
-    - [ ] =tests/ide-e2e/scenarios/cross-task-preview.yaml= — user previews a
+    - [X] =tests/ide-e2e/scenarios/cross-task-preview.yaml= — user previews a
       file on a non-focused task via the agentfs: scheme.
-    - [ ] =tests/ide-e2e/scenarios/remote-branch-import.yaml= — opens a
+    - [X] =tests/ide-e2e/scenarios/remote-branch-import.yaml= — opens a
       foreign =agent-harbor://fs/branch/<bid>?host=...= URL.
-    - [ ] =tests/ide-e2e/scenarios/README.md= — index of scenarios with a
+    - [X] =tests/ide-e2e/scenarios/README.md= — index of scenarios with a
       one-line description and the editor surfaces each exercises.
 
 *** Verification
     - test_name: test_scenario_yaml_lint_all
       description: Every scenario YAML in tests/ide-e2e/scenarios/ passes the existing scenario linter (specs/Public/Scenario-Format.md rules)
-      status: pending
+      status: passed 2026-05-14
     - test_name: test_scenario_loads_in_llm_mock_server
       description: For each scenario YAML, LlmMockServer loads it and serves the first expected response with the correct role tag
-      status: pending
+      status: passed 2026-05-14
     - test_name: test_scenario_declares_editor_e2e_assertions
       description: Each editor scenario declares the expected task/session ids, activity-card sequence, branch ids, and file hashes that page-object tests must compare against daemon truth
-      status: pending
+      status: passed 2026-05-14
 
 ** M3: REST API extensions — change-manifest endpoints
    :PROPERTIES:

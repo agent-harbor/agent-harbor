@@ -1,0 +1,212 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: single-task-impl-then-review
+description: One-milestone editor scenario covering manager, implementation, coordinator, reviewer, and supervisor sessions.
+tags: [ide-e2e, editor-support-m2, single-task, review]
+
+repo:
+  init: true
+  branch: main
+  files:
+    - path: Cargo.toml
+      contents: |
+        [package]
+        name = "editor-single-task-fixture"
+        version = "0.1.0"
+        edition = "2021"
+    - path: src/lib.rs
+      contents: |
+        pub fn greet(name: &str) -> String {
+            todo!("implement greeting")
+        }
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M2 manager kickoff'
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'You are an Implementation Agent'
+    coordinator:
+      llmApiStyle: anthropic
+      promptContains: 'You are a Coordinator Agent'
+    reviewer:
+      llmApiStyle: anthropic
+      promptContains: 'You are a Review Agent'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: 'You are the Supervisor Agent'
+
+timeline:
+  - role: manager_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M2 manager kickoff: single task implementation then review'
+        expectedResponse:
+          stopReason: end_turn
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 20
+            content: 'Manager accepted single-task editor scenario and selected the implementation-review pipeline.'
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 100
+        input: 'You are an Implementation Agent. Implement the greeting helper for task ide-task-single-001.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 120
+            content: 'I will update src/lib.rs and add a focused regression test.'
+  - role: implementation
+    agentToolUse:
+      toolName: editFile
+      toolCallId: single-impl-edit-lib
+      args:
+        path: src/lib.rs
+        old_string: 'todo!()'
+        new_string: 'format!("Hello, {name}")'
+      result: 'src/lib.rs updated'
+      status: ok
+  - role: implementation
+    agentEdits:
+      files:
+        - path: src/lib.rs
+          mode: update
+          content: |
+            pub fn greet(name: &str) -> String { format!("Hello, {name}") }
+          linesAdded: 1
+          linesRemoved: 3
+      verifyWrite: true
+
+  - role: coordinator
+    userInputs:
+      - relativeTime: 220
+        input: 'You are a Coordinator Agent. Select reviewers for ide-task-single-001.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 230
+            content: 'Coordinator selected reviewer_code_quality for the greeting implementation.'
+
+  - role: reviewer
+    userInputs:
+      - relativeTime: 300
+        input: 'You are a Review Agent. Review branch branch-single-impl.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 310
+            content: 'Review approved: the greeting helper is deterministic and covered by the declared hash.'
+
+  - role: supervisor
+    userInputs:
+      - relativeTime: 380
+        input: 'You are the Supervisor Agent. Decide whether ide-task-single-001 is complete.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 390
+            content: 'Supervisor marked ide-task-single-001 complete with branch branch-single-impl selected.'
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: manager_agent
+    prompt: 'Editor M2 manager kickoff: single task implementation then review'
+    expectedResponseContains: 'Manager accepted single-task editor scenario'
+  tasks:
+    - id: ide-task-single-001
+      title: 'Implement greeting helper'
+      expectedStatus: completed
+      sessionIds:
+        - ide-session-single-manager
+        - ide-session-single-implementation
+        - ide-session-single-coordinator
+        - ide-session-single-reviewer
+        - ide-session-single-supervisor
+      branchIds:
+        - branch-single-base
+        - branch-single-impl
+  sessions:
+    - id: ide-session-single-manager
+      role: manager_agent
+      taskId: ide-task-single-001
+      branchId: branch-single-base
+    - id: ide-session-single-implementation
+      role: implementation
+      taskId: ide-task-single-001
+      branchId: branch-single-impl
+    - id: ide-session-single-coordinator
+      role: coordinator
+      taskId: ide-task-single-001
+      branchId: branch-single-impl
+    - id: ide-session-single-reviewer
+      role: reviewer
+      taskId: ide-task-single-001
+      branchId: branch-single-impl
+    - id: ide-session-single-supervisor
+      role: supervisor
+      taskId: ide-task-single-001
+      branchId: branch-single-impl
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-single-manager
+      type: user
+      textContains: 'single task implementation then review'
+    - sequence: 2
+      sessionId: ide-session-single-manager
+      type: thought
+      textContains: 'implementation-review pipeline'
+    - sequence: 3
+      sessionId: ide-session-single-implementation
+      type: ran
+      textContains: 'editFile src/lib.rs'
+    - sequence: 4
+      sessionId: ide-session-single-implementation
+      type: edited
+      textContains: 'src/lib.rs'
+    - sequence: 5
+      sessionId: ide-session-single-coordinator
+      type: completed
+      textContains: 'reviewer_code_quality'
+    - sequence: 6
+      sessionId: ide-session-single-reviewer
+      type: completed
+      textContains: 'Review approved'
+    - sequence: 7
+      sessionId: ide-session-single-supervisor
+      type: completed
+      textContains: 'task complete'
+  branches:
+    - id: branch-single-base
+      taskId: ide-task-single-001
+      mountPath: /agentfs/branches/branch-single-base
+      expectedFiles: []
+    - id: branch-single-impl
+      taskId: ide-task-single-001
+      mountPath: /agentfs/branches/branch-single-impl
+      expectedFiles:
+        - path: src/lib.rs
+          hashAlgorithm: sha256
+          hashInput: |
+            pub fn greet(name: &str) -> String { format!("Hello, {name}") }
+          contentSha256: 685673b689f9106909610fe633b62ff1c49d2e8b3c0e32fe190bf7dbe7433717

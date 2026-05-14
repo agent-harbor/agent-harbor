@@ -1,0 +1,148 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: remote-branch-import
+description: Editor opens a remote agent-harbor branch URL and verifies lazy import metadata.
+tags: [ide-e2e, editor-support-m2, remote-import, branch-url]
+
+repo:
+  init: true
+  branch: main
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M2 manager kickoff'
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'You are an Implementation Agent'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: 'You are the Supervisor Agent'
+
+timeline:
+  - role: manager_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M2 manager kickoff: remote branch import'
+        expectedResponse:
+          stopReason: end_turn
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 15
+            content: 'Manager accepted remote-branch import editor scenario and prepared a foreign branch URL.'
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 80
+        input: 'You are an Implementation Agent. Import agent-harbor://fs/branch/remote-branch-7f3a?host=harbor-east.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will resolve the remote branch URL through the daemon import path.'
+  - role: implementation
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: remote-import-url
+      args:
+        cmd: 'ah fs import agent-harbor://fs/branch/remote-branch-7f3a?host=harbor-east'
+      result: 'imported as branch-remote-import-local'
+      status: ok
+  - role: implementation
+    agentEdits:
+      files:
+        - path: imports/remote.txt
+          mode: create
+          content: |
+            remote branch import ok
+            source=harbor-east
+          linesAdded: 2
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: supervisor
+    userInputs:
+      - relativeTime: 180
+        input: 'You are the Supervisor Agent. Verify remote branch import mount path.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Supervisor verified branch-remote-import-local is mounted and hash-checked.'
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: manager_agent
+    prompt: 'Editor M2 manager kickoff: remote branch import'
+    expectedResponseContains: 'Manager accepted remote-branch import editor scenario'
+  tasks:
+    - id: ide-task-remote-import
+      title: 'Remote branch import'
+      expectedStatus: completed
+      sessionIds:
+        - ide-session-remote-manager
+        - ide-session-remote-implementation
+        - ide-session-remote-supervisor
+      branchIds:
+        - branch-remote-import-local
+  sessions:
+    - id: ide-session-remote-manager
+      role: manager_agent
+      taskId: ide-task-remote-import
+      branchId: branch-remote-import-local
+    - id: ide-session-remote-implementation
+      role: implementation
+      taskId: ide-task-remote-import
+      branchId: branch-remote-import-local
+    - id: ide-session-remote-supervisor
+      role: supervisor
+      taskId: ide-task-remote-import
+      branchId: branch-remote-import-local
+  imports:
+    - url: agent-harbor://fs/branch/remote-branch-7f3a?host=harbor-east
+      importedBranchId: branch-remote-import-local
+      host: harbor-east
+      expectedMountPath: /agentfs/branches/branch-remote-import-local
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-remote-manager
+      type: user
+      textContains: 'remote branch import'
+    - sequence: 2
+      sessionId: ide-session-remote-implementation
+      type: ran
+      textContains: 'ah fs import'
+    - sequence: 3
+      sessionId: ide-session-remote-implementation
+      type: edited
+      textContains: 'imports/remote.txt'
+    - sequence: 4
+      sessionId: ide-session-remote-supervisor
+      type: completed
+      textContains: 'hash-checked'
+  branches:
+    - id: branch-remote-import-local
+      taskId: ide-task-remote-import
+      mountPath: /agentfs/branches/branch-remote-import-local
+      expectedFiles:
+        - path: imports/remote.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            remote branch import ok
+            source=harbor-east
+          contentSha256: 92caedfe02c885f0ab3be2215efe62107ee4fe2952efb1f76dd6831e98ba1cb9

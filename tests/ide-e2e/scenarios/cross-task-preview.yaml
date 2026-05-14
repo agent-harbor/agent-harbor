@@ -1,0 +1,149 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: cross-task-preview
+description: Focused task opens a read-only preview from a non-focused task through the agentfs scheme.
+tags: [ide-e2e, editor-support-m2, preview, agentfs]
+
+repo:
+  init: true
+  branch: main
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M2 manager kickoff'
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'You are an Implementation Agent'
+    reviewer:
+      llmApiStyle: anthropic
+      promptContains: 'You are a Review Agent'
+
+timeline:
+  - role: manager_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M2 manager kickoff: cross task preview'
+        expectedResponse:
+          stopReason: end_turn
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 15
+            content: 'Manager accepted cross-task preview editor scenario with a focused task and a preview task.'
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 80
+        input: 'You are an Implementation Agent. Write the focused task README.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will write focused README content.'
+  - role: implementation
+    agentEdits:
+      files:
+        - path: README.md
+          mode: create
+          content: |
+            focused task readme
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: reviewer
+    userInputs:
+      - relativeTime: 180
+        input: 'You are a Review Agent. Preview agentfs://branches/branch-preview-task/config.txt.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Review previewed branch-preview-task config.txt without switching the focused task.'
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: manager_agent
+    prompt: 'Editor M2 manager kickoff: cross task preview'
+    expectedResponseContains: 'Manager accepted cross-task preview editor scenario'
+  tasks:
+    - id: ide-task-preview-focused
+      title: 'Focused implementation'
+      expectedStatus: running
+      sessionIds: [ide-session-preview-manager, ide-session-preview-focused-implementation]
+      branchIds: [branch-preview-focused]
+    - id: ide-task-preview-source
+      title: 'Preview source'
+      expectedStatus: completed
+      sessionIds: [ide-session-preview-reviewer]
+      branchIds: [branch-preview-task]
+  sessions:
+    - id: ide-session-preview-manager
+      role: manager_agent
+      taskId: ide-task-preview-focused
+      branchId: branch-preview-focused
+    - id: ide-session-preview-focused-implementation
+      role: implementation
+      taskId: ide-task-preview-focused
+      branchId: branch-preview-focused
+    - id: ide-session-preview-reviewer
+      role: reviewer
+      taskId: ide-task-preview-source
+      branchId: branch-preview-task
+  previews:
+    - uri: agentfs://branches/branch-preview-task/config.txt
+      focusedTaskId: ide-task-preview-focused
+      sourceTaskId: ide-task-preview-source
+      expectedReadOnly: true
+      expectedSha256: 628fb0dd740172d96b05aba3badfdf3eed5f15234a89d0f644856263e5addd75
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-preview-manager
+      type: user
+      textContains: 'cross task preview'
+    - sequence: 2
+      sessionId: ide-session-preview-focused-implementation
+      type: edited
+      textContains: 'README.md'
+    - sequence: 3
+      sessionId: ide-session-preview-reviewer
+      type: read
+      textContains: 'agentfs://branches/branch-preview-task/config.txt'
+    - sequence: 4
+      sessionId: ide-session-preview-reviewer
+      type: preview
+      textContains: 'without switching the focused task'
+  branches:
+    - id: branch-preview-focused
+      taskId: ide-task-preview-focused
+      mountPath: /agentfs/branches/branch-preview-focused
+      expectedFiles:
+        - path: README.md
+          hashAlgorithm: sha256
+          hashInput: |
+            focused task readme
+          contentSha256: beeceda325538281682da5023dce43db3227668a830d91223083d39ffa8e7927
+    - id: branch-preview-task
+      taskId: ide-task-preview-source
+      mountPath: /agentfs/branches/branch-preview-task
+      expectedFiles:
+        - path: config.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            preview-only config=42
+          contentSha256: 628fb0dd740172d96b05aba3badfdf3eed5f15234a89d0f644856263e5addd75

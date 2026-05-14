@@ -1,0 +1,249 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: two-milestone-with-fleet
+description: Two milestones with three enrolled executors and branch-spanning modified files.
+tags: [ide-e2e, editor-support-m2, fleet, milestones]
+
+repo:
+  init: true
+  branch: main
+
+fleet:
+  shape:
+    linux:
+      min: 3
+      max: 3
+  mode: coordinated
+  workspaceFixture: fixtures/editor-two-milestone
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M2 manager kickoff'
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'You are an Implementation Agent'
+    coordinator:
+      llmApiStyle: anthropic
+      promptContains: 'You are a Coordinator Agent'
+    reviewer:
+      llmApiStyle: anthropic
+      promptContains: 'You are a Review Agent'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: 'You are the Supervisor Agent'
+
+timeline:
+  - role: manager_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M2 manager kickoff: two milestones with fleet'
+        expectedResponse:
+          stopReason: end_turn
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 15
+            content: 'Manager accepted two-milestone fleet editor scenario and required three Linux executors.'
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 80
+        input: 'You are an Implementation Agent. Complete M0 greeting for ide-task-two-milestone-fleet.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will write the M0 greeting artifact and fan out tests to the fleet.'
+  - role: implementation
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: fleet-run-m0
+      args:
+        cmd: 'ah agent followers run -- cargo test -p greeting'
+      result: 'executor-1 ok; executor-2 ok; executor-3 ok'
+      status: ok
+  - role: implementation
+    agentEdits:
+      files:
+        - path: src/greeting.txt
+          mode: create
+          content: |
+            greeting=hello
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: supervisor
+    userInputs:
+      - relativeTime: 180
+        input: 'You are the Supervisor Agent. Continue to M1 after M0 approval.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Supervisor approved M0 and advanced the task to M1.'
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 280
+        input: 'You are an Implementation Agent. Complete M1 farewell for ide-task-two-milestone-fleet.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 300
+            content: 'I will write the M1 farewell artifact and rerun the fleet command.'
+  - role: implementation
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: fleet-run-m1
+      args:
+        cmd: 'ah agent followers run -- cargo test -p farewell'
+      result: 'executor-1 ok; executor-2 ok; executor-3 ok'
+      status: ok
+  - role: implementation
+    agentEdits:
+      files:
+        - path: src/farewell.txt
+          mode: create
+          content: |
+            farewell=goodbye
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: coordinator
+    userInputs:
+      - relativeTime: 380
+        input: 'You are a Coordinator Agent. Summarize M0 and M1 fleet evidence.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 400
+            content: 'Coordinator saw all three executors pass for both milestones.'
+  - role: reviewer
+    userInputs:
+      - relativeTime: 460
+        input: 'You are a Review Agent. Review two milestone outputs.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 480
+            content: 'Review approved both milestone artifacts and fleet evidence.'
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: manager_agent
+    prompt: 'Editor M2 manager kickoff: two milestones with fleet'
+    expectedResponseContains: 'Manager accepted two-milestone fleet editor scenario'
+  tasks:
+    - id: ide-task-two-milestone-fleet
+      title: 'Two milestones with fleet'
+      expectedStatus: completed
+      sessionIds:
+        - ide-session-fleet-manager
+        - ide-session-fleet-implementation-m0
+        - ide-session-fleet-supervisor-m0
+        - ide-session-fleet-implementation-m1
+        - ide-session-fleet-coordinator
+        - ide-session-fleet-reviewer
+      branchIds:
+        - branch-fleet-m0
+        - branch-fleet-m1
+  sessions:
+    - id: ide-session-fleet-manager
+      role: manager_agent
+      taskId: ide-task-two-milestone-fleet
+      branchId: branch-fleet-m0
+    - id: ide-session-fleet-implementation-m0
+      role: implementation
+      taskId: ide-task-two-milestone-fleet
+      branchId: branch-fleet-m0
+    - id: ide-session-fleet-supervisor-m0
+      role: supervisor
+      taskId: ide-task-two-milestone-fleet
+      branchId: branch-fleet-m0
+    - id: ide-session-fleet-implementation-m1
+      role: implementation
+      taskId: ide-task-two-milestone-fleet
+      branchId: branch-fleet-m1
+    - id: ide-session-fleet-coordinator
+      role: coordinator
+      taskId: ide-task-two-milestone-fleet
+      branchId: branch-fleet-m1
+    - id: ide-session-fleet-reviewer
+      role: reviewer
+      taskId: ide-task-two-milestone-fleet
+      branchId: branch-fleet-m1
+  executors:
+    expectedCount: 3
+    ids: [executor-1, executor-2, executor-3]
+    os: linux
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-fleet-manager
+      type: user
+      textContains: 'two milestones with fleet'
+    - sequence: 2
+      sessionId: ide-session-fleet-implementation-m0
+      type: ran
+      textContains: 'cargo test -p greeting'
+    - sequence: 3
+      sessionId: ide-session-fleet-implementation-m0
+      type: edited
+      textContains: 'src/greeting.txt'
+    - sequence: 4
+      sessionId: ide-session-fleet-supervisor-m0
+      type: completed
+      textContains: 'advanced the task to M1'
+    - sequence: 5
+      sessionId: ide-session-fleet-implementation-m1
+      type: ran
+      textContains: 'cargo test -p farewell'
+    - sequence: 6
+      sessionId: ide-session-fleet-implementation-m1
+      type: edited
+      textContains: 'src/farewell.txt'
+    - sequence: 7
+      sessionId: ide-session-fleet-reviewer
+      type: completed
+      textContains: 'fleet evidence'
+  branches:
+    - id: branch-fleet-m0
+      taskId: ide-task-two-milestone-fleet
+      mountPath: /agentfs/branches/branch-fleet-m0
+      expectedFiles:
+        - path: src/greeting.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            greeting=hello
+          contentSha256: 3b6a5e83064c150d750ab23cda5897779da4dd38c898c280b0a4145ba17484dd
+    - id: branch-fleet-m1
+      taskId: ide-task-two-milestone-fleet
+      mountPath: /agentfs/branches/branch-fleet-m1
+      expectedFiles:
+        - path: src/farewell.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            farewell=goodbye
+          contentSha256: 76dce3602f68cd9071fac6dc5e28e0689cc78942e12586f29dfe382023d741a2

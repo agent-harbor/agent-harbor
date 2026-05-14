@@ -1,0 +1,173 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: feedback-request-delayed-response
+description: Supervisor request remains pending before a delayed editor response unblocks completion.
+tags: [ide-e2e, editor-support-m2, feedback, delayed]
+
+repo:
+  init: true
+  branch: main
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M2 manager kickoff'
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'You are an Implementation Agent'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: 'You are the Supervisor Agent'
+
+timeline:
+  - role: manager_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M2 manager kickoff: delayed feedback request'
+        expectedResponse:
+          stopReason: end_turn
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 15
+            content: 'Manager accepted delayed-feedback editor scenario and prepared a pending-input branch.'
+
+  - role: implementation
+    userInputs:
+      - relativeTime: 80
+        input: 'You are an Implementation Agent. Record the delayed feedback decision for ide-task-feedback-delayed.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will write the delayed decision file before the supervisor asks for approval.'
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: delayed-write-decision
+      args:
+        path: .ah/feedback/delayed-response.txt
+        content: |
+          decision=accepted-after-delay
+          latency_ms=5000
+      result: 'delayed decision file written'
+      status: ok
+  - role: implementation
+    agentEdits:
+      files:
+        - path: .ah/feedback/delayed-response.txt
+          mode: create
+          content: |
+            decision=accepted-after-delay
+            latency_ms=5000
+          linesAdded: 2
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: supervisor
+    userInputs:
+      - relativeTime: 160
+        input: 'You are the Supervisor Agent. Request delayed confirmation for ide-task-feedback-delayed.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 180
+            content: 'Supervisor opened feedback request feedback-delayed-001; the task is blocked until the editor replies.'
+  - status: input_required
+  - baseTimeDelta: 5000
+  - channelInbound:
+      channel: editor
+      sender: user
+      threadId: feedback-delayed-001
+      content: 'Approved after checking the diff'
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 5400
+            content: 'Supervisor received the delayed editor response and completed ide-task-feedback-delayed.'
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: manager_agent
+    prompt: 'Editor M2 manager kickoff: delayed feedback request'
+    expectedResponseContains: 'Manager accepted delayed-feedback editor scenario'
+  tasks:
+    - id: ide-task-feedback-delayed
+      title: 'Delayed feedback approval'
+      expectedStatus: completed
+      sessionIds:
+        - ide-session-feedback-delayed-manager
+        - ide-session-feedback-delayed-implementation
+        - ide-session-feedback-delayed-supervisor
+      branchIds:
+        - branch-feedback-delayed
+  sessions:
+    - id: ide-session-feedback-delayed-manager
+      role: manager_agent
+      taskId: ide-task-feedback-delayed
+      branchId: branch-feedback-delayed
+    - id: ide-session-feedback-delayed-implementation
+      role: implementation
+      taskId: ide-task-feedback-delayed
+      branchId: branch-feedback-delayed
+    - id: ide-session-feedback-delayed-supervisor
+      role: supervisor
+      taskId: ide-task-feedback-delayed
+      branchId: branch-feedback-delayed
+  feedbackRequests:
+    - id: feedback-delayed-001
+      taskId: ide-task-feedback-delayed
+      statusSequence: [pending, pending_visible, answered]
+      responseMode: delayed
+      delayMs: 5000
+      responseText: 'Approved after checking the diff'
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-feedback-delayed-manager
+      type: user
+      textContains: 'delayed feedback request'
+    - sequence: 2
+      sessionId: ide-session-feedback-delayed-implementation
+      type: edited
+      textContains: 'delayed-response.txt'
+    - sequence: 3
+      sessionId: ide-session-feedback-delayed-supervisor
+      type: feedback_request
+      textContains: 'feedback-delayed-001'
+    - sequence: 4
+      sessionId: ide-session-feedback-delayed-supervisor
+      type: blocked
+      textContains: 'input required'
+    - sequence: 5
+      sessionId: ide-session-feedback-delayed-supervisor
+      type: user
+      textContains: 'Approved after checking the diff'
+    - sequence: 6
+      sessionId: ide-session-feedback-delayed-supervisor
+      type: completed
+      textContains: 'completed ide-task-feedback-delayed'
+  branches:
+    - id: branch-feedback-delayed
+      taskId: ide-task-feedback-delayed
+      mountPath: /agentfs/branches/branch-feedback-delayed
+      expectedFiles:
+        - path: .ah/feedback/delayed-response.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            decision=accepted-after-delay
+            latency_ms=5000
+          contentSha256: 6ceaddd197651b559884ba7bcb01200eb000ab6933adbe029c48572948ba1918
