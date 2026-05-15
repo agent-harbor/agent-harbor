@@ -658,13 +658,31 @@ def run_vanilla(
         phases["sandbox_setup"] = 0.0
 
         # Phase 3: Command execution
+        # Capture stdout+stderr (PIPE) instead of /dev/null so that when the
+        # run fails we can persist real diagnostics for offline analysis.
         result = subprocess.run(
             project.test_command, shell=True, cwd=str(wt_path),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=TIMEOUT_SEC,
         )
         t3 = time.time_ns()
         phases["command"] = round((t3 - t2) / 1e6, 2)
+
+        if result.returncode != 0:
+            try:
+                _logdir = REPO_ROOT / "bench" / "failed-runs"
+                _logdir.mkdir(parents=True, exist_ok=True)
+                _stamp = time.strftime("%Y%m%d-%H%M%S")
+                _base = _logdir / f"{project.name}-vanilla-{_stamp}"
+                _base.with_suffix(".stderr.log").write_bytes(result.stderr or b"")
+                _base.with_suffix(".stdout.log").write_bytes(result.stdout or b"")
+                print(
+                    f"    [Full stderr/stdout saved to "
+                    f"{_base}.{{stderr,stdout}}.log]",
+                    file=sys.stderr,
+                )
+            except Exception as _e:
+                print(f"    (could not save failed-run logs: {_e})", file=sys.stderr)
 
         # Measure disk usage before cleanup.
         disk_usage = measure_dir_size(wt_path)
