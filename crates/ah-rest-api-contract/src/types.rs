@@ -4659,6 +4659,31 @@ pub struct CreateSessionMomentRequest {
     pub type_: Option<String>,
 }
 
+/// Request body for `POST /api/v1/sessions/{id}/checkpoint`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionCheckpointRequest {
+    /// Human-readable checkpoint message supplied by the editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Response body for `POST /api/v1/sessions/{id}/checkpoint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionCheckpointResponse {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    pub message: String,
+    pub snapshot: SnapshotReference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_snapshot: Option<SnapshotReference>,
+    pub recorded: bool,
+}
+
 /// Request body for read-only session timeline seeking.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

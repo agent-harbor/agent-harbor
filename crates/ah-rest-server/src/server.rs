@@ -403,6 +403,10 @@ impl Server {
                 "/sessions/:id/moments",
                 post(handlers::sessions::create_session_moment),
             )
+            .route(
+                "/sessions/:id/checkpoint",
+                post(handlers::sessions::create_session_checkpoint),
+            )
             .route("/sessions/:id/seek", post(handlers::sessions::seek_session))
             .route(
                 "/sessions/:id/branch",

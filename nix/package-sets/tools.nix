@@ -75,6 +75,12 @@
         '';
       };
 
+      emacsWithEditorSupportPackages = pkgs.emacsPackages.emacsWithPackages (
+        epkgs: with epkgs; [
+          magit
+        ]
+      );
+
       # Claude Code with Playwright MCP pre-configured for browser automation
       # This wrapper sets up the Playwright MCP with nix-provided chromium browser
       # Usage: AGENT_BROWSER_PROFILE=<name> claude-with-playwright [claude-args...]
@@ -296,7 +302,7 @@
         textEditorsWithTerminal = [
           pkgs.neovim
           pkgs.vim
-          pkgs.emacs
+          emacsWithEditorSupportPackages
         ];
 
         # All terminal/multiplexer testing tools combined
@@ -323,7 +329,7 @@
         ++ [
           pkgs.neovim
           pkgs.vim
-          pkgs.emacs
+          emacsWithEditorSupportPackages
         ];
 
         # Cross-platform video tools for testing and recording

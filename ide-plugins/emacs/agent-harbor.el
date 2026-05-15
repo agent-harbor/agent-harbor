@@ -18,6 +18,7 @@
 (require 'agent-harbor-mux)
 (require 'agent-harbor-reply)
 (require 'agent-harbor-rest)
+(require 'agent-harbor-scm)
 (require 'agent-harbor-sidebar)
 (require 'agent-harbor-sse)
 (require 'agent-harbor-task-entry)

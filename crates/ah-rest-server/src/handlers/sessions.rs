@@ -1308,6 +1308,115 @@ pub async fn create_session_moment(
     Ok((StatusCode::CREATED, Json(moment)))
 }
 
+/// Create an editor-initiated checkpoint for a session's current workspace.
+pub async fn create_session_checkpoint(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<CreateSessionCheckpointRequest>,
+) -> ServerResult<(StatusCode, Json<CreateSessionCheckpointResponse>)> {
+    let mut internal_session = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+    let message = request
+        .message
+        .map(|message| message.trim().to_string())
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| "Agent Harbor checkpoint".to_string());
+    let branch = resolve_session_checkpoint_branch(&state, &internal_session).await?;
+    let branch_id = branch.as_ref().map(|branch| branch.id.clone());
+    let base_snapshot = branch
+        .as_ref()
+        .map(|branch| branch.base_snapshot.clone())
+        .or_else(|| internal_session.session.base_snapshot.clone());
+    let snapshot_name = format!(
+        "checkpoint-{}-{}",
+        slugify_label(&message),
+        Utc::now().timestamp_millis()
+    );
+    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+        workspace_path: internal_session.session.workspace.mount_path.clone(),
+        session_id: Some(session_id.clone()),
+        branch_id: branch_id.clone(),
+        name: Some(snapshot_name.clone()),
+    })?;
+
+    let snapshot_ref = snapshot_reference(&snapshot);
+    internal_session.session.agentfs_branch_id = branch_id.clone();
+    if internal_session.session.base_snapshot.is_none() {
+        internal_session.session.base_snapshot = base_snapshot.clone();
+    }
+    internal_session.session.head_snapshot = Some(snapshot_ref.clone());
+    internal_session.updated_at = Utc::now();
+    state
+        .session_store
+        .update_session(&session_id, &internal_session)
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to update checkpoint session metadata: {err}"
+            ))
+        })?;
+
+    let (event_index, event_timestamp) = event_anchor_for_session(&state, &session_id).await;
+    persist_timeline_snapshot_record(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        &snapshot,
+        TimelineSnapshotMetadata {
+            kind: Some("checkpoint".to_string()),
+            label: Some(message.clone()),
+            description: Some(message.clone()),
+            moment_id: Some(snapshot_name),
+            event_index,
+            event_timestamp,
+            snapshot_id: Some(snapshot.id.clone()),
+            content_id: Some(snapshot.content_id.clone()),
+            type_: Some("checkpoint".to_string()),
+        },
+    )
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateSessionCheckpointResponse {
+            session_id,
+            branch_id,
+            message,
+            snapshot: snapshot_ref,
+            base_snapshot,
+            recorded: true,
+        }),
+    ))
+}
+
+async fn resolve_session_checkpoint_branch(
+    state: &AppState,
+    internal_session: &InternalSession,
+) -> ServerResult<Option<AgentFsBranchInfo>> {
+    if let Some(branch_id) = internal_session.session.agentfs_branch_id.as_deref() {
+        return Ok(Some(state.agentfs_snapshots.get_branch(branch_id)?));
+    }
+
+    let branches = state
+        .agentfs_snapshots
+        .list_branches(&ListAgentFsBranchesQuery {
+            workspace_path: None,
+            session_id: Some(internal_session.session.id.clone()),
+        })?
+        .branches;
+
+    Ok(branches.into_iter().max_by(|left, right| {
+        left.updated_at
+            .cmp(&right.updated_at)
+            .then_with(|| left.created_at.cmp(&right.created_at))
+            .then_with(|| left.id.cmp(&right.id))
+    }))
+}
+
 /// Seek to a timeline moment/snapshot through a read-only view response.
 pub async fn seek_session(
     Extension(tenant_ctx): Extension<TenantContext>,

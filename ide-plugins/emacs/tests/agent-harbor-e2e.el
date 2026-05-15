@@ -8,6 +8,10 @@
 (require 'cl-lib)
 (require 'json)
 (require 'agent-harbor)
+(require 'agent-harbor-scm)
+
+(declare-function magit-refresh "ext:magit")
+(declare-function magit-status-setup-buffer "ext:magit")
 
 (defun agent-harbor-e2e--configure ()
   "Configure short polling for batch E2E tests."
@@ -251,6 +255,123 @@
       (agent-harbor-sidebar-stop-refresh)
       (agent-harbor-daemon-stop-monitor))
     payload))
+
+(defun agent-harbor-e2e--magit-status-state (root session-id expected-file timeout)
+  "Open real Magit status for ROOT and return Agent Harbor state."
+  (unless (require 'magit nil t)
+    (error "Magit is unavailable in the Emacs test environment"))
+  (agent-harbor-e2e--configure)
+  (let (state buffer-text row-files point-file)
+    (unwind-protect
+        (progn
+          (agent-harbor-daemon-refresh)
+          (let ((deadline (+ (float-time) timeout)))
+            (while (< (float-time) deadline)
+              (setq state (agent-harbor-scm-test-state root))
+              (when (and state
+                         (equal (alist-get 'sessionId state) session-id)
+                         (cl-some
+                          (lambda (file)
+                            (equal (alist-get 'path file) expected-file))
+                          (append (alist-get 'files state) nil)))
+                (setq deadline 0))
+              (when (> deadline 0)
+                (accept-process-output nil 0.1)
+                (sleep-for 0.1))))
+          (let ((status-buffer nil)
+                (default-directory (file-name-as-directory root)))
+            (setq status-buffer (magit-status-setup-buffer root))
+            (setq buffer-text
+                  (with-current-buffer status-buffer
+                    (magit-refresh)
+                    (buffer-substring-no-properties (point-min) (point-max))))
+            (with-current-buffer status-buffer
+              (goto-char (point-min))
+              (while (not (eobp))
+                (when-let ((file (get-text-property (point) 'agent-harbor-scm-file)))
+                  (push (alist-get 'path file) row-files)
+                  (when (equal (alist-get 'path file) expected-file)
+                    (setq point-file (alist-get 'path file))))
+                (forward-line 1))))
+          `((magitVersion . ,(and (fboundp 'magit-version) (magit-version)))
+            (state . ,state)
+            (bufferText . ,buffer-text)
+            (rowFiles . ,(vconcat (nreverse row-files)))
+            (pointFile . ,point-file)))
+      (agent-harbor-daemon-stop-monitor))))
+
+(defun agent-harbor-e2e--find-magit-buffer-for-root (root)
+  "Return Magit status buffer for ROOT."
+  (cl-find-if
+   (lambda (buffer)
+     (with-current-buffer buffer
+       (and (boundp 'magit--default-directory)
+            (equal (file-truename (file-name-as-directory
+                                   (or magit--default-directory default-directory)))
+                   (file-truename (file-name-as-directory root))))))
+   (buffer-list)))
+
+(defun agent-harbor-e2e--goto-agent-harbor-row (expected-file)
+  "Move to EXPECTED-FILE Agent Harbor row in the current buffer."
+  (goto-char (point-min))
+  (catch 'found
+    (while (not (eobp))
+      (when-let ((file (get-text-property (point) 'agent-harbor-scm-file)))
+        (when (equal (alist-get 'path file) expected-file)
+          (beginning-of-line)
+          (throw 'found t)))
+      (forward-line 1))
+    nil))
+
+(defun agent-harbor-e2e-magit-section (root session-id expected-file timeout)
+  "Return Magit status evidence for Agent Harbor section tests."
+  (agent-harbor-e2e--magit-status-state root session-id expected-file timeout))
+
+(defun agent-harbor-e2e-magit-checkpoint
+    (root session-id expected-file message timeout)
+  "Drive `c' and `C-c C-c' on an Agent Harbor Magit row."
+  (unless (require 'magit nil t)
+    (error "Magit is unavailable in the Emacs test environment"))
+  (agent-harbor-e2e--configure)
+  (let (before after response commit-buffer-opened status-buffer-text row-count)
+    (unwind-protect
+        (progn
+          (setq before
+                (agent-harbor-e2e--magit-status-state root session-id expected-file timeout))
+          (let ((status-buffer (agent-harbor-e2e--find-magit-buffer-for-root root)))
+            (unless status-buffer
+              (error "Magit status buffer was not created"))
+            (with-current-buffer status-buffer
+              (unless (agent-harbor-e2e--goto-agent-harbor-row expected-file)
+                (error "Agent Harbor Magit row for %s not found" expected-file))
+              (let ((binding (key-binding (kbd "c"))))
+                (unless (commandp binding)
+                  (error "No command bound to c on Agent Harbor row"))
+                (call-interactively binding))))
+          (setq commit-buffer-opened (buffer-live-p (get-buffer "*Agent Harbor Commit*")))
+          (with-current-buffer "*Agent Harbor Commit*"
+            (erase-buffer)
+            (insert message)
+            (let ((binding (key-binding (kbd "C-c C-c"))))
+              (unless (commandp binding)
+                (error "No command bound to C-c C-c in Agent Harbor commit buffer"))
+              (call-interactively binding)
+              (setq response agent-harbor-scm-last-checkpoint-response)))
+          (setq after (agent-harbor-e2e--magit-status-state root session-id expected-file timeout))
+          (with-current-buffer (agent-harbor-e2e--find-magit-buffer-for-root root)
+            (setq status-buffer-text (buffer-substring-no-properties (point-min) (point-max)))
+            (goto-char (point-min))
+            (while (not (eobp))
+              (when (get-text-property (point) 'agent-harbor-scm-file)
+                (setq row-count (1+ (or row-count 0))))
+              (forward-line 1)))
+          `((before . ,before)
+            (after . ,after)
+            (response . ,response)
+            (commitBufferOpened . ,commit-buffer-opened)
+            (statusBufferText . ,status-buffer-text)
+            (rowCount . ,(or row-count 0))))
+      (agent-harbor-daemon-stop-monitor))))
 
 (defun agent-harbor-e2e-print-json (value)
   "Print VALUE between markers consumed by the Rust harness."

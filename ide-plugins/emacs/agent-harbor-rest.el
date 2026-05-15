@@ -269,6 +269,34 @@
                      "/tasks/" (url-hexify-string task-id) "/diff")))
     (agent-harbor-rest-get-json url)))
 
+(defun agent-harbor-rest-session-files (session-id &optional base-url)
+  "Return raw modified-file metadata for SESSION-ID from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/sessions/" (url-hexify-string session-id)
+                     "/files?perPage=100")))
+    (agent-harbor-rest-get-json url)))
+
+(defun agent-harbor-rest-session-file-content (session-id path &optional snapshot-id base-url)
+  "Return raw file bytes for SESSION-ID PATH, optionally at SNAPSHOT-ID."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/sessions/" (url-hexify-string session-id)
+                     "/files/content/" (url-hexify-string path)
+                     (or (when snapshot-id
+                           (concat "?"
+                                   (agent-harbor-rest--query-string
+                                    `(("snapshotId" . ,snapshot-id)))))
+                         ""))))
+    (agent-harbor-rest-bytes-request "GET" url)))
+
+(defun agent-harbor-rest-checkpoint-session (session-id message &optional base-url)
+  "Create a checkpoint for SESSION-ID with MESSAGE from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/sessions/" (url-hexify-string session-id) "/checkpoint")))
+    (agent-harbor-rest-json-request "POST" url `((message . ,message)))))
+
 (defun agent-harbor-rest-sandbox-diff (task-id from-branch-id to-branch-id &optional base-url)
   "Return daemon change manifest for TASK-ID from FROM-BRANCH-ID to TO-BRANCH-ID."
   (let ((url (concat (agent-harbor-rest-api-base-url

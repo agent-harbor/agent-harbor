@@ -980,7 +980,7 @@
 
 ** M19: Emacs Magit / vc integration
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :depends_on: M10 M12
    :END:
 
@@ -995,19 +995,19 @@
       C-c= calls =POST /sessions/<id>/checkpoint=.
 
 *** Deliverables
-    - [ ] =agent-harbor-scm.el= contributing the Magit section.
-    - [ ] vc-mode fallback =*Agent Harbor: Changes*= buffer for non-Magit users.
-    - [ ] Ediff integration for diffs against the task's merge-base.
+    - [X] =agent-harbor-scm.el= contributing the Magit section.
+    - [X] vc-mode fallback =*Agent Harbor: Changes*= buffer for non-Magit users.
+    - [X] Ediff integration for diffs against the task's merge-base.
 
 *** Verification
     - test_name: scenario_emacs_magit_section
       file: tests/ide-e2e/emacs/tests/magit_integration.rs
       description: Drives single-task scenario with Magit fixture; magit-status shows Agent Harbor section files matching daemon modified-file metadata and branch/base hashes
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test magit_integration=; real Emacs loaded real Magit, =magit-status= rendered an Agent Harbor section above Unstaged changes, and row metadata matched daemon =/sessions/<id>/files= modified-file metadata plus branch/base/head snapshot ids and content hashes.
     - test_name: scenario_emacs_checkpoint
       file: tests/ide-e2e/emacs/tests/magit_integration.rs
       description: c on an Agent Harbor section row opens a commit buffer; C-c C-c calls /checkpoint, daemon records message plus branch id, and Magit refreshes to the post-checkpoint state
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test magit_integration=; =c= on a real Magit Agent Harbor row opened the checkpoint buffer, =C-c C-c= posted to =/api/v1/sessions/<id>/checkpoint=, daemon session metadata recorded the branch id and checkpoint head snapshot, the timeline recorded the checkpoint message, and the refreshed Magit section used the checkpoint snapshot state.
 
 ** M20: Vim git plugin bridges — gitsigns, fugitive, neogit
    :PROPERTIES:
