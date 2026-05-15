@@ -311,6 +311,15 @@ fn extract_text_parts_from_content(content: &JsonValue) -> Vec<String> {
     Vec::new()
 }
 
+fn last_anthropic_tool_result_block(message: &JsonValue) -> Option<&JsonValue> {
+    message.get("content").and_then(|content| content.as_array()).and_then(|parts| {
+        parts
+            .iter()
+            .rev()
+            .find(|part| part.get("type").and_then(|value| value.as_str()) == Some("tool_result"))
+    })
+}
+
 fn user_input_text_matches(actual: &str, expected: &str) -> bool {
     if expected.trim().is_empty() {
         return false;
@@ -673,6 +682,9 @@ impl ScenarioPlayer {
         entry.insert("api_key".into(), json!(api_key));
         entry.insert("status".into(), json!(response.status));
         entry.insert("response".into(), response.payload.clone());
+        if let Some(sse_data) = &response.sse_data {
+            entry.insert("sse_data".into(), json!(sse_data));
+        }
         entry.insert("response_headers".into(), json!(response.headers.clone()));
 
         let minimize_logs = self.config.read().await.scenario.minimize_logs;
@@ -1703,6 +1715,15 @@ impl ScenarioSession {
                     message: "Message missing role field".to_string(),
                 })?;
 
+        if role == "user" {
+            if let Some(tool_result) = last_anthropic_tool_result_block(last_message) {
+                return Ok(tool_result
+                    .get("tool_use_id")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string));
+            }
+        }
+
         if role != "tool" {
             return Err(Error::Scenario {
                 message: format!("Expected tool message, got: {}", role),
@@ -1827,6 +1848,15 @@ impl ScenarioSession {
                 .ok_or_else(|| Error::Scenario {
                     message: "Message missing role field".to_string(),
                 })?;
+
+        if role == "user" {
+            if let Some(tool_result) = last_anthropic_tool_result_block(last_message) {
+                return Ok(tool_result
+                    .get("content")
+                    .cloned()
+                    .unwrap_or_else(|| tool_result.clone()));
+            }
+        }
 
         if role != "tool" {
             return Err(Error::Scenario {
@@ -2195,6 +2225,9 @@ impl ScenarioSession {
                     Ok(AgentExpectation::UserInput)
                 }
                 "user" => {
+                    if last_anthropic_tool_result_block(last_message).is_some() {
+                        return Ok(AgentExpectation::NextResponse);
+                    }
                     // User message - agent expects assistant response
                     Ok(AgentExpectation::AssistantResponse)
                 }
@@ -2263,13 +2296,6 @@ impl ScenarioSession {
         &self,
         request: &ProxyRequest,
     ) -> Option<UtilityRequestKind> {
-        if !matches!(
-            request.client_format,
-            crate::converters::ApiFormat::OpenAI | crate::converters::ApiFormat::OpenAIResponses
-        ) {
-            return None;
-        }
-
         if Self::request_declares_tools(&request.payload) {
             return None;
         }
@@ -2309,6 +2335,13 @@ impl ScenarioSession {
             messages.push(RequestTextMessage {
                 role: "developer".to_string(),
                 text: instructions,
+            });
+        }
+
+        if let Some(system) = payload.get("system").and_then(extract_text_from_content) {
+            messages.push(RequestTextMessage {
+                role: "system".to_string(),
+                text: system,
             });
         }
 
@@ -2452,6 +2485,12 @@ impl ScenarioSession {
                 && (normalized.contains("generate")
                     || normalized.contains("create")
                     || normalized.contains("write"))
+            || normalized.contains("generate a short title")
+                && normalized.contains("describes the topic of the user")
+                && normalized.contains("reply with only the title")
+            || normalized.contains("generate a concise")
+                && normalized.contains("title")
+                && normalized.contains("return json")
         {
             return Some(UtilityRequestKind::Title);
         }
@@ -2526,6 +2565,11 @@ impl ScenarioSession {
         streaming: bool,
     ) -> Result<ProxyResponse> {
         let text = match kind {
+            UtilityRequestKind::Title
+                if client_format == crate::converters::ApiFormat::Anthropic =>
+            {
+                r#"{"title":"Test session"}"#
+            }
             UtilityRequestKind::Title => "Test session",
             UtilityRequestKind::Summary => "Summary generated.",
             UtilityRequestKind::ContinuationPrompt => "Continue the conversation.",
@@ -3359,9 +3403,15 @@ impl ScenarioSession {
                     "type": "message_delta",
                     "delta": {
                         "stop_reason": stop_reason,
+                        "stop_sequence": null,
                         "usage": {
+                            "input_tokens": 100,
                             "output_tokens": 150
                         }
+                    },
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 150
                     }
                 });
                 sse_events.push(format!("event: message_delta\ndata: {}\n\n", message_delta));
@@ -3490,14 +3540,22 @@ impl ScenarioSession {
                 });
 
                 let chunk = serde_json::json!({
-                    "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-                    "object": "chat.completion.chunk",
-                    "created": chrono::Utc::now().timestamp(),
-                    "model": "gpt-4o",
-                    "choices": [choice],
+                            "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                            "object": "chat.completion.chunk",
+                            "created": chrono::Utc::now().timestamp(),
+                            "model": "gpt-4o",
+                            "choices": [choice],
                     "usage": {
                         "prompt_tokens": 100,
                         "completion_tokens": 50,
+                        "input_tokens": 100,
+                        "input_tokens_details": {
+                            "cached_tokens": 0
+                        },
+                        "output_tokens": 50,
+                        "output_tokens_details": {
+                            "reasoning_tokens": 0
+                        },
                         "total_tokens": 150
                     }
                 });
@@ -3942,6 +4000,61 @@ timeline:
 
     fn parse_scenario(yaml: &str) -> Scenario {
         serde_yaml::from_str(yaml).expect("parse scenario YAML")
+    }
+
+    #[test]
+    fn anthropic_user_tool_result_is_next_response_with_tool_use_id() {
+        let session = make_session(Some("main_agent"));
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "claude-task-tests",
+                            "name": "Task",
+                            "input": {"prompt": "Create comprehensive unit tests"}
+                        }]
+                    },
+                    {
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "claude-task-tests",
+                            "content": [
+                                {"type": "text", "text": "Sub-agent finished"},
+                                {"type": "text", "text": "agentId: child"}
+                            ]
+                        }]
+                    }
+                ]
+            }),
+            headers: Default::default(),
+            request_id: "anthropic-tool-result".to_string(),
+            streaming: true,
+        };
+
+        assert!(matches!(
+            session.analyze_agent_expectation(&request).expect("expectation should parse"),
+            AgentExpectation::NextResponse
+        ));
+        assert_eq!(
+            session
+                .extract_last_tool_call_id(&request)
+                .expect("tool call id should parse")
+                .as_deref(),
+            Some("claude-task-tests")
+        );
+        assert_eq!(
+            session.extract_last_tool_content(&request).expect("tool content should parse"),
+            serde_json::json!([
+                {"type": "text", "text": "Sub-agent finished"},
+                {"type": "text", "text": "agentId: child"}
+            ])
+        );
     }
 
     const CLAUDE_MULTI_BLOCK_PROMPT: &str = "Create a utils module for the project. Read the existing config, search for related patterns, then create and refine the module. Delegate test file creation to a sub-agent.";
@@ -5277,6 +5390,92 @@ timeline:
     }
 
     #[tokio::test]
+    async fn goose_short_title_utility_request_preserves_first_tool_response() {
+        let mut log =
+            TestLog::new("goose_short_title_utility_request_preserves_first_tool_response");
+        let scenario = parse_scenario(
+            r#"
+name: goose_title_utility
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Create a file named test.txt with content hello"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll create the file."
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: goose-shell-write-test
+      args:
+        cmd: 'printf "%s\n" "hello" > test.txt'
+      result: "Created test.txt"
+      status: ok
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Goose,
+            None,
+        );
+        let title_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "Generate a short title (four words or less) that describes the topic of the user's messages. Reply with only the title, nothing else."
+                    },
+                    {
+                        "role": "user",
+                        "content": "---BEGIN USER MESSAGES---\nCreate a file named test.txt with content hello\n---END USER MESSAGES---\n\nGenerate a short title for the above messages."
+                    }
+                ],
+                "stream": true,
+                "stream_options": {"include_usage": true}
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-goose-title-utility".to_string(),
+            streaming: true,
+        };
+
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("Goose title utility request should receive a synthetic response");
+        let title_sse =
+            title_response.sse_data.expect("streaming title response should include SSE");
+        let _ = writeln!(log.file, "title_sse={title_sse}");
+        assert_eq!(collect_openai_chat_sse_text(&title_sse), "Test session");
+        assert_eq!(
+            session.current_event_index, 0,
+            "title request must not consume the pending Goose tool response"
+        );
+        assert!(!session.scenario_started);
+        assert_eq!(session.requests_served, 0);
+
+        let prompt_response = session
+            .process_request(
+                &openai_chat_user_request("Create a file named test.txt with content hello", false),
+                &scenario,
+            )
+            .await
+            .expect("real Goose prompt should receive the scripted tool response");
+        let _ = writeln!(log.file, "prompt_payload={}", prompt_response.payload);
+        let tool_calls = prompt_response.payload["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("Goose scripted response should include tool calls");
+        assert_eq!(tool_calls[0]["function"]["name"], "shell");
+        assert_eq!(
+            session.current_event_index, 3,
+            "real prompt should consume the user input plus following tool action"
+        );
+        assert!(session.scenario_started);
+    }
+
+    #[tokio::test]
     async fn opencode_developer_title_utility_request_preserves_first_scripted_response() {
         let mut log = TestLog::new(
             "opencode_developer_title_utility_request_preserves_first_scripted_response",
@@ -5353,6 +5552,147 @@ timeline:
         assert_eq!(
             prompt_response.payload["choices"][0]["message"]["content"],
             "I will create a Button component for you."
+        );
+        assert!(session.scenario_started);
+    }
+
+    #[tokio::test]
+    async fn claude_title_utility_request_preserves_first_tool_response() {
+        let mut log = TestLog::new("claude_title_utility_request_preserves_first_tool_response");
+        let scenario = parse_scenario(
+            r#"
+name: claude_title_utility
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file called test.txt with the content "Hello World"'
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: write-test-1
+      args:
+        file_path: test.txt
+        content: Hello World
+      result: File written successfully
+      status: ok
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            None,
+        );
+        let title_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "Create a file called test.txt with the content \"Hello World\""
+                    }]
+                }],
+                "system": [{
+                    "type": "text",
+                    "text": "Generate a concise, sentence-case title. Return JSON with a single \"title\" field."
+                }],
+                "output_config": {
+                    "format": {
+                        "type": "json_schema",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" }
+                            },
+                            "required": ["title"]
+                        }
+                    }
+                },
+                "tools": [],
+                "stream": true
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-claude-title-utility".to_string(),
+            streaming: true,
+        };
+
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("Claude title utility request should receive a synthetic response");
+        let title_sse =
+            title_response.sse_data.expect("streaming title response should include SSE");
+        let _ = writeln!(log.file, "title_sse={title_sse}");
+        assert_eq!(
+            collect_anthropic_sse_text(&title_sse),
+            r#"{"title":"Test session"}"#
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "title request must not consume scenario events"
+        );
+        assert!(
+            !session.scenario_started,
+            "title request must not start scenario playback"
+        );
+        assert_eq!(
+            session.requests_served, 0,
+            "utility requests should not count toward loop detection"
+        );
+
+        let prompt_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "Create a file called test.txt with the content \"Hello World\""
+                    }]
+                }],
+                "system": [{
+                    "type": "text",
+                    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                }],
+                "tools": [{
+                    "name": "Write",
+                    "description": "Write a file",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": { "type": "string" },
+                            "content": { "type": "string" }
+                        },
+                        "required": ["file_path", "content"]
+                    }
+                }],
+                "stream": true
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-claude-real-prompt".to_string(),
+            streaming: true,
+        };
+
+        let prompt_response = session
+            .process_request(&prompt_request, &scenario)
+            .await
+            .expect("real Claude prompt should receive first scripted tool response");
+        let prompt_sse =
+            prompt_response.sse_data.expect("streaming tool response should include SSE");
+        let _ = writeln!(log.file, "prompt_sse={prompt_sse}");
+        assert!(
+            prompt_sse.contains(r#""type":"tool_use""#),
+            "real prompt should receive an Anthropic tool_use block: {prompt_sse}"
+        );
+        assert!(
+            prompt_sse.contains(r#""name":"Write""#),
+            "scenario writeFile tool should map to Claude Write: {prompt_sse}"
+        );
+        assert_eq!(
+            anthropic_stream_stop_reason(&prompt_sse).as_deref(),
+            Some("tool_use")
         );
         assert!(session.scenario_started);
     }

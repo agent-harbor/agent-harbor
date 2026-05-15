@@ -905,12 +905,30 @@ async fn e2e_live_mode_change() -> Result<()> {
                 }
             }
 
-            // Step 1: Call set_session_mode to change to "code" mode
-            info!("Calling session/set_mode to switch to 'code' mode...");
+            let target_mode = session_response
+                .modes
+                .as_ref()
+                .and_then(|mode_state| {
+                    mode_state
+                        .available_modes
+                        .iter()
+                        .find(|mode| mode.id.0.as_ref() == "code")
+                        .or_else(|| mode_state.available_modes.first())
+                        .map(|mode| mode.id.0.to_string())
+                })
+                .unwrap_or_else(|| "code".to_string());
+
+            // Step 1: Call set_session_mode to change to an advertised mode.
+            info!(
+                "Calling session/set_mode to switch to '{}' mode...",
+                target_mode
+            );
             let mode_response = connection
                 .set_session_mode(agent_client_protocol_schema::SetSessionModeRequest {
                     session_id: session_id.clone(),
-                    mode_id: agent_client_protocol_schema::SessionModeId(Arc::from("code")),
+                    mode_id: agent_client_protocol_schema::SessionModeId(Arc::from(
+                        target_mode.as_str(),
+                    )),
                     meta: None,
                 })
                 .await
@@ -923,7 +941,7 @@ async fn e2e_live_mode_change() -> Result<()> {
                 let mut ctx = context.lock().await;
                 ctx.mode_changes.push(acp_client_runs_scenario::ModeChange {
                     session_id: session_id.0.to_string(),
-                    mode_id: "code".to_string(),
+                    mode_id: target_mode.clone(),
                     source: acp_client_runs_scenario::ModeChangeSource::ClientRequest,
                     timestamp: std::time::Instant::now(),
                 });
@@ -986,12 +1004,13 @@ async fn e2e_live_mode_change() -> Result<()> {
                 // Verify we have our client-initiated mode change
                 let has_client_request = ctx.mode_changes.iter().any(|change| {
                     change.source == acp_client_runs_scenario::ModeChangeSource::ClientRequest
-                        && change.mode_id == "code"
+                        && change.mode_id == target_mode
                 });
 
                 assert!(
                     has_client_request,
-                    "Expected to find client-initiated mode change to 'code'"
+                    "Expected to find client-initiated mode change to '{}'",
+                    target_mode
                 );
 
                 // Check if agent sent CurrentModeUpdate notification

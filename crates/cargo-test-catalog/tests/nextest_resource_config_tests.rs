@@ -206,6 +206,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        path: "crates/ah-tui/src/record.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+        ],
+    },
+    CoveredPtySource {
         path: "crates/mock-agent/tests/acp_integration.rs",
         filter_fragments: &["package(mock-agent) & binary(acp_integration)"],
     },

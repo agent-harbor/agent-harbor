@@ -7,12 +7,92 @@ use crate::core::{self, SHIM_STATE, ShimState};
 
 use ctor::ctor;
 use stackable_hooks::enable_auto_propagation;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use tracing::info;
 
+const DISABLE_AUTO_PROPAGATION_ENV: &str = "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION";
+const HIDE_PRELOAD_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_ENV";
+const HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
+
+fn preload_hide_skip_count() -> usize {
+    std::env::var(HIDE_PRELOAD_SKIP_COUNT_ENV)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn should_hide_preload_now(hide_requested: bool, skip_count: usize) -> bool {
+    hide_requested && skip_count == 0
+}
+
 fn hide_preload_env_if_requested() {
-    if std::env::var_os("AH_CMDTRACE_HIDE_PRELOAD_ENV").is_some() {
-        std::env::remove_var("DYLD_INSERT_LIBRARIES");
+    if std::env::var_os(HIDE_PRELOAD_ENV).is_none() {
+        return;
     }
+
+    let skip_count = preload_hide_skip_count();
+    if skip_count > 0 {
+        log_preload_hide_decision(skip_count, "defer");
+        std::env::set_var(HIDE_PRELOAD_SKIP_COUNT_ENV, (skip_count - 1).to_string());
+        return;
+    }
+
+    if should_hide_preload_now(true, skip_count) {
+        log_preload_hide_decision(skip_count, "hide");
+        std::env::remove_var("DYLD_INSERT_LIBRARIES");
+        std::env::remove_var(HIDE_PRELOAD_SKIP_COUNT_ENV);
+    }
+}
+
+fn log_preload_hide_decision(skip_count: usize, action: &str) {
+    let Some(path) = preload_hide_debug_log_path() else {
+        return;
+    };
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let dyld_present = std::env::var_os("DYLD_INSERT_LIBRARIES").is_some();
+    let executable = std::env::current_exe()
+        .ok()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let _ = writeln!(
+        file,
+        "{{\"event\":\"preload-hide\",\"pid\":{},\"action\":\"{}\",\"skip_count\":{},\"dyld_present\":{},\"executable\":\"{}\"}}",
+        std::process::id(),
+        action,
+        skip_count,
+        dyld_present,
+        executable.replace('"', "\\\"")
+    );
+}
+
+fn preload_hide_debug_log_path() -> Option<String> {
+    if let Ok(path) = std::env::var("AH_CMDTRACE_CONNECT_REDIRECT_LOG") {
+        if !path.trim().is_empty() {
+            return Some(path);
+        }
+    }
+
+    let enabled = std::env::var("AH_CMDTRACE_CONNECT_REDIRECT_DEBUG")
+        .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+
+    std::env::var("AH_RAW_TLS_MITM_OUT_DIR")
+        .ok()
+        .filter(|outdir| !outdir.trim().is_empty())
+        .map(|outdir| format!("{outdir}/native-connect-redirect.log"))
+}
+
+fn should_enable_auto_propagation(
+    disable_flag_present: bool,
+    preload_hide_skip_count: usize,
+) -> bool {
+    !disable_flag_present || preload_hide_skip_count > 0
 }
 
 /// Initialize the shim on library load
@@ -25,10 +105,24 @@ fn initialize_shim() {
     // Store the state globally
     let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
 
-    // Always enable auto-propagation for SIP path rewriting to work in child processes.
-    // This ensures DYLD_INSERT_LIBRARIES propagates and SIP-protected binaries like
-    // /bin/cat get rewritten to sandbox-tools equivalents.
-    enable_auto_propagation();
+    // Enable auto-propagation for command tracing so SIP path rewriting can
+    // keep child tools traceable. Raw TLS request capture uses this library
+    // only for connect(2) redirection inside the agent process; propagating the
+    // Rust-built arm64 dylib into macOS system arm64e tools such as /bin/sh
+    // makes dyld reject those child commands. The raw MITM launcher therefore
+    // sets AH_CMDTRACE_DISABLE_AUTO_PROPAGATION and AH_CMDTRACE_HIDE_PRELOAD_ENV
+    // for connect-only sessions. Some Nix-installed agents are binary wrappers
+    // that exec the real agent; while AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT is
+    // still positive, keep propagation enabled just long enough to carry the
+    // shim through that bounded wrapper chain. The real agent sees skip count
+    // zero, hides DYLD_INSERT_LIBRARIES, and does not propagate the shim further.
+    let preload_hide_skip_count = preload_hide_skip_count();
+    if should_enable_auto_propagation(
+        std::env::var_os(DISABLE_AUTO_PROPAGATION_ENV).is_some(),
+        preload_hide_skip_count,
+    ) {
+        enable_auto_propagation();
+    }
 
     if let ShimState::Ready { .. } = &state {
         // Enable hooks for command tracing when a socket is configured
@@ -77,3 +171,22 @@ pub fn send_keepalive() -> Result<(), Box<dyn std::error::Error>> {
 // - Failed exec: CommandStart is sent before exec, so failed execs are still recorded with the intended executable
 
 // macOS hooks are defined in posix.rs for cross-platform compatibility
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_propagation_can_be_disabled_for_connect_only_sessions() {
+        assert!(should_enable_auto_propagation(false, 0));
+        assert!(should_enable_auto_propagation(true, 1));
+        assert!(!should_enable_auto_propagation(true, 0));
+    }
+
+    #[test]
+    fn preload_hide_is_deferred_while_skip_count_remains() {
+        assert!(!should_hide_preload_now(false, 0));
+        assert!(should_hide_preload_now(true, 0));
+        assert!(!should_hide_preload_now(true, 1));
+    }
+}

@@ -170,7 +170,7 @@ pub fn parse_bidi_request_id_body(body: &[u8]) -> Option<String> {
     let fields = parse_proto_fields(payload).ok()?;
     fields.iter().find_map(|field| {
         if field.number == 1 {
-            field.as_utf8_string()
+            field.as_request_id()
         } else {
             None
         }
@@ -180,6 +180,56 @@ pub fn parse_bidi_request_id_body(body: &[u8]) -> Option<String> {
 pub fn parse_bidi_append_request_body(body: &[u8]) -> Result<ParsedBidiAppend, String> {
     let payload = first_connect_payload(body).unwrap_or(body);
     parse_bidi_append_request(payload)
+}
+
+pub fn parse_agent_write_commands_from_connect_body(body: &[u8]) -> Vec<CursorWriteCommand> {
+    parse_connect_payloads(body)
+        .unwrap_or_else(|_| vec![body])
+        .into_iter()
+        .filter_map(parse_agent_write_command)
+        .collect()
+}
+
+fn parse_agent_write_command(payload: &[u8]) -> Option<CursorWriteCommand> {
+    let fields = parse_proto_fields(payload).ok()?;
+    let exec_message = fields.iter().find_map(|field| {
+        if let (2, ProtoValue::LengthDelimited(bytes)) = (field.number, field.value) {
+            Some(bytes)
+        } else {
+            None
+        }
+    })?;
+    let exec_fields = parse_proto_fields(exec_message).ok()?;
+    let exec_id = exec_fields.iter().find_map(|field| {
+        if let (1, ProtoValue::Varint(value)) = (field.number, field.value) {
+            Some(value as u32)
+        } else {
+            None
+        }
+    })?;
+    let write_args = exec_fields.iter().find_map(|field| {
+        if let (3, ProtoValue::LengthDelimited(bytes)) = (field.number, field.value) {
+            Some(bytes)
+        } else {
+            None
+        }
+    })?;
+
+    let path = string_field(write_args, 1)?;
+    let file_text = string_field(write_args, 2)?;
+    let tool_call_id = string_field(write_args, 3).unwrap_or_else(|| format!("cursor-{exec_id}"));
+
+    Some(CursorWriteCommand {
+        exec_id,
+        tool_call_id,
+        tool_name: "write_file".to_string(),
+        path: path.clone(),
+        file_text: file_text.clone(),
+        expected_args: serde_json::json!({
+            "path": path,
+            "file_text": file_text,
+        }),
+    })
 }
 
 fn parse_bidi_append_request(payload: &[u8]) -> Result<ParsedBidiAppend, String> {
@@ -194,7 +244,7 @@ fn parse_bidi_append_request(payload: &[u8]) -> Result<ParsedBidiAppend, String>
                 data_hex = std::str::from_utf8(bytes).ok().map(str::to_string);
             }
             (2, ProtoValue::LengthDelimited(bytes)) => {
-                request_id = std::str::from_utf8(bytes).ok().map(str::to_string);
+                request_id = decode_cursor_request_id(bytes);
             }
             (3, ProtoValue::Varint(value)) => append_seqno = Some(value),
             _ => {}
@@ -512,14 +562,21 @@ fn parse_proto_fields(bytes: &[u8]) -> Result<Vec<ProtoField<'_>>, String> {
 }
 
 impl<'a> ProtoField<'a> {
-    fn as_utf8_string(&self) -> Option<String> {
+    fn as_request_id(&self) -> Option<String> {
         match self.value {
-            ProtoValue::LengthDelimited(bytes) => {
-                std::str::from_utf8(bytes).ok().map(str::to_string)
-            }
+            ProtoValue::LengthDelimited(bytes) => decode_cursor_request_id(bytes),
             ProtoValue::Varint(_) | ProtoValue::Fixed => None,
         }
     }
+}
+
+fn decode_cursor_request_id(bytes: &[u8]) -> Option<String> {
+    string_field(bytes, 1).filter(|value| !value.trim().is_empty()).or_else(|| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .map(str::to_string)
+            .filter(|value| !value.trim().is_empty())
+    })
 }
 
 fn read_varint(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
@@ -595,10 +652,17 @@ mod tests {
     use super::*;
 
     fn encode_test_bidi_append(request_id: &str, message: &[u8]) -> Vec<u8> {
+        encode_test_bidi_append_with_request_id_payload(request_id.as_bytes(), message)
+    }
+
+    fn encode_test_bidi_append_with_request_id_payload(
+        request_id_payload: &[u8],
+        message: &[u8],
+    ) -> Vec<u8> {
         let hex = message.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let mut payload = Vec::new();
         encode_string_field(&mut payload, 1, &hex);
-        encode_string_field(&mut payload, 2, request_id);
+        encode_len_field(&mut payload, 2, request_id_payload);
         encode_varint_field(&mut payload, 3, 1);
         encode_connect_frame(0x00, &payload)
     }
@@ -654,6 +718,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_wrapped_cursor_bidi_request_id() {
+        let mut wrapped_request_id = Vec::new();
+        encode_string_field(&mut wrapped_request_id, 1, "cursor-request");
+        let body = encode_test_bidi_append_with_request_id_payload(
+            &wrapped_request_id,
+            &encode_test_write_success(7, "/tmp/work/test.txt"),
+        );
+
+        let parsed = parse_bidi_append_request_body(&body).expect("parse append");
+
+        assert_eq!(parsed.request_id, "cursor-request");
+    }
+
+    #[test]
     fn parses_cursor_write_failure_without_success() {
         let body = encode_test_bidi_append("cursor-request", &encode_test_write_failure(3));
 
@@ -681,6 +759,34 @@ mod tests {
         assert_eq!(command.tool_name, "write_file");
         assert_eq!(command.path, "test.txt");
         assert_eq!(command.file_text, "hello");
+    }
+
+    #[test]
+    fn parses_agent_write_commands_from_connect_stream() {
+        let command = CursorWriteCommand {
+            exec_id: 7,
+            tool_call_id: "cursor-write-test".to_string(),
+            tool_name: "write_file".to_string(),
+            path: "test.txt".to_string(),
+            file_text: "hello cursor".to_string(),
+            expected_args: serde_json::json!({
+                "path": "test.txt",
+                "file_text": "hello cursor",
+            }),
+        };
+        let mut body = Vec::new();
+        body.extend(encode_connect_frame(
+            0x00,
+            &encode_agent_text_delta("Creating file"),
+        ));
+        body.extend(encode_connect_frame(
+            0x00,
+            &encode_agent_write_command(&command),
+        ));
+
+        let parsed = parse_agent_write_commands_from_connect_body(&body);
+
+        assert_eq!(parsed, vec![command]);
     }
 
     #[test]
@@ -768,7 +874,7 @@ mod tests {
     fn string_field_from_fields(fields: &[ProtoField<'_>], number: u32) -> Option<String> {
         fields.iter().find_map(|field| {
             if field.number == number {
-                field.as_utf8_string()
+                field.as_request_id()
             } else {
                 None
             }

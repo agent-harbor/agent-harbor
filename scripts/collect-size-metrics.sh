@@ -117,7 +117,7 @@ collect_binaries() {
   local i=0
   while ((i < ${#binaries[@]})); do
     local name="${binaries[i]}"
-    local binary="${binaries[i+1]}"
+    local binary="${binaries[i + 1]}"
     local path="$binary_dir/$binary"
     i=$((i + 2))
 

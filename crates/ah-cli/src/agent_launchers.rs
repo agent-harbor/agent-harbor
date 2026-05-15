@@ -41,7 +41,10 @@
 //! - Unified E2E test (tests/unified-e2e/) passes with the new flow
 //! - `ah agent start --agent codex` continues to work (backward compatibility)
 
-use std::path::PathBuf;
+use std::{
+    net::{SocketAddr, ToSocketAddrs},
+    path::PathBuf,
+};
 
 use clap::Args;
 
@@ -144,6 +147,382 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn request_capture_default_routes(agent: AgentSoftware) -> Vec<String> {
+    let backend = std::env::var("AH_REQUEST_CAPTURE_BACKEND")
+        .ok()
+        .filter(|backend| !backend.trim().is_empty());
+    let with_backend = |route: &str| match backend.as_deref() {
+        Some(backend) if !route.contains(",backend=") => format!("{route},backend={backend}"),
+        _ => route.to_string(),
+    };
+
+    match agent {
+        AgentSoftware::Claude => vec![with_backend("api.anthropic.com=https://api.anthropic.com")],
+        AgentSoftware::Codex | AgentSoftware::CloudCodex => {
+            vec![
+                with_backend("api.openai.com=https://api.openai.com"),
+                with_backend("chatgpt.com=https://chatgpt.com"),
+            ]
+        }
+        AgentSoftware::CursorCli => {
+            vec![with_backend("api2.cursor.sh=https://api2.cursor.sh")]
+        }
+        AgentSoftware::Gemini => vec![
+            with_backend("cloudcode-pa.googleapis.com=https://cloudcode-pa.googleapis.com"),
+            with_backend(
+                "generativelanguage.googleapis.com=https://generativelanguage.googleapis.com",
+            ),
+        ],
+        AgentSoftware::Opencode => vec![
+            with_backend("opencode.ai=https://opencode.ai"),
+            with_backend("api.openai.com=https://api.openai.com"),
+            with_backend("api.anthropic.com=https://api.anthropic.com"),
+        ],
+        AgentSoftware::Qwen | AgentSoftware::Goose => {
+            vec![with_backend("api.openai.com=https://api.openai.com")]
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn request_capture_routes(agent: AgentSoftware) -> Vec<String> {
+    if let Ok(routes) = std::env::var("AH_REQUEST_CAPTURE_ROUTES") {
+        return routes
+            .split(';')
+            .map(str::trim)
+            .filter(|route| !route.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    if let Ok(route) = std::env::var("AH_REQUEST_CAPTURE_ROUTE") {
+        if !route.trim().is_empty() {
+            return vec![route];
+        }
+    }
+    request_capture_default_routes(agent)
+}
+
+pub(crate) fn route_host(route: &str) -> Option<&str> {
+    route
+        .split_once('=')
+        .map(|(host, _)| host.trim())
+        .filter(|host| !host.is_empty())
+}
+
+pub(crate) fn request_capture_origins(routes: &[String]) -> Vec<SocketAddr> {
+    if let Ok(origins) = std::env::var("AH_REQUEST_CAPTURE_ORIGINS") {
+        return origins
+            .split(',')
+            .filter_map(|origin| origin.trim().parse::<SocketAddr>().ok())
+            .collect();
+    }
+
+    let mut origins = Vec::new();
+    for route in routes {
+        let Some(host) = route_host(route) else {
+            continue;
+        };
+        if let Ok(addrs) = (host, 443).to_socket_addrs() {
+            for addr in addrs {
+                if !origins.contains(&addr) {
+                    origins.push(addr);
+                }
+            }
+        }
+    }
+    origins
+}
+
+pub(crate) fn request_capture_out_dir(agent: AgentSoftware, session_id: &str) -> PathBuf {
+    std::env::var_os("AH_REQUEST_CAPTURE_OUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join("agent-harbor")
+                .join("request-capture")
+                .join(agent.cli_arg())
+                .join(session_id)
+        })
+}
+
+fn request_capture_notification_socket(session_id: &str) -> PathBuf {
+    let short_session: String =
+        session_id.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(8).collect();
+    let short_session = if short_session.is_empty() {
+        "session".to_string()
+    } else {
+        short_session
+    };
+
+    // macOS sockaddr_un paths are short (104 bytes including the NUL). Keeping
+    // this socket directly under the OS temp dir prevents long artifact paths
+    // from breaking transparent request capture before the agent starts.
+    std::env::temp_dir().join(format!("ahrc-{}-{short_session}.sock", std::process::id()))
+}
+
+fn inherited_notification_socket() -> Option<String> {
+    std::env::var("AH_NOTIFICATION_SOCKET")
+        .ok()
+        .map(|socket| socket.trim().to_string())
+        .filter(|socket| !socket.is_empty())
+}
+
+fn recording_notification_socket(session_id: &str) -> String {
+    inherited_notification_socket().unwrap_or_else(|| {
+        let socket_path = request_capture_notification_socket(session_id);
+        if let Some(parent) = socket_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        socket_path.to_string_lossy().to_string()
+    })
+}
+
+fn request_capture_ca_injection(agent: AgentSoftware) -> (bool, bool, bool) {
+    match agent {
+        AgentSoftware::Claude | AgentSoftware::Gemini => (true, false, false),
+        AgentSoftware::Codex | AgentSoftware::CloudCodex => (true, true, true),
+        AgentSoftware::CursorCli | AgentSoftware::Opencode | AgentSoftware::Qwen => {
+            (true, true, false)
+        }
+        AgentSoftware::Goose => (false, true, false),
+        _ => (true, true, false),
+    }
+}
+
+fn find_node_connect_shim() -> Option<PathBuf> {
+    for key in ["AH_NODE_CONNECT_SHIM_PATH", "AH_MITM_NODE_CONNECT_SHIM"] {
+        if let Some(path) = std::env::var_os(key).map(PathBuf::from) {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let candidate = PathBuf::from(manifest_dir)
+            .join("..")
+            .join("..")
+            .join("scripts")
+            .join("ah_node_connect_redirect.cjs");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("ah_node_connect_redirect.cjs"),
+                dir.join("scripts").join("ah_node_connect_redirect.cjs"),
+                dir.join("..").join("scripts").join("ah_node_connect_redirect.cjs"),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
+    matches!(agent, AgentSoftware::CursorCli | AgentSoftware::Gemini)
+        .then(find_node_connect_shim)
+        .flatten()
+}
+
+fn scan_for_command_trace_shim(dir: &std::path::Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with("libah_command_trace_shim")
+            && (name.ends_with(".so") || name.ends_with(".dylib"))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_native_command_trace_shim_for_proxy(proxy_bin: &str) -> Option<PathBuf> {
+    for key in ["AH_CMDTRACE_SHIM_PATH", "AH_COMMAND_TRACE_SHIM"] {
+        if let Some(path) = std::env::var_os(key).map(PathBuf::from) {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    let proxy_path = PathBuf::from(proxy_bin);
+    let proxy_path = if proxy_path.components().count() > 1 {
+        proxy_path
+    } else {
+        let path_var = std::env::var_os("PATH")?;
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join(proxy_bin))
+            .find(|candidate| candidate.is_file())?
+    };
+    let dir = proxy_path.parent()?;
+    for candidate_dir in [
+        dir.to_path_buf(),
+        dir.join("deps"),
+        dir.parent()
+            .map(|parent| parent.join("deps"))
+            .unwrap_or_else(|| dir.join("deps")),
+        dir.parent().map(|parent| parent.join("lib")).unwrap_or_else(|| dir.join("lib")),
+    ] {
+        if let Some(path) = scan_for_command_trace_shim(&candidate_dir) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+pub(crate) fn find_llm_api_proxy_bin() -> Option<String> {
+    if let Ok(path) =
+        std::env::var("AH_LLM_API_PROXY_BIN").or_else(|_| std::env::var("LLM_API_PROXY"))
+    {
+        if !path.trim().is_empty() {
+            return Some(path);
+        }
+    }
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            let sibling = dir.join(if cfg!(windows) {
+                "llm-api-proxy.exe"
+            } else {
+                "llm-api-proxy"
+            });
+            if sibling.is_file() {
+                return Some(sibling.to_string_lossy().to_string());
+            }
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(if cfg!(windows) {
+            "llm-api-proxy.exe"
+        } else {
+            "llm-api-proxy"
+        });
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn wrap_command_with_transparent_request_capture(
+    agent: AgentSoftware,
+    command: String,
+    args: Vec<String>,
+    session_id: &str,
+) -> Option<(String, Vec<String>, String)> {
+    if !transparent_request_capture_requested() {
+        return None;
+    }
+    if std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1") {
+        return None;
+    }
+    if !(cfg!(target_os = "macos") || cfg!(target_os = "linux")) {
+        return None;
+    }
+
+    let routes = request_capture_routes(agent);
+    if routes.is_empty() {
+        return None;
+    }
+    let origins = request_capture_origins(&routes);
+    if origins.is_empty() {
+        return None;
+    }
+
+    let out_dir = request_capture_out_dir(agent, session_id);
+    let _ = std::fs::create_dir_all(&out_dir);
+    let notification_socket = std::env::var_os("AH_NOTIFICATION_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| request_capture_notification_socket(session_id));
+    if let Some(parent) = notification_socket.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let proxy_bin = find_llm_api_proxy_bin()?;
+    let (inject_node_ca, inject_curl_ca, inject_codex_ca) = request_capture_ca_injection(agent);
+    let node_connect_shim = request_capture_node_connect_shim(agent);
+    let native_shim = if node_connect_shim.is_none() {
+        Some(find_native_command_trace_shim_for_proxy(&proxy_bin)?)
+    } else {
+        None
+    };
+
+    let mut wrapper_args = vec![
+        "raw-tls-mitm-launch".to_string(),
+        "--out-dir".to_string(),
+        out_dir.to_string_lossy().to_string(),
+        "--notification-socket".to_string(),
+        notification_socket.to_string_lossy().to_string(),
+        "--inherit-child-stdio".to_string(),
+    ];
+    if inject_node_ca {
+        wrapper_args.push("--inject-node-extra-ca".to_string());
+    }
+    if inject_curl_ca {
+        wrapper_args.push("--inject-curl-ca".to_string());
+    }
+    if inject_codex_ca {
+        wrapper_args.push("--inject-codex-ca".to_string());
+    }
+    if let Some(upstream_ca_cert) = std::env::var_os("AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        wrapper_args.push("--upstream-ca-cert".to_string());
+        wrapper_args.push(upstream_ca_cert.to_string_lossy().to_string());
+    }
+    for route in routes {
+        wrapper_args.push("--route".to_string());
+        wrapper_args.push(route);
+    }
+    for origin in origins {
+        wrapper_args.push("--origin".to_string());
+        wrapper_args.push(origin.to_string());
+    }
+    if let Some(path) = node_connect_shim {
+        wrapper_args.push("--node-connect-shim".to_string());
+        wrapper_args.push(path.to_string_lossy().to_string());
+    } else if let Some(path) = native_shim {
+        wrapper_args.push("--shim".to_string());
+        wrapper_args.push(path.to_string_lossy().to_string());
+    }
+    wrapper_args.push("--".to_string());
+    wrapper_args.push(command);
+    wrapper_args.extend(args);
+
+    Some((
+        proxy_bin,
+        wrapper_args,
+        notification_socket.to_string_lossy().to_string(),
+    ))
+}
+
+fn transparent_request_capture_requested() -> bool {
+    std::env::var("AH_REQUEST_CAPTURE")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on" | "required"
+            )
+        })
+        .unwrap_or(false)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecordingBackend {
     FullRecorder,
@@ -207,8 +586,8 @@ macro_rules! define_agent_launcher {
             }
 
             async fn run_with_recording(self, headless: bool) -> anyhow::Result<()> {
-                let (command, args) = build_no_record_command();
                 let session_id = uuid::Uuid::new_v4().to_string();
+                let (command, args) = build_no_record_command();
                 let out_file = std::env::var_os("AH_RECORD_OUT_FILE")
                     .map(PathBuf::from)
                     .or_else(|| compute_ahr_path(Some(&session_id)));
@@ -221,15 +600,34 @@ macro_rules! define_agent_launcher {
                 // Agents with native hook support (PostToolUse, plugins) provide
                 // precise snapshot timing. When hooks are available, suppress
                 // shim-triggered snapshots to avoid duplicates.
-                let hooks_available = $agent.has_snapshot_hooks();
+                let monitoring_enabled = !self.common.no_monitoring;
+                let hooks_available = monitoring_enabled && $agent.has_snapshot_hooks();
                 let initial_input = std::env::var("AH_RECORD_INITIAL_INPUT").ok();
                 let recording_backend =
                     recording_backend_for(headless, hooks_available, initial_input.as_deref());
+        let notification_socket =
+            monitoring_enabled.then(|| recording_notification_socket(&session_id));
+
+                let mut env_vars = recording_env_vars_for_agent($agent);
+                if let Some(socket) = notification_socket.as_ref() {
+                    // The direct launcher records an `ah <agent> --no-record`
+                    // child. When transparent request capture was explicitly
+                    // requested by the parent environment, let that child wrap
+                    // the final third-party agent command itself instead of
+                    // wrapping this intermediate `ah` process. The same
+                    // notification socket is also used by config-override
+                    // monitoring, so socket presence alone must not force the
+                    // transparent path.
+                    if transparent_request_capture_requested() {
+                        env_vars.push("AH_REQUEST_CAPTURE=required".to_string());
+                    }
+                    env_vars.push(format!("AH_NOTIFICATION_SOCKET={socket}"));
+                }
 
                 let record_args = ah_tui::record::RecordArgs {
                     command,
                     args,
-                    env_vars: recording_env_vars_for_agent($agent),
+                    env_vars,
                     out_file,
                     brotli_q: 4,
                     repo,
@@ -242,12 +640,13 @@ macro_rules! define_agent_launcher {
                     line_numbers: false,
                     agent_activity_ui: false,
                     hooks_available,
+                    no_monitoring: !monitoring_enabled,
                     task_manager_socket: None,
                     passthrough: false,
                     cmd: None,
                     session_socket: None,
                     parent_recorder_socket: None,
-                    notification_socket: None,
+                    notification_socket,
                     initial_input,
                     initial_input_delay_ms: std::env::var("AH_RECORD_INITIAL_INPUT_DELAY_MS")
                         .ok()
@@ -370,6 +769,13 @@ mod tests {
         }
     }
 
+    fn existing_test_file() -> String {
+        std::env::current_exe()
+            .expect("current test executable")
+            .to_string_lossy()
+            .to_string()
+    }
+
     #[test]
     #[serial_test::serial(env)]
     fn cursor_recording_forwards_mock_protocol_environment() {
@@ -456,6 +862,255 @@ mod tests {
         assert_eq!(
             recording_backend_for(true, false, Some("prompt\\r")),
             RecordingBackend::FullRecorder
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_active_marker_disables_nested_wrapper() {
+        let _active = EnvGuard::set("AH_REQUEST_CAPTURE_ACTIVE", "1");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let wrapped = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+        );
+
+        assert!(wrapped.is_none());
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_default_routes_cover_supported_agent_hosts() {
+        let _backend = EnvGuard::unset("AH_REQUEST_CAPTURE_BACKEND");
+
+        let claude = request_capture_default_routes(AgentSoftware::Claude);
+        let codex = request_capture_default_routes(AgentSoftware::Codex);
+        let cursor = request_capture_default_routes(AgentSoftware::CursorCli);
+        let gemini = request_capture_default_routes(AgentSoftware::Gemini);
+        let opencode = request_capture_default_routes(AgentSoftware::Opencode);
+
+        assert!(claude.iter().any(|route| route.starts_with("api.anthropic.com=")));
+        assert!(codex.iter().any(|route| route.starts_with("api.openai.com=")));
+        assert!(codex.iter().any(|route| route.starts_with("chatgpt.com=")));
+        assert!(cursor.iter().any(|route| route.starts_with("api2.cursor.sh=")));
+        assert!(gemini.iter().any(|route| route.starts_with("cloudcode-pa.googleapis.com=")));
+        assert!(opencode.iter().any(|route| route.starts_with("opencode.ai=")));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_uses_recorder_notification_socket() {
+        let socket = std::env::temp_dir().join("agent-harbor-test-events.sock");
+        let socket = socket.to_string_lossy().to_string();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::set("AH_NOTIFICATION_SOCKET", &socket);
+
+        let (_program, args, used_socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        assert_eq!(used_socket, socket);
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn recording_notification_socket_prefers_existing_notification_socket() {
+        let socket = std::env::temp_dir().join("agent-harbor-existing-events.sock");
+        let socket = socket.to_string_lossy().to_string();
+        let _socket = EnvGuard::set("AH_NOTIFICATION_SOCKET", &socket);
+
+        assert_eq!(recording_notification_socket("session"), socket);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_uses_short_default_notification_socket() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
+        let deep_out_dir = std::env::temp_dir()
+            .join("agent-harbor")
+            .join("request-capture")
+            .join("codex")
+            .join("01234567-89ab-cdef-0123-456789abcdef");
+        let _out_dir = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_OUT_DIR",
+            deep_out_dir.to_string_lossy().as_ref(),
+        );
+
+        let (_program, args, used_socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "01234567-89ab-cdef-0123-456789abcdef",
+        )
+        .expect("wrapper should be configured");
+
+        assert!(
+            used_socket.len() < 100,
+            "default notification socket should fit macOS sockaddr_un: {used_socket}"
+        );
+        assert!(
+            !used_socket.contains("request-capture"),
+            "default notification socket should not inherit artifact directory depth"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_uses_agent_specific_ca_injection() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "cloudcode-pa.googleapis.com=https://cloudcode-pa.googleapis.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Gemini,
+            "gemini".to_string(),
+            vec!["--prompt".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        assert!(args.iter().any(|arg| arg == "--inject-node-extra-ca"));
+        assert!(!args.iter().any(|arg| arg == "--inject-curl-ca"));
+        assert!(!args.iter().any(|arg| arg == "--inject-codex-ca"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_uses_node_connect_shim_for_cursor() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::unset("AH_CMDTRACE_SHIM_PATH");
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api2.cursor.sh=https://api2.cursor.sh",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::CursorCli,
+            "cursor-agent".to_string(),
+            vec!["--print".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        assert!(args.iter().any(|arg| arg == "--node-connect-shim"));
+        assert!(!args.iter().any(|arg| arg == "--shim"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_injects_codex_specific_ca_env() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        assert!(args.iter().any(|arg| arg == "--inject-node-extra-ca"));
+        assert!(args.iter().any(|arg| arg == "--inject-curl-ca"));
+        assert!(args.iter().any(|arg| arg == "--inject-codex-ca"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_passes_custom_upstream_ca_when_configured() {
+        let temp = tempfile::NamedTempFile::new().expect("temp upstream ca");
+        let upstream_ca = temp.path().to_string_lossy().to_string();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://localhost:9443,backend=http://127.0.0.1:8080",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _upstream_ca = EnvGuard::set("AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT", &upstream_ca);
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair[0] == "--upstream-ca-cert" && pair[1] == upstream_ca })
         );
     }
 }

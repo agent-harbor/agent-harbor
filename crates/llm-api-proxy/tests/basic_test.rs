@@ -53,8 +53,16 @@ async fn test_config_validation() {
 /// Tests Anthropic format requests route to OpenRouter and update metrics.
 #[tokio::test]
 async fn test_anthropic_to_openrouter_routing() {
-    // Create proxy with OpenRouter provider
-    let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
+    // Create proxy with OpenRouter provider pointed at a local closed port so
+    // the test exercises routing and conversion without making external
+    // network calls or depending on a real subscription/API key.
+    let mut config = ProxyConfig::default();
+    config
+        .providers
+        .get_mut("openrouter")
+        .expect("default config should include openrouter")
+        .base_url = "http://127.0.0.1:9/api/v1".to_string();
+    let proxy = LlmApiProxy::new(config).await.unwrap();
 
     // Get initial metrics
     let initial_metrics = proxy.metrics().snapshot().await.unwrap();

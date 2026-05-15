@@ -341,6 +341,7 @@ impl TestOrchestrator {
             cmd.arg("--request-log").arg(log_path);
             cmd.arg("--log-body");
             cmd.arg("--log-headers");
+            cmd.arg("--log-responses");
         }
 
         // Spawn with timeout

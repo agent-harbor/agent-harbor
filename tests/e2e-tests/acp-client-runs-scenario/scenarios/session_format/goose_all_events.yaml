@@ -7,10 +7,10 @@
 #
 # Goose-specific notes:
 #   - Uses OpenAI API format through Goose's OpenAI-compatible provider
-#   - Tools: developer__shell (commands), developer__text_editor (file ops)
+#   - Tools: shell/write/edit/tree from Goose's built-in developer extension
 #   - Goose has no stable native snapshot hook, so this E2E uses shell
 #     filesystem changes that the recorder's command-trace shim can observe.
-#     tool_profiles.rs separately covers text_editor read/write/edit mapping.
+#     tool_profiles.rs separately covers write/edit/read mapping.
 #   - No sub-agent dispatch in this minimal scenario
 #   - Canonical tool names used here are mapped by tool_profiles.rs
 

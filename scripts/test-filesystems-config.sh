@@ -6,8 +6,21 @@
 # This file defines constants used across create-test-filesystems.sh,
 # check-test-filesystems.sh, and cleanup-test-filesystems.sh
 
+if [ -z "${REPO_ROOT:-}" ]; then
+  SCRIPT_DIR_FOR_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "$SCRIPT_DIR_FOR_CONFIG/.." && pwd)"
+  unset SCRIPT_DIR_FOR_CONFIG
+fi
+
 # Cache directory for test filesystem backing files
 CACHE_DIR="$HOME/.cache/agent-harbor"
+
+# Worktree-local scratch directory for capacity-mode FSKit BumpAllocator
+# backing files. The FSKit extension may create these through the Rust core
+# without an explicit device path; keeping them under target/ makes crashed
+# test runs cheap to clean and isolates parallel worktrees.
+AGENTFS_BUMP_BACKING_DIR="${AGENTFS_BUMP_BACKING_DIR:-$REPO_ROOT/target/agentfs-bump-backstores}"
+export AGENTFS_BUMP_BACKING_DIR
 
 # Backing file size for test filesystems (default: 8GB).
 # Increase if benchmarking large projects (CPython, rustc).

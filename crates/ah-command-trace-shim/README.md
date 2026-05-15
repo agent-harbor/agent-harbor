@@ -12,11 +12,11 @@ Cross-platform interposition shim for capturing command execution and output str
 
 ## Environment Variables
 
-| Variable              | Description                                                                                | Default   |
-| --------------------- | ------------------------------------------------------------------------------------------ | --------- |
-| `AH_CMDTRACE_ENABLED` | Enable (`1`/`true`) or disable (`0`/`false`) the shim.                                     | `true`    |
-| `AH_CMDTRACE_SOCKET`  | Path to the recorder's Unix-domain socket. Required for operation.                         | _(unset)_ |
-| `AH_CMDTRACE_LOG`     | When set to `0`/`false`, suppress shim diagnostics. Any other value keeps logging enabled. | `true`    |
+| Variable                        | Description                                                                                                                                                                                                                               | Default   |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `AH_CMDTRACE_ENABLED`           | Enable (`1`/`true`) or disable (`0`/`false`) the shim.                                                                                                                                                                                    | `true`    |
+| `AH_CMDTRACE_SOCKET`            | Path to the recorder's Unix-domain socket. Required for operation.                                                                                                                                                                        | _(unset)_ |
+| `AH_CMDTRACE_LOG`               | When set to `0`/`false`, suppress shim diagnostics. Any other value keeps logging enabled.                                                                                                                                                | `true`    |
 | `AH_CMDTRACE_CONNECT_REDIRECTS` | Optional comma-separated TCP connect redirect rules. Syntax: `DEST_HOST:DEST_PORT=REDIRECT_HOST:REDIRECT_PORT`. Hosts must be literal IP addresses, except `localhost` maps to `127.0.0.1`. Example: `93.184.216.34:443=127.0.0.1:18080`. | _(unset)_ |
 
 Malformed connect redirect configuration fails open: no redirection is applied

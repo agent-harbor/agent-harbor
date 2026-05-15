@@ -25,10 +25,12 @@
 // Test code is allowed to use println!/eprintln! per Logging Guidelines
 #![allow(clippy::disallowed_methods)]
 
+use ah_config_types::fleetctl::{FleetFollowers, FollowerConfig};
 use ah_domain_types::{
     FleetHost, HostExecutionResult, HostRef, OperatingSystem, RunEverywhereOutcome, Tag,
     TargetSelector, TransportMethod,
 };
+use ah_fleetctl::{EffectiveConfig, ExecArgs, perform_exec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -555,6 +557,49 @@ fn test_per_host_concurrency_independent() {
             host.name
         );
     }
+}
+
+#[test]
+fn test_real_exec_exports_follower_identity_environment() {
+    let workspace = tempfile::tempdir().expect("create follower workspace");
+    let cfg = EffectiveConfig {
+        fleet: "default".to_string(),
+        mock_exec: false,
+        non_interactive: true,
+        followers: vec![FleetFollowers {
+            fleet: "default".to_string(),
+            followers: vec![FollowerConfig {
+                name: "executor-1".to_string(),
+                os: Some(OperatingSystem::Linux),
+                tags: Vec::new(),
+                transports: TransportMethod::preference_order(),
+                workspace_dir: Some(workspace.path().to_path_buf()),
+            }],
+            tenant_id: "00000000-0000-0000-0000-000000000000".to_string(),
+        }],
+    };
+    let args = ExecArgs {
+        hosts: Vec::new(),
+        tags: Vec::new(),
+        all: true,
+        transports: Vec::new(),
+        fence: false,
+        command: vec![
+            "printf '%s:%s:%s' \"$AH_FLEET_HOST_NAME\" \"$AH_FLEET_HOST_OS\" \"$AH_FLEET_WORKSPACE_DIR\" > follower-env.txt"
+                .to_string(),
+        ],
+    };
+
+    let (_request, outcome) = perform_exec(&cfg, &args).expect("real exec should succeed");
+
+    assert_eq!(outcome.results.len(), 1);
+    assert_eq!(outcome.results[0].exit_code, 0, "{:?}", outcome.results[0]);
+    let content = std::fs::read_to_string(workspace.path().join("follower-env.txt"))
+        .expect("real exec should write identity sentinel");
+    assert_eq!(
+        content,
+        format!("executor-1:linux:{}", workspace.path().display())
+    );
 }
 
 // =============================================================================

@@ -7,9 +7,8 @@
 #
 # Copilot-specific notes:
 #   - Uses OpenAI API format
-#   - Canonical writeFile/editFile events map to Copilot native create/edit tools
-#   - Relative paths are resolved through the workspace_root scenario define
-#   - Modifying native file tools are split across LLM turns to avoid create/edit races
+#   - Canonical writeFile/editFile events map to Copilot's advertised apply_patch tool
+#   - Modifying patch tools are split across LLM turns to avoid edit-before-create races
 
 name: copilot_all_events
 description: 'Sequential Copilot native file create/edit scenario for snapshot testing'
@@ -33,7 +32,7 @@ timeline:
           - relativeTime: 50
             content: "I'll create the file first."
 
-  # Step 3: Agent creates a file (writeFile -> Copilot native create)
+  # Step 3: Agent creates a file (writeFile -> Copilot apply_patch)
 
   - agentToolUse:
       toolName: writeFile

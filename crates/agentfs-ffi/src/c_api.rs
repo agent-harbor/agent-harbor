@@ -322,6 +322,65 @@ pub unsafe extern "C" fn af_set_backstore_create(
     }
 }
 
+/// Create a BumpAllocator backstore in an explicit directory.
+///
+/// This variant is intended for test and development FSKit extensions that
+/// receive a worktree-local backing directory in the `user.afs.backstore`
+/// payload. It avoids leaking sparse capacity-mode files into the app
+/// extension container temp directory.
+///
+/// # Parameters
+/// - `fs`: Handle to the FsCore instance
+/// - `capacity_bytes`: Size of the backing file in bytes
+/// - `block_size`: Block alignment size in bytes
+/// - `backing_dir`: NUL-terminated directory path for the backing file
+#[no_mangle]
+pub unsafe extern "C" fn af_set_backstore_create_in_dir(
+    fs: AfFs,
+    capacity_bytes: u64,
+    block_size: u64,
+    backing_dir: *const c_char,
+) -> AfResult {
+    if backing_dir.is_null() {
+        return AfResult::AfErrInval;
+    }
+    let backing_dir_str = match unsafe { CStr::from_ptr(backing_dir) }.to_str() {
+        Ok(s) if !s.is_empty() => s,
+        _ => return AfResult::AfErrInval,
+    };
+
+    tracing::info!(
+        "af_set_backstore_create_in_dir: fs={}, capacity_bytes={}, block_size={}, backing_dir={}",
+        fs,
+        capacity_bytes,
+        block_size,
+        backing_dir_str
+    );
+
+    let mut instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get_mut(&fs) {
+        Some(c) => c,
+        None => {
+            tracing::error!("af_set_backstore_create_in_dir: invalid fs handle {}", fs);
+            return AfResult::AfErrInval;
+        }
+    };
+    match core.create_backstore_bump_allocator_in_dir(
+        capacity_bytes,
+        block_size,
+        Path::new(backing_dir_str),
+    ) {
+        Ok(()) => {
+            tracing::info!("af_set_backstore_create_in_dir: SUCCESS");
+            AfResult::AfOk
+        }
+        Err(e) => {
+            tracing::error!("af_set_backstore_create_in_dir: FAILED: {:?}", e);
+            fs_error_to_af_result(&e)
+        }
+    }
+}
+
 /// Classification of paths in the synthetic branch directory structure.
 ///
 /// The FSKit mount exposes branches as `/branches/<16-hex-id>/...` paths.

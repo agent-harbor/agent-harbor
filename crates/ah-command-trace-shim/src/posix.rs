@@ -1039,6 +1039,61 @@ stackable_hooks::hook! {
     }
 }
 
+#[cfg(target_os = "macos")]
+stackable_hooks::hook! {
+    unsafe fn connectx(
+        socket: libc::c_int,
+        endpoints: *const libc::sa_endpoints_t,
+        associd: libc::sae_associd_t,
+        flags: libc::c_uint,
+        iov: *const libc::iovec,
+        iovcnt: libc::c_uint,
+        len: *mut libc::size_t,
+        connid: *mut libc::sae_connid_t
+    ) -> libc::c_int => my_connectx {
+        if !endpoints.is_null() {
+            let endpoints_ref = unsafe { &*endpoints };
+            if let Some((redirected, redirected_len)) = unsafe {
+                crate::net_redirect::redirected_sockaddr(
+                    socket,
+                    endpoints_ref.sae_dstaddr,
+                    endpoints_ref.sae_dstaddrlen,
+                )
+            } {
+                let redirected_endpoints = libc::sa_endpoints_t {
+                    sae_srcif: endpoints_ref.sae_srcif,
+                    sae_srcaddr: endpoints_ref.sae_srcaddr,
+                    sae_srcaddrlen: endpoints_ref.sae_srcaddrlen,
+                    sae_dstaddr: redirected.as_ptr() as *const libc::sockaddr,
+                    sae_dstaddrlen: redirected_len,
+                };
+
+                return stackable_hooks::call_next!(
+                    socket,
+                    &redirected_endpoints as *const libc::sa_endpoints_t,
+                    associd,
+                    flags,
+                    iov,
+                    iovcnt,
+                    len,
+                    connid
+                );
+            }
+        }
+
+        stackable_hooks::call_next!(
+            socket,
+            endpoints,
+            associd,
+            flags,
+            iov,
+            iovcnt,
+            len,
+            connid
+        )
+    }
+}
+
 // Process wait hooks for CommandEnd event generation
 //
 // These hooks intercept wait/waitpid/wait4/waitid to detect when child processes

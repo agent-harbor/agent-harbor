@@ -277,6 +277,10 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub no_record: bool,
 
+    /// Disable Agent Harbor monitoring features while preserving basic launch/recording.
+    #[arg(long = "no-monitoring")]
+    pub no_monitoring: bool,
+
     /// Disable the session viewer overlay (viewer is ON by default)
     #[arg(long)]
     pub no_viewer: bool,
@@ -392,6 +396,7 @@ impl CommonAgentFlags {
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
             no_record: self.no_record,
+            no_monitoring: self.no_monitoring,
             no_viewer: self.no_viewer,
         })
     }
@@ -435,6 +440,7 @@ mod tests {
             starting_point: None,
             task_executor: TaskExecutorEngine::Native,
             no_record: false,
+            no_monitoring: false,
             no_viewer: false,
             mcp: McpConvenienceFlags::default(),
         }
@@ -806,6 +812,17 @@ mod tests {
             args.home_isolation,
             HomeIsolationMode::Host,
             "home_isolation should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn no_monitoring_flag_propagated() {
+        let mut flags = default_flags();
+        flags.no_monitoring = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert!(
+            args.no_monitoring,
+            "no_monitoring should be propagated to AgentStartArgs"
         );
     }
 

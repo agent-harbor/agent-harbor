@@ -30,7 +30,7 @@ use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 use ah_domain_types::multi_os::OperatingSystem;
 use ah_rest_server::fleet_assignment::AvailableHost;
 use ah_scenario_format::Scenario;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
 use unified_e2e::channel_harness::ChannelTestHarness;
@@ -50,6 +50,53 @@ fn fixture_dir() -> PathBuf {
 
 fn find_multi_phase_scenario() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/multi-phase-loop.yaml")
+}
+
+fn follower_pytest_sentinel_paths(workspace: &Path) -> Vec<(String, String, PathBuf)> {
+    let temp_base = workspace.parent().expect("workspace parent");
+    ["executor-1", "executor-2", "executor-3"]
+        .into_iter()
+        .flat_map(|follower| {
+            ["greeting", "farewell"].into_iter().map(move |phase| {
+                (
+                    follower.to_string(),
+                    phase.to_string(),
+                    temp_base
+                        .join(follower)
+                        .join(".ah/follower-tests")
+                        .join(format!("{follower}-{phase}.passed")),
+                )
+            })
+        })
+        .collect()
+}
+
+async fn wait_for_follower_pytest_sentinels(workspace: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let sentinels = follower_pytest_sentinel_paths(workspace);
+
+    loop {
+        let missing: Vec<String> = sentinels
+            .iter()
+            .filter(|(_, _, path)| !path.exists())
+            .map(|(follower, phase, path)| {
+                format!("{follower}/{phase} sentinel missing at {}", path.display())
+            })
+            .collect();
+
+        if missing.is_empty() {
+            return;
+        }
+
+        if Instant::now() >= deadline {
+            panic!(
+                "follower pytest sentinels missing after 60s: {}",
+                missing.join("; ")
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 // =============================================================================
@@ -770,6 +817,13 @@ async fn test_ultimate_e2e() {
 
     info!("Layer 7: Semantic search verified (index exists, search works, evidence dumped)");
 
+    // The mock-agent drives terminal tool calls through the same asynchronous
+    // recorder/executor path as a real ACP session. Wait for the concrete
+    // follower pytest sentinels before capturing evidence or asserting final
+    // workspace state; otherwise the test can race the still-running
+    // `ah agent followers run` subprocesses.
+    wait_for_follower_pytest_sentinels(&orch.workspace_dir).await;
+
     // =========================================================================
     // Evidence Capture (before assertions so we get dumps even on failure)
     // =========================================================================
@@ -869,14 +923,12 @@ async fn test_ultimate_e2e() {
         "farewell.py must contain farewell() function"
     );
 
-    // Note: .pytest_cache is NOT in the leader workspace because pytest runs in
-    // per-follower workspace directories. We verify .pytest_cache in follower
-    // workspaces below.
-
     // Each follower (executor-1/2/3) has its own workspace directory synced from
     // the leader via Mutagen (local-to-local, one-way-replica). The `--fence`
     // flag in `ah agent followers run` calls `mutagen project flush` to ensure
-    // sync completes before pytest runs.
+    // sync completes before pytest runs. The scenario writes per-host sentinels
+    // after pytest succeeds; this is stronger than relying on pytest's cache
+    // plugin, which can be disabled by environment or pytest configuration.
     let temp_base = workspace.parent().expect("workspace parent");
     for follower in &["executor-1", "executor-2", "executor-3"] {
         let follower_ws = temp_base.join(follower);
@@ -891,15 +943,26 @@ async fn test_ultimate_e2e() {
             follower
         );
         assert!(
-            follower_ws.join(".pytest_cache").exists(),
-            "{}/.pytest_cache missing — pytest did not run in this follower's workspace",
+            follower_ws
+                .join(".ah/follower-tests")
+                .join(format!("{follower}-greeting.passed"))
+                .exists(),
+            "{}/greeting sentinel missing — pytest did not complete in this follower's workspace",
+            follower
+        );
+        assert!(
+            follower_ws
+                .join(".ah/follower-tests")
+                .join(format!("{follower}-farewell.passed"))
+                .exists(),
+            "{}/farewell sentinel missing — pytest did not complete in this follower's workspace",
             follower
         );
     }
 
     info!(
         "Layer 3: Workspace verified — leader has 4 implementation files, \
-         3 follower workspaces synced via Mutagen, .pytest_cache in each"
+         3 follower workspaces synced via Mutagen, pytest sentinels in each"
     );
 
     // Check ah-components.log for evidence of memory file access.

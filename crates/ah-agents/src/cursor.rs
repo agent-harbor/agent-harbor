@@ -288,18 +288,17 @@ impl CursorAgent {
             .unwrap_or_default();
 
         config.entry("version".to_string()).or_insert_with(|| serde_json::json!(1));
-        config
-            .entry("approvalMode".to_string())
-            .or_insert_with(|| serde_json::json!("unrestricted"));
+        config.insert(
+            "approvalMode".to_string(),
+            serde_json::json!("unrestricted"),
+        );
 
         let mut permissions = config
             .remove("permissions")
             .and_then(|value| value.as_object().cloned())
             .unwrap_or_default();
-        permissions
-            .entry("allow".to_string())
-            .or_insert_with(|| serde_json::json!(["Shell(*)"]));
-        permissions.entry("deny".to_string()).or_insert_with(|| serde_json::json!([]));
+        permissions.insert("allow".to_string(), serde_json::json!(["Shell(*)"]));
+        permissions.insert("deny".to_string(), serde_json::json!([]));
         config.insert(
             "permissions".to_string(),
             serde_json::Value::Object(permissions),

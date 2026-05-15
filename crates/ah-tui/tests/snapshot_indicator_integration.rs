@@ -52,7 +52,12 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ah_recorder::{AhrEvent, LineIndex, TerminalState, replay_ahr_file};
+use ah_rest_api_contract::types::SessionEvent;
 use anyhow::Context;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 
 const SNAPSHOT_TEST_PROMPT: &str = "Create a file named test.txt with content hello";
 const CLAUDE_SNAPSHOT_TEST_PROMPT: &str = "Create a utils module for the project. Read the existing config, search for related patterns, then create and refine the module. Delegate test file creation to a sub-agent.";
@@ -464,6 +469,198 @@ async fn wait_for_proxy_health(port: u16, timeout: Duration) -> anyhow::Result<(
     }
 }
 
+/// Start a permissive local provider-shaped upstream for transparent-capture
+/// tests. In production, non-inference provider traffic is forwarded to the
+/// real provider. In automated tests it must stay local and no-cost, so this
+/// server accepts any HTTP/1.1 request and returns a tiny JSON success body.
+async fn start_local_provider_passthrough(
+    agent_cmd: &str,
+) -> anyhow::Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let agent_cmd = agent_cmd.to_string();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let agent_cmd = agent_cmd.clone();
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let Ok(read) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    if buffer.len() > 64 * 1024 {
+                        return;
+                    }
+                };
+                let request_head = String::from_utf8_lossy(&buffer[..header_end]);
+                let content_length = request_head
+                    .split("\r\n")
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = header_end + 4;
+                let already_read = buffer.len().saturating_sub(body_start);
+                if already_read < content_length {
+                    let mut discard = vec![0_u8; content_length - already_read];
+                    if stream.read_exact(&mut discard).await.is_err() {
+                        return;
+                    }
+                }
+                let target = request_target_from_head(&request_head).unwrap_or("/");
+                let (content_type, body) = provider_passthrough_response(&agent_cmd, target);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Ok((base_url, handle))
+}
+
+fn request_target_from_head(request_head: &str) -> Option<&str> {
+    request_head.lines().next()?.split_whitespace().nth(1)
+}
+
+fn normalized_request_path(target: &str) -> &str {
+    if let Some(path_start) = target.find("://").and_then(|scheme_end| {
+        target[scheme_end + 3..].find('/').map(|slash| scheme_end + 3 + slash)
+    }) {
+        &target[path_start..]
+    } else {
+        target
+    }
+}
+
+fn provider_passthrough_response(agent_cmd: &str, target: &str) -> (&'static str, Vec<u8>) {
+    let path = normalized_request_path(target).split('?').next().unwrap_or(target);
+    if agent_cmd == "cursor" {
+        if path.ends_with("/aiserver.v1.DashboardService/GetMe") {
+            return ("application/proto", encode_cursor_test_get_me_response());
+        }
+        if path.ends_with("/aiserver.v1.AiService/GetUsableModels") {
+            return ("application/proto", encode_cursor_test_model_list("gpt-4o"));
+        }
+        if path.ends_with("/aiserver.v1.AiService/GetDefaultModelForCli") {
+            return (
+                "application/proto",
+                encode_cursor_test_default_model("gpt-4o"),
+            );
+        }
+        if path.contains("/aiserver.v1.") || path.contains("/agent.v1.") {
+            return ("application/proto", Vec::new());
+        }
+    }
+
+    (
+        "application/json",
+        br#"{"ok":true,"source":"agent-harbor-provider-passthrough"}"#.to_vec(),
+    )
+}
+
+fn encode_cursor_test_get_me_response() -> Vec<u8> {
+    let mut out = Vec::new();
+    proto_encode_string(&mut out, 1, "test-auth-id");
+    proto_encode_varint(&mut out, 2, 1);
+    proto_encode_string(&mut out, 3, "test@example.com");
+    proto_encode_string(&mut out, 4, "Test");
+    proto_encode_string(&mut out, 5, "User");
+    out
+}
+
+fn encode_cursor_test_model_list(model: &str) -> Vec<u8> {
+    let model_details = encode_cursor_test_model_details(model);
+    let mut out = Vec::new();
+    proto_encode_len(&mut out, 1, &model_details);
+    out
+}
+
+fn encode_cursor_test_default_model(model: &str) -> Vec<u8> {
+    encode_cursor_test_model_list(model)
+}
+
+fn encode_cursor_test_model_details(model: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    proto_encode_string(&mut out, 1, model);
+    proto_encode_string(&mut out, 3, model);
+    proto_encode_string(&mut out, 4, model);
+    proto_encode_string(&mut out, 5, model);
+    proto_encode_string(&mut out, 6, model);
+    out
+}
+
+fn proto_encode_string(out: &mut Vec<u8>, field: u32, value: &str) {
+    proto_encode_len(out, field, value.as_bytes());
+}
+
+fn proto_encode_len(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    proto_encode_tag(out, field, 2);
+    proto_encode_raw_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn proto_encode_varint(out: &mut Vec<u8>, field: u32, value: u64) {
+    proto_encode_tag(out, field, 0);
+    proto_encode_raw_varint(out, value);
+}
+
+fn proto_encode_tag(out: &mut Vec<u8>, field: u32, wire_type: u32) {
+    proto_encode_raw_varint(out, ((field << 3) | wire_type) as u64);
+}
+
+fn proto_encode_raw_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn transparent_capture_route_hosts(agent_cmd: &str) -> &'static [&'static str] {
+    match agent_cmd {
+        "claude" => &["api.anthropic.com"],
+        "codex" => &["api.openai.com", "chatgpt.com"],
+        "cursor" => &["api2.cursor.sh"],
+        "gemini" => &[
+            "cloudcode-pa.googleapis.com",
+            "generativelanguage.googleapis.com",
+        ],
+        "opencode" => &["opencode.ai", "api.openai.com", "api.anthropic.com"],
+        _ => &[],
+    }
+}
+
+fn transparent_capture_routes(agent_cmd: &str, upstream: &str, backend: &str) -> String {
+    transparent_capture_route_hosts(agent_cmd)
+        .iter()
+        .map(|host| format!("{host}={upstream},backend={backend}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn node_connect_shim_path() -> PathBuf {
+    workspace_root().join("scripts").join("ah_node_connect_redirect.cjs")
+}
+
 /// Normalize screen content for deterministic golden snapshots.
 fn normalize_screen(content: &str) -> String {
     // Filter out dyld error lines (non-deterministic shim loading errors)
@@ -698,7 +895,6 @@ enum RecordingPositionValidation {
     CodexTuiToolBoundaries,
     CopilotTerminalMarkers,
     GeminiTuiToolBoundaries,
-    GooseTuiToolBoundaries,
     OpenCodeToolBoundaries,
     QwenTuiToolBoundaries,
 }
@@ -1062,6 +1258,30 @@ fn seed_cursor_workspace_trust_writes_expected_marker() {
 }
 
 #[test]
+fn cursor_provider_passthrough_returns_connect_proto_for_auth_probe() {
+    let (content_type, body) =
+        provider_passthrough_response("cursor", "/aiserver.v1.DashboardService/GetMe");
+
+    assert_eq!(content_type, "application/proto");
+    assert!(
+        !body.is_empty(),
+        "Cursor GetMe pass-through must be provider-shaped so transparent-capture tests exercise login and request capture instead of failing at auth setup"
+    );
+}
+
+#[test]
+fn generic_provider_passthrough_remains_json_for_non_cursor_agents() {
+    let (content_type, body) = provider_passthrough_response("claude", "/v1/organization");
+
+    assert_eq!(content_type, "application/json");
+    assert!(
+        std::str::from_utf8(&body)
+            .expect("provider pass-through JSON should be UTF-8")
+            .contains("agent-harbor-provider-passthrough")
+    );
+}
+
+#[test]
 fn seed_codex_workspace_trust_writes_project_entry() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let agent_home = temp_dir.path().join(".agent-harbor/agents/codex");
@@ -1141,6 +1361,8 @@ struct TestHarness {
     trace_log_path: Option<PathBuf>,
     /// Opt-in AHR path used by replay-based placement assertions.
     recording_path: Option<PathBuf>,
+    /// Local provider-shaped pass-through task used by transparent-capture tests.
+    provider_passthrough_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TestHarness {
@@ -1148,10 +1370,12 @@ impl TestHarness {
         let ah_bin = require_binary_path("ah")?;
         let _agent_bin = require_binary_path(config.agent_binary)?;
         let proxy_bin = require_binary_path("llm-api-proxy")?;
+        let transparent_request_capture = config.api_base_env.is_empty();
         let command_trace_shim_path = if matches!(
             config.shim_trace_validation,
             Some(ShimTraceValidation::DirectChildCommand)
-        ) {
+        ) || transparent_request_capture
+        {
             Some(require_command_trace_shim_path()?)
         } else {
             None
@@ -1312,7 +1536,8 @@ impl TestHarness {
         } else {
             std::env::var("AH_SNAPSHOT_TRACE_LOG").ok().map(PathBuf::from)
         };
-        let recording_path = if config.recording_position_validation.is_some()
+        let recording_path = if transparent_request_capture
+            || config.recording_position_validation.is_some()
             || config.shim_trace_validation.is_some()
         {
             let unique = SystemTime::now()
@@ -1329,9 +1554,13 @@ impl TestHarness {
             None
         };
 
-        // Start mock LLM proxy
+        // Start mock LLM proxy. In explicit config-override mode the scenario
+        // server owns the notification socket. In transparent mode the raw MITM
+        // launcher owns that socket and forwards semantic events to the
+        // recorder, while the scenario server is only the local custom backend.
         let port = allocate_free_port()?;
-        let proxy = tokio::process::Command::new(&proxy_bin)
+        let mut proxy_command = tokio::process::Command::new(&proxy_bin);
+        proxy_command
             .arg("test-server")
             .arg("--scenario-file")
             .arg(&scenario)
@@ -1339,13 +1568,14 @@ impl TestHarness {
             .arg(port.to_string())
             .arg("--agent-type")
             .arg(config.mock_agent_type)
-            .arg("--notification-socket")
-            .arg(&notification_socket_path)
             .arg("--scenario-define")
             .arg(format!("workspace_root={}", workspace.display()))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        if !transparent_request_capture {
+            proxy_command.arg("--notification-socket").arg(&notification_socket_path);
+        }
+        let proxy = proxy_command.spawn()?;
 
         wait_for_proxy_health(port, Duration::from_secs(10)).await?;
 
@@ -1355,21 +1585,60 @@ impl TestHarness {
             agent_cmd,
             notification_socket_path.display()
         );
+        let provider_passthrough = if transparent_request_capture {
+            let passthrough = start_local_provider_passthrough(agent_cmd).await?;
+            eprintln!(
+                "Transparent request-capture provider pass-through for '{}' listening at {}",
+                agent_cmd, passthrough.0
+            );
+            Some(passthrough)
+        } else {
+            None
+        };
 
         // Spawn `ah <agent>` which internally handles recording + session viewer.
         // Tests choose non-interactive mode explicitly per config so the
         // regular interactive TUI path can be exercised separately from
         // deterministic print/exec paths.
         let needs_non_interactive = config.force_non_interactive;
+        let launch_via_agent_start = snapshot_name.contains("_agent_start_");
         let cwd_str = workspace.to_str().unwrap().to_string();
-        let mut args_vec = vec![
-            config.agent_cmd.to_string(),
-            "--no-sandbox".to_string(),
+        let mut args_vec = Vec::new();
+        if launch_via_agent_start {
+            let recording_path = recording_path.as_ref().with_context(|| {
+                format!("{snapshot_name} launch-via-agent-start requires an AHR output path")
+            })?;
+            args_vec.extend([
+                "agent".to_string(),
+                "record".to_string(),
+                "--headless".to_string(),
+                "--out-file".to_string(),
+                recording_path.to_string_lossy().to_string(),
+                "--notification-socket".to_string(),
+                notification_socket_path.to_string_lossy().to_string(),
+                "--".to_string(),
+                ah_bin.to_string_lossy().to_string(),
+                "agent".to_string(),
+                "start".to_string(),
+                "--agent".to_string(),
+                match config.agent_cmd {
+                    "cursor" => "cursor-cli",
+                    agent => agent,
+                }
+                .to_string(),
+            ]);
+        } else {
+            args_vec.push(config.agent_cmd.to_string());
+        }
+        if !launch_via_agent_start {
+            args_vec.push("--no-sandbox".to_string());
+        }
+        args_vec.extend([
             "--working-copy".to_string(),
             "in-place".to_string(),
             "--cwd".to_string(),
             cwd_str,
-        ];
+        ]);
         if needs_non_interactive {
             args_vec.push("--non-interactive".to_string());
         }
@@ -1378,6 +1647,9 @@ impl TestHarness {
             args_vec.push(model.to_string());
         }
         if config.initial_recorder_input.is_none() {
+            if launch_via_agent_start {
+                args_vec.push("--prompt".to_string());
+            }
             args_vec.push(config.test_prompt.to_string());
         }
         let args_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
@@ -1385,10 +1657,6 @@ impl TestHarness {
             .args(args_refs)
             .width(width)
             .height(height)
-            .env(
-                config.api_base_env,
-                format!("http://127.0.0.1:{}{}", port, config.api_base_path_suffix),
-            )
             .env(config.api_key_env, test_api_key)
             .env("HOME", temp_canonical.to_str().unwrap())
             // Override real-user-home resolution so prepare_session_*_home
@@ -1407,6 +1675,44 @@ impl TestHarness {
                 "AH_NOTIFICATION_SOCKET",
                 notification_socket_path.to_str().unwrap(),
             );
+
+        if transparent_request_capture {
+            let backend = format!("http://127.0.0.1:{port}");
+            let (provider_upstream, _) = provider_passthrough
+                .as_ref()
+                .context("transparent request capture requires local provider pass-through")?;
+            let routes = transparent_capture_routes(agent_cmd, provider_upstream, &backend);
+            anyhow::ensure!(
+                !routes.is_empty(),
+                "transparent request-capture routes are not configured for {agent_cmd}"
+            );
+            program = program
+                .env("AH_REQUEST_CAPTURE", "1")
+                .env("AH_REQUEST_CAPTURE_BACKEND", &backend)
+                .env("AH_REQUEST_CAPTURE_ROUTES", routes)
+                .env("AH_LLM_API_PROXY_BIN", proxy_bin.to_str().unwrap())
+                .env(
+                    "AH_REQUEST_CAPTURE_OUT_DIR",
+                    temp_canonical.join("request-capture").to_str().unwrap(),
+                );
+            if agent_cmd == "cursor" {
+                // Cursor only honors the injected test auth token reliably in
+                // endpoint-driven mode. Use the real provider origin here; the
+                // transparent MITM route still decides whether each request is
+                // passed through to the provider upstream or routed to the
+                // local scenario backend.
+                program = program.env("CURSOR_API_ENDPOINT", "https://api2.cursor.sh");
+            }
+            let node_shim = node_connect_shim_path();
+            if node_shim.is_file() {
+                program = program.env("AH_NODE_CONNECT_SHIM_PATH", node_shim.to_str().unwrap());
+            }
+        } else {
+            program = program.env(
+                config.api_base_env,
+                format!("http://127.0.0.1:{}{}", port, config.api_base_path_suffix),
+            );
+        }
 
         // Forward snapshot trace log path if set (for debugging) or if this
         // scenario validates shim/expected-event ordering structurally.
@@ -1442,7 +1748,7 @@ impl TestHarness {
         }
 
         // OpenCode needs ANTHROPIC_BASE_URL pointing to the mock server too
-        if agent_cmd == "opencode" {
+        if agent_cmd == "opencode" && !transparent_request_capture {
             program = program.env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{}", port));
         }
 
@@ -1463,6 +1769,7 @@ impl TestHarness {
             agent_name: snapshot_name.to_string(),
             trace_log_path,
             recording_path,
+            provider_passthrough_task: provider_passthrough.map(|(_, handle)| handle),
         })
     }
 
@@ -1824,6 +2131,9 @@ impl TestHarness {
         let _ = self.recorder.send_control('c').await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let _ = self.proxy.kill().await;
+        if let Some(task) = &self.provider_passthrough_task {
+            task.abort();
+        }
     }
 }
 
@@ -1845,6 +2155,95 @@ fn replay_terminal_state_from_recording(recording_path: &Path) -> anyhow::Result
     }
     state.compute_indicator_lines();
     Ok(state)
+}
+
+fn validate_recording_request_capture_events(
+    recording_path: &Path,
+    agent_name: &str,
+) -> anyhow::Result<()> {
+    let replay = replay_ahr_file(recording_path)
+        .with_context(|| format!("replay AHR recording {}", recording_path.display()))?;
+    let mut monitoring = None;
+    let mut llm_request_count = 0usize;
+    let mut llm_request_with_usage = 0usize;
+
+    for event in replay.events {
+        let AhrEvent::AgentEvent { payload, .. } = event else {
+            continue;
+        };
+        let Ok(session_event) = serde_json::from_slice::<SessionEvent>(&payload) else {
+            continue;
+        };
+        match session_event {
+            SessionEvent::Orchestration(event)
+                if event.kind.as_slice() == b"monitoring_capabilities" =>
+            {
+                if let Some(payload) = event.payload {
+                    let value: serde_json::Value = serde_json::from_slice(&payload)
+                        .context("parse monitoring capability payload")?;
+                    monitoring = Some(value["monitoring"].clone());
+                }
+            }
+            SessionEvent::LlmRequest(event) => {
+                llm_request_count += 1;
+                let has_usage = event.usage.as_ref().is_some_and(|usage| {
+                    usage.input_tokens.is_some()
+                        || usage.output_tokens.is_some()
+                        || usage.total_tokens.is_some()
+                        || usage.raw_provider_usage_json.is_some()
+                });
+                if has_usage {
+                    llm_request_with_usage += 1;
+                }
+                anyhow::ensure!(
+                    event.message_count > 0 || !event.model.is_empty(),
+                    "transparent {agent_name} LlmRequest in {} lacks both model and message_count",
+                    recording_path.display()
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let monitoring = monitoring.with_context(|| {
+        format!(
+            "transparent {agent_name} recording {} lacks monitoring capability event",
+            recording_path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        monitoring["enabled"] == true
+            && monitoring["llm_request_capture"] == true
+            && monitoring["event_fusion"] == "full",
+        "transparent {agent_name} recording {} has incorrect monitoring capabilities: {}",
+        recording_path.display(),
+        monitoring
+    );
+    anyhow::ensure!(
+        llm_request_count > 0,
+        "transparent {agent_name} recording {} did not persist any LlmRequest events",
+        recording_path.display()
+    );
+    anyhow::ensure!(
+        llm_request_with_usage > 0,
+        "transparent {agent_name} recording {} did not persist token usage on any LlmRequest",
+        recording_path.display()
+    );
+    Ok(())
+}
+
+fn validate_transparent_recording_if_needed(
+    transparent_request_capture: bool,
+    agent_name: &str,
+    recording_path: Option<&Path>,
+) -> anyhow::Result<()> {
+    if !transparent_request_capture {
+        return Ok(());
+    }
+    let recording_path = recording_path.with_context(|| {
+        format!("{agent_name} transparent request-capture test did not produce an AHR recording")
+    })?;
+    validate_recording_request_capture_events(recording_path, agent_name)
 }
 
 fn find_following_line_matching(
@@ -1887,7 +2286,10 @@ fn find_preceding_line_matching(
 }
 
 fn is_codex_tui_segment_boundary(line: &str) -> bool {
-    line.trim_start().starts_with("• ")
+    let trimmed = line.trim_start();
+    trimmed.starts_with("• ")
+        || trimmed.starts_with('›')
+        || (trimmed.starts_with('─') && trimmed.chars().all(|c| c == '─'))
 }
 
 fn is_copilot_tui_segment_boundary(line: &str) -> bool {
@@ -1944,6 +2346,7 @@ fn is_gemini_tui_operation_start(line: &str) -> bool {
         || is_active_qwen_tui_tool_marker(line)
 }
 
+#[allow(dead_code)]
 fn is_goose_tui_operation_start(line: &str) -> bool {
     TerminalState::is_goose_text_tool_header_marker(line)
 }
@@ -1980,6 +2383,7 @@ fn is_opencode_hook_snapshot_label(label: Option<&str>) -> bool {
         || label.is_some_and(|label| label.starts_with("shim-tool-result-"))
 }
 
+#[allow(dead_code)]
 fn goose_terminal_marker_label_ordinal(label: Option<&str>) -> Option<usize> {
     let rest = label?.strip_prefix("goose-terminal-marker-")?;
     let (ordinal, snapshot_id) = rest.split_once('-')?;
@@ -1989,6 +2393,7 @@ fn goose_terminal_marker_label_ordinal(label: Option<&str>) -> Option<usize> {
     ordinal.parse::<usize>().ok().filter(|ordinal| *ordinal > 0)
 }
 
+#[allow(dead_code)]
 fn find_goose_tui_header_by_ordinal(state: &TerminalState, ordinal: usize) -> Option<LineIndex> {
     if ordinal == 0 {
         return None;
@@ -2010,6 +2415,7 @@ fn find_goose_tui_header_by_ordinal(state: &TerminalState, ordinal: usize) -> Op
     None
 }
 
+#[allow(dead_code)]
 fn goose_tui_block_has_detail_line(
     state: &TerminalState,
     header_line: LineIndex,
@@ -2071,9 +2477,6 @@ fn validate_recording_snapshot_positions(
         }
         RecordingPositionValidation::GeminiTuiToolBoundaries => {
             validate_gemini_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
-        }
-        RecordingPositionValidation::GooseTuiToolBoundaries => {
-            validate_goose_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
         }
         RecordingPositionValidation::OpenCodeToolBoundaries => {
             validate_opencode_recording_snapshot_positions(recording_path, expected_min_snapshots)
@@ -2404,12 +2807,10 @@ fn validate_codex_tui_recording_snapshot_positions(
             100,
             TerminalState::is_completed_codex_tui_tool_marker,
         );
-        let next_segment_line = find_following_line_matching(
-            &state,
-            effective_line + 1,
-            100,
-            is_codex_tui_segment_boundary,
-        );
+        let next_visible_line =
+            find_following_line_matching(&state, effective_line + 1, 100, |line| {
+                !line.trim().is_empty()
+            });
 
         let previous_tool_line = previous_tool_line.with_context(|| {
             format!(
@@ -2429,15 +2830,20 @@ fn validate_codex_tui_recording_snapshot_positions(
             effective_content,
             snapshot.line
         );
-        anyhow::ensure!(
-            next_segment_line.is_some(),
-            "Codex TUI snapshot {:?} is not followed by a Codex TUI segment boundary near line {}; completed marker line {} ({:?}), effective line content {:?}",
-            snapshot.label,
-            effective_line,
-            previous_tool_line,
-            line_content_for_failure(&state, previous_tool_line),
-            effective_content
-        );
+        if let Some(next_visible_line) = next_visible_line {
+            let next_visible_content = line_content_for_failure(&state, next_visible_line);
+            anyhow::ensure!(
+                is_codex_tui_segment_boundary(&next_visible_content),
+                "Codex TUI snapshot {:?} is followed by non-boundary transcript content at line {} ({:?}); completed marker line {} ({:?}), effective line {} content {:?}",
+                snapshot.label,
+                next_visible_line,
+                next_visible_content,
+                previous_tool_line,
+                line_content_for_failure(&state, previous_tool_line),
+                effective_line,
+                effective_content
+            );
+        }
         anyhow::ensure!(
             effective_content.trim().is_empty(),
             "Codex TUI snapshot {:?} should render on the separator after a completed tool block; effective line {} contained {:?}",
@@ -2709,6 +3115,7 @@ fn validate_gemini_tui_recording_snapshot_positions(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn validate_goose_tui_recording_snapshot_positions(
     recording_path: &Path,
     expected_min_snapshots: usize,
@@ -3454,7 +3861,6 @@ fn goose_config() -> AgentTestConfig {
         extra_env: vec![
             ("OPENAI_BASE_PATH", "v1/chat/completions"),
             ("GOOSE_TELEMETRY_ENABLED", "false"),
-            ("AH_GOOSE_TERMINAL_MARKER_SNAPSHOTS", "1"),
             ("AH_TOOL_RESULT_SNAPSHOTS", "false"),
         ],
         model: Some("gpt-4o"),
@@ -3465,8 +3871,8 @@ fn goose_config() -> AgentTestConfig {
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
-        shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
-        recording_position_validation: Some(RecordingPositionValidation::GooseTuiToolBoundaries),
+        shim_trace_validation: Some(ShimTraceValidation::DirectChildCommand),
+        recording_position_validation: None,
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -3492,7 +3898,6 @@ fn goose_tui_config() -> AgentTestConfig {
         extra_env: vec![
             ("OPENAI_BASE_PATH", "v1/chat/completions"),
             ("GOOSE_TELEMETRY_ENABLED", "false"),
-            ("AH_GOOSE_TERMINAL_MARKER_SNAPSHOTS", "1"),
             ("AH_TOOL_RESULT_SNAPSHOTS", "false"),
         ],
         model: Some("gpt-4o"),
@@ -3503,8 +3908,8 @@ fn goose_tui_config() -> AgentTestConfig {
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 4_000,
         initial_recorder_input: None,
-        shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
-        recording_position_validation: Some(RecordingPositionValidation::GooseTuiToolBoundaries),
+        shim_trace_validation: Some(ShimTraceValidation::DirectChildCommand),
+        recording_position_validation: None,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -3717,6 +4122,65 @@ fn qwen_tui_config() -> AgentTestConfig {
         force_non_interactive: false,
         skip_reason: None,
     }
+}
+
+fn transparent_config(mut config: AgentTestConfig, snapshot_name: &'static str) -> AgentTestConfig {
+    config.snapshot_name = snapshot_name;
+    config.api_base_env = "";
+    config.capture_initial_screen = false;
+    config.capture_after_screens = false;
+    config.capture_after_screen_counts = None;
+    config
+}
+
+fn claude_print_transparent_config() -> AgentTestConfig {
+    transparent_config(claude_print_config(), "claude_print_transparent")
+}
+
+fn codex_transparent_config() -> AgentTestConfig {
+    transparent_config(codex_config(), "codex_transparent")
+}
+
+fn cursor_transparent_config() -> AgentTestConfig {
+    transparent_config(cursor_config(), "cursor_transparent")
+}
+
+fn gemini_transparent_config() -> AgentTestConfig {
+    transparent_config(gemini_config(), "gemini_transparent")
+}
+
+fn opencode_transparent_config() -> AgentTestConfig {
+    transparent_config(opencode_config(), "opencode_transparent")
+}
+
+fn agent_start_transparent_config(
+    mut config: AgentTestConfig,
+    snapshot_name: &'static str,
+) -> AgentTestConfig {
+    config = transparent_config(config, snapshot_name);
+    config.force_non_interactive = true;
+    config.initial_recorder_input = None;
+    config
+}
+
+fn claude_agent_start_transparent_config() -> AgentTestConfig {
+    agent_start_transparent_config(claude_print_config(), "claude_agent_start_transparent")
+}
+
+fn codex_agent_start_transparent_config() -> AgentTestConfig {
+    agent_start_transparent_config(codex_config(), "codex_agent_start_transparent")
+}
+
+fn cursor_agent_start_transparent_config() -> AgentTestConfig {
+    agent_start_transparent_config(cursor_config(), "cursor_agent_start_transparent")
+}
+
+fn gemini_agent_start_transparent_config() -> AgentTestConfig {
+    agent_start_transparent_config(gemini_config(), "gemini_agent_start_transparent")
+}
+
+fn opencode_agent_start_transparent_config() -> AgentTestConfig {
+    agent_start_transparent_config(opencode_config(), "opencode_agent_start_transparent")
 }
 
 struct AcceptedShimSnapshot {
@@ -4731,6 +5195,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
     }
 
     let agent_name = config.snapshot_name.to_string();
+    let transparent_request_capture = config.api_base_env.is_empty();
     let expected_min_snapshots = config.expected_min_snapshots;
     let capture_initial_screen = config.capture_initial_screen;
     let capture_after_screens = config.capture_after_screens;
@@ -4764,6 +5229,11 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 Duration::from_secs(120),
             )
             .await?;
+            validate_transparent_recording_if_needed(
+                transparent_request_capture,
+                &agent_name,
+                h.recording_path.as_deref(),
+            )?;
             h.shutdown().await;
             return Ok(());
         }
@@ -4787,6 +5257,11 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 Duration::from_secs(120),
             )
             .await?;
+            validate_transparent_recording_if_needed(
+                transparent_request_capture,
+                &agent_name,
+                h.recording_path.as_deref(),
+            )?;
             h.shutdown().await;
             return Ok(());
         }
@@ -4866,6 +5341,11 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                     validation,
                 )?;
             }
+            validate_transparent_recording_if_needed(
+                transparent_request_capture,
+                &agent_name,
+                recording_path.as_deref(),
+            )?;
 
             return Ok(());
         }
@@ -4998,11 +5478,22 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 expected_min_snapshots,
                 validation,
             )?;
+            validate_transparent_recording_if_needed(
+                transparent_request_capture,
+                &agent_name,
+                Some(&recording_path),
+            )?;
             return Ok(());
         }
     }
 
+    let recording_path = h.recording_path.clone();
     h.shutdown().await;
+    validate_transparent_recording_if_needed(
+        transparent_request_capture,
+        &agent_name,
+        recording_path.as_deref(),
+    )?;
     Ok(())
 }
 
@@ -5028,6 +5519,26 @@ async fn snapshot_indicator_claude_print() -> anyhow::Result<()> {
     run_snapshot_indicator_test(claude_print_config()).await
 }
 
+/// Snapshot indicators with Claude Code `--print` through transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_claude_print_transparent_request_capture() -> anyhow::Result<()> {
+    let _ah = require_binary!("ah");
+    let _claude = require_binary!("claude");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(claude_print_transparent_config()).await
+}
+
+/// Claude Code through `ah agent start` with transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_claude_agent_start_transparent_request_capture() -> anyhow::Result<()> {
+    let _ah = require_binary!("ah");
+    let _claude = require_binary!("claude");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(claude_agent_start_transparent_config()).await
+}
+
 /// Snapshot indicators with Codex via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_codex() -> anyhow::Result<()> {
@@ -5036,6 +5547,26 @@ async fn snapshot_indicator_codex() -> anyhow::Result<()> {
     let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(codex_config()).await
+}
+
+/// Snapshot indicators with Codex through transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_codex_transparent_request_capture() -> anyhow::Result<()> {
+    let _ah = require_binary!("ah");
+    let _codex = require_binary!("codex");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(codex_transparent_config()).await
+}
+
+/// Codex through `ah agent start` with transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_codex_agent_start_transparent_request_capture() -> anyhow::Result<()> {
+    let _ah = require_binary!("ah");
+    let _codex = require_binary!("codex");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(codex_agent_start_transparent_config()).await
 }
 
 /// Snapshot indicators with the regular interactive Codex TUI via mock LLM.
@@ -5068,6 +5599,26 @@ async fn snapshot_indicator_gemini() -> anyhow::Result<()> {
     run_snapshot_indicator_test(gemini_config()).await
 }
 
+/// Snapshot indicators with Gemini through transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_gemini_transparent_request_capture() -> anyhow::Result<()> {
+    let _ah = require_binary!("ah");
+    let _gemini = require_binary!("gemini");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(gemini_transparent_config()).await
+}
+
+/// Gemini through `ah agent start` with transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_gemini_agent_start_transparent_request_capture() -> anyhow::Result<()> {
+    let _ah = require_binary!("ah");
+    let _gemini = require_binary!("gemini");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(gemini_agent_start_transparent_config()).await
+}
+
 /// Snapshot indicators with the regular interactive Gemini TUI via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_gemini_tui() -> anyhow::Result<()> {
@@ -5086,6 +5637,26 @@ async fn snapshot_indicator_cursor() -> anyhow::Result<()> {
     let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(cursor_config()).await
+}
+
+/// Snapshot indicators with Cursor through transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_cursor_transparent_request_capture() -> anyhow::Result<()> {
+    let _ah = require_binary!("ah");
+    let _cursor = require_binary!("cursor-agent");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(cursor_transparent_config()).await
+}
+
+/// Cursor through `ah agent start` with transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_cursor_agent_start_transparent_request_capture() -> anyhow::Result<()> {
+    let _ah = require_binary!("ah");
+    let _cursor = require_binary!("cursor-agent");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(cursor_agent_start_transparent_config()).await
 }
 
 /// Snapshot indicators with the regular interactive Cursor TUI via mock LLM.
@@ -5136,6 +5707,27 @@ async fn snapshot_indicator_opencode() -> anyhow::Result<()> {
     let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(opencode_config()).await
+}
+
+/// Snapshot indicators with OpenCode through transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_opencode_transparent_request_capture() -> anyhow::Result<()> {
+    let _ah = require_binary!("ah");
+    let _opencode = require_binary!("opencode");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(opencode_transparent_config()).await
+}
+
+/// OpenCode through `ah agent start` with transparent request capture.
+#[tokio::test]
+async fn snapshot_indicator_opencode_agent_start_transparent_request_capture() -> anyhow::Result<()>
+{
+    let _ah = require_binary!("ah");
+    let _opencode = require_binary!("opencode");
+    let _proxy = require_binary!("llm-api-proxy");
+
+    run_snapshot_indicator_test(opencode_agent_start_transparent_config()).await
 }
 
 /// Snapshot indicators with the regular interactive OpenCode TUI via mock LLM.

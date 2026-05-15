@@ -623,7 +623,16 @@ pub(crate) mod fskit_impl {
         // The bump allocator never reclaims space (append-only), so we need generous
         // headroom to survive a full test suite run without ENOSPC.
         let capacity_bytes: u64 = 20 * 1024 * 1024 * 1024;
-        let json = format!(r#"{{"capacity":{},"block_size":4096}}"#, capacity_bytes);
+        let mut payload = serde_json::json!({
+            "capacity": capacity_bytes,
+            "block_size": 4096_u64,
+        });
+        if let Ok(backing_dir) = std::env::var(agentfs_core::vfs::ENV_BUMP_BACKING_DIR) {
+            if !backing_dir.is_empty() {
+                payload["backing_dir"] = serde_json::Value::String(backing_dir);
+            }
+        }
+        let json = payload.to_string();
         debug!(
             "Setting backstore xattr on {}: {}",
             mount_point.display(),

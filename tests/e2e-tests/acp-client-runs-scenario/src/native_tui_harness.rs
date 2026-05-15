@@ -712,6 +712,9 @@ impl NativeTuiHarness {
                 let codex_home = self.working_dir.join(".codex");
                 fs::create_dir_all(&codex_home).context("Failed to create CODEX_HOME directory")?;
                 cmd.env("OPENAI_BASE_URL", &base_url);
+                cmd.env("OPENAI_API_BASE", &base_url);
+                cmd.env("CODEX_API_BASE", &base_url);
+                cmd.env("OPENAI_API_KEY", "test-session");
                 cmd.env("CODEX_API_KEY", "test-session");
                 cmd.env("CODEX_HOME", &codex_home);
                 cmd.env("HOME", &self.working_dir);
@@ -780,6 +783,10 @@ impl NativeTuiHarness {
 
                 let env_prefix = config_gen::opencode_test_env(&config_path)
                     .into_iter()
+                    .chain(std::iter::once((
+                        "HOME".to_string(),
+                        self.working_dir.to_string_lossy().to_string(),
+                    )))
                     .map(|(key, value)| format!("{key}={}", shell_escape::escape(value.into())))
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -974,10 +981,12 @@ impl NativeTuiHarness {
     fn find_newest_session_file(&self, session_dir: &Path) -> Result<Option<PathBuf>> {
         let mut newest_file: Option<(PathBuf, std::time::SystemTime)> = None;
 
-        // For OpenCode, we need to search subdirectories (project IDs)
+        // For OpenCode, search the data root itself for the current SQLite
+        // database and subdirectories for older project-scoped JSON session
+        // files.
         let search_dirs: Vec<PathBuf> = if matches!(self.agent_type, AgentType::OpenCode) {
             // Collect all subdirectories to search
-            let mut dirs = Vec::new();
+            let mut dirs = vec![session_dir.to_path_buf()];
             if let Ok(entries) = std::fs::read_dir(session_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
@@ -1071,9 +1080,14 @@ impl NativeTuiHarness {
 
         match self.agent_type {
             AgentType::OpenCode => {
-                // OpenCode 1.1.x: ses_*.json (session metadata files)
-                // Located in storage/session/{projectID}/ses_*.json
-                file_name.starts_with("ses_") && file_name.ends_with(".json")
+                // OpenCode 1.14.x stores live session data in SQLite. The
+                // OpenCodeSessionWatcher detects the SQLite format from the
+                // `.db` extension and reads message/part rows directly.
+                //
+                // Keep the older 1.1.x metadata-file pattern for compatibility
+                // with older locally-pinned OpenCode builds.
+                file_name == "opencode-stable.db"
+                    || (file_name.starts_with("ses_") && file_name.ends_with(".json"))
             }
             AgentType::ClaudeCode => {
                 // ClaudeCode: *.jsonl
@@ -1099,6 +1113,7 @@ impl NativeTuiHarness {
     ///
     /// # Session Directory Locations
     ///
+    /// - OpenCode 1.14.x: `~/.local/share/opencode/opencode-stable.db` (SQLite)
     /// - OpenCode 1.1.x: `~/.local/share/opencode/storage/session/` (multi-directory structure)
     /// - ClaudeCode: `~/.claude/projects/<encoded-path>/`
     /// - Codex: `~/.codex/sessions/YYYY/MM/DD/`
@@ -1120,12 +1135,7 @@ impl NativeTuiHarness {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
 
         let path = match self.agent_type {
-            AgentType::OpenCode => {
-                // OpenCode 1.1.x: ~/.local/share/opencode/storage/session/
-                // Session files are organized by project ID subdirectories.
-                // We return the parent directory and search across all subdirectories.
-                PathBuf::from(&home).join(".local/share/opencode/storage/session")
-            }
+            AgentType::OpenCode => self.working_dir.join(".local/share/opencode"),
             AgentType::ClaudeCode => {
                 // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
                 // The path encoding replaces '/' with '-', keeping the leading dash.
@@ -1244,6 +1254,7 @@ impl NativeTuiHarness {
 
         let mut cmd = Command::new("opencode-local");
         cmd.arg("run").arg(prompt).current_dir(&self.working_dir);
+        cmd.env("HOME", &self.working_dir);
         for (key, value) in config_gen::opencode_test_env(&config_path) {
             cmd.env(key, value);
         }

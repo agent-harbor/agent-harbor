@@ -156,7 +156,7 @@ timeline:
     agentToolUse:
       toolName: runCmd
       args:
-        cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_greeting.py -v'
+        cmd: 'ah agent followers run --repo . --fence --all -- ''python -m pytest tests/test_greeting.py -v && mkdir -p .ah/follower-tests && touch ".ah/follower-tests/${AH_FLEET_HOST_NAME}-greeting.passed"'''
 
   - role: implementation
     llmResponse:
@@ -337,7 +337,7 @@ timeline:
     agentToolUse:
       toolName: runCmd
       args:
-        cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_farewell.py -v'
+        cmd: 'ah agent followers run --repo . --fence --all -- ''python -m pytest tests/test_farewell.py -v && mkdir -p .ah/follower-tests && touch ".ah/follower-tests/${AH_FLEET_HOST_NAME}-farewell.passed"'''
 
   - role: implementation
     llmResponse:

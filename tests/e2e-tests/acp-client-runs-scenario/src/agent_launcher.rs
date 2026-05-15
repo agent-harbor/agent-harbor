@@ -260,11 +260,24 @@ impl AgentLauncher {
             cmd.arg(arg);
         }
 
+        cmd.arg("-c");
+        cmd.arg(format!("openai_base_url=\"{}\"", base_url));
+        cmd.arg("-c");
+        cmd.arg(format!(
+            "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = \"{}\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
+            base_url
+        ));
+        cmd.arg("-c");
+        cmd.arg("model_provider=\"agent_harbor\"");
+
         // Set environment variables
         // - CODEX_API_KEY: Enables API key mode (checked by load_auth() in codex-core)
         // - OPENAI_BASE_URL: Overrides OpenAI endpoint to point to our proxy
         // - HOME: Prevents Codex from using cached auth tokens from ~/.codex/auth.json
         cmd.env("OPENAI_BASE_URL", &base_url)
+            .env("OPENAI_API_BASE", &base_url)
+            .env("CODEX_API_BASE", &base_url)
+            .env("OPENAI_API_KEY", &api_key)
             .env("CODEX_API_KEY", &api_key)
             .env("HOME", &self.working_dir);
 
@@ -501,11 +514,24 @@ impl AgentLauncher {
             cmd.arg(arg);
         }
 
+        cmd.arg("-c");
+        cmd.arg(format!("openai_base_url=\"{}\"", base_url));
+        cmd.arg("-c");
+        cmd.arg(format!(
+            "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = \"{}\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
+            base_url
+        ));
+        cmd.arg("-c");
+        cmd.arg("model_provider=\"agent_harbor\"");
+
         // Add rollout file argument for resume mode
         cmd.arg("--rollout-file").arg(session_file_path);
 
         // Set environment variables
         cmd.env("OPENAI_BASE_URL", &base_url)
+            .env("OPENAI_API_BASE", &base_url)
+            .env("CODEX_API_BASE", &base_url)
+            .env("OPENAI_API_KEY", &api_key)
             .env("CODEX_API_KEY", &api_key)
             .env("HOME", &self.working_dir);
 

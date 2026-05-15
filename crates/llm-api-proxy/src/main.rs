@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,6 +35,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use tower_http::cors::CorsLayer;
 use tracing_subscriber::EnvFilter;
+
+const HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 
 /// Type alias for the optional expected event notification sender.
 /// When present, handlers will extract tool_use from LLM responses and
@@ -501,15 +503,17 @@ enum Commands {
         #[arg(long = "ca-key")]
         ca_key: PathBuf,
 
-        /// Origin route in HOST=UPSTREAM_BASE_URL form. Repeat for multiple hosts.
-        #[arg(long = "route", value_name = "HOST=URL", action = clap::ArgAction::Append)]
+        /// Origin route in HOST=UPSTREAM_BASE_URL[,backend=CUSTOM_BACKEND_BASE_URL] form.
+        /// Repeat for multiple hosts. The custom backend receives only known
+        /// inference endpoints; non-LLM and unknown requests use the upstream URL.
+        #[arg(long = "route", value_name = "HOST=URL[,backend=URL]", action = clap::ArgAction::Append)]
         routes: Vec<String>,
 
         /// Optional upstream CA certificate PEM path trusted only by the MITM upstream client.
         #[arg(long = "upstream-ca-cert")]
         upstream_ca_cert: Option<PathBuf>,
 
-        /// Unix socket path for sending LlmApiCall notifications for completed MITM requests.
+        /// Unix socket path for sending semantic request-capture notifications.
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
     },
@@ -527,13 +531,19 @@ enum Commands {
         #[arg(long = "out-dir")]
         out_dir: PathBuf,
 
-        /// Origin route in HOST=UPSTREAM_BASE_URL form. Repeat for multiple hosts.
-        #[arg(long = "route", value_name = "HOST=URL", action = clap::ArgAction::Append)]
+        /// Origin route in HOST=UPSTREAM_BASE_URL[,backend=CUSTOM_BACKEND_BASE_URL] form.
+        /// Repeat for multiple hosts. The custom backend receives only known
+        /// inference endpoints; non-LLM and unknown requests use the upstream URL.
+        #[arg(long = "route", value_name = "HOST=URL[,backend=URL]", action = clap::ArgAction::Append)]
         routes: Vec<String>,
 
         /// Optional upstream CA certificate PEM path trusted only by the MITM upstream client.
         #[arg(long = "upstream-ca-cert")]
         upstream_ca_cert: Option<PathBuf>,
+
+        /// Unix socket path for sending semantic request-capture notifications.
+        #[arg(long = "notification-socket")]
+        notification_socket: Option<PathBuf>,
 
         /// Path to the command-trace shim library. If omitted, the launcher checks AH_COMMAND_TRACE_SHIM and target/*/deps.
         #[arg(long)]
@@ -550,6 +560,14 @@ enum Commands {
         /// Inject CURL_CA_BUNDLE and SSL_CERT_FILE pointing at the per-session MITM CA.
         #[arg(long = "inject-curl-ca")]
         inject_curl_ca: bool,
+
+        /// Inject CODEX_CA_CERTIFICATE pointing at the per-session MITM CA.
+        #[arg(long = "inject-codex-ca")]
+        inject_codex_ca: bool,
+
+        /// Inherit child stdio instead of redirecting it to artifact logs.
+        #[arg(long = "inherit-child-stdio")]
+        inherit_child_stdio: bool,
 
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
@@ -684,10 +702,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_dir,
             routes,
             upstream_ca_cert,
+            notification_socket,
             shim,
             node_connect_shim,
             inject_node_extra_ca,
             inject_curl_ca,
+            inject_codex_ca,
+            inherit_child_stdio,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -696,10 +717,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out_dir,
                 routes,
                 upstream_ca_cert,
+                notification_socket,
                 shim,
                 node_connect_shim,
                 inject_node_extra_ca,
                 inject_curl_ca,
+                inject_codex_ca,
+                inherit_child_stdio,
                 command,
             )
             .await?;
@@ -761,10 +785,13 @@ async fn run_raw_tls_mitm_launch(
     out_dir: PathBuf,
     route_args: Vec<String>,
     upstream_ca_cert: Option<PathBuf>,
+    notification_socket: Option<PathBuf>,
     shim: Option<PathBuf>,
     node_connect_shim: Option<PathBuf>,
     inject_node_extra_ca: bool,
     inject_curl_ca: bool,
+    inject_codex_ca: bool,
+    inherit_child_stdio: bool,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     if command.is_empty() {
@@ -810,6 +837,22 @@ async fn run_raw_tls_mitm_launch(
     let capture_path = out_dir.join("captures.ndjson");
     let capture_task = tokio::spawn(write_capture_log(capture_rx, capture_path));
     let plaintext_dir = out_dir.join("plaintext");
+    let notification_event_tx = if let Some(socket_path) = notification_socket {
+        tracing::info!(
+            "Starting raw MITM launch notification socket at {:?}",
+            socket_path
+        );
+        let server = NotificationSocketServer::bind(&socket_path).await?;
+        let event_tx = server.event_sender();
+        tokio::spawn(async move {
+            if let Err(e) = server.run().await {
+                tracing::error!("Notification socket server error: {}", e);
+            }
+        });
+        Some(event_tx)
+    } else {
+        None
+    };
 
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
@@ -818,7 +861,7 @@ async fn run_raw_tls_mitm_launch(
         routes: routes.clone(),
         upstream_ca_cert_path: upstream_ca_cert,
         capture_tx: Some(capture_tx.clone()),
-        event_tx: None,
+        event_tx: notification_event_tx,
         plaintext_dir: Some(plaintext_dir.clone()),
     })
     .await?;
@@ -848,6 +891,7 @@ async fn run_raw_tls_mitm_launch(
         "redirect_rule": redirect_rule,
         "ca_cert": ca_cert_path,
         "redirector": redirector.metadata(),
+        "inherit_child_stdio": inherit_child_stdio,
         "child_stdout": out_dir.join("child.stdout.log"),
         "child_stderr": out_dir.join("child.stderr.log"),
         "captures": out_dir.join("captures.ndjson"),
@@ -858,27 +902,37 @@ async fn run_raw_tls_mitm_launch(
         serde_json::to_vec_pretty(&launcher_metadata)?,
     )?;
 
-    #[allow(clippy::disallowed_methods)]
-    {
-        println!("[llm-api-proxy] raw TLS MITM launcher redirect {redirect_rule}");
-        println!(
-            "[llm-api-proxy] raw TLS MITM launcher artifacts {}",
-            out_dir.display()
-        );
-        println!(
-            "[llm-api-proxy] raw TLS MITM plaintext artifacts {}",
-            out_dir.join("plaintext").display()
-        );
+    if !inherit_child_stdio {
+        #[allow(clippy::disallowed_methods)]
+        {
+            println!("[llm-api-proxy] raw TLS MITM launcher redirect {redirect_rule}");
+            println!(
+                "[llm-api-proxy] raw TLS MITM launcher artifacts {}",
+                out_dir.display()
+            );
+            println!(
+                "[llm-api-proxy] raw TLS MITM plaintext artifacts {}",
+                out_dir.join("plaintext").display()
+            );
+        }
     }
 
-    let stdout = std::fs::File::create(out_dir.join("child.stdout.log"))?;
-    let stderr = std::fs::File::create(out_dir.join("child.stderr.log"))?;
     let mut child = tokio::process::Command::new(&command[0]);
+    let stdout = if inherit_child_stdio {
+        Stdio::inherit()
+    } else {
+        Stdio::from(std::fs::File::create(out_dir.join("child.stdout.log"))?)
+    };
+    let stderr = if inherit_child_stdio {
+        Stdio::inherit()
+    } else {
+        Stdio::from(std::fs::File::create(out_dir.join("child.stderr.log"))?)
+    };
     child
         .args(&command[1..])
         .stdin(Stdio::inherit())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
+        .stdout(stdout)
+        .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
         .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir)
         .env_remove("AH_CMDTRACE_SOCKET")
@@ -888,9 +942,21 @@ async fn run_raw_tls_mitm_launch(
         child.env("NODE_EXTRA_CA_CERTS", &ca_cert_path);
     }
     if inject_curl_ca {
-        child.env("CURL_CA_BUNDLE", &ca_cert_path).env("SSL_CERT_FILE", &ca_cert_path);
+        let ca_bundle_path = write_augmented_ca_bundle(&ca_cert_path, &out_dir)?;
+        child
+            .env("CURL_CA_BUNDLE", &ca_bundle_path)
+            .env("SSL_CERT_FILE", &ca_bundle_path);
+    }
+    if inject_codex_ca {
+        child.env("CODEX_CA_CERTIFICATE", &ca_cert_path);
     }
 
+    if matches!(redirector, Redirector::Native { .. }) {
+        child.env(
+            HIDE_PRELOAD_SKIP_COUNT_ENV,
+            native_hide_preload_skip_count(&command[0]).to_string(),
+        );
+    }
     redirector.inject(&mut child);
 
     let status = child.status().await?;
@@ -941,11 +1007,11 @@ impl Redirector {
                 shim_path,
                 redirect_rule,
             } => {
-                child
-                    .env("AH_CMDTRACE_ENABLED", "0")
-                    .env("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule)
-                    .env_remove("AH_CMDTRACE_SOCKET")
-                    .env_remove("AH_CMDTRACE_LOG");
+                for (key, value) in native_connect_redirect_env(redirect_rule) {
+                    child.env(key, value);
+                }
+                child.env("AH_CMDTRACE_CONNECT_REDIRECT_SHIM", shim_path);
+                child.env_remove("AH_CMDTRACE_SOCKET").env_remove("AH_CMDTRACE_LOG");
                 inject_command_trace_shim(child, shim_path);
             }
             Redirector::Node {
@@ -958,6 +1024,159 @@ impl Redirector {
             }
         }
     }
+}
+
+fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("AH_CMDTRACE_ENABLED", "0".to_string()),
+        ("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string()),
+        // The raw MITM launcher uses the native shim only for connect(2)
+        // redirection in the agent process. Automatic propagation is disabled
+        // so agent-spawned tool processes do not inherit DYLD/LD_PRELOAD: on
+        // macOS, system binaries are often arm64e while the Rust shim is arm64,
+        // and dyld rejects that mix before the child command can run. Agent
+        // wrapper commands can still perform bounded reinjection into the real
+        // agent using AH_CMDTRACE_CONNECT_REDIRECT_SHIM and
+        // AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT.
+        ("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1".to_string()),
+        // Remove the preload variable from the agent's process environment
+        // after the shim has initialized so ordinary env inheritance cannot
+        // leak it to subprocesses even when stackable propagation is disabled.
+        ("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1".to_string()),
+    ]
+}
+
+fn write_augmented_ca_bundle(ca_cert_path: &FsPath, out_dir: &FsPath) -> std::io::Result<PathBuf> {
+    write_augmented_ca_bundle_from_candidates(
+        ca_cert_path,
+        out_dir,
+        default_root_ca_bundle_candidates(ca_cert_path),
+    )
+}
+
+fn write_augmented_ca_bundle_from_candidates(
+    ca_cert_path: &FsPath,
+    out_dir: &FsPath,
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> std::io::Result<PathBuf> {
+    let bundle_path = out_dir.join("ca-bundle.pem");
+    let mut output = Vec::new();
+    let mut appended_paths = Vec::new();
+
+    for candidate in candidates {
+        append_ca_bundle_if_readable(&mut output, &mut appended_paths, &candidate)?;
+    }
+    append_ca_bundle_if_readable(&mut output, &mut appended_paths, ca_cert_path)?;
+
+    std::fs::write(&bundle_path, output)?;
+    Ok(bundle_path)
+}
+
+fn default_root_ca_bundle_candidates(ca_cert_path: &FsPath) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for key in [
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "NIX_SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            let path = PathBuf::from(value);
+            if !path.as_os_str().is_empty() && path != ca_cert_path {
+                candidates.push(path);
+            }
+        }
+    }
+
+    candidates.extend([
+        PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
+        PathBuf::from("/etc/ssl/cert.pem"),
+        PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt"),
+        PathBuf::from("/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt"),
+    ]);
+    candidates
+}
+
+fn append_ca_bundle_if_readable(
+    output: &mut Vec<u8>,
+    appended_paths: &mut Vec<PathBuf>,
+    path: &FsPath,
+) -> std::io::Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if appended_paths.iter().any(|appended| appended == &canonical) {
+        return Ok(());
+    }
+    let content = std::fs::read(path)?;
+    if content.is_empty() {
+        return Ok(());
+    }
+    if !output.is_empty() && !output.ends_with(b"\n") {
+        output.push(b'\n');
+    }
+    output.extend_from_slice(&content);
+    if !output.ends_with(b"\n") {
+        output.push(b'\n');
+    }
+    appended_paths.push(canonical);
+    Ok(())
+}
+
+fn native_hide_preload_skip_count(program: &str) -> usize {
+    native_hide_preload_skip_count_with_path_var(program, std::env::var_os("PATH").as_deref())
+}
+
+fn native_hide_preload_skip_count_with_path_var(
+    program: &str,
+    path_var: Option<&std::ffi::OsStr>,
+) -> usize {
+    if is_agent_harbor_wrapper(program) {
+        return 2;
+    }
+    if has_sibling_binary_wrapper(program)
+        || path_var
+            .and_then(|path_var| resolve_program_on_path_var(program, path_var))
+            .is_some_and(|path| has_sibling_binary_wrapper(&path))
+    {
+        return 1;
+    }
+    0
+}
+
+fn is_agent_harbor_wrapper(program: &str) -> bool {
+    std::path::Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name == "ah" || name == "ah.exe")
+        .unwrap_or(false)
+}
+
+fn has_sibling_binary_wrapper(program: &str) -> bool {
+    let path = std::path::Path::new(program);
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    parent.join(format!(".{name}-wrapped")).is_file()
+}
+
+fn resolve_program_on_path_var(program: &str, path_var: &std::ffi::OsStr) -> Option<String> {
+    let program_path = std::path::Path::new(program);
+    if program_path.components().count() != 1 {
+        return None;
+    }
+
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    None
 }
 
 fn node_connect_redirect_rules(
@@ -1060,19 +1279,25 @@ fn parse_mitm_routes(
 ) -> Result<HashMap<String, MitmRoute>, std::io::Error> {
     let mut routes = HashMap::new();
     for route in route_args {
-        let (origin_host, upstream_base_url) = route.split_once('=').ok_or_else(|| {
+        let (origin_host, route_value) = route.split_once('=').ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "invalid --route '{}', expected HOST=UPSTREAM_BASE_URL",
+                    "invalid --route '{}', expected HOST=UPSTREAM_BASE_URL[,backend=CUSTOM_BACKEND_BASE_URL]",
                     route
                 ),
             )
         })?;
+        let (upstream_base_url, custom_backend_base_url) = match route_value.split_once(",backend=")
+        {
+            Some((upstream, backend)) => (upstream, Some(backend.to_string())),
+            None => (route_value, None),
+        };
         routes.insert(
             origin_host.to_string(),
             MitmRoute {
                 upstream_base_url: upstream_base_url.to_string(),
+                custom_backend_base_url,
             },
         );
     }
@@ -2157,17 +2382,27 @@ async fn cursor_proxy_openai_request(
     } else {
         llm_api_proxy::proxy::ProxyMode::Live
     };
+    let message_count = payload
+        .get("messages")
+        .and_then(|messages| messages.as_array())
+        .map(|messages| messages.len() as u32)
+        .unwrap_or(0);
+    let request_id = format!("cursor-{}", uuid::Uuid::new_v4());
 
-    proxy_guard
+    let response = proxy_guard
         .proxy_request(llm_api_proxy::proxy::ProxyRequest {
             client_format: llm_api_proxy::converters::ApiFormat::OpenAI,
             mode,
             payload,
             headers,
-            request_id: format!("cursor-{}", uuid::Uuid::new_v4()),
+            request_id: request_id.clone(),
             streaming: false,
         })
-        .await
+        .await?;
+    if let Some(tx) = &state.event_tx {
+        broadcast_llm_api_call_openai(&response.payload, &request_id, message_count, tx);
+    }
+    Ok(response)
 }
 
 fn openai_response_message_parts(payload: &serde_json::Value) -> (String, Vec<serde_json::Value>) {
@@ -4034,6 +4269,69 @@ fn openai_chat_tool_call_details(
     Some((id, name, args))
 }
 
+fn anthropic_content_tool_use_details(
+    block: &serde_json::Value,
+) -> Option<(String, String, serde_json::Value)> {
+    if block.get("type").and_then(|value| value.as_str()) != Some("tool_use") {
+        return None;
+    }
+    let id = block.get("id").and_then(|id| id.as_str())?.to_string();
+    let name = block
+        .get("name")
+        .and_then(|name| name.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let args = block.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+    Some((id, name, args))
+}
+
+fn collect_openai_chat_tool_calls_by_id(
+    messages: &[serde_json::Value],
+) -> HashMap<String, (String, serde_json::Value)> {
+    let mut tool_calls_by_id = HashMap::new();
+    for message in messages {
+        if message.get("role").and_then(|role| role.as_str()) != Some("assistant") {
+            continue;
+        }
+
+        if let Some(tool_calls) = message.get("tool_calls").and_then(|calls| calls.as_array()) {
+            for (id, name, args) in tool_calls.iter().filter_map(openai_chat_tool_call_details) {
+                tool_calls_by_id.insert(id, (name, args));
+            }
+        }
+
+        if let Some(content) = message.get("content").and_then(|content| content.as_array()) {
+            for (id, name, args) in content.iter().filter_map(anthropic_content_tool_use_details) {
+                tool_calls_by_id.insert(id, (name, args));
+            }
+        }
+    }
+    tool_calls_by_id
+}
+
+fn openai_chat_user_tool_result_blocks(
+    message: &serde_json::Value,
+) -> Vec<(&str, &serde_json::Value)> {
+    if message.get("role").and_then(|role| role.as_str()) != Some("user") {
+        return Vec::new();
+    }
+    let Some(content) = message.get("content").and_then(|content| content.as_array()) else {
+        return Vec::new();
+    };
+
+    content
+        .iter()
+        .filter_map(|block| {
+            if block.get("type").and_then(|value| value.as_str()) != Some("tool_result") {
+                return None;
+            }
+            let tool_use_id = block.get("tool_use_id").and_then(|value| value.as_str())?;
+            let output = block.get("content").unwrap_or(block);
+            Some((tool_use_id, output))
+        })
+        .collect()
+}
+
 fn extract_openai_chat_tool_result_events(
     payload: &serde_json::Value,
     session_id: &str,
@@ -4044,6 +4342,53 @@ fn extract_openai_chat_tool_result_events(
     let Some(messages) = payload.get("messages").and_then(|messages| messages.as_array()) else {
         return Vec::new();
     };
+
+    let tool_calls_by_id = collect_openai_chat_tool_calls_by_id(messages);
+
+    if let Some(last_message) = messages.last() {
+        let user_tool_results = openai_chat_user_tool_result_blocks(last_message);
+        if !user_tool_results.is_empty() {
+            let mut events = Vec::new();
+            for (tool_call_id, output) in user_tool_results {
+                if last_message
+                    .get("content")
+                    .and_then(|content| content.as_array())
+                    .and_then(|parts| {
+                        parts.iter().rev().find(|part| {
+                            part.get("type").and_then(|value| value.as_str()) == Some("tool_result")
+                                && part.get("tool_use_id").and_then(|value| value.as_str())
+                                    == Some(tool_call_id)
+                        })
+                    })
+                    .and_then(|block| block.get("is_error"))
+                    .and_then(|is_error| is_error.as_bool())
+                    .unwrap_or(false)
+                    || openai_tool_result_indicates_incomplete(output)
+                    || openai_tool_result_indicates_failure(output)
+                {
+                    continue;
+                }
+
+                let (tool_name, args) =
+                    tool_calls_by_id.get(tool_call_id).cloned().unwrap_or_else(|| {
+                        (
+                            "tool_result".to_string(),
+                            serde_json::json!({ "output": output }),
+                        )
+                    });
+                let event = ExpectedEvent::new(
+                    tool_call_id.to_string(),
+                    starting_index + events.len(),
+                    tool_name,
+                    args,
+                    ApiFormat::OpenAi,
+                );
+                events.push(ExpectedEventData::from_expected_event(&event, session_id));
+            }
+
+            return events;
+        }
+    }
 
     let mut first_trailing_tool_result = messages.len();
     while first_trailing_tool_result > 0
@@ -4066,7 +4411,7 @@ fn extract_openai_chat_tool_result_events(
         return Vec::new();
     };
 
-    let tool_calls_by_id = tool_calls
+    let assistant_tool_calls_by_id = tool_calls
         .iter()
         .filter_map(openai_chat_tool_call_details)
         .map(|(id, name, args)| (id, (name, args)))
@@ -4086,16 +4431,17 @@ fn extract_openai_chat_tool_result_events(
             continue;
         }
 
-        let (tool_name, args) = tool_calls_by_id.get(tool_call_id).cloned().unwrap_or_else(|| {
-            (
-                tool_result
-                    .get("name")
-                    .and_then(|name| name.as_str())
-                    .unwrap_or("tool_result")
-                    .to_string(),
-                serde_json::json!({ "output": output }),
-            )
-        });
+        let (tool_name, args) =
+            assistant_tool_calls_by_id.get(tool_call_id).cloned().unwrap_or_else(|| {
+                (
+                    tool_result
+                        .get("name")
+                        .and_then(|name| name.as_str())
+                        .unwrap_or("tool_result")
+                        .to_string(),
+                    serde_json::json!({ "output": output }),
+                )
+            });
         let event = ExpectedEvent::new(
             tool_call_id.to_string(),
             starting_index + events.len(),
@@ -4404,7 +4750,7 @@ fn broadcast_llm_api_call_openai(
     payload: &serde_json::Value,
     session_id: &str,
     message_count: u32,
-    _tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
 
@@ -4463,11 +4809,6 @@ fn broadcast_llm_api_call_openai(
         received_at_ns: now_ns,
     };
 
-    // Send as LlmApiCall variant via the broadcast channel.
-    // We encode the LlmApiCallData as SSZ and send it through the existing channel
-    // by wrapping it. Since the broadcast channel carries ExpectedEventData, we log
-    // this separately for now. The notification socket server would need to be
-    // extended to handle LlmApiCall messages for full wire support.
     tracing::debug!(
         "LLM API call captured: model={}, messages={}, has_tools={}, in_tokens={}, out_tokens={}, session={}",
         model,
@@ -4478,10 +4819,9 @@ fn broadcast_llm_api_call_openai(
         session_id
     );
 
-    // Store in a thread-local or use a separate channel in the future.
-    // For now, log the event data. The LlmApiCallData struct is available
-    // for consumers to use when the notification protocol is extended.
-    let _ = llm_call;
+    if let Err(error) = tx.send(ExpectedEventRequest::LlmApiCall(llm_call)) {
+        tracing::warn!("Failed to broadcast OpenAI LLM API call: {:?}", error);
+    }
 }
 
 /// Broadcast an LlmApiCall notification for an Anthropic messages response.
@@ -4492,7 +4832,7 @@ fn broadcast_llm_api_call_anthropic(
     payload: &serde_json::Value,
     session_id: &str,
     message_count: u32,
-    _tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
 
@@ -4566,7 +4906,9 @@ fn broadcast_llm_api_call_anthropic(
         session_id
     );
 
-    let _ = llm_call;
+    if let Err(error) = tx.send(ExpectedEventRequest::LlmApiCall(llm_call)) {
+        tracing::warn!("Failed to broadcast Anthropic LLM API call: {:?}", error);
+    }
 }
 
 /// Extract tool_use blocks from Anthropic streaming SSE data.
@@ -4645,6 +4987,26 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::broadcast;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    #[test]
+    fn parse_mitm_routes_accepts_optional_custom_backend() {
+        let routes = parse_mitm_routes(vec![
+            "api.openai.com=https://api.openai.com,backend=http://127.0.0.1:18081".to_string(),
+            "api.anthropic.com=https://api.anthropic.com".to_string(),
+        ])
+        .expect("parse routes");
+
+        let openai = routes.get("api.openai.com").expect("openai route");
+        assert_eq!(openai.upstream_base_url, "https://api.openai.com");
+        assert_eq!(
+            openai.custom_backend_base_url.as_deref(),
+            Some("http://127.0.0.1:18081")
+        );
+
+        let anthropic = routes.get("api.anthropic.com").expect("anthropic route");
+        assert_eq!(anthropic.upstream_base_url, "https://api.anthropic.com");
+        assert_eq!(anthropic.custom_backend_base_url, None);
+    }
 
     #[derive(Debug, Default)]
     struct WsResponsesTurn {
@@ -4753,6 +5115,126 @@ mod tests {
             axum::serve(listener, app).await.expect("serve websocket test app");
         });
         addr
+    }
+
+    #[test]
+    fn native_redirector_marks_raw_mitm_injection_connect_only() {
+        let env = native_connect_redirect_env("93.184.216.34:443=127.0.0.1:5555");
+        let by_key: std::collections::HashMap<_, _> = env.into_iter().collect();
+
+        assert_eq!(by_key["AH_CMDTRACE_ENABLED"], "0");
+        assert_eq!(
+            by_key["AH_CMDTRACE_CONNECT_REDIRECTS"],
+            "93.184.216.34:443=127.0.0.1:5555"
+        );
+        assert_eq!(by_key["AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"], "1");
+        assert_eq!(by_key["AH_CMDTRACE_HIDE_PRELOAD_ENV"], "1");
+    }
+
+    #[test]
+    fn native_redirector_exports_shim_path_for_agent_wrapper_reexec() {
+        let shim_path = PathBuf::from("/tmp/libah_command_trace_shim.dylib");
+        let redirector = Redirector::Native {
+            shim_path: shim_path.clone(),
+            redirect_rule: "93.184.216.34:443=127.0.0.1:5555".to_string(),
+        };
+        let mut child = tokio::process::Command::new("true");
+
+        redirector.inject(&mut child);
+
+        let by_key: std::collections::HashMap<String, String> = child
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            by_key.get("AH_CMDTRACE_CONNECT_REDIRECT_SHIM"),
+            Some(&shim_path.to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn native_hide_preload_skip_count_covers_agent_and_nix_wrappers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let codex = bin_dir.join("codex");
+        let wrapped = bin_dir.join(".codex-wrapped");
+        std::fs::write(&codex, b"wrapper").expect("codex wrapper");
+        std::fs::write(&wrapped, b"real codex").expect("wrapped codex");
+        let path_var = std::env::join_paths([bin_dir.as_path()]).expect("PATH");
+
+        assert_eq!(native_hide_preload_skip_count("/tmp/ah"), 2);
+        assert_eq!(native_hide_preload_skip_count(&codex.to_string_lossy()), 1);
+        assert_eq!(
+            resolve_program_on_path_var("codex", &path_var).as_deref(),
+            Some(codex.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            native_hide_preload_skip_count_with_path_var("codex", Some(&path_var)),
+            1
+        );
+        assert_eq!(native_hide_preload_skip_count("/tmp/plain-agent"), 0);
+    }
+
+    #[test]
+    fn raw_mitm_codex_ca_injection_flag_is_supported_by_cli() {
+        use clap::CommandFactory;
+
+        Cli::command()
+            .try_get_matches_from([
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--origin",
+                "93.184.216.34:443",
+                "--route",
+                "api.openai.com=https://api.openai.com",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--inject-codex-ca",
+                "--",
+                "codex",
+                "exec",
+                "say hi",
+            ])
+            .expect("raw-tls-mitm-launch should accept --inject-codex-ca");
+    }
+
+    #[test]
+    fn augmented_ca_bundle_preserves_existing_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_ca = dir.path().join("root.pem");
+        let mitm_ca = dir.path().join("mitm.pem");
+        std::fs::write(
+            &root_ca,
+            b"-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n",
+        )
+        .expect("root cert");
+        std::fs::write(
+            &mitm_ca,
+            b"-----BEGIN CERTIFICATE-----\nMITM\n-----END CERTIFICATE-----\n",
+        )
+        .expect("mitm cert");
+
+        let bundle = write_augmented_ca_bundle_from_candidates(
+            &mitm_ca,
+            dir.path(),
+            [root_ca.clone(), root_ca],
+        )
+        .expect("write augmented CA bundle");
+        let content = std::fs::read_to_string(bundle).expect("read bundle");
+
+        assert!(content.contains("ROOT"));
+        assert!(content.contains("MITM"));
+        assert_eq!(content.matches("ROOT").count(), 1);
     }
 
     #[test]
@@ -5207,6 +5689,56 @@ timeline:
         assert!(
             events.is_empty(),
             "historical tool results must not be rebroadcast on later turns"
+        );
+    }
+
+    #[test]
+    fn openai_chat_tool_result_events_extract_goose_user_tool_result_blocks() {
+        let body = serde_json::json!({
+            "messages": [
+                { "role": "user", "content": "create and verify a file" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "goose-shell-write-test",
+                            "name": "developer__shell",
+                            "input": {
+                                "command": "printf hi > test.txt"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "goose-shell-write-test",
+                            "content": "Created test.txt"
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let events = extract_openai_chat_tool_result_events(&body, "goose-session", 9);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            String::from_utf8_lossy(&events[0].tool_use_id),
+            "goose-shell-write-test"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&events[0].tool_name),
+            "developer__shell"
+        );
+        assert_eq!(events[0].event_index, 9);
+        assert!(events[0].may_modify_fs);
+        assert_eq!(
+            events[0].source_format,
+            llm_api_proxy::notification_socket::source_formats::OPENAI
         );
     }
 

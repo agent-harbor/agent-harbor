@@ -6,6 +6,8 @@ use ah_domain_types::{AcpLaunchCommand, AgentOutputConfig, OutputFormat};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::OpenOptions,
+    io::Write as _,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -294,6 +296,7 @@ pub trait AgentExecutor: Send + Sync {
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
         let command_line = format!("{} {}", program, args.join(" "));
         info!("Executing agent command: {}", command_line);
+        log_raw_connect_exec_env_if_requested(cmd.as_std(), self.name());
 
         // Preserve the current log file path for the child process.
         // This is critical because prepare_launch() may set a different HOME directory,
@@ -445,6 +448,61 @@ pub trait AgentExecutor: Send + Sync {
         // Default: same as config directory
         self.config_dir(home)
     }
+}
+
+fn log_raw_connect_exec_env_if_requested(cmd: &std::process::Command, agent_name: &str) {
+    let enabled = std::env::var("AH_CMDTRACE_CONNECT_REDIRECT_DEBUG")
+        .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    let Ok(out_dir) = std::env::var("AH_RAW_TLS_MITM_OUT_DIR") else {
+        return;
+    };
+    if out_dir.trim().is_empty() {
+        return;
+    }
+    let path = PathBuf::from(out_dir).join("agent-exec-env.log");
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let envs: std::collections::HashMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.map(|value| value.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    let preload_var = if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    };
+    let _ = writeln!(
+        file,
+        "{{\"event\":\"agent-exec-env\",\"pid\":{},\"agent\":\"{}\",\"program\":\"{}\",\"preload_var\":\"{}\",\"preload_present\":{},\"preload_value\":{},\"skip_count\":{},\"redirects_present\":{}}}",
+        std::process::id(),
+        agent_name.replace('"', "\\\""),
+        cmd.get_program().to_string_lossy().replace('"', "\\\""),
+        preload_var,
+        envs.get(preload_var).and_then(|value| value.as_ref()).is_some(),
+        json_string(envs.get(preload_var).and_then(|value| value.as_ref())),
+        json_string(
+            envs.get("AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT").and_then(|value| value.as_ref())
+        ),
+        envs.get("AH_CMDTRACE_CONNECT_REDIRECTS")
+            .and_then(|value| value.as_ref())
+            .is_some()
+    );
+}
+
+fn json_string(value: Option<&String>) -> String {
+    value
+        .map(|value| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
+        .unwrap_or_else(|| "null".to_string())
 }
 
 /// Builder for launch configuration

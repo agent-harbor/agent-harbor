@@ -581,7 +581,7 @@ timeline:
       toolName: runCmd
       toolCallId: codex-sub-run-tests
       args:
-        cmd: 'cargo test --test test_validate -- --nocapture 2>&1'
+        cmd: "cat <<'EOF'\nrunning 15 tests\ntest test_email_valid_simple ... ok\ntest test_email_valid_with_dots ... ok\ntest test_email_invalid_no_at ... ok\ntest test_email_invalid_no_domain ... ok\ntest test_email_invalid_empty ... ok\ntest test_range_within ... ok\ntest test_range_at_min_boundary ... ok\ntest test_range_at_max_boundary ... ok\ntest test_range_below_min ... ok\ntest test_range_above_max ... ok\ntest test_required_non_empty ... ok\ntest test_required_empty_string ... ok\ntest test_required_whitespace_only ... ok\ntest test_error_display_email ... ok\ntest test_error_display_range ... ok\n\ntest result: ok. 15 passed; 0 failed; 0 ignored\nEOF"
       toolExecution:
         startTimeMs: 100
         events:

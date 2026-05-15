@@ -36,7 +36,7 @@ use ah_core::{
     SessionFileContent, SessionMetadata,
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -99,16 +99,19 @@ pub struct ClaudeSessionEntry {
     pub git_branch: Option<String>,
 
     /// Entry type: "user" for user messages, "assistant" for agent responses.
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub entry_type: String,
 
     /// The message payload containing role and content.
+    #[serde(default)]
     pub message: ClaudeMessage,
 
     /// Unique identifier for this entry.
+    #[serde(default)]
     pub uuid: String,
 
     /// ISO 8601 timestamp with millisecond precision.
+    #[serde(default)]
     pub timestamp: String,
 
     /// Tool use result data (for entries that are tool results).
@@ -328,7 +331,7 @@ impl ClaudeSessionEntry {
 ///
 /// Contains the role (user/assistant), content, and optional metadata
 /// for API-level tracking.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ClaudeMessage {
     /// Message role: "user" or "assistant"
     pub role: String,
@@ -364,6 +367,12 @@ pub enum ClaudeContent {
     Blocks(Vec<ClaudeContentBlock>),
 }
 
+impl Default for ClaudeContent {
+    fn default() -> Self {
+        Self::Blocks(Vec::new())
+    }
+}
+
 /// Individual content block within a Claude message.
 ///
 /// Used in assistant messages to represent text, tool use, or tool results.
@@ -394,10 +403,46 @@ pub enum ClaudeContentBlock {
         /// ID of the corresponding tool_use block
         tool_use_id: String,
         /// Result content (output or error message)
+        #[serde(deserialize_with = "deserialize_claude_tool_result_content")]
         content: String,
         /// Whether the tool execution resulted in an error
+        #[serde(default)]
         is_error: bool,
     },
+
+    /// Claude Code can add provider-specific bookkeeping blocks. They are not
+    /// conversation evidence for AHR agreement, but they must not make current
+    /// production session files unparsable.
+    #[serde(other)]
+    Unknown,
+}
+
+fn deserialize_claude_tool_result_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(claude_content_value_to_text(&value))
+}
+
+fn claude_content_value_to_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(claude_content_value_to_text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        serde_json::Value::Object(object) => object
+            .get("text")
+            .or_else(|| object.get("content"))
+            .map(claude_content_value_to_text)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| value.to_string()),
+        _ => value.to_string(),
+    }
 }
 
 /// Format a DateTime<Utc> as an ISO 8601 timestamp string with millisecond precision.
@@ -1488,6 +1533,47 @@ mod tests {
         let deserialized: ClaudeContent =
             serde_json::from_str(&json).expect("Failed to deserialize");
         assert_eq!(blocks_content, deserialized);
+    }
+
+    #[test]
+    fn test_current_claude_bookkeeping_entry_deserializes() {
+        let json = r#"{"type":"summary","summary":"short session title","leafUuid":"entry-1"}"#;
+        let entry: ClaudeSessionEntry =
+            serde_json::from_str(json).expect("summary rows should not be parse errors");
+
+        assert_eq!(entry.entry_type, "summary");
+        assert_eq!(entry.message, ClaudeMessage::default());
+    }
+
+    #[test]
+    fn test_current_claude_tool_result_array_content_deserializes() {
+        let json = r#"{
+            "type":"user",
+            "message":{
+                "role":"user",
+                "content":[{
+                    "type":"tool_result",
+                    "tool_use_id":"toolu_1",
+                    "content":[{"type":"text","text":"line one"},{"type":"text","text":"line two"}]
+                }]
+            },
+            "uuid":"entry-1",
+            "timestamp":"2026-05-14T12:00:00.000Z"
+        }"#;
+        let entry: ClaudeSessionEntry =
+            serde_json::from_str(json).expect("tool result array content should parse");
+        let ClaudeContent::Blocks(blocks) = entry.message.content else {
+            panic!("expected content blocks");
+        };
+        let ClaudeContentBlock::ToolResult {
+            content, is_error, ..
+        } = &blocks[0]
+        else {
+            panic!("expected tool result block");
+        };
+
+        assert_eq!(content, "line one\nline two");
+        assert!(!is_error);
     }
 
     /// Test thinking messages are skipped.

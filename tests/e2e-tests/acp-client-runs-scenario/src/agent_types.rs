@@ -192,7 +192,11 @@ impl AgentType {
     ///   instead of the nix-ai-tools goose v1.13.1. The v1.13.1 has a critical ACP
     ///   stdio bug where it ignores all stdin input. See `GooseBehavior` for details.
     pub fn binary_name(&self) -> &'static str {
-        self.binary_names()[0]
+        self.binary_names()
+            .iter()
+            .copied()
+            .find(|binary| which::which(binary).is_ok())
+            .unwrap_or(self.binary_names()[0])
     }
 
     /// Get accepted executable names for this agent type, in preference order.
@@ -207,7 +211,7 @@ impl AgentType {
             AgentType::Codex => &["codex-acp"],
             AgentType::ClaudeCode => &["claude-agent-acp", "claude-code-acp"],
             // Use goose-local wrapper which uses vendor v1.19.0 (fixes ACP stdio bug)
-            AgentType::Goose => &["goose-local"],
+            AgentType::Goose => &["goose-local", "goose"],
             AgentType::MockAgent => &["mock-agent"],
         }
     }
@@ -704,7 +708,9 @@ mod tests {
             ["claude-agent-acp", "claude-code-acp"],
             "ClaudeCode should accept the current wrapper and the legacy executable alias"
         );
-        assert_eq!(AgentType::Goose.binary_name(), "goose-local");
+        let goose_binaries = AgentType::Goose.binary_names();
+        assert_eq!(goose_binaries[0], "goose-local");
+        assert!(goose_binaries.contains(&"goose"));
         assert_eq!(AgentType::MockAgent.binary_name(), "mock-agent");
     }
 
@@ -986,15 +992,19 @@ mod tests {
         assert_eq!(testable_count, 5, "All 5 agents should be testable");
     }
 
-    /// Verifies Goose uses goose-local wrapper for vendor v1.19.0 compatibility.
+    /// Verifies Goose prefers goose-local while accepting the nixpkgs goose binary.
     #[test]
     fn test_goose_uses_local_wrapper() {
-        // Verify Goose uses goose-local wrapper which runs vendor v1.19.0
-        // This is important because nix-ai-tools goose v1.13.1 had ACP stdio bug
+        // Prefer the local wrapper when it exists, but allow current nixpkgs
+        // environments where the maintained ACP-capable binary is named `goose`.
+        let binary_names = AgentType::Goose.binary_names();
         assert_eq!(
-            AgentType::Goose.binary_name(),
-            "goose-local",
-            "Goose should use goose-local wrapper (vendor v1.19.0)"
+            binary_names[0], "goose-local",
+            "Goose should keep goose-local as the preferred wrapper"
+        );
+        assert!(
+            binary_names.contains(&"goose"),
+            "Goose should fall back to the nixpkgs goose binary"
         );
     }
 }

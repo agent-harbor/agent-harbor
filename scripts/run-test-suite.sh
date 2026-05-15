@@ -25,6 +25,10 @@
 #                           Set to a value like "16G" to enable cgroup limits.
 #                           Set to "none" (or leave unset) to disable cgroup limits.
 #   TMUX_TEST_SOCKET        Override worktree-specific tmux test socket name
+#   AGENTFS_BUMP_BACKING_DIR
+#                           Set by this wrapper to a worktree-local scratch
+#                           directory for FSKit capacity-mode BumpAllocator
+#                           sparse files.
 
 set -euo pipefail
 
@@ -50,6 +54,42 @@ if [[ -z "${TMUX_TEST_SOCKET:-}" ]]; then
   fi
 fi
 echo "TMUX_TEST_SOCKET=$TMUX_TEST_SOCKET"
+
+# ── Worktree-local AgentFS scratch files ──────────────────────────────────
+# Capacity-mode FSKit BumpAllocator mounts create sparse `.raw` files via
+# agentfs-core. When the FSKit extension creates them with the platform temp
+# default, macOS places them under the app-extension container's Data/tmp.
+# Crashed or interrupted test runs can leave many large files there, eventually
+# exhausting the host filesystem. Keep new files under the current worktree and
+# delete stale worktree-local plus legacy container files at the start of each
+# test run. Startup cleanup is intentional: it also handles SIGKILL/crash cases
+# where exit traps cannot run.
+cleanup_agentfs_bump_backing_files() {
+  if [[ -n "${AGENTFS_BUMP_BACKING_DIR:-}" ]]; then
+    case "$AGENTFS_BUMP_BACKING_DIR" in
+    "$_wt_root"/target/*)
+      rm -rf "$AGENTFS_BUMP_BACKING_DIR"
+      mkdir -p "$AGENTFS_BUMP_BACKING_DIR"
+      ;;
+    *)
+      echo "WARNING: refusing to clean non-worktree AGENTFS_BUMP_BACKING_DIR=$AGENTFS_BUMP_BACKING_DIR" >&2
+      ;;
+    esac
+  fi
+
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    local legacy_tmp="$HOME/Library/Containers/com.agentharbor.AgentHarbor.AgentHarborFS/Data/tmp"
+    if [[ -d "$legacy_tmp" ]]; then
+      find "$legacy_tmp" -maxdepth 1 -name 'agentfs-bump-*.raw' -type f -delete 2>/dev/null || true
+    fi
+  fi
+}
+
+if [[ -n "${_wt_root:-}" ]]; then
+  export AGENTFS_BUMP_BACKING_DIR="$_wt_root/target/agentfs-bump-backstores"
+  cleanup_agentfs_bump_backing_files
+  echo "AGENTFS_BUMP_BACKING_DIR=$AGENTFS_BUMP_BACKING_DIR"
+fi
 
 # ── Guard env var ─────────────────────────────────────────────────────────
 # Signals to the nextest setup script that resource limits are in place.

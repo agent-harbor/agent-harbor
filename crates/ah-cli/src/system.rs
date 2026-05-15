@@ -11,6 +11,8 @@ use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+const ENV_AGENTFS_BUMP_BACKING_DIR: &str = "AGENTFS_BUMP_BACKING_DIR";
+
 /// Backstore selection for `create-fskit-image`. Mirrors
 /// [`agentfs::hdiutil::FskitBackstore`] for clap's value-enum derivation.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,7 +395,16 @@ async fn configure_fskit_backstore(
     let capacity_bytes = capacity_mb
         .checked_mul(1024 * 1024)
         .ok_or_else(|| anyhow::anyhow!("capacity-mb overflow"))?;
-    let json = format!(r#"{{"capacity":{capacity_bytes},"block_size":{block_size}}}"#);
+    let mut payload = serde_json::json!({
+        "capacity": capacity_bytes,
+        "block_size": block_size,
+    });
+    if let Ok(backing_dir) = std::env::var(ENV_AGENTFS_BUMP_BACKING_DIR) {
+        if !backing_dir.is_empty() {
+            payload["backing_dir"] = serde_json::Value::String(backing_dir);
+        }
+    }
+    let json = payload.to_string();
 
     let output = Command::new("xattr")
         .arg("-w")

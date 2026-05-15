@@ -36,7 +36,7 @@
     "eslint-plugin-storybook": "^10.3.5",
     "globals": "^16.5.0",
     "knip": "^5.64.1",
-    "playwright": "1.58.2",
+    "playwright": "1.59.1",
     "prettier": "3.6.2",
     "tsx": "^4.21.0",
     "typescript": "5.9.3",

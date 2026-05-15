@@ -123,6 +123,27 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     # Clean up leftover temp directories
     find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'agentfs-fskit-*' -type d -exec rm -rf {} + 2>/dev/null || true
   fi
+
+  # Clean up capacity-mode BumpAllocator backing files. New development/test
+  # builds place them under the worktree-local AGENTFS_BUMP_BACKING_DIR. Older
+  # installed FSKit extensions created them in the app-extension container temp
+  # directory, so remove that legacy pattern as well to recover from interrupted
+  # test runs.
+  if [[ -n "${AGENTFS_BUMP_BACKING_DIR:-}" ]]; then
+    case "$AGENTFS_BUMP_BACKING_DIR" in
+    "$REPO_ROOT"/target/*)
+      rm -rf "$AGENTFS_BUMP_BACKING_DIR"
+      mkdir -p "$AGENTFS_BUMP_BACKING_DIR"
+      ;;
+    *)
+      echo "WARNING: refusing to clean non-worktree AGENTFS_BUMP_BACKING_DIR=$AGENTFS_BUMP_BACKING_DIR" >&2
+      ;;
+    esac
+  fi
+  LEGACY_BUMP_TMP="$HOME/Library/Containers/com.agentharbor.AgentHarbor.AgentHarborFS/Data/tmp"
+  if [[ -d "$LEGACY_BUMP_TMP" ]]; then
+    find "$LEGACY_BUMP_TMP" -maxdepth 1 -name 'agentfs-bump-*.raw' -type f -delete 2>/dev/null || true
+  fi
 fi
 
 # Clean up WinFsp/AgentFS (Windows/MSYS only)

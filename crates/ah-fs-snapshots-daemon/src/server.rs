@@ -1374,6 +1374,7 @@ impl DaemonState {
 
                         let (mut reader, writer) = stream.into_split();
                         let writer = std::sync::Arc::new(Mutex::new(writer));
+                        let mut output_relay_handles = Vec::new();
 
                         // Track last I/O activity for timeout detection
                         let last_io_activity =
@@ -1390,7 +1391,7 @@ impl DaemonState {
                             let activity_clone = last_io_activity.clone();
                             let pid_for_pty_relay = child_pid;
                             let sessions_for_pty_relay = active_sessions_relay.clone();
-                            tokio::spawn(async move {
+                            output_relay_handles.push(tokio::spawn(async move {
                                 let mut buf = [0u8; 4096];
                                 loop {
                                     match pr.read(&mut buf).await {
@@ -1429,14 +1430,14 @@ impl DaemonState {
                                         Err(_) => break,
                                     }
                                 }
-                            });
+                            }));
                         } else {
                             if let Some(mut so) = stdout {
                                 let w_clone = writer.clone();
                                 let activity_clone = last_io_activity.clone();
                                 let pid_for_stdout_relay = child_pid;
                                 let sessions_for_stdout_relay = active_sessions_relay.clone();
-                                tokio::spawn(async move {
+                                output_relay_handles.push(tokio::spawn(async move {
                                     let mut buf = [0u8; 4096];
                                     loop {
                                         match so.read(&mut buf).await {
@@ -1479,7 +1480,7 @@ impl DaemonState {
                                             Err(_) => break,
                                         }
                                     }
-                                });
+                                }));
                             }
 
                             // stderr relay
@@ -1488,7 +1489,7 @@ impl DaemonState {
                                 let activity_clone = last_io_activity.clone();
                                 let pid_for_stderr_relay = child_pid;
                                 let sessions_for_stderr_relay = active_sessions_relay.clone();
-                                tokio::spawn(async move {
+                                output_relay_handles.push(tokio::spawn(async move {
                                     let mut buf = [0u8; 4096];
                                     loop {
                                         match se.read(&mut buf).await {
@@ -1531,7 +1532,7 @@ impl DaemonState {
                                             Err(_) => break,
                                         }
                                     }
-                                });
+                                }));
                             }
                         }
 
@@ -1544,7 +1545,16 @@ impl DaemonState {
                         let exit_waiter = tokio::spawn(async move {
                             let wait_result = child.wait().await;
 
-                            // Unregister session immediately after child exits (before sending status)
+                            // The stdout/stderr/PTY relay tasks share the same session socket
+                            // as ExitStatus. Once the child has exited, its stdio pipes should
+                            // reach EOF; wait for the relay tasks to drain those pipes before
+                            // publishing the terminal status frame. This preserves protocol
+                            // ordering for already-produced output.
+                            for relay in output_relay_handles {
+                                let _ = relay.await;
+                            }
+
+                            // Unregister session after child exit and output drain.
                             active_sessions_relay.unregister(child_pid).await;
 
                             match wait_result {

@@ -8,9 +8,9 @@
 //! literal destination IP/port pairs. This keeps the hook deterministic and
 //! avoids DNS or proxy-policy work inside an interposed libc call.
 //!
-//! TODO(macOS): Some Apple networking stacks can use `connectx(2)` instead of
-//! `connect(2)`. The current command-trace shim has no existing `connectx`
-//! hook path, so this milestone redirects `connect()` only.
+//! macOS networking stacks can use either `connect(2)` or `connectx(2)`.
+//! The shim redirects both paths through the same literal socket-address rules
+//! so Rust clients that use Apple's extended connect syscall are captured too.
 
 use once_cell::sync::OnceCell;
 use std::fs::OpenOptions;

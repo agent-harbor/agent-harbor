@@ -7,17 +7,19 @@
 //! slice for mitmproxy: accept a local TCP connection redirected from an HTTPS
 //! origin, terminate TLS with process-provided CA material, route HTTP/1.1 or
 //! HTTP/2 requests by Host/`:authority`, forward to a configured upstream base
-//! URL, and stream the upstream response back to the client. CONNECT proxying,
-//! streaming request bodies, and provider-grade event fusion are intentionally
-//! left for follow-up work.
+//! URL, optionally route known inference endpoints to a deterministic custom
+//! backend, and stream the upstream response back to the client. Unknown and
+//! non-LLM provider traffic is forwarded to the original upstream route.
+//! CONNECT proxying and streaming request bodies are intentionally left for
+//! follow-up work.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Cursor,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -25,7 +27,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use chrono::Utc;
-use futures::{StreamExt, future::poll_fn};
+use futures::{SinkExt, StreamExt, future::poll_fn};
+use http::{HeaderName, HeaderValue};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -40,18 +43,30 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     },
 };
+use tokio_tungstenite::{
+    WebSocketStream, connect_async,
+    tungstenite::{
+        Message as WsMessage, client::IntoClientRequest, handshake::server::create_response,
+        protocol::Role,
+    },
+};
 
-use crate::notification_socket::{ExpectedEventRequest, LlmApiCallData};
+use crate::notification_socket::{ExpectedEventData, ExpectedEventRequest, LlmApiCallData};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const RESPONSE_SUMMARY_BYTES: usize = 500;
+const RESPONSE_SUMMARY_BYTES: usize = 64 * 1024;
 
 /// Route for one intercepted origin host.
 #[derive(Debug, Clone)]
 pub struct MitmRoute {
-    /// Upstream base URL, for example `https://api.anthropic.com`.
+    /// Original upstream base URL, for example `https://api.anthropic.com`.
     pub upstream_base_url: String,
+    /// Optional deterministic backend for known LLM inference endpoints.
+    ///
+    /// When set, only requests positively classified as inference traffic are
+    /// routed here. Unknown and non-LLM requests continue to `upstream_base_url`.
+    pub custom_backend_base_url: Option<String>,
 }
 
 /// Runtime configuration for the raw TLS MITM listener.
@@ -69,8 +84,8 @@ pub struct TlsMitmConfig {
     pub upstream_ca_cert_path: Option<PathBuf>,
     /// Optional in-process metadata sink, used by focused integration tests.
     pub capture_tx: Option<broadcast::Sender<MitmCapture>>,
-    /// Optional Agent Harbor event sink. When set, the MITM emits an
-    /// `ExpectedEventRequest::LlmApiCall` record for each completed request.
+    /// Optional Agent Harbor event sink. When set, the MITM emits semantic
+    /// request-capture events for known inference requests.
     pub event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
     /// Optional plaintext artifact directory. When set, the MITM writes
     /// per-exchange request/response header files and exact body bytes for
@@ -116,6 +131,8 @@ pub struct TlsMitmProxy {
     http_client: reqwest::Client,
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: Arc<Mutex<HashSet<String>>>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
 }
 
@@ -150,12 +167,10 @@ impl TlsMitmProxy {
                     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_der)),
                 )
                 .context("build MITM TLS server config")?;
-        // Prefer the conservative HTTP/1.1 path for agent smoke capture. The
-        // HTTP/2 implementation can parse setup traffic, but real agent clients
-        // aggressively reset/cancel auxiliary streams and currently expose
-        // connection-lifecycle edge cases that are not needed for plaintext MITM
-        // capture because the provider APIs all support HTTP/1.1.
-        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // Advertise both protocols. Some provider clients, especially modern
+        // Node and Rust stacks, request h2 explicitly and will fail the TLS
+        // handshake if the MITM endpoint does not negotiate it.
+        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
         let plaintext_recorder = match config.plaintext_dir {
@@ -179,6 +194,8 @@ impl TlsMitmProxy {
             http_client,
             capture_tx: config.capture_tx,
             event_tx: config.event_tx,
+            expected_tools: Arc::new(Mutex::new(HashMap::new())),
+            completed_tools: Arc::new(Mutex::new(HashSet::new())),
             plaintext_recorder,
         })
     }
@@ -193,11 +210,15 @@ impl TlsMitmProxy {
         loop {
             let (stream, peer_addr) = self.listener.accept().await?;
             let acceptor = self.acceptor.clone();
-            let routes = self.routes.clone();
-            let http_client = self.http_client.clone();
-            let capture_tx = self.capture_tx.clone();
-            let event_tx = self.event_tx.clone();
-            let plaintext_recorder = self.plaintext_recorder.clone();
+            let context = MitmProxyContext {
+                routes: self.routes.clone(),
+                http_client: self.http_client.clone(),
+                capture_tx: self.capture_tx.clone(),
+                event_tx: self.event_tx.clone(),
+                expected_tools: self.expected_tools.clone(),
+                completed_tools: self.completed_tools.clone(),
+                plaintext_recorder: self.plaintext_recorder.clone(),
+            };
 
             tokio::spawn(async move {
                 match acceptor.accept(stream).await {
@@ -207,11 +228,7 @@ impl TlsMitmProxy {
                         if let Err(error) = handle_tls_connection(
                             &mut tls_stream,
                             alpn_protocol.as_deref(),
-                            routes,
-                            http_client,
-                            capture_tx,
-                            event_tx,
-                            plaintext_recorder,
+                            context,
                         )
                         .await
                         {
@@ -259,6 +276,17 @@ pub fn write_ca_to_dir(ca: &GeneratedCa, dir: &Path) -> Result<(PathBuf, PathBuf
     Ok((cert_path, key_path))
 }
 
+#[derive(Clone)]
+struct MitmProxyContext {
+    routes: Arc<HashMap<String, MitmRoute>>,
+    http_client: reqwest::Client,
+    capture_tx: Option<broadcast::Sender<MitmCapture>>,
+    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: Arc<Mutex<HashSet<String>>>,
+    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
+}
+
 /// Issue a server certificate from local CA PEM material.
 pub fn issue_server_certificate(
     ca_cert_pem: &str,
@@ -293,58 +321,45 @@ pub fn issue_server_certificate(
 async fn handle_tls_connection<S>(
     stream: &mut S,
     alpn_protocol: Option<&[u8]>,
-    routes: Arc<HashMap<String, MitmRoute>>,
-    http_client: reqwest::Client,
-    capture_tx: Option<broadcast::Sender<MitmCapture>>,
-    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
-    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
+    context: MitmProxyContext,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if alpn_protocol == Some(b"h2") {
-        return handle_h2_connection(
-            stream,
-            routes,
-            http_client,
-            capture_tx,
-            event_tx,
-            plaintext_recorder,
-        )
-        .await;
+        return handle_h2_connection(stream, context).await;
     }
 
-    handle_http11_connection(
-        stream,
-        routes,
-        http_client,
-        capture_tx,
-        event_tx,
-        plaintext_recorder,
-    )
-    .await
+    handle_http11_connection(stream, context).await
 }
 
-async fn handle_http11_connection<S>(
-    stream: &mut S,
-    routes: Arc<HashMap<String, MitmRoute>>,
-    http_client: reqwest::Client,
-    capture_tx: Option<broadcast::Sender<MitmCapture>>,
-    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
-    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
-) -> Result<()>
+async fn handle_http11_connection<S>(stream: &mut S, context: MitmProxyContext) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let request = read_http11_request(stream).await?;
     let origin_host = normalize_host(&request.host);
-    let route = routes
+    let route = context
+        .routes
         .get(&origin_host)
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
-    let upstream_url = upstream_url(&route.upstream_base_url, &request.target)?;
+    let (upstream_url, inference_endpoint) =
+        upstream_url_for_request(route, &origin_host, &request.method, &request.target)?;
+
+    if is_websocket_upgrade(&request) {
+        return proxy_http11_websocket(
+            stream,
+            request,
+            origin_host,
+            upstream_url,
+            inference_endpoint,
+            context,
+        )
+        .await;
+    }
 
     let mut builder = upstream_request_builder(
-        &http_client,
+        &context.http_client,
         &request.method,
         upstream_url.clone(),
         request.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
@@ -352,7 +367,7 @@ where
     if !request.body.is_empty() {
         builder = builder.body(request.body.clone());
     }
-    let plaintext_exchange = match &plaintext_recorder {
+    let plaintext_exchange = match &context.plaintext_recorder {
         Some(recorder) => Some(
             recorder
                 .start(
@@ -399,28 +414,24 @@ where
         request_body_bytes: request.body.len(),
         response_body_bytes,
     };
-    if let Some(tx) = capture_tx {
+    if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
     }
-    if let Some(tx) = event_tx {
-        let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
+    if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
+        emit_mitm_events(
+            tx,
+            &context.expected_tools,
+            &context.completed_tools,
             &capture,
             &request.body,
             &response_summary,
-        )));
+        );
     }
 
     Ok(())
 }
 
-async fn handle_h2_connection<S>(
-    stream: &mut S,
-    routes: Arc<HashMap<String, MitmRoute>>,
-    http_client: reqwest::Client,
-    capture_tx: Option<broadcast::Sender<MitmCapture>>,
-    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
-    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
-) -> Result<()>
+async fn handle_h2_connection<S>(stream: &mut S, context: MitmProxyContext) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -434,24 +445,10 @@ where
                 break;
             }
         };
-        let routes = routes.clone();
-        let http_client = http_client.clone();
-        let capture_tx = capture_tx.clone();
-        let event_tx = event_tx.clone();
-        let plaintext_recorder = plaintext_recorder.clone();
+        let context = context.clone();
 
         tokio::spawn(async move {
-            if let Err(error) = handle_h2_request(
-                request,
-                respond,
-                routes,
-                http_client,
-                capture_tx,
-                event_tx,
-                plaintext_recorder,
-            )
-            .await
-            {
+            if let Err(error) = handle_h2_request(request, respond, context).await {
                 tracing::warn!(%error, "raw TLS MITM HTTP/2 stream failed");
             }
         });
@@ -463,11 +460,7 @@ where
 async fn handle_h2_request(
     request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
-    routes: Arc<HashMap<String, MitmRoute>>,
-    http_client: reqwest::Client,
-    capture_tx: Option<broadcast::Sender<MitmCapture>>,
-    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
-    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
+    context: MitmProxyContext,
 ) -> Result<()> {
     let (parts, mut body_stream) = request.into_parts();
     let method = parts.method.to_string();
@@ -486,10 +479,12 @@ async fn handle_h2_request(
             value.to_str().ok().map(|value| (name.as_str().to_string(), value.to_string()))
         })
         .collect::<Vec<_>>();
-    let route = routes
+    let route = context
+        .routes
         .get(&origin_host)
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
-    let upstream_url = upstream_url(&route.upstream_base_url, target)?;
+    let (upstream_url, inference_endpoint) =
+        upstream_url_for_request(route, &origin_host, &method, target)?;
 
     let mut request_body = Vec::new();
     while let Some(chunk) = body_stream.data().await {
@@ -501,7 +496,7 @@ async fn handle_h2_request(
     }
 
     let mut builder = upstream_request_builder(
-        &http_client,
+        &context.http_client,
         &method,
         upstream_url.clone(),
         request_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
@@ -509,7 +504,7 @@ async fn handle_h2_request(
     if !request_body.is_empty() {
         builder = builder.body(request_body.clone());
     }
-    let plaintext_exchange = match &plaintext_recorder {
+    let plaintext_exchange = match &context.plaintext_recorder {
         Some(recorder) => Some(
             recorder
                 .start(
@@ -563,15 +558,18 @@ async fn handle_h2_request(
         request_body_bytes: request_body.len(),
         response_body_bytes,
     };
-    if let Some(tx) = capture_tx {
+    if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
     }
-    if let Some(tx) = event_tx {
-        let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
+    if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
+        emit_mitm_events(
+            tx,
+            &context.expected_tools,
+            &context.completed_tools,
             &capture,
             &request_body,
             &response_summary,
-        )));
+        );
     }
 
     Ok(())
@@ -584,6 +582,376 @@ struct RawHttpRequest {
     host: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+async fn proxy_http11_websocket<S>(
+    stream: &mut S,
+    request: RawHttpRequest,
+    origin_host: String,
+    upstream_url: reqwest::Url,
+    inference_endpoint: bool,
+    context: MitmProxyContext,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let path = request.target.clone();
+    let ws_url = websocket_url_for_upstream(upstream_url.clone())?;
+    let client_request = upstream_websocket_request(&ws_url, &request.headers)?;
+    let (mut upstream_ws, _upstream_response) =
+        connect_async(client_request).await.context("connect upstream websocket")?;
+
+    let response = create_response(&websocket_server_request(&request)?)
+        .context("create websocket accept response")?;
+    write_http_response_head(stream, &response).await?;
+
+    let plaintext_exchange = match &context.plaintext_recorder {
+        Some(recorder) => Some(
+            recorder
+                .start(
+                    "HTTP/1.1",
+                    &request.method,
+                    &request.target,
+                    Some(&request.host),
+                    request.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+                    &[],
+                )
+                .await
+                .context("write plaintext WebSocket request artifact")?,
+        ),
+        None => None,
+    };
+    if let Some(exchange) = &plaintext_exchange {
+        let mut file = exchange
+            .begin_response(
+                "HTTP/1.1",
+                reqwest::StatusCode::SWITCHING_PROTOCOLS,
+                response.headers(),
+            )
+            .await
+            .context("write plaintext WebSocket response artifact")?;
+        file.write_all(b"websocket upgrade\n").await?;
+        file.flush().await?;
+    }
+
+    let mut downstream_ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+    let mut request_summary = Vec::new();
+    let mut latest_request_payload = Vec::new();
+    let mut response_summary = Vec::new();
+    let mut request_body_bytes = 0_usize;
+    let mut response_body_bytes = 0_usize;
+
+    loop {
+        tokio::select! {
+            downstream = downstream_ws.next() => {
+                let Some(message) = downstream else {
+                    let _ = upstream_ws.close(None).await;
+                    break;
+                };
+                let message = message.context("read downstream websocket frame")?;
+                track_websocket_payload(
+                    &message,
+                    &mut request_body_bytes,
+                    &mut request_summary,
+                );
+                if websocket_response_create(&message) {
+                    latest_request_payload = websocket_payload_bytes(&message);
+                }
+                if inference_endpoint {
+                    emit_websocket_tool_results(
+                        context.event_tx.as_ref(),
+                        &context.expected_tools,
+                        &message,
+                        &path,
+                    );
+                }
+                let is_close = message.is_close();
+                upstream_ws
+                    .send(message)
+                    .await
+                    .context("forward websocket frame to upstream")?;
+                if is_close {
+                    break;
+                }
+            }
+            upstream = upstream_ws.next() => {
+                let Some(message) = upstream else {
+                    let _ = downstream_ws.close(None).await;
+                    break;
+                };
+                let message = message.context("read upstream websocket frame")?;
+                track_websocket_payload(
+                    &message,
+                    &mut response_body_bytes,
+                    &mut response_summary,
+                );
+                if inference_endpoint {
+                    emit_websocket_response_events(
+                        context.event_tx.as_ref(),
+                        &context.expected_tools,
+                        &message,
+                        &origin_host,
+                        &path,
+                    );
+                    if websocket_response_completed(&message) {
+                        let completed_payload = websocket_payload_bytes(&message);
+                        emit_websocket_llm_api_call(
+                            context.event_tx.as_ref(),
+                            &origin_host,
+                            &ws_url,
+                            &path,
+                            request_body_bytes,
+                            response_body_bytes,
+                            if latest_request_payload.is_empty() {
+                                &request_summary
+                            } else {
+                                &latest_request_payload
+                            },
+                            &completed_payload,
+                        );
+                    }
+                }
+                let is_close = message.is_close();
+                downstream_ws
+                    .send(message)
+                    .await
+                    .context("forward websocket frame to downstream")?;
+                if is_close {
+                    break;
+                }
+            }
+        }
+    }
+
+    let capture = MitmCapture {
+        origin_host,
+        upstream_url: ws_url,
+        method: request.method,
+        path,
+        status: reqwest::StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+        request_body_bytes,
+        response_body_bytes,
+    };
+    if let Some(tx) = &context.capture_tx {
+        let _ = tx.send(capture.clone());
+    }
+    Ok(())
+}
+
+fn is_websocket_upgrade(request: &RawHttpRequest) -> bool {
+    request.method.eq_ignore_ascii_case("GET")
+        && header_contains_token(&request.headers, "connection", "upgrade")
+        && header_value(&request.headers, "upgrade")
+            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+fn websocket_url_for_upstream(mut upstream_url: reqwest::Url) -> Result<String> {
+    let scheme = match upstream_url.scheme() {
+        "http" => "ws",
+        "https" => "wss",
+        other => bail!("unsupported websocket upstream URL scheme {other}"),
+    };
+    upstream_url
+        .set_scheme(scheme)
+        .map_err(|_| anyhow!("failed to rewrite upstream URL scheme to websocket"))?;
+    Ok(upstream_url.to_string())
+}
+
+fn websocket_server_request(request: &RawHttpRequest) -> Result<http::Request<()>> {
+    let mut builder = http::Request::builder().method(request.method.as_str()).uri(&request.target);
+    for (name, value) in &request.headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .with_context(|| format!("invalid websocket request header name {name:?}"))?;
+        let value = HeaderValue::from_str(value)
+            .with_context(|| format!("invalid websocket request header value for {name}"))?;
+        builder = builder.header(name, value);
+    }
+    builder.body(()).context("build websocket server request")
+}
+
+fn upstream_websocket_request(
+    ws_url: &str,
+    headers: &[(String, String)],
+) -> Result<http::Request<()>> {
+    let mut request = ws_url
+        .into_client_request()
+        .with_context(|| format!("build upstream websocket request for {ws_url}"))?;
+    for (name, value) in headers {
+        if !should_forward_websocket_request_header(name) {
+            continue;
+        }
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .with_context(|| format!("invalid websocket upstream header name {name:?}"))?;
+        let value = HeaderValue::from_str(value)
+            .with_context(|| format!("invalid websocket upstream header value for {name}"))?;
+        request.headers_mut().insert(name, value);
+    }
+    Ok(request)
+}
+
+fn should_forward_websocket_request_header(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "host"
+            | "upgrade"
+            | "sec-websocket-accept"
+            | "sec-websocket-extensions"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+    )
+}
+
+async fn write_http_response_head<W>(writer: &mut W, response: &http::Response<()>) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let reason = response.status().canonical_reason().unwrap_or("");
+    writer
+        .write_all(format!("HTTP/1.1 {} {reason}\r\n", response.status().as_u16()).as_bytes())
+        .await?;
+    for (name, value) in response.headers() {
+        writer.write_all(name.as_str().as_bytes()).await?;
+        writer.write_all(b": ").await?;
+        writer.write_all(value.as_bytes()).await?;
+        writer.write_all(b"\r\n").await?;
+    }
+    writer.write_all(b"\r\n").await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn header_contains_token(headers: &[(String, String)], name: &str, token: &str) -> bool {
+    header_value(headers, name).is_some_and(|value| {
+        value.split(',').any(|candidate| candidate.trim().eq_ignore_ascii_case(token))
+    })
+}
+
+fn track_websocket_payload(message: &WsMessage, total_bytes: &mut usize, summary: &mut Vec<u8>) {
+    match message {
+        WsMessage::Text(text) => {
+            *total_bytes += text.len();
+            append_response_summary(summary, text.as_bytes());
+        }
+        WsMessage::Binary(bytes) => {
+            *total_bytes += bytes.len();
+            append_response_summary(summary, bytes);
+        }
+        _ => {}
+    }
+}
+
+fn websocket_payload_json(message: &WsMessage) -> Option<serde_json::Value> {
+    match message {
+        WsMessage::Text(text) => serde_json::from_str(text).ok(),
+        WsMessage::Binary(bytes) => serde_json::from_slice(bytes).ok(),
+        _ => None,
+    }
+}
+
+fn websocket_payload_bytes(message: &WsMessage) -> Vec<u8> {
+    match message {
+        WsMessage::Text(text) => text.as_bytes().to_vec(),
+        WsMessage::Binary(bytes) => bytes.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+fn websocket_response_create(message: &WsMessage) -> bool {
+    websocket_payload_json(message)
+        .as_ref()
+        .and_then(|payload| payload.get("type"))
+        .and_then(|value| value.as_str())
+        .is_some_and(|event_type| event_type == "response.create")
+}
+
+fn emit_websocket_tool_results(
+    tx: Option<&broadcast::Sender<ExpectedEventRequest>>,
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    message: &WsMessage,
+    path: &str,
+) {
+    let Some(tx) = tx else {
+        return;
+    };
+    let Some(payload) = websocket_payload_json(message) else {
+        return;
+    };
+    let request = payload.get("response").unwrap_or(&payload);
+    for tool_use_id in tool_result_ids_from_request(request, path) {
+        let event = expected_tools.lock().ok().and_then(|tools| tools.get(&tool_use_id).cloned());
+        if let Some(event) = event {
+            let _ = tx.send(ExpectedEventRequest::ToolResult(event));
+        }
+    }
+}
+
+fn emit_websocket_response_events(
+    tx: Option<&broadcast::Sender<ExpectedEventRequest>>,
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    message: &WsMessage,
+    session_id: &str,
+    path: &str,
+) {
+    let Some(tx) = tx else {
+        return;
+    };
+    let Some(payload) = websocket_payload_json(message) else {
+        return;
+    };
+    for event in expected_events_from_json(&payload, session_id, path, 0) {
+        if let Ok(tool_use_id) = event.tool_use_id_str() {
+            if let Ok(mut tools) = expected_tools.lock() {
+                tools.insert(tool_use_id.to_string(), event.clone());
+            }
+        }
+        let _ = tx.send(ExpectedEventRequest::Event(event));
+    }
+}
+
+fn websocket_response_completed(message: &WsMessage) -> bool {
+    websocket_payload_json(message)
+        .as_ref()
+        .and_then(|payload| payload.get("type"))
+        .and_then(|value| value.as_str())
+        .is_some_and(|event_type| matches!(event_type, "response.completed" | "response.done"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_websocket_llm_api_call(
+    tx: Option<&broadcast::Sender<ExpectedEventRequest>>,
+    origin_host: &str,
+    upstream_url: &str,
+    path: &str,
+    request_body_bytes: usize,
+    response_body_bytes: usize,
+    request_summary: &[u8],
+    response_summary: &[u8],
+) {
+    let Some(tx) = tx else {
+        return;
+    };
+    let capture = MitmCapture {
+        origin_host: origin_host.to_string(),
+        upstream_url: upstream_url.to_string(),
+        method: "GET".to_string(),
+        path: path.to_string(),
+        status: reqwest::StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+        request_body_bytes,
+        response_body_bytes,
+    };
+    let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
+        &capture,
+        request_summary,
+        response_summary,
+    )));
 }
 
 async fn read_http11_request<R>(reader: &mut R) -> Result<RawHttpRequest>
@@ -729,7 +1097,10 @@ where
             return Ok(pos);
         }
         if buffer.len() > MAX_BODY_BYTES {
-            bail!("chunked HTTP request metadata exceeds {} bytes", MAX_BODY_BYTES);
+            bail!(
+                "chunked HTTP request metadata exceeds {} bytes",
+                MAX_BODY_BYTES
+            );
         }
         let mut chunk = [0_u8; 4096];
         let read = reader.read(&mut chunk).await?;
@@ -766,6 +1137,78 @@ fn upstream_url(base_url: &str, target: &str) -> Result<reqwest::Url> {
         .with_context(|| format!("invalid upstream base URL {}", base_url))?;
     base.join(target)
         .with_context(|| format!("join upstream base {} and target {}", base_url, target))
+}
+
+fn upstream_url_for_request(
+    route: &MitmRoute,
+    origin_host: &str,
+    method: &str,
+    target: &str,
+) -> Result<(reqwest::Url, bool)> {
+    let inference_endpoint = is_known_llm_inference_endpoint(origin_host, method, target);
+    let custom_backend_selected = inference_endpoint && route.custom_backend_base_url.is_some();
+    let base_url = if inference_endpoint {
+        route.custom_backend_base_url.as_deref().unwrap_or(&route.upstream_base_url)
+    } else {
+        &route.upstream_base_url
+    };
+    let target = if custom_backend_selected {
+        origin_form_target(target)
+    } else {
+        target.to_string()
+    };
+    Ok((upstream_url(base_url, &target)?, inference_endpoint))
+}
+
+fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str) -> bool {
+    let path = reqwest::Url::parse(target)
+        .ok()
+        .map(|url| url.path().to_string())
+        .unwrap_or_else(|| target.split('?').next().unwrap_or(target).to_string());
+    let host = normalize_host(origin_host);
+
+    if method.eq_ignore_ascii_case("GET") {
+        return matches!(path.as_str(), "/v1/responses")
+            || path.starts_with("/v1/responses/") && path.ends_with("/events");
+    }
+
+    if !method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+
+    if path == "/v1/messages" {
+        return true;
+    }
+    if matches!(
+        path.as_str(),
+        "/v1/responses" | "/v1/chat/completions" | "/v1/completions" | "/chat/completions"
+    ) {
+        return true;
+    }
+    if host == "chatgpt.com" && path.contains("/backend-api/codex/responses") {
+        return true;
+    }
+    if path.contains(":generateContent") || path.contains(":streamGenerateContent") {
+        return true;
+    }
+    if host.contains("cursor") {
+        return path.contains("StreamChat")
+            || path.contains("BidiAppend")
+            || path.contains("RunSSE");
+    }
+    false
+}
+
+fn origin_form_target(target: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(target) else {
+        return target.to_string();
+    };
+    let mut path = url.path().to_string();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    path
 }
 
 fn upstream_request_builder<'a>(
@@ -1114,41 +1557,673 @@ fn llm_api_call_data(
         .as_ref()
         .and_then(|value| value.get("model"))
         .and_then(|value| value.as_str())
-        .unwrap_or("");
+        .or_else(|| {
+            request_json
+                .as_ref()
+                .and_then(|value| value.get("response"))
+                .and_then(|value| value.get("model"))
+                .and_then(|value| value.as_str())
+        })
+        .map(ToOwned::to_owned)
+        .or_else(|| model_from_request_path(&capture.path))
+        .unwrap_or_default();
     let message_count = request_json
         .as_ref()
         .and_then(|value| value.get("messages"))
         .and_then(|value| value.as_array())
         .map(|messages| messages.len() as u32)
+        .or_else(|| {
+            request_json
+                .as_ref()
+                .and_then(|value| value.get("contents"))
+                .and_then(|value| value.as_array())
+                .map(|contents| contents.len() as u32)
+        })
+        .or_else(|| {
+            request_json
+                .as_ref()
+                .and_then(|value| value.get("input"))
+                .and_then(|value| value.as_array())
+                .map(|input| input.len() as u32)
+        })
+        .or_else(|| {
+            request_json
+                .as_ref()
+                .and_then(|value| value.get("response"))
+                .and_then(|value| value.get("input"))
+                .and_then(|value| value.as_array())
+                .map(|input| input.len() as u32)
+        })
+        .or_else(|| cursor_message_count_from_request(capture, request_body))
         .unwrap_or(0);
     let response_summary =
         String::from_utf8_lossy(response_body).chars().take(500).collect::<String>();
     let response_json = parsed_response_json(response_body);
     let usage = response_json.as_ref().and_then(response_usage_object);
-    let input_tokens = usage.and_then(|usage| {
+    let mut input_tokens = usage.and_then(|usage| {
         usage_count(
             usage,
             &["input_tokens", "prompt_tokens", "promptTokenCount"],
         )
     });
-    let output_tokens = usage.and_then(|usage| {
+    let mut output_tokens = usage.and_then(|usage| {
         usage_count(
             usage,
             &["output_tokens", "completion_tokens", "candidatesTokenCount"],
         )
     });
+    if input_tokens.is_none() && output_tokens.is_none() {
+        if let Some((estimated_input, estimated_output)) =
+            cursor_estimated_token_counts(capture, request_body, response_body)
+        {
+            input_tokens = (estimated_input > 0).then_some(estimated_input);
+            output_tokens = (estimated_output > 0).then_some(estimated_output);
+        }
+    }
+
+    let has_tool_calls = response_json
+        .as_ref()
+        .is_some_and(|response| response_has_tool_calls(response, &capture.path))
+        || stream_response_has_tool_calls(response_body, &capture.path);
 
     LlmApiCallData {
         session_id: capture.origin_host.as_bytes().to_vec(),
         model: model.as_bytes().to_vec(),
         message_count,
-        has_tool_calls: false,
+        has_tool_calls,
         input_tokens: input_tokens.unwrap_or(0),
         output_tokens: output_tokens.unwrap_or(0),
         raw_usage_json: usage.and_then(|usage| serde_json::to_vec(usage).ok()).unwrap_or_default(),
         response_summary: response_summary.into_bytes(),
         received_at_ns: Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
     }
+}
+
+fn model_from_request_path(path: &str) -> Option<String> {
+    let path = path.split('?').next().unwrap_or(path);
+    let (_, model_method) = path.split_once("/models/")?;
+    let model = model_method.split(':').next().unwrap_or(model_method);
+    (!model.is_empty()).then(|| model.to_string())
+}
+
+fn emit_mitm_events(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: &Arc<Mutex<HashSet<String>>>,
+    capture: &MitmCapture,
+    request_body: &[u8],
+    response_body: &[u8],
+) {
+    let session_id = capture.origin_host.as_str();
+    let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
+
+    emit_cursor_tool_results(
+        tx,
+        expected_tools,
+        completed_tools,
+        &capture.path,
+        request_body,
+    );
+
+    if let Some(request_json) = request_json.as_ref() {
+        for tool_use_id in tool_result_ids_from_request(request_json, &capture.path) {
+            let event =
+                expected_tools.lock().ok().and_then(|tools| tools.get(&tool_use_id).cloned());
+            if let Some(event) = event {
+                let _ = tx.send(ExpectedEventRequest::ToolResult(event));
+            }
+        }
+    }
+
+    let cursor_request_id = crate::cursor_proto::parse_bidi_request_id_body(request_body)
+        .unwrap_or_else(|| session_id.to_string());
+    for (exec_id, event) in
+        cursor_expected_events_from_response(response_body, session_id, &capture.path)
+    {
+        let cursor_key = cursor_exec_tool_key(&cursor_request_id, exec_id);
+        if let Ok(tool_use_id) = event.tool_use_id_str() {
+            if let Ok(mut tools) = expected_tools.lock() {
+                tools.insert(tool_use_id.to_string(), event.clone());
+                tools.insert(cursor_key.clone(), event.clone());
+            }
+        }
+        let _ = tx.send(ExpectedEventRequest::Event(event));
+        if completed_tools.lock().ok().is_some_and(|mut tools| tools.remove(&cursor_key)) {
+            if let Ok(tools) = expected_tools.lock() {
+                if let Some(event) = tools.get(&cursor_key).cloned() {
+                    let _ = tx.send(ExpectedEventRequest::ToolResult(event));
+                }
+            }
+        }
+    }
+
+    for event in expected_events_from_response(response_body, session_id, &capture.path) {
+        if let Ok(tool_use_id) = event.tool_use_id_str() {
+            if let Ok(mut tools) = expected_tools.lock() {
+                tools.insert(tool_use_id.to_string(), event.clone());
+            }
+        }
+        let _ = tx.send(ExpectedEventRequest::Event(event));
+    }
+
+    if should_emit_llm_api_call(capture, request_body) {
+        let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
+            capture,
+            request_body,
+            response_body,
+        )));
+    }
+}
+
+fn cursor_exec_tool_key(request_id: &str, exec_id: u32) -> String {
+    format!("cursor-exec:{request_id}:{exec_id}")
+}
+
+fn should_emit_llm_api_call(capture: &MitmCapture, request_body: &[u8]) -> bool {
+    let path = capture.path.split('?').next().unwrap_or(&capture.path);
+    if !normalize_host(&capture.origin_host).contains("cursor") {
+        return true;
+    }
+
+    if path.contains("BidiAppend") {
+        return matches!(
+            crate::cursor_proto::parse_bidi_append_request_body(request_body),
+            Ok(crate::cursor_proto::ParsedBidiAppend {
+                message: crate::cursor_proto::CursorClientMessage::RunRequest { prompt: Some(prompt) },
+                ..
+            }) if !prompt.trim().is_empty()
+        );
+    }
+
+    path.contains("RunSSE")
+        || path.ends_with("/agent.v1.AgentService/Run")
+        || path.contains("StreamChat")
+}
+
+fn cursor_message_count_from_request(capture: &MitmCapture, request_body: &[u8]) -> Option<u32> {
+    let path = capture.path.split('?').next().unwrap_or(&capture.path);
+    if !normalize_host(&capture.origin_host).contains("cursor") {
+        return None;
+    }
+
+    if path.contains("BidiAppend") {
+        return match crate::cursor_proto::parse_bidi_append_request_body(request_body).ok()?.message
+        {
+            crate::cursor_proto::CursorClientMessage::RunRequest {
+                prompt: Some(prompt),
+            } if !prompt.trim().is_empty() => Some(1),
+            _ => None,
+        };
+    }
+
+    if path.contains("RunSSE") || path.ends_with("/agent.v1.AgentService/Run") {
+        return Some(1);
+    }
+
+    None
+}
+
+fn cursor_estimated_token_counts(
+    capture: &MitmCapture,
+    request_body: &[u8],
+    response_body: &[u8],
+) -> Option<(u64, u64)> {
+    let path = capture.path.split('?').next().unwrap_or(&capture.path);
+    if !normalize_host(&capture.origin_host).contains("cursor") {
+        return None;
+    }
+
+    let input_bytes = if path.contains("BidiAppend") {
+        match crate::cursor_proto::parse_bidi_append_request_body(request_body).ok()?.message {
+            crate::cursor_proto::CursorClientMessage::RunRequest {
+                prompt: Some(prompt),
+            } => prompt.len() as u64,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let output_bytes = if path.contains("RunSSE") || path.ends_with("/agent.v1.AgentService/Run") {
+        response_body.len() as u64
+    } else {
+        0
+    };
+    let input_tokens = estimate_tokens_from_bytes(input_bytes);
+    let output_tokens = estimate_tokens_from_bytes(output_bytes);
+    (input_tokens > 0 || output_tokens > 0).then_some((input_tokens, output_tokens))
+}
+
+fn estimate_tokens_from_bytes(bytes: u64) -> u64 {
+    if bytes == 0 {
+        0
+    } else {
+        bytes.div_ceil(4).max(1)
+    }
+}
+
+fn emit_cursor_tool_results(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: &Arc<Mutex<HashSet<String>>>,
+    path: &str,
+    request_body: &[u8],
+) {
+    if !path.contains("BidiAppend") {
+        return;
+    }
+    let Ok(parsed) = crate::cursor_proto::parse_bidi_append_request_body(request_body) else {
+        return;
+    };
+    let crate::cursor_proto::CursorClientMessage::WriteResult(result) = parsed.message else {
+        return;
+    };
+    if !result.status.is_success() {
+        return;
+    }
+    let cursor_key = cursor_exec_tool_key(&parsed.request_id, result.exec_id);
+    let event = expected_tools.lock().ok().and_then(|tools| tools.get(&cursor_key).cloned());
+    if let Some(event) = event {
+        let _ = tx.send(ExpectedEventRequest::ToolResult(event));
+    } else if let Ok(mut tools) = completed_tools.lock() {
+        tools.insert(cursor_key);
+    }
+}
+
+fn cursor_expected_events_from_response(
+    response_body: &[u8],
+    session_id: &str,
+    path: &str,
+) -> Vec<(u32, ExpectedEventData)> {
+    if !path.contains("RunSSE") && !path.ends_with("/agent.v1.AgentService/Run") {
+        return Vec::new();
+    }
+
+    crate::cursor_proto::parse_agent_write_commands_from_connect_body(response_body)
+        .into_iter()
+        .enumerate()
+        .map(|(index, command)| {
+            let event = ah_core::expected_events::ExpectedEvent::new(
+                command.tool_call_id.clone(),
+                index,
+                command.tool_name.clone(),
+                command.expected_args.clone(),
+                ah_core::expected_events::ApiFormat::Cursor,
+            );
+            (
+                command.exec_id,
+                ExpectedEventData::from_expected_event(&event, session_id),
+            )
+        })
+        .collect()
+}
+
+fn expected_events_from_response(
+    response_body: &[u8],
+    session_id: &str,
+    path: &str,
+) -> Vec<ExpectedEventData> {
+    if let Ok(response_json) = serde_json::from_slice::<serde_json::Value>(response_body) {
+        return expected_events_from_json(&response_json, session_id, path, 0);
+    }
+
+    let Some(text) = std::str::from_utf8(response_body).ok() else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    for line in text.lines() {
+        let Some(data) = line.trim_start().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(event_json) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        let starting_index = events.len();
+        events.extend(expected_events_from_json(
+            &event_json,
+            session_id,
+            path,
+            starting_index,
+        ));
+    }
+    events
+}
+
+fn expected_events_from_json(
+    payload: &serde_json::Value,
+    session_id: &str,
+    path: &str,
+    starting_index: usize,
+) -> Vec<ExpectedEventData> {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let mut events = Vec::new();
+
+    if let Some(content) = payload.get("content").and_then(|content| content.as_array()) {
+        for block in content {
+            if block.get("type").and_then(|value| value.as_str()) != Some("tool_use") {
+                continue;
+            }
+            let id = block
+                .get("id")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let name = block
+                .get("name")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let args = block.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+            let event = ExpectedEvent::new(
+                id,
+                starting_index + events.len(),
+                name,
+                args,
+                ApiFormat::Anthropic,
+            );
+            events.push(ExpectedEventData::from_expected_event(&event, session_id));
+        }
+    }
+
+    if payload.get("type").and_then(|value| value.as_str()) == Some("content_block_start") {
+        if let Some(block) = payload.get("content_block") {
+            if block.get("type").and_then(|value| value.as_str()) == Some("tool_use") {
+                let id = block
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let name = block
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let args = block.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+                let event = ExpectedEvent::new(
+                    id,
+                    starting_index + events.len(),
+                    name,
+                    args,
+                    ApiFormat::Anthropic,
+                );
+                events.push(ExpectedEventData::from_expected_event(&event, session_id));
+            }
+        }
+    }
+
+    if let Some(choices) = payload.get("choices").and_then(|choices| choices.as_array()) {
+        for choice in choices {
+            let Some(message) = choice.get("message").or_else(|| choice.get("delta")) else {
+                continue;
+            };
+            let Some(tool_calls) = message.get("tool_calls").and_then(|calls| calls.as_array())
+            else {
+                continue;
+            };
+            for tool_call in tool_calls {
+                let id = tool_call
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let function = tool_call.get("function");
+                let name = function
+                    .and_then(|value| value.get("name"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let args = function
+                    .and_then(|value| value.get("arguments"))
+                    .and_then(|value| value.as_str())
+                    .and_then(|arguments| serde_json::from_str(arguments).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let event = ExpectedEvent::new(
+                    id,
+                    starting_index + events.len(),
+                    name,
+                    args,
+                    ApiFormat::OpenAi,
+                );
+                events.push(ExpectedEventData::from_expected_event(&event, session_id));
+            }
+        }
+    }
+
+    if let Some(output) = payload.get("output").and_then(|output| output.as_array()) {
+        for item in output {
+            let item_type = item.get("type").and_then(|value| value.as_str());
+            if matches!(item_type, Some("function_call" | "custom_tool_call")) {
+                let id = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let name = item
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let args = item
+                    .get("arguments")
+                    .or_else(|| item.get("input"))
+                    .and_then(|value| value.as_str())
+                    .and_then(|arguments| serde_json::from_str(arguments).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let event = ExpectedEvent::new(
+                    id,
+                    starting_index + events.len(),
+                    name,
+                    args,
+                    ApiFormat::OpenAi,
+                );
+                events.push(ExpectedEventData::from_expected_event(&event, session_id));
+            }
+
+            if item_type == Some("message") {
+                if let Some(content) = item.get("content").and_then(|content| content.as_array()) {
+                    for block in content {
+                        if block.get("type").and_then(|value| value.as_str()) != Some("tool_use") {
+                            continue;
+                        }
+                        let id = block
+                            .get("id")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let name = block
+                            .get("name")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let args =
+                            block.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        let event = ExpectedEvent::new(
+                            id,
+                            starting_index + events.len(),
+                            name,
+                            args,
+                            ApiFormat::OpenAi,
+                        );
+                        events.push(ExpectedEventData::from_expected_event(&event, session_id));
+                    }
+                }
+            }
+        }
+    }
+
+    if payload.get("type").and_then(|value| value.as_str()) == Some("response.output_item.done") {
+        if let Some(item) = payload.get("item") {
+            let item_type = item.get("type").and_then(|value| value.as_str());
+            if matches!(item_type, Some("function_call" | "custom_tool_call")) {
+                let id = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let name = item
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let args = item
+                    .get("arguments")
+                    .or_else(|| item.get("input"))
+                    .and_then(|value| value.as_str())
+                    .and_then(|arguments| serde_json::from_str(arguments).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let event = ExpectedEvent::new(
+                    id,
+                    starting_index + events.len(),
+                    name,
+                    args,
+                    ApiFormat::OpenAi,
+                );
+                events.push(ExpectedEventData::from_expected_event(&event, session_id));
+            }
+        }
+    }
+
+    if path.contains(":generateContent") || path.contains(":streamGenerateContent") {
+        if let Some(candidates) = payload.get("candidates").and_then(|value| value.as_array()) {
+            for candidate in candidates {
+                let Some(parts) = candidate
+                    .get("content")
+                    .and_then(|content| content.get("parts"))
+                    .and_then(|parts| parts.as_array())
+                else {
+                    continue;
+                };
+                for part in parts {
+                    let Some(function_call) = part.get("functionCall") else {
+                        continue;
+                    };
+                    let name = function_call
+                        .get("name")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let id = function_call
+                        .get("id")
+                        .and_then(|value| value.as_str())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            format!("gemini-call-{}", starting_index + events.len())
+                        });
+                    let args =
+                        function_call.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+                    let event = ExpectedEvent::new(
+                        id,
+                        starting_index + events.len(),
+                        name,
+                        args,
+                        ApiFormat::Gemini,
+                    );
+                    events.push(ExpectedEventData::from_expected_event(&event, session_id));
+                }
+            }
+        }
+    }
+
+    events
+}
+
+fn tool_result_ids_from_request(request: &serde_json::Value, path: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+
+    if let Some(messages) = request.get("messages").and_then(|messages| messages.as_array()) {
+        for message in messages {
+            if let Some(content) = message.get("content").and_then(|content| content.as_array()) {
+                for block in content {
+                    if block.get("type").and_then(|value| value.as_str()) != Some("tool_result") {
+                        continue;
+                    }
+                    let Some(tool_use_id) =
+                        block.get("tool_use_id").and_then(|value| value.as_str())
+                    else {
+                        continue;
+                    };
+                    ids.push(tool_use_id.to_string());
+                }
+            }
+
+            if message.get("role").and_then(|value| value.as_str()) == Some("tool") {
+                let Some(tool_call_id) =
+                    message.get("tool_call_id").and_then(|value| value.as_str())
+                else {
+                    continue;
+                };
+                ids.push(tool_call_id.to_string());
+            }
+        }
+    }
+
+    if path.contains("/responses") {
+        if let Some(input) = request.get("input").and_then(|input| input.as_array()) {
+            for item in input {
+                let item_type = item.get("type").and_then(|value| value.as_str());
+                if !matches!(
+                    item_type,
+                    Some("function_call_output" | "custom_tool_call_output")
+                ) {
+                    continue;
+                }
+                let Some(call_id) =
+                    item.get("call_id").or_else(|| item.get("id")).and_then(|value| value.as_str())
+                else {
+                    continue;
+                };
+                ids.push(call_id.to_string());
+            }
+        }
+    }
+
+    if path.contains(":generateContent") || path.contains(":streamGenerateContent") {
+        if let Some(contents) = request.get("contents").and_then(|value| value.as_array()) {
+            for content in contents {
+                let Some(parts) = content.get("parts").and_then(|value| value.as_array()) else {
+                    continue;
+                };
+                for part in parts {
+                    let Some(function_response) = part.get("functionResponse") else {
+                        continue;
+                    };
+                    if let Some(id) = function_response.get("id").and_then(|value| value.as_str()) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    ids
+}
+
+fn response_has_tool_calls(response: &serde_json::Value, path: &str) -> bool {
+    !expected_events_from_json(response, "session", path, 0).is_empty()
+}
+
+fn stream_response_has_tool_calls(response_body: &[u8], path: &str) -> bool {
+    let Some(text) = std::str::from_utf8(response_body).ok() else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some(data) = line.trim_start().strip_prefix("data:") else {
+            return false;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return false;
+        }
+        serde_json::from_str::<serde_json::Value>(data)
+            .ok()
+            .is_some_and(|event| response_has_tool_calls(&event, path))
+    })
 }
 
 fn parsed_response_json(response_body: &[u8]) -> Option<serde_json::Value> {
@@ -1162,6 +2237,7 @@ fn response_usage_object(response: &serde_json::Value) -> Option<&serde_json::Va
         .get("usage")
         .or_else(|| response.get("usageMetadata"))
         .or_else(|| response.get("message").and_then(|message| message.get("usage")))
+        .or_else(|| response.get("response").and_then(|response| response.get("usage")))
 }
 
 fn usage_count(usage: &serde_json::Value, keys: &[&str]) -> Option<u64> {
@@ -1196,7 +2272,8 @@ fn merge_stream_usage_object(
     let usage = event
         .get("usage")
         .or_else(|| event.get("usageMetadata"))
-        .or_else(|| event.get("message").and_then(|message| message.get("usage")));
+        .or_else(|| event.get("message").and_then(|message| message.get("usage")))
+        .or_else(|| event.get("response").and_then(|response| response.get("usage")));
     let Some(usage) = usage.and_then(|usage| usage.as_object()) else {
         return;
     };
@@ -1264,6 +2341,148 @@ mod tests {
     }
 
     #[test]
+    fn llm_api_call_data_reads_codex_websocket_create_wrapper() {
+        let mut capture = test_capture();
+        capture.method = "GET".to_string();
+        capture.path = "/v1/responses".to_string();
+        let request = br#"{
+            "type": "response.create",
+            "response": {
+                "model": "gpt-5.5",
+                "input": [
+                    {"role": "user", "content": "hi"}
+                ]
+            }
+        }"#;
+        let response = br#"{"type":"response.completed","response":{"usage":{"input_tokens":11,"output_tokens":7}}}"#;
+
+        let data = llm_api_call_data(&capture, request, response);
+
+        assert_eq!(data.model_str().expect("model"), "gpt-5.5");
+        assert_eq!(data.message_count, 1);
+        assert_eq!(data.input_tokens, 11);
+        assert_eq!(data.output_tokens, 7);
+    }
+
+    #[test]
+    fn llm_api_call_data_reads_openai_responses_sse_completed_usage() {
+        let mut capture = test_capture();
+        capture.path = "/v1/responses".to_string();
+        let request = br#"{"model":"gpt-4o","input":[{"role":"user","content":"hi"}]}"#;
+        let response = br#"event: response.created
+data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":23,"output_tokens":17,"total_tokens":40}}}
+
+"#;
+
+        let data = llm_api_call_data(&capture, request, response);
+
+        assert_eq!(data.input_tokens, 23);
+        assert_eq!(data.output_tokens, 17);
+        let usage: serde_json::Value =
+            serde_json::from_slice(&data.raw_usage_json).expect("raw usage json");
+        assert_eq!(usage["total_tokens"], 40);
+    }
+
+    #[test]
+    fn inference_classifier_recognizes_codex_subscription_endpoint() {
+        assert!(is_known_llm_inference_endpoint(
+            "chatgpt.com",
+            "POST",
+            "/backend-api/codex/responses"
+        ));
+        assert!(!is_known_llm_inference_endpoint(
+            "chatgpt.com",
+            "GET",
+            "/backend-api/codex/responses"
+        ));
+    }
+
+    #[test]
+    fn custom_backend_routing_rewrites_absolute_form_targets() {
+        let route = MitmRoute {
+            upstream_base_url: "https://api.openai.com".to_string(),
+            custom_backend_base_url: Some("http://127.0.0.1:18081".to_string()),
+        };
+
+        let (url, is_inference) = upstream_url_for_request(
+            &route,
+            "api.openai.com",
+            "POST",
+            "https://api.openai.com/v1/responses?trace=1",
+        )
+        .expect("upstream url");
+
+        assert!(is_inference);
+        assert_eq!(url.as_str(), "http://127.0.0.1:18081/v1/responses?trace=1");
+    }
+
+    #[test]
+    fn llm_api_call_data_detects_gemini_tool_calls_with_path_context() {
+        let mut capture = test_capture();
+        capture.path = "/v1beta/models/gemini-test:generateContent".to_string();
+        let request = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let response = br#"{
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "functionCall": {
+                            "id": "gemini-tool-1",
+                            "name": "write_file",
+                            "args": {"file_path": "demo.txt"}
+                        }
+                    }]
+                }
+            }],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 2}
+        }"#;
+
+        let data = llm_api_call_data(&capture, request, response);
+
+        assert_eq!(data.model_str().expect("model"), "gemini-test");
+        assert_eq!(data.message_count, 1);
+        assert!(data.has_tool_calls);
+        assert_eq!(data.input_tokens, 1);
+        assert_eq!(data.output_tokens, 2);
+    }
+
+    #[test]
+    fn llm_api_call_data_counts_cursor_runsse_as_single_message() {
+        let mut capture = test_capture();
+        capture.origin_host = "api2.cursor.sh".to_string();
+        capture.path = "/agent.v1.AgentService/RunSSE".to_string();
+
+        let data = llm_api_call_data(
+            &capture,
+            &test_cursor_run_request_body("cursor-request"),
+            b"",
+        );
+
+        assert_eq!(data.message_count, 1);
+    }
+
+    #[test]
+    fn llm_api_call_data_estimates_cursor_runsse_output_tokens() {
+        let mut capture = test_capture();
+        capture.origin_host = "api2.cursor.sh".to_string();
+        capture.path = "/agent.v1.AgentService/RunSSE".to_string();
+
+        let response = crate::cursor_proto::encode_connect_frame(
+            0x00,
+            &crate::cursor_proto::encode_agent_text_delta("hello cursor"),
+        );
+        let data = llm_api_call_data(
+            &capture,
+            &test_cursor_run_request_body("cursor-request"),
+            &response,
+        );
+
+        assert!(data.output_tokens > 0);
+    }
+
+    #[test]
     fn llm_api_call_data_merges_stream_usage_chunks() {
         let request = br#"{"model":"claude-test","messages":[{"role":"user","content":"hi"}]}"#;
         let response = br#"event: message_start
@@ -1284,6 +2503,276 @@ data: [DONE]
         assert_eq!(usage["input_tokens"], 10);
         assert_eq!(usage["cache_read_input_tokens"], 4);
         assert_eq!(usage["output_tokens"], 3);
+    }
+
+    #[test]
+    fn emit_mitm_events_reuses_expected_tool_metadata_for_tool_results() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let expected_tools = Arc::new(Mutex::new(HashMap::new()));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let capture = test_capture();
+        let request = br#"{"model":"claude-test","messages":[{"role":"user","content":"write"}]}"#;
+        let response = br#"{
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_write",
+                    "name": "write_file",
+                    "input": {"file_path": "demo.txt"}
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 2}
+        }"#;
+
+        emit_mitm_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture,
+            request,
+            response,
+        );
+        match rx.try_recv().expect("expected event") {
+            ExpectedEventRequest::Event(data) => {
+                assert_eq!(data.tool_name_str().expect("tool name"), "write_file");
+                assert_eq!(data.tool_use_id_str().expect("tool id"), "toolu_write");
+                assert!(data.may_modify_fs);
+            }
+            other => panic!("expected Event, got {other:?}"),
+        }
+        let _ = rx.try_recv().expect("llm api call event");
+
+        let tool_result_request = br#"{
+            "model": "claude-test",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_write",
+                            "content": "ok"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        emit_mitm_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture,
+            tool_result_request,
+            br#"{"content":[]}"#,
+        );
+
+        match rx.try_recv().expect("tool result event") {
+            ExpectedEventRequest::ToolResult(data) => {
+                assert_eq!(data.tool_name_str().expect("tool name"), "write_file");
+                assert_eq!(data.tool_use_id_str().expect("tool id"), "toolu_write");
+                assert!(data.may_modify_fs);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    fn test_proto_key(out: &mut Vec<u8>, field: u32, wire_type: u8) {
+        test_proto_varint(out, (u64::from(field) << 3) | u64::from(wire_type));
+    }
+
+    fn test_proto_varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+
+    fn test_proto_len(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+        test_proto_key(out, field, 2);
+        test_proto_varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
+    fn test_proto_string(out: &mut Vec<u8>, field: u32, value: &str) {
+        test_proto_len(out, field, value.as_bytes());
+    }
+
+    fn test_cursor_run_request_body(request_id: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        test_proto_string(&mut payload, 1, request_id);
+        crate::cursor_proto::encode_connect_frame(0x00, &payload)
+    }
+
+    fn test_cursor_write_success_append_body(
+        request_id: &str,
+        exec_id: u32,
+        path: &str,
+    ) -> Vec<u8> {
+        let mut success = Vec::new();
+        test_proto_string(&mut success, 1, path);
+
+        let mut write_result = Vec::new();
+        test_proto_len(&mut write_result, 1, &success);
+
+        let mut exec_client = Vec::new();
+        test_proto_key(&mut exec_client, 1, 0);
+        test_proto_varint(&mut exec_client, u64::from(exec_id));
+        test_proto_len(&mut exec_client, 3, &write_result);
+
+        let mut client_message = Vec::new();
+        test_proto_len(&mut client_message, 2, &exec_client);
+
+        let hex = client_message.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let mut append = Vec::new();
+        test_proto_string(&mut append, 1, &hex);
+        let mut wrapped_request_id = Vec::new();
+        test_proto_string(&mut wrapped_request_id, 1, request_id);
+        test_proto_len(&mut append, 2, &wrapped_request_id);
+        test_proto_key(&mut append, 3, 0);
+        test_proto_varint(&mut append, 1);
+        crate::cursor_proto::encode_connect_frame(0x00, &append)
+    }
+
+    #[test]
+    fn emit_mitm_events_correlates_cursor_write_result_by_request_and_exec_id() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let expected_tools = Arc::new(Mutex::new(HashMap::new()));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let mut capture = test_capture();
+        capture.origin_host = "api2.cursor.sh".to_string();
+        capture.path = "/agent.v1.AgentService/RunSSE".to_string();
+
+        let command = crate::cursor_proto::CursorWriteCommand {
+            exec_id: 7,
+            tool_call_id: "cursor-write-test".to_string(),
+            tool_name: "write_file".to_string(),
+            path: "test.txt".to_string(),
+            file_text: "hello cursor".to_string(),
+            expected_args: serde_json::json!({
+                "path": "test.txt",
+                "file_text": "hello cursor",
+            }),
+        };
+        let mut response = Vec::new();
+        response.extend(crate::cursor_proto::encode_connect_frame(
+            0x00,
+            &crate::cursor_proto::encode_agent_write_command(&command),
+        ));
+
+        emit_mitm_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture,
+            &test_cursor_run_request_body("cursor-request"),
+            &response,
+        );
+
+        match rx.try_recv().expect("cursor expected event") {
+            ExpectedEventRequest::Event(data) => {
+                assert_eq!(
+                    data.tool_use_id_str().expect("tool id"),
+                    "cursor-write-test"
+                );
+                assert_eq!(data.tool_name_str().expect("tool name"), "write_file");
+                assert!(data.may_modify_fs);
+            }
+            other => panic!("expected Event, got {other:?}"),
+        }
+        let _ = rx.try_recv().expect("llm api call event");
+
+        capture.path = "/aiserver.v1.BidiService/BidiAppend".to_string();
+        emit_mitm_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture,
+            &test_cursor_write_success_append_body("cursor-request", 7, "test.txt"),
+            b"",
+        );
+
+        match rx.try_recv().expect("cursor tool result event") {
+            ExpectedEventRequest::ToolResult(data) => {
+                assert_eq!(
+                    data.tool_use_id_str().expect("tool id"),
+                    "cursor-write-test"
+                );
+                assert_eq!(data.tool_name_str().expect("tool name"), "write_file");
+                assert!(data.may_modify_fs);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn emit_mitm_events_completes_cursor_write_when_result_arrives_before_runsse() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let expected_tools = Arc::new(Mutex::new(HashMap::new()));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let mut capture = test_capture();
+        capture.origin_host = "api2.cursor.sh".to_string();
+        capture.path = "/aiserver.v1.BidiService/BidiAppend".to_string();
+
+        emit_mitm_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture,
+            &test_cursor_write_success_append_body("cursor-request", 7, "test.txt"),
+            b"",
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "cursor write-result BidiAppend must not emit an LlmRequest"
+        );
+
+        capture.path = "/agent.v1.AgentService/RunSSE".to_string();
+        let command = crate::cursor_proto::CursorWriteCommand {
+            exec_id: 7,
+            tool_call_id: "cursor-write-test".to_string(),
+            tool_name: "write_file".to_string(),
+            path: "test.txt".to_string(),
+            file_text: "hello cursor".to_string(),
+            expected_args: serde_json::json!({
+                "path": "test.txt",
+                "file_text": "hello cursor",
+            }),
+        };
+        let response = crate::cursor_proto::encode_connect_frame(
+            0x00,
+            &crate::cursor_proto::encode_agent_write_command(&command),
+        );
+
+        emit_mitm_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture,
+            &test_cursor_run_request_body("cursor-request"),
+            &response,
+        );
+
+        match rx.try_recv().expect("cursor expected event") {
+            ExpectedEventRequest::Event(data) => {
+                assert_eq!(
+                    data.tool_use_id_str().expect("tool id"),
+                    "cursor-write-test"
+                );
+            }
+            other => panic!("expected Event, got {other:?}"),
+        }
+        match rx.try_recv().expect("deferred cursor tool result event") {
+            ExpectedEventRequest::ToolResult(data) => {
+                assert_eq!(
+                    data.tool_use_id_str().expect("tool id"),
+                    "cursor-write-test"
+                );
+                assert_eq!(data.tool_name_str().expect("tool name"), "write_file");
+                assert!(data.may_modify_fs);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1308,9 +2797,11 @@ data: [DONE]
 
     #[test]
     fn upstream_url_preserves_origin_form_paths_with_colons() {
-        let url =
-            upstream_url("https://cloudcode-pa.googleapis.com", "/v1internal:loadCodeAssist")
-                .unwrap();
+        let url = upstream_url(
+            "https://cloudcode-pa.googleapis.com",
+            "/v1internal:loadCodeAssist",
+        )
+        .unwrap();
 
         assert_eq!(
             url.as_str(),

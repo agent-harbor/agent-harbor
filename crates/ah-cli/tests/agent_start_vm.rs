@@ -92,6 +92,7 @@ fn test_vm_args() -> ah_cli::agent::start::AgentStartArgs {
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         no_record: true,
+        no_monitoring: false,
         no_viewer: false,
     }
 }

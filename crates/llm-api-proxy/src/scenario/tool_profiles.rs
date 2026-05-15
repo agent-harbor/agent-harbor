@@ -345,25 +345,27 @@ impl ToolProfiles {
         match scenario_event_type {
             "readFile" | "read_file" => {
                 let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let file_path = self.resolve_workspace_relative_path(path);
                 Some(super::ToolCall {
                     id,
                     name: "Read".to_string(),
                     args: HashMap::from([(
                         "file_path".to_string(),
-                        serde_yaml::Value::String(path.to_string()),
+                        serde_yaml::Value::String(file_path),
                     )]),
                 })
             }
             "writeFile" | "write_file" => {
                 let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
                 let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                let file_path = self.resolve_workspace_relative_path(path);
                 Some(super::ToolCall {
                     id,
                     name: "Write".to_string(),
                     args: HashMap::from([
                         (
                             "file_path".to_string(),
-                            serde_yaml::Value::String(path.to_string()),
+                            serde_yaml::Value::String(file_path),
                         ),
                         (
                             "content".to_string(),
@@ -376,10 +378,11 @@ impl ToolProfiles {
                 let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
                 let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
                 let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let file_path = self.resolve_workspace_relative_path(path);
                 let mut args = HashMap::from([
                     (
                         "file_path".to_string(),
-                        serde_yaml::Value::String(path.to_string()),
+                        serde_yaml::Value::String(file_path),
                     ),
                     (
                         "old_string".to_string(),
@@ -451,17 +454,14 @@ impl ToolProfiles {
             "writeFile" | "write_file" => {
                 let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
                 let content = Self::first_string_arg(scenario_args, &["text", "content"])?;
-                let path = self.resolve_copilot_native_file_path(path);
+                let path = self.copilot_patch_path(path)?;
                 Some(super::ToolCall {
                     id,
-                    name: "create".to_string(),
-                    args: HashMap::from([
-                        ("path".to_string(), serde_yaml::Value::String(path)),
-                        (
-                            "file_text".to_string(),
-                            serde_yaml::Value::String(content.to_string()),
-                        ),
-                    ]),
+                    name: "apply_patch".to_string(),
+                    args: HashMap::from([(
+                        "input".to_string(),
+                        serde_yaml::Value::String(Self::copilot_add_file_patch(&path, content)),
+                    )]),
                 })
             }
             "readFile" | "read_file" => {
@@ -477,21 +477,16 @@ impl ToolProfiles {
                 let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
                 let old_str = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
                 let new_str = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
-                let path = self.resolve_copilot_native_file_path(path);
+                let path = self.copilot_patch_path(path)?;
                 Some(super::ToolCall {
                     id,
-                    name: "edit".to_string(),
-                    args: HashMap::from([
-                        ("path".to_string(), serde_yaml::Value::String(path)),
-                        (
-                            "old_str".to_string(),
-                            serde_yaml::Value::String(old_str.to_string()),
-                        ),
-                        (
-                            "new_str".to_string(),
-                            serde_yaml::Value::String(new_str.to_string()),
-                        ),
-                    ]),
+                    name: "apply_patch".to_string(),
+                    args: HashMap::from([(
+                        "input".to_string(),
+                        serde_yaml::Value::String(Self::copilot_update_file_patch(
+                            &path, old_str, new_str,
+                        )),
+                    )]),
                 })
             }
             "runCmd" | "run_command" => {
@@ -833,6 +828,40 @@ impl ToolProfiles {
 
     fn resolve_copilot_native_file_path(&self, path: &str) -> String {
         self.resolve_workspace_relative_path(path)
+    }
+
+    fn copilot_patch_path(&self, path: &str) -> Option<String> {
+        if path.is_empty() || path.chars().any(|ch| matches!(ch, '\0' | '\n' | '\r')) {
+            return None;
+        }
+        Some(path.to_string())
+    }
+
+    fn copilot_add_file_patch(path: &str, content: &str) -> String {
+        let mut patch = format!("*** Begin Patch\n*** Add File: {path}\n");
+        Self::push_copilot_patch_lines(&mut patch, '+', content);
+        patch.push_str("*** End Patch\n");
+        patch
+    }
+
+    fn copilot_update_file_patch(path: &str, old_str: &str, new_str: &str) -> String {
+        let mut patch = format!("*** Begin Patch\n*** Update File: {path}\n@@\n");
+        Self::push_copilot_patch_lines(&mut patch, '-', old_str);
+        Self::push_copilot_patch_lines(&mut patch, '+', new_str);
+        patch.push_str("*** End Patch\n");
+        patch
+    }
+
+    fn push_copilot_patch_lines(patch: &mut String, prefix: char, text: &str) {
+        for line in text.split_inclusive('\n') {
+            patch.push(prefix);
+            patch.push_str(line.trim_end_matches('\n'));
+            patch.push('\n');
+        }
+        if text.is_empty() {
+            patch.push(prefix);
+            patch.push('\n');
+        }
     }
 
     fn resolve_workspace_relative_path(&self, path: &str) -> String {
@@ -1638,14 +1667,18 @@ if not path.exists():
 
     /// Initialize Goose tool mappings.
     ///
-    /// Goose uses OpenAI or Anthropic provider APIs with `developer__` prefixed
-    /// tool names from the built-in developer extension:
-    /// - `developer__shell` for shell commands
-    /// - `developer__text_editor` for all file operations (read, write, edit)
+    /// Goose exposes the built-in developer extension to OpenAI-compatible
+    /// providers as ordinary function tools in current releases:
+    /// - `shell` for shell commands
+    /// - `write` for file writes
+    /// - `edit` for exact string replacements
+    /// - `tree` for directory listings
     fn initialize_goose_tools(&mut self) {
         let mut goose_tools = std::collections::HashSet::new();
-        goose_tools.insert("developer__shell".to_string());
-        goose_tools.insert("developer__text_editor".to_string());
+        goose_tools.insert("shell".to_string());
+        goose_tools.insert("write".to_string());
+        goose_tools.insert("edit".to_string());
+        goose_tools.insert("tree".to_string());
 
         self.valid_tools.insert(AgentSoftware::Goose, goose_tools);
 
@@ -1654,41 +1687,24 @@ if not path.exists():
         goose_mappings.insert(
             "writeFile".to_string(),
             ToolMapping {
-                name: "developer__text_editor".to_string(),
-                direct: false,
+                name: "write".to_string(),
+                direct: true,
                 args_map: [
                     ("file_path".to_string(), "path".to_string()),
-                    ("content".to_string(), "text".to_string()),
                     ("path".to_string(), "path".to_string()),
-                    ("text".to_string(), "text".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                    ("text".to_string(), "content".to_string()),
                 ]
                 .into_iter()
                 .collect(),
-                template_args: Some(
-                    [
-                        (
-                            "command".to_string(),
-                            serde_yaml::Value::String("write".to_string()),
-                        ),
-                        (
-                            "path".to_string(),
-                            serde_yaml::Value::String("{path}".to_string()),
-                        ),
-                        (
-                            "file_text".to_string(),
-                            serde_yaml::Value::String("{text}".to_string()),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
+                template_args: None,
             },
         );
 
         goose_mappings.insert(
             "readFile".to_string(),
             ToolMapping {
-                name: "developer__text_editor".to_string(),
+                name: "shell".to_string(),
                 direct: false,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
@@ -1697,16 +1713,10 @@ if not path.exists():
                 .into_iter()
                 .collect(),
                 template_args: Some(
-                    [
-                        (
-                            "command".to_string(),
-                            serde_yaml::Value::String("view".to_string()),
-                        ),
-                        (
-                            "path".to_string(),
-                            serde_yaml::Value::String("{path}".to_string()),
-                        ),
-                    ]
+                    [(
+                        "command".to_string(),
+                        serde_yaml::Value::String("cat {path}".to_string()),
+                    )]
                     .into_iter()
                     .collect(),
                 ),
@@ -1716,45 +1726,26 @@ if not path.exists():
         goose_mappings.insert(
             "editFile".to_string(),
             ToolMapping {
-                name: "developer__text_editor".to_string(),
-                direct: false,
+                name: "edit".to_string(),
+                direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
                     ("file_path".to_string(), "path".to_string()),
-                    ("old_string".to_string(), "old_string".to_string()),
-                    ("new_string".to_string(), "new_string".to_string()),
+                    ("old_string".to_string(), "before".to_string()),
+                    ("old_str".to_string(), "before".to_string()),
+                    ("new_string".to_string(), "after".to_string()),
+                    ("new_str".to_string(), "after".to_string()),
                 ]
                 .into_iter()
                 .collect(),
-                template_args: Some(
-                    [
-                        (
-                            "command".to_string(),
-                            serde_yaml::Value::String("str_replace".to_string()),
-                        ),
-                        (
-                            "path".to_string(),
-                            serde_yaml::Value::String("{path}".to_string()),
-                        ),
-                        (
-                            "old_str".to_string(),
-                            serde_yaml::Value::String("{old_string}".to_string()),
-                        ),
-                        (
-                            "new_str".to_string(),
-                            serde_yaml::Value::String("{new_string}".to_string()),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
+                template_args: None,
             },
         );
 
         goose_mappings.insert(
             "runCmd".to_string(),
             ToolMapping {
-                name: "developer__shell".to_string(),
+                name: "shell".to_string(),
                 direct: true,
                 args_map: [
                     ("cmd".to_string(), "command".to_string()),
@@ -1772,10 +1763,9 @@ if not path.exists():
     /// Initialize Copilot tool mappings.
     ///
     /// GitHub Copilot CLI 1.0.21 uses OpenAI Chat format with tools such as
-    /// `bash`, `view`, `create`, and `edit`. The file paths in scenario files
-    /// are commonly workspace-relative, while Copilot's native file tools
-    /// require absolute paths, so the scenario player resolves them against
-    /// `workspace_root` when that context is available.
+    /// `bash`, `view`, and `apply_patch`. Copilot 1.0.40 no longer advertises
+    /// the older `create`/`edit` native file tools, so canonical file-write
+    /// scenario events are expressed as concrete patches.
     fn initialize_copilot_tools(&mut self) {
         let mut copilot_tools = std::collections::HashSet::new();
         copilot_tools.insert("bash".to_string());
@@ -1783,10 +1773,9 @@ if not path.exists():
         copilot_tools.insert("read_bash".to_string());
         copilot_tools.insert("stop_bash".to_string());
         copilot_tools.insert("list_bash".to_string());
+        copilot_tools.insert("apply_patch".to_string());
         copilot_tools.insert("view".to_string());
-        copilot_tools.insert("create".to_string());
-        copilot_tools.insert("edit".to_string());
-        copilot_tools.insert("grep".to_string());
+        copilot_tools.insert("rg".to_string());
         copilot_tools.insert("glob".to_string());
         copilot_tools.insert("task".to_string());
 
@@ -1797,16 +1786,9 @@ if not path.exists():
         copilot_mappings.insert(
             "writeFile".to_string(),
             ToolMapping {
-                name: "create".to_string(),
-                direct: true,
-                args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
-                    ("text".to_string(), "file_text".to_string()),
-                    ("content".to_string(), "file_text".to_string()),
-                ]
-                .into_iter()
-                .collect(),
+                name: "apply_patch".to_string(),
+                direct: false,
+                args_map: HashMap::new(),
                 template_args: None,
             },
         );
@@ -1844,16 +1826,9 @@ if not path.exists():
         copilot_mappings.insert(
             "editFile".to_string(),
             ToolMapping {
-                name: "edit".to_string(),
-                direct: true,
-                args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
-                    ("old_string".to_string(), "old_str".to_string()),
-                    ("new_string".to_string(), "new_str".to_string()),
-                ]
-                .into_iter()
-                .collect(),
+                name: "apply_patch".to_string(),
+                direct: false,
+                args_map: HashMap::new(),
                 template_args: None,
             },
         );
@@ -2430,6 +2405,51 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_profiles_claude_file_tools_resolve_workspace_relative_paths() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let profiles = ToolProfiles::with_workspace_root(workspace.path());
+        let expected_path = std::fs::canonicalize(workspace.path())
+            .expect("canonicalize temp workspace")
+            .join("hello.py")
+            .to_string_lossy()
+            .into_owned();
+
+        let mut read_args = HashMap::new();
+        read_args.insert("file_path".to_string(), string_arg("hello.py"));
+        let read = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Claude,
+                "readFile",
+                &read_args,
+                Some("read-hello-1"),
+            )
+            .expect("readFile should map for Claude");
+
+        let mut write_args = HashMap::new();
+        write_args.insert("file_path".to_string(), string_arg("hello.py"));
+        write_args.insert("content".to_string(), string_arg("print('hello')"));
+        let write = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Claude,
+                "writeFile",
+                &write_args,
+                Some("write-hello-1"),
+            )
+            .expect("writeFile should map for Claude");
+
+        assert_eq!(read.name, "Read");
+        assert_eq!(
+            read.args.get("file_path"),
+            Some(&string_arg(&expected_path))
+        );
+        assert_eq!(write.name, "Write");
+        assert_eq!(
+            write.args.get("file_path"),
+            Some(&string_arg(&expected_path))
+        );
+    }
+
+    #[test]
     fn test_tool_profiles_opencode_file_tools_use_canonical_workspace_paths() {
         let temp_dir = tempfile::tempdir().expect("create temp workspace");
         let var_root = PathBuf::from("/var");
@@ -2675,8 +2695,11 @@ mod tests {
     fn test_tool_profiles_goose_mapping() {
         let profiles = ToolProfiles::new();
 
-        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__shell"));
-        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__text_editor"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "shell"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "write"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "edit"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "tree"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Goose, "developer__shell"));
         assert!(!profiles.is_valid_tool(AgentSoftware::Goose, "write_file"));
 
         let mut write_args = HashMap::new();
@@ -2685,28 +2708,23 @@ mod tests {
         let write = profiles
             .map_tool_call(AgentSoftware::Goose, "writeFile", &write_args)
             .expect("writeFile should map for Goose");
-        assert_eq!(write.name, "developer__text_editor");
-        assert_eq!(write.args.get("command"), Some(&string_arg("write")));
+        assert_eq!(write.name, "write");
         assert_eq!(
             write.args.get("path"),
             Some(&string_arg("/workspace/test.txt"))
         );
-        assert_eq!(
-            write.args.get("file_text"),
-            Some(&string_arg("hello goose"))
-        );
-        assert!(!write.args.contains_key("content"));
+        assert_eq!(write.args.get("content"), Some(&string_arg("hello goose")));
+        assert!(!write.args.contains_key("file_path"));
 
         let mut read_args = HashMap::new();
         read_args.insert("path".to_string(), string_arg("/workspace/test.txt"));
         let read = profiles
             .map_tool_call(AgentSoftware::Goose, "readFile", &read_args)
             .expect("readFile should map for Goose");
-        assert_eq!(read.name, "developer__text_editor");
-        assert_eq!(read.args.get("command"), Some(&string_arg("view")));
+        assert_eq!(read.name, "shell");
         assert_eq!(
-            read.args.get("path"),
-            Some(&string_arg("/workspace/test.txt"))
+            read.args.get("command"),
+            Some(&string_arg("cat /workspace/test.txt"))
         );
 
         let mut edit_args = HashMap::new();
@@ -2716,10 +2734,9 @@ mod tests {
         let edit = profiles
             .map_tool_call(AgentSoftware::Goose, "editFile", &edit_args)
             .expect("editFile should map for Goose");
-        assert_eq!(edit.name, "developer__text_editor");
-        assert_eq!(edit.args.get("command"), Some(&string_arg("str_replace")));
-        assert_eq!(edit.args.get("old_str"), Some(&string_arg("hello")));
-        assert_eq!(edit.args.get("new_str"), Some(&string_arg("hello goose")));
+        assert_eq!(edit.name, "edit");
+        assert_eq!(edit.args.get("before"), Some(&string_arg("hello")));
+        assert_eq!(edit.args.get("after"), Some(&string_arg("hello goose")));
         assert!(!edit.args.contains_key("old_string"));
 
         let mut shell_args = HashMap::new();
@@ -2727,7 +2744,7 @@ mod tests {
         let shell = profiles
             .map_tool_call(AgentSoftware::Goose, "runCmd", &shell_args)
             .expect("runCmd should map for Goose");
-        assert_eq!(shell.name, "developer__shell");
+        assert_eq!(shell.name, "shell");
         assert_eq!(
             shell.args.get("command"),
             Some(&string_arg("printf hi > test.txt"))
@@ -2851,9 +2868,10 @@ mod tests {
         let profiles = ToolProfiles::new();
 
         assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "bash"));
-        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "create"));
-        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "edit"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "apply_patch"));
         assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "view"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Copilot, "create"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Copilot, "edit"));
         assert!(!profiles.is_valid_tool(AgentSoftware::Copilot, "write_file"));
 
         let mut write_args = HashMap::new();
@@ -2862,16 +2880,19 @@ mod tests {
         let write = profiles
             .map_tool_call(AgentSoftware::Copilot, "writeFile", &write_args)
             .expect("writeFile should map for Copilot");
-        assert_eq!(write.name, "create");
-        assert_eq!(write.args.get("path"), Some(&string_arg("test.txt")));
+        assert_eq!(write.name, "apply_patch");
         assert_eq!(
-            write.args.get("file_text"),
-            Some(&string_arg("hello copilot"))
+            write.args.get("input"),
+            Some(&string_arg(
+                "*** Begin Patch\n*** Add File: test.txt\n+hello copilot\n*** End Patch\n"
+            ))
         );
         assert!(
             !write.args.contains_key("command"),
             "Copilot writeFile must not use the multiline bash command shape that can time out"
         );
+        assert!(!write.args.contains_key("path"));
+        assert!(!write.args.contains_key("file_text"));
         assert!(!write.args.contains_key("text"));
         assert!(!write.args.contains_key("content"));
 
@@ -2884,14 +2905,12 @@ mod tests {
         let quoted_write = profiles
             .map_tool_call(AgentSoftware::Copilot, "writeFile", &quoted_write_args)
             .expect("writeFile aliases should map for Copilot");
-        assert_eq!(quoted_write.name, "create");
+        assert_eq!(quoted_write.name, "apply_patch");
         assert_eq!(
-            quoted_write.args.get("path"),
-            Some(&string_arg("src/it's.txt"))
-        );
-        assert_eq!(
-            quoted_write.args.get("file_text"),
-            Some(&string_arg("don't substitute $(pwd)\nsecond line"))
+            quoted_write.args.get("input"),
+            Some(&string_arg(
+                "*** Begin Patch\n*** Add File: src/it's.txt\n+don't substitute $(pwd)\n+second line\n*** End Patch\n"
+            ))
         );
         assert!(!quoted_write.args.contains_key("command"));
 
@@ -2927,9 +2946,15 @@ mod tests {
         let edit = profiles
             .map_tool_call(AgentSoftware::Copilot, "editFile", &edit_args)
             .expect("editFile should map for Copilot");
-        assert_eq!(edit.name, "edit");
-        assert_eq!(edit.args.get("old_str"), Some(&string_arg("hello")));
-        assert_eq!(edit.args.get("new_str"), Some(&string_arg("hello copilot")));
+        assert_eq!(edit.name, "apply_patch");
+        assert_eq!(
+            edit.args.get("input"),
+            Some(&string_arg(
+                "*** Begin Patch\n*** Update File: /workspace/test.txt\n@@\n-hello\n+hello copilot\n*** End Patch\n"
+            ))
+        );
+        assert!(!edit.args.contains_key("old_str"));
+        assert!(!edit.args.contains_key("new_str"));
         assert!(!edit.args.contains_key("old_string"));
     }
 
@@ -2943,10 +2968,12 @@ mod tests {
         let write = profiles
             .map_tool_call(AgentSoftware::Copilot, "writeFile", &write_args)
             .expect("writeFile should map for Copilot");
-        assert_eq!(write.name, "create");
+        assert_eq!(write.name, "apply_patch");
         assert_eq!(
-            write.args.get("path"),
-            Some(&string_arg("/tmp/ah-copilot-workspace/src/test.txt"))
+            write.args.get("input"),
+            Some(&string_arg(
+                "*** Begin Patch\n*** Add File: src/test.txt\n+hello copilot\n*** End Patch\n"
+            ))
         );
 
         let mut read_args = HashMap::new();
@@ -2967,10 +2994,12 @@ mod tests {
         let edit = profiles
             .map_tool_call(AgentSoftware::Copilot, "editFile", &edit_args)
             .expect("editFile should map for Copilot");
-        assert_eq!(edit.name, "edit");
+        assert_eq!(edit.name, "apply_patch");
         assert_eq!(
-            edit.args.get("path"),
-            Some(&string_arg("/tmp/ah-copilot-workspace/notes/test.txt"))
+            edit.args.get("input"),
+            Some(&string_arg(
+                "*** Begin Patch\n*** Update File: notes/test.txt\n@@\n-hello\n+hello copilot\n*** End Patch\n"
+            ))
         );
     }
 
@@ -2985,10 +3014,12 @@ mod tests {
             .map_tool_call(AgentSoftware::Copilot, "writeFile", &write_args)
             .expect("writeFile should map for Copilot");
 
-        assert_eq!(write.name, "create");
+        assert_eq!(write.name, "apply_patch");
         assert_eq!(
-            write.args.get("path"),
-            Some(&string_arg("/already/absolute/test.txt"))
+            write.args.get("input"),
+            Some(&string_arg(
+                "*** Begin Patch\n*** Add File: /already/absolute/test.txt\n+hello copilot\n*** End Patch\n"
+            ))
         );
     }
 
@@ -3003,7 +3034,12 @@ mod tests {
             .map_tool_call(AgentSoftware::Copilot, "writeFile", &write_args)
             .expect("writeFile should map for Copilot");
 
-        assert_eq!(write.name, "create");
-        assert_eq!(write.args.get("path"), Some(&string_arg("../outside.txt")));
+        assert_eq!(write.name, "apply_patch");
+        assert_eq!(
+            write.args.get("input"),
+            Some(&string_arg(
+                "*** Begin Patch\n*** Add File: ../outside.txt\n+hello copilot\n*** End Patch\n"
+            ))
+        );
     }
 }

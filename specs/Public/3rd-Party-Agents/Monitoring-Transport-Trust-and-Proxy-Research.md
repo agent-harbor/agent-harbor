@@ -286,13 +286,13 @@ because `connect(2)` sees literal socket addresses, not hostnames.
 
 Observed macOS results:
 
-| Agent   | Best observed path | Result | Notes |
-| ------- | ------------------ | ------ | ----- |
-| Claude Code | `mitmproxy-local` | Passes | The child answered and mitmproxy dumped plaintext flows. The Node connect shim preserves auth but misses the real Claude request path because current Claude Code performs LLM traffic outside the Node helper process. Native `DYLD_INSERT_LIBRARIES` injection changes Claude auth behavior and is not acceptable as a default. |
-| OpenCode | `ah` | Passes | The integrated `ah` + native connect redirect + `llm-api-proxy` path captured plaintext. The default routed host for this machine is `opencode.ai`, not `api.openai.com`. |
-| Codex CLI | `ah` captures but child fails | Partial | Native connect redirect captures substantial plaintext for `chatgpt.com`, but the WebSocket path rejects the MITM certificate (`rustls`/native Codex trust behavior) and this account rejects the configured `gpt-5.1-codex` model. `mitmproxy-local` also fails on Codex trust. |
-| Gemini CLI | `ah` captures but child fails | Partial | Gemini uses `cloudcode-pa.googleapis.com` in the current OAuth/Code Assist mode. The Node connect shim plus `NODE_EXTRA_CA_CERTS` reaches the API and captures plaintext, but `llm-api-proxy` currently returns a 502 for the `loadCodeAssist` request. Do not set `SSL_CERT_FILE`/`CURL_CA_BUNDLE` for Gemini; that broke OAuth refresh. |
-| Cursor CLI | no complete capture yet | Blocked | AH can launch Cursor successfully when `--model auto` is propagated. Native preload still breaks Cursor auth. `mitmproxy-local` captures flows when targeting `cursor-agent` directly, but AH-wrapped local PID capture misses the actual network process, likely because the request is made by a spawned child process. |
+| Agent       | Best observed path            | Result  | Notes                                                                                                                                                                                                                                                                                                                                     |
+| ----------- | ----------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | `mitmproxy-local`             | Passes  | The child answered and mitmproxy dumped plaintext flows. The Node connect shim preserves auth but misses the real Claude request path because current Claude Code performs LLM traffic outside the Node helper process. Native `DYLD_INSERT_LIBRARIES` injection changes Claude auth behavior and is not acceptable as a default.         |
+| OpenCode    | `ah`                          | Passes  | The integrated `ah` + native connect redirect + `llm-api-proxy` path captured plaintext. The default routed host for this machine is `opencode.ai`, not `api.openai.com`.                                                                                                                                                                 |
+| Codex CLI   | `ah` captures but child fails | Partial | Native connect redirect captures substantial plaintext for `chatgpt.com`, but the WebSocket path rejects the MITM certificate (`rustls`/native Codex trust behavior) and this account rejects the configured `gpt-5.1-codex` model. `mitmproxy-local` also fails on Codex trust.                                                          |
+| Gemini CLI  | `ah` captures but child fails | Partial | Gemini uses `cloudcode-pa.googleapis.com` in the current OAuth/Code Assist mode. The Node connect shim plus `NODE_EXTRA_CA_CERTS` reaches the API and captures plaintext, but `llm-api-proxy` currently returns a 502 for the `loadCodeAssist` request. Do not set `SSL_CERT_FILE`/`CURL_CA_BUNDLE` for Gemini; that broke OAuth refresh. |
+| Cursor CLI  | no complete capture yet       | Blocked | AH can launch Cursor successfully when `--model auto` is propagated. Native preload still breaks Cursor auth. `mitmproxy-local` captures flows when targeting `cursor-agent` directly, but AH-wrapped local PID capture misses the actual network process, likely because the request is made by a spawned child process.                 |
 
 Implementation implications:
 
@@ -460,6 +460,80 @@ Limitations:
   integration still needs per-agent configuration, lifecycle supervision,
   session association, provider route discovery, and runtime compatibility
   gating.
+
+### 2026-05-14 production monitoring design update
+
+`specs/Public/LLM-Request-Capture.md` is now the canonical design document
+for request capture, selective routing, process-scoped trust injection, and
+the automated MITM test strategy. This section preserves the third-party-agent
+research context that motivated that design.
+
+The desired production path is transparent monitoring, enabled by default
+through a boolean launcher contract:
+
+```text
+ah claude              # monitoring enabled
+ah claude --no-monitoring
+ah agent start ...     # monitoring enabled
+ah agent start ... --no-monitoring
+```
+
+The CLI should not require users to choose `mitm` as a separate mode. Agent
+Harbor may internally choose the command-trace/interpose shim, TLS MITM,
+provider-specific trust injection, session file watchers, and hook-based
+snapshot capture as needed for a given agent. `--no-monitoring` is useful as a
+graceful-degradation and diagnostics mode: it should keep the agent able to launch
+while disabling or marking unavailable the features that depend on monitored
+traffic and expected-event notifications.
+
+The production MITM must be selective. It should intercept provider TLS
+traffic, but when a custom deterministic backend is configured for tests it
+must route only known LLM inference endpoints to that backend. Non-LLM
+requests must continue to the original provider host. This is required because
+real third-party agents commonly make startup/auth/account/model/telemetry
+requests in addition to the actual prompt request. A host-wide custom backend
+replacement can disable or alter authentication and bootstrap behavior, which
+is exactly the class of behavior transparent monitoring is meant to avoid.
+
+Routing policy should therefore be expressed as endpoint classification:
+
+```text
+known inference endpoint      -> capture, parse, optionally route to custom backend
+known non-inference endpoint  -> capture or pass through according to policy, forward original
+unknown endpoint              -> forward original by default
+```
+
+The default must be safe passthrough. A request should be routed to the custom
+backend only when its provider, method, path, and protocol shape are positively
+identified as an inference request that the local backend can emulate.
+
+Automated tests should prove the transparent path without using live provider
+servers. The deterministic E2E topology is:
+
+```text
+real agent process
+  -> production-looking provider host/SNI
+  -> command-trace connect redirection
+  -> local AH TLS MITM
+  -> route classifier
+     -> custom local LLM backend for inference endpoints
+     -> local provider-shaped upstream for non-LLM endpoints
+  -> recorder notification socket
+  -> AHR event fusion and snapshot indicators
+```
+
+Manual live-provider smoke tests remain useful, but they are intentionally not
+normal CI tests because they depend on user authentication, provider uptime,
+current client behavior, and paid LLM budget. The `just test-mitm-*` targets
+are the correct place for those checks.
+
+The current Agent Harbor implementation now makes the MITM event stream
+equivalent to the explicit proxy event stream for the supported parser set:
+the MITM emits expected tool-use events, tool-result events,
+`LlmRequest`/`LlmApiCall` metadata, and provider token usage information.
+Capturing plaintext alone is not sufficient for `AHR-Event-Fusion.md`; the
+recorder receives semantic notifications from transparent MITM and writes them
+into AHR alongside terminal and snapshot events.
 
 ## 10) Validation checklist
 

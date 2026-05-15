@@ -6,7 +6,7 @@ _agent_task_complete() {
   local cur prev repo
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
-  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  prev="${COMP_WORDS[COMP_CWORD - 1]}"
   opts="--push-to-remote --prompt --prompt-file --devshell -s"
   if [[ $cur == --* ]]; then
     COMPREPLY=($(compgen -W "$opts" -- "$cur"))

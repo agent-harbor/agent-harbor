@@ -417,6 +417,11 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Goose;
     }
 
+    // OpenCode 1.14.x: ~/.local/share/opencode/opencode-stable.db
+    if path_str.contains(".local/share/opencode/") && path_str.ends_with("/opencode-stable.db") {
+        return AgentType::OpenCode;
+    }
+
     // OpenCode 1.1.x: ~/.local/share/opencode/storage/session/{projectID}/ses_*.json
     // The session files are named with a "ses_" prefix.
     if path_str.contains(".local/share/opencode/storage/session/") && path_str.ends_with(".json") {
@@ -627,6 +632,9 @@ mod tests {
     #[test]
     fn test_infer_agent_type_opencode() {
         let paths = [
+            "/home/user/.local/share/opencode/opencode-stable.db",
+            "/Users/dev/.local/share/opencode/opencode-stable.db",
+            "/home/user/.local/share/opencode/storage/session/global/ses_123.json",
             "/home/user/.local/share/opencode/sessions/session-123.json",
             "/Users/dev/.local/share/opencode/sessions/abc-def.json",
         ];

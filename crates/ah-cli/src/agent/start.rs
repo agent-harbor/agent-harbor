@@ -40,6 +40,8 @@ use ah_domain_types::{
 use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 
 const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
+const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
+const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 
 /// Agent Harbor isolation directory path patterns.
 ///
@@ -418,6 +420,14 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub no_record: bool,
 
+    /// Disable Agent Harbor monitoring features while preserving basic launch/recording.
+    ///
+    /// This is a degraded capability mode: traffic capture, request-derived
+    /// token usage, command-trace snapshots, and request-derived snapshot
+    /// indicators are unavailable unless another explicit source provides them.
+    #[arg(long = "no-monitoring")]
+    pub no_monitoring: bool,
+
     /// Disable the session viewer overlay (viewer is ON by default).
     ///
     /// When recording is active, this flag puts the recorder in headless mode so
@@ -508,6 +518,105 @@ pub(crate) fn resolve_agent_starting_point(
 }
 
 impl AgentStartArgs {
+    fn request_capture_should_wrap_agent(&self) -> bool {
+        if self.no_monitoring {
+            return false;
+        }
+        if std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1") {
+            return false;
+        }
+        std::env::var("AH_REQUEST_CAPTURE")
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on" | "required"
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    async fn run_prepared_command_and_exit(
+        mut cmd: tokio::process::Command,
+        context: &'static str,
+    ) -> anyhow::Result<()> {
+        if let Some(log_path) = ah_logging::get_current_log_file_path() {
+            cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
+        }
+        let status = cmd
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .await
+            .with_context(|| format!("Failed to execute {context}"))?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    async fn exec_agent_with_optional_request_capture(
+        &self,
+        agent: &dyn AgentExecutor,
+        agent_software: AgentSoftware,
+        config: AgentLaunchConfig,
+    ) -> anyhow::Result<()> {
+        if !self.request_capture_should_wrap_agent() {
+            agent.exec(config).await?;
+            unreachable!("exec() should replace the current process")
+        }
+
+        let prepared = agent.prepare_launch(config).await?;
+        let child_program = prepared.as_std().get_program().to_string_lossy().to_string();
+        let child_args: Vec<String> = prepared
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        let session_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
+
+        let Some((proxy_program, proxy_args, notification_socket)) =
+            crate::agent_launchers::wrap_command_with_transparent_request_capture(
+                agent_software,
+                child_program,
+                child_args,
+                &session_id,
+            )
+        else {
+            tracing::warn!(
+                agent = %agent.name(),
+                "Request capture was requested but no transparent capture wrapper was available"
+            );
+            return Self::run_prepared_command_and_exit(prepared, "agent command").await;
+        };
+
+        let mut wrapper = tokio::process::Command::new(proxy_program);
+        wrapper.args(proxy_args);
+        if let Some(cwd) = prepared.as_std().get_current_dir() {
+            wrapper.current_dir(cwd);
+        }
+        for (key, value) in prepared.as_std().get_envs() {
+            if let Some(value) = value {
+                wrapper.env(key, value);
+            } else {
+                wrapper.env_remove(key);
+            }
+        }
+        if let Some(log_path) = ah_logging::get_current_log_file_path() {
+            wrapper.env(ah_logging::AH_LOG_FILE_ENV, log_path);
+        }
+        wrapper.env("AH_REQUEST_CAPTURE_ACTIVE", "1");
+
+        tracing::info!(
+            agent = %agent.name(),
+            notification_socket,
+            "Executing agent through transparent request-capture wrapper"
+        );
+
+        Self::run_prepared_command_and_exit(wrapper, "transparent request-capture wrapper").await
+    }
+
     /// Resolve a usable Python interpreter name.
     /// Prefer `python`, fall back to `python3`. Honor `PYTHON` if set.
     #[allow(dead_code)] // Reserved for future use
@@ -1382,7 +1491,8 @@ impl AgentStartArgs {
                     std::env::set_var("AH_SESSION_ID", session_id);
                 }
             }
-            agent.exec(config).await?;
+            self.exec_agent_with_optional_request_capture(agent.as_ref(), agent_software, config)
+                .await?;
             unreachable!("exec() should replace the current process")
         }
     }
@@ -1645,6 +1755,11 @@ impl AgentStartArgs {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
         config = config.working_dir(cwd);
 
+        let monitoring_capabilities = monitoring_capabilities_json(!self.no_monitoring);
+        config = config
+            .env("AH_MONITORING", if self.no_monitoring { "0" } else { "1" })
+            .env("AH_MONITORING_CAPABILITIES", monitoring_capabilities);
+
         // Add additional environment variables from agent_flags if they look like KEY=VALUE
         if let Some(flags) = &self.agent_flags {
             for flag in flags.split_whitespace() {
@@ -1745,6 +1860,8 @@ impl AgentStartArgs {
         if let Ok(ah_path) = std::env::var("AH_CMDTRACE_AH_PATH") {
             config = config.env("AH_CMDTRACE_AH_PATH", ah_path);
         }
+
+        config = propagate_raw_connect_redirect_env(config);
 
         if let Some(cmd) = &self.acp_agent_cmd {
             let launch = AcpLaunchCommand::from_command_string(cmd)
@@ -2643,6 +2760,32 @@ impl AgentStartArgs {
                 )
             }
         }
+    }
+}
+
+fn monitoring_capabilities_json(enabled: bool) -> String {
+    if enabled {
+        serde_json::json!({
+            "enabled": true,
+            "transport": "transparent-mitm-or-proxy",
+            "llm_request_capture": true,
+            "token_usage_source": "provider-response",
+            "tool_boundary_source": "llm-proxy+session-file",
+            "snapshot_indicators": true,
+            "event_fusion": "full",
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "enabled": false,
+            "transport": "none",
+            "llm_request_capture": false,
+            "token_usage_source": "none",
+            "tool_boundary_source": "session-file-if-available",
+            "snapshot_indicators": false,
+            "event_fusion": "session-files-only",
+        })
+        .to_string()
     }
 }
 
@@ -3905,6 +4048,48 @@ fn find_command_trace_shim() -> Option<PathBuf> {
     None
 }
 
+fn native_preload_var() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    }
+}
+
+fn raw_connect_redirect_shim_path() -> Option<PathBuf> {
+    std::env::var_os(RAW_CONNECT_REDIRECT_SHIM_ENV)
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(find_command_trace_shim)
+}
+
+fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLaunchConfig {
+    let Ok(redirects) = std::env::var("AH_CMDTRACE_CONNECT_REDIRECTS") else {
+        return config;
+    };
+
+    config = config
+        .env("AH_CMDTRACE_ENABLED", "0")
+        .env("AH_CMDTRACE_CONNECT_REDIRECTS", redirects)
+        .env("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1")
+        .env("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1");
+    if let Ok(skip_count) = std::env::var(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV) {
+        config = config.env(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, skip_count);
+    }
+
+    if let Some(shim_path) = raw_connect_redirect_shim_path() {
+        let preload_var = native_preload_var();
+        config = config.env(preload_var, prepend_path_var(preload_var, &shim_path));
+    } else {
+        tracing::warn!(
+            "AH_CMDTRACE_CONNECT_REDIRECTS set but command-trace shim not found; \
+             transparent request-capture connect redirection will not reach the agent process"
+        );
+    }
+
+    config
+}
+
 /// Merge a shim path into an existing preload variable, avoiding duplicates.
 fn prepend_path_var(var: &str, shim_path: &Path) -> String {
     let shim = shim_path.to_string_lossy();
@@ -3950,6 +4135,18 @@ mod tests {
     }
 
     impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let original = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, original }
+        }
+
         fn set_path(key: &'static str, value: &Path) -> Self {
             let original = std::env::var_os(key);
             std::env::set_var(key, value);
@@ -3988,6 +4185,76 @@ mod tests {
         assert!(!parse_bool("n").unwrap());
 
         assert!(parse_bool("invalid").is_err());
+    }
+
+    #[test]
+    fn monitoring_capabilities_json_documents_enabled_and_disabled_modes() {
+        let enabled: serde_json::Value = serde_json::from_str(&monitoring_capabilities_json(true))
+            .expect("enabled capabilities JSON");
+        assert_eq!(enabled["enabled"], true);
+        assert_eq!(enabled["llm_request_capture"], true);
+        assert_eq!(enabled["event_fusion"], "full");
+
+        let disabled: serde_json::Value =
+            serde_json::from_str(&monitoring_capabilities_json(false))
+                .expect("disabled capabilities JSON");
+        assert_eq!(disabled["enabled"], false);
+        assert_eq!(disabled["llm_request_capture"], false);
+        assert_eq!(disabled["snapshot_indicators"], false);
+        assert_eq!(disabled["event_fusion"], "session-files-only");
+    }
+
+    #[test]
+    fn agent_start_request_capture_wraps_only_when_explicitly_requested() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let _socket = EnvVarGuard::set("AH_NOTIFICATION_SOCKET", "/tmp/ah-monitoring.sock");
+        let _capture = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--prompt",
+            "say hi",
+            "--non-interactive",
+        ]);
+
+        assert!(
+            wrapper.args.request_capture_should_wrap_agent(),
+            "ah agent start should enable transparent request capture when the recorder explicitly requests it"
+        );
+
+        let disabled = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--prompt",
+            "say hi",
+            "--non-interactive",
+            "--no-monitoring",
+        ]);
+        assert!(
+            !disabled.args.request_capture_should_wrap_agent(),
+            "--no-monitoring should disable transparent request capture"
+        );
+
+        let _capture = EnvVarGuard::remove("AH_REQUEST_CAPTURE");
+        let socket_only = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--prompt",
+            "say hi",
+            "--non-interactive",
+        ]);
+        assert!(
+            !socket_only.args.request_capture_should_wrap_agent(),
+            "a notification socket alone is also used by config-override monitoring and must not imply transparent request capture"
+        );
     }
 
     /// Verifies --acp-agent-cmd flag parses binary path and arguments.
@@ -4324,6 +4591,50 @@ mod tests {
         assert_eq!(merged, "/tmp/other.so:/tmp/libah_command_trace_shim.so");
     }
 
+    #[test]
+    fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join(if cfg!(target_os = "macos") {
+            "libah_command_trace_shim.dylib"
+        } else {
+            "libah_command_trace_shim.so"
+        });
+        std::fs::write(&shim, b"shim").unwrap();
+
+        let _redirects = EnvVarGuard::set(
+            "AH_CMDTRACE_CONNECT_REDIRECTS",
+            "93.184.216.34:443=127.0.0.1:5555",
+        );
+        let _skip_count = EnvVarGuard::set(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, "1");
+        let _shim = EnvVarGuard::set_path(RAW_CONNECT_REDIRECT_SHIM_ENV, &shim);
+        let _preload = EnvVarGuard::remove(native_preload_var());
+
+        let config = propagate_raw_connect_redirect_env(AgentLaunchConfig::new(dir.path()));
+        let env_map: std::collections::HashMap<String, String> =
+            config.env_vars.iter().cloned().collect();
+
+        assert_eq!(
+            env_map.get("AH_CMDTRACE_CONNECT_REDIRECTS"),
+            Some(&"93.184.216.34:443=127.0.0.1:5555".to_string())
+        );
+        assert_eq!(
+            env_map.get("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"),
+            Some(&"1".to_string())
+        );
+        assert_eq!(
+            env_map.get("AH_CMDTRACE_HIDE_PRELOAD_ENV"),
+            Some(&"1".to_string())
+        );
+        assert_eq!(
+            env_map.get(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV),
+            Some(&"1".to_string())
+        );
+        assert_eq!(
+            env_map.get(native_preload_var()),
+            Some(&shim.to_string_lossy().into_owned())
+        );
+    }
+
     /// Verifies find_command_trace_shim prefers AH_CMDTRACE_SHIM_PATH override.
     #[test]
     fn find_shim_prefers_override() {
@@ -4411,6 +4722,7 @@ mod tests {
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
+            no_monitoring: false,
             no_viewer: false,
         };
 
@@ -4512,6 +4824,7 @@ mod tests {
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
+            no_monitoring: false,
             no_viewer: false,
         };
 

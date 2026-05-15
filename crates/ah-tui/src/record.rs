@@ -28,6 +28,7 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::{
     AhrWriter, InMemoryLineIndex, LineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig,
     RecordingSession, TerminalState, WriterConfig,
+    format::{EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_SESSION_INFO, RecAgentEvent},
 };
 use ah_rest_api_contract::types::SessionEvent;
 use anyhow::{Context, Result};
@@ -63,6 +64,84 @@ use tracing::{debug, info, trace, warn};
 /// The ratatui Terminal type used by both the session viewer and the overlay.
 type RatatuiTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
 
+static SNAPSHOT_TRACE_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_snapshot_trace_log_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = SNAPSHOT_TRACE_LOG_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    f()
+}
+
+fn append_snapshot_trace_line_unlocked(trace_path: Option<&str>, prefix: &str, msg: &str) {
+    let Some(path) = trace_path else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(format!("[{prefix}] {msg}\n").as_bytes());
+    }
+}
+
+fn append_snapshot_trace_line(trace_path: Option<&str>, prefix: &str, msg: &str) {
+    with_snapshot_trace_log_lock(|| {
+        append_snapshot_trace_line_unlocked(trace_path, prefix, msg);
+    });
+}
+
+#[cfg(test)]
+mod snapshot_trace_log_tests {
+    use super::append_snapshot_trace_line;
+
+    #[test]
+    fn snapshot_trace_log_append_serializes_concurrent_writers() {
+        let path = std::env::temp_dir().join(format!(
+            "ah-snapshot-trace-concurrent-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock before UNIX_EPOCH")
+                .as_nanos()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        std::thread::scope(|scope| {
+            for idx in 0..64 {
+                let path = &path_string;
+                scope.spawn(move || {
+                    append_snapshot_trace_line(
+                        Some(path),
+                        &format!("expected #{idx:03}"),
+                        "TOOL_RESULT tool=tool_result id=copilot-edit-test SKIPPED(copilot_terminal_marker_pending)",
+                    );
+                });
+
+                let path = &path_string;
+                scope.spawn(move || {
+                    append_snapshot_trace_line(
+                        Some(path),
+                        "terminal-marker",
+                        "COPILOT_NATIVE_FILE_TOOL line=\"└ Edit test.txt\" ACCEPTED(pending_remaining=0)",
+                    );
+                });
+            }
+        });
+
+        let content = std::fs::read_to_string(&path).expect("read trace log");
+        let lines: Vec<_> = content.lines().collect();
+        assert_eq!(lines.len(), 128, "{content}");
+        for line in lines {
+            assert!(
+                line.starts_with("[expected #") || line.starts_with("[terminal-marker] "),
+                "trace line should not contain interleaved prefixes: {line:?}\n{content}"
+            );
+            assert!(
+                line.ends_with(')'),
+                "trace line should be complete: {line:?}\n{content}"
+            );
+        }
+
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// A bundled viewer state: view model, config, and ratatui terminal.
 ///
 /// Used by both the regular session viewer (`viewer_setup`) and the headless overlay
@@ -74,6 +153,497 @@ type ViewerBundle = (
     ViewerConfig,
     ManuallyDrop<RatatuiTerminal>,
 );
+
+fn command_is_ah_agent_start(command: &str, args: &[String]) -> bool {
+    let program = Path::new(command).file_name().and_then(OsStr::to_str).unwrap_or(command);
+    matches!(
+        program,
+        "ah" | "ah.exe" | "agent-harbor" | "agent-harbor.exe"
+    ) && args.first().map(String::as_str) == Some("agent")
+        && args.get(1).map(String::as_str) == Some("start")
+}
+
+fn agent_start_args_have_request_capture_target(args: &[String]) -> bool {
+    let agent = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--agent=").map(|value| value.trim().to_ascii_lowercase()))
+        .or_else(|| {
+            args.windows(2).find_map(|window| {
+                (window[0] == "--agent").then(|| window[1].trim().to_ascii_lowercase())
+            })
+        });
+    matches!(
+        agent.as_deref(),
+        Some(
+            "claude" | "codex" | "cursor" | "cursor-cli" | "gemini" | "opencode" | "qwen" | "goose"
+        )
+    )
+}
+
+fn agent_start_args_disable_monitoring(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--no-monitoring")
+}
+
+fn executable_available(name: &str, env_keys: &[&str]) -> bool {
+    for key in env_keys {
+        if let Some(path) = env::var_os(key).map(PathBuf::from) {
+            if path.is_file() {
+                return true;
+            }
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join(name).is_file() {
+                return true;
+            }
+        }
+    }
+    env::var_os("PATH")
+        .map(|path| env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+fn node_connect_shim_available() -> bool {
+    for key in ["AH_NODE_CONNECT_SHIM_PATH", "AH_MITM_NODE_CONNECT_SHIM"] {
+        if let Some(path) = env::var_os(key).map(PathBuf::from) {
+            if path.is_file() {
+                return true;
+            }
+        }
+    }
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        if Path::new(manifest_dir)
+            .join("..")
+            .join("..")
+            .join("scripts")
+            .join("ah_node_connect_redirect.cjs")
+            .is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn request_capture_wrapper_prereqs_available() -> bool {
+    executable_available(
+        if cfg!(windows) {
+            "llm-api-proxy.exe"
+        } else {
+            "llm-api-proxy"
+        },
+        &["AH_LLM_API_PROXY_BIN", "LLM_API_PROXY"],
+    ) && (find_command_trace_shim_lib().is_some() || node_connect_shim_available())
+}
+
+fn monitoring_capabilities_value(
+    no_monitoring: bool,
+    has_notification_socket: bool,
+) -> serde_json::Value {
+    if no_monitoring {
+        serde_json::json!({
+            "enabled": false,
+            "transport": "none",
+            "llm_request_capture": false,
+            "token_usage_source": "none",
+            "tool_boundary_source": "session-file-if-available",
+            "snapshot_indicators": false,
+            "event_fusion": "session-files-only",
+            "notification_socket": false,
+        })
+    } else {
+        serde_json::json!({
+            "enabled": true,
+            "transport": if has_notification_socket { "transparent-mitm-or-proxy" } else { "command-trace/session-hooks" },
+            "llm_request_capture": has_notification_socket,
+            "token_usage_source": if has_notification_socket { "provider-response" } else { "session-file-if-available" },
+            "tool_boundary_source": if has_notification_socket { "llm-proxy+session-file" } else { "session-file-or-command-trace" },
+            "snapshot_indicators": true,
+            "event_fusion": if has_notification_socket { "full" } else { "degraded" },
+            "notification_socket": has_notification_socket,
+        })
+    }
+}
+
+fn write_monitoring_capabilities_event(
+    session: &RecordingSession,
+    session_id: Option<&str>,
+    no_monitoring: bool,
+    has_notification_socket: bool,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "monitoring": monitoring_capabilities_value(no_monitoring, has_notification_socket),
+    });
+    let event =
+        SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+            kind: b"monitoring_capabilities".to_vec(),
+            target_session_id: session_id.map(|id| id.as_bytes().to_vec()),
+            description: Some(b"Agent Harbor monitoring capability profile".to_vec()),
+            payload: Some(serde_json::to_vec(&payload)?),
+            timestamp: chrono::Utc::now().timestamp() as u64,
+        });
+    let record_payload = serde_json::to_vec(&event)?;
+    session.append_record(ah_recorder::Record::AgentEvent(RecAgentEvent::new(
+        ah_recorder::now_ns(),
+        0,
+        EVENT_TAG_SESSION_INFO,
+        record_payload,
+    )))
+}
+
+fn write_session_event_record(
+    session: &RecordingSession,
+    event: &SessionEvent,
+    event_idx: u32,
+    event_kind_tag: u8,
+) -> Result<()> {
+    let payload = serde_json::to_vec(event)?;
+    session.append_record(ah_recorder::Record::AgentEvent(RecAgentEvent::new(
+        ah_recorder::now_ns(),
+        event_idx,
+        event_kind_tag,
+        payload,
+    )))
+}
+
+fn json_u64(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| value.get(*key).and_then(serde_json::Value::as_u64))
+}
+
+fn nested_json_u64(value: &serde_json::Value, path: &[&str]) -> Option<u64> {
+    let mut cursor = value;
+    for key in path {
+        cursor = cursor.get(*key)?;
+    }
+    cursor.as_u64()
+}
+
+fn append_modality_details(
+    usage: &mut ah_rest_api_contract::types::TokenUsage,
+    raw_usage: &serde_json::Value,
+    array_key: &str,
+    phase: ah_rest_api_contract::types::TokenUsagePhase,
+) {
+    let Some(details) = raw_usage.get(array_key).and_then(serde_json::Value::as_array) else {
+        return;
+    };
+
+    for detail in details {
+        let Some(modality) = detail.get("modality").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(tokens) = detail
+            .get("tokenCount")
+            .or_else(|| detail.get("tokens"))
+            .and_then(serde_json::Value::as_u64)
+        else {
+            continue;
+        };
+        usage.modality_details.push(ah_rest_api_contract::types::ModalityTokenUsage {
+            phase,
+            modality: modality.as_bytes().to_vec(),
+            tokens,
+        });
+    }
+}
+
+fn token_usage_from_llm_api_call(
+    data: &ah_core::expected_events_client::LlmApiCallData,
+) -> Option<ah_rest_api_contract::types::TokenUsage> {
+    if data.raw_usage_json.is_empty() && data.input_tokens == 0 && data.output_tokens == 0 {
+        return None;
+    }
+
+    let raw_usage = (!data.raw_usage_json.is_empty())
+        .then(|| serde_json::from_slice::<serde_json::Value>(&data.raw_usage_json).ok())
+        .flatten()
+        .map(|value| {
+            if let Some(usage) = value
+                .get("usage")
+                .or_else(|| value.get("usageMetadata"))
+                .or_else(|| value.get("message").and_then(|message| message.get("usage")))
+            {
+                usage.clone()
+            } else {
+                value
+            }
+        });
+    let mut usage = ah_rest_api_contract::types::TokenUsage {
+        source: ah_rest_api_contract::types::TokenUsageSource::ProxyResponse,
+        ..Default::default()
+    };
+
+    if data.input_tokens > 0 {
+        usage.input_tokens = Some(data.input_tokens);
+    }
+    if data.output_tokens > 0 {
+        usage.output_tokens = Some(data.output_tokens);
+    }
+
+    if let Some(raw_usage) = raw_usage.as_ref() {
+        usage.input_tokens = usage.input_tokens.or_else(|| {
+            json_u64(
+                raw_usage,
+                &["input_tokens", "prompt_tokens", "promptTokenCount"],
+            )
+        });
+        usage.output_tokens = usage.output_tokens.or_else(|| {
+            json_u64(
+                raw_usage,
+                &["output_tokens", "completion_tokens", "candidatesTokenCount"],
+            )
+        });
+        usage.total_tokens = json_u64(
+            raw_usage,
+            &["total_tokens", "totalTokens", "totalTokenCount"],
+        );
+        usage.input_cached_tokens = json_u64(raw_usage, &["input_cached_tokens"])
+            .or_else(|| nested_json_u64(raw_usage, &["prompt_tokens_details", "cached_tokens"]));
+        usage.cache_read_input_tokens = json_u64(raw_usage, &["cache_read_input_tokens"]);
+        usage.cache_creation_input_tokens = json_u64(raw_usage, &["cache_creation_input_tokens"]);
+        usage.cache_creation_ephemeral_5m_input_tokens =
+            nested_json_u64(raw_usage, &["cache_creation", "ephemeral_5m_input_tokens"]);
+        usage.cache_creation_ephemeral_1h_input_tokens =
+            nested_json_u64(raw_usage, &["cache_creation", "ephemeral_1h_input_tokens"]);
+        usage.cached_content_tokens = json_u64(raw_usage, &["cachedContentTokenCount"]);
+        usage.input_audio_tokens = json_u64(raw_usage, &["input_audio_tokens"])
+            .or_else(|| nested_json_u64(raw_usage, &["prompt_tokens_details", "audio_tokens"]));
+        usage.output_audio_tokens = json_u64(raw_usage, &["output_audio_tokens"])
+            .or_else(|| nested_json_u64(raw_usage, &["completion_tokens_details", "audio_tokens"]));
+        usage.output_reasoning_tokens =
+            json_u64(raw_usage, &["output_reasoning_tokens"]).or_else(|| {
+                nested_json_u64(
+                    raw_usage,
+                    &["completion_tokens_details", "reasoning_tokens"],
+                )
+            });
+        usage.output_thoughts_tokens =
+            json_u64(raw_usage, &["output_thoughts_tokens", "thoughtsTokenCount"]);
+        usage.accepted_prediction_tokens = json_u64(raw_usage, &["accepted_prediction_tokens"])
+            .or_else(|| {
+                nested_json_u64(
+                    raw_usage,
+                    &["completion_tokens_details", "accepted_prediction_tokens"],
+                )
+            });
+        usage.rejected_prediction_tokens = json_u64(raw_usage, &["rejected_prediction_tokens"])
+            .or_else(|| {
+                nested_json_u64(
+                    raw_usage,
+                    &["completion_tokens_details", "rejected_prediction_tokens"],
+                )
+            });
+        usage.tool_use_prompt_tokens = json_u64(
+            raw_usage,
+            &["tool_use_prompt_tokens", "toolUsePromptTokenCount"],
+        );
+        usage.server_web_search_requests = json_u64(raw_usage, &["server_web_search_requests"])
+            .or_else(|| nested_json_u64(raw_usage, &["server_tool_use", "web_search_requests"]));
+
+        append_modality_details(
+            &mut usage,
+            raw_usage,
+            "promptTokensDetails",
+            ah_rest_api_contract::types::TokenUsagePhase::Input,
+        );
+        append_modality_details(
+            &mut usage,
+            raw_usage,
+            "cacheTokensDetails",
+            ah_rest_api_contract::types::TokenUsagePhase::Cache,
+        );
+        append_modality_details(
+            &mut usage,
+            raw_usage,
+            "candidatesTokensDetails",
+            ah_rest_api_contract::types::TokenUsagePhase::Output,
+        );
+        append_modality_details(
+            &mut usage,
+            raw_usage,
+            "toolUsePromptTokensDetails",
+            ah_rest_api_contract::types::TokenUsagePhase::ToolInput,
+        );
+    }
+
+    if usage.total_tokens.is_none() {
+        if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) {
+            usage.total_tokens = Some(input.saturating_add(output));
+        }
+    }
+    if !data.raw_usage_json.is_empty() {
+        usage.raw_provider_usage_json = Some(data.raw_usage_json.clone());
+    }
+
+    Some(usage)
+}
+
+fn session_event_from_llm_api_call(
+    data: ah_core::expected_events_client::LlmApiCallData,
+) -> SessionEvent {
+    let usage = token_usage_from_llm_api_call(&data);
+    SessionEvent::LlmRequest(ah_rest_api_contract::types::SessionLlmRequestEvent {
+        model: data.model,
+        message_count: data.message_count,
+        response_summary: data.response_summary,
+        has_tool_calls: data.has_tool_calls,
+        usage,
+        is_session_tied: !data.session_id.is_empty(),
+        timestamp: data.received_at_ns / 1_000_000_000,
+    })
+}
+
+#[cfg(test)]
+mod request_capture_record_tests {
+    use super::*;
+
+    fn llm_call(
+        raw_usage_json: serde_json::Value,
+    ) -> ah_core::expected_events_client::LlmApiCallData {
+        ah_core::expected_events_client::LlmApiCallData {
+            session_id: b"api.test.local".to_vec(),
+            model: b"test-model".to_vec(),
+            message_count: 1,
+            has_tool_calls: true,
+            input_tokens: 0,
+            output_tokens: 0,
+            raw_usage_json: serde_json::to_vec(&raw_usage_json).expect("usage json"),
+            response_summary: b"ok".to_vec(),
+            received_at_ns: 2_000_000_000,
+        }
+    }
+
+    #[test]
+    fn proxy_llm_call_maps_openai_token_usage_superset() {
+        let data = llm_call(serde_json::json!({
+            "prompt_tokens": 200,
+            "completion_tokens": 100,
+            "total_tokens": 300,
+            "prompt_tokens_details": {
+                "cached_tokens": 120,
+                "audio_tokens": 5
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": 40,
+                "audio_tokens": 7,
+                "accepted_prediction_tokens": 8,
+                "rejected_prediction_tokens": 3
+            }
+        }));
+
+        let usage = token_usage_from_llm_api_call(&data).expect("usage");
+
+        assert_eq!(usage.input_tokens, Some(200));
+        assert_eq!(usage.output_tokens, Some(100));
+        assert_eq!(usage.total_tokens, Some(300));
+        assert_eq!(usage.input_cached_tokens, Some(120));
+        assert_eq!(usage.input_audio_tokens, Some(5));
+        assert_eq!(usage.output_audio_tokens, Some(7));
+        assert_eq!(usage.output_reasoning_tokens, Some(40));
+        assert_eq!(usage.accepted_prediction_tokens, Some(8));
+        assert_eq!(usage.rejected_prediction_tokens, Some(3));
+        assert!(usage.raw_provider_usage_json.is_some());
+    }
+
+    #[test]
+    fn proxy_llm_call_maps_anthropic_cache_and_server_tool_usage() {
+        let data = llm_call(serde_json::json!({
+            "input_tokens": 10,
+            "output_tokens": 3,
+            "cache_creation_input_tokens": 4,
+            "cache_read_input_tokens": 5,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 6,
+                "ephemeral_1h_input_tokens": 7
+            },
+            "server_tool_use": {
+                "web_search_requests": 2
+            }
+        }));
+
+        let usage = token_usage_from_llm_api_call(&data).expect("usage");
+
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(3));
+        assert_eq!(usage.total_tokens, Some(13));
+        assert_eq!(usage.cache_creation_input_tokens, Some(4));
+        assert_eq!(usage.cache_read_input_tokens, Some(5));
+        assert_eq!(usage.cache_creation_ephemeral_5m_input_tokens, Some(6));
+        assert_eq!(usage.cache_creation_ephemeral_1h_input_tokens, Some(7));
+        assert_eq!(usage.server_web_search_requests, Some(2));
+    }
+
+    #[test]
+    fn proxy_llm_call_maps_gemini_modality_usage() {
+        let data = llm_call(serde_json::json!({
+            "promptTokenCount": 11,
+            "candidatesTokenCount": 12,
+            "totalTokenCount": 25,
+            "cachedContentTokenCount": 3,
+            "thoughtsTokenCount": 4,
+            "toolUsePromptTokenCount": 5,
+            "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 11}],
+            "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 3}],
+            "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 12}],
+            "toolUsePromptTokensDetails": [{"modality": "TEXT", "tokenCount": 5}]
+        }));
+
+        let usage = token_usage_from_llm_api_call(&data).expect("usage");
+
+        assert_eq!(usage.input_tokens, Some(11));
+        assert_eq!(usage.output_tokens, Some(12));
+        assert_eq!(usage.total_tokens, Some(25));
+        assert_eq!(usage.cached_content_tokens, Some(3));
+        assert_eq!(usage.output_thoughts_tokens, Some(4));
+        assert_eq!(usage.tool_use_prompt_tokens, Some(5));
+        assert_eq!(usage.modality_details.len(), 4);
+    }
+
+    #[test]
+    fn monitoring_capability_profiles_distinguish_full_and_disabled_modes() {
+        let full = monitoring_capabilities_value(false, true);
+        let disabled = monitoring_capabilities_value(true, false);
+
+        assert_eq!(full["llm_request_capture"], true);
+        assert_eq!(full["event_fusion"], "full");
+        assert_eq!(disabled["llm_request_capture"], false);
+        assert_eq!(disabled["event_fusion"], "session-files-only");
+    }
+
+    #[test]
+    fn recorder_auto_socket_detection_is_limited_to_agent_start() {
+        assert!(command_is_ah_agent_start(
+            "/nix/store/example/bin/ah",
+            &["agent".to_string(), "start".to_string()]
+        ));
+        assert!(command_is_ah_agent_start(
+            "agent-harbor",
+            &["agent".to_string(), "start".to_string()]
+        ));
+        assert!(!command_is_ah_agent_start(
+            "bash",
+            &["-lc".to_string(), "ah agent start".to_string()]
+        ));
+        assert!(agent_start_args_have_request_capture_target(&[
+            "agent".to_string(),
+            "start".to_string(),
+            "--agent".to_string(),
+            "claude".to_string()
+        ]));
+        assert!(!agent_start_args_have_request_capture_target(&[
+            "agent".to_string(),
+            "start".to_string(),
+            "--agent".to_string(),
+            "mock".to_string()
+        ]));
+        assert!(agent_start_args_disable_monitoring(&[
+            "agent".to_string(),
+            "start".to_string(),
+            "--no-monitoring".to_string()
+        ]));
+    }
+}
 
 /// Runtime mode for the recorder's rendering pipeline.
 ///
@@ -178,12 +748,17 @@ impl ShimSnapshotGate {
 #[derive(Default)]
 struct DirectChildTracker {
     by_execution_id: HashMap<String, VecDeque<DirectChildKey>>,
+    /// Direct-child starts that have already been seen during this recording.
+    ///
+    /// The command trace shim can report multiple `CommandStart` events for
+    /// the same process when shell wrappers exec through several executable
+    /// paths. Some of those duplicate starts can arrive after the corresponding
+    /// `CommandEnd`, so this set intentionally keeps retired `(execution_id,
+    /// pid)` pairs instead of removing them on `pop_end`.
     seen_starts: HashSet<(String, u32)>,
 }
 
 struct DirectChildKey {
-    execution_id: String,
-    pid: u32,
     snapshot_key: String,
 }
 
@@ -198,8 +773,6 @@ impl DirectChildTracker {
             .entry(execution_id.clone())
             .or_default()
             .push_back(DirectChildKey {
-                execution_id,
-                pid,
                 snapshot_key: snapshot_key.clone(),
             });
         Some(snapshot_key)
@@ -210,7 +783,6 @@ impl DirectChildTracker {
         if self.by_execution_id.get(execution_id).is_some_and(VecDeque::is_empty) {
             self.by_execution_id.remove(execution_id);
         }
-        self.seen_starts.remove(&(key.execution_id.clone(), key.pid));
         Some(key.snapshot_key)
     }
 }
@@ -329,6 +901,14 @@ pub struct RecordArgs {
     /// hooks provide more precise snapshot timing (one per tool use).
     #[arg(long, default_value_t = false)]
     pub hooks_available: bool,
+
+    /// Disable request/command monitoring features for this recording.
+    ///
+    /// When set, terminal recording still works but request capture,
+    /// command-trace shim injection, expected-event notifications, and snapshot
+    /// indicators that depend on those sources are disabled.
+    #[arg(long = "no-monitoring", default_value_t = false)]
+    pub no_monitoring: bool,
 
     /// Path to the task manager socket for event streaming and coordination
     #[arg(long, value_name = "PATH")]
@@ -505,6 +1085,14 @@ fn decode_initial_input(text: &str) -> Vec<u8> {
     out
 }
 
+fn split_initial_input_submit(mut bytes: Vec<u8>) -> (Vec<u8>, Option<u8>) {
+    let submit = bytes.last().copied().filter(|byte| matches!(byte, b'\r' | b'\n'));
+    if submit.is_some() {
+        bytes.pop();
+    }
+    (bytes, submit)
+}
+
 /// Attempt to resize the terminal window using Crossterm
 /// This uses the SetSize command which may not work on all terminals
 /// Note: Not all terminals support programmatic resizing
@@ -583,6 +1171,21 @@ struct CmdTraceSnapshotRequest {
     execution_id: String,
 }
 
+fn push_pending_cmdtrace_snapshot(
+    queue: &SharedPendingCmdTraceSnapshots,
+    req: CmdTraceSnapshotRequest,
+) {
+    if let Ok(mut queue) = queue.lock() {
+        queue.push_back(req);
+    }
+}
+
+fn pop_pending_cmdtrace_snapshot(
+    queue: &SharedPendingCmdTraceSnapshots,
+) -> Option<CmdTraceSnapshotRequest> {
+    queue.lock().ok()?.pop_front()
+}
+
 fn process_cmdtrace_snapshot_request(
     session: &mut RecordingSession,
     hooks_active: &AtomicBool,
@@ -628,6 +1231,7 @@ struct ExpectedToolSnapshot {
 
 type SharedExpectedToolSnapshots = Arc<Mutex<VecDeque<ExpectedToolSnapshot>>>;
 type SharedSnapshottedToolResultIds = Arc<Mutex<HashSet<String>>>;
+type SharedPendingCmdTraceSnapshots = Arc<Mutex<VecDeque<CmdTraceSnapshotRequest>>>;
 
 fn push_expected_tool_snapshot(
     queue: &SharedExpectedToolSnapshots,
@@ -644,6 +1248,83 @@ fn push_expected_tool_snapshot(
 
 fn pop_expected_tool_snapshot(queue: &SharedExpectedToolSnapshots) -> Option<ExpectedToolSnapshot> {
     queue.lock().ok()?.pop_front()
+}
+
+fn copilot_file_action_from_marker_line(marker_line: &str) -> Option<&str> {
+    let trimmed = marker_line.trim_start();
+    let rest = trimmed.strip_prefix("└ ").or_else(|| trimmed.strip_prefix("● "))?;
+    let (action, _tail) = rest.split_once(' ')?;
+    matches!(action, "Create" | "Edit" | "Delete").then_some(action)
+}
+
+fn expected_tool_snapshot_matches_copilot_file_action(
+    expected: &ExpectedToolSnapshot,
+    action: &str,
+) -> bool {
+    let tool_name = expected.tool_name.to_ascii_lowercase();
+    let tool_use_id = expected.tool_use_id.to_ascii_lowercase();
+    let expected_text = format!("{tool_name} {tool_use_id}");
+
+    match action {
+        "Create" => {
+            expected_text.contains("write")
+                || expected_text.contains("create")
+                || expected_text.contains("add")
+        }
+        "Edit" => {
+            expected_text.contains("edit")
+                || expected_text.contains("update")
+                || expected_text.contains("modify")
+        }
+        "Delete" => expected_text.contains("delete") || expected_text.contains("remove"),
+        _ => false,
+    }
+}
+
+fn expected_tool_snapshot_has_copilot_file_action(expected: &ExpectedToolSnapshot) -> bool {
+    ["Create", "Edit", "Delete"]
+        .into_iter()
+        .any(|action| expected_tool_snapshot_matches_copilot_file_action(expected, action))
+}
+
+fn should_defer_tool_result_to_copilot_terminal_marker(tool_name: &str, tool_use_id: &str) -> bool {
+    let expected = ExpectedToolSnapshot {
+        tool_name: tool_name.to_string(),
+        tool_use_id: tool_use_id.to_string(),
+    };
+    expected_tool_snapshot_has_copilot_file_action(&expected)
+}
+
+fn terminal_marker_matches_expected_tool_snapshot(
+    marker_kind: TerminalToolMarkerKind,
+    marker_line: &str,
+    expected: &ExpectedToolSnapshot,
+) -> bool {
+    match marker_kind {
+        TerminalToolMarkerKind::CopilotNativeFileTool => {
+            copilot_file_action_from_marker_line(marker_line).is_some_and(|action| {
+                expected_tool_snapshot_matches_copilot_file_action(expected, action)
+            })
+        }
+        TerminalToolMarkerKind::GooseDeveloperToolBlock => true,
+    }
+}
+
+fn terminal_marker_expected_mismatch_reason(
+    queue: &SharedExpectedToolSnapshots,
+    marker_kind: TerminalToolMarkerKind,
+    marker_line: &str,
+) -> Option<String> {
+    let queue = queue.lock().ok()?;
+    let expected = queue.front()?;
+    (!terminal_marker_matches_expected_tool_snapshot(marker_kind, marker_line, expected)).then(
+        || {
+            format!(
+                "mismatched_expected tool={} id={}",
+                expected.tool_name, expected.tool_use_id
+            )
+        },
+    )
 }
 
 fn remove_expected_tool_snapshot(
@@ -736,6 +1417,12 @@ struct GooseRenderedToolBlock {
     header_line: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexRenderedToolBlock {
+    ordinal: usize,
+    marker_line: String,
+}
+
 #[derive(Debug, Default)]
 struct CopilotNativeFileToolMarkerDetector {
     visible_line: Vec<u8>,
@@ -795,7 +1482,7 @@ impl CopilotNativeFileToolMarkerDetector {
             markers.push(TerminalToolMarker {
                 kind: TerminalToolMarkerKind::CopilotNativeFileTool,
                 end,
-                line: visible_line.trim_end().to_string(),
+                line: visible_line.trim().to_string(),
             });
         }
     }
@@ -803,6 +1490,11 @@ impl CopilotNativeFileToolMarkerDetector {
 
 #[derive(Debug, Default)]
 struct GooseRenderedToolBlockDetector {
+    emitted_completed_blocks: usize,
+}
+
+#[derive(Debug, Default)]
+struct CodexRenderedToolBlockDetector {
     emitted_completed_blocks: usize,
 }
 
@@ -816,6 +1508,48 @@ impl GooseRenderedToolBlockDetector {
         self.emitted_completed_blocks += new_blocks.len();
         new_blocks
     }
+}
+
+impl CodexRenderedToolBlockDetector {
+    fn observe(&mut self, state: &TerminalState) -> Vec<CodexRenderedToolBlock> {
+        let completed_blocks = completed_codex_rendered_tool_blocks(state);
+        let new_blocks = completed_blocks
+            .into_iter()
+            .skip(self.emitted_completed_blocks)
+            .collect::<Vec<_>>();
+        self.emitted_completed_blocks += new_blocks.len();
+        new_blocks
+    }
+}
+
+fn completed_codex_rendered_tool_blocks(state: &TerminalState) -> Vec<CodexRenderedToolBlock> {
+    let mut completed_blocks = Vec::new();
+    let mut ordinal = 0usize;
+    let total = state.total_output_lines();
+
+    for idx in 0..total {
+        let Some(content) = state.line_content_by_line_index(LineIndex(idx)) else {
+            continue;
+        };
+        if !TerminalState::is_completed_codex_tui_tool_marker(&content) {
+            continue;
+        }
+
+        ordinal += 1;
+        let has_following_segment_boundary = ((idx + 1)..total).any(|following_idx| {
+            state
+                .line_content_by_line_index(LineIndex(following_idx))
+                .is_some_and(|line| line.trim_start().starts_with("• "))
+        });
+        if has_following_segment_boundary {
+            completed_blocks.push(CodexRenderedToolBlock {
+                ordinal,
+                marker_line: content.trim_end().to_string(),
+            });
+        }
+    }
+
+    completed_blocks
 }
 
 fn completed_goose_rendered_tool_blocks(state: &TerminalState) -> Vec<GooseRenderedToolBlock> {
@@ -1821,11 +2555,38 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Expected-event notification settings are needed before command-trace
     // setup so the recorder can avoid injecting the shim when protocol
     // ToolResult or terminal-marker snapshots are the configured mechanism.
-    let notification_socket_path = args
-        .notification_socket
-        .clone()
-        .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok());
+    let mut notification_socket_temp_dir = None;
+    let auto_notification_socket_path = if !args.no_monitoring
+        && env::var("AH_REQUEST_CAPTURE").ok().as_deref() != Some("0")
+        && env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() != Some("1")
+        && args.notification_socket.is_none()
+        && env::var_os("AH_NOTIFICATION_SOCKET").is_none()
+        && command_is_ah_agent_start(&args.command, &args.args)
+        && agent_start_args_have_request_capture_target(&args.args)
+        && !agent_start_args_disable_monitoring(&args.args)
+        && request_capture_wrapper_prereqs_available()
+    {
+        let dir = tempfile::tempdir().context("Failed to create notification socket directory")?;
+        let path = dir.path().join("events.sock").to_string_lossy().into_owned();
+        notification_socket_temp_dir = Some(dir);
+        Some(path)
+    } else {
+        None
+    };
+    let _notification_socket_temp_dir = notification_socket_temp_dir;
+
+    let notification_socket_path = if args.no_monitoring {
+        None
+    } else {
+        args.notification_socket
+            .clone()
+            .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok())
+            .or(auto_notification_socket_path)
+    };
     let has_notification_socket = notification_socket_path.is_some();
+    if let Some(socket_path) = notification_socket_path.as_ref() {
+        pty_config.env_vars.push(("AH_NOTIFICATION_SOCKET".into(), socket_path.clone()));
+    }
     let tool_result_snapshot_delay_ms = env::var("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -1848,6 +2609,42 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             )
         })
         .unwrap_or(false);
+    let copilot_command_or_args = std::iter::once(args.command.as_str())
+        .chain(args.args.iter().map(String::as_str))
+        .any(|value| {
+            matches!(value, "copilot" | "copilot.exe")
+                || Path::new(value)
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| matches!(name, "copilot" | "copilot.exe"))
+        });
+    let copilot_terminal_marker_snapshots_enabled =
+        env::var("AH_COPILOT_TERMINAL_MARKER_SNAPSHOTS")
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
+            || copilot_command_or_args
+            || env::var_os("COPILOT_PROVIDER_BASE_URL").is_some();
+    let codex_command = Path::new(args.command.as_str())
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| matches!(name, "codex" | "codex.exe"));
+    let codex_exec_mode = args.args.iter().any(|arg| arg == "exec");
+    let codex_tui_tool_boundary_snapshots_enabled =
+        env::var("AH_CODEX_TUI_TOOL_BOUNDARY_SNAPSHOTS")
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(codex_command && !codex_exec_mode);
 
     // ── Command Trace Bridge for shim-triggered snapshots ──────────────
     //
@@ -1887,11 +2684,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     let uses_protocol_tool_result_snapshots =
         has_notification_socket && tool_result_snapshots_enabled;
-    let uses_terminal_marker_snapshots = goose_terminal_marker_snapshots_enabled;
-    let inject_command_trace_shim = (!args.hooks_available
-        && !uses_protocol_tool_result_snapshots
-        && !uses_terminal_marker_snapshots)
-        || args.agent_activity_ui;
+    let uses_terminal_marker_snapshots =
+        goose_terminal_marker_snapshots_enabled || copilot_terminal_marker_snapshots_enabled;
+    let inject_command_trace_shim = !args.no_monitoring
+        && ((!args.hooks_available
+            && !uses_protocol_tool_result_snapshots
+            && !uses_terminal_marker_snapshots)
+            || args.agent_activity_ui);
     if inject_command_trace_shim {
         // Propagate AH_CMDTRACE_SOCKET and AH_CMDTRACE_ENABLED to child
         // processes so the shim knows where to send events.
@@ -1949,6 +2748,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut shim_snapshot_id_counter: u64 = 1_000_000;
     let mut terminal_marker_snapshot_id_counter: u64 = 2_000_000;
     let mut copilot_terminal_marker_detector = CopilotNativeFileToolMarkerDetector::default();
+    let mut codex_rendered_tool_block_detector = CodexRenderedToolBlockDetector::default();
     let mut goose_rendered_tool_block_detector = GooseRenderedToolBlockDetector::default();
 
     // Channel for inbound inject messages coming from task manager socket
@@ -2084,28 +2884,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         None
     };
 
-    // Give IPC server time to start accepting connections
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-    // Spawn command in PTY
-    let (mut recorder, rx) = PtyRecorder::spawn(&args.command, &args.args, pty_config.clone())
-        .context("Failed to spawn command in PTY")?;
-
-    info!("Command spawned, starting capture");
-
-    if let Some(bytes) = initial_input {
-        let inject_tx = tm_inject_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(initial_input_delay_ms)).await;
-            let _ = inject_tx.send(bytes);
-        });
-    }
-
-    // Get the agent's PID so the command trace forwarding task can filter
-    // events to only direct children of the agent process.
-    let agent_pid = recorder.child_pid();
-    debug!(agent_pid = ?agent_pid, "Agent process PID for command trace filtering");
-
     // AHR-Event-Fusion spec hooks_available policy:
     //   - hooks available → shim snapshots suppressed (hooks are more precise)
     //   - hooks unavailable → shim snapshots are the only trigger
@@ -2137,13 +2915,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         Arc::new(Mutex::new(VecDeque::new()));
     let snapshotted_tool_result_ids: SharedSnapshottedToolResultIds =
         Arc::new(Mutex::new(HashSet::new()));
+    let pending_codex_tui_tool_result_snapshots: SharedPendingCmdTraceSnapshots =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let (llm_request_event_tx, mut llm_request_event_rx) =
+        mpsc::unbounded_channel::<SessionEvent>();
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
         let pending_tool_snapshots = pending_expected_tool_snapshots.clone();
         let snapshotted_result_ids = snapshotted_tool_result_ids.clone();
+        let pending_codex_tui_snapshots = pending_codex_tui_tool_result_snapshots.clone();
         let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
+        let llm_request_event_tx = llm_request_event_tx.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
+        let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
         tokio::spawn(async move {
             // Retry connection with backoff — the proxy may not be ready yet
             let mut client = None;
@@ -2189,14 +2974,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
                 let mut trace_idx: u32 = 0;
                 let write_trace = |idx: u32, msg: &str| {
-                    if let Some(ref path) = trace_path {
-                        use std::io::Write;
-                        if let Ok(mut f) =
-                            std::fs::OpenOptions::new().create(true).append(true).open(path)
-                        {
-                            let _ = writeln!(f, "[expected #{:03}] {}", idx, msg);
-                        }
-                    }
+                    append_snapshot_trace_line(
+                        trace_path.as_deref(),
+                        &format!("expected #{idx:03}"),
+                        msg,
+                    );
                 };
 
                 loop {
@@ -2223,27 +3005,30 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 );
                                 seen_tool_use_ids.insert(tool_use_id);
                             } else {
-                                seen_tool_use_ids.insert(tool_use_id.clone());
-                                seen_modifying_tool_use_ids.insert(tool_use_id.clone());
-                                push_expected_tool_snapshot(
-                                    &pending_tool_snapshots,
-                                    tool_name,
-                                    &tool_use_id,
-                                );
-                                let prev = pending.load(Ordering::SeqCst);
-                                trace_idx += 1;
-                                write_trace(
-                                    trace_idx,
-                                    &format!(
-                                        "EXPECTED tool={} id={} may_modify_fs=true pending={}",
-                                        tool_name, tool_use_id, prev + 1,
-                                    ),
-                                );
-                                pending.fetch_add(1, Ordering::SeqCst);
+                                let pending_count = with_snapshot_trace_log_lock(|| {
+                                    seen_tool_use_ids.insert(tool_use_id.clone());
+                                    seen_modifying_tool_use_ids.insert(tool_use_id.clone());
+                                    push_expected_tool_snapshot(
+                                        &pending_tool_snapshots,
+                                        tool_name,
+                                        &tool_use_id,
+                                    );
+                                    let pending_count = pending.fetch_add(1, Ordering::SeqCst) + 1;
+                                    trace_idx += 1;
+                                    append_snapshot_trace_line_unlocked(
+                                        trace_path.as_deref(),
+                                        &format!("expected #{trace_idx:03}"),
+                                        &format!(
+                                            "EXPECTED tool={} id={} may_modify_fs=true pending={}",
+                                            tool_name, tool_use_id, pending_count,
+                                        ),
+                                    );
+                                    pending_count
+                                });
                                 debug!(
                                     tool_name,
                                     tool_use_id = tool_use_id.as_str(),
-                                    pending_count = prev + 1,
+                                    pending_count,
                                     "Received expected event from LLM proxy"
                                 );
                             }
@@ -2302,32 +3087,57 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         tool_name, tool_use_id
                                     ),
                                 );
+                            } else if copilot_terminal_marker_snapshots_enabled
+                                && should_defer_tool_result_to_copilot_terminal_marker(
+                                    tool_name,
+                                    &tool_use_id,
+                                )
+                            {
+                                seen_tool_result_ids.insert(tool_use_id.clone());
+                                write_trace(
+                                    trace_idx,
+                                    &format!(
+                                        "TOOL_RESULT tool={} id={} SKIPPED(copilot_terminal_marker_pending)",
+                                        tool_name, tool_use_id
+                                    ),
+                                );
                             } else {
                                 seen_tool_result_ids.insert(tool_use_id.clone());
-                                match try_consume_pending_expected_event(&pending) {
-                                    Some(pending_remaining) => {
-                                        let _ = remove_expected_tool_snapshot(
-                                            &pending_tool_snapshots,
-                                            &tool_use_id,
-                                        );
-                                        mark_snapshotted_tool_result_id(
-                                            &snapshotted_result_ids,
-                                            &tool_use_id,
-                                        );
-                                        write_trace(
-                                            trace_idx,
-                                            &format!(
-                                                "TOOL_RESULT tool={} id={} ACCEPTED(pending_remaining={})",
-                                                tool_name, tool_use_id, pending_remaining
-                                            ),
-                                        );
+                                let accepted_pending_remaining = with_snapshot_trace_log_lock(|| {
+                                    let pending_remaining =
+                                        try_consume_pending_expected_event(&pending)?;
+                                    let _ = remove_expected_tool_snapshot(
+                                        &pending_tool_snapshots,
+                                        &tool_use_id,
+                                    );
+                                    mark_snapshotted_tool_result_id(
+                                        &snapshotted_result_ids,
+                                        &tool_use_id,
+                                    );
+                                    append_snapshot_trace_line_unlocked(
+                                        trace_path.as_deref(),
+                                        &format!("expected #{trace_idx:03}"),
+                                        &format!(
+                                            "TOOL_RESULT tool={} id={} ACCEPTED(pending_remaining={})",
+                                            tool_name, tool_use_id, pending_remaining
+                                        ),
+                                    );
+                                    Some(pending_remaining)
+                                });
+                                match accepted_pending_remaining {
+                                    Some(_pending_remaining) => {
                                         let req = CmdTraceSnapshotRequest {
                                             execution_id: tool_result_snapshot_execution_id(
                                                 tool_name,
                                                 &tool_use_id,
                                             ),
                                         };
-                                        if tool_result_snapshot_delay.is_zero() {
+                                        if defer_tool_results_to_codex_tui_boundaries {
+                                            push_pending_cmdtrace_snapshot(
+                                                &pending_codex_tui_snapshots,
+                                                req,
+                                            );
+                                        } else if tool_result_snapshot_delay.is_zero() {
                                             let _ = tool_result_snapshot_tx.send(req);
                                         } else {
                                             let tx = tool_result_snapshot_tx.clone();
@@ -2352,8 +3162,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 }
                             }
                         }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)) => {
+                            let _ = llm_request_event_tx.send(session_event_from_llm_api_call(data));
+                        }
                         Ok(_) => {
-                            // LlmApiCall, SubAgentBoundary — skip
+                            // SubAgentBoundary — skip
                         }
                         Err(ah_core::expected_events_client::ExpectedEventsClientError::ConnectionClosed) => {
                             debug!("Notification socket connection closed");
@@ -2369,18 +3182,58 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         });
     }
 
+    // Give IPC server time to start accepting connections and give the
+    // expected-event listener a chance to subscribe before fast non-interactive
+    // agents can complete their first LLM/tool round. Without this ordering,
+    // protocol ToolResult snapshot mode can lose all expected events because
+    // the notification transport is broadcast-only.
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+    // Spawn command in PTY
+    let (mut recorder, rx) = PtyRecorder::spawn(&args.command, &args.args, pty_config.clone())
+        .context("Failed to spawn command in PTY")?;
+
+    info!("Command spawned, starting capture");
+
+    if let Some(bytes) = initial_input {
+        let inject_tx = tm_inject_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(initial_input_delay_ms)).await;
+            let (text_bytes, submit_byte) = split_initial_input_submit(bytes);
+            if !text_bytes.is_empty() {
+                let _ = inject_tx.send(text_bytes);
+            }
+            if let Some(submit_byte) = submit_byte {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = inject_tx.send(vec![submit_byte]);
+            }
+        });
+    }
+
+    // Get the agent's PID so the command trace forwarding task can filter
+    // events to only direct children of the agent process.
+    let agent_pid = recorder.child_pid();
+    debug!(agent_pid = ?agent_pid, "Agent process PID for command trace filtering");
+
     let terminal_marker_trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
     let write_terminal_marker_trace = |msg: &str| {
-        if let Some(ref path) = terminal_marker_trace_path {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(f, "[terminal-marker] {}", msg);
-            }
-        }
+        append_snapshot_trace_line(
+            terminal_marker_trace_path.as_deref(),
+            "terminal-marker",
+            msg,
+        );
     };
     write_terminal_marker_trace(&format!(
         "GOOSE_DEVELOPER_TOOL_BLOCK enabled={}",
         goose_terminal_marker_snapshots_enabled
+    ));
+    write_terminal_marker_trace(&format!(
+        "COPILOT_NATIVE_FILE_TOOL enabled={}",
+        copilot_terminal_marker_snapshots_enabled
+    ));
+    write_terminal_marker_trace(&format!(
+        "CODEX_TUI_TOOL_BOUNDARY enabled={}",
+        codex_tui_tool_boundary_snapshots_enabled
     ));
 
     // Spawn the command trace forwarding task now that we know the agent PID.
@@ -2396,13 +3249,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // Trace log for debugging snapshot acceptance/rejection
         let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
         let write_trace = |msg: &str| {
-            if let Some(ref path) = trace_path {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
-                {
-                    let _ = writeln!(f, "[cmdtrace] {}", msg);
-                }
-            }
+            append_snapshot_trace_line(trace_path.as_deref(), "cmdtrace", msg);
         };
         write_trace(&format!(
             "task started, agent_pid={:?}, has_notification_socket={}",
@@ -2420,27 +3267,32 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 }) => {
                     // Track processes whose parent is the agent
                     let is_direct = agent_pid.is_some() && parent_pid == agent_pid;
-                    write_trace(&format!(
-                        "START exe={} pid={} ppid={:?} direct={}",
-                        executable, pid, parent_pid, is_direct
-                    ));
 
                     if is_direct {
                         let snapshot_key = direct_children.track_start(execution_id.clone(), pid);
-                        debug!(
-                            execution_id = %execution_id,
-                            pid = pid,
-                            parent_pid = ?parent_pid,
-                            executable = %executable,
-                            "Tracking direct child of agent process"
-                        );
-                        if snapshot_key.is_none() {
+                        if snapshot_key.is_some() {
+                            write_trace(&format!(
+                                "START exe={} pid={} ppid={:?} direct=true",
+                                executable, pid, parent_pid
+                            ));
+                            debug!(
+                                execution_id = %execution_id,
+                                pid = pid,
+                                parent_pid = ?parent_pid,
+                                executable = %executable,
+                                "Tracking direct child of agent process"
+                            );
+                        } else {
                             write_trace(&format!(
                                 "START exe={} pid={} id={} SKIPPED(duplicate_start)",
                                 executable, pid, execution_id
                             ));
                         }
                     } else {
+                        write_trace(&format!(
+                            "START exe={} pid={} ppid={:?} direct=false",
+                            executable, pid, parent_pid
+                        ));
                         trace!(
                             execution_id = %execution_id,
                             pid = pid,
@@ -2483,27 +3335,45 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 ));
                                 continue;
                             }
-                            match snapshot_gate
-                                .try_accept_expected(&snapshot_key, &pending_expected_for_shim)
-                            {
-                                ShimSnapshotGateDecision::Accepted { pending_remaining } => {
-                                    write_trace(&format!(
-                                        "END {} key={} exit={:?} ACCEPTED(pending_remaining={})",
-                                        execution_id, snapshot_key, exit_code, pending_remaining
-                                    ));
-                                }
+                            let gate_decision = with_snapshot_trace_log_lock(|| {
+                                let decision = snapshot_gate
+                                    .try_accept_expected(&snapshot_key, &pending_expected_for_shim);
+                                let msg = match decision {
+                                    ShimSnapshotGateDecision::Accepted { pending_remaining } => {
+                                        format!(
+                                            "END {} key={} exit={:?} ACCEPTED(pending_remaining={})",
+                                            execution_id,
+                                            snapshot_key,
+                                            exit_code,
+                                            pending_remaining
+                                        )
+                                    }
+                                    ShimSnapshotGateDecision::RejectedNoPending => {
+                                        format!(
+                                            "END {} key={} exit={:?} REJECTED(no_pending_expected)",
+                                            execution_id, snapshot_key, exit_code
+                                        )
+                                    }
+                                    ShimSnapshotGateDecision::RejectedAlreadySnapshotted => {
+                                        format!(
+                                            "END {} key={} exit={:?} REJECTED(already_snapshotted)",
+                                            execution_id, snapshot_key, exit_code
+                                        )
+                                    }
+                                };
+                                append_snapshot_trace_line_unlocked(
+                                    trace_path.as_deref(),
+                                    "cmdtrace",
+                                    &msg,
+                                );
+                                decision
+                            });
+                            match gate_decision {
+                                ShimSnapshotGateDecision::Accepted { .. } => {}
                                 ShimSnapshotGateDecision::RejectedNoPending => {
-                                    write_trace(&format!(
-                                        "END {} key={} exit={:?} REJECTED(no_pending_expected)",
-                                        execution_id, snapshot_key, exit_code
-                                    ));
                                     continue;
                                 }
                                 ShimSnapshotGateDecision::RejectedAlreadySnapshotted => {
-                                    write_trace(&format!(
-                                        "END {} key={} exit={:?} REJECTED(already_snapshotted)",
-                                        execution_id, snapshot_key, exit_code
-                                    ));
                                     continue;
                                 }
                             }
@@ -2579,27 +3449,42 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         ));
                         continue;
                     }
-                    match snapshot_gate
-                        .try_accept_expected(&execution_id, &pending_expected_for_shim)
-                    {
-                        ShimSnapshotGateDecision::Accepted { pending_remaining } => {
-                            write_trace(&format!(
-                                "FILE_WRITE path={} bytes={} ACCEPTED(pending_remaining={})",
-                                file_path, bytes_written, pending_remaining
-                            ));
-                        }
+                    let gate_decision = with_snapshot_trace_log_lock(|| {
+                        let decision = snapshot_gate
+                            .try_accept_expected(&execution_id, &pending_expected_for_shim);
+                        let msg = match decision {
+                            ShimSnapshotGateDecision::Accepted { pending_remaining } => {
+                                format!(
+                                    "FILE_WRITE path={} bytes={} ACCEPTED(pending_remaining={})",
+                                    file_path, bytes_written, pending_remaining
+                                )
+                            }
+                            ShimSnapshotGateDecision::RejectedNoPending => {
+                                format!(
+                                    "FILE_WRITE path={} bytes={} REJECTED(no_pending_expected)",
+                                    file_path, bytes_written
+                                )
+                            }
+                            ShimSnapshotGateDecision::RejectedAlreadySnapshotted => {
+                                format!(
+                                    "FILE_WRITE path={} bytes={} REJECTED(already_snapshotted)",
+                                    file_path, bytes_written
+                                )
+                            }
+                        };
+                        append_snapshot_trace_line_unlocked(
+                            trace_path.as_deref(),
+                            "cmdtrace",
+                            &msg,
+                        );
+                        decision
+                    });
+                    match gate_decision {
+                        ShimSnapshotGateDecision::Accepted { .. } => {}
                         ShimSnapshotGateDecision::RejectedNoPending => {
-                            write_trace(&format!(
-                                "FILE_WRITE path={} bytes={} REJECTED(no_pending_expected)",
-                                file_path, bytes_written
-                            ));
                             continue;
                         }
                         ShimSnapshotGateDecision::RejectedAlreadySnapshotted => {
-                            write_trace(&format!(
-                                "FILE_WRITE path={} bytes={} REJECTED(already_snapshotted)",
-                                file_path, bytes_written
-                            ));
                             continue;
                         }
                     }
@@ -2662,6 +3547,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         Some(recording_terminal_state.clone()),
     );
     debug!("RecordingSession created");
+    if let Err(error) = write_monitoring_capabilities_event(
+        &session,
+        args.session_id.as_deref(),
+        args.no_monitoring,
+        has_notification_socket,
+    ) {
+        warn!(%error, "Failed to write monitoring capabilities event to AHR");
+    }
 
     // Set up write_reply callback on TerminalState for DSR responses
     {
@@ -2918,6 +3811,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
+    let mut agent_event_idx: u32 = 1;
     loop {
         trace!("Main loop tick start");
 
@@ -3466,6 +4360,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                 }
             }
+            llm_request_event = llm_request_event_rx.recv() => {
+                if let Some(event) = llm_request_event {
+                    if let Err(error) = write_session_event_record(
+                        &session,
+                        &event,
+                        agent_event_idx,
+                        EVENT_TAG_AGENT_MESSAGE,
+                    ) {
+                        warn!(%error, "Failed to write LLM request event to AHR");
+                    } else {
+                        agent_event_idx = agent_event_idx.saturating_add(1);
+                    }
+                }
+            }
             // Process PTY events directly from the session
             pty_event = session.next_event() => {
                 match pty_event {
@@ -3575,19 +4483,67 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     )
                                     .await
                                     {
-                                        if let Some(pending_remaining) =
-                                            try_consume_pending_expected_event(
-                                                &pending_expected_events,
-                                            )
-                                        {
-                                            if let Some(expected) = pop_expected_tool_snapshot(
-                                                &pending_expected_tool_snapshots,
-                                            ) {
-                                                mark_snapshotted_tool_result_id(
-                                                    &snapshotted_tool_result_ids,
-                                                    &expected.tool_use_id,
-                                                );
-                                            }
+                                        let accepted_pending_remaining =
+                                            with_snapshot_trace_log_lock(|| {
+                                                if let Some(reason) =
+                                                    terminal_marker_expected_mismatch_reason(
+                                                        &pending_expected_tool_snapshots,
+                                                        marker_kind,
+                                                        &marker_line,
+                                                    )
+                                                {
+                                                    append_snapshot_trace_line_unlocked(
+                                                        terminal_marker_trace_path.as_deref(),
+                                                        "terminal-marker",
+                                                        &format!(
+                                                            "{} line={:?} REJECTED({})",
+                                                            marker_kind.trace_name(),
+                                                            marker_line,
+                                                            reason
+                                                        ),
+                                                    );
+                                                    None
+                                                } else if let Some(pending_remaining) =
+                                                    try_consume_pending_expected_event(
+                                                        &pending_expected_events,
+                                                    )
+                                                {
+                                                    if let Some(expected) =
+                                                        pop_expected_tool_snapshot(
+                                                            &pending_expected_tool_snapshots,
+                                                        )
+                                                    {
+                                                        mark_snapshotted_tool_result_id(
+                                                            &snapshotted_tool_result_ids,
+                                                            &expected.tool_use_id,
+                                                        );
+                                                    }
+                                                    append_snapshot_trace_line_unlocked(
+                                                        terminal_marker_trace_path.as_deref(),
+                                                        "terminal-marker",
+                                                        &format!(
+                                                            "{} line={:?} ACCEPTED(pending_remaining={})",
+                                                            marker_kind.trace_name(),
+                                                            marker_line,
+                                                            pending_remaining
+                                                        ),
+                                                    );
+                                                    Some(pending_remaining)
+                                                } else {
+                                                    append_snapshot_trace_line_unlocked(
+                                                        terminal_marker_trace_path.as_deref(),
+                                                        "terminal-marker",
+                                                        &format!(
+                                                            "{} line={:?} REJECTED(no_pending_expected_after_wait)",
+                                                            marker_kind.trace_name(),
+                                                            marker_line
+                                                        ),
+                                                    );
+                                                    None
+                                                }
+                                            });
+
+                                        if accepted_pending_remaining.is_some() {
                                             let snapshot_id = terminal_marker_snapshot_id_counter;
                                             terminal_marker_snapshot_id_counter += 1;
                                             let ts_ns = ah_recorder::now_ns();
@@ -3596,13 +4552,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 marker_kind.snapshot_label_prefix(),
                                                 snapshot_id
                                             );
-
-                                            write_terminal_marker_trace(&format!(
-                                                "{} line={:?} ACCEPTED(pending_remaining={})",
-                                                marker_kind.trace_name(),
-                                                marker_line,
-                                                pending_remaining
-                                            ));
 
                                             if let Err(e) =
                                                 session.process_snapshot_event_with_correlation(
@@ -3616,12 +4565,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 error!(error = %e, "Failed to process Copilot terminal-marker snapshot");
                                             }
                                             needs_redraw = true;
-                                        } else {
-                                            write_terminal_marker_trace(&format!(
-                                                "{} line={:?} REJECTED(no_pending_expected_after_wait)",
-                                                marker_kind.trace_name(),
-                                                marker_line
-                                            ));
                                         }
                                     } else {
                                         write_terminal_marker_trace(&format!(
@@ -3646,6 +4589,41 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                             if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
                                 && has_notification_socket
+                                && codex_tui_tool_boundary_snapshots_enabled
+                            {
+                                let completed_blocks = {
+                                    let terminal_state = recording_terminal_state.borrow();
+                                    codex_rendered_tool_block_detector.observe(&terminal_state)
+                                };
+
+                                for block in completed_blocks {
+                                    if let Some(req) = pop_pending_cmdtrace_snapshot(
+                                        &pending_codex_tui_tool_result_snapshots,
+                                    ) {
+                                        write_terminal_marker_trace(&format!(
+                                            "CODEX_TUI_TOOL_BOUNDARY line={:?} ACCEPTED(ordinal={})",
+                                            block.marker_line,
+                                            block.ordinal
+                                        ));
+                                        if process_cmdtrace_snapshot_request(
+                                            &mut session,
+                                            &hooks_active,
+                                            &mut shim_snapshot_id_counter,
+                                            req,
+                                        ) {
+                                            needs_redraw = true;
+                                        }
+                                    } else {
+                                        write_terminal_marker_trace(&format!(
+                                            "CODEX_TUI_TOOL_BOUNDARY line={:?} REJECTED(no_pending_tool_result)",
+                                            block.marker_line
+                                        ));
+                                    }
+                                }
+                            }
+
+                            if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
+                                && has_notification_socket
                                 && goose_terminal_marker_snapshots_enabled
                             {
                                 let completed_blocks = {
@@ -3660,19 +4638,49 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     if wait_for_pending_expected_event(&pending_expected_events)
                                         .await
                                     {
-                                        if let Some(pending_remaining) =
-                                            try_consume_pending_expected_event(
-                                                &pending_expected_events,
-                                            )
-                                        {
-                                            if let Some(expected) = pop_expected_tool_snapshot(
-                                                &pending_expected_tool_snapshots,
-                                            ) {
-                                                mark_snapshotted_tool_result_id(
-                                                    &snapshotted_tool_result_ids,
-                                                    &expected.tool_use_id,
-                                                );
-                                            }
+                                        let accepted_pending_remaining =
+                                            with_snapshot_trace_log_lock(|| {
+                                                if let Some(pending_remaining) =
+                                                    try_consume_pending_expected_event(
+                                                        &pending_expected_events,
+                                                    )
+                                                {
+                                                    if let Some(expected) =
+                                                        pop_expected_tool_snapshot(
+                                                            &pending_expected_tool_snapshots,
+                                                        )
+                                                    {
+                                                        mark_snapshotted_tool_result_id(
+                                                            &snapshotted_tool_result_ids,
+                                                            &expected.tool_use_id,
+                                                        );
+                                                    }
+                                                    append_snapshot_trace_line_unlocked(
+                                                        terminal_marker_trace_path.as_deref(),
+                                                        "terminal-marker",
+                                                        &format!(
+                                                            "{} line={:?} ACCEPTED(pending_remaining={})",
+                                                            marker_kind.trace_name(),
+                                                            marker_line,
+                                                            pending_remaining
+                                                        ),
+                                                    );
+                                                    Some(pending_remaining)
+                                                } else {
+                                                    append_snapshot_trace_line_unlocked(
+                                                        terminal_marker_trace_path.as_deref(),
+                                                        "terminal-marker",
+                                                        &format!(
+                                                            "{} line={:?} REJECTED(no_pending_expected_after_wait)",
+                                                            marker_kind.trace_name(),
+                                                            marker_line
+                                                        ),
+                                                    );
+                                                    None
+                                                }
+                                            });
+
+                                        if accepted_pending_remaining.is_some() {
                                             let snapshot_id = terminal_marker_snapshot_id_counter;
                                             terminal_marker_snapshot_id_counter += 1;
                                             let ts_ns = ah_recorder::now_ns();
@@ -3682,13 +4690,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 block.ordinal,
                                                 snapshot_id
                                             );
-
-                                            write_terminal_marker_trace(&format!(
-                                                "{} line={:?} ACCEPTED(pending_remaining={})",
-                                                marker_kind.trace_name(),
-                                                marker_line,
-                                                pending_remaining
-                                            ));
 
                                             if let Err(e) =
                                                 session.process_snapshot_event_with_correlation(
@@ -3702,12 +4703,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 error!(error = %e, "Failed to process Goose terminal-marker snapshot");
                                             }
                                             needs_redraw = true;
-                                        } else {
-                                            write_terminal_marker_trace(&format!(
-                                                "{} line={:?} REJECTED(no_pending_expected_after_wait)",
-                                                marker_kind.trace_name(),
-                                                marker_line
-                                            ));
                                         }
                                     } else {
                                         write_terminal_marker_trace(&format!(
@@ -3950,6 +4945,17 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let drain_deadline = std::time::Instant::now() + Duration::from_millis(drain_timeout_ms);
     loop {
         let mut drained_any = false;
+        while let Some(req) =
+            pop_pending_cmdtrace_snapshot(&pending_codex_tui_tool_result_snapshots)
+        {
+            drained_any = true;
+            let _ = process_cmdtrace_snapshot_request(
+                &mut session,
+                &hooks_active,
+                &mut shim_snapshot_id_counter,
+                req,
+            );
+        }
         while let Ok(req) = cmdtrace_snapshot_rx.try_recv() {
             drained_any = true;
             let _ = process_cmdtrace_snapshot_request(
@@ -4529,10 +5535,12 @@ mod esc_action_tests {
 #[cfg(test)]
 mod shim_snapshot_gate_tests {
     use super::{
-        CopilotNativeFileToolMarkerDetector, DirectChildTracker, ExpectedToolSnapshot,
-        GooseRenderedToolBlockDetector, ShimSnapshotGate, ShimSnapshotGateDecision,
-        pop_expected_tool_snapshot, push_expected_tool_snapshot, scan_dir_for_shim_lib,
-        tool_result_snapshot_execution_id,
+        CodexRenderedToolBlockDetector, CopilotNativeFileToolMarkerDetector, DirectChildTracker,
+        ExpectedToolSnapshot, GooseRenderedToolBlockDetector, ShimSnapshotGate,
+        ShimSnapshotGateDecision, TerminalToolMarkerKind, pop_expected_tool_snapshot,
+        push_expected_tool_snapshot, scan_dir_for_shim_lib,
+        should_defer_tool_result_to_copilot_terminal_marker,
+        terminal_marker_matches_expected_tool_snapshot, tool_result_snapshot_execution_id,
     };
     use ah_recorder::TerminalState;
     use std::collections::VecDeque;
@@ -4692,18 +5700,21 @@ mod shim_snapshot_gate_tests {
         let duplicate = tracker.track_start("0".to_string(), 1001);
         let second = tracker.track_start("0".to_string(), 1002);
         let first_end = tracker.pop_end("0");
+        let delayed_duplicate = tracker.track_start("0".to_string(), 1001);
         let second_end = tracker.pop_end("0");
         let empty = tracker.pop_end("0");
 
         let _ = writeln!(
             log.file,
             "first={first:?} duplicate={duplicate:?} second={second:?} \
-             first_end={first_end:?} second_end={second_end:?} empty={empty:?}"
+             first_end={first_end:?} delayed_duplicate={delayed_duplicate:?} \
+             second_end={second_end:?} empty={empty:?}"
         );
         assert_eq!(first.as_deref(), Some("0:pid:1001"));
         assert!(duplicate.is_none());
         assert_eq!(second.as_deref(), Some("0:pid:1002"));
         assert_eq!(first_end.as_deref(), Some("0:pid:1001"));
+        assert!(delayed_duplicate.is_none());
         assert_eq!(second_end.as_deref(), Some("0:pid:1002"));
         assert!(empty.is_none());
     }
@@ -4783,6 +5794,94 @@ mod shim_snapshot_gate_tests {
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0].end, b"st.txt +1\r\n".len());
         assert_eq!(markers[0].line, "● Create test.txt +1");
+    }
+
+    #[test]
+    fn copilot_native_file_tool_marker_detector_accepts_nested_detail_rows() {
+        let mut log =
+            TestLog::new("copilot_native_file_tool_marker_detector_accepts_nested_detail_rows");
+        let data = "● Edit \r\n  └ Create test.txt\r\n\r\n".as_bytes();
+
+        let mut detector = CopilotNativeFileToolMarkerDetector::default();
+        let markers = detector.observe(data);
+
+        let _ = writeln!(log.file, "markers={markers:?}");
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].end, "● Edit \r\n  └ Create test.txt\r\n".len());
+        assert_eq!(markers[0].line, "└ Create test.txt");
+    }
+
+    #[test]
+    fn copilot_terminal_markers_match_expected_file_action() {
+        let write_expected = ExpectedToolSnapshot {
+            tool_name: "apply_patch".to_string(),
+            tool_use_id: "copilot-write-test".to_string(),
+        };
+        let edit_expected = ExpectedToolSnapshot {
+            tool_name: "apply_patch".to_string(),
+            tool_use_id: "copilot-edit-test".to_string(),
+        };
+
+        assert!(terminal_marker_matches_expected_tool_snapshot(
+            TerminalToolMarkerKind::CopilotNativeFileTool,
+            "└ Create test.txt",
+            &write_expected,
+        ));
+        assert!(!terminal_marker_matches_expected_tool_snapshot(
+            TerminalToolMarkerKind::CopilotNativeFileTool,
+            "└ Create test.txt",
+            &edit_expected,
+        ));
+        assert!(terminal_marker_matches_expected_tool_snapshot(
+            TerminalToolMarkerKind::CopilotNativeFileTool,
+            "└ Edit test.txt",
+            &edit_expected,
+        ));
+        assert!(should_defer_tool_result_to_copilot_terminal_marker(
+            "apply_patch",
+            "copilot-write-test",
+        ));
+        assert!(should_defer_tool_result_to_copilot_terminal_marker(
+            "apply_patch",
+            "copilot-edit-test",
+        ));
+        assert!(!should_defer_tool_result_to_copilot_terminal_marker(
+            "apply_patch",
+            "call_opaque",
+        ));
+    }
+
+    #[test]
+    fn codex_rendered_tool_block_detector_waits_for_following_segment_boundary() {
+        let mut log =
+            TestLog::new("codex_rendered_tool_block_detector_waits_for_following_segment_boundary");
+        let mut state = TerminalState::new_with_scrollback(8, 100, 100);
+        let mut detector = CodexRenderedToolBlockDetector::default();
+
+        state.process_data("• Explored\r\n".as_bytes());
+        assert!(
+            detector.observe(&state).is_empty(),
+            "a completed Codex row is not a stable boundary until a later segment appears"
+        );
+
+        state.process_data("  └ test.txt\r\n\r\n• Added test.txt\r\n".as_bytes());
+        let first_blocks = detector.observe(&state);
+        let duplicate_blocks = detector.observe(&state);
+
+        state.process_data("\r\n• Done\r\n".as_bytes());
+        let second_blocks = detector.observe(&state);
+
+        let _ = writeln!(
+            log.file,
+            "first_blocks={first_blocks:?}, duplicate_blocks={duplicate_blocks:?}, second_blocks={second_blocks:?}"
+        );
+        assert_eq!(first_blocks.len(), 1);
+        assert_eq!(first_blocks[0].ordinal, 1);
+        assert_eq!(first_blocks[0].marker_line, "• Explored");
+        assert!(duplicate_blocks.is_empty());
+        assert_eq!(second_blocks.len(), 1);
+        assert_eq!(second_blocks[0].ordinal, 2);
+        assert_eq!(second_blocks[0].marker_line, "• Added test.txt");
     }
 
     #[test]
@@ -5060,7 +6159,7 @@ mod session_socket_tests {
 
 #[cfg(test)]
 mod paste_payload_tests {
-    use super::{build_paste_payload, decode_initial_input};
+    use super::{build_paste_payload, decode_initial_input, split_initial_input_submit};
     use std::io::Write;
 
     /// Create a per-user test log file to avoid PermissionDenied errors when
@@ -5128,6 +6227,17 @@ mod paste_payload_tests {
         writeln!(log, "Decoded payload: {:?}", payload).unwrap();
 
         assert_eq!(payload, b"\r\n\t\\\x1b");
+    }
+
+    #[test]
+    fn initial_input_splits_trailing_submit_key() {
+        let (text, submit) = split_initial_input_submit(b"hello\r".to_vec());
+        assert_eq!(text, b"hello");
+        assert_eq!(submit, Some(b'\r'));
+
+        let (text, submit) = split_initial_input_submit(b"hello".to_vec());
+        assert_eq!(text, b"hello");
+        assert_eq!(submit, None);
     }
 
     /// DS-142: Empty paste text must not crash. With bracketed mode, the

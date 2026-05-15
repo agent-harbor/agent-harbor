@@ -204,6 +204,128 @@ fn get_libraries_to_propagate() -> Option<CString> {
     }
 }
 
+/// Get every stackable-hooks library registered in this process, regardless of
+/// whether it opted into propagation.
+fn get_registered_libraries() -> Vec<Vec<u8>> {
+    unsafe {
+        let registry = get_propagation_registry();
+        let lock_rc = libc::pthread_mutex_lock(&mut (*registry).lock as *mut _);
+        if lock_rc != 0 {
+            return Vec::new();
+        }
+
+        let mut paths = Vec::new();
+        let mut current = (*registry).head;
+        while !current.is_null() {
+            if !(*current).library_path.is_null() {
+                let path = CStr::from_ptr((*current).library_path);
+                push_library_path_variants(&mut paths, path.to_bytes());
+            }
+            current = (*current).next;
+        }
+
+        libc::pthread_mutex_unlock(&mut (*registry).lock as *mut _);
+
+        // Be defensive for early spawn paths: if the registry node was not
+        // linked into the shared registry for any reason, dladdr on this
+        // library's static node still tells us which injected image is running.
+        let node_ptr = core::ptr::addr_of_mut!(__STACKABLE_PROPAGATION_NODE);
+        let mut dl_info: MaybeUninit<libc::Dl_info> = MaybeUninit::uninit();
+        if libc::dladdr(node_ptr as *const c_void, dl_info.as_mut_ptr()) != 0 {
+            let dl_info = dl_info.assume_init();
+            if !dl_info.dli_fname.is_null() {
+                let path = CStr::from_ptr(dl_info.dli_fname);
+                push_library_path_variants(&mut paths, path.to_bytes());
+            }
+        }
+
+        paths
+    }
+}
+
+fn push_library_path_variants(paths: &mut Vec<Vec<u8>>, path: &[u8]) {
+    if !paths.iter().any(|existing| existing.as_slice() == path) {
+        paths.push(path.to_vec());
+    }
+    if let Some(real_path) = realpath_bytes(path) {
+        if !paths.iter().any(|existing| existing == &real_path) {
+            paths.push(real_path);
+        }
+    }
+}
+
+fn realpath_bytes(path: &[u8]) -> Option<Vec<u8>> {
+    let path = CString::new(path).ok()?;
+    unsafe {
+        let resolved = libc::realpath(path.as_ptr(), std::ptr::null_mut());
+        if resolved.is_null() {
+            return None;
+        }
+        let resolved_bytes = CStr::from_ptr(resolved).to_bytes().to_vec();
+        libc::free(resolved as *mut libc::c_void);
+        Some(resolved_bytes)
+    }
+}
+
+/// Build a replacement injection entry for disabled auto-propagation.
+///
+/// When a stackable-hooks library is injected into a parent process, the raw
+/// preload environment variable is often still present in the process
+/// environment. If a child inherits that variable unchanged, the library is
+/// effectively auto-propagated even though this library did not opt in. Strip
+/// only registered stackable-hooks library paths; unrelated manual preload
+/// entries are preserved.
+unsafe fn disabled_injection_replacement(
+    source_envp: *mut *mut libc::c_char,
+    inject_var_index: isize,
+) -> Option<Option<CString>> {
+    let registered = get_registered_libraries();
+    if registered.is_empty() {
+        return None;
+    }
+
+    let entry = CStr::from_ptr(*source_envp.offset(inject_var_index)).to_bytes();
+    let prefix = format!("{INJECT_VAR_NAME}=");
+    let prefix = prefix.as_bytes();
+    let value = entry.strip_prefix(prefix)?;
+
+    let separator = if cfg!(unix) { b':' } else { b';' };
+    let mut removed_registered_library = false;
+    let mut kept = Vec::new();
+    for part in value.split(|byte| *byte == separator) {
+        let part_realpath = realpath_bytes(part);
+        let is_registered = registered.iter().any(|path| {
+            path.as_slice() == part
+                || part_realpath
+                    .as_ref()
+                    .map(|realpath| realpath.as_slice() == path.as_slice())
+                    .unwrap_or(false)
+        });
+        if is_registered {
+            removed_registered_library = true;
+        } else if !part.is_empty() {
+            kept.push(part);
+        }
+    }
+
+    if !removed_registered_library {
+        return None;
+    }
+    if kept.is_empty() {
+        return Some(None);
+    }
+
+    let mut replacement = Vec::new();
+    replacement.extend_from_slice(prefix);
+    for (index, part) in kept.iter().enumerate() {
+        if index > 0 {
+            replacement.push(separator);
+        }
+        replacement.extend_from_slice(part);
+    }
+    CString::new(replacement).ok().map(Some)
+}
+
 /// Modify an environment array to include the library injection variable.
 ///
 /// # Safety
@@ -215,8 +337,12 @@ fn get_libraries_to_propagate() -> Option<CString> {
 ///
 /// # Returns
 ///
-/// Returns a new NULL-terminated array with the injection variable set/modified/removed.
-/// If no libraries want propagation, removes the injection variable if it exists.
+/// Returns a new NULL-terminated array with the injection variable set/modified.
+/// If no libraries want propagation, returns NULL and leaves the caller's
+/// environment unchanged. When no library opted into propagation, inherited
+/// preload entries for registered stackable-hooks libraries are stripped so
+/// disabled auto-propagation cannot leak through the raw process environment.
+/// Unrelated explicit preload entries are preserved.
 /// Returns NULL only if memory allocation fails.
 pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut *mut libc::c_char {
     // Get the libraries to propagate
@@ -300,33 +426,39 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
             new_envp
         }
         None => {
-            // No libraries want propagation - remove the injection variable if it exists
             if !has_inject_var {
-                // No injection variable in the environment, no modification needed
                 return std::ptr::null_mut();
             }
+            let replacement = match disabled_injection_replacement(source_envp, inject_var_index) {
+                Some(replacement) => replacement,
+                None => return std::ptr::null_mut(),
+            };
 
-            // Allocate new environment array (one less entry since we're removing the injection var)
-            let new_size = count as usize; // count includes the inject var we're removing, so final size is count
+            let new_size = if replacement.is_some() {
+                (count + 1) as usize
+            } else {
+                count as usize
+            };
             let new_envp = libc::malloc(new_size * core::mem::size_of::<*mut libc::c_char>())
                 as *mut *mut libc::c_char;
             if new_envp.is_null() {
                 return std::ptr::null_mut();
             }
 
-            // Copy all entries except the injection variable
             let mut dest_idx = 0;
             let mut src_idx = 0;
-
             while src_idx < count {
-                if src_idx != inject_var_index {
+                if src_idx == inject_var_index {
+                    if let Some(entry) = replacement.as_ref() {
+                        *new_envp.offset(dest_idx) = libc::strdup(entry.as_ptr());
+                        dest_idx += 1;
+                    }
+                } else {
                     *new_envp.offset(dest_idx) = libc::strdup(*source_envp.offset(src_idx));
                     dest_idx += 1;
                 }
                 src_idx += 1;
             }
-
-            // NULL terminator
             *new_envp.offset(dest_idx) = std::ptr::null_mut();
 
             new_envp
@@ -377,5 +509,61 @@ mod tests {
         enable_auto_propagation();
         disable_auto_propagation();
         // Can't easily test the atomic bool from outside, but at least it doesn't crash
+    }
+
+    #[test]
+    fn disabled_auto_propagation_preserves_explicit_injection_env() {
+        disable_auto_propagation();
+
+        let inject_entry = CString::new(format!("{INJECT_VAR_NAME}=/tmp/manual-shim")).unwrap();
+        let other_entry =
+            CString::new("AH_CMDTRACE_CONNECT_REDIRECTS=127.0.0.1:9=127.0.0.1:10").unwrap();
+        let envp = [
+            inject_entry.as_ptr() as *mut libc::c_char,
+            other_entry.as_ptr() as *mut libc::c_char,
+            std::ptr::null_mut(),
+        ];
+
+        let modified = unsafe { modify_envp_with_injection(envp.as_ptr()) };
+
+        assert!(
+            modified.is_null(),
+            "disabled auto-propagation must not allocate an envp that strips {INJECT_VAR_NAME}"
+        );
+    }
+
+    #[test]
+    fn disabled_auto_propagation_strips_registered_injection_env() {
+        disable_auto_propagation();
+
+        unsafe {
+            let node_ptr = core::ptr::addr_of_mut!(__STACKABLE_PROPAGATION_NODE);
+            let original_path = (*node_ptr).library_path;
+            let registered_path = CString::new("/tmp/registered-stackable-shim").unwrap();
+            (*node_ptr).library_path = registered_path.as_ptr();
+
+            let inject_entry = CString::new(format!(
+                "{INJECT_VAR_NAME}=/tmp/manual-shim:/tmp/registered-stackable-shim"
+            ))
+            .unwrap();
+            let other_entry =
+                CString::new("AH_CMDTRACE_CONNECT_REDIRECTS=127.0.0.1:9=127.0.0.1:10").unwrap();
+            let envp = [
+                inject_entry.as_ptr() as *mut libc::c_char,
+                other_entry.as_ptr() as *mut libc::c_char,
+                std::ptr::null_mut(),
+            ];
+
+            let modified = modify_envp_with_injection(envp.as_ptr());
+            (*node_ptr).library_path = original_path;
+
+            assert!(
+                !modified.is_null(),
+                "disabled auto-propagation should sanitize inherited registered libraries"
+            );
+            let first = CStr::from_ptr(*modified).to_string_lossy().into_owned();
+            assert_eq!(first, format!("{INJECT_VAR_NAME}=/tmp/manual-shim"));
+            free_modified_envp(modified);
+        }
     }
 }

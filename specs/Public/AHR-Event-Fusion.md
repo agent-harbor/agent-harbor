@@ -79,16 +79,15 @@ instead of duplicating top-level `input_tokens` and `output_tokens` mirrors.
 
 The raw TLS MITM proxy now emits the provider usage object in
 `LlmApiCallData.raw_usage_json` when it sees JSON responses or streaming SSE
-chunks with usage payloads. The mitmproxy dump parser converts captured
-plaintext responses into `ObservedEventKind::LlmRequest` and populates the
-exhaustive `TokenUsage` fields for OpenAI, Anthropic, and Gemini-style
-responses.
+chunks with usage payloads. The recorder consumes `LlmApiCall` notifications,
+writes AHR `LlmRequest` events, preserves the raw provider usage object, and
+populates the exhaustive `TokenUsage` fields for OpenAI, Anthropic, and
+Gemini-style responses.
 
-This makes `ccusage`/`ccusage-codex`-style reporting implementable directly on
-top of AHR recordings. The preferred path is to translate native session files
-and proxy/MITM observations into AHR events, then compute usage reports from
-the AHR event stream instead of maintaining separate provider-specific log
-readers.
+This makes usage-reporting functionality implementable directly on top of AHR
+recordings. The preferred path is to translate native session files and
+proxy/MITM observations into AHR events, then compute usage reports from the
+AHR event stream instead of maintaining separate provider-specific log readers.
 
 ### Recent Progress: Transparent MITM Prototype
 
@@ -478,6 +477,97 @@ All agents write tool_use_id in their session files, so the correlation
 key is universally available. The timing of session file updates varies,
 which is why the fusion layer must handle both orderings.
 
+### Monitoring Modes and Capabilities
+
+Agent Harbor treats monitoring as a first-class launch capability. Direct
+agent launchers (`ah claude`, `ah codex`, `ah agent start`, etc.) should run
+with monitoring enabled by default. Users can disable it explicitly with
+`--no-monitoring`, but that mode is not an equivalent execution mode: it is a
+documented degraded-capability profile.
+
+Monitoring enabled means Agent Harbor may use the command-trace/interpose
+shim, a local TLS MITM endpoint, provider-specific trust injection, the LLM
+API proxy notification socket, session file watchers, and snapshot hooks as
+needed for the selected agent. The public CLI contract is boolean: monitoring
+is either enabled or disabled. The implementation may choose the best
+transport internally and should not expose `mitm` as a required user-facing
+mode selection.
+
+In the current integrated path, direct launchers create a recorder-visible
+notification socket, and `ah agent start --agent <supported-agent>` can wrap
+the final third-party agent process in `llm-api-proxy raw-tls-mitm-launch` when
+that socket is present.
+The wrapper uses connect redirection plus process-scoped CA injection, so the
+agent continues to target its normal production provider host while Agent
+Harbor observes plaintext and emits semantic request-capture notifications.
+When a custom backend is configured for tests, the MITM routes only recognized
+LLM inference endpoints to that backend and forwards non-LLM or unknown
+provider traffic to the original upstream.
+
+Monitoring disabled means the agent should still launch and behave like the
+underlying third-party CLI, but features that depend on traffic observation or
+tool-boundary notifications must be reported as unavailable rather than
+silently producing partial data.
+
+Each recorded AHR session includes a monitoring/capability summary event, for
+example:
+
+```json
+{
+  "monitoring": {
+    "enabled": true,
+    "transport": "transparent-mitm-or-proxy",
+    "llm_request_capture": true,
+    "token_usage_source": "provider-response",
+    "tool_boundary_source": "llm-proxy+session-file",
+    "snapshot_indicators": true,
+    "event_fusion": "full"
+  }
+}
+```
+
+When monitoring is disabled, equivalent metadata should make the degraded
+state explicit:
+
+```json
+{
+  "monitoring": {
+    "enabled": false,
+    "transport": "none",
+    "llm_request_capture": false,
+    "token_usage_source": "none",
+    "tool_boundary_source": "session-file-if-available",
+    "snapshot_indicators": false,
+    "event_fusion": "session-files-only"
+  }
+}
+```
+
+This capability model is used by UI code and tests to distinguish expected
+degradation from regressions. For example, snapshot indicators being absent
+under `--no-monitoring` is valid only if the session metadata says that
+snapshot indicators were unavailable for that mode.
+
+### LLM Request Capture Dependency
+
+AHR event fusion consumes provider-normalized LLM request observations. The
+transport, trust-injection, routing, and provider parsing design for producing
+those observations lives in `specs/Public/LLM-Request-Capture.md`.
+
+The boundary between the two specs is:
+
+- **LLM request capture** observes third-party agent provider traffic, routes
+  known inference endpoints when a custom backend is configured, forwards
+  non-LLM provider traffic to the original upstream, extracts tool-use,
+  tool-result, request metadata, and token usage, and emits semantic
+  notifications.
+- **AHR event fusion** receives those semantic notifications and correlates
+  them with PTY bytes, command traces, snapshot creation, native session files,
+  and sub-agent boundaries before writing AHR records.
+
+This separation keeps request-capture mechanics independent from the ordering
+and correlation rules of the recorder.
+
 ### Implementation Location
 
 The fusion layer should be implemented in the **passthrough recorder**
@@ -514,12 +604,46 @@ The fusion algorithm should be tested at three levels:
    - Verify snapshot anchor_byte and indicator_line values
    - Verify proxy/MITM plaintext captures populate `LlmRequest.usage`,
      including raw provider usage JSON and provider-specific token counters
+   - Verify the request-capture layer follows
+     `specs/Public/LLM-Request-Capture.md`: known inference endpoints can be
+     routed to custom backends, while non-LLM provider requests are forwarded
+     to the original upstream.
 
 3. **E2E tests** with real agents:
-   - Run Claude Code / Codex through a scenario with sub-agents
-   - Verify the AHR file has correlated snapshots
-   - Verify the paginated events API returns sub-agent events correctly
-   - Verify replay to a specific snapshot shows the correct session state
+   - Run every supported local agent through deterministic scenarios with
+     official configuration overrides still available as a fallback path.
+   - Run every supported local agent through the transparent interpose/MITM
+     path against local provider-shaped TLS upstreams and local custom LLM
+     backends. These tests must not call production LLM providers.
+   - Verify the AHR file has correlated snapshots, `LlmRequest` records,
+     token usage, tool-use/tool-result boundaries, and session-file-derived
+     events where the agent exposes native session files.
+   - Verify the paginated events API returns sub-agent events correctly.
+   - Verify replay to a specific snapshot shows the correct session state.
+   - Verify non-LLM provider traffic is forwarded to the original test
+     upstream instead of the custom LLM backend.
+   - Verify `--no-monitoring` launches the same agents but records an explicit
+     degraded capability profile and does not claim snapshot indicators,
+     traffic capture, or full event fusion are available.
+
+Live-provider smoke tests remain manual because they depend on local
+authentication state, provider availability, and paid subscription/API budget.
+The `just test-mitm-*` targets are the appropriate developer-operated checks
+for installed third-party clients. Automated no-provider coverage now includes
+`transparent_request_capture_ahr_matrix_records_llm_requests`, which exercises a
+Claude/Codex/Cursor/Gemini/OpenCode-shaped transparent-capture matrix through
+`ah agent record` and verifies provider-shaped upstream pass-through,
+custom-backend inference routing, AHR `LlmRequest` persistence, and normalized
+provider token usage. The companion `--no-monitoring` AHR regression verifies
+the explicit degraded capability profile. The real-agent snapshot indicator
+suite now has matching transparent request-capture variants for Claude, Codex,
+Cursor, Gemini, and OpenCode; each one requires the final AHR recording to
+advertise full monitoring and persist a token-usage-bearing `LlmRequest`.
+Equivalent transparent variants run through
+`ah agent record -- ah agent start --agent <agent> ...` so the legacy launch
+surface is covered by the same AHR/request-capture assertions.
+for live Claude Code, Codex, Cursor, Gemini, OpenCode, and similar clients;
+they should not become ordinary CI-gating tests.
 
 ## References
 
@@ -529,3 +653,4 @@ The fusion algorithm should be tested at three levels:
 - `crates/llm-api-proxy/src/notification_socket.rs` — expected event protocol
 - `crates/ah-core/src/observed_events.rs` — ObservedEventTimeline (target of fusion output)
 - `specs/Public/Third-Party-Agents/*.md` — agent-specific session file formats
+- `specs/Public/LLM-Request-Capture.md` — LLM request capture, routing, trust injection, and provider parsing

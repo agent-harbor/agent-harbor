@@ -83,8 +83,8 @@ AGENTS: dict[str, AgentSpec] = {
         binaries=("codex",),
         ah_command="codex",
         default_host="chatgpt.com",
-        ca_support="Best effort; Codex trust-store behavior depends on the installed release/auth mode.",
-        ca_envs=("node", "curl"),
+        ca_support="Codex Rust runtime; CODEX_CA_CERTIFICATE is expected to work on current releases.",
+        ca_envs=("node", "curl", "codex"),
         redirector="native",
     ),
     "opencode": AgentSpec(
@@ -743,57 +743,30 @@ def run_ah(
     origins: Sequence[str],
     dry_run: bool,
 ) -> int:
-    llm_api_proxy = find_llm_api_proxy()
-    cmd = [
-        llm_api_proxy,
-        "raw-tls-mitm-launch",
-        "--out-dir",
-        str(outdir),
-        "--route",
-        route,
-        *ah_ca_flags(spec),
-    ]
-    for origin in origins:
-        cmd.extend(["--origin", origin])
-    if upstream_ca := env_first("AH_MITM_UPSTREAM_CA_CERT"):
-        cmd.extend(["--upstream-ca-cert", upstream_ca])
-
     extra: dict[str, object] = {
         "ca_support": spec.ca_support,
-        "redirector": spec.redirector,
+        "redirector": "agent-harbor-internal",
     }
-    if spec.redirector not in {"node", "native"}:
-        raise HarnessError(f"unsupported redirector for {spec.name}: {spec.redirector}")
 
-    if spec.redirector == "node":
-        node_shim = find_node_connect_shim()
-        cmd.extend(["--node-connect-shim", str(node_shim)])
-        extra["node_connect_shim"] = str(node_shim)
-    else:
-        shim = find_shim(required=False)
-        if shim:
-            cmd.extend(["--shim", str(shim)])
-            extra["command_trace_shim"] = str(shim)
-
-    if spec.redirector == "native" and not any(part == "--shim" for part in cmd):
-        shim = find_shim(required=True)
-        cmd.extend(["--shim", str(shim)])
-        extra["command_trace_shim"] = str(shim)
-
-    cmd.extend(["--", *command])
     write_plan(
         outdir,
         agent=spec.name,
         mode="ah",
-        command=cmd,
+        command=list(command),
         route=route,
         origin=",".join(origins),
         extra={**extra, "origins": list(origins)},
     )
     if dry_run:
-        print(" ".join(shlex.quote(part) for part in cmd))
+        print(" ".join(shlex.quote(part) for part in command))
         return 0
     env = smoke_process_env(outdir)
+    env["AH_REQUEST_CAPTURE"] = "required"
+    env["AH_REQUEST_CAPTURE_OUT_DIR"] = str(outdir)
+    env["AH_REQUEST_CAPTURE_ROUTE"] = route
+    env["AH_REQUEST_CAPTURE_ORIGINS"] = ",".join(origins)
+    if upstream_ca := env_first("AH_MITM_UPSTREAM_CA_CERT"):
+        env["AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT"] = upstream_ca
     if spec.name == "claude":
         project_claude_keychain_credentials(env, outdir)
     elif spec.name == "cursor":
@@ -806,7 +779,7 @@ def run_ah(
     elif spec.name == "gemini":
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
     return subprocess.run(
-        cmd, timeout=child_timeout(), env=env
+        command, timeout=child_timeout(), env=env
     ).returncode
 
 

@@ -182,6 +182,16 @@
         exec ${pkgs.nodejs}/bin/npx --yes jscpd@4.0.8 "$@"
       '';
 
+      # Compatibility alias for E2E harnesses and ACP docs that historically
+      # launched the locally-built OpenCode binary as `opencode-local`.
+      #
+      # The tool itself now comes from nixpkgs so flake input bumps use the
+      # official binary cache, but keeping the command name avoids forcing all
+      # ACP fixtures to learn about the packaging source.
+      opencode-local = pkgs.writeShellScriptBin "opencode-local" ''
+        exec ${pkgs.opencode}/bin/opencode "$@"
+      '';
+
     in
     {
       legacyPackages = {
@@ -194,11 +204,12 @@
             pkgs.claude-code
             pkgs.gemini-cli
             pkgs.opencode
+            opencode-local
             pkgs.qwen-code
             pkgs.cursor-cli
             pkgs.codex
             claude-with-playwright
-            pkgs.copilot-cli
+            pkgs.github-copilot-cli
             pkgs.crush
             pkgs.amp
             claude-code-acp-package

@@ -879,6 +879,8 @@ dependencies = [
  "ah-command-trace-server",
  "ah-core",
  "ah-ipc",
+ "ah-recorder",
+ "ah-rest-api-contract",
  "anyhow",
  "chrono",
  "ci-skip-tracker",

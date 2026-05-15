@@ -65,6 +65,7 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
             "api.test.local".to_string(),
             MitmRoute {
                 upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+                custom_backend_base_url: None,
             },
         )]),
         upstream_ca_cert_path: Some(upstream_ca_path),
@@ -132,6 +133,146 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
 }
 
 #[tokio::test]
+async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
+    let temp = tempdir().expect("tempdir");
+
+    let mitm_ca = generate_ca("agent-harbor-selective-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    let upstream_ca =
+        generate_ca("agent-harbor-selective-upstream-test-ca").expect("generate upstream ca");
+    let original_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue original upstream leaf");
+    let custom_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue custom backend leaf");
+    let upstream_ca_path = temp.path().join("selective-upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    let (original_addr, mut original_rx) =
+        start_upstream_https(upstream_ca.clone(), original_leaf).await;
+    let (custom_addr, mut custom_rx) = start_upstream_https_with_response(
+        upstream_ca,
+        custom_leaf,
+        UpstreamResponse::FixedJson(
+            br#"{"id":"msg_test","model":"claude-test","content":[{"type":"tool_use","id":"toolu_selective","name":"write_file","input":{"file_path":"demo.txt"}}],"usage":{"input_tokens":7,"output_tokens":11}}"#,
+        ),
+    )
+    .await;
+
+    let (capture_tx, mut capture_rx) = broadcast::channel(8);
+    let (event_tx, mut event_rx) = broadcast::channel(8);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([(
+            "api.test.local".to_string(),
+            MitmRoute {
+                upstream_base_url: format!("https://localhost:{}", original_addr.port()),
+                custom_backend_base_url: Some(format!("https://localhost:{}", custom_addr.port())),
+            },
+        )]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        capture_tx: Some(capture_tx),
+        event_tx: Some(event_tx),
+        plaintext_dir: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(mitm_ca.cert_pem.as_bytes()).expect("mitm root cert"),
+        )
+        .resolve("api.test.local", mitm_addr)
+        .build()
+        .expect("build client");
+
+    let non_llm_response = client
+        .post("https://api.test.local/v1/models")
+        .send()
+        .await
+        .expect("send non-LLM request through mitm");
+    assert_eq!(non_llm_response.status(), reqwest::StatusCode::CREATED);
+    assert!(
+        original_rx
+            .recv()
+            .await
+            .expect("original upstream observed non-LLM request")
+            .request_head
+            .starts_with("POST /v1/models HTTP/1.1")
+    );
+    let non_llm_capture = capture_rx.recv().await.expect("non-LLM capture");
+    assert!(non_llm_capture.upstream_url.starts_with("https://localhost:"));
+    assert!(
+        timeout(Duration::from_millis(200), event_rx.recv()).await.is_err(),
+        "non-LLM passthrough request must not emit request-capture semantic events",
+    );
+
+    let llm_response = client
+        .post("https://api.test.local/v1/messages")
+        .json(&serde_json::json!({
+            "model": "claude-test",
+            "messages": [{"role": "user", "content": "use a tool"}]
+        }))
+        .send()
+        .await
+        .expect("send LLM request through mitm");
+    assert_eq!(llm_response.status(), reqwest::StatusCode::CREATED);
+    assert!(
+        custom_rx
+            .recv()
+            .await
+            .expect("custom backend observed LLM request")
+            .request_head
+            .starts_with("POST /v1/messages HTTP/1.1")
+    );
+
+    let llm_capture = capture_rx.recv().await.expect("LLM capture");
+    assert!(llm_capture.upstream_url.starts_with("https://localhost:"));
+
+    let expected = event_rx.recv().await.expect("expected tool-use event");
+    match expected {
+        ExpectedEventRequest::Event(data) => {
+            assert_eq!(data.tool_name_str().expect("tool name"), "write_file");
+            assert_eq!(
+                data.tool_use_id_str().expect("tool use id"),
+                "toolu_selective"
+            );
+            assert!(data.may_modify_fs);
+        }
+        other => panic!("expected tool-use event, got {other:?}"),
+    }
+
+    let api_call = event_rx.recv().await.expect("LLM api call event");
+    match api_call {
+        ExpectedEventRequest::LlmApiCall(data) => {
+            assert_eq!(data.model_str().expect("model"), "claude-test");
+            assert!(data.has_tool_calls);
+            assert_eq!(data.input_tokens, 7);
+            assert_eq!(data.output_tokens, 11);
+        }
+        other => panic!("expected LlmApiCall event, got {other:?}"),
+    }
+
+    mitm_task.abort();
+}
+
+#[tokio::test]
 async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
     let temp = tempdir().expect("tempdir");
 
@@ -161,6 +302,7 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
             "api.test.local".to_string(),
             MitmRoute {
                 upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+                custom_backend_base_url: None,
             },
         )]),
         upstream_ca_cert_path: Some(upstream_ca_path),
@@ -248,6 +390,7 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
             "api.test.local".to_string(),
             MitmRoute {
                 upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+                custom_backend_base_url: None,
             },
         )]),
         upstream_ca_cert_path: Some(upstream_ca_path),

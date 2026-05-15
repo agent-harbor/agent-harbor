@@ -4,8 +4,10 @@
 //! Small HTTPS client used by command-trace shim redirection tests.
 //!
 //! The helper intentionally trusts only the CA PEM passed on the command line,
-//! so tests can prove MITM trust is scoped to the launched child process rather
-//! than installed globally.
+//! or a process-scoped CA environment variable when `-` is passed, so tests can
+//! prove MITM trust is scoped to the launched child process rather than
+//! installed globally. Multiple request paths may be supplied to exercise
+//! selective routing over separate TLS connections.
 
 #![allow(clippy::print_stdout, clippy::disallowed_methods)]
 
@@ -15,6 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    time::{Duration, sleep},
 };
 use tokio_rustls::{
     TlsConnector,
@@ -41,14 +44,16 @@ async fn main() -> Result<()> {
     let ca_cert_arg = args.next().ok_or_else(|| {
         anyhow!("usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path>")
     })?;
-    let request_path = args.next().ok_or_else(|| {
-        anyhow!("usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path>")
-    })?;
-    if args.next().is_some() {
-        bail!("unexpected extra argument");
+    let request_paths = args.collect::<Vec<_>>();
+    if request_paths.is_empty() {
+        bail!(
+            "usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path> [path ...]"
+        );
     }
-    if !request_path.starts_with('/') {
-        bail!("request path must start with '/'");
+    for request_path in &request_paths {
+        if !request_path.starts_with('/') {
+            bail!("request path must start with '/'");
+        }
     }
 
     let ca_cert_path = if ca_cert_arg == "-" {
@@ -57,11 +62,29 @@ async fn main() -> Result<()> {
         ca_cert_arg
     };
     let connector = tls_connector(&ca_cert_path)?;
+
+    if let Some(delay) = initial_delay() {
+        sleep(delay).await;
+    }
+
+    for request_path in request_paths {
+        send_request(&connector, connect_addr, &origin_host, &request_path).await?;
+    }
+
+    Ok(())
+}
+
+async fn send_request(
+    connector: &TlsConnector,
+    connect_addr: SocketAddr,
+    origin_host: &str,
+    request_path: &str,
+) -> Result<()> {
     let stream = TcpStream::connect(connect_addr)
         .await
         .with_context(|| format!("connect to origin address {connect_addr}"))?;
-    let server_name =
-        ServerName::try_from(origin_host.clone()).context("origin host is not a valid TLS name")?;
+    let server_name = ServerName::try_from(origin_host.to_string())
+        .context("origin host is not a valid TLS name")?;
     let mut stream =
         connector.connect(server_name, stream).await.context("complete TLS handshake")?;
 
@@ -102,6 +125,14 @@ async fn main() -> Result<()> {
     println!("{response_body}");
 
     Ok(())
+}
+
+fn initial_delay() -> Option<Duration> {
+    std::env::var("AH_HTTPS_ORIGIN_CLIENT_INITIAL_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
 }
 
 fn tls_connector(ca_cert_path: &str) -> Result<TlsConnector> {

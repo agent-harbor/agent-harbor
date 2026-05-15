@@ -53,6 +53,10 @@ use agentfs_proto::messages::{
 #[allow(dead_code)]
 const FORWARDING_UNAVAILABLE: u32 = 1;
 
+const ENV_DAEMON_TIMEOUT_MS: &str = "AGENTFS_INTERPOSE_DAEMON_TIMEOUT_MS";
+const DEFAULT_DAEMON_WRITE_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_DAEMON_RESPONSE_TIMEOUT_MS: u64 = 10_000;
+
 use std::os::unix::net::UnixStream;
 
 /// Error type for interpose operations.
@@ -1682,6 +1686,31 @@ fn read_exact_with_timeout(
     Ok(())
 }
 
+fn daemon_timeout_from_env(default_ms: u64) -> Duration {
+    Duration::from_millis(parse_daemon_timeout_ms(
+        std::env::var_os(ENV_DAEMON_TIMEOUT_MS),
+        default_ms,
+    ))
+}
+
+fn daemon_write_timeout() -> Duration {
+    daemon_timeout_from_env(DEFAULT_DAEMON_WRITE_TIMEOUT_MS)
+}
+
+fn daemon_response_timeout() -> Duration {
+    daemon_timeout_from_env(DEFAULT_DAEMON_RESPONSE_TIMEOUT_MS)
+}
+
+fn parse_daemon_timeout_ms(raw: Option<std::ffi::OsString>, default_ms: u64) -> u64 {
+    const MIN_TIMEOUT_MS: u64 = 100;
+    const MAX_TIMEOUT_MS: u64 = 300_000;
+
+    raw.and_then(|value| value.to_string_lossy().parse::<u64>().ok())
+        .filter(|value| *value >= MIN_TIMEOUT_MS)
+        .map(|value| value.min(MAX_TIMEOUT_MS))
+        .unwrap_or(default_ms)
+}
+
 fn write_all_with_timeout(
     stream: &mut UnixStream,
     buf: &[u8],
@@ -1762,28 +1791,26 @@ where
     // reads the other's response, causing "unexpected response type" errors and
     // potential crashes during process shutdown.
     //
-    // Timeouts are intentionally generous (500ms/1000ms) to accommodate daemon latency
-    // under load while still catching genuine communication failures.
+    // Timeouts are intentionally generous enough to accommodate daemon latency
+    // under full-suite load while still catching genuine communication failures.
     let mut len_buf = [0u8; 4];
     let mut msg_buf: Vec<u8>;
+    let write_timeout = daemon_write_timeout();
+    let response_timeout = daemon_response_timeout();
     {
         let mut stream_guard = stream_arc.lock().unwrap();
-        write_all_with_timeout(
-            &mut stream_guard,
-            &ssz_len.to_le_bytes(),
-            Duration::from_millis(500),
-        )
-        .map_err(|e| format!("send request failed: {}", e))?;
-        write_all_with_timeout(&mut stream_guard, &ssz_bytes, Duration::from_millis(1000))
+        write_all_with_timeout(&mut stream_guard, &ssz_len.to_le_bytes(), write_timeout)
+            .map_err(|e| format!("send request failed: {}", e))?;
+        write_all_with_timeout(&mut stream_guard, &ssz_bytes, write_timeout)
             .map_err(|e| format!("send request failed: {}", e))?;
 
-        read_exact_with_timeout(&mut stream_guard, &mut len_buf, Duration::from_millis(500))
+        read_exact_with_timeout(&mut stream_guard, &mut len_buf, response_timeout)
             .map_err(|e| format!("read response length failed: {}", e))?;
 
         let msg_len = u32::from_le_bytes(len_buf) as usize;
         msg_buf = vec![0u8; msg_len];
 
-        read_exact_with_timeout(&mut stream_guard, &mut msg_buf, Duration::from_millis(1000))
+        read_exact_with_timeout(&mut stream_guard, &mut msg_buf, response_timeout)
             .map_err(|e| format!("read response failed: {}", e))?;
     }
 
@@ -2667,20 +2694,16 @@ mod interpose {
         // request interleave on the same socket and consume the wrong response.
         //
         // Send request with explicit flush to ensure data reaches daemon.
+        let write_timeout = daemon_write_timeout();
+        let response_timeout = daemon_response_timeout();
         let (msg_buf, received_fd) = {
             let mut stream_guard = stream_arc.lock().unwrap();
-            write_all_with_timeout(
-                &mut stream_guard,
-                &ssz_len.to_le_bytes(),
-                Duration::from_millis(500),
-            )
-            .and_then(|_| {
-                write_all_with_timeout(&mut stream_guard, &ssz_bytes, Duration::from_millis(1000))
-            })
-            .and_then(|_| stream_guard.flush())
-            .map_err(|e| format!("send fd_open request: {e}"))?;
+            write_all_with_timeout(&mut stream_guard, &ssz_len.to_le_bytes(), write_timeout)
+                .and_then(|_| write_all_with_timeout(&mut stream_guard, &ssz_bytes, write_timeout))
+                .and_then(|_| stream_guard.flush())
+                .map_err(|e| format!("send fd_open request: {e}"))?;
 
-            receive_fd_response(&stream_guard, Duration::from_millis(1000))?
+            receive_fd_response(&stream_guard, response_timeout)?
         };
 
         // Decode the response
@@ -2737,6 +2760,19 @@ mod interpose {
         fn non_empty_path_arguments_are_forwardable() {
             assert_eq!(invalid_path_argument_errno(c"/"), None);
             assert_eq!(invalid_path_argument_errno(c"file.txt"), None);
+        }
+
+        #[test]
+        fn daemon_timeout_env_parser_uses_safe_bounds() {
+            let parse = |value: Option<&str>| {
+                parse_daemon_timeout_ms(value.map(std::ffi::OsString::from), 10_000)
+            };
+
+            assert_eq!(parse(None), 10_000);
+            assert_eq!(parse(Some("not-a-number")), 10_000);
+            assert_eq!(parse(Some("99")), 10_000);
+            assert_eq!(parse(Some("2500")), 2_500);
+            assert_eq!(parse(Some("999999")), 300_000);
         }
     }
 

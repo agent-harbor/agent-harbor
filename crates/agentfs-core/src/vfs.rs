@@ -28,6 +28,16 @@ use crate::{EventKind, EventSink, SubscriptionId};
 use agentfs_proto::messages::{StatData, StatfsData, TimespecData};
 use tracing::{debug, info, warn};
 
+/// Environment override for BumpAllocator backing files created without an
+/// explicit device path.
+///
+/// FSKit capacity-mode backstores historically used the process temporary
+/// directory. In the macOS app extension that resolves to the app container's
+/// `Data/tmp`, so crashed test runs could leave many large sparse files outside
+/// the repo. Test wrappers set this to a worktree-local directory under
+/// `target/` and clean it before each run.
+pub const ENV_BUMP_BACKING_DIR: &str = "AGENTFS_BUMP_BACKING_DIR";
+
 // Directory file descriptor mapping for *at functions.
 // Uses i64 for cross-platform compatibility (holds Unix RawFd or Windows HANDLE).
 #[derive(Clone, Debug)]
@@ -7059,8 +7069,7 @@ impl FsCore {
             capacity_bytes,
             block_size
         );
-        let temp_file =
-            tempfile::Builder::new().prefix("agentfs-bump-").suffix(".raw").tempfile()?;
+        let temp_file = create_bump_backing_tempfile()?;
         let path = temp_file.path().to_path_buf();
         tracing::info!("create_backstore_bump_allocator: temp file at {:?}", path);
         // Persist the temp file (prevent auto-deletion) so the mmap stays valid.
@@ -7078,6 +7087,41 @@ impl FsCore {
         };
         tracing::info!(
             "create_backstore_bump_allocator: SUCCESS — backstore switched to BumpAllocator"
+        );
+        Ok(())
+    }
+
+    pub fn create_backstore_bump_allocator_in_dir(
+        &mut self,
+        capacity_bytes: u64,
+        block_size: u64,
+        backing_dir: &Path,
+    ) -> FsResult<()> {
+        tracing::info!(
+            "create_backstore_bump_allocator_in_dir: capacity_bytes={}, block_size={}, backing_dir={}",
+            capacity_bytes,
+            block_size,
+            backing_dir.display()
+        );
+        let temp_file = create_bump_backing_tempfile_in(backing_dir)?;
+        let path = temp_file.path().to_path_buf();
+        tracing::info!(
+            "create_backstore_bump_allocator_in_dir: temp file at {:?}",
+            path
+        );
+        temp_file.persist(&path).map_err(std::io::Error::other)?;
+        let backend = crate::bump_allocator::BumpAllocatorBackend::from_size(
+            path.clone(),
+            capacity_bytes,
+            block_size,
+        )?;
+        self.storage = Arc::new(backend);
+        self.config.backstore = crate::config::BackstoreMode::BumpAllocator {
+            device_path: path,
+            block_size,
+        };
+        tracing::info!(
+            "create_backstore_bump_allocator_in_dir: SUCCESS — backstore switched to BumpAllocator"
         );
         Ok(())
     }
@@ -9149,6 +9193,21 @@ impl FsCore {
     }
 }
 
+fn create_bump_backing_tempfile() -> std::io::Result<tempfile::NamedTempFile> {
+    match std::env::var_os(ENV_BUMP_BACKING_DIR) {
+        Some(value) if !value.is_empty() => create_bump_backing_tempfile_in(Path::new(&value)),
+        _ => tempfile::Builder::new().prefix("agentfs-bump-").suffix(".raw").tempfile(),
+    }
+}
+
+fn create_bump_backing_tempfile_in(backing_dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    fs::create_dir_all(backing_dir)?;
+    tempfile::Builder::new()
+        .prefix("agentfs-bump-")
+        .suffix(".raw")
+        .tempfile_in(backing_dir)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TimestampIntent {
     Now,
@@ -9159,7 +9218,30 @@ enum TimestampIntent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::path::Path;
+
+    struct EnvVarGuard {
+        name: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
 
     fn create_test_fs() -> FsCore {
         create_test_fs_with_security(crate::config::SecurityPolicy::default())
@@ -9220,6 +9302,32 @@ mod tests {
             NodeKind::File { streams } => streams.get("").expect("stream exists").content_id,
             _ => panic!("expected file node"),
         }
+    }
+
+    /// Verifies capacity-mode BumpAllocator backstores honor the test-suite
+    /// backing directory override instead of leaking sparse files into the
+    /// process-global temp directory.
+    #[test]
+    fn create_backstore_bump_allocator_uses_configured_backing_dir() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let backing_dir = temp_dir.path().join("agentfs-bump-backstores");
+        let _guard = EnvVarGuard::set(ENV_BUMP_BACKING_DIR, &backing_dir);
+
+        let mut fs = create_test_fs();
+        fs.create_backstore_bump_allocator(4096, 4096)
+            .expect("create bump allocator backstore");
+
+        let crate::config::BackstoreMode::BumpAllocator { device_path, .. } = &fs.config.backstore
+        else {
+            panic!("expected BumpAllocator backstore");
+        };
+        assert!(
+            device_path.starts_with(&backing_dir),
+            "backing file should be created under {} but was {}",
+            backing_dir.display(),
+            device_path.display()
+        );
+        assert!(device_path.exists(), "backing file should exist");
     }
 
     /// Tests stat returns correct attributes for regular files.

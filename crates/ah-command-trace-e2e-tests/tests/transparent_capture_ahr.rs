@@ -1,0 +1,610 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Command as StdCommand, Output},
+    sync::Arc,
+    time::Duration,
+};
+
+use ah_recorder::{AhrEvent, replay_ahr_file};
+use ah_rest_api_contract::types::{SessionEvent, TokenUsage, TokenUsagePhase, TokenUsageSource};
+use llm_api_proxy::mitm::{
+    GeneratedCa, GeneratedServerCertificate, generate_ca, issue_server_certificate,
+};
+use tempfile::tempdir;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+    process::Command,
+    sync::mpsc,
+    time::timeout,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    },
+};
+
+const RECORD_TIMEOUT: Duration = Duration::from_secs(45);
+const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
+const ORIGIN_ACCEPT_TIMEOUT: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Copy, Debug)]
+struct AhrCaptureCase {
+    agent: &'static str,
+    origin_host: &'static str,
+    request_path: &'static str,
+    response_body: &'static str,
+    expected_input_tokens: u64,
+    expected_output_tokens: u64,
+    expected_total_tokens: u64,
+}
+
+#[derive(Debug)]
+struct ObservedRequest {
+    head: String,
+    body: Vec<u8>,
+}
+
+const TRANSPARENT_AHR_CASES: &[AhrCaptureCase] = &[
+    AhrCaptureCase {
+        agent: "claude",
+        origin_host: "api.anthropic.com",
+        request_path: "/v1/messages",
+        response_body: r#"{"id":"msg_test","type":"message","role":"assistant","model":"claude-3-5-sonnet-20241022","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}"#,
+        expected_input_tokens: 11,
+        expected_output_tokens: 7,
+        expected_total_tokens: 18,
+    },
+    AhrCaptureCase {
+        agent: "codex",
+        origin_host: "api.openai.com",
+        request_path: "/v1/responses",
+        response_body: r#"{"id":"resp_test","object":"response","model":"gpt-5.5","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":13,"output_tokens":5,"total_tokens":18,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}"#,
+        expected_input_tokens: 13,
+        expected_output_tokens: 5,
+        expected_total_tokens: 18,
+    },
+    AhrCaptureCase {
+        agent: "cursor",
+        origin_host: "api2.cursor.sh",
+        request_path: "/aiserver.v1.AiService/StreamChat",
+        response_body: r#"{"response":{"text":"hi"},"usage":{"input_tokens":17,"output_tokens":6,"total_tokens":23}}"#,
+        expected_input_tokens: 17,
+        expected_output_tokens: 6,
+        expected_total_tokens: 23,
+    },
+    AhrCaptureCase {
+        agent: "gemini",
+        origin_host: "generativelanguage.googleapis.com",
+        request_path: "/v1beta/models/gemini-2.5-flash:generateContent",
+        response_body: r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":19,"candidatesTokenCount":8,"totalTokenCount":27,"cachedContentTokenCount":3,"thoughtsTokenCount":2,"promptTokensDetails":[{"modality":"TEXT","tokenCount":19}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":8}]}}"#,
+        expected_input_tokens: 19,
+        expected_output_tokens: 8,
+        expected_total_tokens: 27,
+    },
+    AhrCaptureCase {
+        agent: "opencode",
+        origin_host: "api.openai.com",
+        request_path: "/v1/responses",
+        response_body: r#"{"id":"resp_opencode","object":"response","model":"gpt-4o","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":23,"output_tokens":9,"total_tokens":32,"server_tool_use":{"web_search_requests":1}}}"#,
+        expected_input_tokens: 23,
+        expected_output_tokens: 9,
+        expected_total_tokens: 32,
+    },
+];
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test]
+async fn transparent_request_capture_ahr_matrix_records_llm_requests() {
+    let ah = ah_path();
+    let proxy = llm_api_proxy_path();
+    let helper = https_origin_client_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+
+    for case in TRANSPARENT_AHR_CASES {
+        run_transparent_ahr_case(*case, &ah, &proxy, &helper, &shim).await;
+    }
+}
+
+#[cfg_attr(windows, ignore)]
+#[tokio::test]
+async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
+    let temp = tempdir().expect("tempdir");
+    let ah = ah_path();
+    let ahr_path = temp.path().join("no-monitoring.ahr");
+    let log_path = temp.path().join("no-monitoring.log");
+
+    let output = timeout(
+        RECORD_TIMEOUT,
+        Command::new(ah)
+            .arg("agent")
+            .arg("record")
+            .arg("--headless")
+            .arg("--no-monitoring")
+            .arg("--out-file")
+            .arg(&ahr_path)
+            .arg("--cols")
+            .arg("120")
+            .arg("--rows")
+            .arg("40")
+            .arg("--")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("printf no-monitoring")
+            .output(),
+    )
+    .await
+    .expect("ah record no-monitoring timed out")
+    .expect("run ah record no-monitoring");
+    write_command_log(&log_path, &output);
+    assert!(
+        output.status.success(),
+        "ah record --no-monitoring failed; log={} size={} bytes",
+        log_path.display(),
+        file_size(&log_path)
+    );
+
+    let events = session_events_from_ahr(&ahr_path);
+    assert!(
+        llm_request_events(&events).is_empty(),
+        "--no-monitoring recording must not contain LLM request events"
+    );
+    let monitoring = monitoring_capabilities(&events);
+    assert_eq!(monitoring["enabled"], false);
+    assert_eq!(monitoring["llm_request_capture"], false);
+    assert_eq!(monitoring["event_fusion"], "session-files-only");
+}
+
+async fn run_transparent_ahr_case(
+    case: AhrCaptureCase,
+    ah: &Path,
+    proxy: &Path,
+    helper: &Path,
+    shim: &Path,
+) {
+    let temp = tempdir().expect("tempdir");
+    let out_dir = temp.path().join(format!("mitm-{}", case.agent));
+    let ahr_path = temp.path().join(format!("{}.ahr", case.agent));
+    let socket_path = temp.path().join(format!("{}.sock", case.agent));
+    let log_path = temp.path().join(format!("{}.log", case.agent));
+
+    let upstream_ca =
+        generate_ca(&format!("agent-harbor-{}-upstream-ca", case.agent)).expect("generate ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join(format!("{}-upstream-ca.pem", case.agent));
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin sentinel");
+    let origin_addr = origin_listener.local_addr().expect("origin local addr");
+    let origin_task = tokio::spawn(capture_origin_connect(origin_listener));
+
+    let (upstream_addr, mut upstream_rx) = start_upstream_https(
+        upstream_ca,
+        upstream_leaf,
+        br#"{"ok":true,"source":"provider-upstream"}"#,
+    )
+    .await;
+    let (backend_addr, mut backend_rx) = start_backend_http(case.response_body.as_bytes()).await;
+
+    let route = format!(
+        "{}=https://localhost:{},backend=http://127.0.0.1:{}",
+        case.origin_host,
+        upstream_addr.port(),
+        backend_addr.port()
+    );
+
+    let output = timeout(
+        RECORD_TIMEOUT,
+        Command::new(ah)
+            .arg("agent")
+            .arg("record")
+            .arg("--headless")
+            .arg("--out-file")
+            .arg(&ahr_path)
+            .arg("--notification-socket")
+            .arg(&socket_path)
+            .arg("--env")
+            .arg("AH_HTTPS_ORIGIN_CLIENT_INITIAL_DELAY_MS=1000")
+            .arg("--session-id")
+            .arg(format!("transparent-capture-{}", case.agent))
+            .arg("--cols")
+            .arg("120")
+            .arg("--rows")
+            .arg("40")
+            .arg("--")
+            .arg(proxy)
+            .arg("raw-tls-mitm-launch")
+            .arg("--origin")
+            .arg(origin_addr.to_string())
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg("--route")
+            .arg(route)
+            .arg("--upstream-ca-cert")
+            .arg(&upstream_ca_path)
+            .arg("--notification-socket")
+            .arg(&socket_path)
+            .arg("--shim")
+            .arg(shim)
+            .arg("--inject-curl-ca")
+            .arg("--")
+            .arg(helper)
+            .arg(origin_addr.to_string())
+            .arg(case.origin_host)
+            .arg("-")
+            .arg("/agent-harbor/non-llm-probe")
+            .arg(case.request_path)
+            .env("AH_TUI_MINIMAL_TERMINAL", "1")
+            .env("AH_CMDTRACE_LOG", "0")
+            .env("STACKABLE_HOOKS_LOG", "0")
+            .output(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("transparent AHR case {} timed out", case.agent))
+    .unwrap_or_else(|error| panic!("run transparent AHR case {}: {error}", case.agent));
+    write_command_log(&log_path, &output);
+    assert!(
+        output.status.success(),
+        "transparent AHR case {} failed; log={} size={} bytes",
+        case.agent,
+        log_path.display(),
+        file_size(&log_path)
+    );
+
+    let upstream = timeout(OBSERVE_TIMEOUT, upstream_rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{} upstream pass-through timed out", case.agent))
+        .unwrap_or_else(|| panic!("{} upstream pass-through channel closed", case.agent));
+    assert!(
+        upstream.head.starts_with("POST /agent-harbor/non-llm-probe HTTP/1.1"),
+        "{} non-LLM request was not forwarded to the provider-shaped upstream: {}",
+        case.agent,
+        upstream.head
+    );
+
+    let backend = timeout(OBSERVE_TIMEOUT, backend_rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{} backend inference request timed out", case.agent))
+        .unwrap_or_else(|| panic!("{} backend inference channel closed", case.agent));
+    assert!(
+        backend.head.starts_with(&format!("POST {} HTTP/1.1", case.request_path)),
+        "{} inference request was not routed to the custom backend: {}",
+        case.agent,
+        backend.head
+    );
+    assert!(
+        String::from_utf8_lossy(&backend.body).contains("shim-mitm-test-model"),
+        "{} backend request body did not preserve the child request payload",
+        case.agent
+    );
+
+    let origin_seen = origin_task.await.expect("origin sentinel task");
+    assert_eq!(
+        origin_seen, None,
+        "{} child connected to the original origin instead of the MITM listener",
+        case.agent
+    );
+
+    let events = session_events_from_ahr(&ahr_path);
+    let monitoring = monitoring_capabilities(&events);
+    assert_eq!(
+        monitoring["enabled"], true,
+        "{} monitoring capability should be enabled",
+        case.agent
+    );
+    assert_eq!(
+        monitoring["llm_request_capture"], true,
+        "{} monitoring capability should advertise request capture",
+        case.agent
+    );
+    assert_eq!(
+        monitoring["event_fusion"], "full",
+        "{} monitoring capability should advertise full event fusion",
+        case.agent
+    );
+
+    let llm_events = llm_request_events(&events);
+    assert_eq!(
+        llm_events.len(),
+        1,
+        "{} should record exactly one LLM request; non-LLM pass-through must not emit one",
+        case.agent
+    );
+    let event = llm_events[0];
+    assert_eq!(event.model.as_slice(), b"shim-mitm-test-model");
+    assert_eq!(event.message_count, 1);
+    assert!(
+        event.response_summary.windows(2).any(|window| window == b"hi"),
+        "{} LLM request summary should include backend response text",
+        case.agent
+    );
+    let usage = event
+        .usage
+        .as_ref()
+        .unwrap_or_else(|| panic!("{} LLM request should carry token usage", case.agent));
+    assert_token_usage(case, usage);
+}
+
+async fn start_backend_http(response_body: &[u8]) -> (SocketAddr, mpsc::Receiver<ObservedRequest>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+    let addr = listener.local_addr().expect("backend addr");
+    let body = response_body.to_vec();
+    let (tx, rx) = mpsc::channel(1);
+
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept backend");
+        let (head, request_body) = read_http_request(&mut stream).await;
+        tx.send(ObservedRequest {
+            head,
+            body: request_body,
+        })
+        .await
+        .expect("send backend request");
+        write_http_response(&mut stream, 200, b"OK", &body).await;
+    });
+
+    (addr, rx)
+}
+
+async fn start_upstream_https(
+    ca: GeneratedCa,
+    leaf: GeneratedServerCertificate,
+    response_body: &[u8],
+) -> (SocketAddr, mpsc::Receiver<ObservedRequest>) {
+    let tls_config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("upstream tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                CertificateDer::from(leaf.cert_der),
+                CertificateDer::from(ca.cert_der),
+            ],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+        )
+        .expect("upstream tls config");
+    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    let body = response_body.to_vec();
+    let (tx, rx) = mpsc::channel(1);
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept upstream");
+        let mut stream = acceptor.accept(stream).await.expect("upstream tls accept");
+        let (head, request_body) = read_http_request(&mut stream).await;
+        tx.send(ObservedRequest {
+            head,
+            body: request_body,
+        })
+        .await
+        .expect("send upstream request");
+        write_http_response(&mut stream, 200, b"OK", &body).await;
+    });
+
+    (addr, rx)
+}
+
+async fn capture_origin_connect(listener: TcpListener) -> Option<Vec<u8>> {
+    let accept = async move {
+        let (mut stream, _) = listener.accept().await.ok()?;
+        let mut data = [0_u8; 64];
+        let read = stream.read(&mut data).await.ok()?;
+        Some(data[..read].to_vec())
+    };
+
+    timeout(ORIGIN_ACCEPT_TIMEOUT, accept).await.ok().flatten()
+}
+
+async fn read_http_request<S>(stream: &mut S) -> (String, Vec<u8>)
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await.expect("read request");
+        assert_ne!(read, 0, "request closed before headers");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let request_head = String::from_utf8(buffer[..header_end].to_vec()).expect("request head utf8");
+    let content_length = request_head
+        .split("\r\n")
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().expect("content length"))
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    let mut body = buffer[body_start..].to_vec();
+    if body.len() < content_length {
+        let already_read = body.len();
+        body.resize(content_length, 0);
+        stream.read_exact(&mut body[already_read..]).await.expect("read request body");
+    }
+    body.truncate(content_length);
+    (request_head, body)
+}
+
+async fn write_http_response<S>(stream: &mut S, status: u16, reason: &[u8], body: &[u8])
+where
+    S: AsyncWrite + Unpin,
+{
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                status,
+                String::from_utf8_lossy(reason),
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write response head");
+    stream.write_all(body).await.expect("write response body");
+    stream.shutdown().await.expect("shutdown response");
+}
+
+fn session_events_from_ahr(path: &Path) -> Vec<SessionEvent> {
+    let replay = replay_ahr_file(path)
+        .unwrap_or_else(|error| panic!("replay AHR {}: {error}", path.display()));
+    replay
+        .events
+        .into_iter()
+        .filter_map(|event| match event {
+            AhrEvent::AgentEvent { payload, .. } => serde_json::from_slice(&payload).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+fn monitoring_capabilities(events: &[SessionEvent]) -> serde_json::Value {
+    for event in events {
+        let SessionEvent::Orchestration(orchestration) = event else {
+            continue;
+        };
+        if orchestration.kind.as_slice() != b"monitoring_capabilities" {
+            continue;
+        }
+        let payload = orchestration
+            .payload
+            .as_ref()
+            .expect("monitoring capability event should carry payload");
+        let value: serde_json::Value =
+            serde_json::from_slice(payload).expect("monitoring capability payload json");
+        return value["monitoring"].clone();
+    }
+    panic!("AHR did not contain monitoring capability event");
+}
+
+fn llm_request_events(
+    events: &[SessionEvent],
+) -> Vec<&ah_rest_api_contract::types::SessionLlmRequestEvent> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::LlmRequest(event) => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_token_usage(case: AhrCaptureCase, usage: &TokenUsage) {
+    assert_eq!(
+        usage.source,
+        TokenUsageSource::ProxyResponse,
+        "{} token usage should be sourced from proxy response",
+        case.agent
+    );
+    assert_eq!(usage.input_tokens, Some(case.expected_input_tokens));
+    assert_eq!(usage.output_tokens, Some(case.expected_output_tokens));
+    assert_eq!(usage.total_tokens, Some(case.expected_total_tokens));
+    assert!(
+        usage.raw_provider_usage_json.as_ref().is_some_and(|raw| {
+            String::from_utf8_lossy(raw).contains(&case.expected_input_tokens.to_string())
+        }),
+        "{} raw provider usage JSON should be preserved",
+        case.agent
+    );
+    if case.agent == "gemini" {
+        assert!(
+            usage
+                .modality_details
+                .iter()
+                .any(|detail| detail.phase == TokenUsagePhase::Input
+                    && detail.modality.as_slice() == b"TEXT"
+                    && detail.tokens == case.expected_input_tokens),
+            "Gemini modality token details should be preserved"
+        );
+        assert_eq!(usage.cached_content_tokens, Some(3));
+        assert_eq!(usage.output_thoughts_tokens, Some(2));
+    }
+    if case.agent == "claude" {
+        assert_eq!(usage.cache_read_input_tokens, Some(3));
+        assert_eq!(usage.cache_creation_input_tokens, Some(2));
+    }
+    if case.agent == "opencode" {
+        assert_eq!(usage.server_web_search_requests, Some(1));
+    }
+}
+
+fn write_command_log(path: &Path, output: &Output) {
+    let mut log = Vec::new();
+    log.extend_from_slice(b"--- stdout ---\n");
+    log.extend_from_slice(&output.stdout);
+    log.extend_from_slice(b"\n--- stderr ---\n");
+    log.extend_from_slice(&output.stderr);
+    log.extend_from_slice(format!("\n--- status ---\n{}\n", output.status).as_bytes());
+    std::fs::write(path, log).expect("write command log");
+}
+
+fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+}
+
+fn ah_path() -> PathBuf {
+    workspace_binary_path("ah", "ah-cli")
+}
+
+fn llm_api_proxy_path() -> PathBuf {
+    workspace_binary_path("llm-api-proxy", "llm-api-proxy")
+}
+
+fn https_origin_client_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_https_origin_client") {
+        return PathBuf::from(path);
+    }
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let deps_dir = exe.parent().expect("test executable parent");
+    let profile_dir = deps_dir.parent().expect("profile directory");
+    profile_dir.join(if cfg!(windows) {
+        "https_origin_client.exe"
+    } else {
+        "https_origin_client"
+    })
+}
+
+fn workspace_binary_path(bin: &str, package: &str) -> PathBuf {
+    let env_key = format!("CARGO_BIN_EXE_{bin}");
+    if let Some(path) = std::env::var_os(&env_key) {
+        return PathBuf::from(path);
+    }
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let deps_dir = exe.parent().expect("test executable parent");
+    let profile_dir = deps_dir.parent().expect("profile directory");
+    let path = profile_dir.join(if cfg!(windows) {
+        format!("{bin}.exe")
+    } else {
+        bin.to_string()
+    });
+    if path.is_file() {
+        return path;
+    }
+
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let status = StdCommand::new(cargo)
+        .args(["build", "-p", package, "--bin", bin])
+        .status()
+        .unwrap_or_else(|error| panic!("invoke cargo build for {bin}: {error}"));
+    assert!(status.success(), "failed to build {bin}");
+    path
+}

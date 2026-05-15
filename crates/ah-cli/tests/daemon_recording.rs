@@ -100,6 +100,19 @@ async fn wait_for_pid_file_with_tm_sock(
     None
 }
 
+async fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> Option<DaemonPidFile> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
+                return Some(parsed);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
 async fn wait_for_path(path: &std::path::Path, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -380,12 +393,13 @@ async fn no_recording_flag_skips_listener() {
     args.no_recording = true;
 
     let handle = tokio::spawn(args.run());
+    let parsed = wait_for_pid_file(&env.pid_file, Duration::from_secs(5))
+        .await
+        .expect("PID file should appear");
     assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(2)).await,
+        wait_for_path(&env.control_sock, Duration::from_secs(5)).await,
         "control socket should appear"
     );
-    let raw = std::fs::read_to_string(&env.pid_file).expect("PID file present");
-    let parsed: DaemonPidFile = serde_json::from_str(&raw).unwrap();
     assert!(
         parsed.task_manager_sock.is_none(),
         "daemon.pid.task_manager_sock must be unset when --no-recording is given"

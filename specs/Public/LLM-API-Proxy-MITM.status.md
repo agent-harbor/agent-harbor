@@ -1,20 +1,24 @@
 # LLM API Proxy Raw TLS MITM Status
 
-**Status**: Milestone 6 prototype launcher/wrapper implemented
-**Date**: 2026-05-13
+**Status**: Integrated transparent request-capture path implemented
+**Date**: 2026-05-14
 
 ## Implemented
 
 - `llm-api-proxy` now has an AH-owned raw TLS MITM library component for redirected HTTPS TCP connections.
 - The listener accepts local TCP, terminates TLS with local CA material, negotiates ALPN for `h2` and `http/1.1`, routes HTTP/1.1 by `Host` and HTTP/2 by `:authority`, forwards to an explicit upstream base URL, and returns the upstream response.
+- Routes now support `HOST=UPSTREAM[,backend=CUSTOM_BACKEND]`. When a custom backend is configured, only known LLM inference endpoints are routed to it; non-LLM and unknown provider traffic is forwarded to the original upstream.
 - The raw MITM path accepts HTTP/2 TLS client requests and can forward them to the configured local upstream using the MITM's upstream HTTP client. The focused tests prove client-to-MITM HTTP/2 while the local upstream remains a minimal HTTPS HTTP/1.1 server.
 - Upstream response bodies are relayed as streams for HTTP/1.1 and HTTP/2 downstream clients. HTTP/1.1 downstream responses use chunked transfer encoding; HTTP/2 downstream responses are emitted as data frames.
 - Trust is process-scoped: clients must explicitly trust the configured MITM CA, and the MITM upstream client can be given a separate upstream CA bundle.
-- The MITM emits in-process capture metadata and can emit existing `ExpectedEventRequest::LlmApiCall` notifications for completed exchanges.
-- CLI surface: `llm-api-proxy raw-tls-mitm --ca-cert <PEM> --ca-key <PEM> --route <HOST=UPSTREAM_BASE_URL>`.
-- Prototype launcher surface: `llm-api-proxy raw-tls-mitm-launch --origin <IP:PORT> --out-dir <DIR> --route <HOST=UPSTREAM_BASE_URL> [--upstream-ca-cert <PEM>] [--shim <PATH>] [--inject-node-extra-ca] [--inject-curl-ca] -- <child> ...`.
+- The MITM emits in-process capture metadata plus semantic `ExpectedEventRequest::Event`, `ToolResult`, and `LlmApiCall` notifications for known inference exchanges.
+- CLI surface: `llm-api-proxy raw-tls-mitm --ca-cert <PEM> --ca-key <PEM> --route <HOST=UPSTREAM_BASE_URL[,backend=CUSTOM_BACKEND]> [--notification-socket <SOCK>]`.
+- Launcher surface: `llm-api-proxy raw-tls-mitm-launch --origin <IP:PORT> --out-dir <DIR> --route <HOST=UPSTREAM_BASE_URL[,backend=CUSTOM_BACKEND]> [--notification-socket <SOCK>] [--upstream-ca-cert <PEM>] [--shim <PATH>] [--inject-node-extra-ca] [--inject-curl-ca] [--inherit-child-stdio] -- <child> ...`.
 - `raw-tls-mitm-launch` generates per-session CA material in `--out-dir`, starts the raw TLS MITM through the library path, injects the command-trace shim into the child, sets `AH_CMDTRACE_CONNECT_REDIRECTS=<origin>=<local-mitm-listener>`, optionally injects Node/curl-style CA env, writes `launcher.json`, `captures.ndjson`, `child.stdout.log`, `child.stderr.log`, and full plaintext request/response artifacts under `plaintext/`, and stops the local MITM task after the child exits.
 - Plaintext launcher artifacts use stable numbered files under `--out-dir/plaintext/`: `0001.request.txt` contains the decoded request line and headers, `0001.request.body` contains exact request body bytes, `0001.response.txt` contains upstream response status and headers, and `0001.response.body` contains exact response body bytes. Streaming/SSE responses append body chunks as they are relayed, so the `.response.body` file is complete by the end of the exchange.
+- `ah` direct launchers expose `--no-monitoring`; monitoring is enabled by default and uses transparent request capture when the required wrapper/shim/origin data are available.
+- `ah agent record` can create and advertise a recorder-visible notification socket for supported `ah agent start --agent <agent> ...` runs, and `ah agent start` can wrap the final third-party agent process with `raw-tls-mitm-launch` when that socket is present.
+- AHR recordings now include a monitoring capability event plus `LlmRequest` events converted from MITM `LlmApiCall` notifications, with normalized token usage and raw provider usage JSON.
 - `ah-command-trace-e2e-tests::shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream`
   proves the production-intended path end to end without real providers:
   a child helper process is launched under the real command-trace shim, its
@@ -31,6 +35,28 @@
   launcher writes capture/output artifacts under `--out-dir`, including
   plaintext request/response files that contain the fake local request and
   response payloads.
+- `ah-command-trace-e2e-tests::transparent_request_capture_ahr_matrix_records_llm_requests`
+  proves the AHR production path against a local, no-provider matrix shaped
+  like Claude, Codex, Cursor, Gemini, and OpenCode traffic. Each case runs
+  through `ah agent record`, `raw-tls-mitm-launch`, command-trace connect
+  redirection, scoped CA injection, provider-shaped local TLS upstream
+  pass-through for non-LLM traffic, custom-backend routing for inference
+  traffic, and AHR `LlmRequest` persistence with normalized token usage.
+- `ah-command-trace-e2e-tests::no_monitoring_ahr_records_degraded_capability_without_llm_events`
+  proves the degraded `--no-monitoring` AHR capability profile does not emit
+  request-capture-derived `LlmRequest` records.
+- `ah-tui::snapshot_indicator_{claude_print,codex,cursor,gemini,opencode}_transparent_request_capture`
+  extends the real third-party client snapshot/AHR matrix so the agents are
+  exercised without their official provider base URL override. The tests use
+  transparent request capture with local provider-shaped pass-through, assert
+  snapshot/event-fusion behavior through the existing per-agent structural
+  validators, and require the AHR recording to contain full monitoring
+  capabilities plus token-usage-bearing `LlmRequest` records.
+- `ah-tui::snapshot_indicator_{claude,codex,cursor,gemini,opencode}_agent_start_transparent_request_capture`
+  runs the same transparent-capture checks through
+  `ah agent record -- ah agent start --agent <agent> ...`, covering the
+  non-direct-launcher surface and proving the recorder notification socket
+  activates the final process wrapper there as well.
 
 Example local/fake usage:
 
@@ -65,11 +91,11 @@ with `AH_MITM_PROMPT`.
 In default `ah` mode, readable plaintext request/response logs are printed as
 `<capture-output-directory>/plaintext`.
 
-Supported agents are `claude`, `codex`, `opencode`, and `cursor`. Claude is the
-primary supported runtime because process-scoped CA trust is injected with
-`NODE_EXTRA_CA_CERTS`. Codex, OpenCode, and Cursor are best-effort because their
-effective provider host and CA trust behavior depend on the installed agent,
-auth mode, and local configuration.
+Supported live smoke agents are `claude`, `codex`, `cursor`, `gemini`, and
+`opencode`. Node-family clients use `NODE_EXTRA_CA_CERTS`; other clients use
+curl/OpenSSL-style CA environment where supported. All live smokes remain
+best-effort because effective provider hosts, CA trust behavior, auth mode,
+and model availability depend on the installed agent and local configuration.
 
 Connect-shim modes route a literal origin socket address. By default the helper
 resolves the configured provider host to one IPv4 address and redirects
@@ -100,7 +126,7 @@ Useful environment variables:
 - HTTP/1.1 still handles one request per TLS connection; HTTP/1.1 keep-alive reuse is not supported yet.
 - Request bodies require `Content-Length`; chunked request bodies are rejected.
 - HTTP/2 request bodies are currently collected up to the same bounded body limit before upstream forwarding; streaming request upload remains follow-up work.
-- Response bodies are streamed to clients and capture metadata records byte counts, but `ExpectedEventRequest::LlmApiCall` still uses only a bounded response summary and does not parse/fuse provider SSE/tool-call events yet.
+- Response bodies are streamed to clients and capture metadata records byte counts. `ExpectedEventRequest::LlmApiCall` includes model, message count, tool-call detection, token counts, raw usage JSON, and a bounded response summary.
 - Routing is an explicit host-to-upstream table. Provider auto-discovery and full SNI-driven certificate selection are not implemented yet.
 - This path does not yet reuse the existing provider conversion pipeline for OpenAI/Anthropic request/response translation.
 - The end-to-end test uses a small Rust TLS client helper and a local HTTPS
@@ -110,10 +136,9 @@ Useful environment variables:
 - The command-trace shim redirects literal socket addresses seen by
   `connect(2)`. Hostname policy, DNS-aware routing, and macOS `extended connect syscall`
   interception remain follow-up work.
-- `raw-tls-mitm-launch` is intentionally opt-in and local/prototype scoped. It
-  does not install a global CA, does not discover provider IPs, does not modify
-  `ah agent start`, and does not provide an interactive supervisor for long-lived
-  production agent sessions.
+- `raw-tls-mitm-launch` remains the underlying wrapper implementation. It does
+  not install a global CA. Provider IP discovery is still launcher-side
+  best-effort and depends on local DNS matching the agent's resolution.
 - The manual `test-mitm-*` commands are not part of CI and may spend provider
   budget. They are intended for authenticated local smoke tests only.
 - The mitmproxy modes use `scripts/mitm_dump_addon.py` and write plaintext
@@ -129,10 +154,8 @@ Useful environment variables:
 ## Follow-up for provider-grade use
 
 - Add upstream HTTP/2 coverage with a real local HTTP/2 upstream, not only HTTP/2 client-to-MITM.
-- Stream request bodies and fuse SSE/tool-call events into the existing expected-event extraction path.
+- Stream request bodies and expand provider-specific request parsing beyond the currently supported inference endpoint classifiers.
 - Add dynamic per-SNI certificate issuance/cache once multiple real provider hosts are routed through one listener.
-- Promote the `raw-tls-mitm-launch` prototype into `ah agent start` only after
-  adding agent/provider configuration, DNS/origin discovery, lifecycle
-  supervision, capture-to-session association, and compatibility probes for
-  each supported agent runtime.
+- Improve agent/provider route discovery, DNS/origin discovery, lifecycle
+  supervision, and compatibility probes for each supported agent runtime.
 - Associate MITM-captured calls with Agent Harbor sessions instead of using origin host as the interim session identifier.

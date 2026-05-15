@@ -52,7 +52,7 @@ use ah_scenario_format::{
 };
 use anyhow::{Context, Result};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -139,8 +139,16 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
         info!("Allocated port: {}", port);
 
         info!("Spawning LLM API Proxy for {:?}...", agent_type);
+        let proxy_request_log = proxy_request_log_path(agent_type, scenario_path)
+            .context("Failed to prepare proxy request log path")?;
         let _proxy = orchestrator
-            .spawn_proxy_for_agent(scenario_path, port, agent_type, None)
+            .spawn_proxy_for_agent_with_options(
+                scenario_path,
+                port,
+                agent_type,
+                None,
+                proxy_request_log.as_deref(),
+            )
             .await
             .context("Failed to spawn proxy")?;
         info!("Proxy spawned successfully");
@@ -310,6 +318,49 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
 
     // Return the test result
     test_result
+}
+
+fn proxy_request_log_path(agent_type: AgentType, scenario_path: &Path) -> Result<Option<PathBuf>> {
+    let Some(log_dir) = std::env::var_os("AHR_E2E_PROXY_REQUEST_LOG_DIR") else {
+        return Ok(None);
+    };
+
+    let log_dir = PathBuf::from(log_dir);
+    std::fs::create_dir_all(&log_dir).with_context(|| {
+        format!(
+            "Failed to create proxy request log dir {}",
+            log_dir.display()
+        )
+    })?;
+
+    let scenario_name =
+        scenario_path.file_stem().and_then(|name| name.to_str()).unwrap_or("scenario");
+    let agent_name = format!("{agent_type:?}").to_ascii_lowercase();
+    let file_name = format!(
+        "{}-{}-{}.ndjson",
+        sanitize_log_component(&agent_name),
+        sanitize_log_component(scenario_name),
+        uuid::Uuid::new_v4()
+    );
+
+    let path = log_dir.join(file_name);
+    info!("Proxy request log enabled: {}", path.display());
+    Ok(Some(path))
+}
+
+fn sanitize_log_component(value: &str) -> String {
+    let sanitized = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+
+    sanitized.trim_matches('-').to_string()
 }
 
 #[derive(Debug, Clone)]

@@ -80,6 +80,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
             origin_host.to_string(),
             MitmRoute {
                 upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+                custom_backend_base_url: None,
             },
         )]),
         upstream_ca_cert_path: Some(upstream_ca_path),

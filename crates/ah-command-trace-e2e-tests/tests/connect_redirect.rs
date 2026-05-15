@@ -40,6 +40,34 @@ async fn shim_redirects_configured_tcp_connect_to_local_listener() {
     assert_eq!(dest_seen, None);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn shim_redirects_configured_tcp_connectx_to_local_listener() {
+    let dest_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind destination listener");
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redirect listener");
+    let dest_addr = dest_listener.local_addr().expect("destination local_addr");
+    let redirect_addr = redirect_listener.local_addr().expect("redirect local_addr");
+    let payload = format!("redirected-connectx-{}", std::process::id());
+
+    let dest_capture = tokio::spawn(capture_one(dest_listener));
+    let redirect_capture = tokio::spawn(capture_one(redirect_listener));
+
+    let rule = format!("{dest_addr}={redirect_addr}");
+    let output = run_probe_with_args(dest_addr, &payload, Some(&rule), &["--connectx"]).await;
+    assert!(
+        output.status.success(),
+        "connect_probe --connectx failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let dest_seen = dest_capture.await.expect("destination capture task");
+    let redirect_seen = redirect_capture.await.expect("redirect capture task");
+
+    assert_eq!(redirect_seen.as_deref(), Some(payload.as_bytes()));
+    assert_eq!(dest_seen, None);
+}
+
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_does_not_redirect_tcp_connect_without_config() {
@@ -78,10 +106,20 @@ async fn capture_one(listener: TcpListener) -> Option<Vec<u8>> {
 }
 
 async fn run_probe(dest_addr: SocketAddr, payload: &str, rule: Option<&str>) -> Output {
+    run_probe_with_args(dest_addr, payload, rule, &[]).await
+}
+
+async fn run_probe_with_args(
+    dest_addr: SocketAddr,
+    payload: &str,
+    rule: Option<&str>,
+    extra_args: &[&str],
+) -> Output {
     let helper = connect_probe_path();
     let shim = ah_command_trace_e2e_tests::find_shim_path();
     let mut command = Command::new(helper);
     command
+        .args(extra_args)
         .arg(dest_addr.to_string())
         .arg(payload)
         .env("AH_CMDTRACE_ENABLED", "0")

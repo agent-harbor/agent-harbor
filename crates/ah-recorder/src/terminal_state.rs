@@ -1708,18 +1708,29 @@ impl TerminalState {
     /// rows. Match only the tool shapes that include either native file-tool
     /// diff stats or the shell-tool suffix.
     fn is_copilot_tool_marker(trimmed: &str) -> bool {
+        if Self::is_copilot_native_file_tool_marker(trimmed) {
+            return true;
+        }
+
         let Some(rest) = trimmed.strip_prefix("● ") else {
             return false;
         };
 
-        (rest.ends_with(" (shell)") && !rest.trim_end_matches(" (shell)").trim().is_empty())
-            || Self::is_copilot_native_file_tool_marker(trimmed)
+        rest.ends_with(" (shell)") && !rest.trim_end_matches(" (shell)").trim().is_empty()
     }
 
     /// Return true for Copilot native file-tool rows that describe a
-    /// filesystem modification with diff stats.
+    /// filesystem modification. Copilot 1.0.40 can render these either as the
+    /// older one-line diff-stat row (`● Edit path +1 -1`) or as a two-line
+    /// block where the stable action/path detail is on a nested row
+    /// (`└ Edit path`).
     pub fn is_copilot_native_file_tool_marker(line: &str) -> bool {
         let trimmed = line.trim_start();
+        Self::is_copilot_native_file_tool_diff_marker(trimmed)
+            || Self::is_copilot_native_file_tool_detail_marker(trimmed)
+    }
+
+    fn is_copilot_native_file_tool_diff_marker(trimmed: &str) -> bool {
         let Some(rest) = trimmed.strip_prefix("● ") else {
             return false;
         };
@@ -1739,6 +1750,18 @@ impl TerminalState {
         };
 
         first_stat > 0 && tokens[first_stat..].iter().all(|token| Self::is_diff_stat_token(token))
+    }
+
+    fn is_copilot_native_file_tool_detail_marker(trimmed: &str) -> bool {
+        let Some(rest) = trimmed.strip_prefix("└ ") else {
+            return false;
+        };
+
+        const FILE_TOOL_LABELS: &[&str] = &["Create", "Edit", "Delete"];
+        let Some((label, tail)) = rest.split_once(' ') else {
+            return false;
+        };
+        FILE_TOOL_LABELS.contains(&label) && !tail.trim().is_empty()
     }
 
     fn is_diff_stat_token(token: &str) -> bool {
@@ -4067,6 +4090,56 @@ mod tests {
         assert!(!state.has_snapshot_at_line(next_tool_line));
     }
 
+    /// Verifies Copilot's current two-line native file-tool rendering anchors
+    /// terminal-marker snapshots to the nested action/path row that triggered
+    /// the snapshot, instead of drifting across assistant narration.
+    #[test]
+    fn test_copilot_terminal_marker_snapshot_uses_nested_file_tool_detail_row() {
+        let mut log =
+            TestLog::new("copilot_terminal_marker_snapshot_uses_nested_file_tool_detail_row");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data("● Edit \r\n".as_bytes());
+        state.process_data("  └ Create test.txt\r\n".as_bytes());
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000).with_label("copilot-terminal-marker-0".to_string()),
+        );
+        state.process_data(b"\r\n");
+        state.process_data("● Created test.txt. I will update it now.\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data("● Edit \r\n".as_bytes());
+        state.process_data("  └ Edit test.txt\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let detail_line = find_line_containing(&state, "Create test.txt");
+        let assistant_line = find_line_containing(&state, "I will update it now");
+        let next_detail_line = find_line_containing_after(&state, "Edit test.txt", assistant_line);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, detail={}, assistant={}, next_detail={}, effective={}",
+            recorded.line.as_usize(),
+            detail_line.as_usize(),
+            assistant_line.as_usize(),
+            next_detail_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, detail_line + 1);
+        assert!(
+            state
+                .line_content_by_line_index(effective_indicator_line)
+                .is_some_and(|content| content.trim().is_empty())
+        );
+        assert!(effective_indicator_line < assistant_line);
+        assert!(effective_indicator_line < next_detail_line);
+        assert!(state.has_snapshot_at_line(effective_indicator_line));
+        assert!(!state.has_snapshot_at_line(detail_line));
+        assert!(!state.has_snapshot_at_line(assistant_line));
+        assert!(!state.has_snapshot_at_line(next_detail_line));
+    }
+
     /// Verifies ordinary Codex assistant rows are not mistaken for TUI tool
     /// markers just because the regular TUI prefixes assistant text with `•`.
     #[test]
@@ -4160,6 +4233,9 @@ mod tests {
             "● Delete stale.txt -3",
             "● git status --short (shell)",
             "  ● npm test -- --runInBand (shell)",
+            "  └ Create test.txt",
+            "└ Edit src/lib.rs",
+            "└ Delete stale.txt",
         ] {
             assert!(TerminalState::is_tool_marker(marker), "{marker:?}");
         }
@@ -4173,6 +4249,9 @@ mod tests {
             "● Edit test.txt +1 and explain it",
             "prefix ● Create test.txt +1",
             "● I'll run that in the shell.",
+            "└ Create",
+            "└ Created test.txt.",
+            "└ Read test.txt",
         ] {
             assert!(!TerminalState::is_tool_marker(non_marker), "{non_marker:?}");
         }

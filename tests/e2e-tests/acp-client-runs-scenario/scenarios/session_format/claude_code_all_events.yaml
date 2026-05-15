@@ -16,9 +16,9 @@
 #   7. Agent edits the file (editFile -> Edit)
 #   8. Agent runs a shell command (runCmd -> Bash)
 #   9. Agent dispatches sub-agent via Task tool (task -> Task)
-#  10. Sub-agent reads a file, writes a file, then completes
-#  11. Agent runs final verification (runCmd -> Bash)
-#  12. Agent responds with completion summary
+#  10. Sub-agent reads a file, writes a file, runs targeted tests, then runs
+#      the final full-suite verification (runCmd -> Bash)
+#  11. Agent responds with completion summary
 #
 # Role matching: main_agent and sub_agent are distinguished by initial
 # prompt content in the LlmMockServer.
@@ -236,8 +236,9 @@ timeline:
       toolName: runCmd
       toolCallId: claude-bash-lint
       args:
-        cmd: 'cargo clippy -- -D warnings 2>&1 | head -20'
+        cmd: 'AH_TEST_RESOURCE_GUARD=1 cargo clippy -- -D warnings 2>&1 | head -20'
         description: 'Run clippy linter on the project'
+        timeout: 10000
       toolExecution:
         startTimeMs: 100
         events:
@@ -384,8 +385,9 @@ timeline:
       toolName: runCmd
       toolCallId: claude-sub-bash-test
       args:
-        cmd: 'cargo test --test test_utils -- --nocapture 2>&1'
+        cmd: 'AH_TEST_RESOURCE_GUARD=1 cargo test --test test_utils -- --nocapture 2>&1'
         description: 'Run the newly created utils tests'
+        timeout: 10000
       toolExecution:
         startTimeMs: 100
         events:
@@ -403,40 +405,14 @@ timeline:
         test result: ok. 5 passed; 0 failed; 0 ignored
       status: ok
 
-  # Sub-agent completes
   - role: sub_agent
-    llmResponse:
-      - assistant:
-          - relativeTime: 100
-            content: |
-              Created tests/test_utils.rs with 5 unit tests covering both
-              format_greeting and wrap_error functions. All tests pass:
-              - format_greeting: normal input, empty string, special characters
-              - wrap_error: io::Error and string error types
-
-  - role: sub_agent
-    complete: true
-
-  # =============================================================
-  # Step 11: Parent agent receives sub-agent result, runs verification
-  # =============================================================
-
-  - role: main_agent
-    llmResponse:
-      - assistant:
-          - relativeTime: 50
-            content: |
-              The sub-agent created 5 unit tests and they all pass.
-              Let me run the full test suite one final time to confirm
-              everything works together.
-
-  - role: main_agent
     agentToolUse:
       toolName: runCmd
-      toolCallId: claude-bash-verify
+      toolCallId: claude-sub-bash-verify
       args:
-        cmd: 'cargo test 2>&1'
+        cmd: 'AH_TEST_RESOURCE_GUARD=1 cargo test 2>&1'
         description: 'Run the full test suite for final verification'
+        timeout: 10000
       toolExecution:
         startTimeMs: 100
         events:
@@ -460,14 +436,29 @@ timeline:
         test result: ok. 1 passed; 0 failed; 0 ignored
       status: ok
 
+  # Sub-agent completes
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Created tests/test_utils.rs with 5 unit tests covering both
+              format_greeting and wrap_error functions. All targeted tests
+              and the full test suite pass:
+              - format_greeting: normal input, empty string, special characters
+              - wrap_error: io::Error and string error types
+
+  - role: sub_agent
+    complete: true
+
   # =============================================================
-  # Step 12: Agent responds with completion summary
+  # Step 11: Parent agent receives sub-agent result and completes
   # =============================================================
 
   - role: main_agent
     llmResponse:
       - assistant:
-          - relativeTime: 100
+          - relativeTime: 50
             content: |
               The utils module is complete. Here is a summary of what was done:
 
@@ -478,7 +469,7 @@ timeline:
               5. Edited the file to add module-level documentation with examples
               6. Ran clippy with no warnings
               7. Dispatched a sub-agent to create tests/test_utils.rs with 5 tests
-              8. Verified all tests pass (5 unit tests + 1 doc test)
+              8. The sub-agent verified all tests pass (5 unit tests + 1 doc test)
 
               Files created:
               - src/utils.rs (utility functions)

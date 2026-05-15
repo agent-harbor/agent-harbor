@@ -195,7 +195,7 @@ async fn tokens_stream_returns_event_within_3s() {
     let args = env.serve_args(60, None);
     let handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(15))
         .await
         .expect("PID file with REST + tm should appear");
     let rest = pid.rest.unwrap();

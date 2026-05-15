@@ -326,8 +326,11 @@ fn execute_real_on_host(
 
     let mut cmd = Command::new(shell);
     cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.env("AH_FLEET_HOST_NAME", &host.name);
+    cmd.env("AH_FLEET_HOST_OS", operating_system_env_value(host.os));
     if let Some(ref dir) = host.workspace_dir {
         cmd.current_dir(dir);
+        cmd.env("AH_FLEET_WORKSPACE_DIR", dir);
     }
     let result = cmd.output();
 
@@ -395,6 +398,14 @@ fn execute_real_on_host(
                 filesets: Vec::new(),
             }
         }
+    }
+}
+
+fn operating_system_env_value(os: OperatingSystem) -> &'static str {
+    match os {
+        OperatingSystem::Linux => "linux",
+        OperatingSystem::Macos => "macos",
+        OperatingSystem::Windows => "windows",
     }
 }
 
