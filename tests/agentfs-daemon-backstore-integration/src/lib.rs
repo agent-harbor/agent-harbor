@@ -10,7 +10,40 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
+
+/// Guard that ensures a spawned [`Child`] is killed and reaped when dropped,
+/// even if the test panics or returns early via `?` before reaching an
+/// explicit `kill()`. Without this guard, the daemon survives the test run
+/// and accumulates as a zombie in subsequent runs.
+pub struct GuardedChild(Option<Child>);
+
+impl GuardedChild {
+    pub fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        match self.0.as_mut() {
+            Some(c) => c.kill(),
+            None => Ok(()),
+        }
+    }
+    pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.0.as_mut().expect("GuardedChild already dropped").wait()
+    }
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.0.as_mut().expect("GuardedChild already dropped").try_wait()
+    }
+}
+
+impl Drop for GuardedChild {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
 
 use agentfs_core::config::BackstoreMode;
 use agentfs_daemon::handshake::{
@@ -100,8 +133,12 @@ impl BackstoreTestRunner {
         });
     }
 
-    /// Start a daemon with the given configuration
-    pub fn start_daemon(&self, config: &DaemonTestConfig) -> Result<Child> {
+    /// Start a daemon with the given configuration.
+    ///
+    /// Returns a [`GuardedChild`] so the daemon is reliably killed and reaped
+    /// on test exit, even if the test panics or returns early via `?` before
+    /// reaching an explicit kill.
+    pub fn start_daemon(&self, config: &DaemonTestConfig) -> Result<GuardedChild> {
         let daemon_path = find_daemon_path();
         let socket_path = config.socket_path.to_string_lossy().to_string();
 
@@ -133,7 +170,7 @@ impl BackstoreTestRunner {
             _ => {}
         }
 
-        Ok(cmd.spawn()?)
+        Ok(GuardedChild::new(cmd.spawn()?))
     }
 
     /// Query backstore status from a running daemon
@@ -338,7 +375,8 @@ mod tests {
             .arg("--backstore-mode")
             .arg("InMemory")
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give daemon time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -496,7 +534,8 @@ mod tests {
             .arg("--backstore-root")
             .arg("/nonexistent/path/that/does/not/exist")
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give the daemon a moment to either fail or start
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -565,7 +604,8 @@ mod tests {
             .arg("--backstore-mode")
             .arg("InMemory")
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give daemon time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -608,7 +648,8 @@ mod tests {
             .arg("--backstore-mode")
             .arg("InMemory")
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give daemon time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -632,7 +673,8 @@ mod tests {
             .arg("--backstore-mode")
             .arg("InMemory")
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give daemon time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -664,7 +706,8 @@ mod tests {
             .arg("--backstore-root")
             .arg(&hostfs_root)
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give daemon time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -690,7 +733,8 @@ mod tests {
             .arg("--backstore-root")
             .arg(&hostfs_root)
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give daemon time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -731,7 +775,8 @@ mod tests {
             .arg("--backstore-root")
             .arg(&hostfs_root)
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give daemon time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -766,7 +811,8 @@ mod tests {
             .arg("--backstore-mode")
             .arg("InMemory")
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give daemon time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -798,7 +844,8 @@ mod tests {
             .arg("--backstore-mode")
             .arg("InMemory")
             .arg(&socket_path)
-            .spawn()?;
+            .spawn()
+            .map(GuardedChild::new)?;
 
         // Give daemon time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
