@@ -324,8 +324,19 @@ impl Drop for AgentHandleInner {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             warn!("AgentHandle dropped without explicit cleanup, killing process");
-            // Best-effort synchronous kill
             let _ = child.start_kill();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
+        }
+
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
         }
     }
 }

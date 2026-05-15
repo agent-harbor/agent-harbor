@@ -1108,6 +1108,7 @@ mod tests {
     /// process invocation, so a per-process server is per-test isolation.
     static TEST_WEZTERM_GUARD: std::sync::Mutex<Option<TestWezTermGuard>> =
         std::sync::Mutex::new(None);
+    static TEST_WEZTERM_ATEXIT: std::sync::Once = std::sync::Once::new();
 
     /// Owns the spawned `wezterm-mux-server` child and its socket path.  Drop
     /// kills the child by PID and removes the socket so panicking tests do not
@@ -1124,13 +1125,48 @@ mod tests {
         fn drop(&mut self) {
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
-                let _ = child.wait();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        Err(_) => break,
+                    }
+                }
             }
             let _ = std::fs::remove_file(&self.socket_path);
             if let Some(dir) = self.socket_dir.take() {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
+    }
+
+    extern "C" fn cleanup_test_wezterm_at_exit() {
+        let _ = std::panic::catch_unwind(|| {
+            if let Ok(mut guard_slot) = TEST_WEZTERM_GUARD.lock() {
+                let _ = guard_slot.take();
+            }
+        });
+    }
+
+    fn register_test_wezterm_atexit() {
+        TEST_WEZTERM_ATEXIT.call_once(|| unsafe {
+            libc::atexit(cleanup_test_wezterm_at_exit);
+        });
+    }
+
+    fn test_wezterm_socket_dir() -> String {
+        if let Ok(root) = std::env::var("AH_TEST_WORKTREE_ROOT") {
+            return std::path::PathBuf::from(root)
+                .join("target")
+                .join("test-runtime")
+                .join("wezterm")
+                .join(format!("wt-{}", std::process::id()))
+                .to_string_lossy()
+                .into_owned();
+        }
+
+        format!("/tmp/wt-{}", std::process::id())
     }
 
     /// Prepare a WezTerm environment for integration tests.
@@ -1164,7 +1200,9 @@ mod tests {
             // wezterm-mux-server refuses to bind under any directory that is
             // group/world-writable.  `/tmp` is 1777 on most systems and trips
             // that check, so put the socket inside a per-process 0o700 dir.
-            let socket_dir = format!("/tmp/wt-{}", std::process::id());
+            register_test_wezterm_atexit();
+
+            let socket_dir = test_wezterm_socket_dir();
             let _ = std::fs::remove_dir_all(&socket_dir);
             std::fs::create_dir_all(&socket_dir)
                 .map_err(|e| anyhow::anyhow!("create wezterm socket dir {socket_dir}: {e}"))?;

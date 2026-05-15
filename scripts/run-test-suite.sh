@@ -55,6 +55,20 @@ if [[ -z "${TMUX_TEST_SOCKET:-}" ]]; then
 fi
 echo "TMUX_TEST_SOCKET=$TMUX_TEST_SOCKET"
 
+if [[ -n "${_wt_root:-}" ]]; then
+  export AH_TEST_WORKTREE_ROOT="$_wt_root"
+fi
+
+cleanup_test_processes() {
+  local phase="${1:-cleanup}"
+  if [[ -n "${_wt_root:-}" ]]; then
+    AH_TEST_WORKTREE_ROOT="$_wt_root" bash "$(dirname "$0")/cleanup-test-processes.sh" "$phase" || true
+  fi
+}
+
+cleanup_test_processes startup
+trap 'status=$?; cleanup_test_processes exit; exit "$status"' EXIT
+
 # ── Worktree-local AgentFS scratch files ──────────────────────────────────
 # Capacity-mode FSKit BumpAllocator mounts create sparse `.raw` files via
 # agentfs-core. When the FSKit extension creates them with the platform temp
@@ -145,7 +159,7 @@ if [[ "$mem_limit" != "none" ]] &&
   mem_limit_unit="${mem_limit##*[0-9]}"
   mem_high=$((mem_limit_num * 3 / 4))${mem_limit_unit}
   echo "Applying cgroup memory limits: MemoryHigh=$mem_high, MemoryMax=$mem_limit"
-  exec systemd-run --user --scope \
+  systemd-run --user --scope \
     -p MemoryMax="$mem_limit" \
     -p MemoryHigh="$mem_high" \
     -- "$@"
@@ -153,5 +167,5 @@ else
   if [[ "$mem_limit" == "none" ]]; then
     echo "Cgroup memory limits disabled (AH_TEST_MEMORY_LIMIT=none)"
   fi
-  exec "$@"
+  "$@"
 fi

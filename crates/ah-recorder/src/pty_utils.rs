@@ -1161,12 +1161,16 @@ mod tests {
 
         let (sock_a, _sock_b) = UnixStream::pair().expect("Failed to create socket pair");
 
-        // Create more fds than allowed
-        let pairs: Vec<_> = (0..MAX_FDS_PER_MESSAGE + 1)
-            .map(|_| create_pty_pair(80, 24).expect("Failed to create PTY pair"))
+        // Create more fds than allowed. Ordinary `/dev/null` descriptors are
+        // enough here because this test exercises `send_fds` input validation,
+        // not PTY creation. Using PTYs made the test depend on host PTY
+        // availability and could fail with ENXIO before reaching the limit
+        // check this test is meant to cover.
+        let files: Vec<_> = (0..MAX_FDS_PER_MESSAGE + 1)
+            .map(|_| std::fs::File::open("/dev/null").expect("Failed to open /dev/null"))
             .collect();
 
-        let fds: Vec<_> = pairs.iter().map(|p| p.slave.as_raw_fd()).collect();
+        let fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
 
         let result = send_fds(&sock_a, &fds, b"too_many");
         assert!(result.is_err());
