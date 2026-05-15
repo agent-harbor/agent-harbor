@@ -260,12 +260,21 @@ cleanup() {
 
 trap cleanup EXIT
 
-# Wait for Xvfb to be ready (up to 5 seconds)
+# Wait for Xvfb to be ready (up to 30 seconds).
+# Under heavy parallel test load (full workspace rebuild + thousands of tests),
+# Xvfb startup latency can spike past the original 5s budget. We poll
+# fast (every 100ms) so a quiet host still proceeds quickly.
 echo "Waiting for Xvfb to be ready..."
-for i in {1..50}; do
+for i in {1..300}; do
   if xdpyinfo &>/dev/null 2>&1; then
     echo "Xvfb is ready on display :$DISPLAY_NUM"
     break
+  fi
+  # If Xvfb has already exited, no amount of waiting will help — bail
+  # immediately with the failure mode rather than the deadline expiring.
+  if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+    echo "ERROR: Xvfb (PID $XVFB_PID) exited before becoming ready" >&2
+    exit 1
   fi
   sleep 0.1
 done
@@ -273,7 +282,7 @@ done
 # Final check to ensure Xvfb is actually ready - fail early with clear error message
 # rather than letting tests fail cryptically with "can't open display" errors
 if ! xdpyinfo &>/dev/null 2>&1; then
-  echo "ERROR: Xvfb did not become ready on $DISPLAY" >&2
+  echo "ERROR: Xvfb did not become ready on $DISPLAY after 30s" >&2
   exit 1
 fi
 

@@ -139,7 +139,10 @@ fn test_cd1_fixture_confidence_levels() {
         // Give the fixture time to fully enter its blocking syscall.
         // Fixtures signal "READY" just before the blocking call, so a
         // brief stabilization period prevents false-negative classification.
-        std::thread::sleep(Duration::from_millis(50));
+        // Under heavy parallel test load the scheduler can delay the
+        // post-READY blocking-syscall entry; 250ms gives the kernel enough
+        // time to settle even under high contention.
+        std::thread::sleep(Duration::from_millis(250));
 
         // Run the classifier
         let classifier = ah_hang_diag::LinuxClassifier::new();
@@ -481,7 +484,10 @@ fn test_cd3_false_negative_rate() {
         total_tested += 1;
 
         // Give the fixture time to fully enter its blocking syscall.
-        std::thread::sleep(Duration::from_millis(50));
+        // Under heavy parallel test load the scheduler can delay the
+        // post-READY blocking-syscall entry; 250ms gives the kernel enough
+        // time to settle even under high contention.
+        std::thread::sleep(Duration::from_millis(250));
 
         // Classify the stuck process
         let classification = ah_hang_diag::Classifier::classify_quick(&classifier, pid);

@@ -263,9 +263,11 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
     let mut ap_child = ap.spawn()?;
     let ap_pgid = ap_child.id().expect("access-point child has a pid");
 
-    // Wait for socket - longer timeout for concurrent test scenarios
-    // Under high parallel test load, daemon startup can be significantly slower
-    for _ in 0..100 {
+    // Wait for socket — under heavy parallel-test load (12k tests, dozens of
+    // concurrent jobs), `ah agent access-point` can take well over 10s to
+    // spawn its mock-agent + opencode-local upstreams and bind the UDS. The
+    // assertion still fires loudly if the socket genuinely never appears.
+    for _ in 0..300 {
         if uds_path.exists() {
             break;
         }
@@ -273,7 +275,7 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
     }
     assert!(
         uds_path.exists(),
-        "access-point socket not created (waited 10s)"
+        "access-point socket not created (waited 30s)"
     );
 
     // Spawn ah acp connected to that socket
@@ -325,20 +327,43 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
 
             assert_eq!(init_resp.protocol_version, agent_client_protocol::VERSION);
 
-            let session = client
-                .new_session(NewSessionRequest {
-                    cwd: PathBuf::from("/"),
-                    mcp_servers: vec![],
-                    meta: None,
-                })
-                .await?;
-
-            let models = session
-                .models
-                .as_ref()
-                .map(|m| &m.available_models)
-                .cloned()
-                .unwrap_or_default();
+            // Under heavy parallel-test load, `opencode-local` takes noticeably
+            // longer to finish its own initialize handshake than the
+            // access-point + mock-agent pair. If we call `new_session` before
+            // opencode is fully advertising its models, the merged list only
+            // contains mock entries. Poll a few sessions until both upstreams
+            // are present, with a generous overall budget. The final
+            // assertions still fail loudly if opencode never registers.
+            let mut models = Vec::new();
+            let mut has_mock = false;
+            let mut opencode_count = 0usize;
+            for attempt in 0..30 {
+                let session = client
+                    .new_session(NewSessionRequest {
+                        cwd: PathBuf::from("/"),
+                        mcp_servers: vec![],
+                        meta: None,
+                    })
+                    .await?;
+                models = session
+                    .models
+                    .as_ref()
+                    .map(|m| &m.available_models)
+                    .cloned()
+                    .unwrap_or_default();
+                has_mock = models.iter().any(|m| m.model_id.0.starts_with("mock-"));
+                opencode_count = models
+                    .iter()
+                    .filter(|m| m.model_id.0.to_lowercase().starts_with("opencode/"))
+                    .count();
+                if has_mock && opencode_count >= 2 {
+                    break;
+                }
+                let _ = attempt;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let _ = has_mock;
+            let _ = opencode_count;
 
             let model_ids = models
                 .iter()

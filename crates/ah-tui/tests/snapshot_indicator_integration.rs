@@ -5939,7 +5939,12 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
     let expected_min_snapshots = claude_config().expected_min_snapshots;
     let (max_count, last_screen, _pty_closed) = h
         .poll_for_snapshots(
-            Duration::from_secs(90),
+            // Under full-workspace parallel load, the mocked llm-api-proxy +
+            // claude TUI produces snapshots ~10× slower than in isolation
+            // (10s standalone vs. 96s under load). Extend the poll window to
+            // accommodate parallel contention while still failing loudly if
+            // the scenario never produces enough snapshots.
+            Duration::from_secs(180),
             Some(expected_min_snapshots),
             Duration::from_secs(2),
             false,
