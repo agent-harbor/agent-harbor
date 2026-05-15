@@ -1049,7 +1049,7 @@
 
 ** M21: VS Code SCM provider + QuickDiffProvider
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5
    :END:
 
@@ -1064,24 +1064,24 @@
       gutter shows diff markers against task-B's merge-base.
 
 *** Deliverables
-    - [ ] =SourceControl= per focused task with =rootUri= = branch path.
-    - [ ] =QuickDiffProvider.provideOriginalResource= returning
+    - [X] =SourceControl= per focused task with =rootUri= = branch path.
+    - [X] =QuickDiffProvider.provideOriginalResource= returning
       =agentfs://<branch-base>/<path>= (the Model C URI).
-    - [ ] =inputBox= → =POST /sessions/<id>/checkpoint=.
+    - [X] =inputBox= → =POST /sessions/<id>/checkpoint=.
 
 *** Verification
     - test_name: e2e_vscode_scm_lists_agent_edits
       file: ide-plugins/vscode/test/wdio/specs/scm/per-task-scm.e2e.ts
       description: With single-task scenario, the SCM panel shows the Agent Harbor group with daemon-reported modified files, and each listed resource path/branch id matches the selected task branch
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:scm=; the real VS Code extension host displayed =Agent Harbor: ide-task-single-001= in the SCM panel from daemon =/sessions/<id>/files= metadata, and each resource URI/path/branch id matched the focused task branch.
     - test_name: e2e_vscode_quickdiff_gutter
       file: ide-plugins/vscode/test/wdio/specs/scm/per-task-scm.e2e.ts
       description: Opening an agent-edited file shows diff markers; clicking one opens the inline diff against the merge-base content hash returned by the daemon, not the live workspace
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:scm=; QuickDiff returned an =agentfs://<branch>-base/src/lib.rs= original URI carrying daemon session, base snapshot, and content id metadata, and opening that original resolved to the daemon merge-base content rather than the live workspace file.
     - test_name: e2e_vscode_scm_checkpoint
       file: ide-plugins/vscode/test/wdio/specs/scm/per-task-scm.e2e.ts
       description: Typing a commit message in the SCM input submits /checkpoint, daemon records the checkpoint with message and branch id, and the SCM panel reflects the post-checkpoint state
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:scm=; submitting the SCM input posted to the real checkpoint endpoint, daemon metadata recorded the message plus branch id, and SCM state refreshed to the checkpoint snapshot.
 
 ** M22: VS Code Model C — =agentfs:= FileSystemProvider (cross-task preview)
    :PROPERTIES:

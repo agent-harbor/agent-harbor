@@ -12,6 +12,7 @@ import {
   type AutoStartEvidence,
   type DaemonDiscoveryResult,
 } from './daemon-discovery.js';
+import { AgentHarborScmController } from './scm.js';
 import { AgentHarborSidebarProvider } from './webview-host.js';
 import { EditorWindowBroker, type FocusOrOpenTaskBranchRequest } from './window-broker.js';
 
@@ -221,6 +222,10 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
   });
+  const scm = new AgentHarborScmController(output, {
+    getDiagnostics: () => controller.getDiagnostics(),
+    refreshDaemonStatus: () => controller.refreshDaemonStatus(),
+  });
   const sidebar = new AgentHarborSidebarProvider(
     context.extensionUri,
     output,
@@ -236,6 +241,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     statusBarItem,
     controller,
     windowBroker,
+    scm,
     sidebar,
     vscode.window.registerWebviewViewProvider(AgentHarborSidebarProvider.viewType, sidebar, {
       webviewOptions: { retainContextWhenHidden: true },
@@ -261,6 +267,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
 
   controller.start();
   windowBroker.start();
+  scm.start();
 
   return {
     getDiagnostics: () => controller.getDiagnostics(),
