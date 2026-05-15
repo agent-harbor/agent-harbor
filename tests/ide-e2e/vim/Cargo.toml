@@ -11,5 +11,6 @@ publish = false
 [dev-dependencies]
 anyhow = { workspace = true }
 ide-e2e-harness = { path = "../harness" }
+reqwest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

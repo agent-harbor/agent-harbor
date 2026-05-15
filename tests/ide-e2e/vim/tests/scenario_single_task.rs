@@ -1,0 +1,776 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use ide_e2e_harness::ScenarioHarness;
+use serde_json::{Value, json};
+use tokio::process::Command;
+
+const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
+const JSON_END: &str = "\nAH_JSON_END";
+const SINGLE_TASK_PROMPT: &str =
+    "Editor M2 manager kickoff: single task implementation then review";
+const SINGLE_TASK_ASSERTION_ID: &str = "ide-task-single-001";
+const SINGLE_TASK_TITLE: &str = "Implement greeting helper";
+const EXPECTED_FILE: &str = "src/lib.rs";
+const PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 15_000;
+const NEOVIM_HARNESS_TIMEOUT: Duration = Duration::from_secs(60);
+static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[tokio::test]
+async fn scenario_neovim_renders_single_task() -> Result<()> {
+    configure_short_socket_dir()?;
+    let mut harness =
+        ScenarioHarness::start(scenario_path("single-task-impl-then-review.yaml")).await?;
+    harness.health_check().await?;
+
+    let posted = post_single_task(
+        &harness,
+        "neovim-m14-single",
+        SINGLE_TASK_ASSERTION_ID,
+        SINGLE_TASK_TITLE,
+    )
+    .await?;
+    let state = run_neovim_json(
+        &harness,
+        &format!(
+            r#"
+local ah = require("agent-harbor")
+ah.setup({{
+  daemon = {{
+    poll_interval_ms = 100,
+    probe_timeout_ms = 1000,
+    auto_start = false,
+  }},
+  panel = {{
+    refresh_interval_ms = 100,
+    history_limit = 200,
+    mode = "split",
+  }},
+}})
+
+vim.cmd("AgentHarbor")
+
+local task_id = {task_id_json}
+local expected_file = {file_json}
+local panel = require("agent-harbor.panel")
+panel.select_task(task_id)
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+local test = require("agent-harbor.test")
+local state = nil
+local next_refresh_ms = 0
+local function has_file(files)
+  for _, file in ipairs(files or {{}}) do
+    if file == expected_file then
+      return true
+    end
+  end
+  return false
+end
+
+local function has_text(cards, text)
+  for _, card in ipairs(cards or {{}}) do
+    if tostring(card.text or ""):find(text, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local reached = vim.wait({panel_convergence_timeout_ms}, function()
+  local now = vim.uv.now()
+  if now >= next_refresh_ms then
+    panel.refresh()
+    next_refresh_ms = now + 200
+  end
+  state = test.side_panel_state()
+  return state.daemon.state == "connected"
+    and state.selectedTaskId == task_id
+    and state.focusedStatus == "completed"
+    and (state.timelineEventCount or 0) > 0
+    and state.daemonDiff
+    and state.daemonDiff.ok == true
+    and has_file(state.daemonDiffModifiedFiles)
+    and has_text(state.timelineCards, "Review approved")
+    and has_text(state.timelineCards, "Supervisor marked ide-task-single-001")
+end, 100)
+if not reached then
+  error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim side panel state: " .. vim.json.encode(state or {{}}))
+end
+
+panel.refresh()
+state = test.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode(state))
+print("AH_JSON_END")
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+vim.cmd("quitall!")
+"#,
+            task_id_json = serde_json::to_string(&posted.task_id)?,
+            file_json = serde_json::to_string(EXPECTED_FILE)?,
+            panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
+        ),
+        "neovim-single-task.lua",
+    )
+    .await?;
+
+    let daemon = all_task_history(&harness, &posted.task_id).await?;
+    let daemon_diff_files = task_diff_files(&harness, &posted.task_id).await?;
+    let daemon_session_ids: HashSet<_> = daemon.session_ids.iter().cloned().collect();
+    let cards = state["timelineCards"].as_array().context("timelineCards should be an array")?;
+    let card_types = cards.iter().filter_map(|card| card["type"].as_str()).collect::<HashSet<_>>();
+    let rendered_statuses = cards
+        .iter()
+        .filter(|card| card["eventType"].as_str() == Some("status"))
+        .filter_map(|card| card["text"].as_str().and_then(|text| text.strip_prefix("Status: ")))
+        .collect::<HashSet<_>>();
+
+    assert_eq!(
+        state["daemon"]["state"], "connected",
+        "daemon state: {state}"
+    );
+    assert_eq!(
+        state["daemon"]["endpoint"].as_str(),
+        Some(harness.daemon_base_url()),
+        "Neovim panel should discover the harness daemon through the PID file: {state}"
+    );
+    assert_eq!(
+        state["selectedTaskId"].as_str(),
+        Some(posted.task_id.as_str()),
+        "selected task should be the real daemon task id: {state}"
+    );
+    assert!(
+        state["tasks"]
+            .as_array()
+            .context("tasks should be an array")?
+            .iter()
+            .any(|task| task["id"].as_str() == Some(posted.task_id.as_str())),
+        "side panel task list should include the real task id: {state}"
+    );
+    assert!(
+        state["focusedTitle"].as_str().unwrap_or_default().contains(SINGLE_TASK_TITLE),
+        "focused title should come from daemon session labels: {state}"
+    );
+    assert_eq!(
+        state["focusedStatus"], "completed",
+        "focused status should reach completed: {state}"
+    );
+    assert!(
+        state["modifiedFiles"]
+            .as_array()
+            .context("modifiedFiles should be an array")?
+            .iter()
+            .any(|file| file.as_str() == Some(EXPECTED_FILE)),
+        "modified files should include {EXPECTED_FILE}: {state}"
+    );
+    assert_eq!(
+        state["daemonDiff"]["ok"], true,
+        "Neovim panel should report successful daemon task diff fetch: {state}"
+    );
+    assert!(
+        state["daemonDiff"]["error"].is_null(),
+        "successful daemon diff should not expose an error: {state}"
+    );
+    assert!(
+        state["daemonDiffModifiedFiles"]
+            .as_array()
+            .context("daemonDiffModifiedFiles should be an array")?
+            .iter()
+            .any(|file| file.as_str() == Some(EXPECTED_FILE)),
+        "daemon-derived modified files should include {EXPECTED_FILE}: {state}"
+    );
+    assert!(
+        daemon_diff_files.iter().any(|file| file == EXPECTED_FILE),
+        "daemon task diff should include {EXPECTED_FILE}: {daemon_diff_files:?}"
+    );
+    for file in &daemon_diff_files {
+        assert!(
+            state["daemonDiffModifiedFiles"]
+                .as_array()
+                .context("daemonDiffModifiedFiles should be an array")?
+                .iter()
+                .any(|rendered| rendered.as_str() == Some(file.as_str())),
+            "panel daemon-diff modified files should include daemon diff file {file}: {state}"
+        );
+        assert!(
+            state["modifiedFiles"]
+                .as_array()
+                .context("modifiedFiles should be an array")?
+                .iter()
+                .any(|rendered| rendered.as_str() == Some(file.as_str())),
+            "rendered modified files should include daemon diff file {file}: {state}"
+        );
+    }
+    assert_eq!(
+        state["timelineEventCount"].as_u64(),
+        Some(daemon.total_events as u64),
+        "timeline count should match daemon history: {state}, daemon={daemon:?}"
+    );
+    assert!(
+        state["sseEventCount"].as_u64().unwrap_or_default() > 0
+            || state["timelineEventCount"].as_u64() == Some(daemon.total_events as u64),
+        "side panel should consume real session SSE events or converge through daemon history: {state}"
+    );
+    assert!(
+        cards.iter().all(|card| card["sessionId"]
+            .as_str()
+            .is_some_and(|id| daemon_session_ids.contains(id))),
+        "timeline cards should belong to daemon sessions: {state}, daemon={daemon:?}"
+    );
+    for expected_status in &daemon.statuses {
+        assert!(
+            rendered_statuses.contains(expected_status.as_str()),
+            "side panel status transitions should mirror daemon history: {state}, daemon={daemon:?}"
+        );
+    }
+    for expected_type in ["edited", "log", "status", "ran", "tool_result"] {
+        assert!(
+            card_types.contains(expected_type),
+            "missing timeline card type {expected_type}: {state}"
+        );
+    }
+    assert_card_sequence(
+        cards,
+        &[
+            "implementation-review pipeline",
+            "editFile",
+            EXPECTED_FILE,
+            "reviewer_code_quality",
+            "Review approved",
+            "Supervisor marked ide-task-single-001",
+        ],
+    )
+    .with_context(|| format!("timeline card sequence should match daemon scenario: {state}"))?;
+    for snippet in [
+        EXPECTED_FILE,
+        "Review approved",
+        "Supervisor marked ide-task-single-001",
+    ] {
+        assert!(
+            daemon.decoded_text.contains(snippet),
+            "daemon history should contain scenario snippet {snippet:?}: {daemon:?}"
+        );
+    }
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct PostedTask {
+    task_id: String,
+}
+
+#[derive(Debug)]
+struct TaskHistory {
+    session_ids: Vec<String>,
+    total_events: usize,
+    statuses: Vec<String>,
+    decoded_text: String,
+}
+
+async fn post_single_task(
+    harness: &ScenarioHarness,
+    evidence_name: &str,
+    assertion_id: &str,
+    title: &str,
+) -> Result<PostedTask> {
+    let repo = repo_root()?;
+    let workspace = prepare_workspace(evidence_name)?;
+    let mock_agent =
+        resolve_workspace_binary(&repo, "mock-agent", "mock-agent", "AH_MOCK_AGENT_BINARY")?;
+    let evidence_dir = harness.evidence_dir().join(evidence_name);
+    std::fs::create_dir_all(&evidence_dir)
+        .with_context(|| format!("creating {}", evidence_dir.display()))?;
+
+    let body = json!({
+        "prompt": SINGLE_TASK_PROMPT,
+        "repo": { "mode": "none" },
+        "runtime": { "type": "local" },
+        "output": { "format": "stream-json", "flavor": "ah", "nonInteractive": true },
+        "workspace_path": workspace,
+        "working_copy_mode": "in_place",
+        "agents": [{
+            "type": "acp",
+            "acpStdioLaunchCommand": {
+                "binary": mock_agent,
+                "args": [
+                    "--scenario",
+                    harness.scenario_path(),
+                    "--disable-follower",
+                    "--grace-period-ms",
+                    "0",
+                    "--log-file",
+                    evidence_dir.join("mock-agent.log"),
+                    "--log-level",
+                    "debug"
+                ]
+            }
+        }],
+        "llmProvider": {
+            "apiStyle": "anthropic",
+            "baseUrl": harness.llm_mock_base_url(),
+            "apiKey": "test-key-manager_agent",
+            "model": "test-model"
+        },
+        "taskExecutor": { "engine": "agent-harbor" },
+        "labels": {
+            "agentHarborTaskId": assertion_id,
+            "agentHarborTaskTitle": title,
+            "agentHarbor.taskId": assertion_id,
+            "agentHarbor.taskTitle": title
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("building HTTP client")?;
+    let response = client
+        .post(format!("{}/api/v1/tasks", harness.daemon_base_url()))
+        .json(&body)
+        .send()
+        .await
+        .context("posting single-task scenario")?;
+    let status = response.status();
+    let text = response.text().await.context("reading task response")?;
+    if !status.is_success() {
+        bail!("POST /api/v1/tasks failed with {status}: {text}");
+    }
+    let value: Value = serde_json::from_str(&text).context("parsing task response")?;
+    let task_id = value["task_id"]
+        .as_str()
+        .context("task response did not include task_id")?
+        .to_owned();
+    Ok(PostedTask { task_id })
+}
+
+async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<TaskHistory> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("building HTTP client")?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let sessions: Value = client
+            .get(format!(
+                "{}/api/v1/tasks/{task_id}/sessions",
+                harness.daemon_base_url()
+            ))
+            .send()
+            .await
+            .context("requesting task sessions")?
+            .error_for_status()
+            .context("task sessions status")?
+            .json()
+            .await
+            .context("parsing task sessions")?;
+        let mut session_ids = Vec::new();
+        for session in sessions["sessions"]
+            .as_array()
+            .context("task sessions did not contain sessions[]")?
+        {
+            if let Some(id) = session["id"].as_str() {
+                session_ids.push(id.to_owned());
+            }
+        }
+
+        let mut decoded_text_parts = Vec::new();
+        let mut statuses = Vec::new();
+        let mut total_events = 0usize;
+        let mut terminal = false;
+        for session_id in &session_ids {
+            let history: Value = client
+                .get(format!(
+                    "{}/api/v1/sessions/{}/events/history?limit=200",
+                    harness.daemon_base_url(),
+                    session_id
+                ))
+                .send()
+                .await
+                .with_context(|| format!("requesting history for {session_id}"))?
+                .error_for_status()
+                .with_context(|| format!("history status for {session_id}"))?
+                .json()
+                .await
+                .with_context(|| format!("parsing history for {session_id}"))?;
+            total_events += history["total_count"].as_u64().unwrap_or_default() as usize;
+            for event in history["events"].as_array().into_iter().flatten() {
+                collect_decoded_text(event, &mut decoded_text_parts);
+                if event["type"].as_str() == Some("status") {
+                    if let Some(status) = event["status"].as_str() {
+                        if !statuses.iter().any(|existing| existing == status) {
+                            statuses.push(status.to_owned());
+                        }
+                        terminal |=
+                            matches!(status, "completed" | "failed" | "cancelled" | "stopped");
+                    }
+                }
+            }
+        }
+
+        let output = TaskHistory {
+            session_ids,
+            total_events,
+            statuses,
+            decoded_text: decoded_text_parts.join("\n"),
+        };
+        if output.total_events > 0 && terminal {
+            return Ok(output);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for daemon task history; last={output:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn task_diff_files(harness: &ScenarioHarness, task_id: &str) -> Result<Vec<String>> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("building HTTP client")?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let diff: Value = client
+            .get(format!(
+                "{}/api/v1/tasks/{task_id}/diff",
+                harness.daemon_base_url()
+            ))
+            .send()
+            .await
+            .context("requesting task diff")?
+            .error_for_status()
+            .context("task diff status")?
+            .json()
+            .await
+            .context("parsing task diff")?;
+        let files = diff_files_from_value(&diff);
+        if files.iter().any(|file| file == EXPECTED_FILE) {
+            return Ok(files);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for daemon task diff to include {EXPECTED_FILE}; last={diff}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn diff_files_from_value(diff: &Value) -> Vec<String> {
+    let mut files = HashSet::new();
+    if let Some(untracked) = diff["untracked_files"].as_array() {
+        for file in untracked.iter().filter_map(Value::as_str) {
+            files.insert(file.to_owned());
+        }
+    }
+    if let Some(stat) = diff["stat"].as_str() {
+        for line in stat.lines() {
+            if let Some((path, _rest)) = line.split_once('|') {
+                let path = path.trim();
+                if !path.is_empty() {
+                    files.insert(path.to_owned());
+                }
+            }
+        }
+    }
+    let mut out = files.into_iter().collect::<Vec<_>>();
+    out.sort();
+    out
+}
+
+fn collect_decoded_text(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => out.push(text.to_owned()),
+        Value::Array(items) => {
+            if let Some(text) = bytes_to_string(items) {
+                out.push(text);
+            } else {
+                for item in items {
+                    collect_decoded_text(item, out);
+                }
+            }
+        }
+        Value::Object(map) => {
+            for value in map.values() {
+                collect_decoded_text(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bytes_to_string(items: &[Value]) -> Option<String> {
+    let mut bytes = Vec::with_capacity(items.len());
+    for item in items {
+        let byte = item.as_u64()?;
+        if byte > u8::MAX.into() {
+            return None;
+        }
+        bytes.push(byte as u8);
+    }
+    if bytes.is_empty() {
+        None
+    } else {
+        String::from_utf8(bytes).ok()
+    }
+}
+
+fn assert_card_sequence(cards: &[Value], snippets: &[&str]) -> Result<()> {
+    let mut next_index = 0usize;
+    for snippet in snippets {
+        let found = cards
+            .iter()
+            .enumerate()
+            .skip(next_index)
+            .find(|(_, card)| card["text"].as_str().is_some_and(|text| text.contains(snippet)))
+            .map(|(index, _)| index);
+        match found {
+            Some(index) => next_index = index + 1,
+            None => bail!("missing timeline snippet {snippet:?} after card index {next_index}"),
+        }
+    }
+    Ok(())
+}
+
+async fn run_neovim_json(
+    harness: &ScenarioHarness,
+    lua_source: &str,
+    script_name: &str,
+) -> Result<Value> {
+    let repo = repo_root()?;
+    let plugin_dir = repo.join("ide-plugins").join("nvim");
+    let tmp_dir = repo.join(".tmp").join("codex-tmp");
+    std::fs::create_dir_all(&tmp_dir).with_context(|| format!("creating {}", tmp_dir.display()))?;
+
+    let script = harness.evidence_dir().join(script_name);
+    let log = harness.evidence_dir().join(format!("{script_name}.log"));
+    let stdout_path = harness.evidence_dir().join(format!("{script_name}.stdout"));
+    let stderr_path = harness.evidence_dir().join(format!("{script_name}.stderr"));
+    std::fs::write(
+        &script,
+        format!(
+            "vim.opt.runtimepath:prepend({:?})\n{}",
+            plugin_dir.to_string_lossy(),
+            lua_source
+        ),
+    )
+    .with_context(|| format!("writing Neovim script {}", script.display()))?;
+
+    let stdout_file = std::fs::File::create(&stdout_path)
+        .with_context(|| format!("creating Neovim stdout log {}", stdout_path.display()))?;
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .with_context(|| format!("creating Neovim stderr log {}", stderr_path.display()))?;
+
+    let mut command = Command::new("nvim");
+    command
+        .arg("--headless")
+        .arg("--clean")
+        .arg("-u")
+        .arg("NONE")
+        .arg("-l")
+        .arg(&script)
+        .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
+        .env("TMPDIR", &tmp_dir)
+        .env_remove("AH_DAEMON_URL")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .kill_on_drop(true);
+    let mut child = command.spawn().context("spawning Neovim headless harness")?;
+
+    let status = match tokio::time::timeout(NEOVIM_HARNESS_TIMEOUT, child.wait()).await {
+        Ok(result) => result.context("waiting for Neovim headless harness")?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            write_neovim_log(
+                &log,
+                &format!("timed out after {:?}", NEOVIM_HARNESS_TIMEOUT),
+                &script,
+                &stdout,
+                &stderr,
+            )?;
+            bail!(
+                "Neovim timed out after {:?}; killed process; log: {} ({} bytes)",
+                NEOVIM_HARNESS_TIMEOUT,
+                log.display(),
+                std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+            );
+        }
+    };
+
+    let stdout = std::fs::read_to_string(&stdout_path)
+        .with_context(|| format!("reading Neovim stdout log {}", stdout_path.display()))?;
+    let stderr = std::fs::read_to_string(&stderr_path)
+        .with_context(|| format!("reading Neovim stderr log {}", stderr_path.display()))?;
+    write_neovim_log(&log, &status.to_string(), &script, &stdout, &stderr)?;
+
+    if !status.success() {
+        bail!(
+            "Neovim exited with status {}; log: {} ({} bytes)",
+            status,
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
+    }
+    extract_marked_json(&format!("{stdout}{stderr}")).with_context(|| {
+        format!(
+            "extracting marked JSON from Neovim output; log: {} ({} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        )
+    })
+}
+
+fn write_neovim_log(
+    log: &Path,
+    status: &str,
+    script: &Path,
+    stdout: &str,
+    stderr: &str,
+) -> Result<()> {
+    std::fs::write(
+        log,
+        format!(
+            "status: {}\nscript: {}\nstdout:\n{}\nstderr:\n{}",
+            status,
+            script.display(),
+            stdout,
+            stderr
+        ),
+    )
+    .with_context(|| format!("writing Neovim log {}", log.display()))
+}
+
+fn extract_marked_json(stdout: &str) -> Result<Value> {
+    let normalized = stdout.replace("\r\n", "\n").replace('\r', "\n");
+    let start =
+        normalized.find(JSON_BEGIN).context("missing AH_JSON_BEGIN marker")? + JSON_BEGIN.len();
+    let end = normalized[start..].find(JSON_END).context("missing AH_JSON_END marker")? + start;
+    serde_json::from_str(&normalized[start..end]).context("parsing Neovim JSON payload")
+}
+
+fn prepare_workspace(name: &str) -> Result<String> {
+    let suffix = format!(
+        "{}{}-{}-{}",
+        sanitize_filename(name).chars().take(3).collect::<String>(),
+        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    );
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .or_else(|_| std::env::var("UID").map(|uid| format!("/run/user/{uid}")))
+        .unwrap_or_else(|_| "/dev/shm".to_string());
+    let workspace = PathBuf::from(runtime_dir).join("ah3").join(suffix);
+    std::fs::create_dir_all(workspace.join("src"))
+        .with_context(|| format!("creating {}", workspace.display()))?;
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = \"editor-single-task-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    std::fs::write(
+        workspace.join("src").join("lib.rs"),
+        "pub fn greet(name: &str) -> String {\n    todo!(\"implement greeting\")\n}\n",
+    )?;
+    git(&workspace, &["init"])?;
+    git(
+        &workspace,
+        &["config", "user.email", "ide-e2e@example.invalid"],
+    )?;
+    git(&workspace, &["config", "user.name", "IDE E2E"])?;
+    git(&workspace, &["add", "."])?;
+    git(&workspace, &["commit", "-m", "initial fixture"])?;
+    Ok(workspace.to_string_lossy().into_owned())
+}
+
+fn git(workspace: &Path, args: &[&str]) -> Result<()> {
+    let output = StdCommand::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .output()
+        .with_context(|| format!("running git {args:?} in {}", workspace.display()))?;
+    if !output.status.success() {
+        bail!(
+            "git {args:?} failed with {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+fn configure_short_socket_dir() -> Result<()> {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .or_else(|_| std::env::var("UID").map(|uid| format!("/run/user/{uid}")))
+        .unwrap_or_else(|_| "/dev/shm".to_string());
+    let socket_dir = PathBuf::from(runtime_dir).join("ahs");
+    std::fs::create_dir_all(&socket_dir)
+        .with_context(|| format!("creating {}", socket_dir.display()))?;
+    std::env::set_var("AH_SOCKET_DIR", socket_dir);
+    Ok(())
+}
+
+fn resolve_workspace_binary(
+    repo: &Path,
+    binary_name: &str,
+    package_name: &str,
+    env_name: &str,
+) -> Result<String> {
+    if let Ok(configured) = std::env::var(env_name) {
+        return Ok(configured);
+    }
+    let candidate = repo.join("target").join("debug").join(binary_name);
+    if !candidate.exists() {
+        let status = StdCommand::new("cargo")
+            .args(["build", "-p", package_name, "--bin", binary_name])
+            .current_dir(repo)
+            .status()
+            .with_context(|| format!("building {binary_name}"))?;
+        if !status.success() {
+            bail!("cargo build -p {package_name} --bin {binary_name} failed with {status}");
+        }
+    }
+    Ok(candidate.to_string_lossy().into_owned())
+}
+
+fn scenario_path(name: &str) -> PathBuf {
+    repo_root()
+        .expect("repo root")
+        .join("tests")
+        .join("ide-e2e")
+        .join("scenarios")
+        .join(name)
+}
+
+fn repo_root() -> Result<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .map(Path::to_path_buf)
+        .context("resolving repository root")
+}
+
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}

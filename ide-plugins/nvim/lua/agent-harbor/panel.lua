@@ -1,0 +1,738 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+
+local accordion = require("agent-harbor.accordion")
+local config = require("agent-harbor.config")
+local daemon = require("agent-harbor.daemon")
+local rest = require("agent-harbor.rest")
+local sse = require("agent-harbor.sse")
+local timeline = require("agent-harbor.timeline")
+
+local uv = vim.uv or vim.loop
+
+local M = {}
+
+local state = {
+  bufnr = nil,
+  winid = nil,
+  timer = nil,
+  tasks = {},
+  task_sessions = {},
+  full_sessions = {},
+  session_events = {},
+  session_history_counts = {},
+  task_diff_files = {},
+  task_diff_status = {},
+  sse_clients = {},
+  sse_event_count = 0,
+  refresh_scheduled = false,
+  refreshing = false,
+  selected_task_id = nil,
+  accordion_collapsed = false,
+  last_error = nil,
+  line_map = {},
+  render = {
+    timeline_cards = {},
+    modified_files = {},
+  },
+}
+
+M.state = state
+
+local function get(value, key)
+  if type(value) ~= "table" then
+    return nil
+  end
+  local found = value[key]
+  if found == vim.NIL then
+    return nil
+  end
+  return found
+end
+
+local function task_id(task)
+  return get(task, "id")
+end
+
+local function session_id(session)
+  return get(session, "id")
+end
+
+local function branch_id(session)
+  return get(session, "agentfsBranchId") or get(session, "agentfs_branch_id")
+end
+
+local function session_status(session)
+  return get(session, "status") or "unknown"
+end
+
+local function task_sessions_for(id)
+  return state.task_sessions[id] or {}
+end
+
+local function session_ids_for_task(id)
+  local ids = {}
+  for _, session in ipairs(task_sessions_for(id)) do
+    if session_id(session) then
+      table.insert(ids, session_id(session))
+    end
+  end
+  return ids
+end
+
+local function labels_from_full_session(id)
+  local session = state.full_sessions[id]
+  local task = get(session, "task")
+  return get(task, "labels")
+end
+
+local function label(labels, key)
+  if type(labels) ~= "table" then
+    return nil
+  end
+  return labels[key] or labels[key:gsub("%.", "")]
+end
+
+local function task_title(task)
+  local id = task_id(task)
+  local sessions = id and task_sessions_for(id) or {}
+  local labels = sessions[1] and labels_from_full_session(session_id(sessions[1])) or nil
+  return label(labels, "agentHarbor.taskTitle")
+    or label(labels, "agentHarborTaskTitle")
+    or get(task, "prompt")
+    or id
+end
+
+local function selected_task()
+  for _, task in ipairs(state.tasks) do
+    if task_id(task) == state.selected_task_id then
+      return task
+    end
+  end
+  return state.tasks[1]
+end
+
+local function selected_task_id()
+  local task = selected_task()
+  return task and task_id(task) or nil
+end
+
+local function selected_sessions()
+  local id = selected_task_id()
+  return id and task_sessions_for(id) or {}
+end
+
+local function selected_session_id()
+  local sessions = selected_sessions()
+  for _, session in ipairs(sessions) do
+    if session_status(session) == "running" or session_status(session) == "queued" then
+      return session_id(session)
+    end
+  end
+  if #sessions > 0 then
+    return session_id(sessions[#sessions])
+  end
+  return nil
+end
+
+local function selected_branch_id()
+  for _, session in ipairs(selected_sessions()) do
+    local id = branch_id(session)
+    if id then
+      return id
+    end
+  end
+  local id = selected_session_id()
+  return id and branch_id(state.full_sessions[id]) or nil
+end
+
+local function event_status(event)
+  if timeline.event_type(event) == "status" then
+    return timeline.text_field("status", event)
+  end
+  return nil
+end
+
+local function latest_event_status_for_task(id)
+  local latest_status = nil
+  local latest_timestamp = nil
+  for _, session in ipairs(task_sessions_for(id)) do
+    local id_for_session = session_id(session)
+    for _, event in ipairs(id_for_session and state.session_events[id_for_session] or {}) do
+      local status = event_status(event)
+      if status then
+        local timestamp = timeline.event_timestamp(event)
+        if latest_timestamp == nil or timestamp >= latest_timestamp then
+          latest_status = status
+          latest_timestamp = timestamp
+        end
+      end
+    end
+  end
+  return latest_status
+end
+
+local function task_status(task)
+  local id = task_id(task)
+  local event_state = id and latest_event_status_for_task(id) or nil
+  if event_state then
+    return event_state
+  end
+
+  local statuses = {}
+  for _, session in ipairs(task_sessions_for(id)) do
+    table.insert(statuses, session_status(session))
+  end
+  for _, status in ipairs(statuses) do
+    if status == "failed" or status == "cancelled" or status == "stopped" then
+      return status
+    end
+  end
+  for _, status in ipairs(statuses) do
+    if status == "running" or status == "provisioning" then
+      return "running"
+    end
+  end
+  if #statuses > 0 then
+    local all_completed = true
+    for _, status in ipairs(statuses) do
+      all_completed = all_completed and status == "completed"
+    end
+    if all_completed then
+      return "completed"
+    end
+  end
+  local raw = get(task, "status") or "unknown"
+  if raw == "pending" then
+    for _, status in ipairs(statuses) do
+      if status == "completed" then
+        return "completed"
+      end
+    end
+  end
+  return raw
+end
+
+local function event_key(session, event)
+  return table.concat({
+    session or "",
+    tostring(timeline.event_timestamp(event)),
+    timeline.event_type(event),
+    timeline.event_text(event),
+  }, ":")
+end
+
+local function merge_events(id, events)
+  local combined = vim.deepcopy(state.session_events[id] or {})
+  local seen = {}
+  for _, event in ipairs(combined) do
+    local key = event_key(id, event)
+    seen[key] = (seen[key] or 0) + 1
+  end
+  local incoming = {}
+  for _, event in ipairs(events or {}) do
+    local key = event_key(id, event)
+    incoming[key] = (incoming[key] or 0) + 1
+    if incoming[key] > (seen[key] or 0) then
+      seen[key] = (seen[key] or 0) + 1
+      table.insert(combined, event)
+    end
+  end
+  local indexed = {}
+  for index, event in ipairs(combined) do
+    table.insert(indexed, { event = event, order = index })
+  end
+  table.sort(indexed, function(left, right)
+    local left_time = timeline.event_timestamp(left.event)
+    local right_time = timeline.event_timestamp(right.event)
+    if left_time == right_time then
+      return left.order < right.order
+    end
+    return left_time < right_time
+  end)
+  local sorted = {}
+  for _, entry in ipairs(indexed) do
+    table.insert(sorted, entry.event)
+  end
+  state.session_events[id] = sorted
+end
+
+local function history_events(history)
+  local events = vim.deepcopy(get(history, "events") or {})
+  local out = {}
+  for index = #events, 1, -1 do
+    table.insert(out, events[index])
+  end
+  return out
+end
+
+local function start_sse(id)
+  if state.sse_clients[id] or not daemon.endpoint then
+    return
+  end
+  local url = rest.api_base_url(daemon.endpoint) .. "/sessions/" .. rest.path_escape(id) .. "/events"
+  state.sse_clients[id] = sse.open(url, function(frame)
+    local data = get(frame, "data")
+    if type(data) == "table" then
+      state.sse_event_count = state.sse_event_count + 1
+      merge_events(id, { data })
+      M.render()
+    end
+  end, function() end)
+end
+
+local function stop_stale_sse(live_ids)
+  for id, client in pairs(state.sse_clients) do
+    if not live_ids[id] then
+      client:close()
+      state.sse_clients[id] = nil
+    end
+  end
+end
+
+local function refresh_diff_files(id)
+  local ok, diff = pcall(rest.task_diff, daemon.endpoint, id, { timeout_ms = 1500 })
+  if not ok or type(diff) ~= "table" then
+    state.task_diff_status[id] = {
+      ok = false,
+      error = ok and "daemon diff response was not an object" or tostring(diff),
+    }
+    return
+  end
+  local files = {}
+  for _, file in ipairs(get(diff, "untracked_files") or {}) do
+    files[file] = true
+  end
+  for line in tostring(get(diff, "stat") or ""):gmatch("[^\n]+") do
+    local file = line:match("^%s*([^|]-)%s*|")
+    if file and file ~= "" then
+      files[vim.trim(file)] = true
+    end
+  end
+  local out = {}
+  for file in pairs(files) do
+    table.insert(out, file)
+  end
+  table.sort(out)
+  state.task_diff_files[id] = out
+  state.task_diff_status[id] = { ok = true, error = nil }
+end
+
+function M.refresh()
+  if state.refreshing then
+    return
+  end
+  state.refreshing = true
+  local ok, err = pcall(function()
+    daemon.refresh()
+    state.last_error = nil
+    if daemon.state ~= "connected" or not daemon.endpoint then
+      return
+    end
+
+    state.tasks = rest.list_tasks(daemon.endpoint, { timeout_ms = 1500 })
+    state.full_sessions = {}
+    for _, session in ipairs(rest.list_sessions(daemon.endpoint, { timeout_ms = 1500 })) do
+      if session_id(session) then
+        state.full_sessions[session_id(session)] = session
+      end
+    end
+
+    local selected_exists = false
+    for _, task in ipairs(state.tasks) do
+      selected_exists = selected_exists or task_id(task) == state.selected_task_id
+    end
+    if not selected_exists then
+      state.selected_task_id = state.tasks[1] and task_id(state.tasks[1]) or nil
+    end
+
+    local live_ids = {}
+    for _, task in ipairs(state.tasks) do
+      local id = task_id(task)
+      if id then
+        local sessions = rest.task_sessions(daemon.endpoint, id, { timeout_ms = 1500 })
+        state.task_sessions[id] = sessions
+        refresh_diff_files(id)
+        for _, session in ipairs(sessions) do
+          local sid = session_id(session)
+          if sid then
+            live_ids[sid] = true
+            local history = rest.session_history(daemon.endpoint, sid, {
+              timeout_ms = 1500,
+              limit = config.get().panel.history_limit,
+            })
+            state.session_history_counts[sid] = get(history, "total_count") or 0
+            merge_events(sid, history_events(history))
+            start_sse(sid)
+          end
+        end
+      end
+    end
+    stop_stale_sse(live_ids)
+  end)
+  if not ok then
+    state.last_error = tostring(err)
+  end
+  local rendered, render_err = pcall(M.render)
+  if not rendered then
+    state.last_error = tostring(render_err)
+  end
+  state.refreshing = false
+end
+
+local function timeline_session_events()
+  local entries = {}
+  for _, session in ipairs(selected_sessions()) do
+    local sid = session_id(session)
+    table.insert(entries, { sessionId = sid, events = sid and state.session_events[sid] or {} })
+  end
+  return entries
+end
+
+local function timeline_cards()
+  return timeline.cards(timeline_session_events())
+end
+
+local function modified_files()
+  local files = {}
+  for _, entry in ipairs(timeline_session_events()) do
+    for _, event in ipairs(entry.events or {}) do
+      local event_type = timeline.event_type(event)
+      local file = nil
+      if event_type == "file_edit" then
+        file = timeline.text_field("file_path", event)
+      elseif event_type == "diff" then
+        file = timeline.text_field("path", event)
+      end
+      if file then
+        files[file] = true
+      end
+    end
+  end
+  local selected = selected_task_id()
+  for _, file in ipairs(selected and state.task_diff_files[selected] or {}) do
+    files[file] = true
+  end
+  local out = {}
+  for file in pairs(files) do
+    table.insert(out, file)
+  end
+  table.sort(out)
+  return out
+end
+
+local function selected_task_diff_status()
+  local selected = selected_task_id()
+  if not selected then
+    return { ok = false, error = nil }
+  end
+  return state.task_diff_status[selected] or { ok = false, error = "daemon diff was not fetched" }
+end
+
+local function selected_task_diff_files()
+  local selected = selected_task_id()
+  return selected and state.task_diff_files[selected] or {}
+end
+
+local function add_line(lines, text, meta)
+  table.insert(lines, text)
+  if meta then
+    state.line_map[#lines] = meta
+  end
+end
+
+local function render_task_row(lines, task, selected)
+  local id = task_id(task)
+  add_line(lines, ("%s %s  %s"):format(selected and "*" or " ", task_status(task), task_title(task)), { task_id = id })
+  add_line(lines, ("    task: %s"):format(id or ""))
+  local sessions = session_ids_for_task(id)
+  if #sessions > 0 then
+    add_line(lines, ("    sessions: %s"):format(table.concat(sessions, ", ")))
+  end
+  local branches = {}
+  local seen = {}
+  for _, session in ipairs(task_sessions_for(id)) do
+    local branch = branch_id(session)
+    if branch and not seen[branch] then
+      seen[branch] = true
+      table.insert(branches, branch)
+    end
+  end
+  if #branches > 0 then
+    add_line(lines, ("    branches: %s"):format(table.concat(branches, ", ")))
+  end
+end
+
+function M.render()
+  if not state.bufnr or not vim.api.nvim_buf_is_valid(state.bufnr) then
+    return
+  end
+  state.line_map = {}
+  local lines = {}
+  add_line(lines, "Agent Harbor")
+  add_line(lines, "")
+  add_line(lines, ("Daemon: AH %s %s"):format((config.get().statusline.icons[daemon.state] or ""), daemon.state))
+  if state.last_error then
+    add_line(lines, "Error: " .. state.last_error)
+  end
+  add_line(lines, "")
+  add_line(lines, accordion.header(state.accordion_collapsed, #state.tasks), { accordion_header = true })
+  if state.accordion_collapsed then
+    local task = selected_task()
+    if task then
+      add_line(lines, "  " .. (task_title(task) or ""))
+    end
+  elseif #state.tasks == 0 then
+    add_line(lines, "  No active tasks.")
+  else
+    for _, task in ipairs(state.tasks) do
+      render_task_row(lines, task, task_id(task) == selected_task_id())
+    end
+  end
+  add_line(lines, "")
+
+  local task = selected_task()
+  if task then
+    add_line(lines, "Focused: " .. (task_title(task) or ""))
+    add_line(lines, "Status: " .. task_status(task))
+    add_line(lines, "Task: " .. (task_id(task) or ""))
+    if selected_session_id() then
+      add_line(lines, "Session: " .. selected_session_id())
+    end
+    if selected_branch_id() then
+      add_line(lines, "Branch: " .. selected_branch_id())
+    end
+  else
+    add_line(lines, "Focused: none")
+  end
+
+  add_line(lines, "")
+  add_line(lines, "Modified Files")
+  local diff_status = selected_task_diff_status()
+  if diff_status.error then
+    add_line(lines, "  Daemon diff error: " .. diff_status.error)
+  end
+  state.render.modified_files = modified_files()
+  if #state.render.modified_files == 0 then
+    add_line(lines, "  None")
+  else
+    for _, file in ipairs(state.render.modified_files) do
+      add_line(lines, "  " .. file)
+    end
+  end
+  add_line(lines, "")
+
+  state.render.timeline_cards = timeline_cards()
+  local timeline_lines, extmarks = timeline.render(state.bufnr, state.render.timeline_cards)
+  local timeline_start = #lines
+  for _, line in ipairs(timeline_lines) do
+    add_line(lines, line)
+  end
+  for _, mark in ipairs(extmarks) do
+    mark.line = mark.line + timeline_start
+  end
+
+  local cursor = nil
+  if state.winid and vim.api.nvim_win_is_valid(state.winid) then
+    cursor = vim.api.nvim_win_get_cursor(state.winid)
+  end
+  vim.bo[state.bufnr].readonly = false
+  vim.bo[state.bufnr].modifiable = true
+  vim.api.nvim_buf_set_lines(state.bufnr, 0, -1, false, lines)
+  vim.bo[state.bufnr].modifiable = false
+  vim.bo[state.bufnr].readonly = true
+  timeline.apply_extmarks(state.bufnr, extmarks)
+  if cursor and state.winid and vim.api.nvim_win_is_valid(state.winid) then
+    vim.api.nvim_win_set_cursor(state.winid, { math.min(cursor[1], math.max(1, #lines)), cursor[2] })
+  end
+end
+
+local function open_window(bufnr)
+  local opts = config.get().panel
+  if opts.mode == "float" or opts.mode == "floating" then
+    local f = opts.floating
+    local width = math.max(40, math.floor(vim.o.columns * f.width))
+    local height = math.max(12, math.floor(vim.o.lines * f.height))
+    return vim.api.nvim_open_win(bufnr, true, {
+      relative = "editor",
+      width = width,
+      height = height,
+      row = math.floor(vim.o.lines * f.row),
+      col = math.floor(vim.o.columns * f.col),
+      style = "minimal",
+      border = f.border,
+    })
+  end
+
+  if opts.side == "left" then
+    vim.cmd("topleft vertical " .. tostring(opts.width) .. "new")
+  else
+    vim.cmd("botright vertical " .. tostring(opts.width) .. "new")
+  end
+  vim.api.nvim_win_set_buf(0, bufnr)
+  vim.api.nvim_win_set_width(0, opts.width)
+  return vim.api.nvim_get_current_win()
+end
+
+function M.open()
+  if state.bufnr and vim.api.nvim_buf_is_valid(state.bufnr) then
+    if state.winid and vim.api.nvim_win_is_valid(state.winid) then
+      vim.api.nvim_set_current_win(state.winid)
+    else
+      state.winid = open_window(state.bufnr)
+    end
+  else
+    state.bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_name(state.bufnr, "Agent Harbor")
+    vim.bo[state.bufnr].buftype = "nofile"
+    vim.bo[state.bufnr].bufhidden = "hide"
+    vim.bo[state.bufnr].swapfile = false
+    vim.bo[state.bufnr].filetype = "agent-harbor"
+    state.winid = open_window(state.bufnr)
+  end
+  vim.wo[state.winid].wrap = true
+  vim.wo[state.winid].foldmethod = "manual"
+  vim.wo[state.winid].foldenable = true
+  daemon.start_monitor()
+  M.start_refresh()
+  M.refresh()
+  return state.bufnr
+end
+
+function M.start_refresh()
+  if state.timer then
+    return state.timer
+  end
+  state.timer = uv.new_timer()
+  state.timer:start(config.get().panel.refresh_interval_ms, config.get().panel.refresh_interval_ms, function()
+    if state.refresh_scheduled or state.refreshing then
+      return
+    end
+    state.refresh_scheduled = true
+    vim.schedule(function()
+      state.refresh_scheduled = false
+      if state.timer then
+        M.refresh()
+      end
+    end)
+  end)
+  return state.timer
+end
+
+function M.stop_refresh()
+  state.refresh_scheduled = false
+  if state.timer then
+    state.timer:stop()
+    state.timer:close()
+    state.timer = nil
+  end
+  for id, client in pairs(state.sse_clients) do
+    client:close()
+    state.sse_clients[id] = nil
+  end
+end
+
+function M.toggle_accordion()
+  state.accordion_collapsed = not state.accordion_collapsed
+  M.render()
+end
+
+function M.open_accordion()
+  state.accordion_collapsed = false
+  M.render()
+end
+
+function M.close_accordion()
+  state.accordion_collapsed = true
+  M.render()
+end
+
+function M.select_task(id)
+  if id then
+    state.selected_task_id = id
+    state.accordion_collapsed = false
+    M.refresh()
+  end
+end
+
+function M.select_task_at_cursor()
+  if state.accordion_collapsed then
+    accordion.select_with_ui(state.tasks, task_title, task_id, M.select_task)
+    return
+  end
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local meta = state.line_map[row]
+  if meta and meta.task_id then
+    M.select_task(meta.task_id)
+  elseif meta and meta.accordion_header then
+    M.toggle_accordion()
+  else
+    accordion.select_with_ui(state.tasks, task_title, task_id, M.select_task)
+  end
+end
+
+function M.side_panel_state()
+  local tasks = {}
+  for _, task in ipairs(state.tasks) do
+    local id = task_id(task)
+    local session_ids = {}
+    local branch_ids = {}
+    local seen_branches = {}
+    for _, session in ipairs(task_sessions_for(id)) do
+      table.insert(session_ids, session_id(session))
+      local branch = branch_id(session)
+      if branch and not seen_branches[branch] then
+        seen_branches[branch] = true
+        table.insert(branch_ids, branch)
+      end
+    end
+    table.insert(tasks, {
+      id = id,
+      status = task_status(task),
+      title = task_title(task),
+      sessionIds = session_ids,
+      branchIds = branch_ids,
+    })
+  end
+  local history_total = 0
+  for _, session in ipairs(selected_sessions()) do
+    history_total = history_total + (state.session_history_counts[session_id(session)] or 0)
+  end
+  local task = selected_task()
+  local active_sse_count = 0
+  for _ in pairs(state.sse_clients) do
+    active_sse_count = active_sse_count + 1
+  end
+  local diff_status = selected_task_diff_status()
+  local diff_files = vim.deepcopy(selected_task_diff_files())
+  return {
+    daemon = {
+      state = daemon.state,
+      endpoint = daemon.endpoint,
+      error = daemon.last_error,
+    },
+    tasks = tasks,
+    selectedTaskId = selected_task_id(),
+    selectedSessionId = selected_session_id(),
+    selectedBranchId = selected_branch_id(),
+    focusedTitle = task and task_title(task) or nil,
+    focusedStatus = task and task_status(task) or nil,
+    panel = {
+      error = state.last_error,
+      activeSseCount = active_sse_count,
+    },
+    accordionCollapsed = state.accordion_collapsed and true or false,
+    timelineEventCount = history_total,
+    sseEventCount = state.sse_event_count,
+    timelineCards = state.render.timeline_cards or {},
+    modifiedFiles = state.render.modified_files or {},
+    daemonDiffModifiedFiles = diff_files,
+    daemonDiff = {
+      ok = diff_status.ok == true,
+      error = diff_status.error,
+      modifiedFiles = diff_files,
+    },
+  }
+end
+
+return M

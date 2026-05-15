@@ -1,0 +1,10 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+
+local M = {}
+
+function M.side_panel_state()
+  return require("agent-harbor.panel").side_panel_state()
+end
+
+return M

@@ -799,7 +799,7 @@
 
 ** M14: Neovim side panel + accordion + timeline (read-only)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M13
    :END:
 
@@ -812,19 +812,20 @@
       task and a streaming timeline.
 
 *** Deliverables
-    - [ ] =lua/agent-harbor/{panel,timeline,accordion}.lua= plus the
+    - [X] =lua/agent-harbor/{panel,timeline,accordion}.lua= plus the
       =ftplugin/agent-harbor.lua= buffer-local mappings.
-    - [ ] Manual folding for the accordion (=zo=/=zc=/=za=); collapsed-header
+    - [X] Manual folding for the accordion (=zo=/=zc=/=za=); collapsed-header
       dropdown via =vim.ui.select=.
-    - [ ] Extmark-based card rendering with virtual-text highlights.
-    - [ ] Test-mode helper =require('agent-harbor.test').side_panel_state()=
+    - [X] Extmark-based card rendering with virtual-text highlights.
+    - [X] Test-mode helper =require('agent-harbor.test').side_panel_state()=
       returning a Lua table for the shared page-object crate to consume.
 
 *** Verification
     - test_name: scenario_neovim_renders_single_task
       file: tests/ide-e2e/vim/tests/scenario_single_task.rs
       description: Single-task scenario; SidePanel page object reports task/session ids, timeline card sequence, modified-file list, and status transitions matching daemon REST plus SSE/history within 15 s
-      status: pending
+      status: passed
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test scenario_single_task= — passed 2026-05-15 after the remaining M14 verifier fix; real =nvim --headless= loaded the plugin, invoked =:AgentHarbor=, selected the posted task id, discovered the harness daemon through =AH_WEBUI_PID_FILE=, and within a 15 s panel-convergence deadline rendered the task/session ids, completed status transitions, daemon diff success marker, daemon-only =daemonDiffModifiedFiles= list, and timeline card sequence through =require('agent-harbor.test').side_panel_state()= while consuming real session SSE/history or converging through daemon history. The Rust harness still hard-times out the Neovim process separately and writes captured stdout/stderr evidence before failing.
 
 ** M15: Neovim task entry float + reply overlay + feedback flow
    :PROPERTIES:

@@ -44,6 +44,23 @@ local function encode_json(body)
   return vim.json.encode(body)
 end
 
+local function path_escape(value)
+  value = tostring(value or "")
+  if type(vim.uri_encode) == "function" then
+    local ok, encoded = pcall(vim.uri_encode, value, "rfc3986")
+    if ok then
+      return encoded
+    end
+    ok, encoded = pcall(vim.uri_encode, value)
+    if ok then
+      return encoded
+    end
+  end
+  return (value:gsub("([^A-Za-z0-9_.~-])", function(ch)
+    return string.format("%%%02X", string.byte(ch))
+  end))
+end
+
 local function plenary_request(method, url, body, timeout_ms)
   local ok, curl = pcall(require, "plenary.curl")
   if not ok then
@@ -175,5 +192,36 @@ function M.list_tasks(base_url, opts)
   local tasks = response.tasks or {}
   return vim.tbl_map(models.task_from_json, tasks)
 end
+
+function M.list_sessions(base_url, opts)
+  local response = M.get_json(M.api_base_url(base_url) .. "/sessions?perPage=100", opts)
+  return response.items or {}
+end
+
+function M.task_sessions(base_url, task_id, opts)
+  local response = M.get_json(M.api_base_url(base_url) .. "/tasks/" .. path_escape(task_id) .. "/sessions", opts)
+  local sessions = response.sessions or {}
+  return vim.tbl_map(models.task_session_from_json, sessions)
+end
+
+function M.session_history(base_url, session_id, opts)
+  opts = opts or {}
+  local limit = opts.limit or 200
+  return M.get_json(
+    M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/events/history?limit=" .. tostring(limit),
+    opts
+  )
+end
+
+function M.task_diff(base_url, task_id, opts)
+  return M.get_json(M.api_base_url(base_url) .. "/tasks/" .. path_escape(task_id) .. "/diff", opts)
+end
+
+function M.list_branches(base_url, opts)
+  local response = M.get_json(M.api_base_url(base_url) .. "/branches", opts)
+  return response.branches or {}
+end
+
+M.path_escape = path_escape
 
 return M

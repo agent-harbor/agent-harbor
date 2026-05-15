@@ -4,6 +4,7 @@
 local config = require("agent-harbor.config")
 local daemon = require("agent-harbor.daemon")
 local highlights = require("agent-harbor.highlights")
+local panel = require("agent-harbor.panel")
 
 local M = {}
 
@@ -32,7 +33,7 @@ end
 
 local function define_commands()
   vim.api.nvim_create_user_command("AgentHarbor", function()
-    vim.notify("Agent Harbor Neovim UI lands in M14; M13 provides daemon discovery and statusline.", vim.log.levels.INFO)
+    panel.open()
   end, {})
 
   vim.api.nvim_create_user_command("AgentHarborDaemon", function(opts)
@@ -65,5 +66,6 @@ M.events = require("agent-harbor.events")
 M.models = require("agent-harbor.models")
 M.highlights = highlights
 M.mux = require("agent-harbor.mux")
+M.panel = panel
 
 return M

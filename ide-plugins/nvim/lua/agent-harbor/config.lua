@@ -20,6 +20,20 @@ local defaults = {
       disconnected = "○",
     },
   },
+  panel = {
+    mode = "split",
+    side = "right",
+    width = 82,
+    refresh_interval_ms = 500,
+    history_limit = 200,
+    floating = {
+      width = 0.42,
+      height = 0.86,
+      row = 0.07,
+      col = 0.56,
+      border = "single",
+    },
+  },
 }
 
 M.options = vim.deepcopy(defaults)
