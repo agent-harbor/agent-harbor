@@ -353,6 +353,33 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// Import a remote AgentFS branch URL into a local filesystem mount.
+    pub async fn create_agentfs_import(
+        &self,
+        request: &CreateAgentFsImportRequest,
+    ) -> RestClientResult<CreateAgentFsImportResponse> {
+        self.post("/api/v1/agentfs/imports", request).await
+    }
+
+    /// Delete a local AgentFS import.
+    pub async fn delete_agentfs_import(
+        &self,
+        import_id: &str,
+    ) -> RestClientResult<DeleteAgentFsImportResponse> {
+        let url = format!("/api/v1/agentfs/imports/{}", import_id);
+        self.delete(&url).await
+    }
+
+    /// Prefetch imported branch blobs.
+    pub async fn prefetch_agentfs_branch(
+        &self,
+        branch_id: &str,
+        request: &AgentFsPrefetchRequest,
+    ) -> RestClientResult<AgentFsPrefetchResponse> {
+        let url = format!("/api/v1/agentfs/branches/{}/prefetch", branch_id);
+        self.post(&url, request).await
+    }
+
     /// Diff a session through its AgentFS snapshot anchors.
     pub async fn diff_session(&self, session_id: &str) -> RestClientResult<SessionDiffResponse> {
         let url = format!("/api/v1/sessions/{}/diff", session_id);

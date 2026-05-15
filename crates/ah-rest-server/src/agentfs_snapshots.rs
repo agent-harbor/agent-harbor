@@ -15,24 +15,28 @@ use agentfs_core::{
 };
 use ah_rest_api_contract::{
     AgentFsBranchDiffResponse, AgentFsBranchInfo, AgentFsBranchReference,
-    AgentFsBranchStatusResponse, AgentFsFetchStatus, AgentFsManifestEntry,
-    AgentFsManifestEntryKind, AgentFsManifestQuery, AgentFsManifestResponse,
-    AgentFsMaterializationStatus, DeleteAgentFsBranchResponse, DeleteSnapshotResponse,
-    ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSnapshotsQuery,
-    ListSnapshotsResponse, SnapshotDiffFileStat, SnapshotDiffResponse, SnapshotMetadata,
-    SnapshotReference,
+    AgentFsBranchStatusResponse, AgentFsFetchStatus, AgentFsImportErrorEvidence,
+    AgentFsImportEvidence, AgentFsManifestEntry, AgentFsManifestEntryKind, AgentFsManifestQuery,
+    AgentFsManifestResponse, AgentFsMaterializationStatus, AgentFsPrefetchRequest,
+    AgentFsPrefetchResponse, AgentFsVerifiedBlobEvidence, CreateAgentFsImportRequest,
+    CreateAgentFsImportResponse, DeleteAgentFsBranchResponse, DeleteAgentFsImportResponse,
+    DeleteSnapshotResponse, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse,
+    ListSnapshotsQuery, ListSnapshotsResponse, SnapshotDiffFileStat, SnapshotDiffResponse,
+    SnapshotMetadata, SnapshotReference,
 };
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
     process::Command,
     str::FromStr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
+use url::Url;
 use uuid::Uuid;
 
 /// Inputs needed to create a task-management snapshot.
@@ -102,6 +106,16 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         query: &AgentFsManifestQuery,
     ) -> ServerResult<AgentFsManifestResponse>;
     fn branch_status(&self, id: &str) -> ServerResult<AgentFsBranchStatusResponse>;
+    fn create_import(
+        &self,
+        request: CreateAgentFsImportRequest,
+    ) -> ServerResult<CreateAgentFsImportResponse>;
+    fn delete_import(&self, import_id: &str) -> ServerResult<DeleteAgentFsImportResponse>;
+    fn prefetch_branch(
+        &self,
+        branch_id: &str,
+        request: &AgentFsPrefetchRequest,
+    ) -> ServerResult<AgentFsPrefetchResponse>;
 }
 
 /// AgentFS-backed implementation for task-management snapshots.
@@ -117,6 +131,8 @@ struct SnapshotServiceState {
     records: HashMap<String, SnapshotRecord>,
     content_index: HashMap<String, Vec<String>>,
     branches: HashMap<String, BranchRecord>,
+    imports: HashMap<String, ImportedBranch>,
+    imports_by_branch: HashMap<String, String>,
 }
 
 struct WorkspaceGraph {
@@ -157,6 +173,48 @@ struct PersistedSnapshotHash {
     algorithm: String,
     root_hash: String,
     size_bytes: u64,
+}
+
+struct ImportedBranch {
+    import_id: String,
+    branch_id: String,
+    mount_path: PathBuf,
+    runtime: Arc<ImportedBranchRuntime>,
+    _mount_session: ImportMountSession,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type ImportMountSession = fuser::BackgroundSession;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+struct ImportMountSession;
+
+struct ImportedBranchRuntime {
+    import_id: String,
+    branch_id: String,
+    source_base_url: Url,
+    token: Option<String>,
+    manifest: AgentFsManifestResponse,
+    cas: DiskBlobStore,
+    nodes: BTreeMap<u64, ImportedNode>,
+    blob_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    evidence: Mutex<ImportEvidenceState>,
+}
+
+#[derive(Clone)]
+struct ImportedNode {
+    ino: u64,
+    parent: u64,
+    entry: Option<AgentFsManifestEntry>,
+    children: BTreeMap<String, u64>,
+}
+
+#[derive(Default)]
+struct ImportEvidenceState {
+    source_blob_requests: u64,
+    local_blob_hits: u64,
+    verified_blobs: BTreeMap<String, AgentFsVerifiedBlobEvidence>,
+    errors: Vec<AgentFsImportErrorEvidence>,
 }
 
 impl AgentFsSnapshotService {
@@ -420,6 +478,10 @@ impl AgentFsSnapshotService {
         self.storage_root.join("branches").join(format!("{local_id}.json"))
     }
 
+    fn import_mount_path(&self, import_id: &str) -> PathBuf {
+        self.storage_root.join("imports").join(import_id).join("mount")
+    }
+
     fn content_path(&self, local_id: &str) -> PathBuf {
         self.storage_root.join("contents").join(local_id)
     }
@@ -594,6 +656,20 @@ impl AgentFsSnapshotService {
         let parent = database_path.parent().unwrap_or_else(|| Path::new("."));
         Ok(parent.join(format!("{file_name}.agentfs-snapshots")))
     }
+
+    fn import_runtime_for_branch(
+        &self,
+        branch_id: &str,
+    ) -> ServerResult<Option<Arc<ImportedBranchRuntime>>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let Some(import_id) = state.imports_by_branch.get(branch_id) else {
+            return Ok(None);
+        };
+        Ok(state.imports.get(import_id).map(|imported| imported.runtime.clone()))
+    }
 }
 
 impl SnapshotServiceState {
@@ -608,6 +684,9 @@ impl SnapshotServiceState {
         })?;
         fs::create_dir_all(storage_root.join("branches")).map_err(|err| {
             ServerError::Internal(format!("failed to create branch record directory: {err}"))
+        })?;
+        fs::create_dir_all(storage_root.join("imports")).map_err(|err| {
+            ServerError::Internal(format!("failed to create import directory: {err}"))
         })?;
 
         let mut state = Self::default();
@@ -1132,6 +1211,10 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         id: &str,
         query: &AgentFsManifestQuery,
     ) -> ServerResult<AgentFsManifestResponse> {
+        if let Some(runtime) = self.import_runtime_for_branch(id)? {
+            return runtime.manifest_response(query);
+        }
+
         let branch = {
             let state = self
                 .state
@@ -1162,6 +1245,10 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
     }
 
     fn branch_status(&self, id: &str) -> ServerResult<AgentFsBranchStatusResponse> {
+        if let Some(runtime) = self.import_runtime_for_branch(id)? {
+            return runtime.status_response();
+        }
+
         let branch = {
             let state = self
                 .state
@@ -1212,8 +1299,1036 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
                 bytes_fetched: bytes_total,
                 missing_blobs: Vec::new(),
             },
+            import: None,
         })
     }
+
+    fn create_import(
+        &self,
+        request: CreateAgentFsImportRequest,
+    ) -> ServerResult<CreateAgentFsImportResponse> {
+        let spec = parse_import_url(&request.url)?;
+        let manifest =
+            fetch_source_manifest(&spec.source_base_url, &spec.branch_id, &request.token)?;
+        let import_id = Uuid::new_v4().to_string();
+        let mount_path = self.import_mount_path(&import_id);
+        remove_dir_all_if_exists(mount_path.parent().unwrap_or(&mount_path))?;
+        fs::create_dir_all(&mount_path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to create AgentFS import mount '{}': {err}",
+                mount_path.display()
+            ))
+        })?;
+
+        let runtime = Arc::new(ImportedBranchRuntime::new(
+            import_id.clone(),
+            spec.branch_id.clone(),
+            spec.source_base_url,
+            request.token,
+            manifest,
+            self.cas.clone(),
+        )?);
+        let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
+        let imported = ImportedBranch {
+            import_id: import_id.clone(),
+            branch_id: spec.branch_id.clone(),
+            mount_path: mount_path.clone(),
+            runtime,
+            _mount_session: mount_session,
+        };
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        state.imports_by_branch.insert(spec.branch_id.clone(), import_id.clone());
+        state.imports.insert(import_id.clone(), imported);
+
+        Ok(CreateAgentFsImportResponse {
+            import_id,
+            branch_id: spec.branch_id,
+            mount_path: mount_path.to_string_lossy().to_string(),
+        })
+    }
+
+    fn delete_import(&self, import_id: &str) -> ServerResult<DeleteAgentFsImportResponse> {
+        let imported = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            let imported = state.imports.remove(import_id).ok_or_else(|| {
+                ServerError::NotFound(format!("import '{}' not found", import_id))
+            })?;
+            state.imports_by_branch.remove(&imported.branch_id);
+            imported
+        };
+
+        for hash in imported.runtime.manifest_blob_hashes() {
+            let _ = self.cas.unpin_blob(&hash, &imported.import_id);
+        }
+        stop_import_mount(imported._mount_session, &imported.mount_path);
+        remove_dir_all_if_exists_retry(
+            imported.mount_path.parent().unwrap_or(imported.mount_path.as_path()),
+        )?;
+        Ok(DeleteAgentFsImportResponse {
+            import_id: import_id.to_string(),
+            branch_id: imported.branch_id,
+            deleted: true,
+        })
+    }
+
+    fn prefetch_branch(
+        &self,
+        branch_id: &str,
+        request: &AgentFsPrefetchRequest,
+    ) -> ServerResult<AgentFsPrefetchResponse> {
+        let runtime = self.import_runtime_for_branch(branch_id)?.ok_or_else(|| {
+            ServerError::BadRequest(format!("branch '{}' is not imported", branch_id))
+        })?;
+        runtime.prefetch(request)
+    }
+}
+
+struct ParsedImportUrl {
+    branch_id: String,
+    source_base_url: Url,
+}
+
+fn parse_import_url(value: &str) -> ServerResult<ParsedImportUrl> {
+    let url = Url::parse(value)
+        .map_err(|err| ServerError::BadRequest(format!("invalid AgentFS import URL: {err}")))?;
+    if url.scheme() != "agent-harbor" || url.host_str() != Some("fs") {
+        return Err(ServerError::BadRequest(
+            "AgentFS imports currently require agent-harbor://fs/branch/<id>?host=<loopback-http-base>"
+                .to_string(),
+        ));
+    }
+    let mut segments = url
+        .path_segments()
+        .ok_or_else(|| ServerError::BadRequest("AgentFS import URL path is empty".to_string()))?;
+    if segments.next() != Some("branch") {
+        return Err(ServerError::BadRequest(
+            "only agent-harbor://fs/branch/<id> imports are supported".to_string(),
+        ));
+    }
+    let branch_id = segments
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .ok_or_else(|| {
+            ServerError::BadRequest("AgentFS branch import URL is missing branch id".to_string())
+        })?
+        .to_string();
+    let source_base = url
+        .query_pairs()
+        .find_map(|(key, value)| (key == "host").then(|| value.into_owned()))
+        .ok_or_else(|| {
+            ServerError::BadRequest(
+                "AgentFS import URL is missing host query parameter".to_string(),
+            )
+        })?;
+    let source_base_url = Url::parse(&source_base).map_err(|err| {
+        ServerError::BadRequest(format!("invalid AgentFS import host URL: {err}"))
+    })?;
+    validate_loopback_http_base(&source_base_url)?;
+
+    Ok(ParsedImportUrl {
+        branch_id,
+        source_base_url,
+    })
+}
+
+fn validate_loopback_http_base(url: &Url) -> ServerResult<()> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ServerError::BadRequest(
+            "AgentFS import host must be an HTTP loopback URL".to_string(),
+        ));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(ServerError::BadRequest(
+            "AgentFS import host must include a host".to_string(),
+        ));
+    };
+    let is_loopback = host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host.parse::<std::net::IpAddr>().is_ok_and(|addr| addr.is_loopback());
+    if !is_loopback {
+        return Err(ServerError::Forbidden(
+            "M30 AgentFS imports only allow loopback HTTP hosts".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn fetch_source_manifest(
+    source_base_url: &Url,
+    branch_id: &str,
+    token: &Option<String>,
+) -> ServerResult<AgentFsManifestResponse> {
+    let url = source_base_url
+        .join(&format!("/api/v1/agentfs/branches/{branch_id}/manifest"))
+        .map_err(|err| ServerError::BadRequest(format!("invalid AgentFS source URL: {err}")))?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|err| {
+            ServerError::Internal(format!("failed to create AgentFS import client: {err}"))
+        })?;
+    let mut request = client.get(url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().map_err(|err| {
+        ServerError::Internal(format!("failed to fetch AgentFS source manifest: {err}"))
+    })?;
+    if !response.status().is_success() {
+        return Err(ServerError::Internal(format!(
+            "AgentFS source manifest fetch failed with status {}",
+            response.status()
+        )));
+    }
+    response.json::<AgentFsManifestResponse>().map_err(|err| {
+        ServerError::Internal(format!("failed to decode AgentFS source manifest: {err}"))
+    })
+}
+
+fn spawn_import_mount(
+    runtime: Arc<ImportedBranchRuntime>,
+    mount_path: &Path,
+) -> ServerResult<ImportMountSession> {
+    spawn_import_mount_platform(runtime, mount_path)
+}
+
+fn stop_import_mount(session: ImportMountSession, mount_path: &Path) {
+    stop_import_mount_platform(session, mount_path);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn spawn_import_mount_platform(
+    runtime: Arc<ImportedBranchRuntime>,
+    mount_path: &Path,
+) -> ServerResult<ImportMountSession> {
+    let options = [
+        fuser::MountOption::FSName(format!("agentfs-import-{}", runtime.import_id)),
+        fuser::MountOption::Subtype("agentfs-import".to_string()),
+        fuser::MountOption::RO,
+        fuser::MountOption::AutoUnmount,
+    ];
+    fuser::spawn_mount2(ImportedBranchFs { runtime }, mount_path, &options).map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to mount AgentFS import at '{}': {err}",
+            mount_path.display()
+        ))
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn stop_import_mount_platform(session: ImportMountSession, mount_path: &Path) {
+    unmount_import_path(mount_path);
+    drop(session);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn spawn_import_mount_platform(
+    _runtime: Arc<ImportedBranchRuntime>,
+    _mount_path: &Path,
+) -> ServerResult<ImportMountSession> {
+    Err(ServerError::NotImplemented(
+        "AgentFS import filesystem mounts are implemented on Linux and macOS".to_string(),
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn stop_import_mount_platform(_session: ImportMountSession, _mount_path: &Path) {}
+
+#[cfg(target_os = "linux")]
+fn unmount_import_path(mount_path: &Path) {
+    for program in ["fusermount3", "fusermount"] {
+        match Command::new(program).arg("-u").arg("-z").arg(mount_path).status() {
+            Ok(status) if status.success() => return,
+            Ok(status) => {
+                tracing::debug!(
+                    program,
+                    status = ?status.code(),
+                    mount_path = %mount_path.display(),
+                    "AgentFS import unmount command did not succeed"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    program,
+                    error = %err,
+                    mount_path = %mount_path.display(),
+                    "AgentFS import unmount command unavailable"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn unmount_import_path(mount_path: &Path) {
+    match Command::new("umount").arg(mount_path).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            tracing::debug!(
+                status = ?status.code(),
+                mount_path = %mount_path.display(),
+                "AgentFS import umount command did not succeed"
+            );
+        }
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                mount_path = %mount_path.display(),
+                "AgentFS import umount command unavailable"
+            );
+        }
+    }
+}
+
+impl ImportedBranchRuntime {
+    fn new(
+        import_id: String,
+        branch_id: String,
+        source_base_url: Url,
+        token: Option<String>,
+        manifest: AgentFsManifestResponse,
+        cas: DiskBlobStore,
+    ) -> ServerResult<Self> {
+        let nodes = imported_manifest_tree(&manifest)?;
+        Ok(Self {
+            import_id,
+            branch_id,
+            source_base_url,
+            token,
+            manifest,
+            cas,
+            nodes,
+            blob_locks: Mutex::new(HashMap::new()),
+            evidence: Mutex::new(ImportEvidenceState::default()),
+        })
+    }
+
+    fn manifest_blob_hashes(&self) -> Vec<String> {
+        self.manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+            .map(|entry| entry.hash.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn manifest_response(
+        &self,
+        query: &AgentFsManifestQuery,
+    ) -> ServerResult<AgentFsManifestResponse> {
+        let prefix = normalize_manifest_prefix(query.prefix.as_deref())?;
+        let filtered = self
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| prefix.as_ref().is_none_or(|prefix| entry.path.starts_with(prefix)))
+            .cloned()
+            .collect::<Vec<_>>();
+        let total_entries = filtered.len();
+        let cursor = parse_manifest_cursor(query.cursor.as_deref())?;
+        if cursor > total_entries {
+            return Err(ServerError::BadRequest(format!(
+                "manifest cursor '{}' is past the end of the result set",
+                query.cursor.as_deref().unwrap_or_default()
+            )));
+        }
+        let limit = query.limit.unwrap_or(total_entries.saturating_sub(cursor));
+        if limit == 0 && query.limit.is_some() {
+            return Err(ServerError::BadRequest(
+                "manifest limit must be greater than zero".to_string(),
+            ));
+        }
+        let end = cursor.saturating_add(limit).min(total_entries);
+        Ok(AgentFsManifestResponse {
+            version: self.manifest.version,
+            source_kind: "branch".to_string(),
+            source_id: self.branch_id.clone(),
+            snapshot_id: self.manifest.snapshot_id.clone(),
+            algorithm: self.manifest.algorithm.clone(),
+            manifest_hash: self.manifest.manifest_hash.clone(),
+            entries: filtered[cursor..end].to_vec(),
+            total_entries,
+            next_cursor: (end < total_entries).then(|| end.to_string()),
+        })
+    }
+
+    fn status_response(&self) -> ServerResult<AgentFsBranchStatusResponse> {
+        let file_entries = self.file_entries();
+        let files_total = file_entries.len();
+        let bytes_total = file_entries.iter().map(|entry| entry.size).sum();
+        let mut blobs_fetched = 0usize;
+        let mut bytes_fetched = 0u64;
+        let mut missing_blobs = Vec::new();
+        for entry in &file_entries {
+            if self
+                .cas
+                .has_blob(&entry.hash)
+                .map_err(|err| map_cas_read_error(err, &entry.hash))?
+            {
+                blobs_fetched += 1;
+                bytes_fetched += entry.size;
+            } else {
+                missing_blobs.push(entry.hash.clone());
+            }
+        }
+        Ok(AgentFsBranchStatusResponse {
+            branch_id: self.branch_id.clone(),
+            head_snapshot_id: self.manifest.snapshot_id.clone(),
+            source: "import".to_string(),
+            materialization: AgentFsMaterializationStatus {
+                state: if blobs_fetched == file_entries.len() {
+                    "complete"
+                } else {
+                    "partial"
+                }
+                .to_string(),
+                files_total,
+                files_materialized: blobs_fetched,
+                bytes_total,
+                bytes_materialized: bytes_fetched,
+            },
+            fetch: AgentFsFetchStatus {
+                state: if blobs_fetched == file_entries.len() {
+                    "complete"
+                } else {
+                    "partial"
+                }
+                .to_string(),
+                blobs_total: file_entries.len(),
+                blobs_fetched,
+                bytes_total,
+                bytes_fetched,
+                missing_blobs,
+            },
+            import: Some(self.evidence_snapshot()),
+        })
+    }
+
+    fn evidence_snapshot(&self) -> AgentFsImportEvidence {
+        let evidence = self.evidence.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        AgentFsImportEvidence {
+            import_id: self.import_id.clone(),
+            source_base_url: self.source_base_url.to_string(),
+            source_branch_id: self.branch_id.clone(),
+            manifest_hash: self.manifest.manifest_hash.clone(),
+            source_blob_requests: evidence.source_blob_requests,
+            local_blob_hits: evidence.local_blob_hits,
+            verified_blobs: evidence.verified_blobs.values().cloned().collect(),
+            errors: evidence.errors.clone(),
+        }
+    }
+
+    fn file_entries(&self) -> Vec<&AgentFsManifestEntry> {
+        self.manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+            .collect()
+    }
+
+    fn prefetch(&self, request: &AgentFsPrefetchRequest) -> ServerResult<AgentFsPrefetchResponse> {
+        let entries = self.prefetch_entries(request);
+        let mut fetched_blobs = 0usize;
+        let mut already_local_blobs = 0usize;
+        let mut bytes_fetched = 0u64;
+        for entry in &entries {
+            if self
+                .cas
+                .has_blob(&entry.hash)
+                .map_err(|err| map_cas_read_error(err, &entry.hash))?
+            {
+                already_local_blobs += 1;
+                continue;
+            }
+            let bytes = self.fetch_verified_blob(entry)?;
+            fetched_blobs += 1;
+            bytes_fetched += bytes.len() as u64;
+        }
+        Ok(AgentFsPrefetchResponse {
+            branch_id: self.branch_id.clone(),
+            requested_blobs: entries.len(),
+            fetched_blobs,
+            bytes_fetched,
+            already_local_blobs,
+        })
+    }
+
+    fn prefetch_entries(&self, request: &AgentFsPrefetchRequest) -> Vec<AgentFsManifestEntry> {
+        let mut selected = BTreeMap::<String, AgentFsManifestEntry>::new();
+        let filters_present = request.prefixes.as_ref().is_some_and(|items| !items.is_empty())
+            || request.globs.as_ref().is_some_and(|items| !items.is_empty());
+
+        for entry in self
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == AgentFsManifestEntryKind::File)
+        {
+            if filters_present && !entry_matches_prefetch_filters(entry, request) {
+                continue;
+            }
+            if !is_default_prefetch_excluded(&entry.path) {
+                selected.insert(entry.path.clone(), entry.clone());
+            }
+        }
+
+        let mut recent = self
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == AgentFsManifestEntryKind::File)
+            .filter(|entry| !filters_present || entry_matches_prefetch_filters(entry, request))
+            .cloned()
+            .collect::<Vec<_>>();
+        recent.sort_by(|left, right| {
+            right
+                .mtime_nanos
+                .cmp(&left.mtime_nanos)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        for entry in recent.into_iter().take(200) {
+            selected.insert(entry.path.clone(), entry);
+        }
+
+        let limit = request.limit.unwrap_or(usize::MAX);
+        selected.into_values().take(limit).collect()
+    }
+
+    fn fetch_verified_blob(&self, entry: &AgentFsManifestEntry) -> ServerResult<Vec<u8>> {
+        if self
+            .cas
+            .has_blob(&entry.hash)
+            .map_err(|err| map_cas_read_error(err, &entry.hash))?
+        {
+            self.record_local_hit();
+            return self
+                .cas
+                .read_blob(&entry.hash)
+                .map_err(|err| map_cas_read_error(err, &entry.hash));
+        }
+
+        let lock = {
+            let mut locks = self.blob_locks.lock().map_err(|_| {
+                ServerError::Internal("AgentFS import blob lock poisoned".to_string())
+            })?;
+            locks
+                .entry(entry.hash.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().map_err(|_| {
+            ServerError::Internal("AgentFS import blob single-flight lock poisoned".to_string())
+        })?;
+        if self
+            .cas
+            .has_blob(&entry.hash)
+            .map_err(|err| map_cas_read_error(err, &entry.hash))?
+        {
+            self.record_local_hit();
+            return self
+                .cas
+                .read_blob(&entry.hash)
+                .map_err(|err| map_cas_read_error(err, &entry.hash));
+        }
+
+        self.record_source_request();
+        let url = self
+            .source_base_url
+            .join(&format!("/api/v1/agentfs/blobs/b3/{}", entry.hash))
+            .map_err(|err| {
+                ServerError::Internal(format!("invalid AgentFS source blob URL: {err}"))
+            })?;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|err| {
+                ServerError::Internal(format!("failed to create AgentFS blob client: {err}"))
+            })?;
+        let mut request = client.get(url);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to fetch AgentFS blob '{}': {err}",
+                entry.hash
+            ))
+        })?;
+        if !response.status().is_success() {
+            let message = format!(
+                "AgentFS source blob '{}' fetch failed with status {}",
+                entry.hash,
+                response.status()
+            );
+            self.record_error(
+                "fetch",
+                Some(entry.path.clone()),
+                Some(entry.hash.clone()),
+                None,
+                message.clone(),
+            );
+            return Err(ServerError::Internal(message));
+        }
+        let bytes = response
+            .bytes()
+            .map_err(|err| {
+                ServerError::Internal(format!(
+                    "failed to read AgentFS blob '{}': {err}",
+                    entry.hash
+                ))
+            })?
+            .to_vec();
+        let actual = blake3::hash(&bytes).to_hex().to_string();
+        if actual != entry.hash {
+            let message = format!(
+                "AgentFS imported blob '{}' failed verification: computed {}",
+                entry.hash, actual
+            );
+            self.record_error(
+                "hash-mismatch",
+                Some(entry.path.clone()),
+                Some(entry.hash.clone()),
+                Some(actual),
+                message.clone(),
+            );
+            return Err(ServerError::Internal(message));
+        }
+        self.cas
+            .write_blob(
+                &bytes,
+                BlobOrigin::Imported {
+                    imported_at: SystemTime::now(),
+                },
+            )
+            .map_err(|err| {
+                ServerError::Internal(format!("failed to store imported AgentFS blob: {err}"))
+            })?;
+        self.cas.pin_blob(&entry.hash, &self.import_id).map_err(|err| {
+            ServerError::Internal(format!("failed to pin imported AgentFS blob: {err}"))
+        })?;
+        self.record_verified(entry.hash.clone(), bytes.len() as u64);
+        Ok(bytes)
+    }
+
+    fn record_source_request(&self) {
+        let mut evidence = self.evidence.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        evidence.source_blob_requests = evidence.source_blob_requests.saturating_add(1);
+    }
+
+    fn record_local_hit(&self) {
+        let mut evidence = self.evidence.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        evidence.local_blob_hits = evidence.local_blob_hits.saturating_add(1);
+    }
+
+    fn record_verified(&self, hash: String, size: u64) {
+        let mut evidence = self.evidence.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        evidence
+            .verified_blobs
+            .entry(hash.clone())
+            .or_insert(AgentFsVerifiedBlobEvidence { hash, size });
+    }
+
+    fn record_error(
+        &self,
+        kind: &str,
+        path: Option<String>,
+        expected_hash: Option<String>,
+        actual_hash: Option<String>,
+        message: String,
+    ) {
+        let mut evidence = self.evidence.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        evidence.errors.push(AgentFsImportErrorEvidence {
+            kind: kind.to_string(),
+            path,
+            expected_hash,
+            actual_hash,
+            message,
+        });
+    }
+}
+
+fn imported_manifest_tree(
+    manifest: &AgentFsManifestResponse,
+) -> ServerResult<BTreeMap<u64, ImportedNode>> {
+    let mut nodes = BTreeMap::new();
+    let mut path_to_ino = HashMap::new();
+    nodes.insert(
+        1,
+        ImportedNode {
+            ino: 1,
+            parent: 1,
+            entry: None,
+            children: BTreeMap::new(),
+        },
+    );
+    path_to_ino.insert(String::new(), 1);
+    let mut next_ino = 2u64;
+
+    let mut entries = manifest.entries.clone();
+    entries.sort_by_key(|entry| (entry.path.matches('/').count(), entry.path.clone()));
+    for entry in entries {
+        let path = normalize_manifest_entry_path(&entry.path)?;
+        ensure_import_parent_dirs(&mut nodes, &mut path_to_ino, &mut next_ino, &path)?;
+        if path_to_ino.contains_key(&path) {
+            if let Some(ino) = path_to_ino.get(&path).copied() {
+                if let Some(node) = nodes.get_mut(&ino) {
+                    node.entry = Some(entry);
+                }
+            }
+            continue;
+        }
+        let (parent_path, name) = split_import_path(&path);
+        let parent = *path_to_ino.get(&parent_path).ok_or_else(|| {
+            ServerError::Internal(format!("AgentFS import parent '{}' missing", parent_path))
+        })?;
+        let ino = next_ino;
+        next_ino += 1;
+        nodes.insert(
+            ino,
+            ImportedNode {
+                ino,
+                parent,
+                entry: Some(entry),
+                children: BTreeMap::new(),
+            },
+        );
+        nodes.get_mut(&parent).expect("parent inserted").children.insert(name, ino);
+        path_to_ino.insert(path, ino);
+    }
+    Ok(nodes)
+}
+
+fn ensure_import_parent_dirs(
+    nodes: &mut BTreeMap<u64, ImportedNode>,
+    path_to_ino: &mut HashMap<String, u64>,
+    next_ino: &mut u64,
+    path: &str,
+) -> ServerResult<()> {
+    let mut current = String::new();
+    for component in path
+        .split('/')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let child_path = if current.is_empty() {
+            component.to_string()
+        } else {
+            format!("{current}/{component}")
+        };
+        if !path_to_ino.contains_key(&child_path) {
+            let parent = *path_to_ino.get(&current).ok_or_else(|| {
+                ServerError::Internal(format!("AgentFS import parent '{}' missing", current))
+            })?;
+            let ino = *next_ino;
+            *next_ino += 1;
+            nodes.insert(
+                ino,
+                ImportedNode {
+                    ino,
+                    parent,
+                    entry: Some(AgentFsManifestEntry {
+                        path: child_path.clone(),
+                        kind: AgentFsManifestEntryKind::Directory,
+                        hash: blake3::hash(child_path.as_bytes()).to_hex().to_string(),
+                        size: 0,
+                        mode: 0o755,
+                        uid: None,
+                        gid: None,
+                        mtime_nanos: None,
+                    }),
+                    children: BTreeMap::new(),
+                },
+            );
+            nodes
+                .get_mut(&parent)
+                .expect("parent inserted")
+                .children
+                .insert(component.to_string(), ino);
+            path_to_ino.insert(child_path.clone(), ino);
+        }
+        current = child_path;
+    }
+    Ok(())
+}
+
+fn normalize_manifest_entry_path(path: &str) -> ServerResult<String> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(ServerError::BadRequest(format!(
+            "invalid AgentFS manifest path '{}'",
+            path
+        )));
+    }
+    Ok(path.to_string())
+}
+
+fn split_import_path(path: &str) -> (String, String) {
+    match path.rsplit_once('/') {
+        Some((parent, name)) => (parent.to_string(), name.to_string()),
+        None => (String::new(), path.to_string()),
+    }
+}
+
+fn is_default_prefetch_excluded(path: &str) -> bool {
+    path.split('/').any(|part| {
+        matches!(
+            part,
+            ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".cache"
+        )
+    })
+}
+
+fn entry_matches_prefetch_filters(
+    entry: &AgentFsManifestEntry,
+    request: &AgentFsPrefetchRequest,
+) -> bool {
+    let prefix_match = request.prefixes.as_ref().is_none_or(|prefixes| {
+        prefixes.is_empty() || prefixes.iter().any(|prefix| entry.path.starts_with(prefix))
+    });
+    let glob_match = request.globs.as_ref().is_none_or(|globs| {
+        globs.is_empty() || globs.iter().any(|glob| simple_glob_match(glob, &entry.path))
+    });
+    prefix_match && glob_match
+}
+
+fn simple_glob_match(pattern: &str, value: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let Some((head, tail)) = pattern.split_once('*') else {
+        return pattern == value;
+    };
+    value.starts_with(head) && value.ends_with(tail)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ImportedBranchFs {
+    runtime: Arc<ImportedBranchRuntime>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ImportedBranchFs {
+    const TTL: Duration = Duration::from_secs(1);
+
+    fn attr_for_node(&self, node: &ImportedNode) -> fuser::FileAttr {
+        let entry = node.entry.as_ref();
+        let kind = match entry.map(|entry| &entry.kind) {
+            Some(AgentFsManifestEntryKind::Directory) | None => fuser::FileType::Directory,
+            Some(AgentFsManifestEntryKind::Symlink) => fuser::FileType::Symlink,
+            Some(AgentFsManifestEntryKind::File) => fuser::FileType::RegularFile,
+        };
+        let size = entry.map_or(0, |entry| entry.size);
+        let perm = entry.map_or(0o755, |entry| (entry.mode & 0o7777) as u16);
+        let mtime = entry
+            .and_then(|entry| entry.mtime_nanos)
+            .and_then(system_time_from_nanos)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        fuser::FileAttr {
+            ino: node.ino,
+            size,
+            blocks: size.div_ceil(512),
+            atime: mtime,
+            mtime,
+            ctime: mtime,
+            crtime: mtime,
+            kind,
+            perm,
+            nlink: if kind == fuser::FileType::Directory {
+                2
+            } else {
+                1
+            },
+            uid: entry.and_then(|entry| entry.uid).unwrap_or(0),
+            gid: entry.and_then(|entry| entry.gid).unwrap_or(0),
+            rdev: 0,
+            blksize: 512,
+            flags: 0,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl fuser::Filesystem for ImportedBranchFs {
+    fn lookup(
+        &mut self,
+        _req: &fuser::Request<'_>,
+        parent: u64,
+        name: &std::ffi::OsStr,
+        reply: fuser::ReplyEntry,
+    ) {
+        let Some(parent_node) = self.runtime.nodes.get(&parent) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        let name = name.to_string_lossy();
+        let Some(ino) = parent_node.children.get(name.as_ref()).copied() else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        let Some(node) = self.runtime.nodes.get(&ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        reply.entry(&Self::TTL, &self.attr_for_node(node), 0);
+    }
+
+    fn getattr(
+        &mut self,
+        _req: &fuser::Request<'_>,
+        ino: u64,
+        _fh: Option<u64>,
+        reply: fuser::ReplyAttr,
+    ) {
+        let Some(node) = self.runtime.nodes.get(&ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        reply.attr(&Self::TTL, &self.attr_for_node(node));
+    }
+
+    fn open(&mut self, _req: &fuser::Request<'_>, ino: u64, flags: i32, reply: fuser::ReplyOpen) {
+        let Some(node) = self.runtime.nodes.get(&ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if !matches!(
+            node.entry.as_ref().map(|entry| &entry.kind),
+            Some(AgentFsManifestEntryKind::File)
+        ) {
+            reply.error(libc::EISDIR);
+            return;
+        }
+        if flags & libc::O_ACCMODE != libc::O_RDONLY {
+            reply.error(libc::EROFS);
+            return;
+        }
+        reply.opened(0, 0);
+    }
+
+    fn read(
+        &mut self,
+        _req: &fuser::Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        size: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: fuser::ReplyData,
+    ) {
+        let Some(node) = self.runtime.nodes.get(&ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        let Some(entry) = node.entry.as_ref() else {
+            reply.error(libc::EISDIR);
+            return;
+        };
+        if entry.kind != AgentFsManifestEntryKind::File {
+            reply.error(libc::EISDIR);
+            return;
+        }
+        match self.runtime.fetch_verified_blob(entry) {
+            Ok(bytes) => {
+                let start = offset.max(0) as usize;
+                if start >= bytes.len() {
+                    reply.data(&[]);
+                    return;
+                }
+                let end = start.saturating_add(size as usize).min(bytes.len());
+                reply.data(&bytes[start..end]);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, path = %entry.path, "AgentFS imported blob read failed");
+                reply.error(libc::EIO);
+            }
+        }
+    }
+
+    fn readlink(&mut self, _req: &fuser::Request<'_>, ino: u64, reply: fuser::ReplyData) {
+        let Some(node) = self.runtime.nodes.get(&ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        let Some(entry) = node.entry.as_ref() else {
+            reply.error(libc::EINVAL);
+            return;
+        };
+        if entry.kind != AgentFsManifestEntryKind::Symlink {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        match self.runtime.fetch_verified_blob(entry) {
+            Ok(bytes) => reply.data(&bytes),
+            Err(err) => {
+                tracing::warn!(error = %err, path = %entry.path, "AgentFS imported symlink read failed");
+                reply.error(libc::EIO);
+            }
+        }
+    }
+
+    fn readdir(
+        &mut self,
+        _req: &fuser::Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        mut reply: fuser::ReplyDirectory,
+    ) {
+        let Some(node) = self.runtime.nodes.get(&ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if !matches!(
+            node.entry.as_ref().map(|entry| &entry.kind),
+            Some(AgentFsManifestEntryKind::Directory) | None
+        ) {
+            reply.error(libc::ENOTDIR);
+            return;
+        }
+        let mut entries = Vec::new();
+        entries.push((node.ino, fuser::FileType::Directory, ".".to_string()));
+        entries.push((node.parent, fuser::FileType::Directory, "..".to_string()));
+        for (name, child_ino) in &node.children {
+            if let Some(child) = self.runtime.nodes.get(child_ino) {
+                entries.push((*child_ino, self.attr_for_node(child).kind, name.clone()));
+            }
+        }
+        for (index, (child_ino, kind, name)) in
+            entries.into_iter().enumerate().skip(offset.max(0) as usize)
+        {
+            if reply.add(child_ino, (index + 1) as i64, kind, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+}
+
+fn system_time_from_nanos(nanos: i128) -> Option<SystemTime> {
+    if nanos < 0 {
+        return None;
+    }
+    let secs = (nanos / 1_000_000_000) as u64;
+    let sub = (nanos % 1_000_000_000) as u32;
+    Some(SystemTime::UNIX_EPOCH + Duration::new(secs, sub))
 }
 
 fn git_diff(from_dir: &Path, to_dir: &Path, stat: bool) -> ServerResult<String> {
@@ -2196,6 +3311,28 @@ fn remove_dir_all_if_exists(path: impl AsRef<Path>) -> ServerResult<()> {
             path.display()
         ))),
     }
+}
+
+fn remove_dir_all_if_exists_retry(path: impl AsRef<Path>) -> ServerResult<()> {
+    let path = path.as_ref();
+    let mut last_err = None;
+    for _ in 0..80 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    let err = last_err
+        .map(|err| err.to_string())
+        .unwrap_or_else(|| "unknown removal error".to_string());
+    Err(ServerError::Internal(format!(
+        "failed to remove snapshot directory '{}': {err}",
+        path.display()
+    )))
 }
 
 fn remove_path_if_exists(path: &Path) -> ServerResult<()> {

@@ -1545,7 +1545,10 @@ Implemented Editor-Support M29 AgentFS sync endpoints:
 - `GET /api/v1/agentfs/blobs/{algo}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algo=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors.
 - `GET /api/v1/agentfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
 - `GET /api/v1/agentfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
-- `GET /api/v1/agentfs/branches/{id}/status` — return local materialization and fetch-progress shape for the branch head. Local branches currently report complete materialization/fetch; imported branches can fill the same counters later.
+- `GET /api/v1/agentfs/branches/{id}/status` — return local materialization and fetch-progress shape for the branch head. Local branches report complete materialization/fetch; imported branches report local CAS materialization plus structured import evidence including source blob request counts, verified blob hashes, and hash-mismatch errors.
+- `POST /api/v1/agentfs/imports` — import a loopback-hosted branch URL into a stable local read-only AgentFS mount. The M30 implementation accepts `agent-harbor://fs/branch/{bid}?host={loopback-http-base}` with optional bearer token, fetches only the source manifest during import, and fetches/verifies blobs lazily on first filesystem read.
+- `DELETE /api/v1/agentfs/imports/{importId}` — remove the local imported mount and release CAS pins for that import.
+- `POST /api/v1/agentfs/branches/{id}/prefetch` — for imported branches, fetch and verify a likely-needed set of blobs. The default set includes non-default-ignored files plus the top 200 most-recent manifest entries; `prefixes`, `globs`, and `limit` may narrow the request.
 
 Implemented M9 session convenience endpoint:
 
@@ -3552,7 +3555,10 @@ claims that an endpoint exists.
 | implemented | GET /api/v1/agentfs/blobs/{algo}/{hash}                 | -                                                                           | CAS blob fetch; `algo=b3` supported                                              |
 | implemented | GET /api/v1/agentfs/branches/{id}/manifest              | -                                                                           | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
 | implemented | GET /api/v1/agentfs/snapshots/{id}/manifest             | -                                                                           | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
-| implemented | GET /api/v1/agentfs/branches/{id}/status                | -                                                                           | Local materialization/fetch progress shape                                       |
+| implemented | GET /api/v1/agentfs/branches/{id}/status                | -                                                                           | Local/import materialization, fetch progress, and import evidence                |
+| implemented | POST /api/v1/agentfs/imports                            | -                                                                           | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path    |
+| implemented | DELETE /api/v1/agentfs/imports/{importId}               | -                                                                           | Removes local import mount and releases CAS pins                                 |
+| implemented | POST /api/v1/agentfs/branches/{id}/prefetch             | -                                                                           | Warms imported branch blobs with prefix/glob/limit filters                       |
 | implemented | GET /api/v1/tasks/{id}/feedback                         | ah feedback list --task <TASK_ID>                                           | -                                                                                |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                   | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond          | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                |

@@ -255,6 +255,14 @@
           "headSnapshotId": {
             "type": "string"
           },
+          "import": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AgentFsImportEvidence"
+              }
+            ],
+            "nullable": true
+          },
           "materialization": {
             "$ref": "#/components/schemas/AgentFsMaterializationStatus"
           },
@@ -300,6 +308,83 @@
           },
           "state": {
             "type": "string"
+          }
+        }
+      },
+      "AgentFsImportErrorEvidence": {
+        "type": "object",
+        "description": "Structured import error evidence.",
+        "required": [
+          "kind",
+          "message"
+        ],
+        "properties": {
+          "actualHash": {
+            "type": "string",
+            "nullable": true
+          },
+          "expectedHash": {
+            "type": "string",
+            "nullable": true
+          },
+          "kind": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "AgentFsImportEvidence": {
+        "type": "object",
+        "description": "Structured import evidence exposed through imported branch status.",
+        "required": [
+          "importId",
+          "sourceBaseUrl",
+          "sourceBranchId",
+          "manifestHash",
+          "sourceBlobRequests",
+          "localBlobHits",
+          "verifiedBlobs"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentFsImportErrorEvidence"
+            }
+          },
+          "importId": {
+            "type": "string"
+          },
+          "localBlobHits": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "manifestHash": {
+            "type": "string"
+          },
+          "sourceBaseUrl": {
+            "type": "string"
+          },
+          "sourceBlobRequests": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sourceBranchId": {
+            "type": "string"
+          },
+          "verifiedBlobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentFsVerifiedBlobEvidence"
+            }
           }
         }
       },
@@ -478,6 +563,82 @@
           },
           "state": {
             "type": "string"
+          }
+        }
+      },
+      "AgentFsPrefetchRequest": {
+        "type": "object",
+        "description": "Request for `POST /api/v1/agentfs/branches/{id}/prefetch`.",
+        "properties": {
+          "globs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "limit": {
+            "type": "integer",
+            "nullable": true,
+            "minimum": 0
+          },
+          "prefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          }
+        }
+      },
+      "AgentFsPrefetchResponse": {
+        "type": "object",
+        "description": "Response for `POST /api/v1/agentfs/branches/{id}/prefetch`.",
+        "required": [
+          "branchId",
+          "requestedBlobs",
+          "fetchedBlobs",
+          "bytesFetched",
+          "alreadyLocalBlobs"
+        ],
+        "properties": {
+          "alreadyLocalBlobs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "branchId": {
+            "type": "string"
+          },
+          "bytesFetched": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "fetchedBlobs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "requestedBlobs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "AgentFsVerifiedBlobEvidence": {
+        "type": "object",
+        "description": "Per-blob verification evidence for imported content.",
+        "required": [
+          "hash",
+          "size"
+        ],
+        "properties": {
+          "hash": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -869,6 +1030,42 @@
             "type": "string",
             "description": "Optional session association. Defaults to the source snapshot session.",
             "nullable": true
+          }
+        }
+      },
+      "CreateAgentFsImportRequest": {
+        "type": "object",
+        "description": "Request for `POST /api/v1/agentfs/imports`.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "nullable": true
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateAgentFsImportResponse": {
+        "type": "object",
+        "description": "Response for `POST /api/v1/agentfs/imports`.",
+        "required": [
+          "importId",
+          "branchId",
+          "mountPath"
+        ],
+        "properties": {
+          "branchId": {
+            "type": "string"
+          },
+          "importId": {
+            "type": "string"
+          },
+          "mountPath": {
+            "type": "string"
           }
         }
       },
@@ -1409,6 +1606,26 @@
             "type": "boolean"
           },
           "id": {
+            "type": "string"
+          }
+        }
+      },
+      "DeleteAgentFsImportResponse": {
+        "type": "object",
+        "description": "Response for `DELETE /api/v1/agentfs/imports/{id}`.",
+        "required": [
+          "importId",
+          "branchId",
+          "deleted"
+        ],
+        "properties": {
+          "branchId": {
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "importId": {
             "type": "string"
           }
         }

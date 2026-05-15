@@ -1419,7 +1419,7 @@
 
 ** M30: Daemon import flow + lazy blob fetch + verification
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M29
    :END:
 
@@ -1435,28 +1435,28 @@
       fetched on demand and verified.
 
 *** Deliverables
-    - [ ] =POST /agentfs/imports= with =Url= + =Token=; returns import id +
+    - [X] =POST /agentfs/imports= with =Url= + =Token=; returns import id +
       mount path.
-    - [ ] Lazy blob fetch on first read with single-flight dedup.
-    - [ ] Hash verification on receipt; corrupt-blob errors propagate as
+    - [X] Lazy blob fetch on first read with single-flight dedup.
+    - [X] Hash verification on receipt; corrupt-blob errors propagate as
       EIO with a structured daemon log.
-    - [ ] =DELETE /agentfs/imports/<import-id>= removes the local mount and
+    - [X] =DELETE /agentfs/imports/<import-id>= removes the local mount and
       releases pinning.
-    - [ ] =POST /agentfs/branches/<bid>/prefetch= for warm-up.
+    - [X] =POST /agentfs/branches/<bid>/prefetch= for warm-up.
 
 *** Verification
     - test_name: e2e_agentfs_import_lazy_fetch
-      file: tests/ide-e2e/agentfs_import.rs
-      description: ScenarioHarness starts two daemons; daemon A imports a branch from daemon B; readdir succeeds without blob fetches, first read fetches and verifies the blob, subsequent reads are local, and evidence records fetch counts and hashes
-      status: pending
+      file: crates/ah-rest-server/tests/complete_editor_support_m30_agentfs_import.rs
+      description: Starts two real REST daemons and an HTTP counting proxy; daemon A imports a branch from daemon B; readdir/stat through the returned FUSE mount succeeds without blob fetches, first standard filesystem read fetches and verifies exactly the needed blob, subsequent reads are local, and evidence records fetch counts and hashes
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp PREK_HOME=$PWD/.tmp/prek-home scripts/run-test-suite.sh cargo nextest run -p ah-rest-server --test complete_editor_support_m30_agentfs_import --profile single=
     - test_name: e2e_agentfs_import_tamper_detection
-      file: tests/ide-e2e/agentfs_import.rs
-      description: A test middleware corrupts a blob in transit; the receiving daemon rejects it and surfaces an error
-      status: pending
+      file: crates/ah-rest-server/tests/complete_editor_support_m30_agentfs_import.rs
+      description: An HTTP proxy corrupts a blob in transit; the receiving daemon rejects it, a standard filesystem read returns EIO, and structured import evidence records the hash mismatch
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp PREK_HOME=$PWD/.tmp/prek-home scripts/run-test-suite.sh cargo nextest run -p ah-rest-server --test complete_editor_support_m30_agentfs_import --profile single=
     - test_name: e2e_agentfs_import_prefetch
-      file: tests/ide-e2e/agentfs_import.rs
+      file: crates/ah-rest-server/tests/complete_editor_support_m30_agentfs_import.rs
       description: After prefetch, the "likely-needed" set of files (non-gitignored, recent) is materialized; full-workspace read completes without further network I/O
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp PREK_HOME=$PWD/.tmp/prek-home scripts/run-test-suite.sh cargo nextest run -p ah-rest-server --test complete_editor_support_m30_agentfs_import --profile single=
 
 ** M31: Editor =agent-harbor://fs/...= URL handling (local-only)
    :PROPERTIES:

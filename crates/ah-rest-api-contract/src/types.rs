@@ -5042,6 +5042,100 @@ pub struct AgentFsBranchStatusResponse {
     pub source: String,
     pub materialization: AgentFsMaterializationStatus,
     pub fetch: AgentFsFetchStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<AgentFsImportEvidence>,
+}
+
+/// Request for `POST /api/v1/agentfs/imports`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAgentFsImportRequest {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// Response for `POST /api/v1/agentfs/imports`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAgentFsImportResponse {
+    pub import_id: String,
+    pub branch_id: String,
+    pub mount_path: String,
+}
+
+/// Response for `DELETE /api/v1/agentfs/imports/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAgentFsImportResponse {
+    pub import_id: String,
+    pub branch_id: String,
+    pub deleted: bool,
+}
+
+/// Request for `POST /api/v1/agentfs/branches/{id}/prefetch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsPrefetchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub globs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Response for `POST /api/v1/agentfs/branches/{id}/prefetch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsPrefetchResponse {
+    pub branch_id: String,
+    pub requested_blobs: usize,
+    pub fetched_blobs: usize,
+    pub bytes_fetched: u64,
+    pub already_local_blobs: usize,
+}
+
+/// Structured import evidence exposed through imported branch status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsImportEvidence {
+    pub import_id: String,
+    pub source_base_url: String,
+    pub source_branch_id: String,
+    pub manifest_hash: String,
+    pub source_blob_requests: u64,
+    pub local_blob_hits: u64,
+    pub verified_blobs: Vec<AgentFsVerifiedBlobEvidence>,
+    #[serde(default)]
+    pub errors: Vec<AgentFsImportErrorEvidence>,
+}
+
+/// Per-blob verification evidence for imported content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsVerifiedBlobEvidence {
+    pub hash: String,
+    pub size: u64,
+}
+
+/// Structured import error evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsImportErrorEvidence {
+    pub kind: String,
+    pub path: Option<String>,
+    pub expected_hash: Option<String>,
+    pub actual_hash: Option<String>,
+    pub message: String,
 }
 
 /// Response for `GET /api/v1/sessions/{id}/diff`.

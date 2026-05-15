@@ -9,6 +9,8 @@ use crate::{
 };
 use ah_rest_api_contract::{
     AgentFsBranchStatusResponse, AgentFsManifestQuery, AgentFsManifestResponse,
+    AgentFsPrefetchRequest, AgentFsPrefetchResponse, CreateAgentFsImportRequest,
+    CreateAgentFsImportResponse, DeleteAgentFsImportResponse,
 };
 use axum::{
     Json,
@@ -75,6 +77,43 @@ pub async fn branch_status(
     Path(id): Path<String>,
 ) -> ServerResult<Json<AgentFsBranchStatusResponse>> {
     Ok(Json(state.agentfs_snapshots.branch_status(&id)?))
+}
+
+pub async fn create_import(
+    State(state): State<AppState>,
+    Json(request): Json<CreateAgentFsImportRequest>,
+) -> ServerResult<Json<CreateAgentFsImportResponse>> {
+    let snapshots = state.agentfs_snapshots.clone();
+    let response =
+        tokio::task::spawn_blocking(move || snapshots.create_import(request))
+            .await
+            .map_err(|err| ServerError::Internal(format!("AgentFS import task failed: {err}")))??;
+    Ok(Json(response))
+}
+
+pub async fn delete_import(
+    State(state): State<AppState>,
+    Path(import_id): Path<String>,
+) -> ServerResult<Json<DeleteAgentFsImportResponse>> {
+    let snapshots = state.agentfs_snapshots.clone();
+    let response = tokio::task::spawn_blocking(move || snapshots.delete_import(&import_id))
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!("AgentFS import delete task failed: {err}"))
+        })??;
+    Ok(Json(response))
+}
+
+pub async fn prefetch_branch(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<AgentFsPrefetchRequest>,
+) -> ServerResult<Json<AgentFsPrefetchResponse>> {
+    let snapshots = state.agentfs_snapshots.clone();
+    let response = tokio::task::spawn_blocking(move || snapshots.prefetch_branch(&id, &request))
+        .await
+        .map_err(|err| ServerError::Internal(format!("AgentFS prefetch task failed: {err}")))??;
+    Ok(Json(response))
 }
 
 fn manifest_response(manifest: AgentFsManifestResponse) -> ServerResult<Response> {

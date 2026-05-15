@@ -324,6 +324,15 @@ impl Server {
                 "/agentfs/branches/:id/status",
                 get(handlers::agentfs::branch_status),
             )
+            .route("/agentfs/imports", post(handlers::agentfs::create_import))
+            .route(
+                "/agentfs/imports/:id",
+                delete(handlers::agentfs::delete_import),
+            )
+            .route(
+                "/agentfs/branches/:id/prefetch",
+                post(handlers::agentfs::prefetch_branch),
+            )
             // Editor window focus broker
             .route(
                 "/editor/windows",
