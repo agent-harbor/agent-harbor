@@ -175,12 +175,40 @@ fn try_preexisting_mount_at(relative_path: &str) -> Option<PathBuf> {
 ///
 /// Each test gets its own subdirectory (e.g., `test_42/`) to avoid interference
 /// when tests run in parallel or leave artifacts.
+///
+/// After `mkdir`, probe the subdir with `metadata()` until it stat's as a
+/// directory or the deadline expires.  Under heavy parallel FUSE load,
+/// `mkdir` can return success before the kernel dentry/inode cache exposes
+/// the new entry to *child processes* spawned via `.current_dir(subdir)`;
+/// without this probe, the helper's first syscall (open, getcwd, …) inside
+/// the subdir occasionally fails with ENOENT/EIO even though the mkdir
+/// succeeded.
 fn create_test_subdir(mount_point: &std::path::Path) -> Result<PathBuf, AgentFsError> {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let pid = std::process::id();
     let subdir = mount_point.join(format!("test_{}_{}", pid, id));
     std::fs::create_dir_all(&subdir).map_err(AgentFsError::Io)?;
-    Ok(subdir)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let probe = subdir.join(".agentfs_subdir_ready_probe");
+    loop {
+        // The probe writes and removes a sentinel file inside the subdir,
+        // forcing the FUSE host to fully populate the dentry/inode cache
+        // before we return. Just `metadata(&subdir)` isn't enough because
+        // mkdir can return success before the *create-inside-subdir* path
+        // resolves cleanly for a freshly-spawned child process.
+        let mkfile = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe);
+        if mkfile.is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return Ok(subdir);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AgentFsError::CommandFailed(format!(
+                "subdir {} created but not writable within 5s — FUSE dentry race",
+                subdir.display()
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Unified test setup that handles all transports, with pre-existing mount optimization for FUSE and FSKit InMemory.
