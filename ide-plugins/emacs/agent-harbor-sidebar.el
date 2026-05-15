@@ -193,6 +193,28 @@
   (or (agent-harbor-sidebar--get "agentfs_branch_id" session)
       (agent-harbor-sidebar--get "agentfsBranchId" session)))
 
+(defun agent-harbor-sidebar--branch-metadata-id (branch)
+  "Return daemon branch metadata id for BRANCH."
+  (agent-harbor-sidebar--get "id" branch))
+
+(defun agent-harbor-sidebar--workspace-branch-id-for-task (task-id)
+  "Return current workspace branch id when it belongs to TASK-ID."
+  (let ((state (agent-harbor-workspace-current-state)))
+    (when (equal (agent-harbor-sidebar--get "taskId" state) task-id)
+      (agent-harbor-sidebar--get "branchId" state))))
+
+(defun agent-harbor-sidebar--branch-ids-for-task (task-id)
+  "Return branch ids associated with TASK-ID."
+  (cl-remove-duplicates
+   (delq nil
+         (append
+          (mapcar #'agent-harbor-sidebar--branch-id
+                  (agent-harbor-sidebar--task-sessions-for task-id))
+          (mapcar #'agent-harbor-sidebar--branch-metadata-id
+                  (gethash task-id agent-harbor-sidebar--task-branches))
+          (list (agent-harbor-sidebar--workspace-branch-id-for-task task-id))))
+   :test #'equal))
+
 (defun agent-harbor-sidebar--branch-name (branch)
   "Return human-readable daemon BRANCH name."
   (agent-harbor-sidebar--get "name" branch))
@@ -238,7 +260,9 @@
                when branch return branch)
       (when-let* ((session-id (agent-harbor-sidebar--selected-session-id))
                   (session (gethash session-id agent-harbor-sidebar--full-sessions)))
-        (agent-harbor-sidebar--branch-id session))))
+        (agent-harbor-sidebar--branch-id session))
+      (when-let ((task-id (agent-harbor-sidebar--selected-task-id)))
+        (car (last (agent-harbor-sidebar--branch-ids-for-task task-id))))))
 
 (defun agent-harbor-sidebar--branch-id-for-task (task-id)
   "Return best branch id for TASK-ID from daemon session metadata."
@@ -246,11 +270,12 @@
                for branch = (agent-harbor-sidebar--branch-id session)
                when branch return branch)
       (when-let ((branches (gethash task-id agent-harbor-sidebar--task-branches)))
-        (agent-harbor-sidebar--get "id" (car (last branches))))
+        (agent-harbor-sidebar--branch-metadata-id (car (last branches))))
       (cl-loop for session-id in (agent-harbor-sidebar--session-ids-for-task task-id)
                for session = (gethash session-id agent-harbor-sidebar--full-sessions)
                for branch = (and session (agent-harbor-sidebar--branch-id session))
-               when branch return branch)))
+               when branch return branch)
+      (agent-harbor-sidebar--workspace-branch-id-for-task task-id)))
 
 (defun agent-harbor-sidebar--task-id-for-session (session-id)
   "Return the task id that owns SESSION-ID."
@@ -843,6 +868,14 @@
                (lambda (&rest _args) candidate)))
       (agent-harbor-sidebar-select-task))))
 
+(defun agent-harbor-sidebar-focus-task (task-id)
+  "Focus TASK-ID in the Agent Harbor sidebar and refresh its metadata."
+  (setq agent-harbor-sidebar--selected-task-id task-id
+        agent-harbor-sidebar--accordion-collapsed-p nil)
+  (agent-harbor-sidebar-refresh)
+  (agent-harbor-sidebar-render)
+  (agent-harbor-sidebar--selected-task-id))
+
 (defun agent-harbor-sidebar-tab ()
   "Toggle task accordion at its header, otherwise toggle a timeline card."
   (interactive)
@@ -877,10 +910,8 @@
                                                      (agent-harbor-sidebar--task-sessions-for
                                                       (agent-harbor-sidebar--task-id task)))))
                              (branchIds . ,(vconcat
-                                            (delq nil
-                                                  (mapcar #'agent-harbor-sidebar--branch-id
-                                                          (agent-harbor-sidebar--task-sessions-for
-                                                           (agent-harbor-sidebar--task-id task))))))))
+                                            (agent-harbor-sidebar--branch-ids-for-task
+                                             (agent-harbor-sidebar--task-id task))))))
                          agent-harbor-sidebar--tasks)))
       (activeTasks . ((filter . nil)
                       (count . ,(length agent-harbor-sidebar--tasks))

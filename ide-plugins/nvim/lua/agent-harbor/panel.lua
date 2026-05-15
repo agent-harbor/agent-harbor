@@ -66,6 +66,10 @@ local function branch_id(session)
   return get(session, "agentfsBranchId") or get(session, "agentfs_branch_id")
 end
 
+local function branch_metadata_id(branch)
+  return get(branch, "id")
+end
+
 local function branch_name(branch)
   return get(branch, "name")
 end
@@ -76,6 +80,10 @@ end
 
 local function branch_session_id(branch)
   return get(branch, "sessionId") or get(branch, "session_id")
+end
+
+local function branch_updated_at(branch)
+  return get(branch, "updatedAt") or get(branch, "updated_at") or ""
 end
 
 local function session_status(session)
@@ -173,7 +181,33 @@ local function selected_branch_id()
     end
   end
   local id = selected_session_id()
-  return id and branch_id(state.full_sessions[id]) or nil
+  local branch = id and branch_id(state.full_sessions[id]) or nil
+  if branch then
+    return branch
+  end
+
+  local wanted_sessions = {}
+  for _, session in ipairs(selected_sessions()) do
+    local sid = session_id(session)
+    if sid then
+      wanted_sessions[sid] = true
+    end
+  end
+  local branches = {}
+  for _, candidate in ipairs(state.branches or {}) do
+    if wanted_sessions[branch_session_id(candidate)] then
+      table.insert(branches, candidate)
+    end
+  end
+  table.sort(branches, function(left, right)
+    local left_updated = branch_updated_at(left)
+    local right_updated = branch_updated_at(right)
+    if left_updated ~= right_updated then
+      return right_updated < left_updated
+    end
+    return tostring(branch_metadata_id(right) or "") < tostring(branch_metadata_id(left) or "")
+  end)
+  return branches[1] and branch_metadata_id(branches[1]) or nil
 end
 
 local function feedback_id(feedback)
@@ -427,7 +461,7 @@ local function branch_id_for_task(id)
     end
     for _, candidate in ipairs(state.branches or {}) do
       if branch_session_id(candidate) == sid then
-        return get(candidate, "id")
+        return branch_metadata_id(candidate)
       end
     end
   end
@@ -436,7 +470,7 @@ end
 
 local function branch_from_cache(branch_ref)
   for _, branch in ipairs(state.branches or {}) do
-    if get(branch, "id") == branch_ref or branch_name(branch) == branch_ref then
+    if branch_metadata_id(branch) == branch_ref or branch_name(branch) == branch_ref then
       return branch
     end
   end
@@ -461,7 +495,7 @@ local function branch_for_id_or_name(branch_ref)
   if ok and type(branches) == "table" then
     state.branches = branches
     for _, branch in ipairs(branches) do
-      if get(branch, "id") == branch_ref or branch_name(branch) == branch_ref then
+      if branch_metadata_id(branch) == branch_ref or branch_name(branch) == branch_ref then
         return branch
       end
     end
@@ -1104,12 +1138,24 @@ function M.side_panel_state()
     local session_ids = {}
     local branch_ids = {}
     local seen_branches = {}
+    local seen_sessions = {}
     for _, session in ipairs(task_sessions_for(id)) do
-      table.insert(session_ids, session_id(session))
+      local sid = session_id(session)
+      table.insert(session_ids, sid)
+      if sid then
+        seen_sessions[sid] = true
+      end
       local branch = branch_id(session)
       if branch and not seen_branches[branch] then
         seen_branches[branch] = true
         table.insert(branch_ids, branch)
+      end
+    end
+    for _, branch in ipairs(state.branches or {}) do
+      local branch_ref = branch_metadata_id(branch)
+      if branch_ref and seen_sessions[branch_session_id(branch)] and not seen_branches[branch_ref] then
+        seen_branches[branch_ref] = true
+        table.insert(branch_ids, branch_ref)
       end
     end
     table.insert(tasks, {

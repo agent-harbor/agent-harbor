@@ -14,6 +14,7 @@ import {
 } from './daemon-discovery.js';
 import { AgentFsController } from './agentfs.js';
 import { AgentHarborScmController } from './scm.js';
+import { AgentHarborUriHandler } from './uri-handler.js';
 import { AgentHarborSidebarProvider } from './webview-host.js';
 import { EditorWindowBroker, type FocusOrOpenTaskBranchRequest } from './window-broker.js';
 
@@ -243,6 +244,15 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
       openPreview: uri => agentfs.openPreview(uri),
     },
   );
+  const uriHandler = new AgentHarborUriHandler(
+    output,
+    {
+      getDiagnostics: () => controller.getDiagnostics(),
+      refreshDaemonStatus: () => controller.refreshDaemonStatus(),
+    },
+    windowBroker,
+    sidebar,
+  );
 
   context.subscriptions.push(
     output,
@@ -252,6 +262,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     agentfs,
     scm,
     sidebar,
+    uriHandler,
     vscode.window.registerWebviewViewProvider(AgentHarborSidebarProvider.viewType, sidebar, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
@@ -278,6 +289,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
   windowBroker.start();
   agentfs.start();
   scm.start();
+  uriHandler.start();
 
   return {
     getDiagnostics: () => controller.getDiagnostics(),

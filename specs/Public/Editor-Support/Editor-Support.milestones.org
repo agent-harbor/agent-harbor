@@ -1150,7 +1150,7 @@
 
 ** M24: URI handlers — =agent-harbor://task/...= and =agent-harbor://fs/...=
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M5 M10 M14
    :END:
 
@@ -1166,10 +1166,10 @@
       file manager) focuses or opens that task in the user's default editor.
 
 *** Deliverables
-    - [ ] VS Code: =vscode://= handler that translates incoming
+    - [X] VS Code: =vscode://= handler that translates incoming
       =agent-harbor://...= URLs to extension commands.
-    - [ ] Emacs: org-link handler =ah:= plus =emacsclient -e= dispatch.
-    - [ ] Neovim: =vim.ui.open= registration + =ah open vim <url>= helper that
+    - [X] Emacs: org-link handler =ah:= plus =emacsclient -e= dispatch.
+    - [X] Neovim: =vim.ui.open= registration + =ah open vim <url>= helper that
       attaches to the most-recently-focused running Neovim via
       =$NVIM_LISTEN_ADDRESS=.
 
@@ -1177,15 +1177,15 @@
     - test_name: e2e_vscode_uri_handler_task
       file: ide-plugins/vscode/test/wdio/specs/uri/uri-handler.e2e.ts
       description: Open agent-harbor://task/<id> via the OS URL handler; VS Code focuses or opens the task window, selects the matching daemon task/session id, and roots at the task branch path
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=/home/zahary/blocksense/agent-harbor/3/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=/home/zahary/blocksense/agent-harbor/3/.tmp/codex-tmp TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/uri/uri-handler.e2e.ts= from =ide-plugins/vscode=; the real VS Code extension host registered the URI handler, accepted the =vscode://agent-harbor.agent-harbor-vscode-extension/open?url=...= entry point, translated =agent-harbor://task/<id>= through the same =handleUri= path, selected daemon task =ide-task-single-001= with the matching session id, and rooted the workspace at the local AgentFS branch path. The WDIO fake workbench returned true from =vscode.env.openExternal= but did not deliver external =vscode://= URLs back to the running extension host, so the spec delivers the same external URI to the registered handler method via a hidden command after asserting =openExternal= succeeds.
     - test_name: scenario_emacs_org_link
       file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
       description: Visit [[ah:task/<id>]] in an Org buffer; side window focuses that daemon task id and displays the matching selected session and branch metadata
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_single_task=; real daemon + batch Emacs opened an Org buffer containing =[[ah:task/<id>]]=, followed the =ah:= org-link handler, focused daemon task =ide-task-single-001= in the Agent Harbor side window, and displayed the matching selected session id and local branch metadata.
     - test_name: scenario_neovim_uri_open
       file: tests/ide-e2e/vim/tests/scenario_single_task.rs
       description: :AgentHarborGoto agent-harbor://task/<id> focuses that daemon task id and displays the matching selected session and branch metadata
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test scenario_single_task=; real daemon + headless Neovim ran =:AgentHarborGoto agent-harbor://task/<id>=, focused daemon task =ide-task-single-001=, displayed the matching selected session id and local branch metadata, and rooted the tab at the AgentFS branch path.
 
 ** M25: VS Code Model D — Multi-root worktree workspace (opt-in)
    :PROPERTIES:

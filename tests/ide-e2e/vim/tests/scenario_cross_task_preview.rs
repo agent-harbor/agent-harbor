@@ -624,7 +624,11 @@ fn extract_marked_json(stdout: &str) -> Result<Value> {
     let normalized = stdout.replace("\r\n", "\n").replace('\r', "\n");
     let start =
         normalized.find(JSON_BEGIN).context("missing AH_JSON_BEGIN marker")? + JSON_BEGIN.len();
-    let end = normalized[start..].find(JSON_END).context("missing AH_JSON_END marker")? + start;
+    let end = normalized[start..]
+        .find(JSON_END)
+        .or_else(|| normalized[start..].find("AH_JSON_END"))
+        .context("missing AH_JSON_END marker")?
+        + start;
     serde_json::from_str(&normalized[start..end]).context("parsing Neovim JSON payload")
 }
 

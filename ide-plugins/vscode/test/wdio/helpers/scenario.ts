@@ -156,6 +156,25 @@ export interface SessionsListResponse {
   items: unknown[];
 }
 
+export interface SnapshotMetadata {
+  id: string;
+  contentId: string;
+  workspacePath: string;
+  sessionId?: string;
+  branchId?: string;
+}
+
+export interface AgentFsBranchInfo {
+  id: string;
+  name?: string;
+  workspacePath: string;
+  sessionId?: string;
+  baseSnapshot: { id: string; contentId: string };
+  headSnapshot: { id: string; contentId: string };
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface SidebarSessionInfo {
   id: string;
   status: string;
@@ -564,6 +583,31 @@ export async function getTaskSessions(taskId: string): Promise<TaskSessionsRespo
 
 export async function listSessions(): Promise<SessionsListResponse> {
   return fetchJson<SessionsListResponse>('/api/v1/sessions?perPage=100');
+}
+
+export async function createSnapshot(request: {
+  workspacePath?: string;
+  sessionId?: string;
+  branchId?: string;
+  name?: string;
+}): Promise<SnapshotMetadata> {
+  return fetchJson<SnapshotMetadata>('/api/v1/snapshots', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+}
+
+export async function createAgentFsBranch(request: {
+  fromSnapshot: string;
+  name?: string;
+  sessionId?: string;
+}): Promise<AgentFsBranchInfo> {
+  return fetchJson<AgentFsBranchInfo>('/api/v1/branches', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(request),
+  });
 }
 
 export async function createFeedbackRequest(

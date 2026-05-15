@@ -33,6 +33,7 @@ type WebviewToHostMessage =
 
 type HostToWebviewMessage =
   | { type: 'agentHarbor.diagnostics'; diagnostics: AgentHarborExtensionDiagnostics }
+  | { type: 'agentHarbor.selectTask'; taskId: string }
   | { type: 'agentHarbor.api.response'; requestId: string; ok: true; value: unknown }
   | { type: 'agentHarbor.api.response'; requestId: string; ok: false; error: string }
   | { type: 'agentHarbor.sse.open'; subscriptionId: string }
@@ -156,6 +157,12 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
     for (const disposable of this.disposables.splice(0)) {
       disposable.dispose();
     }
+  }
+
+  async focusTask(taskId: string): Promise<void> {
+    await vscode.commands.executeCommand('workbench.view.extension.agentHarbor');
+    await vscode.commands.executeCommand(`${AgentHarborSidebarProvider.viewType}.focus`);
+    await this.post({ type: 'agentHarbor.selectTask', taskId });
   }
 
   private async renderHtml(webview: vscode.Webview): Promise<string> {

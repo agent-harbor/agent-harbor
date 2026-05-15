@@ -20,7 +20,9 @@
   ],
   "activationEvents": [
     "onStartupFinished",
+    "onUri",
     "onCommand:agentHarbor.daemon.showDiagnostics",
+    "onCommand:agentHarbor.uri.open",
     "onCommand:agentHarbor.sidebar.focus",
     "onView:agentHarbor.sidebar"
   ],
@@ -55,6 +57,11 @@
       {
         "command": "agentHarbor.sidebar.focus",
         "title": "Agent Harbor: Focus Sidebar",
+        "category": "Agent Harbor"
+      },
+      {
+        "command": "agentHarbor.uri.open",
+        "title": "Agent Harbor: Open URI",
         "category": "Agent Harbor"
       }
     ],

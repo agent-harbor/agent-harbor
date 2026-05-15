@@ -243,6 +243,7 @@ async fn main() -> Result<()> {
         }
         Commands::Health(args) => args.run(cli.fs_snapshots).await,
         Commands::Onboard(args) => args.run().await,
+        Commands::Open(args) => args.run().await,
         Commands::Credentials(args) => args.run(&config_result).await,
         Commands::BrowserProfiles(args) => args.run().await,
         Commands::Daemon(args) => args.run().await,

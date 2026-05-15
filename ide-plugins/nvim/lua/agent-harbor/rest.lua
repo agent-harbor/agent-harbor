@@ -332,6 +332,14 @@ function M.list_branches(base_url, opts)
   return response.branches or {}
 end
 
+function M.get_branch(base_url, branch_id, opts)
+  return M.get_json(M.api_base_url(base_url) .. "/branches/" .. path_escape(branch_id), opts)
+end
+
+function M.get_snapshot(base_url, snapshot_id, opts)
+  return M.get_json(M.api_base_url(base_url) .. "/snapshots/" .. path_escape(snapshot_id), opts)
+end
+
 function M.sandbox_diff(base_url, task_id, from_branch_id, to_branch_id, opts)
   return M.post_json(
     M.api_base_url(base_url)

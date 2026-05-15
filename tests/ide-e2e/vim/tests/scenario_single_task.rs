@@ -501,6 +501,121 @@ vim.cmd("quitall!")
     Ok(())
 }
 
+#[tokio::test]
+async fn scenario_neovim_uri_open() -> Result<()> {
+    configure_short_socket_dir()?;
+    let mut harness =
+        ScenarioHarness::start(scenario_path("single-task-impl-then-review.yaml")).await?;
+    harness.health_check().await?;
+
+    let posted = post_single_task(
+        &harness,
+        "neovim-m24-uri-open",
+        "ide-task-neovim-uri",
+        "Neovim URI task",
+    )
+    .await?;
+    let sessions = wait_for_task_sessions(&harness, &posted.task_id).await?;
+    let session_id = sessions[0]["id"]
+        .as_str()
+        .context("first daemon session should include id")?
+        .to_owned();
+    let branch = create_local_branch(&harness, &session_id, "neovim-m24-uri-open").await?;
+    let branch_id = branch["id"].as_str().context("created branch should include id")?.to_owned();
+    let branch_root = branch["workspacePath"]
+        .as_str()
+        .or_else(|| branch["workspace_path"].as_str())
+        .context("created branch should include workspace path")?
+        .to_owned();
+
+    let state = run_neovim_json(
+        &harness,
+        &format!(
+            r#"
+local ah = require("agent-harbor")
+ah.setup({{
+  daemon = {{
+    poll_interval_ms = 100,
+    probe_timeout_ms = 1000,
+    auto_start = false,
+  }},
+  panel = {{
+    refresh_interval_ms = 100,
+    history_limit = 200,
+    mode = "split",
+  }},
+}})
+
+vim.cmd("AgentHarborGoto " .. {uri_json})
+local task_id = {task_id_json}
+local session_id = {session_id_json}
+local branch_id = {branch_id_json}
+local branch_root = {branch_root_json}
+local panel = require("agent-harbor.panel")
+local test = require("agent-harbor.test")
+local state = nil
+local reached = vim.wait({panel_convergence_timeout_ms}, function()
+  panel.refresh()
+  state = test.side_panel_state()
+  return state.daemon.state == "connected"
+    and state.selectedTaskId == task_id
+    and state.selectedSessionId == session_id
+    and state.selectedBranchId == branch_id
+    and vim.fn.getcwd(-1, 0):gsub("/$", "") == branch_root:gsub("/$", "")
+end, 150)
+if not reached then
+  error("timed out waiting for URI open state: " .. vim.json.encode(state or {{}}))
+end
+state = test.side_panel_state()
+state.tabCwd = vim.fn.getcwd(-1, 0)
+state.uri = require("agent-harbor.uri").last_result
+print("AH_JSON_BEGIN")
+print(vim.json.encode(state))
+print("AH_JSON_END")
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+vim.cmd("quitall!")
+"#,
+            uri_json = serde_json::to_string(&format!("agent-harbor://task/{}", posted.task_id))?,
+            task_id_json = serde_json::to_string(&posted.task_id)?,
+            session_id_json = serde_json::to_string(&session_id)?,
+            branch_id_json = serde_json::to_string(&branch_id)?,
+            branch_root_json = serde_json::to_string(&branch_root)?,
+            panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
+        ),
+        "neovim-uri-open.lua",
+    )
+    .await?;
+
+    assert_eq!(
+        state["selectedTaskId"].as_str(),
+        Some(posted.task_id.as_str()),
+        ":AgentHarborGoto should focus the daemon task id: {state}"
+    );
+    assert_eq!(
+        state["selectedSessionId"].as_str(),
+        Some(session_id.as_str()),
+        ":AgentHarborGoto should display selected session metadata: {state}"
+    );
+    assert_eq!(
+        state["selectedBranchId"].as_str(),
+        Some(branch_id.as_str()),
+        ":AgentHarborGoto should display selected branch metadata: state={state}, branch={branch}"
+    );
+    assert_eq!(
+        state["uri"]["branchId"].as_str(),
+        Some(branch_id.as_str()),
+        "URI parser/open result should record branch id: {state}"
+    );
+    assert!(
+        Path::new(&branch_root).is_dir(),
+        "branch root should be a local directory: {branch_root}"
+    );
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct PostedTask {
     task_id: String,
@@ -692,6 +807,65 @@ async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<Value
         .await
         .context("parsing task sessions")?;
     Ok(value["sessions"].clone())
+}
+
+async fn wait_for_task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<Vec<Value>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let sessions = task_sessions(harness, task_id).await?;
+        let array = sessions.as_array().context("task sessions should be an array")?.clone();
+        if !array.is_empty() {
+            return Ok(array);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for task sessions for {task_id}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn create_local_branch(
+    harness: &ScenarioHarness,
+    session_id: &str,
+    name: &str,
+) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("building HTTP client")?;
+    let snapshot: Value = client
+        .post(format!("{}/api/v1/snapshots", harness.daemon_base_url()))
+        .json(&json!({
+            "sessionId": session_id,
+            "branchId": name,
+            "name": format!("{name}-snapshot")
+        }))
+        .send()
+        .await
+        .context("creating URI handler snapshot")?
+        .error_for_status()
+        .context("snapshot creation status")?
+        .json()
+        .await
+        .context("parsing snapshot response")?;
+    let snapshot_id = snapshot["id"].as_str().context("snapshot id")?;
+    let branch: Value = client
+        .post(format!("{}/api/v1/branches", harness.daemon_base_url()))
+        .json(&json!({
+            "fromSnapshot": snapshot_id,
+            "sessionId": session_id,
+            "name": name
+        }))
+        .send()
+        .await
+        .context("creating URI handler branch")?
+        .error_for_status()
+        .context("branch creation status")?
+        .json()
+        .await
+        .context("parsing branch response")?;
+    Ok(branch)
 }
 
 fn string_set_from_array(value: &Value, description: &str) -> Result<HashSet<String>> {

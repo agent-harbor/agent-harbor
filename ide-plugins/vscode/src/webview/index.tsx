@@ -895,6 +895,12 @@ function App() {
 
   onMount(() => {
     const removeDiagnostics = bridge.onDiagnostics(setDiagnostics);
+    const removeSelectTask = bridge.onSelectTask(taskId => {
+      setSelectedTaskId(taskId);
+      setActiveTasksExpanded(true);
+      setMode('timeline');
+      persistState({ selectedTaskId: taskId, mode: 'timeline' });
+    });
     bridge.ready();
     void refreshSessions();
     refreshTimer = setInterval(() => void refreshSessions(), 500);
@@ -904,6 +910,7 @@ function App() {
       }
     });
     onCleanup(removeDiagnostics);
+    onCleanup(removeSelectTask);
   });
 
   onCleanup(() => {

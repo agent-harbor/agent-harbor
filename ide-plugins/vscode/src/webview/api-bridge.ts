@@ -37,6 +37,7 @@ type WebviewToHostMessage =
 
 type HostToWebviewMessage =
   | { type: 'agentHarbor.diagnostics'; diagnostics: unknown }
+  | { type: 'agentHarbor.selectTask'; taskId: string }
   | { type: 'agentHarbor.api.response'; requestId: string; ok: true; value: unknown }
   | { type: 'agentHarbor.api.response'; requestId: string; ok: false; error: string }
   | { type: 'agentHarbor.sse.open'; subscriptionId: string }
@@ -180,6 +181,7 @@ export interface AgentHarborWebviewBridge {
   getState(): SidebarPersistedState;
   setState(next: SidebarPersistedState): void;
   onDiagnostics(callback: (diagnostics: unknown) => void): () => void;
+  onSelectTask(callback: (taskId: string) => void): () => void;
   ready(): void;
 }
 
@@ -188,6 +190,7 @@ export function createAgentHarborWebviewBridge(): AgentHarborWebviewBridge {
   const pendingRequests = new Map<string, PendingRequest>();
   const eventSources = new Map<string, BridgeEventSource>();
   const diagnosticsListeners = new Set<(diagnostics: unknown) => void>();
+  const selectTaskListeners = new Set<(taskId: string) => void>();
 
   const postMessage = (message: WebviewToHostMessage) => vscode.postMessage(message);
 
@@ -201,6 +204,11 @@ export function createAgentHarborWebviewBridge(): AgentHarborWebviewBridge {
       case 'agentHarbor.diagnostics':
         for (const listener of diagnosticsListeners) {
           listener(message.diagnostics);
+        }
+        break;
+      case 'agentHarbor.selectTask':
+        for (const listener of selectTaskListeners) {
+          listener(message.taskId);
         }
         break;
       case 'agentHarbor.api.response': {
@@ -290,6 +298,10 @@ export function createAgentHarborWebviewBridge(): AgentHarborWebviewBridge {
     onDiagnostics: callback => {
       diagnosticsListeners.add(callback);
       return () => diagnosticsListeners.delete(callback);
+    },
+    onSelectTask: callback => {
+      selectTaskListeners.add(callback);
+      return () => selectTaskListeners.delete(callback);
     },
     ready: () => postMessage({ type: 'agentHarbor.ready' }),
   };

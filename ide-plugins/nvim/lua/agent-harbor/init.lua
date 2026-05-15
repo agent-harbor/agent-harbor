@@ -9,6 +9,7 @@ local reply = require("agent-harbor.reply")
 local task_entry = require("agent-harbor.task-entry")
 local mux = require("agent-harbor.mux")
 local scm = require("agent-harbor.scm")
+local uri = require("agent-harbor.uri")
 
 local M = {}
 
@@ -50,6 +51,12 @@ local function define_commands()
     nargs = "?",
   })
 
+  vim.api.nvim_create_user_command("AgentHarborGoto", function(opts)
+    uri.open(opts.args)
+  end, {
+    nargs = 1,
+  })
+
   vim.api.nvim_create_user_command("AgentHarborChanges", function()
     scm.open()
   end, {})
@@ -81,6 +88,7 @@ function M.setup(opts)
   highlights.setup()
   define_commands()
   scm.setup()
+  uri.register_ui_open()
   daemon.start_monitor()
   return M
 end
@@ -97,6 +105,7 @@ M.panel = panel
 M.reply = reply
 M.task_entry = task_entry
 M.scm = scm
+M.uri = uri
 M.workspace = require("agent-harbor.workspace")
 
 return M

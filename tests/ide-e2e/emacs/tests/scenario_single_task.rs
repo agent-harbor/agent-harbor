@@ -336,6 +336,83 @@ async fn scenario_emacs_new_task_flow() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn scenario_emacs_org_link() -> Result<()> {
+    configure_short_socket_dir()?;
+    let mut harness =
+        ScenarioHarness::start(scenario_path("single-task-impl-then-review.yaml")).await?;
+    harness.health_check().await?;
+
+    let posted = post_single_task(
+        &harness,
+        "emacs-m24-org-link",
+        "ide-task-emacs-uri",
+        "Emacs URI task",
+    )
+    .await?;
+    let sessions = wait_for_task_sessions(&harness, &posted.task_id).await?;
+    let session_id = sessions[0]["id"]
+        .as_str()
+        .context("first daemon session should include id")?
+        .to_owned();
+    let branch = create_local_branch(&harness, &session_id, "emacs-m24-org-link").await?;
+    let branch_id = branch["id"].as_str().context("created branch should include id")?.to_owned();
+    let branch_root = branch["workspacePath"]
+        .as_str()
+        .or_else(|| branch["workspace_path"].as_str())
+        .context("created branch should include workspace path")?
+        .to_owned();
+
+    let state = run_emacs_json(
+        &harness,
+        &format!(
+            r#"
+(progn
+  (require 'org)
+  (require 'agent-harbor-e2e)
+  (with-current-buffer (get-buffer-create "*ah-org-link-test*")
+    (erase-buffer)
+    (org-mode)
+    (insert "[[ah:task/{task_id}]]")
+    (goto-char (point-min))
+    (org-open-at-point))
+  (agent-harbor-e2e-print-json
+   (agent-harbor-e2e-wait-task-text {task_id_json} "implementation-review pipeline" 15.0)))
+"#,
+            task_id = posted.task_id,
+            task_id_json = serde_json::to_string(&posted.task_id)?,
+        ),
+    )
+    .await?;
+
+    assert_eq!(
+        state["selectedTaskId"].as_str(),
+        Some(posted.task_id.as_str()),
+        "Org ah: link should focus the daemon task id: {state}"
+    );
+    assert_eq!(
+        state["selectedSessionId"].as_str(),
+        Some(session_id.as_str()),
+        "Org ah: link should display matching selected session metadata: {state}"
+    );
+    assert_eq!(
+        state["selectedBranchId"].as_str(),
+        Some(branch_id.as_str()),
+        "Org ah: link should display matching branch metadata: state={state}, branch={branch}"
+    );
+    assert!(
+        state["focusedTask"]["branchId"].as_str() == Some(branch_id.as_str()),
+        "focused task metadata should include the branch id: {state}"
+    );
+    assert!(
+        Path::new(&branch_root).is_dir(),
+        "branch root should be a local directory: {branch_root}"
+    );
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct PostedTask {
     task_id: String,
@@ -527,6 +604,65 @@ async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<Value
         .await
         .context("parsing task sessions")?;
     Ok(value["sessions"].clone())
+}
+
+async fn wait_for_task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<Vec<Value>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let sessions = task_sessions(harness, task_id).await?;
+        let array = sessions.as_array().context("task sessions should be an array")?.clone();
+        if !array.is_empty() {
+            return Ok(array);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for task sessions for {task_id}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn create_local_branch(
+    harness: &ScenarioHarness,
+    session_id: &str,
+    name: &str,
+) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("building HTTP client")?;
+    let snapshot: Value = client
+        .post(format!("{}/api/v1/snapshots", harness.daemon_base_url()))
+        .json(&json!({
+            "sessionId": session_id,
+            "branchId": name,
+            "name": format!("{name}-snapshot")
+        }))
+        .send()
+        .await
+        .context("creating URI handler snapshot")?
+        .error_for_status()
+        .context("snapshot creation status")?
+        .json()
+        .await
+        .context("parsing snapshot response")?;
+    let snapshot_id = snapshot["id"].as_str().context("snapshot id")?;
+    let branch: Value = client
+        .post(format!("{}/api/v1/branches", harness.daemon_base_url()))
+        .json(&json!({
+            "fromSnapshot": snapshot_id,
+            "sessionId": session_id,
+            "name": name
+        }))
+        .send()
+        .await
+        .context("creating URI handler branch")?
+        .error_for_status()
+        .context("branch creation status")?
+        .json()
+        .await
+        .context("parsing branch response")?;
+    Ok(branch)
 }
 
 fn collect_decoded_text(value: &Value, out: &mut Vec<String>) {

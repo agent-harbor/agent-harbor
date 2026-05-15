@@ -254,6 +254,20 @@
          branches)
       branches)))
 
+(defun agent-harbor-rest-get-branch-raw (branch-id &optional base-url)
+  "Return raw daemon AgentFS branch metadata for BRANCH-ID from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/branches/" (url-hexify-string branch-id))))
+    (agent-harbor-rest-get-json url)))
+
+(defun agent-harbor-rest-get-snapshot-raw (snapshot-id &optional base-url)
+  "Return raw daemon AgentFS snapshot metadata for SNAPSHOT-ID from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/snapshots/" (url-hexify-string snapshot-id))))
+    (agent-harbor-rest-get-json url)))
+
 (defun agent-harbor-rest-session-history (session-id &optional base-url)
   "Return raw event history response for SESSION-ID from BASE-URL."
   (let ((url (concat (agent-harbor-rest-api-base-url

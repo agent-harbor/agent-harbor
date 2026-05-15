@@ -35,6 +35,7 @@ pub mod lint;
 pub mod manager;
 pub mod milestone;
 pub mod onboard;
+pub mod open;
 pub(crate) mod parallel_query;
 pub mod plan;
 pub(crate) mod provider_discovery;
@@ -184,6 +185,8 @@ pub enum Commands {
     Health(health::HealthArgs),
     /// Launch the interactive onboarding wizard
     Onboard(onboard::OnboardArgs),
+    /// Open Agent Harbor URLs in editor integrations
+    Open(open::OpenArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
     /// Browser profile management commands
@@ -433,6 +436,7 @@ impl Cli {
             Commands::Code(_) => {}
             Commands::Review(_) => {}
             Commands::Implement(_) => {}
+            Commands::Open(_) => {}
         }
     }
 
