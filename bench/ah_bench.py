@@ -772,22 +772,24 @@ def run_ah_sandbox(
                          if "error" in l.lower() or "fail" in l.lower() or "not available" in l.lower()]
             for line in err_lines[-3:]:
                 print(f"\n    {ansi.sub('', line).strip()}", file=sys.stderr)
-            # Also save the full captured stderr/stdout to disk so root causes
-            # that don't match the err_lines filter (panics, build errors,
-            # missing binaries, sandbox-internal traces) aren't silently lost.
+            # Also persist the full captured stderr+stdout so root causes
+            # that don't match the err_lines filter above (panics, build
+            # errors, missing binaries, sandbox-internal traces) aren't
+            # silently lost.
             try:
-                log_dir = REPO_ROOT / "bench" / "failed-runs"
-                log_dir.mkdir(parents=True, exist_ok=True)
-                stamp = time.strftime("%Y%m%d-%H%M%S")
-                base = log_dir / f"{project.name}-{config.name}-{stamp}"
-                base.with_suffix(".stderr.log").write_text(stderr_text)
-                base.with_suffix(".stdout.log").write_text(stdout_text)
+                _logdir = REPO_ROOT / "bench" / "failed-runs"
+                _logdir.mkdir(parents=True, exist_ok=True)
+                _stamp = time.strftime("%Y%m%d-%H%M%S")
+                _base = _logdir / f"{project.name}-{config.name}-{_stamp}"
+                _base.with_suffix(".stderr.log").write_text(stderr_text)
+                _base.with_suffix(".stdout.log").write_text(stdout_text)
                 print(
-                    f"    [Full stderr/stdout captured at {base}.{{stderr,stdout}}.log]",
+                    f"    [Full stderr/stdout saved to "
+                    f"{_base}.{{stderr,stdout}}.log]",
                     file=sys.stderr,
                 )
-            except Exception as e:
-                print(f"    (could not save failed-run logs: {e})", file=sys.stderr)
+            except Exception as _e:
+                print(f"    (could not save failed-run logs: {_e})", file=sys.stderr)
 
         # Workspace integrity check for non-in-place modes.
         workspace_dirty = None
