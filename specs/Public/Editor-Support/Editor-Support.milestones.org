@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M7 VS Code reply input and feedback-request flow after the verified M6 task-entry flow. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
+  :next_steps: Begin M8 window-per-task workflow proof. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
   :last_updated: 2026-05-15
-  :current_milestone: M7
-  :executive_summary: M0-M6 are implemented through the VS Code extension scaffold, daemon PID-file discovery, auto-start, status-bar smoke coverage, read-only sidebar webview, and inline task-entry flow with real-editor/real-daemon WDIO evidence; richer editor UI milestones still require their own E2E proof and live-retarget remains probe-gated.
+  :current_milestone: M8
+  :executive_summary: M0-M7 are implemented through the VS Code extension scaffold, daemon PID-file discovery, auto-start, status-bar smoke coverage, read-only sidebar webview, inline task-entry flow, and sidebar reply/feedback flow with real-editor/real-daemon WDIO evidence. M7 now proves immediate and delayed feedback completion is gated by the editor-submitted REST response; richer editor UI milestones still require their own E2E proof and live-retarget remains probe-gated.
   :END:
 
 * Introduction
@@ -488,7 +488,7 @@
 
 ** M7: VS Code reply input + feedback-request flow
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5
    :END:
 
@@ -504,25 +504,25 @@
       advances.
 
 *** Deliverables
-    - [ ] =ReplyInput= component with single-line + multi-line modes.
-    - [ ] Feedback-request rendering: pulsing border on the task row, banner
+    - [X] =ReplyInput= component with single-line + multi-line modes.
+    - [X] Feedback-request rendering: pulsing border on the task row, banner
       above the reply input with the question text, =Approve= / =Reject= quick
       buttons for confirmation-type requests.
-    - [ ] =POST /api/v1/tasks/<id>/feedback/<fid>/respond= on submit.
+    - [X] =POST /api/v1/tasks/<id>/feedback/<fid>/respond= on submit.
 
 *** Verification
     - test_name: e2e_vscode_feedback_immediate_response
       file: ide-plugins/vscode/test/wdio/specs/scenarios/feedback-request-immediate-response.e2e.ts
-      description: Drives the scenario; sidebar surfaces feedback request, test submits through REST, SSE/history records feedback_responded, supervisor receives the response in context, and task advances to completion
-      status: pending
+      description: Drives feedback-request-immediate-response.yaml; sidebar surfaces the REST feedback request, quick approve responds through the real webview path, the supervisor runCmd gate observes the answered REST item before scenario completion, SSE/history records feedback_responded, and the task advances to completed only after the gate sees the answer.
+      status: passed 2026-05-15
     - test_name: e2e_vscode_feedback_delayed_response
       file: ide-plugins/vscode/test/wdio/specs/scenarios/feedback-request-delayed-response.e2e.ts
-      description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist for 5 s, no supervisor completion occurs before the REST response, and completion occurs after SSE/history records feedback_responded
-      status: pending
+      description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist for more than 5 s before the sidebar reply, focusedStatus remains non-completed while feedback is pending, the supervisor runCmd gate observes the answered REST item after sidebar submission, SSE/history records feedback_responded, and the task completes after the response.
+      status: passed 2026-05-15
     - test_name: vitest_reply_input_vm
       file: webui/shared/src/viewmodel/reply-input-vm.test.ts
       description: VM correctly maps task state to reply enabled/disabled/feedback-required
-      status: pending
+      status: passed 2026-05-15
 
 ** M8: VS Code Model A — Window-per-task workflow + cross-window focus broker
    :PROPERTIES:

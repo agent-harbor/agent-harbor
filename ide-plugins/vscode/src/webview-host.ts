@@ -59,6 +59,7 @@ const ALLOWED_REST_METHODS = new Set([
   'getTaskDiff',
   'diffSession',
   'listFeedback',
+  'respondToFeedback',
   'getTaskMilestones',
 ]);
 

@@ -26,6 +26,14 @@ export interface SidebarSnapshot {
   timelineEventCount: number;
   sseEventCount: number;
   scrollTop: number;
+  pendingFeedbackTaskIds: string[];
+  feedbackQuestion: string;
+  feedbackId: string;
+  replyState: string;
+  replyValue: string;
+  replyRows: number;
+  canSubmitReply: boolean;
+  quickActionIds: string[];
 }
 
 export interface NewTaskFormSnapshot {
@@ -152,6 +160,28 @@ export class AgentHarborSidebar {
     );
   }
 
+  async waitForFeedback(
+    feedbackId: string,
+    questionIncludes: string,
+    timeoutMs = 15_000,
+  ): Promise<void> {
+    await browser.waitUntil(
+      async () => {
+        const state = await this.state();
+        return (
+          state.feedbackId === feedbackId &&
+          state.feedbackQuestion.includes(questionIncludes) &&
+          state.replyState === 'ready'
+        );
+      },
+      {
+        timeout: timeoutMs,
+        interval: 200,
+        timeoutMsg: `feedback request ${feedbackId} did not render in the reply input`,
+      },
+    );
+  }
+
   async clickTask(taskId: string): Promise<void> {
     await this.inWebview(async () => {
       const rows = await $$('[data-testid="active-task-row"]');
@@ -197,6 +227,31 @@ export class AgentHarborSidebar {
   async submitNewTask(): Promise<void> {
     await this.inWebview(async () => {
       await $('[data-testid="new-task-submit"]').click();
+    });
+  }
+
+  async submitReply(text: string): Promise<void> {
+    await this.inWebview(async () => {
+      const input = await $('[data-testid="reply-input"]');
+      await input.setValue(text);
+      await $('[data-testid="reply-submit"]').click();
+    });
+  }
+
+  async enableMultiLineReply(): Promise<void> {
+    await this.inWebview(async () => {
+      const toggle = await $('[data-testid="reply-mode-toggle"]');
+      if ((await toggle.getAttribute('aria-pressed')) !== 'true') {
+        await toggle.click();
+      }
+    });
+  }
+
+  async submitQuickApprove(comment: string): Promise<void> {
+    await this.inWebview(async () => {
+      const input = await $('[data-testid="reply-input"]');
+      await input.setValue(comment);
+      await $('[data-testid="reply-quick-approve"]').click();
     });
   }
 
@@ -247,9 +302,15 @@ export class AgentHarborSidebar {
         const files = Array.from(document.querySelectorAll('[data-testid="modified-file-row"]'));
         const timeline = document.querySelector('[data-testid="activity-timeline"]');
         const root = document.querySelector('[data-testid="agent-harbor-webview-root"]');
+        const replyInput = document.querySelector('[data-testid="reply-input"]');
+        const replySubmit = document.querySelector('[data-testid="reply-submit"]');
+        const quickActions = Array.from(document.querySelectorAll('[data-testid^="reply-quick-"]'));
         return {
           mode: root?.getAttribute('data-sidebar-mode') ?? '',
           taskIds: rows.map(row => row.getAttribute('data-task-id') ?? ''),
+          pendingFeedbackTaskIds: rows
+            .filter(row => row.getAttribute('data-feedback-state') === 'pending')
+            .map(row => row.getAttribute('data-task-id') ?? ''),
           selectedTaskId: attr('[data-testid="focused-task-header"]', 'data-task-id'),
           selectedSessionId: text('[data-testid="selected-session-id"]'),
           focusedTitle: text('[data-testid="focused-task-title"]'),
@@ -264,6 +325,18 @@ export class AgentHarborSidebar {
           timelineEventCount: Number(text('[data-testid="timeline-event-count"]')) || 0,
           sseEventCount: Number(text('[data-testid="sse-event-count"]')) || 0,
           scrollTop: timeline instanceof HTMLElement ? timeline.scrollTop : 0,
+          feedbackQuestion: text('[data-testid="feedback-question"]'),
+          feedbackId: text('[data-testid="feedback-id"]'),
+          replyState: attr('[data-testid="reply-input-panel"]', 'data-reply-state'),
+          replyValue:
+            replyInput instanceof HTMLInputElement || replyInput instanceof HTMLTextAreaElement
+              ? replyInput.value
+              : '',
+          replyRows: replyInput instanceof HTMLTextAreaElement ? replyInput.rows : 0,
+          canSubmitReply: replySubmit instanceof HTMLButtonElement ? !replySubmit.disabled : false,
+          quickActionIds: quickActions
+            .map(action => action.getAttribute('data-testid') ?? '')
+            .filter(Boolean),
         };
       }),
     );

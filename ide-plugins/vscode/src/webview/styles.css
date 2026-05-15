@@ -258,6 +258,21 @@ button {
   color: var(--vscode-list-activeSelectionForeground);
 }
 
+.ah-task-row.has-feedback {
+  border-color: var(--vscode-inputValidation-warningBorder, var(--vscode-focusBorder));
+  animation: ah-feedback-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes ah-feedback-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--vscode-focusBorder) 36%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 3px transparent;
+  }
+}
+
 .ah-task-title,
 .ah-file-row span:first-child {
   overflow: hidden;
@@ -361,4 +376,105 @@ button {
 
 .ah-empty {
   padding: 10px;
+}
+
+.ah-reply {
+  position: sticky;
+  bottom: 0;
+  display: grid;
+  flex: 0 0 auto;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
+  border-radius: 6px;
+  background: var(--vscode-sideBar-background);
+}
+
+.ah-feedback-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px;
+  border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-focusBorder));
+  border-radius: 5px;
+  background: var(--vscode-inputValidation-warningBackground, var(--vscode-editor-background));
+}
+
+.ah-feedback-banner p,
+.ah-feedback-banner strong,
+.ah-reply-error {
+  margin: 0;
+}
+
+.ah-feedback-banner p,
+.ah-feedback-banner span {
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+}
+
+.ah-feedback-banner strong {
+  display: block;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.ah-reply-actions,
+.ah-reply-row {
+  display: flex;
+  gap: 6px;
+}
+
+.ah-reply-actions {
+  flex-wrap: wrap;
+}
+
+.ah-reply-actions button,
+.ah-reply-row button {
+  padding: 5px 8px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+}
+
+.ah-reply-actions button:first-child,
+.ah-reply-row button {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+.ah-reply-row textarea {
+  min-width: 0;
+  flex: 1 1 auto;
+  max-height: 110px;
+  padding: 6px;
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  border-radius: 4px;
+  resize: vertical;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+
+.ah-reply-row button {
+  flex: 0 0 auto;
+}
+
+.ah-reply button:disabled,
+.ah-reply textarea:disabled {
+  cursor: not-allowed;
+  opacity: 0.62;
+}
+
+.ah-reply-error {
+  padding: 4px 6px;
+  border: 1px solid var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
+  border-radius: 4px;
+  color: var(--vscode-errorForeground);
+  background: var(--vscode-inputValidation-errorBackground, transparent);
+  font-size: 11px;
 }

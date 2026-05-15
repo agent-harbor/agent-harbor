@@ -11,6 +11,8 @@ import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { TextDecoder } from 'node:util';
 
+import { browser } from '@wdio/globals';
+
 const extensionRoot = path.resolve(__dirname, '..', '..', '..');
 const repoRoot = path.resolve(extensionRoot, '..', '..');
 const scenarioPath = path.join(
@@ -20,6 +22,7 @@ const scenarioPath = path.join(
   'scenarios',
   'single-task-impl-then-review.yaml',
 );
+const scenarioDirectory = path.dirname(scenarioPath);
 const portAnnouncementPrefix = '[llm-api-proxy] Server listening on port ';
 const daemonByteStringKeys = new Set([
   'description',
@@ -49,6 +52,45 @@ export const singleTaskScenario = {
   expectedSnippets: ['src/lib.rs', 'Review approved', 'Supervisor marked ide-task-single-001'],
 };
 
+export interface ScenarioDefinition {
+  scenarioFile: string;
+  taskAssertionId: string;
+  title: string;
+  prompt: string;
+}
+
+export const feedbackImmediateScenario: ScenarioDefinition & {
+  feedbackId: string;
+  responseText: string;
+  expectedFile: string;
+} = {
+  scenarioFile: 'feedback-request-immediate-response.yaml',
+  taskAssertionId: 'ide-task-feedback-immediate',
+  title: 'Immediate feedback approval',
+  prompt: 'Editor M2 manager kickoff: immediate feedback request',
+  feedbackId: 'feedback-immediate-001',
+  responseText: 'Approved from editor reply overlay',
+  expectedFile: '.ah/feedback/immediate-response.txt',
+};
+
+export const feedbackDelayedScenario: ScenarioDefinition & {
+  feedbackId: string;
+  responseText: string;
+  expectedFile: string;
+} = {
+  scenarioFile: 'feedback-request-delayed-response.yaml',
+  taskAssertionId: 'ide-task-feedback-delayed',
+  title: 'Delayed feedback approval',
+  prompt: 'Editor M2 manager kickoff: delayed feedback request',
+  feedbackId: 'feedback-delayed-001',
+  responseText: 'Approved after checking the diff',
+  expectedFile: '.ah/feedback/delayed-response.txt',
+};
+
+export function scenarioFilePath(scenarioFile: string): string {
+  return path.join(scenarioDirectory, scenarioFile);
+}
+
 export interface CreateTaskResponse {
   task_id: string;
   session_ids: string[];
@@ -77,6 +119,38 @@ export interface SessionHistoryResponse {
   total_count: number;
 }
 
+export interface FeedbackResponseItem {
+  id: string;
+  taskId: string;
+  sessionId?: string;
+  type: string;
+  question: string;
+  status: string;
+  response?: unknown;
+  comment?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FeedbackListResponse {
+  taskId: string;
+  items: FeedbackResponseItem[];
+  total: number;
+}
+
+export interface FeedbackGateConfig {
+  taskId: string;
+  feedbackId: string;
+  expectedText: string;
+  timeoutMs?: number;
+}
+
+export interface CreateFeedbackRequest {
+  type?: string;
+  question: string;
+  sessionId?: string;
+}
+
 export interface SessionsListResponse {
   items: unknown[];
 }
@@ -93,6 +167,7 @@ export interface PostedScenarioTask {
   response: CreateTaskResponse;
   workspacePath: string;
   llmMock: LlmMockServer;
+  scenarioPath: string;
 }
 
 export interface MockAgentLaunchSettings {
@@ -105,6 +180,11 @@ export interface MockAgentLaunchSettings {
   llmProviderApiKey: string;
 }
 
+export interface GitWorkspace {
+  root: string;
+  branch: string;
+}
+
 export class LlmMockServer {
   private constructor(
     private readonly child: LlmMockChild,
@@ -112,7 +192,10 @@ export class LlmMockServer {
     readonly requestLogPath: string,
   ) {}
 
-  static async start(evidenceName: string): Promise<LlmMockServer> {
+  static async start(
+    evidenceName: string,
+    selectedScenarioPath = scenarioPath,
+  ): Promise<LlmMockServer> {
     const binary = resolveWorkspaceBinary('llm-api-proxy', 'llm-api-proxy', 'LLM_API_PROXY_BIN');
     const evidenceDir = evidenceDirectory(evidenceName);
     await fs.mkdir(evidenceDir, { recursive: true });
@@ -127,7 +210,7 @@ export class LlmMockServer {
         '--port',
         '0',
         '--scenario-file',
-        scenarioPath,
+        selectedScenarioPath,
         '--agent-type',
         'mock-agent',
         '--backend-style',
@@ -177,14 +260,25 @@ export async function postSingleTaskScenario(
   evidenceName: string,
   overrides: { taskAssertionId?: string; title?: string } = {},
 ): Promise<PostedScenarioTask> {
-  await fs.access(scenarioPath);
-  const llmMock = await LlmMockServer.start(evidenceName);
+  return postEditorScenario(evidenceName, {
+    scenarioFile: path.basename(scenarioPath),
+    taskAssertionId: overrides.taskAssertionId ?? singleTaskScenario.taskAssertionId,
+    title: overrides.title ?? singleTaskScenario.title,
+    prompt: singleTaskScenario.prompt,
+  });
+}
+
+export async function postEditorScenario(
+  evidenceName: string,
+  definition: ScenarioDefinition,
+): Promise<PostedScenarioTask> {
+  const selectedScenarioPath = path.join(scenarioDirectory, definition.scenarioFile);
+  await fs.access(selectedScenarioPath);
+  const llmMock = await LlmMockServer.start(evidenceName, selectedScenarioPath);
   const workspacePath = await prepareWorkspace(evidenceName);
   const evidenceDir = evidenceDirectory(evidenceName);
   await fs.mkdir(evidenceDir, { recursive: true });
 
-  const taskAssertionId = overrides.taskAssertionId ?? singleTaskScenario.taskAssertionId;
-  const title = overrides.title ?? singleTaskScenario.title;
   const mockAgentBinary = resolveWorkspaceBinary(
     'mock-agent',
     'mock-agent',
@@ -194,7 +288,7 @@ export async function postSingleTaskScenario(
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      prompt: singleTaskScenario.prompt,
+      prompt: definition.prompt,
       repo: { mode: 'none' },
       runtime: { type: 'local' },
       output: { format: 'stream-json', flavor: 'ah', nonInteractive: true },
@@ -207,7 +301,7 @@ export async function postSingleTaskScenario(
             binary: mockAgentBinary,
             args: [
               '--scenario',
-              scenarioPath,
+              selectedScenarioPath,
               '--disable-follower',
               '--grace-period-ms',
               '0',
@@ -227,10 +321,10 @@ export async function postSingleTaskScenario(
       },
       taskExecutor: { engine: 'agent-harbor' },
       labels: {
-        agentHarborTaskId: taskAssertionId,
-        agentHarborTaskTitle: title,
-        'agentHarbor.taskId': taskAssertionId,
-        'agentHarbor.taskTitle': title,
+        agentHarborTaskId: definition.taskAssertionId,
+        agentHarborTaskTitle: definition.title,
+        'agentHarbor.taskId': definition.taskAssertionId,
+        'agentHarbor.taskTitle': definition.title,
       },
     }),
   });
@@ -240,12 +334,14 @@ export async function postSingleTaskScenario(
     response,
     workspacePath,
     llmMock,
+    scenarioPath: selectedScenarioPath,
   };
 }
 
 export async function mockAgentLaunchSettings(
   evidenceName: string,
   llmMock: LlmMockServer,
+  selectedScenarioPath = scenarioPath,
 ): Promise<MockAgentLaunchSettings> {
   const evidenceDir = evidenceDirectory(evidenceName);
   await fs.mkdir(evidenceDir, { recursive: true });
@@ -255,7 +351,7 @@ export async function mockAgentLaunchSettings(
     acpCommandBinary: resolveWorkspaceBinary('mock-agent', 'mock-agent', 'AH_MOCK_AGENT_BINARY'),
     acpCommandArgs: [
       '--scenario',
-      scenarioPath,
+      selectedScenarioPath,
       '--disable-follower',
       '--grace-period-ms',
       '0',
@@ -270,6 +366,187 @@ export async function mockAgentLaunchSettings(
   };
 }
 
+export async function prepareGitWorkspace(
+  name: string,
+  branch = 'editor-support-m7',
+): Promise<GitWorkspace> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), `ah-vscode-${name}-`));
+  await fs.mkdir(path.join(root, 'src'), { recursive: true });
+  await fs.writeFile(
+    path.join(root, 'Cargo.toml'),
+    `[package]
+name = "editor-feedback-fixture"
+version = "0.1.0"
+edition = "2021"
+`,
+  );
+  await fs.writeFile(
+    path.join(root, 'src', 'lib.rs'),
+    `pub fn greet(name: &str) -> String {
+    todo!("implement greeting")
+}
+`,
+  );
+  runGit(root, ['init']);
+  runGit(root, ['config', 'user.email', 'editor-m7@example.test']);
+  runGit(root, ['config', 'user.name', 'Editor M7']);
+  runGit(root, ['add', '.']);
+  runGit(root, ['commit', '-m', 'Initial fixture']);
+  runGit(root, ['checkout', '-b', branch]);
+  return { root, branch };
+}
+
+const feedbackGateScript = `import fs from 'node:fs/promises';
+
+const configPath = process.argv[2];
+if (!configPath) {
+  throw new Error('usage: node wait-for-feedback-answer.mjs <config.json>');
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const startedAt = Date.now();
+let config;
+
+while (Date.now() - startedAt < 9_000) {
+  try {
+    config = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    break;
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') {
+      throw error;
+    }
+    await sleep(100);
+  }
+}
+
+if (!config) {
+  throw new Error(\`m7-feedback-gate timed out waiting for config \${configPath}\`);
+}
+
+const timeoutMs = Number(config.timeoutMs ?? 9_000);
+const baseUrl = String(config.daemonBaseUrl).replace(/\\/$/, '');
+const taskId = String(config.taskId);
+const feedbackId = String(config.feedbackId);
+const expectedText = String(config.expectedText ?? '');
+const url = \`\${baseUrl}/api/v1/tasks/\${encodeURIComponent(taskId)}/feedback/\${encodeURIComponent(feedbackId)}\`;
+
+while (Date.now() - startedAt < timeoutMs) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(\`m7-feedback-gate GET \${url} failed with HTTP \${response.status}: \${await response.text()}\`);
+  }
+  const item = await response.json();
+  const itemJson = JSON.stringify(item);
+  if (item.status === 'answered') {
+    if (expectedText && !itemJson.includes(expectedText)) {
+      throw new Error(\`m7-feedback-gate saw answered feedback without expected text \${JSON.stringify(expectedText)}: \${itemJson}\`);
+    }
+    console.log(\`m7-feedback-gate answered \${feedbackId}: \${itemJson}\`);
+    process.exit(0);
+  }
+  await sleep(150);
+}
+
+throw new Error(\`m7-feedback-gate timed out before feedback \${feedbackId} was answered\`);
+`;
+
+export async function installFeedbackGateScript(workspaceRoot: string): Promise<string> {
+  const feedbackDir = path.join(workspaceRoot, '.ah', 'feedback');
+  await fs.mkdir(feedbackDir, { recursive: true });
+  const scriptPath = path.join(feedbackDir, 'wait-for-feedback-answer.mjs');
+  await fs.writeFile(scriptPath, feedbackGateScript, { mode: 0o755 });
+  return scriptPath;
+}
+
+export async function writeFeedbackGateConfig(
+  workspaceRoot: string,
+  gateName: string,
+  config: FeedbackGateConfig,
+): Promise<string> {
+  const feedbackDir = path.join(workspaceRoot, '.ah', 'feedback');
+  await fs.mkdir(feedbackDir, { recursive: true });
+  const configPath = path.join(feedbackDir, `${gateName}.json`);
+  const tempPath = `${configPath}.${process.pid}.tmp`;
+  await fs.writeFile(
+    tempPath,
+    `${JSON.stringify({ daemonBaseUrl: daemonBaseUrl(), ...config }, null, 2)}\n`,
+  );
+  await fs.rename(tempPath, configPath);
+  return configPath;
+}
+
+export async function openWorkspaceFolder(workspacePath: string): Promise<void> {
+  await browser.executeWorkbench(async (vscode, folderPath) => {
+    type WorkspaceFolderLike = { uri: { fsPath: string } };
+    const hasFolder = () =>
+      vscode.workspace.workspaceFolders?.some(
+        (folder: WorkspaceFolderLike) => folder.uri.fsPath === folderPath,
+      ) ?? false;
+
+    const count = vscode.workspace.workspaceFolders?.length ?? 0;
+    const updated = vscode.workspace.updateWorkspaceFolders(0, count, {
+      uri: vscode.Uri.file(folderPath),
+      name: 'Editor M7 workspace',
+    });
+    if (!updated) {
+      throw new Error(`failed to open workspace folder: ${folderPath}`);
+    }
+    if (hasFolder()) {
+      return;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const subscriptionRef: { current?: { dispose(): void } } = {};
+      const timeout = setTimeout(() => {
+        subscriptionRef.current?.dispose();
+        const visibleFolders = (vscode.workspace.workspaceFolders ?? [])
+          .map((folder: WorkspaceFolderLike) => folder.uri.fsPath)
+          .join(', ');
+        reject(
+          new Error(
+            `workspace folder ${folderPath} was not visible after update; visible=[${visibleFolders}]`,
+          ),
+        );
+      }, 5000);
+      subscriptionRef.current = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        if (!hasFolder()) {
+          return;
+        }
+        clearTimeout(timeout);
+        subscriptionRef.current?.dispose();
+        resolve();
+      });
+    });
+  }, workspacePath);
+}
+
+export async function configureNewTaskDefaults(
+  daemonUrl: string,
+  launch: MockAgentLaunchSettings,
+): Promise<void> {
+  await browser.executeWorkbench(
+    async (vscode, settings) => {
+      const target = vscode.ConfigurationTarget.Global;
+      const config = vscode.workspace.getConfiguration('agentHarbor');
+      await config.update('daemonUrl', settings.daemonUrl, target);
+      await config.update('newTask.agentType', settings.agentType, target);
+      await config.update('newTask.agentVersion', 'latest', target);
+      await config.update('newTask.model', settings.model, target);
+      await config.update('newTask.workingCopyMode', 'in_place', target);
+      await config.update('newTask.taskExecutorEngine', 'agent-harbor', target);
+      await config.update('newTask.acpCommandBinary', settings.acpCommandBinary, target);
+      await config.update('newTask.acpCommandArgs', settings.acpCommandArgs, target);
+      await config.update('newTask.llmProviderBaseUrl', settings.llmProviderBaseUrl, target);
+      await config.update('newTask.llmProviderApiStyle', settings.llmProviderApiStyle, target);
+      await config.update('newTask.llmProviderApiKey', settings.llmProviderApiKey, target);
+    },
+    {
+      daemonUrl,
+      ...launch,
+    },
+  );
+}
+
 export async function getSessionDetails(sessionId: string): Promise<unknown> {
   return fetchJson<unknown>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
 }
@@ -280,6 +557,27 @@ export async function getTaskSessions(taskId: string): Promise<TaskSessionsRespo
 
 export async function listSessions(): Promise<SessionsListResponse> {
   return fetchJson<SessionsListResponse>('/api/v1/sessions?perPage=100');
+}
+
+export async function createFeedbackRequest(
+  taskId: string,
+  request: CreateFeedbackRequest,
+): Promise<FeedbackResponseItem> {
+  const created = await fetchJson<{ id: string }>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/feedback`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(request),
+    },
+  );
+  return fetchJson<FeedbackResponseItem>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/feedback/${encodeURIComponent(created.id)}`,
+  );
+}
+
+export async function listFeedback(taskId: string): Promise<FeedbackListResponse> {
+  return fetchJson<FeedbackListResponse>(`/api/v1/tasks/${encodeURIComponent(taskId)}/feedback`);
 }
 
 function normalizeDaemonEvent(event: unknown): unknown {
@@ -541,6 +839,15 @@ edition = "2021"
 `,
   );
   return workspacePath;
+}
+
+function runGit(cwd: string, args: string[]): void {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  if (result.status !== 0) {
+    throw new Error(
+      `git ${args.join(' ')} failed in ${cwd}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
+    );
+  }
 }
 
 function resolveWorkspaceBinary(binaryName: string, packageName: string, envName: string): string {

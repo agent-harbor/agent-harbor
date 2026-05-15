@@ -90,14 +90,10 @@ timeline:
       toolName: runCmd
       toolCallId: immediate-feedback-request
       args:
-        cmd: 'ah feedback ask --task ide-task-feedback-immediate --id feedback-immediate-001'
-      result: 'feedback-immediate-001 pending'
+        cmd: 'node .ah/feedback/wait-for-feedback-answer.mjs .ah/feedback/immediate-response-gate.json'
+        cwd: '.'
+      result: 'm7 feedback gate observed immediate editor approval'
       status: ok
-  - channelInbound:
-      channel: editor
-      sender: user
-      threadId: feedback-immediate-001
-      content: 'Approved from editor reply overlay'
   - role: supervisor
     llmResponse:
       - assistant:

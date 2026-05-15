@@ -16,10 +16,17 @@ import {
   type DraftTaskEntryLaunchDefaults,
   type DraftTaskEntryMode,
 } from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
+import {
+  ReplyInputVM,
+  type ReplyInputMode,
+} from '@agent-harbor/webui-shared/viewmodel/reply-input-vm';
 import { convertSessionEventToCard } from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
 import type {
   CreateTaskRequest,
   CreateTaskResponse,
+  FeedbackListResponse,
+  FeedbackResponseItem,
+  RespondToFeedbackRequest,
   SessionEvent,
 } from '@agent-harbor/webui-shared/api';
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
@@ -561,6 +568,13 @@ function App() {
     new Map<string, number>(),
   );
   const [knownTaskIdsBySession, setKnownTaskIdsBySession] = createSignal(new Map<string, string>());
+  const [feedbackByTask, setFeedbackByTask] = createSignal(
+    new Map<string, FeedbackResponseItem[]>(),
+  );
+  const [replyDraft, setReplyDraft] = createSignal('');
+  const [replyMode, setReplyMode] = createSignal<ReplyInputMode>('single-line');
+  const [isSubmittingReply, setIsSubmittingReply] = createSignal(false);
+  const [replyError, setReplyError] = createSignal<string | undefined>();
   const [mode, setMode] = createSignal<DraftTaskEntryMode>(restored.mode ?? 'timeline');
   const [newTaskForm, setNewTaskForm] =
     createSignal<DraftTaskEntryFormState>(initialTaskEntryState());
@@ -617,6 +631,26 @@ function App() {
         state: newTaskForm(),
         defaults: taskEntryDefaults(),
         isSubmitting: isCreatingTask(),
+      }),
+  );
+  const pendingFeedbackForTask = (taskId: string | undefined): FeedbackResponseItem[] =>
+    taskId === undefined ? [] : (feedbackByTask().get(taskId) ?? []);
+  const selectedTaskFeedback = createMemo(() => pendingFeedbackForTask(selectedTask()?.taskId));
+  const replyInputVm = createMemo(
+    () =>
+      new ReplyInputVM({
+        pendingFeedback: selectedTaskFeedback(),
+        draft: replyDraft(),
+        mode: replyMode(),
+        isSubmitting: isSubmittingReply(),
+        ...(selectedTask() !== undefined
+          ? {
+              task: {
+                taskId: selectedTask()!.taskId,
+                taskTitle: selectedTask()!.title,
+              },
+            }
+          : {}),
       }),
   );
   const selectedTaskEvents = createMemo(() => {
@@ -710,6 +744,24 @@ function App() {
     }
   };
 
+  const refreshFeedbackForTasks = async (groups: TaskGroup[]) => {
+    const taskIds = Array.from(new Set(groups.map(group => group.taskId).filter(Boolean)));
+    const entries = await Promise.all(
+      taskIds.map(async taskId => {
+        try {
+          const response = await bridge.request<FeedbackListResponse>('listFeedback', taskId, {
+            status: 'pending',
+          });
+          return [taskId, response.items] as const;
+        } catch (feedbackError) {
+          console.warn('[Agent Harbor] failed to load feedback for task', taskId, feedbackError);
+          return [taskId, [] as FeedbackResponseItem[]] as const;
+        }
+      }),
+    );
+    setFeedbackByTask(new Map(entries));
+  };
+
   const refreshSessions = async () => {
     setIsRefreshing(true);
     try {
@@ -724,6 +776,7 @@ function App() {
         });
       setSessions(normalized);
       await Promise.all(normalized.map(ensureHistoryAndSse));
+      await refreshFeedbackForTasks(buildTaskGroups(normalized));
       setError(undefined);
     } catch (refreshError) {
       setError(refreshError instanceof Error ? refreshError.message : String(refreshError));
@@ -862,6 +915,35 @@ function App() {
     }
   };
 
+  const submitFeedbackResponse = async (payload: RespondToFeedbackRequest) => {
+    const group = selectedTask();
+    const feedback = replyInputVm().snapshot.pendingFeedback;
+    if (!group || !feedback || isSubmittingReply()) {
+      return;
+    }
+
+    setIsSubmittingReply(true);
+    setReplyError(undefined);
+    try {
+      await bridge.request('respondToFeedback', group.taskId, feedback.id, payload);
+      setReplyDraft('');
+      await refreshFeedbackForTasks([group]);
+      await refreshSessions();
+    } catch (submitError) {
+      setReplyError(submitError instanceof Error ? submitError.message : String(submitError));
+    } finally {
+      setIsSubmittingReply(false);
+    }
+  };
+
+  const submitTypedFeedbackResponse = () => {
+    const vm = replyInputVm();
+    if (!vm.canSubmit) {
+      return;
+    }
+    void submitFeedbackResponse(vm.responsePayload);
+  };
+
   const selectedAccordionItem = createMemo(() =>
     accordion().items.find(item => item.taskId === selectedTask()?.taskId),
   );
@@ -924,14 +1006,24 @@ function App() {
                         const item = createMemo(() =>
                           accordion().items.find(candidate => candidate.taskId === group.taskId),
                         );
+                        const pendingFeedback = createMemo(() =>
+                          pendingFeedbackForTask(group.taskId).filter(
+                            request => request.status === 'pending',
+                          ),
+                        );
                         return (
                           <button
                             type="button"
                             class="ah-task-row"
-                            classList={{ 'is-selected': selectedTask()?.taskId === group.taskId }}
+                            classList={{
+                              'is-selected': selectedTask()?.taskId === group.taskId,
+                              'has-feedback': pendingFeedback().length > 0,
+                            }}
                             data-testid="active-task-row"
                             data-task-id={group.taskId}
                             data-task-status={item()?.status ?? 'queued'}
+                            data-feedback-state={pendingFeedback().length > 0 ? 'pending' : 'none'}
+                            data-feedback-count={pendingFeedback().length}
                             data-task-status-history={statusHistoryForGroup(
                               group,
                               eventsBySession(),
@@ -942,6 +1034,9 @@ function App() {
                             <span class="ah-task-meta">
                               <span>{item()?.status ?? 'queued'}</span>
                               <span>{group.sessions.length} agents</span>
+                              <Show when={pendingFeedback().length > 0}>
+                                <span data-testid="active-task-feedback-badge">feedback</span>
+                              </Show>
                             </span>
                           </button>
                         );
@@ -1047,6 +1142,87 @@ function App() {
                     )}
                   </For>
                 </Show>
+              </div>
+            </section>
+
+            <section
+              class="ah-reply"
+              data-testid="reply-input-panel"
+              data-reply-state={replyInputVm().state}
+              data-feedback-id={replyInputVm().banner?.feedbackId ?? ''}
+            >
+              <Show when={replyInputVm().banner}>
+                {banner => (
+                  <div class="ah-feedback-banner" data-testid="feedback-banner">
+                    <div>
+                      <p>{banner().title}</p>
+                      <strong data-testid="feedback-question">{banner().question}</strong>
+                    </div>
+                    <span data-testid="feedback-id">{banner().feedbackId}</span>
+                  </div>
+                )}
+              </Show>
+
+              <Show when={replyError() !== undefined}>
+                <p class="ah-reply-error" data-testid="reply-error">
+                  {replyError()}
+                </p>
+              </Show>
+
+              <div class="ah-reply-actions">
+                <For each={replyInputVm().quickActions}>
+                  {action => (
+                    <button
+                      type="button"
+                      data-testid={`reply-quick-${action.id}`}
+                      disabled={!replyInputVm().enabled}
+                      onClick={() => void submitFeedbackResponse(action.response)}
+                    >
+                      {action.label}
+                    </button>
+                  )}
+                </For>
+                <button
+                  type="button"
+                  data-testid="reply-mode-toggle"
+                  aria-pressed={replyMode() === 'multi-line'}
+                  onClick={() =>
+                    setReplyMode(current =>
+                      current === 'single-line' ? 'multi-line' : 'single-line',
+                    )
+                  }
+                >
+                  {replyMode() === 'single-line' ? 'Multi' : 'Single'}
+                </button>
+              </div>
+
+              <div class="ah-reply-row">
+                <textarea
+                  data-testid="reply-input"
+                  rows={replyMode() === 'multi-line' ? 4 : 1}
+                  value={replyDraft()}
+                  disabled={!replyInputVm().enabled}
+                  placeholder={replyInputVm().snapshot.placeholder}
+                  onInput={event => setReplyDraft(event.currentTarget.value)}
+                  onKeyDown={event => {
+                    if (
+                      event.key === 'Enter' &&
+                      (event.metaKey || event.ctrlKey || replyMode() === 'single-line') &&
+                      !event.shiftKey
+                    ) {
+                      event.preventDefault();
+                      submitTypedFeedbackResponse();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="reply-submit"
+                  disabled={!replyInputVm().canSubmit}
+                  onClick={submitTypedFeedbackResponse}
+                >
+                  {replyInputVm().snapshot.submitLabel}
+                </button>
               </div>
             </section>
           </>

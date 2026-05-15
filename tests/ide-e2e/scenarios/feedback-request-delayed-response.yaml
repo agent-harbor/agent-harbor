@@ -85,13 +85,15 @@ timeline:
       - assistant:
           - relativeTime: 180
             content: 'Supervisor opened feedback request feedback-delayed-001; the task is blocked until the editor replies.'
-  - status: input_required
-  - baseTimeDelta: 5000
-  - channelInbound:
-      channel: editor
-      sender: user
-      threadId: feedback-delayed-001
-      content: 'Approved after checking the diff'
+  - role: supervisor
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: delayed-feedback-request
+      args:
+        cmd: 'node .ah/feedback/wait-for-feedback-answer.mjs .ah/feedback/delayed-response-gate.json'
+        cwd: '.'
+      result: 'm7 feedback gate observed delayed editor approval'
+      status: ok
   - role: supervisor
     llmResponse:
       - assistant:
