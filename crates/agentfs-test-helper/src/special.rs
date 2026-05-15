@@ -24882,13 +24882,12 @@ pub fn test_rmdir_dot_dotdot_ops(args: &[String]) {
     let test_dir = &args[0];
 
     unsafe {
-        // Save the original working directory so we can restore it.
-        let mut orig_buf = [0u8; 4096];
-        let orig = libc::getcwd(orig_buf.as_mut_ptr() as *mut libc::c_char, 4096);
-        if orig.is_null() {
-            eprintln!("Setup FAILED: getcwd failed - cannot save original directory");
-            std::process::exit(1);
-        }
+        // We need a stable path outside `rmdir_dd_sub` to chdir back to before
+        // the final `rmdir(rmdir_dd_sub)`. Use `test_dir` (which the test
+        // harness guarantees exists) directly — earlier code called
+        // `getcwd()` here, but under heavy parallel FUSE load that can race
+        // with kernel dentry refresh on a just-set CWD and return ENOENT.
+        let c_test_dir = std::ffi::CString::new(test_dir.as_str()).unwrap();
 
         // Create a subdirectory to chdir into.
         let sub_path = format!("{}/rmdir_dd_sub", test_dir);
@@ -24924,7 +24923,7 @@ pub fn test_rmdir_dot_dotdot_ops(args: &[String]) {
                     );
                 } else {
                     // Restore before aborting.
-                    libc::chdir(orig);
+                    libc::chdir(c_test_dir.as_ptr());
                     libc::rmdir(c_sub.as_ptr());
                     eprintln!(
                         "Test 1 FAILED: expected EINVAL ({}) or EBUSY ({}), got errno={}",
@@ -24958,7 +24957,7 @@ pub fn test_rmdir_dot_dotdot_ops(args: &[String]) {
                         errno
                     );
                 } else {
-                    libc::chdir(orig);
+                    libc::chdir(c_test_dir.as_ptr());
                     libc::rmdir(c_sub.as_ptr());
                     eprintln!(
                         "Test 2 FAILED: expected ENOTEMPTY/EINVAL/EBUSY, got errno={}",
@@ -24970,7 +24969,7 @@ pub fn test_rmdir_dot_dotdot_ops(args: &[String]) {
         }
 
         // Restore original working directory and clean up.
-        libc::chdir(orig);
+        libc::chdir(c_test_dir.as_ptr());
         libc::rmdir(c_sub.as_ptr());
     }
 
