@@ -1011,7 +1011,7 @@
 
 ** M20: Vim git plugin bridges — gitsigns, fugitive, neogit
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M14 M16
    :END:
 
@@ -1024,24 +1024,28 @@
       without the user having to invoke any refresh command manually.
 
 *** Deliverables
-    - [ ] =User AgentHarborRerooted= autocmd hooks for each of the three plugins
+    - [X] =User AgentHarborRerooted= autocmd hooks for each of the three plugins
       (with =has_plugin()= guards).
-    - [ ] =:AgentHarborChanges= buffer with =<CR>= / =<Tab>= / =<C-c>= mappings
+    - [X] =:AgentHarborChanges= buffer with =<CR>= / =<Tab>= / =<C-c>= mappings
       for open / diff / checkpoint.
 
 *** Verification
     - test_name: scenario_neovim_gitsigns_refresh_on_reroot
       file: tests/ide-e2e/vim/tests/gitsigns_integration.rs
       description: With gitsigns loaded, after reroot the gutter signs match daemon diff state for the new branch (verified via gitsigns.get_hunks and branch hashes)
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test gitsigns_integration=; real headless Neovim loaded real =gitsigns.nvim= from Nix, rerooted from branch A to branch B, refreshed gitsigns through =User AgentHarborRerooted=, and verified =gitsigns.get_hunks= matched branch B daemon base/head content hashes and buffer SHA-256.
     - test_name: scenario_neovim_fugitive_refresh
       file: tests/ide-e2e/vim/tests/fugitive_integration.rs
       description: With vim-fugitive loaded, :Git status output reflects the daemon-selected branch working tree after reroot and does not show files from the previous branch
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test fugitive_integration=; real =vim-fugitive= was sourced in headless Neovim, the reroot bridge refreshed the open status buffer to branch B, and =:Git= status text showed only branch B daemon/git files while daemon base/head hashes matched the selected branch.
     - test_name: scenario_neovim_neogit_refresh
       file: tests/ide-e2e/vim/tests/neogit_integration.rs
       description: With neogit.nvim loaded, status buffer is re-fetched on reroot and file list/hash evidence matches the new daemon branch
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test neogit_integration=; real =neogit.nvim= plus =plenary.nvim= loaded from Nix, the status buffer was re-opened/refetched for branch B on reroot, and file list plus daemon base/head content hashes proved the selected daemon branch replaced branch A state.
+    - test_name: scenario_neovim_agent_harbor_changes_buffer_flow
+      file: tests/ide-e2e/vim/tests/changes_integration.rs
+      description: Drives :AgentHarborChanges in real headless Neovim; <CR> opens a daemon-reported branch file, <Tab> expands a daemon base/head content diff, and <C-c> submits a checkpoint through the real daemon
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test changes_integration=; real headless Neovim loaded the plugin and harness daemon, =<CR>= opened the branch B workspace file reported by =/sessions/<id>/files=, =<Tab>= called =session_file_content= for both daemon base and head snapshots before rendering the diff, and =<C-c>= opened the checkpoint buffer, submitted the message to =POST /api/v1/sessions/<id>/checkpoint=, refreshed the buffer to the checkpoint snapshot, and daemon session/timeline metadata recorded the message, branch id, session id, and snapshot id.
 
 ** M21: VS Code SCM provider + QuickDiffProvider
    :PROPERTIES:

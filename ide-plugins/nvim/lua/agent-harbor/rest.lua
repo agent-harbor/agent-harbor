@@ -260,6 +260,42 @@ function M.task_diff(base_url, task_id, opts)
   return M.get_json(M.api_base_url(base_url) .. "/tasks/" .. path_escape(task_id) .. "/diff", opts)
 end
 
+function M.session_files(base_url, session_id, opts)
+  opts = opts or {}
+  local per_page = opts.per_page or opts.perPage or 100
+  return M.get_json(
+    M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/files?perPage=" .. tostring(per_page),
+    opts
+  )
+end
+
+function M.session_file_content(base_url, session_id, path, snapshot_id, opts)
+  local url = M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/files/content/" .. path_escape(path)
+  if snapshot_id then
+    url = url .. "?snapshotId=" .. path_escape(snapshot_id)
+  end
+  return M.bytes_request("GET", url, nil, opts)
+end
+
+function M.session_file_diff(base_url, session_id, path, opts)
+  return M.get_json(
+    M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/diff/" .. path_escape(path),
+    opts
+  )
+end
+
+function M.session_diff(base_url, session_id, opts)
+  return M.get_json(M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/diff", opts)
+end
+
+function M.checkpoint_session(base_url, session_id, message, opts)
+  return M.post_json(
+    M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/checkpoint",
+    { message = message },
+    opts
+  )
+end
+
 function M.create_task(base_url, payload, opts)
   return M.post_json(M.api_base_url(base_url) .. "/tasks", payload, opts)
 end
