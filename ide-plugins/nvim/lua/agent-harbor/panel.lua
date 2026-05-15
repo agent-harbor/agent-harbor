@@ -760,6 +760,14 @@ function M.select_task(id)
     state.selected_task_id = id
     state.accordion_collapsed = false
     M.refresh()
+    if selected_branch_id() then
+      local ok, err = pcall(require("agent-harbor.workspace").focus, id, {
+        branch_id = selected_branch_id(),
+      })
+      if not ok then
+        state.last_error = tostring(err)
+      end
+    end
   end
 end
 

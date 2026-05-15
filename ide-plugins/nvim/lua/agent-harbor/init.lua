@@ -83,5 +83,6 @@ M.mux = require("agent-harbor.mux")
 M.panel = panel
 M.reply = reply
 M.task_entry = task_entry
+M.workspace = require("agent-harbor.workspace")
 
 return M

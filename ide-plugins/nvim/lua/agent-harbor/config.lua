@@ -55,6 +55,14 @@ local defaults = {
   reply = {
     overlay_height = 5,
   },
+  workspace = {
+    on_switch_modified = "prompt",
+    floating = {
+      width = 54,
+      height = 8,
+      border = "single",
+    },
+  },
 }
 
 M.options = vim.deepcopy(defaults)

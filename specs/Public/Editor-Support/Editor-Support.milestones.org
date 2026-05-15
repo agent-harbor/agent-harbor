@@ -866,7 +866,7 @@
 
 ** M16: Neovim workspace re-rooting + change-manifest consumer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3 M14
    :END:
 
@@ -880,26 +880,29 @@
     - =branch-switch-with-change-manifest.yaml= passes in Neovim.
 
 *** Deliverables
-    - [ ] =lua/agent-harbor/workspace.lua= — state machine.
-    - [ ] Modified-buffer dialog as a floating window.
-    - [ ] Per-buffer =:edit!= / =:bdelete!= driven by manifest entries with
+    - [X] =lua/agent-harbor/workspace.lua= — state machine.
+    - [X] Modified-buffer dialog as a floating window.
+    - [X] Per-buffer =:edit!= / =:bdelete!= driven by manifest entries with
       =winsaveview= / =winrestview= for cursor preservation.
-    - [ ] =User AgentHarborRerooted= autocmd payload includes the manifest.
-    - [ ] Synthesized =workspace/didChangeWatchedFiles= LSP notification.
+    - [X] =User AgentHarborRerooted= autocmd payload includes the manifest.
+    - [X] Synthesized =workspace/didChangeWatchedFiles= LSP notification.
 
 *** Verification
     - test_name: scenario_neovim_branch_switch_clean_buffers
       file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
       description: Two parallel tasks; switching focus applies the daemon manifest, buffer bytes and tab cwd move to the new branch hash, cursor position is preserved, and no old-branch bytes remain visible
-      status: pending
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test scenario_branch_switch= — passed; real headless Neovim consumed the daemon =sandbox-diff= manifest, retargeted clean buffers and tab-local cwd to the selected branch workspace, preserved cursor view across =:edit!= reload, killed deleted/missing-target buffers, and removed old branch bytes from visible buffers.
     - test_name: scenario_neovim_branch_switch_modified_prompt
       file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
       description: With on_switch_modified='prompt', switching with a dirty buffer opens the dialog; save-and-switch writes a daemon stash entry, retargets, and switching back restores the exact dirty content hash
-      status: pending
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test scenario_branch_switch= — passed; =on_switch_modified='prompt'= opened the floating modified-buffer dialog, the controlled headless prompt hook selected stash-and-switch, =POST /api/v1/sessions/<task-id>/stash= stored exact dirty bytes for the Neovim PID, and switching back restored the dirty SHA-256.
     - test_name: scenario_neovim_lsp_didchange_emitted
       file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
       description: After reroot, an attached fake LSP client receives a workspace/didChangeWatchedFiles notification whose changes match the manifest
-      status: pending
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test scenario_branch_switch= — passed; an attached fake Neovim LSP client received one synthesized =workspace/didChangeWatchedFiles= notification whose change count and modified/deleted paths matched the daemon manifest.
 
 ** M17: Page-object library — saturation
    :PROPERTIES:

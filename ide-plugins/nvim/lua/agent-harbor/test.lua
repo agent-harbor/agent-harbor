@@ -7,4 +7,8 @@ function M.side_panel_state()
   return require("agent-harbor.panel").side_panel_state()
 end
 
+function M.workspace_state()
+  return require("agent-harbor.workspace").test_state()
+end
+
 return M

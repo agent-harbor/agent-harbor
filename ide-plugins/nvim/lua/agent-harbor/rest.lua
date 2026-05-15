@@ -136,6 +136,44 @@ local function system_request(method, url, body, timeout_ms)
   return decode_json(result.stdout or "")
 end
 
+local function system_bytes_request(method, url, body, timeout_ms, content_type)
+  if type(vim.system) ~= "function" then
+    error("vim.system is required for daemon byte requests")
+  end
+
+  local args = {
+    "curl",
+    "--noproxy",
+    "*",
+    "--fail",
+    "--silent",
+    "--show-error",
+    "--location",
+    "--max-time",
+    string.format("%.3f", timeout_ms / 1000),
+    "--request",
+    method,
+  }
+  if body ~= nil then
+    vim.list_extend(args, {
+      "--header",
+      "Content-Type: " .. (content_type or "application/octet-stream"),
+      "--data-binary",
+      "@-",
+    })
+  end
+  table.insert(args, url)
+
+  local result = vim.system(args, { stdin = body, text = false }):wait(timeout_ms + 500)
+  if not result then
+    error(("curl byte request timed out for %s"):format(url))
+  end
+  if result.code ~= 0 then
+    error(("curl byte request failed for %s: %s"):format(url, result.stderr or result.stdout or result.code))
+  end
+  return result.stdout or ""
+end
+
 function M.json_request(method, url, body, opts)
   opts = opts or {}
   local timeout_ms = opts.timeout_ms or M.default_timeout_ms
@@ -144,6 +182,11 @@ function M.json_request(method, url, body, opts)
     return result
   end
   return system_request(method, url, body, timeout_ms)
+end
+
+function M.bytes_request(method, url, body, opts)
+  opts = opts or {}
+  return system_bytes_request(method, url, body, opts.timeout_ms or M.default_timeout_ms, opts.content_type)
 end
 
 function M.get_json(url, opts)
@@ -242,6 +285,64 @@ end
 function M.list_branches(base_url, opts)
   local response = M.get_json(M.api_base_url(base_url) .. "/branches", opts)
   return response.branches or {}
+end
+
+function M.sandbox_diff(base_url, task_id, from_branch_id, to_branch_id, opts)
+  return M.post_json(
+    M.api_base_url(base_url)
+      .. "/sessions/"
+      .. path_escape(task_id)
+      .. "/sandbox-diff?from="
+      .. path_escape(from_branch_id)
+      .. "&to="
+      .. path_escape(to_branch_id),
+    {},
+    opts
+  )
+end
+
+function M.sandbox_retarget(base_url, task_id, current_branch_id, opts)
+  return M.post_json(
+    M.api_base_url(base_url) .. "/sessions/" .. path_escape(task_id) .. "/sandbox-retarget",
+    {
+      editor_pid = vim.uv and vim.uv.os_getpid() or vim.loop.os_getpid(),
+      current_branch_id = current_branch_id,
+    },
+    opts
+  )
+end
+
+function M.stash_buffer(base_url, task_id, path, bytes, opts)
+  local pid = vim.uv and vim.uv.os_getpid() or vim.loop.os_getpid()
+  local body = M.bytes_request(
+    "POST",
+    M.api_base_url(base_url)
+      .. "/sessions/"
+      .. path_escape(task_id)
+      .. "/stash?editor_pid="
+      .. path_escape(pid)
+      .. "&path="
+      .. path_escape(path),
+    bytes,
+    vim.tbl_extend("force", opts or {}, { content_type = "application/octet-stream" })
+  )
+  return decode_json(body)
+end
+
+function M.get_stash_buffer(base_url, task_id, path, opts)
+  local pid = vim.uv and vim.uv.os_getpid() or vim.loop.os_getpid()
+  return M.bytes_request(
+    "GET",
+    M.api_base_url(base_url)
+      .. "/sessions/"
+      .. path_escape(task_id)
+      .. "/stash?editor_pid="
+      .. path_escape(pid)
+      .. "&path="
+      .. path_escape(path),
+    nil,
+    opts
+  )
 end
 
 M.path_escape = path_escape
