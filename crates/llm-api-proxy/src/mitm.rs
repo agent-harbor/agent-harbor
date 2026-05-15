@@ -598,6 +598,7 @@ where
     let path = request.target.clone();
     let ws_url = websocket_url_for_upstream(upstream_url.clone())?;
     let client_request = upstream_websocket_request(&ws_url, &request.headers)?;
+    ensure_rustls_crypto_provider();
     let (mut upstream_ws, _upstream_response) =
         connect_async(client_request).await.context("connect upstream websocket")?;
 
@@ -621,18 +622,28 @@ where
         ),
         None => None,
     };
-    if let Some(exchange) = &plaintext_exchange {
-        let mut file = exchange
-            .begin_response(
-                "HTTP/1.1",
-                reqwest::StatusCode::SWITCHING_PROTOCOLS,
-                response.headers(),
-            )
-            .await
-            .context("write plaintext WebSocket response artifact")?;
-        file.write_all(b"websocket upgrade\n").await?;
-        file.flush().await?;
-    }
+    let mut plaintext_request_body = match &plaintext_exchange {
+        Some(exchange) => Some(
+            exchange
+                .begin_request_body_append()
+                .await
+                .context("open plaintext WebSocket request body artifact")?,
+        ),
+        None => None,
+    };
+    let mut plaintext_response_body = match &plaintext_exchange {
+        Some(exchange) => Some(
+            exchange
+                .begin_response(
+                    "HTTP/1.1",
+                    reqwest::StatusCode::SWITCHING_PROTOCOLS,
+                    response.headers(),
+                )
+                .await
+                .context("write plaintext WebSocket response artifact")?,
+        ),
+        None => None,
+    };
 
     let mut downstream_ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
     let mut request_summary = Vec::new();
@@ -644,11 +655,21 @@ where
     loop {
         tokio::select! {
             downstream = downstream_ws.next() => {
-                let Some(message) = downstream else {
-                    let _ = upstream_ws.close(None).await;
-                    break;
+                let message = match downstream {
+                    Some(Ok(message)) => message,
+                    Some(Err(err)) => {
+                        tracing::debug!(error = %err, "downstream websocket read ended");
+                        let _ = upstream_ws.close(None).await;
+                        break;
+                    }
+                    None => {
+                        let _ = upstream_ws.close(None).await;
+                        break;
+                    }
                 };
-                let message = message.context("read downstream websocket frame")?;
+                write_websocket_plaintext_payload(&mut plaintext_request_body, &message)
+                    .await
+                    .context("write plaintext WebSocket request frame")?;
                 track_websocket_payload(
                     &message,
                     &mut request_body_bytes,
@@ -666,20 +687,30 @@ where
                     );
                 }
                 let is_close = message.is_close();
-                upstream_ws
-                    .send(message)
-                    .await
-                    .context("forward websocket frame to upstream")?;
+                if let Err(err) = upstream_ws.send(message).await {
+                    tracing::debug!(error = %err, "upstream websocket write ended");
+                    break;
+                }
                 if is_close {
                     break;
                 }
             }
             upstream = upstream_ws.next() => {
-                let Some(message) = upstream else {
-                    let _ = downstream_ws.close(None).await;
-                    break;
+                let message = match upstream {
+                    Some(Ok(message)) => message,
+                    Some(Err(err)) => {
+                        tracing::debug!(error = %err, "upstream websocket read ended");
+                        let _ = downstream_ws.close(None).await;
+                        break;
+                    }
+                    None => {
+                        let _ = downstream_ws.close(None).await;
+                        break;
+                    }
                 };
-                let message = message.context("read upstream websocket frame")?;
+                write_websocket_plaintext_payload(&mut plaintext_response_body, &message)
+                    .await
+                    .context("write plaintext WebSocket response frame")?;
                 track_websocket_payload(
                     &message,
                     &mut response_body_bytes,
@@ -712,10 +743,10 @@ where
                     }
                 }
                 let is_close = message.is_close();
-                downstream_ws
-                    .send(message)
-                    .await
-                    .context("forward websocket frame to downstream")?;
+                if let Err(err) = downstream_ws.send(message).await {
+                    tracing::debug!(error = %err, "downstream websocket write ended");
+                    break;
+                }
                 if is_close {
                     break;
                 }
@@ -736,6 +767,37 @@ where
         let _ = tx.send(capture.clone());
     }
     Ok(())
+}
+
+async fn write_websocket_plaintext_payload(
+    file: &mut Option<tokio::fs::File>,
+    message: &WsMessage,
+) -> Result<()> {
+    let Some(file) = file.as_mut() else {
+        return Ok(());
+    };
+    match message {
+        WsMessage::Text(text) => {
+            file.write_all(text.as_bytes()).await?;
+            file.write_all(b"\n").await?;
+        }
+        WsMessage::Binary(bytes) => {
+            file.write_all(bytes).await?;
+            file.write_all(b"\n").await?;
+        }
+        _ => {}
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+fn ensure_rustls_crypto_provider() {
+    // The MITM server side builds its rustls configuration with an explicit
+    // provider, but tokio-tungstenite's rustls client path asks rustls for the
+    // process default provider. Install the same aws-lc-rs provider here so
+    // redirected `wss://` traffic does not panic when both rustls providers are
+    // present in the unified workspace dependency graph.
+    let _ = aws_lc_rs::default_provider().install_default();
 }
 
 fn is_websocket_upgrade(request: &RawHttpRequest) -> bool {
@@ -1169,7 +1231,8 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
 
     if method.eq_ignore_ascii_case("GET") {
         return matches!(path.as_str(), "/v1/responses")
-            || path.starts_with("/v1/responses/") && path.ends_with("/events");
+            || path.starts_with("/v1/responses/") && path.ends_with("/events")
+            || host == "chatgpt.com" && path.contains("/backend-api/codex/responses");
     }
 
     if !method.eq_ignore_ascii_case("POST") {
@@ -1361,6 +1424,7 @@ struct PlaintextRecorder {
 }
 
 struct PlaintextExchange {
+    request_body_path: PathBuf,
     response_head_path: PathBuf,
     response_body_path: PathBuf,
 }
@@ -1418,6 +1482,7 @@ impl PlaintextRecorder {
         })?;
 
         Ok(PlaintextExchange {
+            request_body_path,
             response_head_path,
             response_body_path,
         })
@@ -1425,6 +1490,20 @@ impl PlaintextRecorder {
 }
 
 impl PlaintextExchange {
+    async fn begin_request_body_append(&self) -> Result<tokio::fs::File> {
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.request_body_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "open plaintext request body {}",
+                    self.request_body_path.display()
+                )
+            })
+    }
+
     async fn begin_response(
         &self,
         protocol: &str,

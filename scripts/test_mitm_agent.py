@@ -775,11 +775,25 @@ def run_ah(
             env["CURSOR_AUTH_TOKEN"] = token
             env["AH_CURSOR_FORCE_FILE_CREDENTIALS"] = "1"
     elif spec.name == "codex":
-        env["AH_CODEX_DISABLE_WEBSOCKETS"] = "1"
+        # Keep the Codex smoke test on the same provider path as a normal `ah codex`
+        # launch. Forcing the internal HTTP-only provider is useful for debugging
+        # WebSocket behavior, but it changes Codex startup semantics and can leave
+        # recent Codex releases stuck in ChatGPT plugin/connector bootstrap before
+        # the actual inference request is made.
+        disable_websockets = env_first("AH_MITM_CODEX_DISABLE_WEBSOCKETS")
+        if disable_websockets and disable_websockets.lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }:
+            env["AH_CODEX_DISABLE_WEBSOCKETS"] = "1"
+        else:
+            env.pop("AH_CODEX_DISABLE_WEBSOCKETS", None)
     elif spec.name == "gemini":
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
     return subprocess.run(
-        command, timeout=child_timeout(), env=env
+        command, timeout=child_timeout(), env=env, stdin=subprocess.DEVNULL
     ).returncode
 
 
