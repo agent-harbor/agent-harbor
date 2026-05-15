@@ -45,6 +45,7 @@
     "test:wdio:new-task": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/ui/new-task.e2e.ts",
     "test:wdio:scm": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scm/per-task-scm.e2e.ts",
     "test:wdio:window-per-task": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/window-per-task.e2e.ts",
+    "test:wdio:multi-root": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/multi-root.e2e.ts",
     "vscode:package": "yarn run build && vsce package --out dist/agent-harbor-vscode.vsix --no-dependencies"
   },
   "contributes": {
@@ -62,6 +63,16 @@
       {
         "command": "agentHarbor.uri.open",
         "title": "Agent Harbor: Open URI",
+        "category": "Agent Harbor"
+      },
+      {
+        "command": "agentHarbor.openTerminalInFocused",
+        "title": "Agent Harbor: Open Terminal in Focused Task",
+        "category": "Agent Harbor"
+      },
+      {
+        "command": "agentHarbor.scopeSearchToFocused",
+        "title": "Agent Harbor: Scope to Focused Task",
         "category": "Agent Harbor"
       }
     ],
@@ -116,6 +127,13 @@
           "minimum": 250,
           "scope": "machine",
           "markdownDescription": "Daemon health/capabilities probe cadence in milliseconds."
+        },
+        "agentHarbor.workspaceMode": {
+          "type": "string",
+          "default": "window-per-task",
+          "enum": ["window-per-task", "multi-root-worktrees"],
+          "scope": "machine-overridable",
+          "markdownDescription": "Workspace coupling mode. `window-per-task` opens or focuses a task-specific VS Code window. `multi-root-worktrees` keeps one VS Code window and adds focused task branches as workspace folders."
         },
         "agentHarbor.newTask.agentType": {
           "type": "string",

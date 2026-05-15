@@ -17,6 +17,7 @@ import { AgentHarborScmController } from './scm.js';
 import { AgentHarborUriHandler } from './uri-handler.js';
 import { AgentHarborSidebarProvider } from './webview-host.js';
 import { EditorWindowBroker, type FocusOrOpenTaskBranchRequest } from './window-broker.js';
+import { WorkspaceFoldersVM } from './workspace-folders.js';
 
 type DaemonStatus = 'starting' | 'connected' | 'disconnected';
 
@@ -228,6 +229,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
   });
+  const workspaceFolders = new WorkspaceFoldersVM(output);
   const scm = new AgentHarborScmController(output, {
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
@@ -240,6 +242,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
       refreshDaemonStatus: () => controller.refreshDaemonStatus(),
     },
     windowBroker,
+    workspaceFolders,
     {
       openPreview: uri => agentfs.openPreview(uri),
     },
@@ -259,6 +262,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     statusBarItem,
     controller,
     windowBroker,
+    workspaceFolders,
     agentfs,
     scm,
     sidebar,
@@ -287,6 +291,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
 
   controller.start();
   windowBroker.start();
+  workspaceFolders.start();
   agentfs.start();
   scm.start();
   uriHandler.start();

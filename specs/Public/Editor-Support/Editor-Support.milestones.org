@@ -1189,7 +1189,7 @@
 
 ** M25: VS Code Model D — Multi-root worktree workspace (opt-in)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M8 M21
    :END:
 
@@ -1205,27 +1205,27 @@
       narrows search to the focused folder.
 
 *** Deliverables
-    - [ ] =WorkspaceFoldersVM= consuming the focused-task signal; calls
+    - [X] =WorkspaceFoldersVM= consuming the focused-task signal; calls
       =vscode.workspace.updateWorkspaceFolders=.
-    - [ ] Per-folder =terminal.integrated.cwd= contribution to suppress the
+    - [X] Per-folder =terminal.integrated.cwd= contribution to suppress the
       CWD picker in the common case.
-    - [ ] =agentHarbor.openTerminalInFocused= command + =Scope to Focused
+    - [X] =agentHarbor.openTerminalInFocused= command + =Scope to Focused
       Task= search action.
-    - [ ] Setting toggle defaulting to =window-per-task=.
+    - [X] Setting toggle defaulting to =window-per-task=.
 
 *** Verification
     - test_name: e2e_vscode_model_d_adds_folder
       file: ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts
       description: With workspaceMode=multi-root-worktrees, focusing a second task adds its branch as a non-first workspace folder; onDidChangeWorkspaceFolders fires once, existing extension host survives, and sample file hashes match each branch
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:multi-root=; real VS Code extension host used the sidebar production click handler, added the focused task's real git worktree folder through =vscode.workspace.updateWorkspaceFolders=, observed one workspace-folder change event, preserved hidden command responsiveness in the existing extension host, and verified distinct branch file hashes.
     - test_name: e2e_vscode_model_d_scoped_search
       file: ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts
       description: Scope to Focused Task narrows find-in-files results to the focused folder only
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:multi-root=; the focused-folder search command ran inside the real extension host and returned only the focused worktree's =src/search-target.txt= despite both active task branches containing a matching file, and =agentHarbor.openTerminalInFocused= returned the focused branch cwd.
     - test_name: e2e_vscode_model_d_built_in_git_worktree
       file: ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts
       description: After folder is added, the built-in Git extension's Source Control Repositories view shows the worktree as a child of the parent repo
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:multi-root=; the extension enabled workspace-scoped =git.detectWorktrees=, activated the built-in Git extension API, observed both the parent repo and worktree repositories, and verified the added branch directory reports a shared git common dir via =git rev-parse --git-common-dir=.
 
 ** M26: VS Code =chatSessionsProvider= integration (Agent HQ)
    :PROPERTIES:

@@ -16,6 +16,7 @@ import * as vscode from 'vscode';
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
 import type { AgentHarborExtensionDiagnostics, AgentHarborExtensionApi } from './extension.js';
 import type { EditorWindowBroker, FocusOrOpenTaskBranchRequest } from './window-broker.js';
+import type { WorkspaceFoldersVM } from './workspace-folders.js';
 
 interface ViteManifestEntry {
   file: string;
@@ -127,6 +128,7 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       'getDiagnostics' | 'refreshDaemonStatus'
     >,
     private readonly windowBroker: Pick<EditorWindowBroker, 'focusOrOpenTaskBranch'>,
+    private readonly workspaceFolders: Pick<WorkspaceFoldersVM, 'focusTaskBranch' | 'mode'>,
     private readonly agentfs: AgentFsPreviewOpener,
   ) {}
 
@@ -354,6 +356,9 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
         ? { forceNewWindow: request['forceNewWindow'] }
         : {}),
     };
+    if (this.workspaceFolders.mode() === 'multi-root-worktrees') {
+      return this.workspaceFolders.focusTaskBranch(payload);
+    }
     return this.windowBroker.focusOrOpenTaskBranch(payload);
   }
 
