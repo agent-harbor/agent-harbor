@@ -342,15 +342,12 @@ mod tests {
 
     /// Verifies diff events are emitted after a second file edit in the workspace.
     ///
-    /// This test relies on the Git provider being selected for the test repo.
-    /// AgentFS takes priority over Git and requires workspaces to be created
-    /// through AgentFS, so this test is skipped until adapted for AgentFS.
+    /// The test explicitly requests `snapshotProvider: "git"`, which
+    /// `take_snapshot` honours via its short-circuit for `Git` (it skips
+    /// capability detection and uses `GitProvider` directly) — so the test
+    /// works regardless of whether AgentFS is also available on the host.
     #[tokio::test]
-    #[allow(unreachable_code, unused)]
     async fn diff_emitted_after_second_file_edit() {
-        // AgentFS takes priority over Git but this test's workspace isn't
-        // set up for AgentFS operations — skip until adapted.
-        ci_skip_tracker::skip_void!("test assumes Git provider but AgentFS takes priority");
         let repo = create_git_repo(None).await.expect("git repo");
         let file_path = repo.path.join("foo.txt");
         fs::write(&file_path, "first line").unwrap();
