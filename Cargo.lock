@@ -256,6 +256,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-cas"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "dirs 5.0.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "uuid",
+]
+
+[[package]]
 name = "agentfs-client"
 version = "0.2.0"
 dependencies = [

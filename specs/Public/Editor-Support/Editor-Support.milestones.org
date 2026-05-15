@@ -1333,7 +1333,7 @@
 
 ** M28: AgentFS CAS blob store + identifier scheme
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on:
    :END:
 
@@ -1352,31 +1352,31 @@
       matches the original ID.
 
 *** Deliverables
-    - [ ] =crates/agentfs-cas/= with =BlobStore= trait, BLAKE3 hashing, 1 MiB
+    - [X] =crates/agentfs-cas/= with =BlobStore= trait, BLAKE3 hashing, 1 MiB
       chunked-blob mode.
-    - [ ] Disk layout =~/.local/share/agent-harbor/cas/<hash-prefix>/<hash>=.
-    - [ ] =Snapshot::canonical_merkle_root()= implementation matching the spec.
-    - [ ] =Branch::delta_hash()= over a sorted (path, kind, h_inode_*) stream.
-    - [ ] GC policy: 30-day TTL on imported blobs; pinning for active
+    - [X] Disk layout =~/.local/share/agent-harbor/cas/<hash-prefix>/<hash>=.
+    - [X] =Snapshot::canonical_merkle_root()= implementation matching the spec.
+    - [X] =Branch::delta_hash()= over a sorted (path, kind, h_inode_*) stream.
+    - [X] GC policy: 30-day TTL on imported blobs; pinning for active
       branches.
 
 *** Verification
     - test_name: test_blob_store_round_trip
       file: crates/agentfs-cas/src/lib.rs
       description: Write and read back blobs of various sizes; hashes match; dedup on duplicate writes
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package agentfs-cas=
     - test_name: test_snapshot_merkle_deterministic
       file: crates/agentfs-cas/src/lib.rs
       description: Two snapshots with identical content produce identical Merkle roots; differing content produces different roots
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package agentfs-cas=
     - test_name: test_branch_delta_hash_stable
       file: crates/agentfs-cas/src/lib.rs
       description: Snapshot a branch; reapply the same delta; delta hash is identical
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package agentfs-cas=
     - test_name: test_cas_gc_unpinned
       file: crates/agentfs-cas/src/lib.rs
       description: After TTL, unpinned blobs are removed; pinned blobs survive
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package agentfs-cas=; also covers expired chunked roots and removal of unreferenced chunk files.
 
 ** M29: REST: =/agentfs/blobs= + =/agentfs/branches/<bid>/manifest=
    :PROPERTIES:
