@@ -2343,6 +2343,27 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     // Create namespace config with network namespace enabled by default for isolation
     // Network namespace provides: loopback only by default, no access to host network
     // When allow_network is true, slirp4netns will provide internet access
+    //
+    // Force single-UID identity mapping (ns-UID 0 → host-UID = caller's real UID)
+    // instead of the default devcontainer-like subordinate mapping
+    // (ns-UID 0 → host-subuid, ns-UID 1000 → host-UID 1000).
+    //
+    // The subordinate variant is appropriate for *building* containers where
+    // the workload doesn't need to read the caller's `$HOME`.  For
+    // ``ah agent sandbox``'s typical workload — running tests / agents in a
+    // workspace under ``$HOME`` — it breaks: the grandchild runs as the
+    // subordinate UID during mount setup and chdir, and the kernel refuses
+    // path traversal of ``~/`` (mode 0700, owner = caller's UID).  CAP_DAC_OVERRIDE
+    // does not bypass DAC on files in a *parent* user namespace, so the cap held
+    // by the ns-root doesn't help.
+    //
+    // Single-UID identity mapping sidesteps the whole class of failures: the
+    // grandchild *is* the caller throughout, mount + chdir + every subsequent
+    // operation hits the same DAC bits the caller already passes outside the
+    // sandbox.  User-namespace isolation (separate net/pid/mount/ipc/uts/user
+    // namespaces, dropped capabilities on exec) is preserved.
+    let real_uid = nix::unistd::Uid::current().as_raw();
+    let real_gid = nix::unistd::Gid::current().as_raw();
     let namespace_config = NamespaceConfig {
         user_ns: true,
         mount_ns: true,
@@ -2351,8 +2372,8 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         ipc_ns: true,
         net_ns: true, // Network isolation enabled by default
         time_ns: false,
-        uid_map: None,
-        gid_map: None,
+        uid_map: Some(format!("0 {} 1", real_uid)),
+        gid_map: Some(format!("0 {} 1", real_gid)),
     };
 
     let mut sandbox = sandbox_core::Sandbox::with_namespace_config(namespace_config);
