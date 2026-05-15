@@ -1,0 +1,180 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Context, Result, bail};
+use ide_e2e_harness::ScenarioHarness;
+use serde_json::Value;
+use tokio::process::Command;
+
+const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
+const JSON_END: &str = "\nAH_JSON_END";
+
+#[tokio::test]
+async fn scenario_neovim_daemon_smoke() -> Result<()> {
+    let mut harness = ScenarioHarness::start(fixture_path("empty.yaml")).await?;
+    harness.health_check().await?;
+
+    let value = run_neovim_json(
+        &harness,
+        r#"
+local ah = require("agent-harbor")
+ah.setup({
+  daemon = {
+    poll_interval_ms = 100,
+    probe_timeout_ms = 1000,
+    auto_start = false,
+  },
+})
+
+local daemon = require("agent-harbor.daemon")
+local deadline = vim.uv.now() + 5000
+while daemon.state ~= "connected" and vim.uv.now() < deadline do
+  vim.wait(50, function()
+    return daemon.state == "connected"
+  end, 10)
+end
+
+local payload = {
+  state = daemon.state,
+  endpoint = daemon.endpoint,
+  health = daemon.last_health,
+  capabilities = daemon.last_capabilities,
+  error = daemon.last_error,
+  statusline = ah.statusline(),
+  nativeStatusline = ah.native_statusline(),
+  lualine = ah.lualine_component(),
+  taskFields = require("agent-harbor.models").schemas.TaskResponse,
+}
+print("AH_JSON_BEGIN")
+print(vim.json.encode(payload))
+print("AH_JSON_END")
+vim.cmd("quitall!")
+"#,
+    )
+    .await?;
+
+    assert_eq!(value["state"], "connected", "Neovim daemon state: {value}");
+    assert_eq!(
+        value["endpoint"].as_str(),
+        Some(harness.daemon_base_url()),
+        "Neovim should discover the harness daemon through the PID file"
+    );
+    assert_eq!(value["health"]["status"], "ok", "health probe: {value}");
+    assert!(
+        value["capabilities"]["mode"].is_string(),
+        "capabilities probe should come from the real daemon: {value}"
+    );
+    assert_eq!(
+        value["statusline"].as_str(),
+        Some("AH ● connected"),
+        "statusline should report connected: {value}"
+    );
+    assert_eq!(
+        value["lualine"].as_str(),
+        Some("AH ● connected"),
+        "lualine component should report connected: {value}"
+    );
+    assert!(
+        value["nativeStatusline"]
+            .as_str()
+            .is_some_and(|line| line.contains("AgentHarborConnected")),
+        "native statusline should use the connected highlight group: {value}"
+    );
+    assert!(
+        value["taskFields"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|field| field == "session_count")),
+        "Lua models should expose the mirrored M0 task schema: {value}"
+    );
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
+async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<Value> {
+    let repo = repo_root()?;
+    let plugin_dir = repo.join("ide-plugins").join("nvim");
+    let tmp_dir = repo.join(".tmp").join("codex-tmp");
+    std::fs::create_dir_all(&tmp_dir).with_context(|| format!("creating {}", tmp_dir.display()))?;
+
+    let script = harness.evidence_dir().join("neovim-smoke.lua");
+    let log = harness.evidence_dir().join("neovim-smoke.log");
+    std::fs::write(
+        &script,
+        format!(
+            "vim.opt.runtimepath:prepend({:?})\n{}",
+            plugin_dir.to_string_lossy(),
+            lua_source
+        ),
+    )
+    .with_context(|| format!("writing Neovim smoke script {}", script.display()))?;
+
+    let output = Command::new("nvim")
+        .arg("--headless")
+        .arg("--clean")
+        .arg("-u")
+        .arg("NONE")
+        .arg("-l")
+        .arg(&script)
+        .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
+        .env("TMPDIR", &tmp_dir)
+        .env_remove("AH_DAEMON_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("running Neovim headless harness")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    std::fs::write(
+        &log,
+        format!(
+            "status: {}\nscript: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            script.display(),
+            stdout,
+            stderr
+        ),
+    )
+    .with_context(|| format!("writing Neovim log {}", log.display()))?;
+
+    if !output.status.success() {
+        bail!(
+            "Neovim exited with status {}; log: {} ({} bytes)",
+            output.status,
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
+    }
+    extract_marked_json(&format!("{stdout}{stderr}")).with_context(|| {
+        format!(
+            "extracting marked JSON from Neovim output; log: {} ({} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        )
+    })
+}
+
+fn extract_marked_json(stdout: &str) -> Result<Value> {
+    let normalized = stdout.replace("\r\n", "\n").replace('\r', "\n");
+    let start =
+        normalized.find(JSON_BEGIN).context("missing AH_JSON_BEGIN marker")? + JSON_BEGIN.len();
+    let end = normalized[start..].find(JSON_END).context("missing AH_JSON_END marker")? + start;
+    serde_json::from_str(&normalized[start..end]).context("parsing Neovim JSON payload")
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name)
+}
+
+fn repo_root() -> Result<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .map(Path::to_path_buf)
+        .context("resolving repository root")
+}

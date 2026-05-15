@@ -1,0 +1,69 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+
+local config = require("agent-harbor.config")
+local daemon = require("agent-harbor.daemon")
+local highlights = require("agent-harbor.highlights")
+
+local M = {}
+
+local function icon_for_state(state)
+  local icons = config.get().statusline.icons
+  if state == "connected" then
+    return icons.connected
+  end
+  if state == "starting" then
+    return icons.starting
+  end
+  return icons.disconnected
+end
+
+function M.statusline()
+  return ("AH %s %s"):format(icon_for_state(daemon.state), daemon.state)
+end
+
+function M.native_statusline()
+  return ("%%#%s#%s%%*"):format(highlights.group_for_state(daemon.state), M.statusline())
+end
+
+function M.lualine_component()
+  return M.statusline()
+end
+
+local function define_commands()
+  vim.api.nvim_create_user_command("AgentHarbor", function()
+    vim.notify("Agent Harbor Neovim UI lands in M14; M13 provides daemon discovery and statusline.", vim.log.levels.INFO)
+  end, {})
+
+  vim.api.nvim_create_user_command("AgentHarborDaemon", function(opts)
+    local subcommand = opts.args == "" and "status" or opts.args
+    if subcommand ~= "status" then
+      error("unsupported AgentHarborDaemon subcommand: " .. subcommand)
+    end
+    print(daemon.status_message())
+  end, {
+    nargs = "?",
+    complete = function()
+      return { "status" }
+    end,
+  })
+end
+
+function M.setup(opts)
+  config.setup(opts)
+  highlights.setup()
+  define_commands()
+  daemon.start_monitor()
+  return M
+end
+
+M.config = config
+M.daemon = daemon
+M.rest = require("agent-harbor.rest")
+M.sse = require("agent-harbor.sse")
+M.events = require("agent-harbor.events")
+M.models = require("agent-harbor.models")
+M.highlights = highlights
+M.mux = require("agent-harbor.mux")
+
+return M
