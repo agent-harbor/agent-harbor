@@ -2126,7 +2126,15 @@ def main() -> None:
     print()
 
     # Set up temp dirs.
-    tmp_root = Path(tempfile.mkdtemp(prefix="ah-bench-"))
+    # Anchor tmp_root under <REPO_ROOT>/tmp/ so bench runtime state
+    # (clones, sandbox work dirs, logs) lives on the workspace ZFS
+    # volume instead of the small NixOS-overlay /tmp on rootfs.  A
+    # full-build self-host bench spools many GB through tmp_root;
+    # when it lands in /tmp, rootfs hits ENOSPC and *other* tests
+    # mid-run start failing with "No space left on device".
+    _bench_tmp_parent = REPO_ROOT / "tmp" / "bench-runtime"
+    _bench_tmp_parent.mkdir(parents=True, exist_ok=True)
+    tmp_root = Path(tempfile.mkdtemp(prefix="ah-bench-", dir=str(_bench_tmp_parent)))
     # Repo cache: default to resources/bench-repos/ in the main checkout.
     # This persists across runs and is shared with worktrees.
     if args.repo_cache:
