@@ -2144,6 +2144,7 @@ def main() -> None:
     # persistent (git --reference cache, warm builds).
     _sweep_paths: list[Path] = [
         REPO_ROOT / "tmp" / "agentfs-hostfs",
+        REPO_ROOT / "tmp" / "bench-runtime",
     ]
     # Sweep accidentally-nested bench-repos under any project clone (would
     # only exist if the bench was previously launched from inside a clone, a
