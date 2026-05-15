@@ -660,9 +660,21 @@ def run_vanilla(
         # Phase 3: Command execution
         # Capture stdout+stderr (PIPE) instead of /dev/null so that when the
         # run fails we can persist real diagnostics for offline analysis.
+        # Build env that exposes the running daemon socket. Tests inside the
+        # worktree resolve their daemon socket via ``DaemonClient::new``
+        # (which honors ``AH_FS_SNAPSHOTS_DAEMON_SOCKET``); without this,
+        # they fall back to a cwd-hash-derived socket that doesn't match the
+        # daemon we actually started for the bench.
+        env = os.environ.copy()
+        if "AH_FS_SNAPSHOTS_DAEMON_SOCKET" not in env:
+            ah_binary = Path(__file__).resolve().parent.parent / "target" / "release" / "ah"
+            socket = _find_daemon_socket(ah_binary)
+            if socket:
+                env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
         result = subprocess.run(
             project.test_command, shell=True, cwd=str(wt_path),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env,
             timeout=TIMEOUT_SEC,
         )
         t3 = time.time_ns()
