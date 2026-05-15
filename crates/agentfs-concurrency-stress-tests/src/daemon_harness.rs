@@ -131,12 +131,11 @@ enum ModeState {
     #[cfg(target_os = "macos")]
     Interpose(ah_fs_snapshots::AgentFsProvider),
 
-    /// FUSE mode state
-    /// Stores the provider to keep the daemon alive
+    /// Standalone agentfs-daemon spawned for the test.  Keeps the child
+    /// process alive — killed in `Drop`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Fuse {
-        /// FUSE workspace (for control)
-        _workspace: ah_fs_snapshots::AgentFsProvider,
+    Standalone {
+        child: std::sync::Mutex<Option<std::process::Child>>,
     },
 }
 
@@ -323,80 +322,94 @@ impl DaemonHarness {
         Ok(setup)
     }
 
-    /// Launch a FUSE mode daemon.
+    /// Launch a standalone `agentfs-daemon` process listening on its own
+    /// Unix socket.  `DaemonMode::Fuse` is a misnomer here for historical
+    /// reasons — the stress harness doesn't need an actual FUSE mount.
+    /// It needs the daemon's control protocol (which `AgentFsClient`
+    /// speaks), and an `InMemory` backstore is sufficient for the
+    /// concurrency tests.  The earlier implementation tried to reuse
+    /// the daemon-managed FUSE mount and the `.agentfs/control` file
+    /// inside it, but that file is a virtual file exposed via FUSE
+    /// ioctls — `AgentFsClient` connects via `UnixStream`, which only
+    /// works against a real Unix domain socket.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn launch_fuse_daemon(inner: &mut DaemonHarnessInner) -> Result<DaemonSetupResult> {
-        use ah_fs_snapshots::{AgentFsMode, AgentFsProvider, FsSnapshotProvider};
-        use ah_fs_snapshots_traits::WorkingCopyMode;
+        use std::process::Command;
 
-        // Check if ah-fs-snapshots-daemon is running by looking for the default socket
-        let default_socket = ah_fs_snapshots_daemon::client::get_default_socket_path();
-        if !std::path::Path::new(&default_socket).exists() {
-            return Err(anyhow!(
-                "FUSE mode requires ah-fs-snapshots-daemon to be running. \
-                 Start it with: just start-ah-fs-snapshots-daemon"
-            ));
-        }
+        // Locate the agentfs-daemon binary in target/<profile>/.
+        let daemon_path = find_agentfs_daemon_binary()
+            .ok_or_else(|| anyhow!("agentfs-daemon binary not found in workspace target/"))?;
 
-        // Create temp directory for test repo if not provided
-        let working_dir = if let Some(dir) = &inner.config.working_dir {
-            dir.clone()
+        // Use the provided socket path or create one under a tempdir.
+        let temp_dir = if inner.config.socket_path.is_none() {
+            Some(
+                tempfile::Builder::new()
+                    .prefix("agentfs-stress-")
+                    .tempdir()
+                    .context("create tempdir for daemon socket")?,
+            )
         } else {
-            let temp_dir = tempfile::Builder::new()
-                .prefix("agentfs-stress-test-")
-                .tempdir()
-                .context("failed to create temp directory")?;
-
-            let working_dir = temp_dir.path().join("repo");
-            std::fs::create_dir_all(&working_dir)?;
-
-            let working_dir_clone = working_dir.clone();
-            inner._temp_dir = Some(temp_dir);
-            working_dir_clone
+            None
         };
+        let socket_path = inner.config.socket_path.clone().unwrap_or_else(|| {
+            temp_dir.as_ref().expect("tempdir created above").path().join("agentfs.sock")
+        });
+
+        // Use the provided working_dir or a child of the tempdir.
+        let working_dir = inner.config.working_dir.clone().unwrap_or_else(|| {
+            let dir = temp_dir.as_ref().expect("tempdir created above").path().join("repo");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        });
+        inner._temp_dir = temp_dir;
 
         info!(
+            daemon = %daemon_path.display(),
+            socket = %socket_path.display(),
             working_dir = %working_dir.display(),
-            "Launching FUSE daemon"
+            "Spawning standalone agentfs-daemon (InMemory backstore)"
         );
 
-        // Enable the experimental AgentFS provider
+        let mut cmd = Command::new(&daemon_path);
+        cmd.arg("--backstore-mode").arg("InMemory").arg(&socket_path);
 
-        // Create AgentFS provider with FUSE mode
-        let provider = AgentFsProvider::with_mode(AgentFsMode::Fuse);
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn {}", daemon_path.display()))?;
 
-        let workspace = provider
-            .prepare_writable_workspace(&working_dir, WorkingCopyMode::Isolated)
-            .context("failed to prepare AgentFS FUSE workspace")?;
-
-        // For FUSE mode, the workspace path is the mount point
-        let mount_point = workspace.exec_path;
-
-        // Socket path is at mount/.agentfs/control
-        let socket_path = mount_point.join(".agentfs").join("control");
-
+        // Wait for the socket to appear (daemon ready).  Bounded poll
+        // — the daemon listens almost immediately, so a few seconds is
+        // generous.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if socket_path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         if !socket_path.exists() {
             return Err(anyhow!(
-                "FUSE control file not found at {}",
+                "agentfs-daemon socket did not appear at {} within 10s",
                 socket_path.display()
             ));
         }
 
         debug!(
             socket = %socket_path.display(),
-            mount_point = %mount_point.display(),
-            "FUSE daemon started"
+            working_dir = %working_dir.display(),
+            pid = child.id(),
+            "agentfs-daemon ready"
         );
 
         let setup = DaemonSetupResult {
             socket_path,
-            working_dir: mount_point,
+            working_dir,
             mode: DaemonMode::Fuse,
         };
 
         inner.setup = Some(setup.clone());
-        inner.mode_state = Some(ModeState::Fuse {
-            _workspace: provider,
+        inner.mode_state = Some(ModeState::Standalone {
+            child: std::sync::Mutex::new(Some(child)),
         });
 
         Ok(setup)
@@ -425,12 +438,43 @@ impl DaemonHarness {
 
         info!("Stopping managed daemon");
 
+        // For standalone-spawned daemons, explicitly kill the child
+        // process and reap it.  `Child::drop` only closes its fds; the
+        // OS would otherwise leave the daemon running until the
+        // tempdir cleanup races with it.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(ModeState::Standalone { child }) = inner.mode_state.as_ref() {
+            if let Ok(mut guard) = child.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
         // Drop the mode state to trigger cleanup
         inner.mode_state = None;
         inner.setup = None;
 
         Ok(())
     }
+}
+
+/// Locate the `agentfs-daemon` binary built into the workspace's target
+/// directory.  Checks the same `target/<profile>/` layout the harness
+/// already uses for the FUSE host, preferring `release` over `debug`
+/// (matches the build the stress tests typically run against).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn find_agentfs_daemon_binary() -> Option<PathBuf> {
+    let workspace_target =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("target");
+    for profile in &["release", "debug"] {
+        let candidate = workspace_target.join(profile).join("agentfs-daemon");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 impl Drop for DaemonHarness {
