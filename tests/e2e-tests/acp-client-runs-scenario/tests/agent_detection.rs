@@ -170,8 +170,9 @@ fn test_agent_type_properties() {
     assert_eq!(AgentType::ClaudeCode.acp_args(), Vec::<&str>::new());
     assert_eq!(AgentType::ClaudeCode.proxy_agent_type(), "claude-code");
 
-    // Test Goose
-    assert_eq!(AgentType::Goose.binary_name(), "goose");
+    // Test Goose (uses goose-local wrapper for vendor v1.19.0 — see
+    // `binary_name`/`binary_names` docs and the rationale in agent_types.rs)
+    assert_eq!(AgentType::Goose.binary_name(), "goose-local");
     assert_eq!(AgentType::Goose.acp_args(), vec!["acp"]);
     assert_eq!(AgentType::Goose.proxy_agent_type(), "goose");
 
