@@ -13,6 +13,10 @@ import {
   type DaemonDiscoveryResult,
 } from './daemon-discovery.js';
 import { AgentFsController } from './agentfs.js';
+import {
+  AgentHarborChatSessionsController,
+  shouldRegisterWebviewSurface,
+} from './chat-sessions.js';
 import { AgentHarborScmController } from './scm.js';
 import { AgentHarborUriHandler } from './uri-handler.js';
 import { AgentHarborSidebarProvider } from './webview-host.js';
@@ -234,6 +238,10 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
   });
+  const chatSessions = new AgentHarborChatSessionsController(output, {
+    getDiagnostics: () => controller.getDiagnostics(),
+    refreshDaemonStatus: () => controller.refreshDaemonStatus(),
+  });
   const sidebar = new AgentHarborSidebarProvider(
     context.extensionUri,
     output,
@@ -265,11 +273,9 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     workspaceFolders,
     agentfs,
     scm,
+    chatSessions,
     sidebar,
     uriHandler,
-    vscode.window.registerWebviewViewProvider(AgentHarborSidebarProvider.viewType, sidebar, {
-      webviewOptions: { retainContextWhenHidden: true },
-    }),
     vscode.commands.registerCommand('agentHarbor.daemon.showDiagnostics', () => {
       controller.showDiagnostics();
     }),
@@ -289,11 +295,20 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     ),
   );
 
+  if (shouldRegisterWebviewSurface()) {
+    context.subscriptions.push(
+      vscode.window.registerWebviewViewProvider(AgentHarborSidebarProvider.viewType, sidebar, {
+        webviewOptions: { retainContextWhenHidden: true },
+      }),
+    );
+  }
+
   controller.start();
   windowBroker.start();
   workspaceFolders.start();
   agentfs.start();
   scm.start();
+  chatSessions.start();
   uriHandler.start();
 
   return {

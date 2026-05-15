@@ -285,6 +285,16 @@ function modeForSpecs(specs: string[]): 'activation' | 'auto-start' {
   return specs.some(spec => spec.includes('daemon-discovery.e2e.ts')) ? 'auto-start' : 'activation';
 }
 
+function surfaceForSpecs(specs: string[]): 'webview' | 'both' {
+  return specs.some(spec => spec.includes('chat-sessions.e2e.ts')) ? 'both' : 'webview';
+}
+
+function proposedApiArgsForSpecs(specs: string[]): Record<string, string> | undefined {
+  return specs.some(spec => spec.includes('chat-sessions.e2e.ts'))
+    ? { 'enable-proposed-api': 'agent-harbor.agent-harbor-vscode-extension' }
+    : undefined;
+}
+
 function requestedSpecsFromArgv(argv: string[]): string[] {
   const specs: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {
@@ -455,11 +465,15 @@ export const config: Options.Testrunner = {
         extensionPath: extensionRoot,
         storagePath: path.join(tmpRoot, 'storage'),
         ...(vscodeRuntime.binary ? { binary: vscodeRuntime.binary } : {}),
+        ...(proposedApiArgsForSpecs(requestedSpecsFromArgv(process.argv))
+          ? { vscodeArgs: proposedApiArgsForSpecs(requestedSpecsFromArgv(process.argv)) }
+          : {}),
         userSettings: {
           'agentHarbor.autoStartDaemon': harnessPaths.mode === 'auto-start',
           'agentHarbor.ahPath': harnessPaths.wrapper ?? process.env['AH_VSCODE_E2E_AH_BIN'] ?? 'ah',
           'agentHarbor.pidFilePath': harnessPaths.webuiPidFilePath,
           'agentHarbor.probeIntervalMs': 250,
+          'agentHarbor.sidebar.surface': surfaceForSpecs(requestedSpecsFromArgv(process.argv)),
         },
       },
     } as unknown as WebdriverIO.Capabilities,
@@ -476,11 +490,19 @@ export const config: Options.Testrunner = {
 
     const vscodeOptions = (capabilities as Record<string, unknown>)['wdio:vscodeOptions'] as {
       userSettings: Record<string, unknown>;
+      vscodeArgs?: Record<string, string>;
       binary?: string;
     };
 
     if (vscodeRuntime.binary) {
       vscodeOptions.binary = vscodeRuntime.binary;
+    }
+    vscodeOptions.userSettings['agentHarbor.sidebar.surface'] = surfaceForSpecs(specs);
+    const proposedApiArgs = proposedApiArgsForSpecs(specs);
+    if (proposedApiArgs === undefined) {
+      delete vscodeOptions.vscodeArgs;
+    } else {
+      vscodeOptions.vscodeArgs = proposedApiArgs;
     }
 
     if (mode === 'activation') {

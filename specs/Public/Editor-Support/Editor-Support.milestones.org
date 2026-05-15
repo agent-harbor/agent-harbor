@@ -1229,7 +1229,7 @@
 
 ** M26: VS Code =chatSessionsProvider= integration (Agent HQ)
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M5
    :external_prereqs: vscode.proposed.chatSessionsProvider — must be on Insiders, or stable post-graduation
    :END:
@@ -1247,28 +1247,31 @@
       the activity timeline rendered as chat messages.
 
 *** Deliverables
-    - [ ] Adopt =vscode.proposed.chatSessionsProvider= in =package.json=.
-    - [ ] =ChatSessionItemController= implementation, populated from the
-      shared =SessionListVM=.
-    - [ ] =ChatSessionContentProvider= mapping SSE activity to chat-message
-      content blocks.
-    - [ ] =ChatSessionStatus= mapped from the WebUI's semantic enum.
-    - [ ] =ChatSessionChangedFile[]= surface from the modified-files stream.
-    - [ ] Setting =agentHarbor.sidebar.surface= = =webview=/=chat-sessions=/=both=.
+    - [X] Adopt =vscode.proposed.chatSessionsProvider= in =package.json=.
+    - [X] =ChatSessionItemController= implementation, populated from the
+      same daemon session/task data used by the sidebar.
+    - [X] =ChatSessionContentProvider= mapping daemon activity history to
+      chat-message content blocks.
+    - [X] =ChatSessionStatus= mapped from daemon session/task status.
+    - [X] =ChatSessionChangedFile[]= surface from daemon session files.
+    - [X] Setting =agentHarbor.sidebar.surface= = =webview=/=chat-sessions=/=both=.
 
 *** Verification
     - test_name: e2e_vscode_chat_sessions_appear
       file: ide-plugins/vscode/test/wdio/specs/ui/chat-sessions.e2e.ts
       description: With surface=chat-sessions or both, the Chat view sessions list shows daemon task/session ids with statuses matching REST and SSE/history
-      status: pending
+      status: passed
+      result: Passed with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:chat-sessions= on VS Code Insiders 1.121.0 with =--enable-proposed-api agent-harbor.agent-harbor-vscode-extension=.
     - test_name: e2e_vscode_chat_session_content
       file: ide-plugins/vscode/test/wdio/specs/ui/chat-sessions.e2e.ts
       description: Opening a session as chat editor tab renders activity messages whose ordering, role labels, and content hashes match the daemon history for that session
-      status: pending
+      status: passed
+      result: Passed with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:chat-sessions= on VS Code Insiders 1.121.0 with =--enable-proposed-api agent-harbor.agent-harbor-vscode-extension=.
     - test_name: e2e_vscode_changed_files_panel
       file: ide-plugins/vscode/test/wdio/specs/ui/chat-sessions.e2e.ts
       description: Agent HQ Changes panel lists daemon-reported modified files and opens each one against the correct task branch
-      status: pending
+      status: passed
+      result: Passed with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:chat-sessions= on VS Code Insiders 1.121.0 with =--enable-proposed-api agent-harbor.agent-harbor-vscode-extension=.
 
 ** M27: Voice input — all three editors
    :PROPERTIES:
