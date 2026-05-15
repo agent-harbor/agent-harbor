@@ -2350,6 +2350,41 @@ impl fuser::Filesystem for AgentFsFuse {
                     Ok(()) => {
                         self.passthrough_ready = true;
                         info!("Passthrough capability negotiated with kernel");
+                        // Force ``attr_ttl = 0`` once passthrough is engaged.
+                        // Passthrough writes go straight to the backing file
+                        // and the FUSE protocol's WRITE reply carries no
+                        // attr update, so a kernel-cached ``inode.size``
+                        // becomes stale the moment a sibling process writes
+                        // via passthrough.  The kernel then short-circuits
+                        // a concurrent reader's ``read(2)`` to ``min(N,
+                        // cached_size)``, returning a zero-length read on
+                        // a non-empty file.  ``attr_ttl = 0`` makes every
+                        // operation that touches attrs re-issue ``GETATTR``,
+                        // hitting our ``getattr_in_branch`` which does a
+                        // fresh ``fs::metadata`` on the backing file via
+                        // ``refresh_node_backing_size_if_passthrough``.
+                        //
+                        // The cost is one extra ``GETATTR`` per attr-touching
+                        // op, but passthrough already round-trips kernel<->FUSE
+                        // for every open, so the relative overhead is small
+                        // — and the alternative is the documented residual
+                        // ~5% flake under
+                        // ``passthrough_many_subprocesses_concurrent_create_read``
+                        // (measured at HEAD before this change).
+                        //
+                        // Non-passthrough mounts (e.g. InMemory backstore
+                        // where ``open_passthrough_backing_file`` returns
+                        // ``Unsupported``) keep the configured TTL because
+                        // WRITE there goes through the FUSE handler and our
+                        // in-core ``stream.size`` stays consistent.
+                        if !self.attr_ttl.is_zero() {
+                            info!(
+                                target: "agentfs::fuse",
+                                previous_ms = self.attr_ttl.as_millis() as u64,
+                                "Forcing attr_ttl=0 because passthrough is active"
+                            );
+                            self.attr_ttl = Duration::ZERO;
+                        }
                     }
                     Err(unsupported) => {
                         self.passthrough_ready = false;
