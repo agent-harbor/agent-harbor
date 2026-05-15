@@ -906,7 +906,7 @@
 
 ** M17: Page-object library — saturation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M10 M14
    :END:
 
@@ -920,29 +920,29 @@
       page-object struct with =wait_for_*=, =parse=, and assertion helpers.
 
 *** Deliverables
-    - [ ] SidePanel — including a =parse(&mut dyn EditorHost) -> Result<Self>=
+    - [X] SidePanel — including a =parse(&mut dyn EditorHost) -> Result<Self>=
       that uses the editor's test-mode introspection helper.
-    - [ ] HeaderRow — daemon status, New Task button.
-    - [ ] ActiveTasksSection — fold state, task rows, filter, count, dropdown
+    - [X] HeaderRow — daemon status, New Task button.
+    - [X] ActiveTasksSection — fold state, task rows, filter, count, dropdown
       semantics.
-    - [ ] FocusedTaskHeader — title, agent count, stream picker, action row.
-    - [ ] ActivityTimeline — wait_for_card, expand_card, toggle_auto_follow,
+    - [X] FocusedTaskHeader — title, agent count, stream picker, action row.
+    - [X] ActivityTimeline — wait_for_card, expand_card, toggle_auto_follow,
       search.
-    - [ ] ActivityCard — kind, summary, expanded body for each of the seven
+    - [X] ActivityCard — kind, summary, expanded body for each of the seven
       card types.
-    - [ ] TaskEntryView — field-by-field accessors, submit, save_draft.
-    - [ ] ReplyOverlay — text accessor, type_text, submit, voice toggle.
-    - [ ] Notifications — channel routing indicator, banner text.
+    - [X] TaskEntryView — field-by-field accessors, submit, save_draft.
+    - [X] ReplyOverlay — text accessor, type_text, submit, voice toggle.
+    - [X] Notifications — channel routing indicator, banner text.
 
 *** Verification
     - test_name: test_page_objects_parse_emacs_side_panel
       file: tests/ide-e2e/harness/tests/page_object_emacs.rs
       description: With a real Emacs running the single-task scenario, every page object's parse() returns structures that match daemon task/session ids, timeline history, and focused branch metadata
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-harness --test page_object_emacs=; real Emacs batch helper reported side-panel state matching daemon task/session ids, timeline history/statuses, modified files, daemon diff metadata, and absent branch metadata for the in-place repo mode.
     - test_name: test_page_objects_parse_neovim_side_panel
       file: tests/ide-e2e/harness/tests/page_object_neovim.rs
       description: With a real Neovim running the single-task scenario, every page object's parse() returns structures that match daemon task/session ids, timeline history, and focused branch metadata
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-harness --test page_object_neovim=; real =nvim --headless= helper reported side-panel state matching daemon task/session ids, timeline history/statuses, modified files, daemon diff metadata, and absent branch metadata for the in-place repo mode.
 
 ** M18: Multiplexer-routed "Open in new instance" — Emacs + Vim
    :PROPERTIES:

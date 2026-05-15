@@ -350,6 +350,22 @@ This exercises the same buffer-local model used by interactive editing."
   (interactive)
   (quit-window t))
 
+(defun agent-harbor-task-entry-test-state ()
+  "Return structured state for task-entry page-object tests."
+  (let ((buffer (get-buffer agent-harbor-task-entry-buffer-name)))
+    (if (not (buffer-live-p buffer))
+        '((visible . :false)
+          (fields . nil)
+          (lastError . nil)
+          (lastResponse . nil)
+          (submitting . :false))
+      (with-current-buffer buffer
+        `((visible . ,(if (get-buffer-window buffer t) t :false))
+          (fields . ,agent-harbor-task-entry--fields)
+          (lastError . ,agent-harbor-task-entry--last-error)
+          (lastResponse . ,agent-harbor-task-entry--last-response)
+          (submitting . :false))))))
+
 (provide 'agent-harbor-task-entry)
 
 ;;; agent-harbor-task-entry.el ends here

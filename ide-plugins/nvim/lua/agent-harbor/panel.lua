@@ -830,16 +830,34 @@ function M.side_panel_state()
   local diff_status = selected_task_diff_status()
   local diff_files = vim.deepcopy(selected_task_diff_files())
   local feedback = selected_pending_feedback()
+  local selected_id = selected_task_id()
   return {
     daemon = {
       state = daemon.state,
       endpoint = daemon.endpoint,
       error = daemon.last_error,
     },
+    header = {
+      newTaskButtonVisible = false,
+    },
     tasks = tasks,
-    selectedTaskId = selected_task_id(),
+    activeTasks = {
+      filter = nil,
+      count = #tasks,
+      dropdownAvailable = #tasks > 0,
+    },
+    selectedTaskId = selected_id,
     selectedSessionId = selected_session_id(),
     selectedBranchId = selected_branch_id(),
+    focusedTask = {
+      title = task and task_title(task) or nil,
+      status = task and task_status(task) or nil,
+      taskId = selected_id,
+      agentCount = #selected_sessions(),
+      streamOptions = selected_id and session_ids_for_task(selected_id) or {},
+      actionRow = { "reply", "new-task" },
+      branchId = selected_branch_id(),
+    },
     focusedTitle = task and task_title(task) or nil,
     focusedStatus = task and task_status(task) or nil,
     pendingFeedbackTaskIds = pending_feedback_task_ids(),
@@ -855,6 +873,10 @@ function M.side_panel_state()
     } or {},
     replyOverlay = require("agent-harbor.reply").test_state(),
     taskEntry = require("agent-harbor.task-entry").test_state(),
+    notifications = {
+      channelRoutingIndicator = nil,
+      bannerText = daemon.last_error or (feedback and feedback_question(feedback) or nil),
+    },
     panel = {
       error = state.last_error,
       activeSseCount = active_sse_count,
@@ -862,6 +884,10 @@ function M.side_panel_state()
     accordionCollapsed = state.accordion_collapsed and true or false,
     timelineEventCount = history_total,
     sseEventCount = state.sse_event_count,
+    timeline = {
+      autoFollow = true,
+      searchQuery = nil,
+    },
     timelineCards = state.render.timeline_cards or {},
     modifiedFiles = state.render.modified_files or {},
     daemonDiffModifiedFiles = diff_files,

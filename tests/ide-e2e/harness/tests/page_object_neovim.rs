@@ -1,0 +1,45 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod page_object_support;
+
+use anyhow::Result;
+use ide_e2e_harness::ScenarioHarness;
+use page_object_support::{
+    RealPanelHost, SINGLE_TASK_ASSERTION_ID, SINGLE_TASK_TITLE, all_task_history,
+    assert_page_objects_match_daemon, configure_short_socket_dir, parse_all_page_objects,
+    post_single_task, scenario_path, task_diff_files, task_sessions,
+};
+
+#[tokio::test]
+async fn test_page_objects_parse_neovim_side_panel() -> Result<()> {
+    configure_short_socket_dir()?;
+    let mut harness =
+        ScenarioHarness::start(scenario_path("single-task-impl-then-review.yaml")).await?;
+    harness.health_check().await?;
+
+    let posted = post_single_task(
+        &harness,
+        "page-object-neovim",
+        SINGLE_TASK_ASSERTION_ID,
+        SINGLE_TASK_TITLE,
+    )
+    .await?;
+    let daemon = all_task_history(&harness, &posted.task_id).await?;
+    let daemon_sessions = task_sessions(&harness, &posted.task_id).await?;
+    let daemon_diff_files = task_diff_files(&harness, &posted.task_id).await?;
+
+    let mut host = RealPanelHost::neovim(&harness, &posted.task_id);
+    let parsed = parse_all_page_objects(&mut host).await?;
+    assert_page_objects_match_daemon(
+        &parsed,
+        &posted,
+        &daemon,
+        &daemon_sessions,
+        &daemon_diff_files,
+        true,
+    )?;
+
+    harness.shutdown().await?;
+    Ok(())
+}

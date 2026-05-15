@@ -224,6 +224,31 @@ When FEEDBACK is nil, remove any existing overlay."
     (overlay-put agent-harbor-reply--overlay 'agent-harbor-feedback-id
                  (agent-harbor-reply-feedback-id feedback))))
 
+(defun agent-harbor-reply-test-state ()
+  "Return structured reply overlay and popup state for page-object tests."
+  (let* ((overlay-visible (and (overlayp agent-harbor-reply--overlay)
+                               (overlay-buffer agent-harbor-reply--overlay)))
+         (reply-buffer (get-buffer agent-harbor-reply-buffer-name))
+         (popup-visible (and (buffer-live-p reply-buffer)
+                             (get-buffer-window reply-buffer t))))
+    `((visible . ,(if overlay-visible t :false))
+      (taskId . ,(and overlay-visible
+                      (overlay-get agent-harbor-reply--overlay
+                                   'agent-harbor-task-id)))
+      (feedbackId . ,(and overlay-visible
+                          (overlay-get agent-harbor-reply--overlay
+                                       'agent-harbor-feedback-id)))
+      (text . ,(if (buffer-live-p reply-buffer)
+                   (with-current-buffer reply-buffer
+                     (buffer-substring-no-properties (point-min) (point-max)))
+                 ""))
+      (voiceEnabled . :false)
+      (popupVisible . ,(if popup-visible t :false))
+      (lastError . ,(and (buffer-live-p reply-buffer)
+                         (with-current-buffer reply-buffer
+                           agent-harbor-reply--last-error)))
+      (lastResponse . nil))))
+
 (provide 'agent-harbor-reply)
 
 ;;; agent-harbor-reply.el ends here

@@ -640,6 +640,7 @@
     `((daemon . ((state . ,(symbol-name agent-harbor-daemon-state))
                  (endpoint . ,agent-harbor-daemon-endpoint)
                  (error . ,agent-harbor-daemon-last-error)))
+      (header . ((newTaskButtonVisible . t)))
       (tasks . ,(vconcat
                  (mapcar (lambda (task)
                            `((id . ,(agent-harbor-sidebar--task-id task))
@@ -655,6 +656,17 @@
                                                           (agent-harbor-sidebar--task-sessions-for
                                                            (agent-harbor-sidebar--task-id task))))))))
                          agent-harbor-sidebar--tasks)))
+      (activeTasks . ((filter . nil)
+                      (count . ,(length agent-harbor-sidebar--tasks))
+                      (dropdownAvailable . ,(if agent-harbor-sidebar--tasks t :false))))
+      (focusedTask . ((title . ,(and task (agent-harbor-sidebar--task-title task)))
+                      (status . ,(and task (agent-harbor-sidebar--task-status task)))
+                      (taskId . ,task-id)
+                      (agentCount . ,(length sessions))
+                      (streamOptions . ,(vconcat
+                                         (mapcar #'agent-harbor-sidebar--session-id sessions)))
+                      (actionRow . ,(vconcat '("reply" "new-task")))
+                      (branchId . ,(agent-harbor-sidebar--selected-branch-id))))
       (selectedTaskId . ,task-id)
       (selectedSessionId . ,(agent-harbor-sidebar--selected-session-id))
       (selectedBranchId . ,(agent-harbor-sidebar--selected-branch-id))
@@ -672,17 +684,32 @@
                                         (agent-harbor-sidebar--selected-pending-feedback))
                                        "confirmation")
                             '("reply-quick-approve" "reply-quick-reject"))))
-      (replyOverlay . ,(when (and (overlayp agent-harbor-reply--overlay)
-                                  (overlay-buffer agent-harbor-reply--overlay))
-                         `((taskId . ,(overlay-get agent-harbor-reply--overlay
-                                                    'agent-harbor-task-id))
-                           (feedbackId . ,(overlay-get agent-harbor-reply--overlay
-                                                        'agent-harbor-feedback-id)))))
+      (replyOverlay . ,(agent-harbor-reply-test-state))
+      (taskEntry . ,(agent-harbor-task-entry-test-state))
+      (notifications . ((channelRoutingIndicator . nil)
+                        (bannerText . ,(or agent-harbor-daemon-last-error
+                                           (when-let ((feedback (agent-harbor-sidebar--selected-pending-feedback)))
+                                             (agent-harbor-sidebar--get "question" feedback))))))
       (accordionCollapsed . ,(and agent-harbor-sidebar--accordion-collapsed-p t))
       (timelineEventCount . ,history-total)
       (sseEventCount . ,agent-harbor-sidebar--sse-event-count)
+      (timeline . ((autoFollow . ,(if (bound-and-true-p agent-harbor-timeline-auto-follow)
+                                      t
+                                    :false))
+                   (searchQuery . nil)))
       (timelineCards . ,(vconcat cards))
-      (modifiedFiles . ,(vconcat (agent-harbor-sidebar--modified-files))))))
+      (modifiedFiles . ,(vconcat (agent-harbor-sidebar--modified-files)))
+      (daemonDiffModifiedFiles . ,(vconcat
+                                   (when task-id
+                                     (gethash task-id agent-harbor-sidebar--task-diff-files))))
+      (daemonDiff . ((ok . ,(if (and task-id
+                                      (gethash task-id agent-harbor-sidebar--task-diff-files))
+                                 t
+                               :false))
+                     (error . nil)
+                     (modifiedFiles . ,(vconcat
+                                        (when task-id
+                                          (gethash task-id agent-harbor-sidebar--task-diff-files)))))))))
 
 (provide 'agent-harbor-sidebar)
 
