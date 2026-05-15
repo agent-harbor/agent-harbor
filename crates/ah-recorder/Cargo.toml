@@ -21,6 +21,7 @@ ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 # Workspace dependencies
 anyhow = { workspace = true }
 

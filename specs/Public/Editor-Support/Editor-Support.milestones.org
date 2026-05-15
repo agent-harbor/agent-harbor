@@ -1498,7 +1498,7 @@
 
 ** M32: AHR slim mode — =vcs-delta= payload
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M28 M29
    :END:
 
@@ -1512,21 +1512,31 @@
       reproduces the agent's working tree on import for VCS-tracked files.
 
 *** Deliverables
-    - [ ] AHR format extension per [[file:../AgentFS/Cross-Machine-Branch-Sharing.md][Cross-Machine-Branch-Sharing.md]] §AHR.
-    - [ ] =ah agent record export= flag and implementation.
-    - [ ] =ah agent record import <ahr>= registers as a local import.
-    - [ ] Default exclusion list (=node_modules/=, =target/=, =.cache/=, etc.)
+    - [X] AHR format extension per [[file:../AgentFS/Cross-Machine-Branch-Sharing.md][Cross-Machine-Branch-Sharing.md]] §AHR.
+    - [X] =ah agent record export= flag and implementation. The historical
+      =ah agent record <command> ...= clap shape is preserved; =export= and
+      =import= are intercepted as reserved command words before the recorder
+      path, so a literal executable named =export= or =import= must be invoked
+      through a wrapper or absolute path.
+    - [X] =ah agent record import <ahr>= registers as a local import.
+    - [X] Default exclusion list (=node_modules/=, =target/=, =.cache/=, etc.)
       detected per-language from manifest top-level files.
 
 *** Verification
     - test_name: e2e_ahr_slim_round_trip
-      file: tests/ide-e2e/ahr_slim.rs
+      file: crates/ah-rest-server/tests/complete_editor_support_m32_ahr_slim.rs
       description: Record a scenario; export with --include-snapshot=slim; import on a second daemon; verify VCS-tracked files reproduce byte-identical; excluded files show fetch-needed errors when the source host is unreachable
-      status: pending
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-rest-server --test complete_editor_support_m32_ahr_slim=; closest buildable E2E crate is =ah-rest-server= because no root =tests/ide-e2e= AHR crate exists. The test starts source and receiver daemons, exports a slim AHR via the =ah agent record export= implementation, imports via the AHR import path, reads the dirty VCS-tracked source file through the returned AgentFS mount path byte-identically, and verifies dirty =.gitignore= plus a tracked dirty =target/debug/generated.bin= are omitted and fail with =fetch-needed-offline= import evidence.
     - test_name: e2e_ahr_slim_size_budget
-      file: tests/ide-e2e/ahr_slim.rs
+      file: crates/ah-rest-server/tests/complete_editor_support_m32_ahr_slim.rs
       description: For a typical feature-branch session, slim AHR is under 10 MB
-      status: pending
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-rest-server --test complete_editor_support_m32_ahr_slim=; fixture includes a 12 MiB tracked dirty default-excluded =target/= blob and asserts the slim AHR stays under 10 MiB and materially smaller than carrying generated content.
+    - test_name: just test-rust-package ah-recorder
+      description: Existing AHR read/replay tests plus new =SNAPSHOT_MANIFEST=, =SNAPSHOT_BLOB=, and =SNAPSHOT_INDEX= lower-level round trips pass.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-recorder=.
+    - test_name: just test-rust-package ah-cli --lib
+      description: CLI library tests compile/pass with =record export/import= compatibility dispatcher.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-cli --lib=.
 
 ** M33: AHR full mode — =full-snapshot= payload
    :PROPERTIES:

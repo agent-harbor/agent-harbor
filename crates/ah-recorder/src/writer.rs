@@ -10,7 +10,7 @@ use crate::format::{AhrBlockHeader, Record};
 use anyhow::{Context, Result};
 use brotli::enc::BrotliEncoderParams;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, trace};
@@ -191,6 +191,13 @@ impl AhrWriter {
             Record::Mark(_) => 12 + 8,
             Record::Snapshot(r) => 12 + 8 + 8 + 4 + 4 + 2 + r.label.len(), // header + snapshot_id + anchor_byte + event indices + label_len + label bytes
             Record::AgentEvent(r) => 12 + 4 + 1 + 4 + r.payload.len(), // header + event_idx + kind_tag + payload_len + payload
+            Record::SnapshotManifest(r) => 12 + 4 + r.json.len(),
+            Record::SnapshotBlob(r) => {
+                12 + 1 + 2 + 1 + 8 + 8 + r.algorithm.len() + r.hash.len() + r.bytes.len()
+            }
+            Record::SnapshotIndex(r) => {
+                12 + 4 + r.entries.iter().map(|entry| 2 + 8 + 4 + entry.hash.len()).sum::<usize>()
+            }
         };
 
         self.current_records.push(record);
@@ -237,6 +244,21 @@ impl AhrWriter {
         self.file.sync_all().context("Failed to sync AHR file")?;
 
         Ok(())
+    }
+
+    /// Append one record in its own flushed block and return the block's file offset.
+    ///
+    /// Snapshot payload export uses this to build a stable `SNAPSHOT_INDEX`
+    /// without changing the normal streaming recorder's buffering behaviour.
+    pub fn append_record_sync_with_location(&mut self, record: Record) -> Result<u64> {
+        if !self.current_records.is_empty() {
+            self.flush_block(false)?;
+        }
+        let offset = self.file.stream_position().context("Failed to query AHR file offset")?;
+        self.append_record(record)?;
+        self.flush_block(false)?;
+        self.file.sync_all().context("Failed to sync AHR file")?;
+        Ok(offset)
     }
 
     /// Flush the current buffered records to disk without finalizing.

@@ -7,6 +7,7 @@ use crate::{
     error::{ServerError, ServerResult},
     state::AppState,
 };
+use ah_recorder::AhrSnapshotPayloadReader;
 use ah_rest_api_contract::{
     AgentFsBranchStatusResponse, AgentFsManifestQuery, AgentFsManifestResponse,
     AgentFsPrefetchRequest, AgentFsPrefetchResponse, CreateAgentFsImportRequest,
@@ -15,6 +16,7 @@ use ah_rest_api_contract::{
 use axum::{
     Json,
     body::Body,
+    body::Bytes,
     extract::{Path, Query, State},
     http::{
         HeaderName, HeaderValue,
@@ -88,6 +90,33 @@ pub async fn create_import(
         tokio::task::spawn_blocking(move || snapshots.create_import(request))
             .await
             .map_err(|err| ServerError::Internal(format!("AgentFS import task failed: {err}")))??;
+    Ok(Json(response))
+}
+
+pub async fn create_ahr_import(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> ServerResult<Json<CreateAgentFsImportResponse>> {
+    let snapshots = state.agentfs_snapshots.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        let temp = tempfile::NamedTempFile::new().map_err(|err| {
+            ServerError::Internal(format!("failed to create temporary AHR import file: {err}"))
+        })?;
+        std::fs::write(temp.path(), &body).map_err(|err| {
+            ServerError::Internal(format!("failed to stage AHR import upload: {err}"))
+        })?;
+        let payload = AhrSnapshotPayloadReader::new(temp.path())
+            .read_payload()
+            .map_err(|err| ServerError::BadRequest(format!("failed to read AHR payload: {err}")))?
+            .ok_or_else(|| {
+                ServerError::BadRequest(
+                    "AHR file does not contain a SNAPSHOT_MANIFEST payload".to_string(),
+                )
+            })?;
+        snapshots.create_import_from_ahr_payload(payload)
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("AgentFS AHR import task failed: {err}")))??;
     Ok(Json(response))
 }
 

@@ -150,8 +150,12 @@ impl AhrReader {
                     event_kind_tag: agent_event.event_kind_tag,
                     payload: agent_event.payload,
                 },
-                Record::Input(_) | Record::Mark(_) => {
-                    // Skip input and mark records for now
+                Record::Input(_)
+                | Record::Mark(_)
+                | Record::SnapshotManifest(_)
+                | Record::SnapshotBlob(_)
+                | Record::SnapshotIndex(_) => {
+                    // Skip non-timeline records for replay/event views.
                     continue;
                 }
             };

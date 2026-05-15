@@ -39,6 +39,7 @@ pub mod open;
 pub(crate) mod parallel_query;
 pub mod plan;
 pub(crate) mod provider_discovery;
+pub mod record_snapshot_cmd;
 pub mod repo;
 pub mod research_cmd;
 pub mod rest_branch_cmd;

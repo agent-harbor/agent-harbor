@@ -21,6 +21,7 @@ pub mod pty_utils;
 #[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
 pub mod snapshot_association;
+pub mod snapshot_payload;
 pub mod snapshots;
 pub mod terminal_state;
 pub mod writer;
@@ -28,8 +29,9 @@ pub mod writer;
 // Re-export key types for convenience
 pub use event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 pub use format::{
-    AhrBlockHeader, REC_DATA, REC_RESIZE, REC_SNAPSHOT, RecData, RecResize, RecSnapshot, Record,
-    SNAPSHOT_NO_EXPECTED_EVENT,
+    AhrBlockHeader, REC_DATA, REC_RESIZE, REC_SNAPSHOT, REC_SNAPSHOT_BLOB, REC_SNAPSHOT_INDEX,
+    REC_SNAPSHOT_MANIFEST, RecData, RecResize, RecSnapshot, RecSnapshotBlob, RecSnapshotIndex,
+    RecSnapshotManifest, Record, SNAPSHOT_NO_EXPECTED_EVENT, SnapshotIndexEntry,
 };
 pub use ipc::{
     IpcClient, IpcCommand, IpcServer, IpcServerConfig, Request as IpcRequest,
@@ -52,6 +54,10 @@ pub use pty_utils::{
     setup_controlling_terminal,
 };
 pub use snapshot_association::{NO_EXPECTED_EVENT, SnapshotEventAssociation};
+pub use snapshot_payload::{
+    AhrSnapshotPayload, AhrSnapshotPayloadReader, SnapshotBlobPayload, SnapshotPayloadIndex,
+    append_snapshot_payload,
+};
 pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,
 };

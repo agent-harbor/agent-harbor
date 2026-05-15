@@ -13,6 +13,7 @@ use agentfs_core::{
     FsCore, FsError, MaterializationMode, SnapshotId,
     config::{BackstoreMode, OverlayConfig},
 };
+use ah_recorder::AhrSnapshotPayload;
 use ah_rest_api_contract::{
     AgentFsBranchDiffResponse, AgentFsBranchInfo, AgentFsBranchReference,
     AgentFsBranchStatusResponse, AgentFsFetchStatus, AgentFsImportErrorEvidence,
@@ -110,6 +111,10 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         &self,
         request: CreateAgentFsImportRequest,
     ) -> ServerResult<CreateAgentFsImportResponse>;
+    fn create_import_from_ahr_payload(
+        &self,
+        payload: AhrSnapshotPayload,
+    ) -> ServerResult<CreateAgentFsImportResponse>;
     fn delete_import(&self, import_id: &str) -> ServerResult<DeleteAgentFsImportResponse>;
     fn prefetch_branch(
         &self,
@@ -193,6 +198,7 @@ struct ImportedBranchRuntime {
     import_id: String,
     branch_id: String,
     source_base_url: Url,
+    ahr_offline_source: bool,
     token: Option<String>,
     manifest: AgentFsManifestResponse,
     cas: DiskBlobStore,
@@ -1328,6 +1334,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             import_id.clone(),
             spec.local_branch_id.clone(),
             spec.source_base_url,
+            false,
             request.token,
             manifest,
             self.cas.clone(),
@@ -1353,6 +1360,94 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             branch_id: spec.local_branch_id,
             mount_path: mount_path.to_string_lossy().to_string(),
             source_url: request.url,
+        })
+    }
+
+    fn create_import_from_ahr_payload(
+        &self,
+        payload: AhrSnapshotPayload,
+    ) -> ServerResult<CreateAgentFsImportResponse> {
+        for blob in payload.blobs.values() {
+            if blob.algorithm != "b3" {
+                return Err(ServerError::BadRequest(format!(
+                    "unsupported AHR snapshot blob algorithm '{}'",
+                    blob.algorithm
+                )));
+            }
+            let actual = blake3::hash(&blob.bytes).to_hex().to_string();
+            if actual != blob.hash {
+                return Err(ServerError::BadRequest(format!(
+                    "AHR snapshot blob '{}' failed verification: computed {}",
+                    blob.hash, actual
+                )));
+            }
+            self.cas
+                .write_blob(
+                    &blob.bytes,
+                    BlobOrigin::Imported {
+                        imported_at: SystemTime::now(),
+                    },
+                )
+                .map_err(|err| {
+                    ServerError::Internal(format!("failed to store AHR snapshot blob: {err}"))
+                })?;
+        }
+
+        let import_id = Uuid::new_v4().to_string();
+        for hash in payload.blobs.keys() {
+            self.cas.pin_blob(hash, &import_id).map_err(|err| {
+                ServerError::Internal(format!("failed to pin AHR snapshot blob: {err}"))
+            })?;
+        }
+
+        let branch_id = if payload.manifest.source_kind == "branch" {
+            payload.manifest.source_id.clone()
+        } else {
+            format!("snapshot-{}", payload.manifest.snapshot_id)
+        };
+        let source_url = format!("agent-harbor://fs/ahr/{}", payload.manifest.manifest_hash);
+        let source_base_url = Url::parse("http://127.0.0.1:9").map_err(|err| {
+            ServerError::Internal(format!("failed to construct offline AHR source URL: {err}"))
+        })?;
+        let mount_path = self.import_mount_path(&import_id);
+        remove_dir_all_if_exists(mount_path.parent().unwrap_or(&mount_path))?;
+        fs::create_dir_all(&mount_path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to create AgentFS AHR import mount '{}': {err}",
+                mount_path.display()
+            ))
+        })?;
+
+        let runtime = Arc::new(ImportedBranchRuntime::new(
+            import_id.clone(),
+            branch_id.clone(),
+            source_base_url,
+            true,
+            None,
+            payload.manifest,
+            self.cas.clone(),
+        )?);
+        let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
+        let imported = ImportedBranch {
+            import_id: import_id.clone(),
+            branch_id: branch_id.clone(),
+            mount_path: mount_path.clone(),
+            runtime,
+            _mount_session: mount_session,
+        };
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        state.imports_by_branch.insert(branch_id.clone(), import_id.clone());
+        state.imports.insert(import_id.clone(), imported);
+
+        Ok(CreateAgentFsImportResponse {
+            import_id,
+            branch_id,
+            mount_path: mount_path.to_string_lossy().to_string(),
+            source_url,
         })
     }
 
@@ -1632,6 +1727,7 @@ impl ImportedBranchRuntime {
         import_id: String,
         branch_id: String,
         source_base_url: Url,
+        ahr_offline_source: bool,
         token: Option<String>,
         manifest: AgentFsManifestResponse,
         cas: DiskBlobStore,
@@ -1641,6 +1737,7 @@ impl ImportedBranchRuntime {
             import_id,
             branch_id,
             source_base_url,
+            ahr_offline_source,
             token,
             manifest,
             cas,
@@ -1881,6 +1978,20 @@ impl ImportedBranchRuntime {
         }
 
         self.record_source_request();
+        if self.ahr_offline_source {
+            let message = format!(
+                "AgentFS blob '{}' for '{}' was not carried in the AHR slim payload; source host is unreachable/offline and lazy fetch is required",
+                entry.hash, entry.path
+            );
+            self.record_error(
+                "fetch-needed-offline",
+                Some(entry.path.clone()),
+                Some(entry.hash.clone()),
+                None,
+                message.clone(),
+            );
+            return Err(ServerError::Internal(message));
+        }
         let url = self
             .source_base_url
             .join(&format!("/api/v1/agentfs/blobs/b3/{}", entry.hash))

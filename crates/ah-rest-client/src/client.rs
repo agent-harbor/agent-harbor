@@ -361,6 +361,26 @@ impl RestClient {
         self.post("/api/v1/agentfs/imports", request).await
     }
 
+    /// Import an AHR file carrying an AgentFS snapshot payload.
+    pub async fn create_agentfs_ahr_import(
+        &self,
+        bytes: Vec<u8>,
+    ) -> RestClientResult<CreateAgentFsImportResponse> {
+        let url = self.base_url.join("/api/v1/agentfs/imports/ahr")?;
+        let mut request = self
+            .http_client
+            .post(url)
+            .header(CONTENT_TYPE, "application/vnd.ah.ahr")
+            .body(bytes);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(response.json::<CreateAgentFsImportResponse>().await?)
+    }
+
     /// Delete a local AgentFS import.
     pub async fn delete_agentfs_import(
         &self,

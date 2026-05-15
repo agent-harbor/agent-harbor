@@ -3408,6 +3408,8 @@ Execution model:
 
 ```text
 ah agent record [OPTIONS] [--] <COMMAND> [ARGS...]
+ah agent record export <SESSION_ID> --include-snapshot <none|slim> --out <FILE> [--remote-server <URL>]
+ah agent record import <FILE.ahr> [--remote-server <URL>]
 
 DESCRIPTION
   Record terminal output of any command with byte-perfect fidelity. Captures PTY output, resize events, and timing for replay/analysis. Provides real-time snapshot detection for UI interaction. Used internally by `ah agent start` for session recording.
@@ -3426,6 +3428,25 @@ ARGUMENTS
   COMMAND                    Command to execute and record
   ARGS                       Arguments for the command
 ```
+
+`record export` and `record import` are compatibility subcommands recognized
+before launching the historical `record <COMMAND>` path. A command literally
+named `export` or `import` should be invoked through a wrapper or absolute path
+to avoid that reserved-word dispatch.
+
+Snapshot-carrying export modes:
+
+- `--include-snapshot=none` preserves the default non-snapshot export behavior.
+- `--include-snapshot=slim` writes AgentFS `SNAPSHOT_MANIFEST`,
+  `SNAPSHOT_BLOB`, and `SNAPSHOT_INDEX` AHR records for the selected/latest
+  session AgentFS branch or snapshot. Slim mode carries only VCS-tracked dirty
+  or modified blobs after `.gitignore` and generated/cache exclusions
+  (`target/`, `node_modules/`, `.cache/`, `__pycache__/`, etc.). The manifest
+  still exposes omitted paths; reads of omitted blobs after import report a
+  fetch-needed/offline error if the source host is unavailable.
+
+`record import` uploads an AHR to the local/remote daemon and returns the
+read-only AgentFS import mount path.
 
 BEHAVIOR:
 

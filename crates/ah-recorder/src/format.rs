@@ -25,6 +25,20 @@ pub const REC_INPUT: u8 = 2;
 pub const REC_MARK: u8 = 3;
 pub const REC_SNAPSHOT: u8 = 4;
 pub const REC_AGENT_EVENT: u8 = 5;
+/// AgentFS snapshot manifest payload record.
+///
+/// Carries the JSON representation of `AgentFsManifestResponse` from the
+/// REST sync protocol. This stable tag intentionally matches the section kind
+/// allocated by `specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md`.
+pub const REC_SNAPSHOT_MANIFEST: u8 = 0x10;
+/// AgentFS CAS blob payload record.
+///
+/// The record header carries algorithm/hash and payload-size metadata; the
+/// body carries either compressed or raw blob bytes depending on the
+/// `compressed` flag.
+pub const REC_SNAPSHOT_BLOB: u8 = 0x11;
+/// Snapshot blob index record mapping hash to AHR record location.
+pub const REC_SNAPSHOT_INDEX: u8 = 0x12;
 
 /// Event kind tag constants for RecAgentEvent.
 /// Maps to ObservedEventKind discriminants for quick filtering without JSON deserialization.
@@ -497,6 +511,210 @@ pub struct RecAgentEvent {
     pub payload: Vec<u8>,
 }
 
+/// AgentFS manifest payload embedded in an AHR file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecSnapshotManifest {
+    pub header: RecHeader,
+    pub len: u32,
+    pub json: Vec<u8>,
+}
+
+impl RecSnapshotManifest {
+    pub fn new(ts_ns: u64, json: Vec<u8>) -> Self {
+        Self {
+            header: RecHeader::new(REC_SNAPSHOT_MANIFEST, ts_ns),
+            len: json.len() as u32,
+            json,
+        }
+    }
+
+    pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<()> {
+        self.header.write_to(&mut w)?;
+        w.write_u32::<LittleEndian>(self.len)?;
+        w.write_all(&self.json)?;
+        Ok(())
+    }
+
+    pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
+        let len = r.read_u32::<LittleEndian>()?;
+        let mut json = vec![0u8; len as usize];
+        r.read_exact(&mut json)?;
+        Ok(Self { header, len, json })
+    }
+}
+
+/// One AgentFS CAS blob embedded in an AHR file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecSnapshotBlob {
+    pub header: RecHeader,
+    pub algorithm: String,
+    pub hash: String,
+    pub compressed: bool,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl RecSnapshotBlob {
+    pub fn new(
+        ts_ns: u64,
+        algorithm: String,
+        hash: String,
+        compressed: bool,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            header: RecHeader::new(REC_SNAPSHOT_BLOB, ts_ns),
+            algorithm,
+            hash,
+            compressed,
+            compressed_size,
+            uncompressed_size,
+            bytes,
+        }
+    }
+
+    pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<()> {
+        self.header.write_to(&mut w)?;
+        let algorithm = self.algorithm.as_bytes();
+        let hash = self.hash.as_bytes();
+        if algorithm.len() > u8::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot blob algorithm is too long",
+            ));
+        }
+        if hash.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot blob hash is too long",
+            ));
+        }
+        w.write_u8(algorithm.len() as u8)?;
+        w.write_u16::<LittleEndian>(hash.len() as u16)?;
+        w.write_u8(u8::from(self.compressed))?;
+        w.write_u64::<LittleEndian>(self.compressed_size)?;
+        w.write_u64::<LittleEndian>(self.uncompressed_size)?;
+        w.write_all(algorithm)?;
+        w.write_all(hash)?;
+        w.write_all(&self.bytes)?;
+        Ok(())
+    }
+
+    pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
+        let algorithm_len = r.read_u8()? as usize;
+        let hash_len = r.read_u16::<LittleEndian>()? as usize;
+        let compressed = match r.read_u8()? {
+            0 => false,
+            1 => true,
+            value => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid snapshot blob compressed flag: {value}"),
+                ));
+            }
+        };
+        let compressed_size = r.read_u64::<LittleEndian>()?;
+        let uncompressed_size = r.read_u64::<LittleEndian>()?;
+        let mut algorithm_bytes = vec![0u8; algorithm_len];
+        r.read_exact(&mut algorithm_bytes)?;
+        let mut hash_bytes = vec![0u8; hash_len];
+        r.read_exact(&mut hash_bytes)?;
+        let mut bytes = vec![0u8; compressed_size as usize];
+        r.read_exact(&mut bytes)?;
+        let algorithm = String::from_utf8(algorithm_bytes).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid UTF-8 in snapshot blob algorithm: {err}"),
+            )
+        })?;
+        let hash = String::from_utf8(hash_bytes).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid UTF-8 in snapshot blob hash: {err}"),
+            )
+        })?;
+        Ok(Self {
+            header,
+            algorithm,
+            hash,
+            compressed,
+            compressed_size,
+            uncompressed_size,
+            bytes,
+        })
+    }
+}
+
+/// A lookup entry for one carried snapshot blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotIndexEntry {
+    pub hash: String,
+    pub block_offset: u64,
+    pub record_index: u32,
+}
+
+/// Index mapping blob hashes to approximate AHR record locations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecSnapshotIndex {
+    pub header: RecHeader,
+    pub entries: Vec<SnapshotIndexEntry>,
+}
+
+impl RecSnapshotIndex {
+    pub fn new(ts_ns: u64, entries: Vec<SnapshotIndexEntry>) -> Self {
+        Self {
+            header: RecHeader::new(REC_SNAPSHOT_INDEX, ts_ns),
+            entries,
+        }
+    }
+
+    pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<()> {
+        self.header.write_to(&mut w)?;
+        w.write_u32::<LittleEndian>(self.entries.len() as u32)?;
+        for entry in &self.entries {
+            let hash = entry.hash.as_bytes();
+            if hash.len() > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snapshot index hash is too long",
+                ));
+            }
+            w.write_u16::<LittleEndian>(hash.len() as u16)?;
+            w.write_u64::<LittleEndian>(entry.block_offset)?;
+            w.write_u32::<LittleEndian>(entry.record_index)?;
+            w.write_all(hash)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
+        let count = r.read_u32::<LittleEndian>()? as usize;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let hash_len = r.read_u16::<LittleEndian>()? as usize;
+            let block_offset = r.read_u64::<LittleEndian>()?;
+            let record_index = r.read_u32::<LittleEndian>()?;
+            let mut hash_bytes = vec![0u8; hash_len];
+            r.read_exact(&mut hash_bytes)?;
+            let hash = String::from_utf8(hash_bytes).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid UTF-8 in snapshot index hash: {err}"),
+                )
+            })?;
+            entries.push(SnapshotIndexEntry {
+                hash,
+                block_offset,
+                record_index,
+            });
+        }
+        Ok(Self { header, entries })
+    }
+}
+
 impl RecAgentEvent {
     pub fn new(ts_ns: u64, event_idx: u32, event_kind_tag: u8, payload: Vec<u8>) -> Self {
         Self {
@@ -540,6 +758,9 @@ pub enum Record {
     Mark(RecMark),
     Snapshot(RecSnapshot),
     AgentEvent(RecAgentEvent),
+    SnapshotManifest(RecSnapshotManifest),
+    SnapshotBlob(RecSnapshotBlob),
+    SnapshotIndex(RecSnapshotIndex),
 }
 
 impl Record {
@@ -552,6 +773,9 @@ impl Record {
             Record::Mark(r) => r.header.ts_ns,
             Record::Snapshot(r) => r.header.ts_ns,
             Record::AgentEvent(r) => r.header.ts_ns,
+            Record::SnapshotManifest(r) => r.header.ts_ns,
+            Record::SnapshotBlob(r) => r.header.ts_ns,
+            Record::SnapshotIndex(r) => r.header.ts_ns,
         }
     }
 
@@ -564,6 +788,9 @@ impl Record {
             Record::Mark(r) => r.write_to(w),
             Record::Snapshot(r) => r.write_to(w),
             Record::AgentEvent(r) => r.write_to(w),
+            Record::SnapshotManifest(r) => r.write_to(w),
+            Record::SnapshotBlob(r) => r.write_to(w),
+            Record::SnapshotIndex(r) => r.write_to(w),
         }
     }
 
@@ -580,6 +807,15 @@ impl Record {
             REC_MARK => Record::Mark(RecMark::read_from(&mut cursor, header)?),
             REC_SNAPSHOT => Record::Snapshot(RecSnapshot::read_from(&mut cursor, header)?),
             REC_AGENT_EVENT => Record::AgentEvent(RecAgentEvent::read_from(&mut cursor, header)?),
+            REC_SNAPSHOT_MANIFEST => {
+                Record::SnapshotManifest(RecSnapshotManifest::read_from(&mut cursor, header)?)
+            }
+            REC_SNAPSHOT_BLOB => {
+                Record::SnapshotBlob(RecSnapshotBlob::read_from(&mut cursor, header)?)
+            }
+            REC_SNAPSHOT_INDEX => {
+                Record::SnapshotIndex(RecSnapshotIndex::read_from(&mut cursor, header)?)
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -602,6 +838,13 @@ impl Record {
             REC_MARK => Ok(Record::Mark(RecMark::read_from(r, header)?)),
             REC_SNAPSHOT => Ok(Record::Snapshot(RecSnapshot::read_from(r, header)?)),
             REC_AGENT_EVENT => Ok(Record::AgentEvent(RecAgentEvent::read_from(r, header)?)),
+            REC_SNAPSHOT_MANIFEST => Ok(Record::SnapshotManifest(RecSnapshotManifest::read_from(
+                r, header,
+            )?)),
+            REC_SNAPSHOT_BLOB => Ok(Record::SnapshotBlob(RecSnapshotBlob::read_from(r, header)?)),
+            REC_SNAPSHOT_INDEX => Ok(Record::SnapshotIndex(RecSnapshotIndex::read_from(
+                r, header,
+            )?)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unknown record tag: {}", header.tag),
@@ -758,6 +1001,57 @@ mod tests {
         assert_eq!(decoded.event_idx, 42);
         assert_eq!(decoded.event_kind_tag, EVENT_TAG_TOOL_EXECUTION);
         assert_eq!(decoded.payload, payload);
+    }
+
+    #[test]
+    fn test_snapshot_manifest_record_roundtrip() {
+        let record = RecSnapshotManifest::new(123, br#"{"version":1}"#.to_vec());
+        let mut buf = Vec::new();
+        record.write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(buf);
+        let header = RecHeader::read_from(&mut cursor).unwrap();
+        assert_eq!(header.tag, REC_SNAPSHOT_MANIFEST);
+        let decoded = RecSnapshotManifest::read_from(&mut cursor, header).unwrap();
+        assert_eq!(decoded, record);
+    }
+
+    #[test]
+    fn test_snapshot_blob_record_roundtrip() {
+        let record = RecSnapshotBlob::new(
+            124,
+            "b3".to_string(),
+            "abc123".to_string(),
+            false,
+            5,
+            5,
+            b"hello".to_vec(),
+        );
+        let mut buf = Vec::new();
+        record.write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(buf);
+        let header = RecHeader::read_from(&mut cursor).unwrap();
+        assert_eq!(header.tag, REC_SNAPSHOT_BLOB);
+        let decoded = RecSnapshotBlob::read_from(&mut cursor, header).unwrap();
+        assert_eq!(decoded, record);
+    }
+
+    #[test]
+    fn test_snapshot_index_record_roundtrip() {
+        let record = RecSnapshotIndex::new(
+            125,
+            vec![SnapshotIndexEntry {
+                hash: "abc123".to_string(),
+                block_offset: 48,
+                record_index: 7,
+            }],
+        );
+        let mut buf = Vec::new();
+        record.write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(buf);
+        let header = RecHeader::read_from(&mut cursor).unwrap();
+        assert_eq!(header.tag, REC_SNAPSHOT_INDEX);
+        let decoded = RecSnapshotIndex::read_from(&mut cursor, header).unwrap();
+        assert_eq!(decoded, record);
     }
 
     /// Verifies RecAgentEvent works with an empty payload.

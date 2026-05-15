@@ -326,6 +326,11 @@ impl Server {
             )
             .route("/agentfs/imports", post(handlers::agentfs::create_import))
             .route(
+                "/agentfs/imports/ahr",
+                post(handlers::agentfs::create_ahr_import)
+                    .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+            )
+            .route(
                 "/agentfs/imports/:id",
                 delete(handlers::agentfs::delete_import),
             )

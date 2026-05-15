@@ -1671,6 +1671,7 @@ dependencies = [
  "ah-domain-types",
  "ah-ipc",
  "ah-passthrough-protocol",
+ "ah-rest-api-contract",
  "anyhow",
  "brotli 7.0.0",
  "byteorder",
