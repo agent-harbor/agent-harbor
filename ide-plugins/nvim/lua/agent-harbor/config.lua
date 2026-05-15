@@ -55,6 +55,7 @@ local defaults = {
   reply = {
     overlay_height = 5,
   },
+  cross_task_files = "preview",
   workspace = {
     on_switch_modified = "prompt",
     floating = {
@@ -77,8 +78,16 @@ local function deep_extend(base, override)
   return vim.tbl_deep_extend("force", base or {}, override or {})
 end
 
+local function validate_cross_task_files(mode)
+  if mode == nil or mode == "preview" or mode == "switch" or mode == "new-tab" then
+    return
+  end
+  error("unsupported agent-harbor cross_task_files mode: " .. tostring(mode))
+end
+
 function M.setup(opts)
   M.options = deep_extend(vim.deepcopy(defaults), opts or {})
+  validate_cross_task_files(M.options.cross_task_files)
   return M.options
 end
 

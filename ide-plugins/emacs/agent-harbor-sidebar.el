@@ -14,6 +14,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'subr-x)
+(require 'url-util)
 (require 'agent-harbor-daemon)
 (require 'agent-harbor-rest)
 (require 'agent-harbor-reply)
@@ -41,6 +42,13 @@
   :type 'number
   :group 'agent-harbor-sidebar)
 
+(defcustom agent-harbor-cross-task-files 'preview
+  "How Agent Harbor opens files from non-focused task timeline cards."
+  :type '(choice (const :tag "Read-only preview" preview)
+                 (const :tag "Switch to task branch" switch)
+                 (const :tag "Open in new frame" new-frame))
+  :group 'agent-harbor-sidebar)
+
 (defvar agent-harbor-sidebar--tasks nil)
 (defvar agent-harbor-sidebar--task-sessions (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--task-branches (make-hash-table :test #'equal))
@@ -55,11 +63,15 @@
 (defvar agent-harbor-sidebar--accordion-collapsed-p nil)
 (defvar agent-harbor-sidebar--last-error nil)
 (defvar agent-harbor-sidebar--refresh-timer nil)
+(defvar-local agent-harbor-preview nil)
+(defvar-local agent-harbor-preview-branch-id nil)
+(defvar-local agent-harbor-preview-path nil)
 
 (defvar agent-harbor-sidebar-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map agent-harbor-timeline-mode-map)
     (define-key map (kbd "RET") #'agent-harbor-sidebar-select-task)
+    (define-key map [mouse-1] #'agent-harbor-sidebar-mouse-1)
     (define-key map (kbd "TAB") #'agent-harbor-sidebar-tab)
     (define-key map (kbd "+") #'agent-harbor-sidebar-new-task)
     (define-key map (kbd "N") #'agent-harbor-sidebar-new-task)
@@ -181,6 +193,15 @@
   (or (agent-harbor-sidebar--get "agentfs_branch_id" session)
       (agent-harbor-sidebar--get "agentfsBranchId" session)))
 
+(defun agent-harbor-sidebar--branch-name (branch)
+  "Return human-readable daemon BRANCH name."
+  (agent-harbor-sidebar--get "name" branch))
+
+(defun agent-harbor-sidebar--branch-workspace-path (branch)
+  "Return daemon workspace path for BRANCH."
+  (or (agent-harbor-sidebar--get "workspacePath" branch)
+      (agent-harbor-sidebar--get "workspace_path" branch)))
+
 (defun agent-harbor-sidebar--selected-task ()
   "Return the selected task alist."
   (or (cl-find agent-harbor-sidebar--selected-task-id
@@ -230,6 +251,64 @@
                for session = (gethash session-id agent-harbor-sidebar--full-sessions)
                for branch = (and session (agent-harbor-sidebar--branch-id session))
                when branch return branch)))
+
+(defun agent-harbor-sidebar--task-id-for-session (session-id)
+  "Return the task id that owns SESSION-ID."
+  (cl-loop for task in agent-harbor-sidebar--tasks
+           for task-id = (agent-harbor-sidebar--task-id task)
+           when (member session-id (agent-harbor-sidebar--session-ids-for-task task-id))
+           return task-id))
+
+(defun agent-harbor-sidebar--branch-for-id-or-name (branch-ref)
+  "Return daemon branch metadata matching BRANCH-REF id or name."
+  (cl-find-if
+   (lambda (branch)
+     (or (equal (agent-harbor-sidebar--get "id" branch) branch-ref)
+         (equal (agent-harbor-sidebar--branch-name branch) branch-ref)))
+   (agent-harbor-rest-list-branches-raw)))
+
+(defun agent-harbor-sidebar--agentfs-uri-from-text (text)
+  "Return an agentfs URI embedded in TEXT, if any."
+  (when (and text (string-match "\\bagentfs://[^[:space:])>'\"]+" text))
+    (match-string 0 text)))
+
+(defun agent-harbor-sidebar--agentfs-preview (uri)
+  "Parse URI into a preview alist."
+  (when (and uri (string-prefix-p "agentfs://" uri))
+    (let* ((without-scheme (substring uri (length "agentfs://")))
+           (parts (split-string without-scheme "/" t))
+           (branch-ref (car parts))
+           (path-parts (cdr parts)))
+      (when (equal branch-ref "branches")
+        (setq branch-ref (car path-parts)
+              path-parts (cdr path-parts)))
+      (when (and branch-ref path-parts)
+        `((uri . ,uri)
+          (branchRef . ,(url-unhex-string branch-ref))
+          (path . ,(mapconcat #'url-unhex-string path-parts "/")))))))
+
+(defun agent-harbor-sidebar--preview-uri-for-card (card branch-id)
+  "Return an agentfs preview URI for CARD in BRANCH-ID."
+  (or (agent-harbor-sidebar--agentfs-uri-from-text
+       (or (agent-harbor-sidebar--get "text" card) ""))
+      (when (and (equal (agent-harbor-sidebar--get "type" card) "edited")
+                 branch-id
+                 (agent-harbor-sidebar--get "filePath" card))
+        (concat "agentfs://"
+                (url-hexify-string branch-id)
+                "/"
+                (url-hexify-string (agent-harbor-sidebar--get "filePath" card))))))
+
+(defun agent-harbor-sidebar--card-with-preview (card session task-id)
+  "Attach preview metadata to CARD for SESSION and TASK-ID."
+  (let ((branch-id (or (agent-harbor-sidebar--branch-id session)
+                       (agent-harbor-sidebar--branch-id-for-task task-id))))
+    (if-let ((uri (agent-harbor-sidebar--preview-uri-for-card card branch-id)))
+      (append `((previewUri . ,uri)
+                (sourceTaskId . ,task-id)
+                (branchId . ,branch-id))
+              card)
+      card)))
 
 (defun agent-harbor-sidebar--feedback-created-at (feedback)
   "Return FEEDBACK created timestamp string."
@@ -408,7 +487,28 @@
 
 (defun agent-harbor-sidebar--timeline-cards ()
   "Return rendered timeline cards for the selected task."
-  (agent-harbor-timeline-cards (agent-harbor-sidebar--timeline-session-events)))
+  (let ((selected-id (agent-harbor-sidebar--selected-task-id))
+        cards)
+    (dolist (task agent-harbor-sidebar--tasks)
+      (let* ((task-id (agent-harbor-sidebar--task-id task))
+             (selected (equal task-id selected-id)))
+        (dolist (session (agent-harbor-sidebar--task-sessions-for task-id))
+          (let* ((session-id (agent-harbor-sidebar--session-id session))
+                 (session-cards
+                  (agent-harbor-timeline-cards
+                   (list (cons session-id
+                               (or (gethash session-id agent-harbor-sidebar--session-events)
+                                   nil))))))
+            (dolist (card session-cards)
+              (let ((with-preview
+                     (agent-harbor-sidebar--card-with-preview card session task-id)))
+                (when (or selected
+                          (agent-harbor-sidebar--get "previewUri" with-preview))
+                  (push with-preview cards))))))))
+    (sort (nreverse cards)
+          (lambda (left right)
+            (< (or (agent-harbor-sidebar--get "timestamp" left) 0)
+               (or (agent-harbor-sidebar--get "timestamp" right) 0))))))
 
 (defun agent-harbor-sidebar--modified-files ()
   "Return modified files for the selected task."
@@ -584,26 +684,150 @@
 (defun agent-harbor-sidebar-select-task ()
   "Select and focus a task through `completing-read'."
   (interactive)
-  (let* ((candidates (agent-harbor-sidebar--completion-candidates))
-         (choice (completing-read "Agent Harbor task: "
-                                  (mapcar #'car candidates)
-                                  nil t nil nil (caar candidates)))
-         (task-id (cdr (assoc choice candidates))))
-    (unless task-id
-      (setq task-id choice))
-    (when (and task-id (not (equal task-id agent-harbor-sidebar--selected-task-id)))
-      (let ((session-ids (agent-harbor-sidebar--session-ids-for-task task-id))
-            (branch-id (agent-harbor-sidebar--branch-id-for-task task-id)))
-        (when session-ids
-          (condition-case err
-              (agent-harbor-workspace-reroot task-id session-ids branch-id)
-            (user-error
-             (unless (string-match-p "No AgentFS branch found" (error-message-string err))
-               (signal (car err) (cdr err))))))))
-    (setq agent-harbor-sidebar--selected-task-id task-id
-          agent-harbor-sidebar--accordion-collapsed-p nil)
-    (agent-harbor-sidebar-render)
-    task-id))
+  (unless (agent-harbor-sidebar-open-card-at-point)
+    (let* ((candidates (agent-harbor-sidebar--completion-candidates))
+           (choice (completing-read "Agent Harbor task: "
+                                    (mapcar #'car candidates)
+                                    nil t nil nil (caar candidates)))
+           (task-id (cdr (assoc choice candidates))))
+      (unless task-id
+        (setq task-id choice))
+      (when (and task-id (not (equal task-id agent-harbor-sidebar--selected-task-id)))
+        (let ((session-ids (agent-harbor-sidebar--session-ids-for-task task-id))
+              (branch-id (agent-harbor-sidebar--branch-id-for-task task-id)))
+          (when session-ids
+            (condition-case err
+                (agent-harbor-workspace-reroot task-id session-ids branch-id)
+              (user-error
+               (unless (string-match-p "No AgentFS branch found" (error-message-string err))
+                 (signal (car err) (cdr err))))))))
+      (setq agent-harbor-sidebar--selected-task-id task-id
+            agent-harbor-sidebar--accordion-collapsed-p nil)
+      (agent-harbor-sidebar-render)
+      task-id)))
+
+(defun agent-harbor-sidebar-mouse-1 (event)
+  "Open a preview card or select a task at mouse EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (or (agent-harbor-sidebar-open-card-at-point)
+      (agent-harbor-sidebar-select-task)))
+
+(defun agent-harbor-sidebar--preview-banner (branch-id path)
+  "Return the read-only preview banner for BRANCH-ID PATH."
+  (format "AgentFS preview is read-only: %s/%s" branch-id path))
+
+(defun agent-harbor-sidebar--open-preview-buffer (file root branch-id path)
+  "Open FILE as a read-only preview rooted at ROOT for BRANCH-ID PATH."
+  (let* ((default-directory (file-name-as-directory root))
+         (buffer (find-file-noselect file t)))
+    (with-current-buffer buffer
+      (setq-local default-directory (file-name-as-directory root))
+      (setq-local buffer-read-only t)
+      (setq-local agent-harbor-preview t)
+      (setq-local agent-harbor-preview-branch-id branch-id)
+      (setq-local agent-harbor-preview-path path)
+      (setq-local header-line-format
+                  (propertize (agent-harbor-sidebar--preview-banner branch-id path)
+                              'face 'agent-harbor-feedback-banner)))
+    (pop-to-buffer buffer)
+    buffer))
+
+(defun agent-harbor-sidebar--clear-preview-buffer-state (buffer)
+  "Clear Agent Harbor preview metadata from BUFFER before normal editing."
+  (with-current-buffer buffer
+    (let ((preview-banner
+           (and (stringp header-line-format)
+                (string-prefix-p "AgentFS preview is read-only:"
+                                 (substring-no-properties header-line-format)))))
+      (setq-local buffer-read-only nil)
+      (dolist (variable '(agent-harbor-preview
+                          agent-harbor-preview-branch-id
+                          agent-harbor-preview-path))
+        (when (local-variable-p variable)
+          (kill-local-variable variable)))
+      (when preview-banner
+        (kill-local-variable 'header-line-format)))))
+
+(defun agent-harbor-sidebar--open-normal-file (file root)
+  "Open FILE normally with `default-directory' rooted at ROOT."
+  (let* ((default-directory (file-name-as-directory root))
+         (buffer (find-file-noselect file)))
+    (with-current-buffer buffer
+      (setq-local default-directory (file-name-as-directory root)))
+    (agent-harbor-sidebar--clear-preview-buffer-state buffer)
+    (pop-to-buffer buffer)
+    buffer))
+
+(defun agent-harbor-sidebar--reroot-to-cross-task (task-id branch-id)
+  "Re-root the current editor context to TASK-ID BRANCH-ID."
+  (unless task-id
+    (user-error "Unable to resolve source task for AgentFS preview"))
+  (agent-harbor-workspace-reroot
+   task-id
+   (agent-harbor-sidebar--session-ids-for-task task-id)
+   branch-id)
+  (setq agent-harbor-sidebar--selected-task-id task-id
+        agent-harbor-sidebar--accordion-collapsed-p nil)
+  (agent-harbor-sidebar-render))
+
+(defun agent-harbor-sidebar--make-cross-task-frame ()
+  "Create and select a frame for a cross-task open."
+  (condition-case err
+      (let ((frame (make-frame)))
+        (select-frame-set-input-focus frame)
+        frame)
+    (error
+     (if noninteractive
+         (progn
+           (message "Unable to create cross-task frame in batch Emacs: %s"
+                    (error-message-string err))
+           (selected-frame))
+       (signal (car err) (cdr err))))))
+
+(defun agent-harbor-sidebar--open-card-preview (card)
+  "Open the AgentFS preview represented by CARD."
+  (let* ((parsed (agent-harbor-sidebar--agentfs-preview
+                  (agent-harbor-sidebar--get "previewUri" card)))
+         (branch-ref (agent-harbor-sidebar--get "branchRef" parsed))
+         (path (agent-harbor-sidebar--get "path" parsed))
+         (branch (and branch-ref
+                      (agent-harbor-sidebar--branch-for-id-or-name branch-ref)))
+         (branch-id (agent-harbor-sidebar--get "id" branch))
+         (root (agent-harbor-sidebar--branch-workspace-path branch))
+         (source-task-id (or (agent-harbor-sidebar--get "sourceTaskId" card)
+                             (and branch-id
+                                  (cl-loop for task in agent-harbor-sidebar--tasks
+                                           for task-id = (agent-harbor-sidebar--task-id task)
+                                           when (equal branch-id
+                                                       (agent-harbor-sidebar--branch-id-for-task
+                                                        task-id))
+                                           return task-id))))
+         (file (and root path (expand-file-name path root))))
+    (unless (and branch-id root path file)
+      (user-error "Unable to resolve AgentFS preview for %s"
+                  (agent-harbor-sidebar--get "previewUri" card)))
+    (pcase agent-harbor-cross-task-files
+      ('preview
+       (agent-harbor-sidebar--open-preview-buffer file root branch-id path))
+      ('switch
+       (agent-harbor-sidebar--reroot-to-cross-task source-task-id branch-id)
+       (agent-harbor-sidebar--open-normal-file file root))
+      ('new-frame
+       (agent-harbor-sidebar--make-cross-task-frame)
+       (agent-harbor-sidebar--reroot-to-cross-task source-task-id branch-id)
+       (agent-harbor-sidebar--open-normal-file file root))
+      (_
+       (user-error "unsupported agent-harbor-cross-task-files mode: %s"
+                   agent-harbor-cross-task-files)))))
+
+(defun agent-harbor-sidebar-open-card-at-point ()
+  "Open the preview card at point when one is available."
+  (interactive)
+  (when-let* ((card (get-text-property (point) 'agent-harbor-card-data))
+              (_ (agent-harbor-sidebar--get "previewUri" card)))
+    (agent-harbor-sidebar--open-card-preview card)
+    t))
 
 (defun agent-harbor-sidebar-new-task ()
   "Open the Agent Harbor task-entry buffer from the sidebar."
@@ -712,6 +936,31 @@
                      (modifiedFiles . ,(vconcat
                                         (when task-id
                                           (gethash task-id agent-harbor-sidebar--task-diff-files)))))))))
+
+(defun agent-harbor-test-cross-task-preview-state ()
+  "Return state from the current cross-task file buffer."
+  (let ((buffer (current-buffer)))
+    `((bufferName . ,(buffer-name buffer))
+      (fileName . ,buffer-file-name)
+      (defaultDirectory . ,default-directory)
+      (readOnly . ,(if buffer-read-only t :json-false))
+      (modified . ,(if (buffer-modified-p) t :json-false))
+      (preview . ,(if (and (boundp 'agent-harbor-preview)
+                           agent-harbor-preview)
+                      t
+                    :json-false))
+      (headerLine . ,(if (stringp header-line-format)
+                         (substring-no-properties header-line-format)
+                       (format-mode-line header-line-format)))
+      (branchId . ,(and (boundp 'agent-harbor-preview-branch-id)
+                        agent-harbor-preview-branch-id))
+      (path . ,(and (boundp 'agent-harbor-preview-path)
+                    agent-harbor-preview-path))
+      (workspace . ,(agent-harbor-workspace-current-state))
+      (frameCount . ,(length (frame-list)))
+      (selectedFrameDefaultDirectory . ,(with-selected-frame (selected-frame)
+                                          default-directory))
+      (content . ,(buffer-substring-no-properties (point-min) (point-max))))))
 
 (provide 'agent-harbor-sidebar)
 

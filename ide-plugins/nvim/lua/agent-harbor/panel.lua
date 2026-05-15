@@ -18,6 +18,7 @@ local state = {
   winid = nil,
   timer = nil,
   tasks = {},
+  branches = {},
   task_sessions = {},
   full_sessions = {},
   session_events = {},
@@ -40,6 +41,7 @@ local state = {
 }
 
 M.state = state
+M.preview_namespace = vim.api.nvim_create_namespace("agent-harbor-preview")
 
 local function get(value, key)
   if type(value) ~= "table" then
@@ -64,6 +66,18 @@ local function branch_id(session)
   return get(session, "agentfsBranchId") or get(session, "agentfs_branch_id")
 end
 
+local function branch_name(branch)
+  return get(branch, "name")
+end
+
+local function branch_workspace_path(branch)
+  return get(branch, "workspacePath") or get(branch, "workspace_path")
+end
+
+local function branch_session_id(branch)
+  return get(branch, "sessionId") or get(branch, "session_id")
+end
+
 local function session_status(session)
   return get(session, "status") or "unknown"
 end
@@ -80,6 +94,18 @@ local function session_ids_for_task(id)
     end
   end
   return ids
+end
+
+local function task_id_for_session(sid)
+  for _, task in ipairs(state.tasks) do
+    local id = task_id(task)
+    for _, session in ipairs(task_sessions_for(id)) do
+      if session_id(session) == sid then
+        return id
+      end
+    end
+  end
+  return nil
 end
 
 local function labels_from_full_session(id)
@@ -313,6 +339,140 @@ local function history_events(history)
   return out
 end
 
+local function path_escape_local(value)
+  value = tostring(value or "")
+  if type(vim.uri_encode) == "function" then
+    local ok, encoded = pcall(vim.uri_encode, value, "rfc3986")
+    if ok then
+      return encoded
+    end
+  end
+  return (value:gsub("([^A-Za-z0-9_.~-])", function(ch)
+    return string.format("%%%02X", string.byte(ch))
+  end))
+end
+
+local function uri_unescape(value)
+  local decoded = tostring(value or ""):gsub("%%(%x%x)", function(hex)
+    return string.char(tonumber(hex, 16))
+  end)
+  return decoded
+end
+
+local function encode_path_segments(value)
+  local segments = {}
+  for segment in tostring(value or ""):gmatch("[^/]+") do
+    table.insert(segments, path_escape_local(segment))
+  end
+  return table.concat(segments, "/")
+end
+
+local function agentfs_uri_from_text(text)
+  return tostring(text or ""):match("agentfs://[^%s%)%>'\"]+")
+end
+
+local function parse_agentfs_uri(uri)
+  if type(uri) ~= "string" or not uri:find("^agentfs://") then
+    return nil
+  end
+  local body = uri:sub(#"agentfs://" + 1)
+  local parts = {}
+  for segment in body:gmatch("[^/]+") do
+    table.insert(parts, uri_unescape(segment))
+  end
+  local branch_ref = parts[1]
+  local path_start = 2
+  if branch_ref == "branches" then
+    branch_ref = parts[2]
+    path_start = 3
+  end
+  if not branch_ref or not parts[path_start] then
+    return nil
+  end
+  local path_parts = {}
+  for index = path_start, #parts do
+    table.insert(path_parts, parts[index])
+  end
+  return {
+    uri = uri,
+    branchRef = branch_ref,
+    path = table.concat(path_parts, "/"),
+  }
+end
+
+function M.preview_uri_for_card(card, session)
+  local explicit = agentfs_uri_from_text(card and card.text)
+  if explicit then
+    return explicit
+  end
+  local branch = branch_id(session)
+  if card and card.type == "edited" and branch and card.filePath then
+    return "agentfs://" .. path_escape_local(branch) .. "/" .. encode_path_segments(card.filePath)
+  end
+  return nil
+end
+
+local function branch_id_for_task(id)
+  for _, session in ipairs(task_sessions_for(id)) do
+    local branch = branch_id(session)
+    if branch then
+      return branch
+    end
+  end
+  for _, sid in ipairs(session_ids_for_task(id)) do
+    local full = state.full_sessions[sid]
+    local branch = branch_id(full)
+    if branch then
+      return branch
+    end
+    for _, candidate in ipairs(state.branches or {}) do
+      if branch_session_id(candidate) == sid then
+        return get(candidate, "id")
+      end
+    end
+  end
+  return nil
+end
+
+local function branch_from_cache(branch_ref)
+  for _, branch in ipairs(state.branches or {}) do
+    if get(branch, "id") == branch_ref or branch_name(branch) == branch_ref then
+      return branch
+    end
+  end
+  return nil
+end
+
+local function refresh_branches()
+  local ok, branches = pcall(rest.list_branches, daemon.endpoint, { timeout_ms = 1500 })
+  if ok and type(branches) == "table" then
+    state.branches = branches
+  else
+    state.branches = {}
+  end
+end
+
+local function branch_for_id_or_name(branch_ref)
+  local cached = branch_from_cache(branch_ref)
+  if cached then
+    return cached
+  end
+  local ok, branches = pcall(rest.list_branches, daemon.endpoint, { timeout_ms = 1500 })
+  if ok and type(branches) == "table" then
+    state.branches = branches
+    for _, branch in ipairs(branches) do
+      if get(branch, "id") == branch_ref or branch_name(branch) == branch_ref then
+        return branch
+      end
+    end
+  end
+  return nil
+end
+
+local function preview_banner(branch, path)
+  return ("AgentFS preview is read-only: %s/%s"):format(branch, path)
+end
+
 local function start_sse(id)
   if state.sse_clients[id] or not daemon.endpoint then
     return
@@ -393,6 +553,7 @@ function M.refresh()
         state.full_sessions[session_id(session)] = session
       end
     end
+    refresh_branches()
 
     local selected_exists = false
     for _, task in ipairs(state.tasks) do
@@ -447,7 +608,37 @@ local function timeline_session_events()
 end
 
 local function timeline_cards()
-  return timeline.cards(timeline_session_events())
+  local selected = selected_task_id()
+  local cards = {}
+  for _, task in ipairs(state.tasks) do
+    local id = task_id(task)
+    local is_selected = id == selected
+    for _, session in ipairs(task_sessions_for(id)) do
+      local sid = session_id(session)
+      local session_cards = timeline.cards({
+        { sessionId = sid, events = sid and state.session_events[sid] or {} },
+      })
+      for _, card in ipairs(session_cards) do
+        card.sourceTaskId = id
+        card.branchId = branch_id(session) or branch_id_for_task(id)
+        card.previewUri = M.preview_uri_for_card(card, { agentfsBranchId = card.branchId })
+        if is_selected or card.previewUri then
+          card.__order = #cards + 1
+          table.insert(cards, card)
+        end
+      end
+    end
+  end
+  table.sort(cards, function(left, right)
+    if left.timestamp == right.timestamp then
+      return (left.__order or 0) < (right.__order or 0)
+    end
+    return left.timestamp < right.timestamp
+  end)
+  for _, card in ipairs(cards) do
+    card.__order = nil
+  end
+  return cards
 end
 
 local function modified_files()
@@ -626,6 +817,12 @@ function M.render()
   end
   for _, mark in ipairs(extmarks) do
     mark.line = mark.line + timeline_start
+    if mark.card and mark.card.previewUri then
+      state.line_map[mark.line + 1] = {
+        preview_card = true,
+        card = mark.card,
+      }
+    end
   end
 
   local cursor = nil
@@ -771,7 +968,112 @@ function M.select_task(id)
   end
 end
 
+local function set_preview_buffer_state(bufnr, branch_id_value, path, root)
+  vim.bo[bufnr].readonly = true
+  vim.bo[bufnr].modifiable = false
+  vim.b[bufnr].agent_harbor_preview = true
+  vim.b[bufnr].agent_harbor_preview_branch_id = branch_id_value
+  vim.b[bufnr].agent_harbor_preview_path = path
+  vim.b[bufnr].agent_harbor_preview_root = root
+  vim.b[bufnr].agent_harbor_preview_banner = preview_banner(branch_id_value, path)
+  vim.api.nvim_buf_clear_namespace(bufnr, M.preview_namespace, 0, -1)
+  vim.api.nvim_buf_set_extmark(bufnr, M.preview_namespace, 0, 0, {
+    virt_lines = { { { vim.b[bufnr].agent_harbor_preview_banner, "AgentHarborPreviewBanner" } } },
+    virt_lines_above = true,
+  })
+end
+
+local function clear_preview_buffer_state(bufnr)
+  vim.bo[bufnr].readonly = false
+  vim.bo[bufnr].modifiable = true
+  vim.b[bufnr].agent_harbor_preview = nil
+  vim.b[bufnr].agent_harbor_preview_branch_id = nil
+  vim.b[bufnr].agent_harbor_preview_path = nil
+  vim.b[bufnr].agent_harbor_preview_root = nil
+  vim.b[bufnr].agent_harbor_preview_banner = nil
+  vim.api.nvim_buf_clear_namespace(bufnr, M.preview_namespace, 0, -1)
+end
+
+local function open_preview_window(file, root, branch_id_value, path, mode)
+  if mode == "preview" or mode == nil then
+    local width = math.max(48, math.floor(vim.o.columns * 0.72))
+    local height = math.max(10, math.floor(vim.o.lines * 0.68))
+    local bufnr = vim.fn.bufadd(file)
+    vim.fn.bufload(bufnr)
+    local winid = vim.api.nvim_open_win(bufnr, true, {
+      relative = "editor",
+      width = width,
+      height = height,
+      row = math.max(0, math.floor((vim.o.lines - height) / 2)),
+      col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+      style = "minimal",
+      border = "single",
+    })
+    vim.api.nvim_win_call(winid, function()
+      vim.cmd("lcd " .. vim.fn.fnameescape(root))
+    end)
+    set_preview_buffer_state(bufnr, branch_id_value, path, root)
+    return bufnr, winid
+  elseif mode == "new-tab" then
+    vim.cmd("tabnew")
+    vim.cmd("tcd " .. vim.fn.fnameescape(root))
+    vim.cmd("edit " .. vim.fn.fnameescape(file))
+  elseif mode == "new-frame" then
+    error("agent-harbor cross_task_files mode 'new-frame' is not supported by Neovim")
+  else
+    vim.cmd("edit " .. vim.fn.fnameescape(file))
+  end
+  local bufnr = vim.api.nvim_get_current_buf()
+  clear_preview_buffer_state(bufnr)
+  return bufnr, vim.api.nvim_get_current_win()
+end
+
+function M.open_card_preview(card)
+  if not card or not card.previewUri then
+    return nil
+  end
+  local parsed = parse_agentfs_uri(card.previewUri)
+  if not parsed then
+    error("unable to parse AgentFS preview URI: " .. tostring(card.previewUri))
+  end
+  local branch = branch_for_id_or_name(parsed.branchRef)
+  local branch_id_value = branch and get(branch, "id") or nil
+  local root = branch and branch_workspace_path(branch) or nil
+  if not branch_id_value or not root then
+    error("unable to resolve AgentFS branch for preview URI: " .. tostring(card.previewUri))
+  end
+  local file = vim.fs.joinpath(root, parsed.path)
+  local mode = config.get().cross_task_files or "preview"
+  if mode == "switch" then
+    local source_task = card.sourceTaskId or task_id_for_session(card.sessionId)
+    if source_task then
+      require("agent-harbor.workspace").focus(source_task, { branch_id = branch_id_value })
+      state.selected_task_id = source_task
+      state.accordion_collapsed = false
+      M.render()
+    end
+    vim.cmd("edit " .. vim.fn.fnameescape(file))
+    local bufnr = vim.api.nvim_get_current_buf()
+    clear_preview_buffer_state(bufnr)
+    return bufnr, vim.api.nvim_get_current_win()
+  end
+  return open_preview_window(file, root, branch_id_value, parsed.path, mode)
+end
+
+function M.open_preview_at_cursor()
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local meta = state.line_map[row]
+  if meta and meta.preview_card and meta.card then
+    M.open_card_preview(meta.card)
+    return true
+  end
+  return false
+end
+
 function M.select_task_at_cursor()
+  if M.open_preview_at_cursor() then
+    return
+  end
   if state.accordion_collapsed then
     accordion.select_with_ui(state.tasks, task_title, task_id, M.select_task)
     return

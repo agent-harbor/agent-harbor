@@ -290,6 +290,14 @@
                          ""))))
     (agent-harbor-rest-bytes-request "GET" url)))
 
+(defun agent-harbor-rest-branch-file-content (branch-id path &optional base-url)
+  "Return raw file bytes for BRANCH-ID PATH from the branch head snapshot."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/branches/" (url-hexify-string branch-id)
+                     "/files/" (url-hexify-string path))))
+    (agent-harbor-rest-bytes-request "GET" url)))
+
 (defun agent-harbor-rest-checkpoint-session (session-id message &optional base-url)
   "Create a checkpoint for SESSION-ID with MESSAGE from BASE-URL."
   (let ((url (concat (agent-harbor-rest-api-base-url

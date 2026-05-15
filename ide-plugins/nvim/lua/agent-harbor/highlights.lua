@@ -17,6 +17,7 @@ function M.setup()
   vim.api.nvim_set_hl(0, "AgentHarborFeedbackBanner", { default = true, link = "DiagnosticWarn" })
   vim.api.nvim_set_hl(0, "AgentHarborFeedbackTaskRow", { default = true, link = "Visual" })
   vim.api.nvim_set_hl(0, "AgentHarborFeedbackAction", { default = true, link = "DiagnosticOk" })
+  vim.api.nvim_set_hl(0, "AgentHarborPreviewBanner", { default = true, link = "DiagnosticWarn" })
   vim.api.nvim_set_hl(0, "AgentHarborTaskEntryField", { default = true, link = "Identifier" })
   vim.api.nvim_set_hl(0, "AgentHarborTaskEntryEditable", { default = true, link = "String" })
 end

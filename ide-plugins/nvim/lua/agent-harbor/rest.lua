@@ -277,6 +277,15 @@ function M.session_file_content(base_url, session_id, path, snapshot_id, opts)
   return M.bytes_request("GET", url, nil, opts)
 end
 
+function M.branch_file_content(base_url, branch_id, path, opts)
+  return M.bytes_request(
+    "GET",
+    M.api_base_url(base_url) .. "/branches/" .. path_escape(branch_id) .. "/files/" .. path_escape(path),
+    nil,
+    opts
+  )
+end
+
 function M.session_file_diff(base_url, session_id, path, opts)
   return M.get_json(
     M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/diff/" .. path_escape(path),

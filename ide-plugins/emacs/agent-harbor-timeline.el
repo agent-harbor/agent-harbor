@@ -70,9 +70,15 @@
   "Return the display card type for daemon EVENT."
   (pcase (agent-harbor-timeline--event-type event)
     ("file_edit" "edited")
+    ("file_read" "read")
     ("user_input" "user")
     ("turn_complete" "completed")
     (type type)))
+
+(defun agent-harbor-timeline--event-file-path (event)
+  "Return a daemon file path from EVENT when present."
+  (or (agent-harbor-timeline--text-field "file_path" event)
+      (agent-harbor-timeline--text-field "path" event)))
 
 (defun agent-harbor-timeline-event-timestamp (event)
   "Return EVENT timestamp or zero."
@@ -154,6 +160,7 @@ SESSION-EVENTS is a list of (SESSION-ID . EVENTS) pairs."
                   (type . ,(agent-harbor-timeline-card-type event))
                   (eventType . ,(agent-harbor-timeline--event-type event))
                   (timestamp . ,(agent-harbor-timeline-event-timestamp event))
+                  (filePath . ,(agent-harbor-timeline--event-file-path event))
                   (text . ,(agent-harbor-timeline-event-text event)))
                 cards))))
     (sort (nreverse cards)
@@ -179,10 +186,14 @@ EXPANDED non-nil shows the full text payload."
                     session-id))
     (when expanded
       (insert (format "  %s\n" text)))
-    (add-text-properties start (point)
-                         `(agent-harbor-card-id ,id
-                           agent-harbor-card t
-                           read-only t))))
+    (add-text-properties
+     start (point)
+     `(agent-harbor-card-id ,id
+       agent-harbor-card t
+       agent-harbor-card-data ,card
+       ,@(when (agent-harbor-timeline--get "previewUri" card)
+           '(mouse-face highlight))
+       read-only t))))
 
 (defun agent-harbor-timeline-insert (cards)
   "Insert CARDS into the current buffer."

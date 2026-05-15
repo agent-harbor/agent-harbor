@@ -84,6 +84,10 @@ function M.card_type(event)
   return event_type
 end
 
+function M.event_file_path(event)
+  return M.text_field("file_path", event) or M.text_field("path", event)
+end
+
 function M.event_timestamp(event)
   local timestamp = get(event, "timestamp")
   if type(timestamp) == "number" then
@@ -156,6 +160,7 @@ function M.cards(session_events)
         type = M.card_type(event),
         eventType = M.event_type(event),
         timestamp = M.event_timestamp(event),
+        filePath = M.event_file_path(event),
         text = M.event_text(event),
         order = order,
       })

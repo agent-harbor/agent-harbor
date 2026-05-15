@@ -168,6 +168,51 @@
       (agent-harbor-sidebar-stop-refresh)
       (agent-harbor-daemon-stop-monitor))))
 
+(defun agent-harbor-e2e-open-cross-task-preview
+    (focused-task-id preview-uri timeout)
+  "Open PREVIEW-URI while FOCUSED-TASK-ID remains selected."
+  (agent-harbor-e2e--configure)
+  (let (payload)
+    (unwind-protect
+        (progn
+          (agent-harbor-e2e--open-without-timers)
+          (setq agent-harbor-sidebar--selected-task-id focused-task-id)
+          (let* ((state-before
+                  (agent-harbor-e2e--wait-state
+                   timeout
+                   (lambda (state)
+                     (and (equal (alist-get 'selectedTaskId state) focused-task-id)
+                          (cl-some
+                           (lambda (card)
+                             (equal (alist-get 'previewUri card) preview-uri))
+                           (append (alist-get 'timelineCards state) nil))))))
+                 (card (cl-find preview-uri
+                                (append (alist-get 'timelineCards state-before) nil)
+                                :key (lambda (candidate)
+                                       (alist-get 'previewUri candidate))
+                                :test #'equal)))
+            (unless state-before
+              (error "preview card %s did not appear for focused task %s"
+                     preview-uri focused-task-id))
+            (unless card
+              (error "preview card disappeared for %s; cards=%s"
+                     preview-uri
+                     (mapcar
+                      (lambda (candidate)
+                        (list (alist-get 'type candidate)
+                              (alist-get 'sessionId candidate)
+                              (alist-get 'previewUri candidate)
+                              (alist-get 'text candidate)))
+                      (append (alist-get 'timelineCards state-before) nil))))
+            (agent-harbor-sidebar--open-card-preview card)
+            (setq payload
+                  `((before . ,state-before)
+                    (preview . ,(agent-harbor-test-cross-task-preview-state))
+                    (after . ,(agent-harbor-test-side-panel-state))))))
+      (agent-harbor-sidebar-stop-refresh)
+      (agent-harbor-daemon-stop-monitor))
+    payload))
+
 (defun agent-harbor-e2e-wait-feedback (task-id feedback-id question-snippet timeout)
   "Wait for TASK-ID FEEDBACK-ID to be visible as pending in the sidebar."
   (agent-harbor-e2e--configure)
