@@ -16,11 +16,13 @@ use crate::{
 };
 use ah_domain_types::AgentCatalog;
 use ah_local_db::Database;
-use ah_rest_api_contract::ContextFile;
+use ah_rest_api_contract::{ContextFile, EditorWindowFocusEvent, EditorWindowInfo};
 use ah_starting_point::StartingPointProvider;
+use chrono::Utc;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, broadcast};
 
 /// In-memory registry of task-associated context files declared at task
 /// creation time via `CreateTaskRequest.taskContextFiles`.
@@ -65,6 +67,128 @@ impl TaskContextFileRegistry {
     pub async fn remove(&self, task_id: &str) -> bool {
         let mut guard = self.inner.write().await;
         guard.remove(task_id).is_some()
+    }
+}
+
+#[derive(Clone)]
+struct RegisteredEditorWindow {
+    info: EditorWindowInfo,
+    focus_tx: broadcast::Sender<EditorWindowFocusEvent>,
+}
+
+/// Tenant-scoped in-memory broker for editor window focus requests.
+///
+/// Editor integrations register their current root path and subscribe to their
+/// own window's event stream. Other windows can then request focus by ID without
+/// needing direct process or OS-window access.
+#[derive(Default)]
+pub struct EditorWindowRegistry {
+    inner: RwLock<HashMap<String, HashMap<String, RegisteredEditorWindow>>>,
+}
+
+impl EditorWindowRegistry {
+    /// Construct a new empty editor window registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register or refresh one editor window for a tenant.
+    pub async fn register(
+        &self,
+        tenant_id: &str,
+        window_id: &str,
+        root_branch_path: &str,
+        editor: &str,
+        label: Option<String>,
+    ) -> Result<EditorWindowInfo, String> {
+        let window_id = window_id.trim();
+        if window_id.is_empty() {
+            return Err("window id cannot be empty".to_string());
+        }
+        let root_branch_path = root_branch_path.trim();
+        if root_branch_path.is_empty() {
+            return Err("rootBranchPath cannot be empty".to_string());
+        }
+        if !Path::new(root_branch_path).is_absolute() {
+            return Err(format!(
+                "rootBranchPath '{}' must be an absolute path",
+                root_branch_path
+            ));
+        }
+        let editor = editor.trim();
+        if editor.is_empty() {
+            return Err("editor cannot be empty".to_string());
+        }
+
+        let now = Utc::now();
+        let mut guard = self.inner.write().await;
+        let tenant_windows = guard.entry(tenant_id.to_string()).or_default();
+        let (registered_at, focus_tx) = tenant_windows
+            .get(window_id)
+            .map(|existing| (existing.info.registered_at, existing.focus_tx.clone()))
+            .unwrap_or_else(|| {
+                let (tx, _rx) = broadcast::channel(32);
+                (now, tx)
+            });
+
+        let info = EditorWindowInfo {
+            id: window_id.to_string(),
+            root_branch_path: root_branch_path.to_string(),
+            editor: editor.to_string(),
+            label,
+            registered_at,
+            last_seen_at: now,
+        };
+        tenant_windows.insert(
+            window_id.to_string(),
+            RegisteredEditorWindow {
+                info: info.clone(),
+                focus_tx,
+            },
+        );
+        Ok(info)
+    }
+
+    /// List editor windows registered for a tenant.
+    pub async fn list(&self, tenant_id: &str) -> Vec<EditorWindowInfo> {
+        let guard = self.inner.read().await;
+        let mut windows = guard
+            .get(tenant_id)
+            .map(|windows| windows.values().map(|window| window.info.clone()).collect())
+            .unwrap_or_else(Vec::new);
+        windows.sort_by(|left: &EditorWindowInfo, right: &EditorWindowInfo| left.id.cmp(&right.id));
+        windows
+    }
+
+    /// Subscribe to focus events for one registered tenant/window pair.
+    pub async fn subscribe(
+        &self,
+        tenant_id: &str,
+        window_id: &str,
+    ) -> Option<broadcast::Receiver<EditorWindowFocusEvent>> {
+        let guard = self.inner.read().await;
+        guard
+            .get(tenant_id)
+            .and_then(|windows| windows.get(window_id))
+            .map(|window| window.focus_tx.subscribe())
+    }
+
+    /// Publish a focus event to one registered window.
+    pub async fn request_focus(
+        &self,
+        tenant_id: &str,
+        window_id: &str,
+    ) -> Option<(EditorWindowFocusEvent, bool)> {
+        let guard = self.inner.read().await;
+        let window = guard.get(tenant_id).and_then(|windows| windows.get(window_id))?;
+        let event = EditorWindowFocusEvent {
+            type_: "editor-window-focus".to_string(),
+            window_id: window.info.id.clone(),
+            root_branch_path: window.info.root_branch_path.clone(),
+            requested_at: Utc::now(),
+        };
+        let delivered = window.focus_tx.send(event.clone()).is_ok();
+        Some((event, delivered))
     }
 }
 
@@ -150,4 +274,7 @@ pub struct AppState {
 
     /// Signer/verifier for task-scoped Manager SDK credentials.
     pub sdk_tokens: Arc<SdkTokenIssuer>,
+
+    /// Tenant-scoped in-memory editor window focus broker.
+    pub editor_windows: Arc<EditorWindowRegistry>,
 }

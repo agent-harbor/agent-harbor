@@ -9,7 +9,8 @@ use crate::state::AppState;
 use ah_local_db::{SessionStore as DbSessionStore, TaskId, TaskStore, TenantContext};
 use ah_rest_api_contract::{
     AgentFsBranchInfo, EditorChangeKind, EditorChangeManifestEntry, EditorStashQuery,
-    EditorStashResponse, FilterQuery, ListAgentFsBranchesQuery, SandboxDiffQuery,
+    EditorStashResponse, EditorWindowFocusResponse, EditorWindowListResponse, FilterQuery,
+    ListAgentFsBranchesQuery, RegisterEditorWindowRequest, SandboxDiffQuery,
     SandboxRetargetRequest, SandboxRetargetResponse, SandboxRetargetStatus, Session,
     SnapshotDiffFileStat,
 };
@@ -19,16 +20,107 @@ use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::Response,
+    response::sse::{Event, KeepAlive, Sse},
 };
+use futures::{Stream, StreamExt};
 use std::{
     collections::{BTreeSet, HashSet},
+    convert::Infallible,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    pin::Pin,
+    time::Duration,
 };
+use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
 const MANIFEST_ONLY_MESSAGE: &str = "Change manifest computed; OS-level editor retarget is not implemented in this build and remains probe-gated.";
+
+type EditorWindowSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
+
+/// List editor windows registered with the daemon focus broker.
+pub async fn list_editor_windows(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+) -> ServerResult<Json<EditorWindowListResponse>> {
+    Ok(Json(EditorWindowListResponse {
+        windows: state.editor_windows.list(tenant_ctx.tenant_id().as_str()).await,
+    }))
+}
+
+/// Register or refresh the current editor window's rooted branch path.
+pub async fn register_editor_window(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<RegisterEditorWindowRequest>,
+) -> ServerResult<(StatusCode, Json<ah_rest_api_contract::EditorWindowInfo>)> {
+    let info = state
+        .editor_windows
+        .register(
+            tenant_ctx.tenant_id().as_str(),
+            &id,
+            &request.root_branch_path,
+            &request.editor,
+            request.label,
+        )
+        .await
+        .map_err(ServerError::BadRequest)?;
+
+    Ok((StatusCode::OK, Json(info)))
+}
+
+/// Publish a focus request to a registered editor window.
+pub async fn focus_editor_window(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ServerResult<Json<EditorWindowFocusResponse>> {
+    let Some((_event, delivered)) =
+        state.editor_windows.request_focus(tenant_ctx.tenant_id().as_str(), &id).await
+    else {
+        return Err(ServerError::NotFound(format!(
+            "editor window '{}' is not registered",
+            id
+        )));
+    };
+
+    Ok(Json(EditorWindowFocusResponse {
+        target_window_id: id,
+        delivered,
+    }))
+}
+
+/// Stream focus requests for a registered editor window.
+pub async fn stream_editor_window_events(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ServerResult<Sse<EditorWindowSseStream>> {
+    let Some(receiver) = state.editor_windows.subscribe(tenant_ctx.tenant_id().as_str(), &id).await
+    else {
+        return Err(ServerError::NotFound(format!(
+            "editor window '{}' is not registered",
+            id
+        )));
+    };
+
+    let stream = BroadcastStream::new(receiver).filter_map(|result| async move {
+        match result {
+            Ok(event) => {
+                let payload = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                Some(Ok(Event::default()
+                    .event("editor-window-focus")
+                    .data(payload)))
+            }
+            Err(_) => None,
+        }
+    });
+
+    Ok(Sse::new(Box::pin(stream) as EditorWindowSseStream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
 
 #[derive(Debug, Clone)]
 struct EditorScope {

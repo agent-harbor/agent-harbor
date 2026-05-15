@@ -286,6 +286,23 @@ impl Server {
             )
             .route("/branches/:id", get(handlers::branches::get_branch))
             .route("/branches/:id", delete(handlers::branches::delete_branch))
+            // Editor window focus broker
+            .route(
+                "/editor/windows",
+                get(handlers::editor_support::list_editor_windows),
+            )
+            .route(
+                "/editor/windows/:id",
+                put(handlers::editor_support::register_editor_window),
+            )
+            .route(
+                "/editor/windows/:id/events",
+                get(handlers::editor_support::stream_editor_window_events),
+            )
+            .route(
+                "/editor/windows/:id/focus",
+                post(handlers::editor_support::focus_editor_window),
+            )
             // Milestone progress (M13)
             .route(
                 "/tasks/:id/milestones",

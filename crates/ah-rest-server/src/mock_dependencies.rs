@@ -274,6 +274,7 @@ impl MockServerDependencies {
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
         };
 
         Ok(Self {
@@ -1479,6 +1480,7 @@ impl RealAgentDependencies {
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
         };
 
         Ok(Self {

@@ -239,6 +239,11 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             DeleteAgentFsBranchResponse,
             AgentFsBranchDiffResponse,
             // Editor-Support M3 — change-manifest and stash endpoints
+            EditorWindowInfo,
+            EditorWindowListResponse,
+            RegisterEditorWindowRequest,
+            EditorWindowFocusEvent,
+            EditorWindowFocusResponse,
             EditorChangeKind,
             EditorChangeManifestEntry,
             SandboxRetargetRequest,

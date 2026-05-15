@@ -117,6 +117,7 @@ impl PassthroughRecorderTestHarness {
             ),
             pdf_renderer: None,
             sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

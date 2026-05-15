@@ -60,6 +60,10 @@ import type {
   DraftUpdate,
   ExecutorSummaryResponse,
   ExecutorUsageData,
+  EditorWindowFocusResponse,
+  EditorWindowInfo,
+  EditorWindowListResponse,
+  RegisterEditorWindowRequest,
   EditorStashDocument,
   EditorStashResponse,
   FeatureCatalogResponse,
@@ -2012,6 +2016,36 @@ export class ApiClient {
    */
   async diffSession(id: string): Promise<SessionDiffResponse> {
     return this.request(`/sessions/${encodeURIComponent(id)}/diff`);
+  }
+
+  /**
+   * Lists editor windows registered with the daemon focus broker.
+   */
+  async listEditorWindows(): Promise<EditorWindowListResponse> {
+    return this.request('/editor/windows');
+  }
+
+  /**
+   * Registers or refreshes one editor window's rooted branch path.
+   */
+  async registerEditorWindow(
+    id: string,
+    request: RegisterEditorWindowRequest,
+  ): Promise<EditorWindowInfo> {
+    return this.request(`/editor/windows/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Requests that a registered editor window focus itself.
+   */
+  async focusEditorWindow(id: string): Promise<EditorWindowFocusResponse> {
+    return this.request(`/editor/windows/${encodeURIComponent(id)}/focus`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   }
 
   /**

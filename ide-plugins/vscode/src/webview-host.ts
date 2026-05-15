@@ -15,6 +15,7 @@ import * as vscode from 'vscode';
 
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
 import type { AgentHarborExtensionDiagnostics, AgentHarborExtensionApi } from './extension.js';
+import type { EditorWindowBroker, FocusOrOpenTaskBranchRequest } from './window-broker.js';
 
 interface ViteManifestEntry {
   file: string;
@@ -116,6 +117,7 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       AgentHarborExtensionApi,
       'getDiagnostics' | 'refreshDaemonStatus'
     >,
+    private readonly windowBroker: Pick<EditorWindowBroker, 'focusOrOpenTaskBranch'>,
   ) {}
 
   async resolveWebviewView(webviewView: vscode.WebviewView): Promise<void> {
@@ -283,6 +285,10 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       return this.resolveWorkspaceDefaults();
     }
 
+    if (method === 'focusOrOpenTaskBranch') {
+      return this.focusOrOpenTaskBranch(args);
+    }
+
     const client = await this.daemonClient();
     if (method === 'getSessionEventsHistory') {
       const [sessionId, limit] = args;
@@ -309,6 +315,25 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       throw new Error(`REST method ${method} is not implemented by the daemon client`);
     }
     return fn.apply(client.rest, args);
+  }
+
+  private async focusOrOpenTaskBranch(args: unknown[]): Promise<unknown> {
+    const [request] = args;
+    if (!isRecord(request)) {
+      throw new Error('focusOrOpenTaskBranch requires a request object');
+    }
+    const branchPath = request['branchPath'];
+    if (typeof branchPath !== 'string' || branchPath.trim().length === 0) {
+      throw new Error('focusOrOpenTaskBranch requires branchPath');
+    }
+    const payload: FocusOrOpenTaskBranchRequest = {
+      branchPath,
+      ...(typeof request['taskId'] === 'string' ? { taskId: request['taskId'] } : {}),
+      ...(typeof request['forceNewWindow'] === 'boolean'
+        ? { forceNewWindow: request['forceNewWindow'] }
+        : {}),
+    };
+    return this.windowBroker.focusOrOpenTaskBranch(payload);
   }
 
   private async resolveWorkspaceDefaults(): Promise<WorkspaceDefaults> {

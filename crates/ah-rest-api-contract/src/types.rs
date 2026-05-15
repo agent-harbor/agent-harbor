@@ -4929,6 +4929,70 @@ pub struct SessionDiffResponse {
 // Editor Support API Types
 // =============================================================================
 
+/// Registered editor window tracked by the editor-support focus broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EditorWindowInfo {
+    /// Extension-generated stable window ID for the current extension host.
+    pub id: String,
+    /// Absolute filesystem path that this editor window is rooted at.
+    pub root_branch_path: String,
+    /// Editor integration name, e.g. `vscode`.
+    pub editor: String,
+    /// Optional human-readable label for diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Registration timestamp.
+    pub registered_at: DateTime<Utc>,
+    /// Last time this window refreshed its registration.
+    pub last_seen_at: DateTime<Utc>,
+}
+
+/// Response for `GET /api/v1/editor/windows`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EditorWindowListResponse {
+    #[serde(default)]
+    pub windows: Vec<EditorWindowInfo>,
+}
+
+/// Request body for `PUT /api/v1/editor/windows/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterEditorWindowRequest {
+    /// Absolute filesystem path that this editor window is rooted at.
+    pub root_branch_path: String,
+    /// Editor integration name, e.g. `vscode`.
+    pub editor: String,
+    /// Optional human-readable label for diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Focus request event delivered to one registered editor window over SSE.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EditorWindowFocusEvent {
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub window_id: String,
+    pub root_branch_path: String,
+    pub requested_at: DateTime<Utc>,
+}
+
+/// Response for `POST /api/v1/editor/windows/{id}/focus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EditorWindowFocusResponse {
+    pub target_window_id: String,
+    pub delivered: bool,
+}
+
 /// File-level change kind returned by editor-support manifest endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

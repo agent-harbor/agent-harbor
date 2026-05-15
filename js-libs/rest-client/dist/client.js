@@ -1598,6 +1598,30 @@ export class ApiClient {
         return this.request(`/sessions/${encodeURIComponent(id)}/diff`);
     }
     /**
+     * Lists editor windows registered with the daemon focus broker.
+     */
+    async listEditorWindows() {
+        return this.request('/editor/windows');
+    }
+    /**
+     * Registers or refreshes one editor window's rooted branch path.
+     */
+    async registerEditorWindow(id, request) {
+        return this.request(`/editor/windows/${encodeURIComponent(id)}`, {
+            method: 'PUT',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Requests that a registered editor window focus itself.
+     */
+    async focusEditorWindow(id) {
+        return this.request(`/editor/windows/${encodeURIComponent(id)}/focus`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+        });
+    }
+    /**
      * Computes a branch change manifest for editor refresh without retargeting.
      */
     async sandboxDiff(id, from, to) {

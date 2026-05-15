@@ -110,6 +110,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+        editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
     };
 
     let server = Server::with_state(config, state).await?;

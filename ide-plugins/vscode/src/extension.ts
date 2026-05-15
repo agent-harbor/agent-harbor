@@ -13,6 +13,7 @@ import {
   type DaemonDiscoveryResult,
 } from './daemon-discovery.js';
 import { AgentHarborSidebarProvider } from './webview-host.js';
+import { EditorWindowBroker, type FocusOrOpenTaskBranchRequest } from './window-broker.js';
 
 type DaemonStatus = 'starting' | 'connected' | 'disconnected';
 
@@ -216,15 +217,25 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
   const output = vscode.window.createOutputChannel('Agent Harbor');
   const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   const controller = new DaemonStatusController(context, statusBarItem, output);
-  const sidebar = new AgentHarborSidebarProvider(context.extensionUri, output, {
+  const windowBroker = new EditorWindowBroker(output, {
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
   });
+  const sidebar = new AgentHarborSidebarProvider(
+    context.extensionUri,
+    output,
+    {
+      getDiagnostics: () => controller.getDiagnostics(),
+      refreshDaemonStatus: () => controller.refreshDaemonStatus(),
+    },
+    windowBroker,
+  );
 
   context.subscriptions.push(
     output,
     statusBarItem,
     controller,
+    windowBroker,
     sidebar,
     vscode.window.registerWebviewViewProvider(AgentHarborSidebarProvider.viewType, sidebar, {
       webviewOptions: { retainContextWhenHidden: true },
@@ -239,9 +250,17 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
         output.appendLine(`Agent Harbor sidebar focus command was cancelled: ${String(error)}`);
       }
     }),
+    vscode.commands.registerCommand('agentHarbor.test.windowBroker.state', () =>
+      windowBroker.diagnostics(),
+    ),
+    vscode.commands.registerCommand(
+      'agentHarbor.test.windowBroker.focusOrOpen',
+      (request: FocusOrOpenTaskBranchRequest) => windowBroker.focusOrOpenTaskBranch(request),
+    ),
   );
 
   controller.start();
+  windowBroker.start();
 
   return {
     getDiagnostics: () => controller.getDiagnostics(),

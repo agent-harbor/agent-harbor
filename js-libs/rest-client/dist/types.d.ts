@@ -3344,6 +3344,32 @@ export interface SessionDiffResponse {
     linesRemoved: number;
     files: SnapshotDiffFileStat[];
 }
+export interface EditorWindowInfo {
+    id: string;
+    rootBranchPath: string;
+    editor: string;
+    label?: string;
+    registeredAt: string;
+    lastSeenAt: string;
+}
+export interface EditorWindowListResponse {
+    windows: EditorWindowInfo[];
+}
+export interface RegisterEditorWindowRequest {
+    rootBranchPath: string;
+    editor: string;
+    label?: string;
+}
+export interface EditorWindowFocusEvent {
+    type: 'editor-window-focus';
+    windowId: string;
+    rootBranchPath: string;
+    requestedAt: string;
+}
+export interface EditorWindowFocusResponse {
+    targetWindowId: string;
+    delivered: boolean;
+}
 export type EditorChangeKind = 'added' | 'modified' | 'deleted' | 'tree-replaced';
 export interface EditorChangeManifestEntry {
     path: string;

@@ -15,7 +15,7 @@
  * These event types are sent as the SSE event name and are used to
  * discriminate between different event payloads.
  */
-export type SSEEventType = 'status' | 'log' | 'progress' | 'thinking' | 'tool_execution' | 'file_edit' | 'session' | 'error' | 'open' | 'close';
+export type SSEEventType = 'status' | 'log' | 'progress' | 'thinking' | 'tool_execution' | 'file_edit' | 'editor-window-focus' | 'session' | 'error' | 'open' | 'close';
 /**
  * Base interface for all session events.
  */

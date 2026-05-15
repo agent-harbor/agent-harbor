@@ -285,6 +285,7 @@ export class SSEClient {
       'thinking',
       'tool_execution',
       'file_edit',
+      'editor-window-focus',
       'session',
     ];
 

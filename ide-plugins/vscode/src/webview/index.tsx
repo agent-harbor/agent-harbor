@@ -60,6 +60,7 @@ interface SidebarSession {
   agentType: string;
   agentCount: number;
   branchId?: string;
+  branchPath?: string;
 }
 
 interface TaskGroup {
@@ -226,6 +227,7 @@ function normalizeSession(rawSession: unknown): SidebarSession {
   const task = asRecord(raw['task']);
   const agent = asRecord(raw['agent']);
   const nestedAgent = asRecord(agent['agent']);
+  const workspace = asRecord(raw['workspace']);
 
   const id = stringValue(raw['id']);
   const labels = {
@@ -265,6 +267,14 @@ function normalizeSession(rawSession: unknown): SidebarSession {
     optionalString(raw['agentfsBranchId']) ?? optionalString(raw['agentfs_branch_id']);
   if (branchId !== undefined) {
     normalized.branchId = branchId;
+  }
+  const branchPath =
+    optionalString(workspace['mountPath']) ??
+    optionalString(workspace['mount_path']) ??
+    optionalString(raw['workspacePath']) ??
+    optionalString(raw['workspace_path']);
+  if (branchPath !== undefined) {
+    normalized.branchPath = branchPath;
   }
   return normalized;
 }
@@ -541,6 +551,13 @@ function selectedSessionFor(group: TaskGroup | undefined): string | undefined {
   }
   return (
     group.sessions.find(session => session.id === group.rootSessionId)?.id ?? group.sessions[0]?.id
+  );
+}
+
+function branchPathForGroup(group: TaskGroup): string | undefined {
+  return (
+    group.sessions.find(session => session.id === group.rootSessionId)?.branchPath ??
+    group.sessions.find(session => session.branchPath !== undefined)?.branchPath
   );
 }
 
@@ -829,6 +846,25 @@ function App() {
     persistState({ selectedTaskId: group.taskId });
   };
 
+  const focusOrOpenTaskBranch = async (group: TaskGroup, forceNewWindow = false) => {
+    selectTask(group);
+    const branchPath = branchPathForGroup(group);
+    if (branchPath === undefined) {
+      setError(`Task ${group.taskId} does not have a branch workspace path`);
+      return;
+    }
+    try {
+      await bridge.request('focusOrOpenTaskBranch', {
+        taskId: group.taskId,
+        branchPath,
+        forceNewWindow,
+      });
+      setError(undefined);
+    } catch (openError) {
+      setError(openError instanceof Error ? openError.message : String(openError));
+    }
+  };
+
   const applyWorkspaceDefaults = async () => {
     try {
       const defaults = await bridge.request<WorkspaceDefaults>('resolveWorkspaceDefaults');
@@ -1012,8 +1048,9 @@ function App() {
                           ),
                         );
                         return (
-                          <button
-                            type="button"
+                          <div
+                            role="button"
+                            tabIndex={0}
                             class="ah-task-row"
                             classList={{
                               'is-selected': selectedTask()?.taskId === group.taskId,
@@ -1021,6 +1058,7 @@ function App() {
                             }}
                             data-testid="active-task-row"
                             data-task-id={group.taskId}
+                            data-branch-path={branchPathForGroup(group) ?? ''}
                             data-task-status={item()?.status ?? 'queued'}
                             data-feedback-state={pendingFeedback().length > 0 ? 'pending' : 'none'}
                             data-feedback-count={pendingFeedback().length}
@@ -1028,17 +1066,37 @@ function App() {
                               group,
                               eventsBySession(),
                             )}
-                            onClick={() => selectTask(group)}
+                            onClick={() => void focusOrOpenTaskBranch(group)}
+                            onKeyDown={event => {
+                              if (event.key === 'Enter' || event.key === ' ') {
+                                event.preventDefault();
+                                void focusOrOpenTaskBranch(group);
+                              }
+                            }}
                           >
-                            <span class="ah-task-title">{group.title}</span>
-                            <span class="ah-task-meta">
-                              <span>{item()?.status ?? 'queued'}</span>
-                              <span>{group.sessions.length} agents</span>
-                              <Show when={pendingFeedback().length > 0}>
-                                <span data-testid="active-task-feedback-badge">feedback</span>
-                              </Show>
-                            </span>
-                          </button>
+                            <div class="ah-task-row-main">
+                              <span class="ah-task-title">{group.title}</span>
+                              <span class="ah-task-meta">
+                                <span>{item()?.status ?? 'queued'}</span>
+                                <span>{group.sessions.length} agents</span>
+                                <Show when={pendingFeedback().length > 0}>
+                                  <span data-testid="active-task-feedback-badge">feedback</span>
+                                </Show>
+                              </span>
+                            </div>
+                            <button
+                              class="ah-task-open-window"
+                              type="button"
+                              data-testid="active-task-open-window"
+                              title="Open in new window"
+                              onClick={event => {
+                                event.stopPropagation();
+                                void focusOrOpenTaskBranch(group, true);
+                              }}
+                            >
+                              Open in new window
+                            </button>
+                          </div>
                         );
                       }}
                     </For>

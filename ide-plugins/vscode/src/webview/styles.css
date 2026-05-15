@@ -237,6 +237,9 @@ button {
 
 .ah-task-row {
   display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
   width: calc(100% - 12px);
   min-height: 48px;
   margin: 6px;
@@ -245,6 +248,7 @@ button {
   border-radius: 5px;
   background: transparent;
   color: inherit;
+  cursor: pointer;
   text-align: left;
 }
 
@@ -261,6 +265,28 @@ button {
 .ah-task-row.has-feedback {
   border-color: var(--vscode-inputValidation-warningBorder, var(--vscode-focusBorder));
   animation: ah-feedback-pulse 1.4s ease-in-out infinite;
+}
+
+.ah-task-row-main {
+  display: grid;
+  min-width: 0;
+}
+
+.ah-task-open-window {
+  min-width: 92px;
+  max-width: 118px;
+  padding: 4px 6px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: normal;
+}
+
+.ah-task-open-window:hover {
+  background: var(--vscode-button-hoverBackground, var(--vscode-button-secondaryBackground));
 }
 
 @keyframes ah-feedback-pulse {

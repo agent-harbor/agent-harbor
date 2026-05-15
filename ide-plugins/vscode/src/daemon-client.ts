@@ -167,6 +167,13 @@ export class AgentHarborDaemonClient {
       options,
     );
   }
+
+  createEditorWindowEventsClient(windowId: string, options: SSEClientOptions = {}): SSEClient {
+    return createSSEClient(
+      `${this.apiBaseUrl}/editor/windows/${encodeURIComponent(windowId)}/events`,
+      options,
+    );
+  }
 }
 
 export function createDaemonClient(
