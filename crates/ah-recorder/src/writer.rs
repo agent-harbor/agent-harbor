@@ -347,6 +347,11 @@ impl AhrWriter {
     pub fn global_byte_off(&self) -> u64 {
         self.global_byte_off
     }
+
+    /// Get the current uncompressed bytes buffered in the pending AHR block.
+    pub fn pending_uncompressed_size(&self) -> usize {
+        self.current_size
+    }
 }
 
 impl Drop for AhrWriter {

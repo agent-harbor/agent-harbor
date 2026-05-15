@@ -3408,7 +3408,7 @@ Execution model:
 
 ```text
 ah agent record [OPTIONS] [--] <COMMAND> [ARGS...]
-ah agent record export <SESSION_ID> --include-snapshot <none|slim> --out <FILE> [--remote-server <URL>]
+ah agent record export <SESSION_ID> --include-snapshot <none|slim|full> --out <FILE> [--remote-server <URL>]
 ah agent record import <FILE.ahr> [--remote-server <URL>]
 
 DESCRIPTION
@@ -3444,9 +3444,17 @@ Snapshot-carrying export modes:
   (`target/`, `node_modules/`, `.cache/`, `__pycache__/`, etc.). The manifest
   still exposes omitted paths; reads of omitted blobs after import report a
   fetch-needed/offline error if the source host is unavailable.
+- `--include-snapshot=full` writes the same manifest/blob/index record types,
+  but carries every file and symlink blob referenced by the manifest, including
+  generated or default-excluded paths such as `target/` and `node_modules/`.
+  Full exports are self-contained for offline import and write blob records
+  incrementally as they are fetched so the exporter does not collect the entire
+  workspace payload in memory before writing.
 
 `record import` uploads an AHR to the local/remote daemon and returns the
-read-only AgentFS import mount path.
+read-only AgentFS import mount path. Snapshot-carrying imports consult the
+embedded `SNAPSHOT_INDEX` to load carried blobs by hash and expose index
+evidence through imported branch status.
 
 BEHAVIOR:
 

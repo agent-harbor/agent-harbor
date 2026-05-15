@@ -12,7 +12,7 @@ use crate::{
     config::Config,
     rest_cli::{RestTargetArgs, print_json, write_stdout_line},
 };
-use ah_recorder::{SnapshotBlobPayload, append_snapshot_payload};
+use ah_recorder::{SnapshotBlobPayload, SnapshotPayloadWriter};
 use ah_rest_api_contract::{
     AgentFsManifestEntry, AgentFsManifestEntryKind, AgentFsManifestResponse,
     ListAgentFsBranchesQuery, ListSnapshotsQuery,
@@ -31,6 +31,7 @@ use std::{
 pub enum IncludeSnapshotMode {
     None,
     Slim,
+    Full,
 }
 
 #[derive(Debug, Parser)]
@@ -87,22 +88,39 @@ pub async fn export_record(args: RecordExportArgs, config: &Config, json: bool) 
         }
     }
     let target = args.rest.client(config)?;
-    let writer = ah_recorder::AhrWriter::create(&args.out, ah_recorder::WriterConfig::default())?;
-    writer.finalize()?;
-
     let mut carried_blobs = 0usize;
     let mut carried_bytes = 0usize;
     let mut source = None;
-    if args.include_snapshot == IncludeSnapshotMode::Slim {
-        let selected =
-            select_session_agentfs_source(target.rest_client(), &args.session_id).await?;
-        let carry_paths = vcs_delta_paths(&selected.workspace_path, &selected.manifest)?;
-        let blobs =
-            collect_carried_blobs(target.rest_client(), &selected.manifest, &carry_paths).await?;
-        carried_blobs = blobs.len();
-        carried_bytes = blobs.iter().map(|blob| blob.bytes.len()).sum();
-        append_snapshot_payload(&args.out, &selected.manifest, blobs)?;
-        source = Some(selected.label);
+    match args.include_snapshot {
+        IncludeSnapshotMode::None => {
+            let writer =
+                ah_recorder::AhrWriter::create(&args.out, ah_recorder::WriterConfig::default())?;
+            writer.finalize()?;
+        }
+        IncludeSnapshotMode::Slim | IncludeSnapshotMode::Full => {
+            let selected =
+                select_session_agentfs_source(target.rest_client(), &args.session_id).await?;
+            let carry_paths = match args.include_snapshot {
+                IncludeSnapshotMode::Slim => {
+                    vcs_delta_paths(&selected.workspace_path, &selected.manifest)?
+                }
+                IncludeSnapshotMode::Full => all_manifest_blob_paths(&selected.manifest),
+                IncludeSnapshotMode::None => unreachable!("handled above"),
+            };
+            let mut payload_writer = SnapshotPayloadWriter::create(&args.out)?;
+            payload_writer.append_manifest(&selected.manifest)?;
+            let summary = append_carried_blobs(
+                target.rest_client(),
+                &selected.manifest,
+                &carry_paths,
+                &mut payload_writer,
+            )
+            .await?;
+            payload_writer.finish()?;
+            carried_blobs = summary.blobs;
+            carried_bytes = summary.bytes;
+            source = Some(selected.label);
+        }
     }
 
     if json {
@@ -184,11 +202,18 @@ async fn select_session_agentfs_source(
     })
 }
 
-async fn collect_carried_blobs(
+#[derive(Debug, Default)]
+struct CarriedBlobSummary {
+    blobs: usize,
+    bytes: usize,
+}
+
+async fn append_carried_blobs(
     client: &ah_rest_client::RestClient,
     manifest: &AgentFsManifestResponse,
     carry_paths: &BTreeSet<String>,
-) -> Result<Vec<SnapshotBlobPayload>> {
+    writer: &mut SnapshotPayloadWriter,
+) -> Result<CarriedBlobSummary> {
     let mut by_hash = BTreeMap::<String, &AgentFsManifestEntry>::new();
     for entry in manifest
         .entries
@@ -199,7 +224,7 @@ async fn collect_carried_blobs(
         by_hash.entry(entry.hash.clone()).or_insert(entry);
     }
 
-    let mut blobs = Vec::with_capacity(by_hash.len());
+    let mut summary = CarriedBlobSummary::default();
     for (hash, entry) in by_hash {
         let blob = client.read_agentfs_blob("b3", &hash).await?;
         if blob.bytes.len() as u64 != entry.size {
@@ -211,13 +236,24 @@ async fn collect_carried_blobs(
                 entry.size
             );
         }
-        blobs.push(SnapshotBlobPayload {
+        summary.bytes = summary.bytes.saturating_add(blob.bytes.len());
+        writer.append_blob(SnapshotBlobPayload {
             algorithm: "b3".to_string(),
             hash,
             bytes: blob.bytes,
-        });
+        })?;
+        summary.blobs = summary.blobs.saturating_add(1);
     }
-    Ok(blobs)
+    Ok(summary)
+}
+
+fn all_manifest_blob_paths(manifest: &AgentFsManifestResponse) -> BTreeSet<String> {
+    manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+        .map(|entry| entry.path.clone())
+        .collect()
 }
 
 fn vcs_delta_paths(

@@ -56,7 +56,8 @@ pub use pty_utils::{
 pub use snapshot_association::{NO_EXPECTED_EVENT, SnapshotEventAssociation};
 pub use snapshot_payload::{
     AhrSnapshotPayload, AhrSnapshotPayloadReader, SnapshotBlobPayload, SnapshotPayloadIndex,
-    append_snapshot_payload,
+    SnapshotPayloadReadEvidence, SnapshotPayloadWriter, append_snapshot_payload,
+    append_snapshot_payload_streaming,
 };
 pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,

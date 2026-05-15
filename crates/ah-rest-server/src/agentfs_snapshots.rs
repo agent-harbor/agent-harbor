@@ -219,6 +219,8 @@ struct ImportedNode {
 struct ImportEvidenceState {
     source_blob_requests: u64,
     local_blob_hits: u64,
+    snapshot_index_entries: usize,
+    snapshot_index_blob_reads: u64,
     verified_blobs: BTreeMap<String, AgentFsVerifiedBlobEvidence>,
     errors: Vec<AgentFsImportErrorEvidence>,
 }
@@ -1374,14 +1376,8 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
                     blob.algorithm
                 )));
             }
-            let actual = blake3::hash(&blob.bytes).to_hex().to_string();
-            if actual != blob.hash {
-                return Err(ServerError::BadRequest(format!(
-                    "AHR snapshot blob '{}' failed verification: computed {}",
-                    blob.hash, actual
-                )));
-            }
-            self.cas
+            let write = self
+                .cas
                 .write_blob(
                     &blob.bytes,
                     BlobOrigin::Imported {
@@ -1391,6 +1387,12 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
                 .map_err(|err| {
                     ServerError::Internal(format!("failed to store AHR snapshot blob: {err}"))
                 })?;
+            if write.hash != blob.hash {
+                return Err(ServerError::BadRequest(format!(
+                    "AHR snapshot blob '{}' failed verification: computed {}",
+                    blob.hash, write.hash
+                )));
+            }
         }
 
         let import_id = Uuid::new_v4().to_string();
@@ -1409,6 +1411,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let source_base_url = Url::parse("http://127.0.0.1:9").map_err(|err| {
             ServerError::Internal(format!("failed to construct offline AHR source URL: {err}"))
         })?;
+        let read_evidence = payload.read_evidence.clone();
         let mount_path = self.import_mount_path(&import_id);
         remove_dir_all_if_exists(mount_path.parent().unwrap_or(&mount_path))?;
         fs::create_dir_all(&mount_path).map_err(|err| {
@@ -1427,6 +1430,10 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             payload.manifest,
             self.cas.clone(),
         )?);
+        runtime.set_snapshot_index_evidence(
+            read_evidence.index_entries,
+            read_evidence.indexed_blob_reads,
+        );
         let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
         let imported = ImportedBranch {
             import_id: import_id.clone(),
@@ -1859,6 +1866,8 @@ impl ImportedBranchRuntime {
             manifest_hash: self.manifest.manifest_hash.clone(),
             source_blob_requests: evidence.source_blob_requests,
             local_blob_hits: evidence.local_blob_hits,
+            snapshot_index_entries: evidence.snapshot_index_entries,
+            snapshot_index_blob_reads: evidence.snapshot_index_blob_reads,
             verified_blobs: evidence.verified_blobs.values().cloned().collect(),
             errors: evidence.errors.clone(),
         }
@@ -2078,6 +2087,12 @@ impl ImportedBranchRuntime {
     fn record_local_hit(&self) {
         let mut evidence = self.evidence.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         evidence.local_blob_hits = evidence.local_blob_hits.saturating_add(1);
+    }
+
+    fn set_snapshot_index_evidence(&self, index_entries: usize, indexed_blob_reads: u64) {
+        let mut evidence = self.evidence.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        evidence.snapshot_index_entries = index_entries;
+        evidence.snapshot_index_blob_reads = indexed_blob_reads;
     }
 
     fn record_verified(&self, hash: String, size: u64) {

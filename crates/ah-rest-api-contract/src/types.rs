@@ -5113,6 +5113,10 @@ pub struct AgentFsImportEvidence {
     pub manifest_hash: String,
     pub source_blob_requests: u64,
     pub local_blob_hits: u64,
+    #[serde(default)]
+    pub snapshot_index_entries: usize,
+    #[serde(default)]
+    pub snapshot_index_blob_reads: u64,
     pub verified_blobs: Vec<AgentFsVerifiedBlobEvidence>,
     #[serde(default)]
     pub errors: Vec<AgentFsImportErrorEvidence>,

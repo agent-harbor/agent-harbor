@@ -1540,7 +1540,7 @@
 
 ** M33: AHR full mode — =full-snapshot= payload
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :depends_on: M32
    :END:
 
@@ -1553,15 +1553,39 @@
       tree byte-identical on a second machine with no network access.
 
 *** Deliverables
-    - [ ] =--include-snapshot=full= CLI flag.
-    - [ ] Streaming write path so AHR files larger than RAM are tractable.
-    - [ ] Read-side =SNAPSHOT_INDEX= consultation for O(1) blob lookup.
+    - [X] =--include-snapshot=full= CLI flag.
+    - [X] Streaming write path so AHR files larger than RAM are tractable.
+      =SnapshotPayloadWriter= appends the manifest and each carried blob as it
+      is fetched, records the blob block offset immediately, and writes
+      =SNAPSHOT_INDEX= at finish; =ah agent record export --include-snapshot=full=
+      no longer builds a =Vec= containing all carried blob payloads before
+      writing.
+    - [X] Read-side =SNAPSHOT_INDEX= consultation for O(1) blob lookup. The
+      AHR payload reader resolves carried blobs through index offsets and the
+      REST import status exposes =snapshotIndexEntries= and
+      =snapshotIndexBlobReads= evidence.
 
 *** Verification
     - test_name: e2e_ahr_full_offline_reproduction
-      file: tests/ide-e2e/ahr_full.rs
+      file: crates/ah-rest-server/tests/complete_editor_support_m33_ahr_full.rs
       description: Export full AHR; transfer to a second daemon with no network access; import; readdir + read of every file reproduces source byte-identical
-      status: pending
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-rest-server --test complete_editor_support_m33_ahr_full=; closest buildable E2E crate is =ah-rest-server= because no root =tests/ide-e2e= AHR crate exists. The test creates tracked dirty files, untracked files, a Unix symlink, and large generated/default-excluded =target/= and =node_modules/= content; exports full and slim AHRs through the CLI export implementation; proves full carries generated blobs while slim omits them; stops the source daemon before import; imports on a second daemon; traverses the returned AgentFS mount with standard filesystem APIs; and verifies every manifest file/symlink byte-for-byte against the source workspace. It also asserts AHR reader and REST import status index evidence.
+    - test_name: streaming_payload_writer_flushes_each_blob_before_next_append and streaming_payload_helper_writes_blob_before_requesting_next_blob
+      file: crates/ah-recorder/src/snapshot_payload.rs
+      description: Unit regressions proving the streaming payload writer flushes each large blob, does not retain previously appended blob payloads before accepting the next blob, and that the streaming helper persists the current blob before requesting the next iterator item.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-recorder=.
+    - test_name: e2e_ahr_slim_round_trip and e2e_ahr_slim_size_budget
+      file: crates/ah-rest-server/tests/complete_editor_support_m32_ahr_slim.rs
+      description: Existing M32 slim behavior remains intact while full mode includes default-excluded blobs.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-rest-server --test complete_editor_support_m32_ahr_slim=.
+    - test_name: complete_editor_support_m30_agentfs_import
+      file: crates/ah-rest-server/tests/complete_editor_support_m30_agentfs_import.rs
+      description: REST AgentFS import lazy-fetch/prefetch/tamper regressions still pass after AHR import verification changes.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-rest-server --test complete_editor_support_m30_agentfs_import=.
+    - test_name: ah-cli library tests and Rust lint
+      file: crates/ah-cli/src/record_snapshot_cmd.rs
+      description: CLI export/import dispatcher compiles with =full= mode and workspace clippy is clean.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-cli --lib= and =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust=.
 
 ** M34: Live-retarget prototype + characterization — Linux
    :PROPERTIES:
