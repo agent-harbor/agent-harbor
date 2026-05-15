@@ -1794,7 +1794,25 @@ esac"#
             &cmd_opts,
             Some("echo split-auto-create"),
         );
-        let listed_sessions = mux.list_windows(Some(&session_name));
+
+        // Poll list_windows until the newly auto-created session appears.
+        // Zellij's `list-sessions` returns the session asynchronously after
+        // the server registers it — under workspace-wide nextest load a
+        // single immediate call regularly returns an empty list even when
+        // the session was created successfully.  Wait up to ~5s in 100ms
+        // increments; the test still fails loudly if the session never
+        // shows up.
+        let listed_sessions = (|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match mux.list_windows(Some(&session_name)) {
+                    Ok(list) if list.iter().any(|s| s == &session_name) => return Ok(list),
+                    Ok(list) if std::time::Instant::now() >= deadline => return Ok(list),
+                    Err(e) if std::time::Instant::now() >= deadline => return Err(e),
+                    _ => std::thread::sleep(std::time::Duration::from_millis(100)),
+                }
+            }
+        })();
 
         kill_zellij_session(&session_name);
 
