@@ -4525,13 +4525,19 @@ mod tests {
     }
 
     /// Tests AgentFS sandbox provider flags and execution on macOS.
+    ///
+    /// macOS uses the Interpose provider which doesn't require the test
+    /// to run from inside a pre-mounted FUSE filesystem.  Linux uses the
+    /// FUSE provider, which requires the working directory to be inside
+    /// the AgentFS mount before `ah agent sandbox --fs-snapshots agentfs`
+    /// will accept it — that's covered separately by the bench-self-host
+    /// suite (`just bench-ah-self-host-all`) which sets the working dir
+    /// inside the daemon-managed mount.  Keeping this test macOS-only
+    /// avoids a misleading failure on Linux where the test runs from the
+    /// crate source dir.
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_sandbox_workspace_agentfs() {
-        // Skip this test on non-macOS platforms since AgentFS is macOS-specific
-        if !cfg!(target_os = "macos") {
-            skip_void!("AgentFS sandbox test requires macOS");
-        }
-
         // Test the new --fs-provider and --agentfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentFS provider
         use std::process::Command;

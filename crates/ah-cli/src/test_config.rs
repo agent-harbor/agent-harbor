@@ -33,9 +33,61 @@ pub mod zfs {
     /// ZFS dataset name within the pool
     pub const DATASET_NAME: &str = "test_dataset";
 
-    /// Full ZFS dataset path (pool/dataset)
+    /// Full ZFS dataset path (pool/dataset).
+    ///
+    /// Resolution order:
+    /// 1. `AH_ZFS_TEST_DATASET` environment variable (allows reusing an
+    ///    existing ZFS pool — e.g. NixOS / personal pools — without
+    ///    needing the test setup to create a new top-level pool).
+    /// 2. Auto-detection: probe ZFS for either the literal pool path
+    ///    `AH_test_zfs/test_dataset` (created by
+    ///    `just create-test-filesystems`) or a nested layout under an
+    ///    existing pool such as `rpool/AH_test_zfs/test_dataset`.  This
+    ///    keeps developer machines that already have a ZFS pool from
+    ///    needing a dedicated top-level pool.
+    /// 3. Fallback: `POOL_NAME/DATASET_NAME`.
     pub fn dataset_path() -> String {
-        format!("{}/{}", POOL_NAME, DATASET_NAME)
+        if let Ok(override_path) = std::env::var("AH_ZFS_TEST_DATASET") {
+            if !override_path.is_empty() {
+                return override_path;
+            }
+        }
+        let primary = format!("{}/{}", POOL_NAME, DATASET_NAME);
+        if zfs_dataset_exists(&primary) {
+            return primary;
+        }
+        // Probe each existing pool for a matching nested layout
+        // (e.g. `<existing_pool>/AH_test_zfs/test_dataset`).
+        for pool in zfs_list_pools() {
+            let candidate = format!("{}/{}/{}", pool, POOL_NAME, DATASET_NAME);
+            if zfs_dataset_exists(&candidate) {
+                return candidate;
+            }
+        }
+        primary
+    }
+
+    fn zfs_dataset_exists(dataset: &str) -> bool {
+        std::process::Command::new("zfs")
+            .args(["list", "-H", "-o", "name", dataset])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn zfs_list_pools() -> Vec<String> {
+        let output =
+            match std::process::Command::new("zpool").args(["list", "-H", "-o", "name"]).output() {
+                Ok(out) if out.status.success() => out,
+                _ => return Vec::new(),
+            };
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| l.to_string())
+            .collect()
     }
 }
 

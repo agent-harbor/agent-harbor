@@ -180,9 +180,57 @@ fn is_zfs_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Get the ZFS test pool name from environment or default.
+/// Get the ZFS dataset path the test should use as its "pool" root.
+///
+/// Resolution order:
+/// 1. `AH_TEST_ZFS_POOL` env var (back-compat).
+/// 2. `AH_ZFS_TEST_DATASET` env var (preferred).
+/// 3. Auto-detection: probe ZFS for either the literal pool path
+///    `AH_test_zfs` or a nested layout under an existing pool such as
+///    `rpool/AH_test_zfs`.
+/// 4. Fallback: `AH_test_zfs`.
 fn zfs_test_pool() -> String {
-    std::env::var("AH_TEST_ZFS_POOL").unwrap_or_else(|_| "AH_test_zfs".to_string())
+    if let Ok(v) = std::env::var("AH_TEST_ZFS_POOL") {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    if let Ok(v) = std::env::var("AH_ZFS_TEST_DATASET") {
+        if !v.is_empty() {
+            // The override gives the dataset (pool/dataset).  Use its
+            // parent as the pool root.
+            return v.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or(v);
+        }
+    }
+    if zfs_dataset_exists("AH_test_zfs") {
+        return "AH_test_zfs".to_string();
+    }
+    let output = Command::new("zpool").args(["list", "-H", "-o", "name"]).output();
+    if let Ok(out) = output {
+        if out.status.success() {
+            for pool in String::from_utf8_lossy(&out.stdout).lines() {
+                let pool = pool.trim();
+                if pool.is_empty() {
+                    continue;
+                }
+                let candidate = format!("{}/AH_test_zfs", pool);
+                if zfs_dataset_exists(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    "AH_test_zfs".to_string()
+}
+
+fn zfs_dataset_exists(dataset: &str) -> bool {
+    Command::new("zfs")
+        .args(["list", "-H", "-o", "name", dataset])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Check if a path is on a Btrfs filesystem.

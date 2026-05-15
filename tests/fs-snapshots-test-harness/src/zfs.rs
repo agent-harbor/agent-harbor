@@ -160,8 +160,53 @@ pub const TEST_ZFS_POOL: &str = "AH_test_zfs";
 pub const TEST_ZFS_DATASET: &str = "test_dataset";
 
 /// Full ZFS dataset path for the shared test filesystem.
+///
+/// Resolution order:
+/// 1. `AH_ZFS_TEST_DATASET` environment variable.
+/// 2. Auto-detection: probes for either the dedicated pool layout
+///    `AH_test_zfs/test_dataset` or a nested layout under an existing
+///    pool such as `rpool/AH_test_zfs/test_dataset` (lets developer
+///    machines reuse their main pool).
+/// 3. Fallback: `TEST_ZFS_POOL/TEST_ZFS_DATASET`.
 pub fn test_zfs_dataset_path() -> String {
-    format!("{}/{}", TEST_ZFS_POOL, TEST_ZFS_DATASET)
+    if let Ok(override_path) = std::env::var("AH_ZFS_TEST_DATASET") {
+        if !override_path.is_empty() {
+            return override_path;
+        }
+    }
+    let primary = format!("{}/{}", TEST_ZFS_POOL, TEST_ZFS_DATASET);
+    if zfs_dataset_exists(&primary) {
+        return primary;
+    }
+    for pool in zfs_list_pools() {
+        let candidate = format!("{}/{}/{}", pool, TEST_ZFS_POOL, TEST_ZFS_DATASET);
+        if zfs_dataset_exists(&candidate) {
+            return candidate;
+        }
+    }
+    primary
+}
+
+fn zfs_dataset_exists(dataset: &str) -> bool {
+    Command::new("zfs")
+        .args(["list", "-H", "-o", "name", dataset])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn zfs_list_pools() -> Vec<String> {
+    let output = match Command::new("zpool").args(["list", "-H", "-o", "name"]).output() {
+        Ok(out) if out.status.success() => out,
+        _ => return Vec::new(),
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect()
 }
 
 /// Get the mount point of the shared ZFS test dataset.
