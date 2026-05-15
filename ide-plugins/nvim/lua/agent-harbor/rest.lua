@@ -217,6 +217,28 @@ function M.task_diff(base_url, task_id, opts)
   return M.get_json(M.api_base_url(base_url) .. "/tasks/" .. path_escape(task_id) .. "/diff", opts)
 end
 
+function M.create_task(base_url, payload, opts)
+  return M.post_json(M.api_base_url(base_url) .. "/tasks", payload, opts)
+end
+
+function M.list_feedback(base_url, task_id, opts)
+  local response = M.get_json(M.api_base_url(base_url) .. "/tasks/" .. path_escape(task_id) .. "/feedback", opts)
+  return response.items or {}
+end
+
+function M.respond_feedback(base_url, task_id, feedback_id, payload, opts)
+  return M.post_json(
+    M.api_base_url(base_url)
+      .. "/tasks/"
+      .. path_escape(task_id)
+      .. "/feedback/"
+      .. path_escape(feedback_id)
+      .. "/respond",
+    payload,
+    opts
+  )
+end
+
 function M.list_branches(base_url, opts)
   local response = M.get_json(M.api_base_url(base_url) .. "/branches", opts)
   return response.branches or {}

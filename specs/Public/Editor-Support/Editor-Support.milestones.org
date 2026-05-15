@@ -829,7 +829,7 @@
 
 ** M15: Neovim task entry float + reply overlay + feedback flow
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M14
    :END:
 
@@ -841,25 +841,28 @@
     - Both feedback scenarios pass in Neovim.
 
 *** Deliverables
-    - [ ] =lua/agent-harbor/task-entry.lua= — floating window with field
+    - [X] =lua/agent-harbor/task-entry.lua= — floating window with field
       navigation via =TextChangedI= autocmds and extmark-defined editable ranges.
-    - [ ] =lua/agent-harbor/reply.lua= — floating overlay; multi-line dedicated
+    - [X] =lua/agent-harbor/reply.lua= — floating overlay; multi-line dedicated
       split via =:AgentHarborReply!=.
-    - [ ] Feedback-request visual treatment.
+    - [X] Feedback-request visual treatment.
 
 *** Verification
     - test_name: scenario_neovim_feedback_immediate
       file: tests/ide-e2e/vim/tests/scenario_feedback_immediate.rs
       description: Drives feedback-request-immediate-response.yaml; Neovim reply overlay submits through REST, SSE/history records feedback_responded, supervisor receives the response, and the task completes
-      status: pending
+      status: passed
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test scenario_feedback_immediate= — passed 2026-05-15; real headless Neovim rendered the pending feedback banner/quick action from daemon feedback, submitted quick approve through =POST /api/v1/tasks/<id>/feedback/<fid>/respond=, daemon feedback moved to answered, history recorded =feedback_responded=, and the supervisor gate observed the response before completion.
     - test_name: scenario_neovim_feedback_delayed
       file: tests/ide-e2e/vim/tests/scenario_feedback_delayed.rs
       description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist, supervisor does not advance before response, and late response is delivered through daemon history to the supervisor
-      status: pending
+      status: passed
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test scenario_feedback_delayed= — passed 2026-05-15; Neovim kept the pending feedback banner/reply overlay visible beyond 5 s, direct daemon feedback stayed pending before reply, the =:AgentHarborReply!= multi-line split submitted through REST, history recorded =feedback_responded=, and the supervisor completed after receiving the delayed response.
     - test_name: scenario_neovim_new_task_flow
       file: tests/ide-e2e/vim/tests/scenario_single_task.rs
       description: :AgentHarborNew opens the float; submit triggers real POST /tasks, returned task/session ids appear in accordion, first SSE card streams, and branch metadata matches daemon response
-      status: pending
+      status: passed
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test scenario_single_task= — passed 2026-05-15; =:AgentHarborNew= opened the floating extmark-backed task-entry form, submitted through the plugin's real =POST /api/v1/tasks= path, focused the returned task id, fetched =GET /api/v1/tasks/<id>/sessions= from the daemon, proved the POST response session ids exactly matched daemon task sessions, rendered every daemon session id in the accordion and timeline state, and streamed the first scenario timeline card through SSE/history. The in-place =repo: none= launch returned no AgentFS branch ids from daemon task sessions, and the test now proves Neovim also exposes no selected or accordion branch id in that daemon-truth case.
 
 ** M16: Neovim workspace re-rooting + change-manifest consumer
    :PROPERTIES:

@@ -5,6 +5,7 @@ local accordion = require("agent-harbor.accordion")
 local config = require("agent-harbor.config")
 local daemon = require("agent-harbor.daemon")
 local rest = require("agent-harbor.rest")
+local reply = require("agent-harbor.reply")
 local sse = require("agent-harbor.sse")
 local timeline = require("agent-harbor.timeline")
 
@@ -23,6 +24,7 @@ local state = {
   session_history_counts = {},
   task_diff_files = {},
   task_diff_status = {},
+  task_feedback = {},
   sse_clients = {},
   sse_event_count = 0,
   refresh_scheduled = false,
@@ -117,6 +119,8 @@ local function selected_task_id()
   return task and task_id(task) or nil
 end
 
+M.selected_task_id = selected_task_id
+
 local function selected_sessions()
   local id = selected_task_id()
   return id and task_sessions_for(id) or {}
@@ -144,6 +148,49 @@ local function selected_branch_id()
   end
   local id = selected_session_id()
   return id and branch_id(state.full_sessions[id]) or nil
+end
+
+local function feedback_id(feedback)
+  return get(feedback, "id")
+end
+
+local function feedback_status(feedback)
+  return get(feedback, "status") or "unknown"
+end
+
+local function feedback_created_at(feedback)
+  return get(feedback, "createdAt") or get(feedback, "created_at") or ""
+end
+
+local function pending_feedback_for_task(id)
+  local pending = {}
+  for _, feedback in ipairs(state.task_feedback[id] or {}) do
+    if feedback_status(feedback) == "pending" then
+      table.insert(pending, feedback)
+    end
+  end
+  table.sort(pending, function(left, right)
+    return feedback_created_at(left) < feedback_created_at(right)
+  end)
+  return pending[1]
+end
+
+M.pending_feedback_for_task = pending_feedback_for_task
+
+local function selected_pending_feedback()
+  local id = selected_task_id()
+  return id and pending_feedback_for_task(id) or nil
+end
+
+local function pending_feedback_task_ids()
+  local ids = {}
+  for _, task in ipairs(state.tasks) do
+    local id = task_id(task)
+    if id and pending_feedback_for_task(id) then
+      table.insert(ids, id)
+    end
+  end
+  return ids
 end
 
 local function event_status(event)
@@ -318,6 +365,15 @@ local function refresh_diff_files(id)
   state.task_diff_status[id] = { ok = true, error = nil }
 end
 
+local function refresh_feedback(id)
+  local ok, feedback = pcall(rest.list_feedback, daemon.endpoint, id, { timeout_ms = 1500 })
+  if ok and type(feedback) == "table" then
+    state.task_feedback[id] = feedback
+  else
+    state.task_feedback[id] = {}
+  end
+end
+
 function M.refresh()
   if state.refreshing then
     return
@@ -353,6 +409,7 @@ function M.refresh()
         local sessions = rest.task_sessions(daemon.endpoint, id, { timeout_ms = 1500 })
         state.task_sessions[id] = sessions
         refresh_diff_files(id)
+        refresh_feedback(id)
         for _, session in ipairs(sessions) do
           local sid = session_id(session)
           if sid then
@@ -443,7 +500,11 @@ end
 
 local function render_task_row(lines, task, selected)
   local id = task_id(task)
+  local pending_feedback = id and pending_feedback_for_task(id) or nil
   add_line(lines, ("%s %s  %s"):format(selected and "*" or " ", task_status(task), task_title(task)), { task_id = id })
+  if pending_feedback then
+    state.line_map[#lines].pending_feedback = true
+  end
   add_line(lines, ("    task: %s"):format(id or ""))
   local sessions = session_ids_for_task(id)
   if #sessions > 0 then
@@ -460,6 +521,35 @@ local function render_task_row(lines, task, selected)
   end
   if #branches > 0 then
     add_line(lines, ("    branches: %s"):format(table.concat(branches, ", ")))
+  end
+end
+
+local function feedback_question(feedback)
+  return get(feedback, "question") or "Response required"
+end
+
+local function feedback_type(feedback)
+  return get(feedback, "type") or "question"
+end
+
+local function render_feedback_banner(lines, task_id_for_feedback, feedback)
+  add_line(
+    lines,
+    "Feedback required: " .. feedback_question(feedback),
+    { feedback_banner = true, task_id = task_id_for_feedback, feedback_id = feedback_id(feedback) }
+  )
+  add_line(
+    lines,
+    ("Feedback: %s  Task: %s"):format(feedback_id(feedback) or "", task_id_for_feedback or ""),
+    { feedback_banner = true, task_id = task_id_for_feedback, feedback_id = feedback_id(feedback) }
+  )
+  if feedback_type(feedback) == "confirmation" then
+    add_line(lines, "Actions: [Approve] [Reject]", {
+      feedback_banner = true,
+      task_id = task_id_for_feedback,
+      feedback_id = feedback_id(feedback),
+      quick_actions = true,
+    })
   end
 end
 
@@ -506,6 +596,12 @@ function M.render()
     add_line(lines, "Focused: none")
   end
 
+  local feedback = selected_pending_feedback()
+  if task and feedback then
+    add_line(lines, "")
+    render_feedback_banner(lines, task_id(task), feedback)
+  end
+
   add_line(lines, "")
   add_line(lines, "Modified Files")
   local diff_status = selected_task_diff_status()
@@ -542,6 +638,18 @@ function M.render()
   vim.bo[state.bufnr].modifiable = false
   vim.bo[state.bufnr].readonly = true
   timeline.apply_extmarks(state.bufnr, extmarks)
+  for line, meta in pairs(state.line_map) do
+    if meta.pending_feedback then
+      vim.api.nvim_buf_set_extmark(state.bufnr, timeline.namespace, line - 1, 0, {
+        line_hl_group = "AgentHarborFeedbackTaskRow",
+      })
+    elseif meta.feedback_banner then
+      vim.api.nvim_buf_set_extmark(state.bufnr, timeline.namespace, line - 1, 0, {
+        line_hl_group = meta.quick_actions and "AgentHarborFeedbackAction" or "AgentHarborFeedbackBanner",
+      })
+    end
+  end
+  reply.render_overlay(state.winid, selected_task_id(), feedback)
   if cursor and state.winid and vim.api.nvim_win_is_valid(state.winid) then
     vim.api.nvim_win_set_cursor(state.winid, { math.min(cursor[1], math.max(1, #lines)), cursor[2] })
   end
@@ -671,6 +779,14 @@ function M.select_task_at_cursor()
   end
 end
 
+function M.quick_approve(comment)
+  return reply.quick_approve(comment)
+end
+
+function M.quick_reject(comment)
+  return reply.quick_reject(comment)
+end
+
 function M.side_panel_state()
   local tasks = {}
   for _, task in ipairs(state.tasks) do
@@ -705,6 +821,7 @@ function M.side_panel_state()
   end
   local diff_status = selected_task_diff_status()
   local diff_files = vim.deepcopy(selected_task_diff_files())
+  local feedback = selected_pending_feedback()
   return {
     daemon = {
       state = daemon.state,
@@ -717,6 +834,19 @@ function M.side_panel_state()
     selectedBranchId = selected_branch_id(),
     focusedTitle = task and task_title(task) or nil,
     focusedStatus = task and task_status(task) or nil,
+    pendingFeedbackTaskIds = pending_feedback_task_ids(),
+    feedbackBanner = feedback and {
+      feedbackId = feedback_id(feedback),
+      question = feedback_question(feedback),
+      type = feedback_type(feedback),
+    } or nil,
+    replyRows = feedback and 1 or 0,
+    quickActionIds = feedback and feedback_type(feedback) == "confirmation" and {
+      "reply-quick-approve",
+      "reply-quick-reject",
+    } or {},
+    replyOverlay = require("agent-harbor.reply").test_state(),
+    taskEntry = require("agent-harbor.task-entry").test_state(),
     panel = {
       error = state.last_error,
       activeSseCount = active_sse_count,

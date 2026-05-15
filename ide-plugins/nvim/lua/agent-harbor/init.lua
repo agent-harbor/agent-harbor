@@ -5,6 +5,8 @@ local config = require("agent-harbor.config")
 local daemon = require("agent-harbor.daemon")
 local highlights = require("agent-harbor.highlights")
 local panel = require("agent-harbor.panel")
+local reply = require("agent-harbor.reply")
+local task_entry = require("agent-harbor.task-entry")
 
 local M = {}
 
@@ -35,6 +37,18 @@ local function define_commands()
   vim.api.nvim_create_user_command("AgentHarbor", function()
     panel.open()
   end, {})
+
+  vim.api.nvim_create_user_command("AgentHarborNew", function()
+    task_entry.open()
+  end, {})
+
+  vim.api.nvim_create_user_command("AgentHarborReply", function(opts)
+    if opts.bang then
+      reply.open_popup()
+    else
+      reply.submit_text(vim.fn.input("Agent Harbor reply: "))
+    end
+  end, { bang = true })
 
   vim.api.nvim_create_user_command("AgentHarborDaemon", function(opts)
     local subcommand = opts.args == "" and "status" or opts.args
@@ -67,5 +81,7 @@ M.models = require("agent-harbor.models")
 M.highlights = highlights
 M.mux = require("agent-harbor.mux")
 M.panel = panel
+M.reply = reply
+M.task_entry = task_entry
 
 return M

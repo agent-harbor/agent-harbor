@@ -264,6 +264,243 @@ vim.cmd("quitall!")
     Ok(())
 }
 
+#[tokio::test]
+async fn scenario_neovim_new_task_flow() -> Result<()> {
+    configure_short_socket_dir()?;
+    let mut harness =
+        ScenarioHarness::start(scenario_path("single-task-impl-then-review.yaml")).await?;
+    harness.health_check().await?;
+
+    let repo = repo_root()?;
+    let workspace = prepare_workspace("neovim-m15-new-task")?;
+    let mock_agent =
+        resolve_workspace_binary(&repo, "mock-agent", "mock-agent", "AH_MOCK_AGENT_BINARY")?;
+    let evidence_dir = harness.evidence_dir().join("neovim-m15-new-task");
+    std::fs::create_dir_all(&evidence_dir)
+        .with_context(|| format!("creating {}", evidence_dir.display()))?;
+    let acp_args = vec![
+        "--scenario".to_string(),
+        harness.scenario_path().to_string_lossy().into_owned(),
+        "--disable-follower".to_string(),
+        "--grace-period-ms".to_string(),
+        "0".to_string(),
+        "--log-file".to_string(),
+        evidence_dir.join("mock-agent.log").to_string_lossy().into_owned(),
+        "--log-level".to_string(),
+        "debug".to_string(),
+    ];
+
+    let state = run_neovim_json(
+        &harness,
+        &format!(
+            r#"
+local ah = require("agent-harbor")
+ah.setup({{
+  daemon = {{
+    poll_interval_ms = 100,
+    probe_timeout_ms = 1000,
+    auto_start = false,
+  }},
+  panel = {{
+    refresh_interval_ms = 100,
+    history_limit = 200,
+    mode = "split",
+  }},
+  task_entry = {{
+    agent_type = "acp",
+    agent_version = "latest",
+    model = "test-model",
+    working_copy_mode = "in_place",
+    task_executor_engine = "agent-harbor",
+    acp_command_binary = {mock_agent_json},
+    acp_command_args = vim.json.decode({acp_args_json}),
+    llm_provider = {{
+      apiStyle = "anthropic",
+      baseUrl = {llm_base_json},
+      apiKey = "test-key-manager_agent",
+      model = "test-model",
+    }},
+  }},
+}})
+
+vim.cmd("AgentHarbor")
+vim.cmd("AgentHarborNew")
+local entry = require("agent-harbor.task-entry")
+entry.set_field("prompt", {prompt_json})
+entry.set_field("title", {title_json})
+entry.set_field("workspace", {workspace_json})
+entry.set_field("branch", "master")
+entry.set_field("agent_type", "acp")
+entry.set_field("model", "test-model")
+entry.set_field("agent_count", 1)
+local created = entry.submit()
+
+local panel = require("agent-harbor.panel")
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+local test = require("agent-harbor.test")
+local state = nil
+local function has_text(cards, text)
+  for _, card in ipairs(cards or {{}}) do
+    if tostring(card.text or ""):find(text, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+local reached = vim.wait({panel_convergence_timeout_ms}, function()
+  panel.refresh()
+  state = test.side_panel_state()
+  return state.daemon.state == "connected"
+    and state.selectedTaskId == created.taskId
+    and (state.timelineEventCount or 0) > 0
+    and state.selectedSessionId ~= nil
+    and has_text(state.timelineCards, "implementation-review pipeline")
+end, 150)
+if not reached then
+  error("timed out waiting for new task flow: " .. vim.json.encode({{ created = created, state = state }}))
+end
+state = test.side_panel_state()
+state.created = created
+print("AH_JSON_BEGIN")
+print(vim.json.encode(state))
+print("AH_JSON_END")
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+vim.cmd("quitall!")
+"#,
+            mock_agent_json = serde_json::to_string(&mock_agent)?,
+            acp_args_json = serde_json::to_string(&serde_json::to_string(&acp_args)?)?,
+            llm_base_json = serde_json::to_string(harness.llm_mock_base_url())?,
+            prompt_json = serde_json::to_string(SINGLE_TASK_PROMPT)?,
+            title_json = serde_json::to_string("Neovim new task flow")?,
+            workspace_json = serde_json::to_string(&workspace)?,
+            panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
+        ),
+        "neovim-new-task-flow.lua",
+    )
+    .await?;
+
+    let created_task_id = state["created"]["taskId"].as_str().context("created task id")?;
+    let created_sessions = state["created"]["sessionIds"]
+        .as_array()
+        .context("created session ids should be an array")?;
+    let created_session_ids =
+        string_set_from_array(&state["created"]["sessionIds"], "created session ids")?;
+    assert_eq!(
+        state["selectedTaskId"].as_str(),
+        Some(created_task_id),
+        "new task should be focused after POST /tasks: {state}"
+    );
+    assert!(
+        !created_sessions.is_empty(),
+        "create response should expose daemon session ids: {state}"
+    );
+    let daemon_sessions = task_sessions(&harness, created_task_id).await?;
+    let daemon_session_array =
+        daemon_sessions.as_array().context("daemon sessions should be an array")?;
+    let daemon_session_ids = daemon_session_array
+        .iter()
+        .map(|session| {
+            session["id"].as_str().map(ToOwned::to_owned).with_context(|| {
+                format!("daemon task session should include id: {daemon_sessions}")
+            })
+        })
+        .collect::<Result<HashSet<_>>>()?;
+    assert!(
+        !daemon_session_ids.is_empty(),
+        "daemon should return sessions for created task {created_task_id}: {daemon_sessions}"
+    );
+    assert_eq!(
+        created_session_ids, daemon_session_ids,
+        "POST /tasks session ids should exactly match daemon task sessions: state={state}, daemon={daemon_sessions}"
+    );
+    let task_row = state["tasks"]
+        .as_array()
+        .context("tasks should be an array")?
+        .iter()
+        .find(|task| task["id"].as_str() == Some(created_task_id))
+        .with_context(|| {
+            format!("accordion should include created task {created_task_id}: {state}")
+        })?;
+    let task_row_session_ids =
+        string_set_from_array(&task_row["sessionIds"], "task row sessionIds")?;
+    assert_eq!(
+        task_row_session_ids, daemon_session_ids,
+        "accordion task row should expose every daemon session id for the created task: state={state}, daemon={daemon_sessions}"
+    );
+    assert!(
+        state["selectedSessionId"]
+            .as_str()
+            .is_some_and(|session_id| daemon_session_ids.contains(session_id)),
+        "selected session should come from daemon sessions for the created task: state={state}, daemon={daemon_sessions}"
+    );
+    let daemon_branch_ids = daemon_session_array
+        .iter()
+        .filter_map(|session| {
+            session["agentfs_branch_id"]
+                .as_str()
+                .or_else(|| session["agentfsBranchId"].as_str())
+                .map(ToOwned::to_owned)
+        })
+        .collect::<HashSet<_>>();
+    let task_row_branch_ids = string_set_from_array(&task_row["branchIds"], "task row branchIds")?;
+    assert_eq!(
+        task_row_branch_ids, daemon_branch_ids,
+        "accordion branch metadata should exactly match daemon task sessions: state={state}, daemon={daemon_sessions}"
+    );
+    match state["selectedBranchId"].as_str() {
+        Some(selected_branch) => assert!(
+            daemon_branch_ids.contains(selected_branch),
+            "selected branch metadata should come from daemon task sessions: state={state}, daemon={daemon_sessions}"
+        ),
+        None => assert!(
+            daemon_branch_ids.is_empty(),
+            "Neovim should omit branch metadata only when daemon task sessions do: state={state}, daemon={daemon_sessions}"
+        ),
+    }
+    let timeline_cards =
+        state["timelineCards"].as_array().context("timeline cards should be an array")?;
+    let timeline_session_ids = timeline_cards
+        .iter()
+        .map(|card| {
+            card["sessionId"]
+                .as_str()
+                .map(ToOwned::to_owned)
+                .with_context(|| format!("timeline card should include sessionId: {card}"))
+        })
+        .collect::<Result<HashSet<_>>>()?;
+    for session_id in &daemon_session_ids {
+        assert!(
+            timeline_session_ids.contains(session_id),
+            "timeline should include cards for daemon session id {session_id}: state={state}, daemon={daemon_sessions}"
+        );
+    }
+    assert!(
+        timeline_session_ids.is_subset(&daemon_session_ids),
+        "timeline cards should belong only to daemon sessions for the created task: state={state}, daemon={daemon_sessions}"
+    );
+    assert!(
+        timeline_cards.iter().any(|card| card["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("implementation-review pipeline"))),
+        "new task flow should stream the first daemon timeline card: {state}"
+    );
+    let daemon = all_task_history(&harness, created_task_id).await?;
+    let history_session_ids: HashSet<_> = daemon.session_ids.iter().cloned().collect();
+    assert_eq!(
+        history_session_ids, daemon_session_ids,
+        "daemon history helper should use the same task sessions as the direct REST proof: direct={daemon_sessions}, history={daemon:?}"
+    );
+    assert!(
+        daemon.decoded_text.contains("implementation-review pipeline"),
+        "daemon history should contain the first streamed scenario card: {daemon:?}"
+    );
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct PostedTask {
     task_id: String,
@@ -433,6 +670,41 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("building HTTP client")?;
+    let value: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/sessions",
+            harness.daemon_base_url()
+        ))
+        .send()
+        .await
+        .context("requesting task sessions")?
+        .error_for_status()
+        .context("task sessions status")?
+        .json()
+        .await
+        .context("parsing task sessions")?;
+    Ok(value["sessions"].clone())
+}
+
+fn string_set_from_array(value: &Value, description: &str) -> Result<HashSet<String>> {
+    value
+        .as_array()
+        .with_context(|| format!("{description} should be an array"))?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(ToOwned::to_owned)
+                .with_context(|| format!("{description} should contain only strings: {value}"))
+        })
+        .collect()
 }
 
 async fn task_diff_files(harness: &ScenarioHarness, task_id: &str) -> Result<Vec<String>> {

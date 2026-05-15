@@ -34,6 +34,27 @@ local defaults = {
       border = "single",
     },
   },
+  task_entry = {
+    agent_type = "claude",
+    agent_version = "latest",
+    model = "sonnet",
+    agent_count = 1,
+    working_copy_mode = "in_place",
+    task_executor_engine = "agent-harbor",
+    acp_command_binary = nil,
+    acp_command_args = {},
+    llm_provider = nil,
+    floating = {
+      width = 0.58,
+      height = 0.42,
+      row = 0.12,
+      col = 0.21,
+      border = "single",
+    },
+  },
+  reply = {
+    overlay_height = 5,
+  },
 }
 
 M.options = vim.deepcopy(defaults)
