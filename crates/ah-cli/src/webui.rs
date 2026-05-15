@@ -84,7 +84,7 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
         control_sock_path: control_sock_path.clone(),
         spawn_args,
         spawn_env,
-        overall_timeout: std::time::Duration::from_secs(5),
+        overall_timeout: std::time::Duration::from_secs(20),
     };
 
     let stream = ah_daemon::ensure_daemon_running(opts)

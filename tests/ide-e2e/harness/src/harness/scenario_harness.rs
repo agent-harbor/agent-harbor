@@ -18,7 +18,7 @@ use super::llm_mock::LlmMockServer;
 /// Identifies the REST/SSE surface exposed to editor hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestSurfaceKind {
-    /// Production daemon discovered through the `ah webui` path and PID files.
+    /// Production daemon discovered through Agent Harbor PID files.
     RealDaemon,
 }
 

@@ -1,0 +1,16 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ide-e2e-emacs"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[dev-dependencies]
+anyhow = { workspace = true }
+ide-e2e-harness = { path = "../harness" }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

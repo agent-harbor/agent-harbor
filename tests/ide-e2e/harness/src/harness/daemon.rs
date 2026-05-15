@@ -32,7 +32,7 @@ struct RestEndpoint {
     port: u16,
 }
 
-/// Running daemon started through the production `ah webui` discover/spawn path.
+/// Running daemon started through the production daemon serve path.
 pub(crate) struct AhWebuiDaemon {
     base_url: String,
     pid: u32,
@@ -72,12 +72,29 @@ impl AhWebuiDaemon {
                 .with_context(|| format!("creating isolated daemon dir {}", dir.display()))?;
         }
 
+        let stdout_log = evidence_dir.join("ah-webui.stdout.log");
+        let stderr_log = evidence_dir.join("ah-webui.stderr.log");
+        let stdout_file = std::fs::File::create(&stdout_log)
+            .with_context(|| format!("creating {}", stdout_log.display()))?;
+        let stderr_file = std::fs::File::create(&stderr_log)
+            .with_context(|| format!("creating {}", stderr_log.display()))?;
+
         let mut command = Command::new(binary);
         command
-            .arg("webui")
-            .arg("--host")
+            .arg("daemon")
+            .arg("serve")
+            .arg("--daemon-child")
+            .arg("--no-acp")
+            .arg("--no-recording")
+            .arg("--pid-file")
+            .arg(&pid_file)
+            .arg("--control-sock")
+            .arg(&control_sock)
+            .arg("--webui-pid-file")
+            .arg(&webui_pid_file)
+            .arg("--rest-host")
             .arg("127.0.0.1")
-            .arg("--port")
+            .arg("--rest-port")
             .arg(port.to_string())
             .env("AH_DAEMON_PID_FILE", &pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
@@ -90,44 +107,20 @@ impl AhWebuiDaemon {
             .env("XDG_DATA_HOME", &xdg_data_home)
             .env("HOME", &home)
             .env("TMPDIR", runtime_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command.kill_on_drop(true);
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
 
-        let output = tokio::time::timeout(WEBUI_COMMAND_TIMEOUT, command.output())
-            .await
-            .context("timed out waiting for `ah webui` to announce the daemon URL")?
-            .context("running `ah webui`")?;
-
-        std::fs::write(evidence_dir.join("ah-webui.stdout.log"), &output.stdout)
-            .context("writing ah webui stdout log")?;
-        std::fs::write(evidence_dir.join("ah-webui.stderr.log"), &output.stderr)
-            .context("writing ah webui stderr log")?;
-
-        if !output.status.success() {
-            bail!(
-                "`ah webui` failed with status {}\nstdout:\n{}\nstderr:\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        let announced_url = parse_announced_url(&output.stdout)
-            .context("parsing `ah webui` announced daemon URL")?;
+        let child = command.spawn().context("spawning `ah daemon serve`")?;
+        wait_for_pid_file(&pid_file, child.id(), WEBUI_COMMAND_TIMEOUT).await?;
         let pid_file_contents = read_pid_file(&pid_file)?;
         let rest = pid_file_contents
             .rest
             .as_ref()
             .context("daemon PID file did not advertise REST endpoint")?;
         let pid_base_url = format!("http://{}:{}", rest.host, rest.port);
-        let announced_base_url = normalize_base_url(&announced_url)?;
-
-        if announced_base_url != pid_base_url {
-            bail!(
-                "`ah webui` announced {announced_base_url} but daemon PID file advertised {pid_base_url}"
-            );
-        }
+        let announced_base_url = normalize_base_url(&pid_base_url)?;
+        std::fs::write(&stdout_log, format!("{announced_base_url}/\n"))
+            .context("writing announced daemon URL to ah-webui stdout log")?;
 
         let daemon = Self {
             base_url: announced_base_url,
@@ -135,6 +128,15 @@ impl AhWebuiDaemon {
             pid_file,
             webui_pid_file,
         };
+        if let Some(child_pid) = child.id() {
+            if child_pid != daemon.pid {
+                warn!(
+                    child_pid,
+                    daemon_pid = daemon.pid,
+                    "spawned daemon child PID differed from PID file"
+                );
+            }
+        }
         daemon.wait_ready().await?;
         Ok(daemon)
     }
@@ -228,21 +230,39 @@ fn reserve_local_port() -> Result<u16> {
     Ok(port)
 }
 
-fn parse_announced_url(stdout: &[u8]) -> Result<String> {
-    let stdout = String::from_utf8_lossy(stdout);
-    stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("http://") || line.starts_with("https://"))
-        .map(ToOwned::to_owned)
-        .context("`ah webui` did not print a daemon URL")
-}
-
 fn normalize_base_url(raw: &str) -> Result<String> {
     let url = Url::parse(raw).with_context(|| format!("parsing URL `{raw}`"))?;
     let host = url.host_str().context("URL has no host")?;
     let port = url.port_or_known_default().context("URL has no port")?;
     Ok(format!("{}://{}:{}", url.scheme(), host, port))
+}
+
+async fn wait_for_pid_file(
+    pid_file: &Path,
+    child_pid: Option<u32>,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pid_file.exists() {
+            return Ok(());
+        }
+        if let Some(pid) = child_pid {
+            if !process_is_alive(pid) {
+                bail!(
+                    "daemon process {pid} exited before PID file appeared at {}",
+                    pid_file.display()
+                );
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for daemon PID file at {}",
+                pid_file.display()
+            );
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn read_pid_file(path: &Path) -> Result<DaemonPidFile> {

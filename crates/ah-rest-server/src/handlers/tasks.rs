@@ -26,7 +26,8 @@ use crate::state::AppState;
 use ah_core::task_executor::TaskExecutor as _;
 use ah_domain_types::AgentSoftware;
 use ah_local_db::{
-    CreateTaskParams, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext,
+    CreateTaskParams, TaskFilter, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore,
+    TenantContext,
 };
 use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
@@ -801,16 +802,95 @@ pub async fn create_long_horizon_task(
     ))
 }
 
-/// List all tasks - STUB
+/// List all tasks.
 ///
 /// GET /api/v1/tasks
 pub async fn list_tasks(
-    State(_state): State<AppState>,
-    Query(_filters): Query<TaskFilterQuery>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(filters): Query<TaskFilterQuery>,
 ) -> ServerResult<Json<LongHorizonTaskListResponse>> {
-    Err(ServerError::NotImplemented(
-        "Task listing is now handled by the loop driver.".to_string(),
-    ))
+    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    validate_task_list_pagination(filters.limit, filters.offset)?;
+
+    let count_filter = TaskFilter {
+        status: filters.status.clone(),
+        workspace_path_prefix: filters.workspace_path.clone(),
+        limit: None,
+        offset: None,
+    };
+    let total = task_store
+        .list(&count_filter)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to count tasks: {e}")))?
+        .len() as i64;
+
+    let filter = TaskFilter {
+        status: filters.status.clone(),
+        workspace_path_prefix: filters.workspace_path.clone(),
+        limit: filters.limit,
+        offset: filters.offset,
+    };
+    let records = task_store
+        .list(&filter)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to list tasks: {e}")))?;
+
+    let mut tasks = Vec::with_capacity(records.len());
+    for task in records {
+        tasks.push(task_response_from_record(&task_store, task).await);
+    }
+
+    Ok(Json(LongHorizonTaskListResponse {
+        total,
+        tasks,
+        next_page: task_list_next_page(&filters, total),
+    }))
+}
+
+fn validate_task_list_pagination(limit: Option<i64>, offset: Option<i64>) -> ServerResult<()> {
+    if let Some(limit) = limit {
+        if !(0..=10000).contains(&limit) {
+            return Err(ServerError::BadRequest(
+                "limit must be between 0 and 10000".into(),
+            ));
+        }
+    }
+    if let Some(offset) = offset {
+        if offset < 0 {
+            return Err(ServerError::BadRequest(
+                "offset must be non-negative".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn task_list_next_page(filters: &TaskFilterQuery, total: i64) -> Option<String> {
+    let limit = filters.limit?;
+    if limit <= 0 {
+        return None;
+    }
+    let offset = filters.offset.unwrap_or(0);
+    let next_offset = offset.saturating_add(limit);
+    if next_offset >= total {
+        return None;
+    }
+
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(status) = &filters.status {
+        serializer.append_pair("status", status);
+    }
+    if let Some(loop_type) = &filters.loop_type {
+        serializer.append_pair("loop_type", loop_type);
+    }
+    if let Some(workspace_path) = &filters.workspace_path {
+        serializer.append_pair("workspace_path", workspace_path);
+    }
+    serializer.append_pair("limit", &limit.to_string());
+    serializer.append_pair("offset", &next_offset.to_string());
+
+    Some(format!("/api/v1/tasks?{}", serializer.finish()))
 }
 
 /// Get a specific task by ID.
@@ -835,38 +915,31 @@ pub async fn get_task(
         .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
 
-    // Try to read loop-state.json from the task's workspace
-    let (phase, executive_summary) = if let Some(ref ws_path) = task.workspace_path {
-        read_loop_state_metadata(ws_path)
-    } else {
-        (None, None)
-    };
+    Ok(Json(task_response_from_record(&task_store, task).await))
+}
 
-    // Calculate elapsed_ms from created_at
+async fn task_response_from_record(
+    task_store: &TaskStore<'_>,
+    task: ah_local_db::TaskRecord,
+) -> LongHorizonTaskResponse {
+    let task_id = task.id.0.clone();
+    let (phase, executive_summary) = task
+        .workspace_path
+        .as_deref()
+        .map(read_loop_state_metadata)
+        .unwrap_or((None, None));
     let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&task.created_at).ok().map(|created| {
-        let now = chrono::Utc::now();
-        let elapsed = now.signed_duration_since(created);
+        let elapsed = chrono::Utc::now().signed_duration_since(created);
         elapsed.num_milliseconds().max(0) as u64
     });
-
-    // Count sessions for this task
     let session_count = task_store
-        .get_sessions(&task_id_typed)
+        .get_sessions(&task.id)
         .await
         .map(|sessions| sessions.len() as i64)
         .unwrap_or(0);
+    let status = task_status_from_record(&task.status);
 
-    // Map DB status to TaskStatus
-    let status = match task.status.as_str() {
-        "running" => ah_rest_api_contract::TaskStatus::Running,
-        "paused" => ah_rest_api_contract::TaskStatus::Paused,
-        "completed" => ah_rest_api_contract::TaskStatus::Completed,
-        "failed" => ah_rest_api_contract::TaskStatus::Failed,
-        "cancelled" => ah_rest_api_contract::TaskStatus::Cancelled,
-        _ => ah_rest_api_contract::TaskStatus::Pending,
-    };
-
-    Ok(Json(LongHorizonTaskResponse {
+    LongHorizonTaskResponse {
         id: task_id.clone(),
         prompt: task.prompt,
         loop_type: ah_rest_api_contract::LoopType::OneOff,
@@ -885,7 +958,18 @@ pub async fn get_task(
         phase,
         executive_summary,
         elapsed_ms,
-    }))
+    }
+}
+
+fn task_status_from_record(status: &str) -> ah_rest_api_contract::TaskStatus {
+    match status {
+        "running" => ah_rest_api_contract::TaskStatus::Running,
+        "paused" => ah_rest_api_contract::TaskStatus::Paused,
+        "completed" => ah_rest_api_contract::TaskStatus::Completed,
+        "failed" => ah_rest_api_contract::TaskStatus::Failed,
+        "cancelled" => ah_rest_api_contract::TaskStatus::Cancelled,
+        _ => ah_rest_api_contract::TaskStatus::Pending,
+    }
 }
 
 /// Read loop driver metadata from the task's workspace.
