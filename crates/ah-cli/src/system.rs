@@ -11,6 +11,7 @@ use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+#[cfg(target_os = "macos")]
 const ENV_AGENTFS_BUMP_BACKING_DIR: &str = "AGENTFS_BUMP_BACKING_DIR";
 
 /// Backstore selection for `create-fskit-image`. Mirrors

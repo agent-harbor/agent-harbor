@@ -1997,8 +1997,15 @@ impl ProcessManager {
             let source_path = Path::new(source);
             let target_path = Path::new(target);
 
-            if !source_path.exists() {
-                warn!("Bind mount source {} does not exist, skipping", source);
+            // Use metadata() instead of exists() so we can surface the
+            // *actual* error reason (EACCES vs ENOENT vs EIO).  An
+            // EACCES reported as "does not exist" wasted significant
+            // diagnostic time on bench-all's ah-agentfs-fuse leg.
+            if let Err(e) = std::fs::metadata(source_path) {
+                warn!(
+                    "Bind mount source {} not accessible: {}, skipping",
+                    source, e
+                );
                 continue;
             }
 
