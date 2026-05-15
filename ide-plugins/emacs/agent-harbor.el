@@ -15,6 +15,7 @@
 (require 'agent-harbor-events)
 (require 'agent-harbor-faces)
 (require 'agent-harbor-models)
+(require 'agent-harbor-mux)
 (require 'agent-harbor-reply)
 (require 'agent-harbor-rest)
 (require 'agent-harbor-sidebar)
@@ -34,6 +35,7 @@
 (defvar agent-harbor-command-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "n") #'agent-harbor-task-entry-open)
+    (define-key map (kbd "O") #'agent-harbor-open-in-new-instance)
     map)
   "Prefix keymap for Agent Harbor commands.")
 

@@ -7,6 +7,7 @@ local highlights = require("agent-harbor.highlights")
 local panel = require("agent-harbor.panel")
 local reply = require("agent-harbor.reply")
 local task_entry = require("agent-harbor.task-entry")
+local mux = require("agent-harbor.mux")
 
 local M = {}
 
@@ -41,6 +42,12 @@ local function define_commands()
   vim.api.nvim_create_user_command("AgentHarborNew", function()
     task_entry.open()
   end, {})
+
+  vim.api.nvim_create_user_command("AgentHarborOpenNew", function(opts)
+    mux.open_new(opts.args ~= "" and opts.args or nil)
+  end, {
+    nargs = "?",
+  })
 
   vim.api.nvim_create_user_command("AgentHarborReply", function(opts)
     if opts.bang then
@@ -79,7 +86,7 @@ M.sse = require("agent-harbor.sse")
 M.events = require("agent-harbor.events")
 M.models = require("agent-harbor.models")
 M.highlights = highlights
-M.mux = require("agent-harbor.mux")
+M.mux = mux
 M.panel = panel
 M.reply = reply
 M.task_entry = task_entry

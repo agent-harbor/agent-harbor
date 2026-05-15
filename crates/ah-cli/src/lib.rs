@@ -25,6 +25,7 @@ pub mod credentials;
 pub mod daemon;
 pub mod daemon_footprint;
 pub(crate) mod display_session;
+pub mod editor_mux;
 pub mod executor;
 pub mod feedback_cmd;
 pub mod gc;
@@ -215,6 +216,9 @@ pub enum Commands {
     Server(agent::access_point::AccessPointArgs),
     /// Executor management commands
     Executor(executor::ExecutorArgs),
+    /// Editor integration helpers
+    #[command(name = "editor-mux")]
+    EditorMux(editor_mux::EditorMuxArgs),
     /// Garbage collection commands
     Gc(gc::GcArgs),
     /// Lint AH-specific files (.milestones.org, .status.org, .plan.org)
@@ -405,6 +409,7 @@ impl Cli {
             Commands::Search(_) => {}
             Commands::Server(_) => {}
             Commands::Executor(_) => {}
+            Commands::EditorMux(_) => {}
             Commands::Gc(_) => {}
             Commands::Lint(_) => {}
             Commands::Manager(_) => {}

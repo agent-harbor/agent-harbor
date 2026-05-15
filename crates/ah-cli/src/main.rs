@@ -263,6 +263,7 @@ async fn main() -> Result<()> {
         }
         Commands::Server(args) => args.run().await,
         Commands::Executor(args) => args.run().await,
+        Commands::EditorMux(args) => args.run().await,
         Commands::Gc(args) => args.run().await,
         Commands::Lint(ref args) => {
             let repo_root =

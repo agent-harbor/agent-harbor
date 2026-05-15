@@ -422,6 +422,20 @@ impl Default for TmuxMultiplexer {
 }
 
 impl TmuxMultiplexer {
+    /// Create a tmux multiplexer targeting a specific named socket and session.
+    ///
+    /// Editor integrations use this when they are already running inside a user's
+    /// tmux session and need to route a new window to that exact host instead of
+    /// Agent Harbor's default dashboard socket.
+    pub fn with_socket_and_existing_session(socket: String, session_name: String) -> Self {
+        Self::wait_for_session_ready(&socket, &session_name, 50, 100);
+        Self {
+            session_name,
+            assume_session_exists: true,
+            socket,
+        }
+    }
+
     fn wait_for_session_ready(
         socket: &str,
         session_name: &str,

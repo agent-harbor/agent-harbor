@@ -946,7 +946,7 @@
 
 ** M18: Multiplexer-routed "Open in new instance" — Emacs + Vim
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M10 M14
    :END:
 
@@ -961,22 +961,22 @@
       Symmetric for Neovim under zellij / wezterm / kitty / iTerm2.
 
 *** Deliverables
-    - [ ] =agent-harbor-mux.el= and =lua/agent-harbor/mux.lua= calling the AH
+    - [X] =agent-harbor-mux.el= and =lua/agent-harbor/mux.lua= calling the AH
       multiplexer adapter from =crates/ah-mux/= (or wherever the adapter lives).
-    - [ ] Host auto-detection: env vars =TMUX=, =ZELLIJ=, =WEZTERM_PANE=, =STY=,
+    - [X] Host auto-detection: env vars =TMUX=, =ZELLIJ=, =WEZTERM_PANE=, =STY=,
       =KITTY_LISTEN_ON=, =ITERM_SESSION_ID=; falls back to bare terminal.
-    - [ ] New-frame path for GUI Emacs (=make-frame=).
-    - [ ] New-tab path for Neovim within the same instance (config option).
+    - [X] New-frame path for GUI Emacs (=make-frame=).
+    - [X] New-tab path for Neovim within the same instance (config option).
 
 *** Verification
     - test_name: scenario_emacs_open_new_instance_tmux
       file: tests/ide-e2e/emacs/tests/multiplexer_dispatch.rs
       description: Emacs running inside a tmux fixture; trigger open-in-new-instance; verify a new tmux window was created via tmux ls and that an emacsclient is attached
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test multiplexer_dispatch=; real Emacs batch process running in a tmux fixture opened a new tmux window via the AH mux helper, and the configured emacsclient fixture recorded cwd at the daemon-selected task branch/workspace.
     - test_name: scenario_neovim_open_new_instance_zellij
       file: tests/ide-e2e/vim/tests/multiplexer_dispatch.rs
       description: Neovim running under a zellij fixture; trigger open-in-new-instance, verify a new zellij pane/window opens with cwd rooted at the selected task branch and daemon-selected branch id
-      status: pending
+      status: passed 2026-05-15 after stabilizing the real zellij fixture with =list-sessions= / =dump-layout= readiness checks; =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test multiplexer_dispatch= passed with real headless Neovim running under zellij, =:AgentHarborOpenNew= routing through the AH mux helper, and the configured nvim client fixture recording cwd plus =ZELLIJ_SESSION_NAME= / =ZELLIJ_PANE_ID= evidence for the daemon-selected task branch/workspace and matching branch id.
 
 ** M19: Emacs Magit / vc integration
    :PROPERTIES:

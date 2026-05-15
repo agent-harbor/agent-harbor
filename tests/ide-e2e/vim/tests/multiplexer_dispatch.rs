@@ -1,0 +1,575 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use ide_e2e_harness::ScenarioHarness;
+use serde_json::{Value, json};
+
+#[tokio::test]
+async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
+    let zellij_version = Command::new("zellij")
+        .arg("--version")
+        .output()
+        .context("zellij must be available in the dev shell for M18")?;
+    if !zellij_version.status.success() {
+        bail!(
+            "zellij --version failed: {}",
+            String::from_utf8_lossy(&zellij_version.stderr)
+        );
+    }
+
+    let mut harness = ScenarioHarness::start(fixture_path("empty.yaml")).await?;
+    harness.health_check().await?;
+
+    let repo = repo_root()?;
+    let tmp_dir = repo.join(".tmp").join("codex-tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+    let ah_bin = resolve_workspace_binary(&repo, "ah", "ah-cli", "AH_BIN")?;
+    let workspace = prepare_workspace(harness.evidence_dir(), "nvim-m18")?;
+    let posted = post_task(&harness, "Neovim M18 mux dispatch", &workspace).await?;
+    let branch_id = create_branch_for_task(&harness, &workspace, &posted.session_id).await?;
+
+    let marker = harness.evidence_dir().join("nvim-client-cwd.txt");
+    let client = write_client_fixture(
+        &harness.evidence_dir().join("nvim-client-fixture.sh"),
+        &marker,
+    )?;
+    let ready_path = harness.evidence_dir().join("nvim-ready");
+    let go_path = harness.evidence_dir().join("nvim-go");
+    let error_path = harness.evidence_dir().join("nvim-error.txt");
+    let result_path = harness.evidence_dir().join("nvim-mux-result.json");
+    let script = harness.evidence_dir().join("nvim-mux.lua");
+    let plugin_dir = repo.join("ide-plugins").join("nvim");
+    write_neovim_script(NeovimScript {
+        path: &script,
+        plugin_dir: &plugin_dir,
+        ah_bin: &ah_bin,
+        client: &client,
+        ready_path: &ready_path,
+        go_path: &go_path,
+        error_path: &error_path,
+        result_path: &result_path,
+        task_id: &posted.task_id,
+    })?;
+
+    let socket_dir = short_socket_dir("zm18")?;
+    let session = format!("ah-m18-nvim-{}", std::process::id());
+    let _zellij_guard = ZellijSessionGuard::new(socket_dir.clone(), session.clone());
+    start_zellij_fixture(&socket_dir, &session, &workspace).with_context(|| {
+        format!(
+            "starting zellij fixture\n{}",
+            zellij_state(&socket_dir, &session)
+        )
+    })?;
+
+    let command = format!(
+        "env -u TMUX -u TMUX_PANE AH_WEBUI_PID_FILE={} TMPDIR={} ZELLIJ=0 ZELLIJ_SESSION_NAME={} ZELLIJ_TEST_SOCKET_DIR={} {} --headless --clean -u NONE -l {}",
+        shell_quote(&harness.webui_pid_file().to_string_lossy()),
+        shell_quote(&tmp_dir.to_string_lossy()),
+        shell_quote(&session),
+        shell_quote(&socket_dir.to_string_lossy()),
+        shell_quote("nvim"),
+        shell_quote(&script.to_string_lossy())
+    );
+    let output = zellij(&socket_dir)
+        .args(["--session", &session, "run", "--cwd"])
+        .arg(&workspace)
+        .args(["--", "sh", "-lc", &command])
+        .output()
+        .context("launching Neovim under zellij")?;
+    if !output.status.success() {
+        bail!(
+            "zellij run nvim failed:\n{}\n{}",
+            format_command_output(&output),
+            zellij_state(&socket_dir, &session)
+        );
+    }
+
+    wait_for_file(&ready_path, Duration::from_secs(30)).with_context(|| {
+        format!(
+            "waiting for Neovim ready gate\n{}",
+            zellij_state(&socket_dir, &session)
+        )
+    })?;
+    wait_for_zellij_layout(&socket_dir, &session, Duration::from_secs(10)).with_context(|| {
+        format!(
+            "checking zellij state before :AgentHarborOpenNew\n{}",
+            zellij_state(&socket_dir, &session)
+        )
+    })?;
+    std::fs::write(&go_path, b"go")?;
+    wait_for_file_or_error(&result_path, &error_path, Duration::from_secs(30)).with_context(
+        || {
+            format!(
+                "waiting for Neovim mux result\n{}",
+                zellij_state(&socket_dir, &session)
+            )
+        },
+    )?;
+    wait_for_file(&marker, Duration::from_secs(30)).with_context(|| {
+        format!(
+            "waiting for client cwd marker\n{}",
+            zellij_state(&socket_dir, &session)
+        )
+    })?;
+    let result: Value = serde_json::from_str(&std::fs::read_to_string(&result_path)?)?;
+    let marker_text = std::fs::read_to_string(&marker)?;
+    let rooted = marker_text.lines().next().unwrap_or_default().to_string();
+    let sessions = zellij_output(&socket_dir, &["list-sessions", "--short"])?;
+
+    assert!(
+        sessions.lines().any(|line| line.trim() == session),
+        "real zellij session should still be listed: {sessions}"
+    );
+    assert!(
+        marker_text.lines().any(|line| line == format!("ZELLIJ_SESSION_NAME={session}")),
+        "client fixture should run inside the target zellij session; marker={marker_text:?}\n{}",
+        zellij_state(&socket_dir, &session)
+    );
+    assert!(
+        marker_text.lines().any(|line| line
+            .strip_prefix("ZELLIJ_PANE_ID=")
+            .is_some_and(|value| !value.is_empty())),
+        "client fixture should receive a real zellij pane id; marker={marker_text:?}\n{}",
+        zellij_state(&socket_dir, &session)
+    );
+    assert_eq!(
+        result["host"], "zellij",
+        "Neovim should detect zellij: {result}"
+    );
+    assert_eq!(
+        result["taskId"].as_str(),
+        Some(posted.task_id.as_str()),
+        "result should use selected daemon task: {result}"
+    );
+    assert_eq!(
+        result["branchId"].as_str(),
+        Some(branch_id.as_str()),
+        "result should use daemon branch metadata: {result}"
+    );
+    assert_eq!(
+        Path::new(&rooted),
+        workspace.as_path(),
+        "client fixture should be rooted at selected branch workspace"
+    );
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
+struct PostedTask {
+    task_id: String,
+    session_id: String,
+}
+
+async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> Result<PostedTask> {
+    let value = post_json(
+        harness,
+        "/api/v1/tasks",
+        &json!({
+            "prompt": format!("Editor M18 mux setup: {title}"),
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "output": { "format": "stream-json", "flavor": "ah", "nonInteractive": true },
+            "workspace_path": workspace,
+            "working_copy_mode": "in_place",
+            "agents": [{
+                "type": "acp",
+                "model": "test-model",
+                "count": 1,
+                "acpStdioLaunchCommand": { "binary": "/bin/true", "args": [] }
+            }],
+            "llmProvider": {
+                "apiStyle": "anthropic",
+                "baseUrl": harness.llm_mock_base_url(),
+                "apiKey": "test-key-manager_agent",
+                "model": "test-model"
+            },
+            "labels": {
+                "agentHarborTaskTitle": title,
+                "agentHarbor.taskTitle": title
+            }
+        }),
+    )
+    .await?;
+    Ok(PostedTask {
+        task_id: value["task_id"]
+            .as_str()
+            .context("task response did not include task_id")?
+            .to_owned(),
+        session_id: value["session_ids"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(Value::as_str)
+            .context("task response did not include session id")?
+            .to_owned(),
+    })
+}
+
+async fn create_branch_for_task(
+    harness: &ScenarioHarness,
+    workspace: &Path,
+    session_id: &str,
+) -> Result<String> {
+    let snapshot = post_json(
+        harness,
+        "/api/v1/snapshots",
+        &json!({
+            "workspacePath": workspace,
+            "sessionId": session_id,
+            "branchId": Value::Null,
+            "name": "m18-base",
+        }),
+    )
+    .await?;
+    let branch = post_json(
+        harness,
+        "/api/v1/branches",
+        &json!({
+            "fromSnapshot": snapshot["id"].as_str().context("snapshot id")?,
+            "sessionId": session_id,
+            "name": "m18-open-new",
+        }),
+    )
+    .await?;
+    branch["id"].as_str().map(ToOwned::to_owned).context("branch id")
+}
+
+async fn post_json(harness: &ScenarioHarness, path: &str, body: &Value) -> Result<Value> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()?
+        .post(format!("{}{}", harness.daemon_base_url(), path))
+        .json(body)
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    if !status.is_success() {
+        bail!("POST {path} failed with {status}: {text}");
+    }
+    serde_json::from_str(&text).context("parsing daemon response")
+}
+
+struct NeovimScript<'a> {
+    path: &'a Path,
+    plugin_dir: &'a Path,
+    ah_bin: &'a str,
+    client: &'a Path,
+    ready_path: &'a Path,
+    go_path: &'a Path,
+    error_path: &'a Path,
+    result_path: &'a Path,
+    task_id: &'a str,
+}
+
+fn write_neovim_script(script: NeovimScript<'_>) -> Result<()> {
+    std::fs::write(
+        script.path,
+        format!(
+            r#"
+vim.opt.runtimepath:prepend({plugin_dir})
+local ok, err = pcall(function()
+  local ah = require("agent-harbor")
+  ah.setup({{
+    daemon = {{ poll_interval_ms = 100, probe_timeout_ms = 1000, auto_start = false }},
+    panel = {{ refresh_interval_ms = 100, history_limit = 50, mode = "split" }},
+    mux = {{
+      ah_command = {ah_bin},
+      nvim_client_command = {client},
+      nvim_client_args = {{}},
+      open_new_mode = "mux",
+    }},
+  }})
+  vim.cmd("AgentHarbor")
+  local panel = require("agent-harbor.panel")
+  panel.select_task({task_id})
+  vim.fn.writefile({{ "ready" }}, {ready_path})
+  vim.wait(10000, function()
+    return vim.fn.filereadable({go_path}) == 1
+  end, 50)
+  local result = require("agent-harbor.mux").open_new({task_id})
+  vim.fn.writefile({{ vim.json.encode(result) }}, {result_path})
+  panel.stop_refresh()
+  require("agent-harbor.daemon").stop_monitor()
+end)
+if not ok then
+  vim.fn.writefile({{ tostring(err) }}, {error_path})
+  error(err)
+end
+vim.cmd("quitall!")
+"#,
+            plugin_dir = serde_json::to_string(&script.plugin_dir.to_string_lossy())?,
+            ah_bin = serde_json::to_string(script.ah_bin)?,
+            client = serde_json::to_string(&script.client.to_string_lossy())?,
+            ready_path = serde_json::to_string(&script.ready_path.to_string_lossy())?,
+            go_path = serde_json::to_string(&script.go_path.to_string_lossy())?,
+            error_path = serde_json::to_string(&script.error_path.to_string_lossy())?,
+            result_path = serde_json::to_string(&script.result_path.to_string_lossy())?,
+            task_id = serde_json::to_string(script.task_id)?,
+        ),
+    )?;
+    Ok(())
+}
+
+fn write_client_fixture(path: &Path, marker: &Path) -> Result<PathBuf> {
+    std::fs::write(
+        path,
+        format!(
+            "#!/bin/sh\n{{ pwd; env | grep '^ZELLIJ' | sort; }} > {}\nsleep 15\n",
+            shell_quote(&marker.to_string_lossy())
+        ),
+    )?;
+    make_executable(path)?;
+    Ok(path.to_path_buf())
+}
+
+struct ZellijSessionGuard {
+    socket_dir: PathBuf,
+    session: String,
+}
+
+impl ZellijSessionGuard {
+    fn new(socket_dir: PathBuf, session: String) -> Self {
+        Self {
+            socket_dir,
+            session,
+        }
+    }
+}
+
+impl Drop for ZellijSessionGuard {
+    fn drop(&mut self) {
+        cleanup_zellij_session(&self.socket_dir, &self.session);
+    }
+}
+
+fn cleanup_zellij_session(socket_dir: &Path, session: &str) {
+    let _ = zellij(socket_dir).args(["kill-session", session]).output();
+    let _ = zellij(socket_dir).args(["delete-session", session, "--force"]).output();
+}
+
+fn start_zellij_fixture(socket_dir: &Path, session: &str, cwd: &Path) -> Result<()> {
+    cleanup_zellij_session(socket_dir, session);
+
+    let output = zellij(socket_dir)
+        .args(["attach", "--create-background", session])
+        .output()
+        .context("creating zellij background session")?;
+    if !output.status.success() {
+        bail!(
+            "zellij attach --create-background failed:\n{}",
+            format_command_output(&output)
+        );
+    }
+    wait_for_zellij_session(socket_dir, session, Duration::from_secs(10))?;
+    wait_for_zellij_layout(socket_dir, session, Duration::from_secs(10))?;
+    wait_for_zellij_session(socket_dir, session, Duration::from_secs(2)).with_context(|| {
+        format!(
+            "zellij session did not stay alive after layout probe: cwd={}",
+            cwd.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn zellij(socket_dir: &Path) -> Command {
+    let mut command = Command::new("zellij");
+    command
+        .env("ZELLIJ_SOCKET_DIR", socket_dir)
+        .env("ZELLIJ_TEST_SOCKET_DIR", socket_dir)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE");
+    command
+}
+
+fn zellij_output(socket_dir: &Path, args: &[&str]) -> Result<String> {
+    let output = zellij(socket_dir).args(args).output()?;
+    if !output.status.success() {
+        bail!(
+            "zellij {} failed:\n{}",
+            args.join(" "),
+            format_command_output(&output)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn wait_for_zellij_session(socket_dir: &Path, session: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut last_listing = String::new();
+    while Instant::now() < deadline {
+        match zellij_output(socket_dir, &["list-sessions", "--short"]) {
+            Ok(listing) => {
+                if listing.lines().any(|line| line.trim() == session) {
+                    return Ok(());
+                }
+                last_listing = listing;
+            }
+            Err(error) => {
+                last_listing = error.to_string();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!(
+        "timed out waiting for zellij session {session}; last listing: {last_listing}\n{}",
+        zellij_state(socket_dir, session)
+    )
+}
+
+fn wait_for_zellij_layout(socket_dir: &Path, session: &str, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_error = String::new();
+    while Instant::now() < deadline {
+        match dump_zellij_layout(socket_dir, session) {
+            Ok(layout) => return Ok(layout),
+            Err(error) => last_error = error.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!(
+        "timed out waiting for zellij layout for {session}: {last_error}\n{}",
+        zellij_state(socket_dir, session)
+    )
+}
+
+fn dump_zellij_layout(socket_dir: &Path, session: &str) -> Result<String> {
+    zellij_output(socket_dir, &["--session", session, "action", "dump-layout"])
+}
+
+fn zellij_state(socket_dir: &Path, session: &str) -> String {
+    let list = zellij_command_report(socket_dir, &["list-sessions", "--short"]);
+    let layout =
+        zellij_command_report(socket_dir, &["--session", session, "action", "dump-layout"]);
+    format!(
+        "zellij state: socket_dir={} session={}\n[list-sessions --short]\n{}\n[dump-layout]\n{}",
+        socket_dir.display(),
+        session,
+        list,
+        layout
+    )
+}
+
+fn zellij_command_report(socket_dir: &Path, args: &[&str]) -> String {
+    match zellij(socket_dir).args(args).output() {
+        Ok(output) => format!(
+            "$ zellij {}\n{}",
+            args.join(" "),
+            format_command_output(&output)
+        ),
+        Err(error) => format!("$ zellij {}\nfailed to execute: {error}", args.join(" ")),
+    }
+}
+
+fn format_command_output(output: &std::process::Output) -> String {
+    format!(
+        "status: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("timed out waiting for {}", path.display())
+}
+
+fn wait_for_file_or_error(path: &Path, error_path: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return Ok(());
+        }
+        if error_path.exists() {
+            bail!(
+                "{}",
+                std::fs::read_to_string(error_path).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("timed out waiting for {}", path.display())
+}
+
+fn prepare_workspace(root: &Path, name: &str) -> Result<PathBuf> {
+    let workspace = root.join(name);
+    std::fs::create_dir_all(workspace.join("src"))?;
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = \"m18\"\nversion = \"0.1.0\"\n",
+    )?;
+    std::fs::write(workspace.join("src/lib.rs"), "pub fn m18() {}\n")?;
+    Ok(workspace)
+}
+
+fn short_socket_dir(prefix: &str) -> Result<PathBuf> {
+    let base = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/dev/shm"));
+    let dir = base.join(format!("{prefix}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn resolve_workspace_binary(
+    repo: &Path,
+    binary_name: &str,
+    package_name: &str,
+    env_name: &str,
+) -> Result<String> {
+    if let Ok(configured) = std::env::var(env_name) {
+        return Ok(configured);
+    }
+    let candidate = repo.join("target").join("debug").join(binary_name);
+    if binary_name == "ah" || !candidate.exists() {
+        let status = Command::new("cargo")
+            .args(["build", "-p", package_name, "--bin", binary_name])
+            .current_dir(repo)
+            .status()
+            .with_context(|| format!("building {binary_name}"))?;
+        if !status.success() {
+            bail!("cargo build -p {package_name} --bin {binary_name} failed with {status}");
+        }
+    }
+    Ok(candidate.to_string_lossy().into_owned())
+}
+
+fn make_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name)
+}
+
+fn repo_root() -> Result<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .map(Path::to_path_buf)
+        .context("resolving repository root")
+}

@@ -24,6 +24,7 @@
 
 (declare-function agent-harbor--install-header-line "agent-harbor")
 (declare-function agent-harbor-header-line "agent-harbor")
+(declare-function agent-harbor-open-in-new-instance "agent-harbor-mux")
 (defvar agent-harbor-buffer-name)
 
 (defgroup agent-harbor-sidebar nil
@@ -62,6 +63,7 @@
     (define-key map (kbd "TAB") #'agent-harbor-sidebar-tab)
     (define-key map (kbd "+") #'agent-harbor-sidebar-new-task)
     (define-key map (kbd "N") #'agent-harbor-sidebar-new-task)
+    (define-key map (kbd "O") #'agent-harbor-open-in-new-instance)
     (define-key map (kbd "C-c C-r") #'agent-harbor-reply-read-and-submit)
     (define-key map (kbd "C-c C-m") #'agent-harbor-reply-open-popup)
     (define-key map (kbd "C-c C-a") #'agent-harbor-reply-quick-approve)

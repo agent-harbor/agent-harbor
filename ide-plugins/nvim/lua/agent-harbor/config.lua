@@ -63,6 +63,12 @@ local defaults = {
       border = "single",
     },
   },
+  mux = {
+    ah_command = "ah",
+    nvim_client_command = "nvim",
+    nvim_client_args = { "." },
+    open_new_mode = "mux",
+  },
 }
 
 M.options = vim.deepcopy(defaults)
