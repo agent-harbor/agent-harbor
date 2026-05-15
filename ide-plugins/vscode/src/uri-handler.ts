@@ -5,7 +5,7 @@
 
 import type {
   AgentFsBranchInfo,
-  SnapshotMetadata,
+  CreateAgentFsImportResponse,
   TaskSessionInfo,
 } from '@agent-harbor/rest-client';
 import * as vscode from 'vscode';
@@ -17,8 +17,8 @@ import type { EditorWindowBroker } from './window-broker.js';
 
 type AhUriRoute =
   | { kind: 'task'; taskId: string }
-  | { kind: 'fs-branch'; branchId: string }
-  | { kind: 'fs-snapshot'; snapshotId: string };
+  | { kind: 'fs-branch'; branchId: string; host?: string; token?: string }
+  | { kind: 'fs-snapshot'; snapshotId: string; host?: string; token?: string };
 
 export interface AhUriOpenResult {
   route: AhUriRoute;
@@ -26,6 +26,20 @@ export interface AhUriOpenResult {
   branchId?: string;
   snapshotId?: string;
   sessionId?: string;
+  importId?: string;
+  mountPath?: string;
+  sourceUrl?: string;
+  lazyFetchEvidence?: unknown;
+}
+
+export interface AhUriImportStatus {
+  state: 'fetching' | 'ready' | 'error';
+  label: string;
+  route?: AhUriRoute;
+  importId?: string;
+  mountPath?: string;
+  sourceUrl?: string;
+  error?: string;
 }
 
 function isNonEmptySegment(value: string | undefined, label: string): string {
@@ -53,9 +67,10 @@ function parseAgentHarborUri(value: string): AhUriRoute {
     throw new Error('agent-harbor URI credentials are not supported');
   }
 
-  const query = url.searchParams;
-  if (query.has('host') || query.has('token')) {
-    throw new Error('cross-machine agent-harbor host/token URLs are not supported locally');
+  const host = optionalQueryValue(url.searchParams, 'host');
+  const token = optionalQueryValue(url.searchParams, 'token');
+  if (host !== undefined) {
+    validateLoopbackImportHost(host);
   }
 
   const parts = [url.hostname, ...url.pathname.split('/').filter(Boolean)].map(decodeURIComponent);
@@ -68,12 +83,72 @@ function parseAgentHarborUri(value: string): AhUriRoute {
     return { kind: 'task', taskId: isNonEmptySegment(first, 'task id') };
   }
   if (resource === 'fs' && first === 'branch') {
-    return { kind: 'fs-branch', branchId: isNonEmptySegment(second, 'branch id') };
+    const route: Extract<AhUriRoute, { kind: 'fs-branch' }> = {
+      kind: 'fs-branch',
+      branchId: isNonEmptySegment(second, 'branch id'),
+    };
+    if (host !== undefined) {
+      route.host = host;
+    }
+    if (token !== undefined) {
+      route.token = token;
+    }
+    return route;
   }
   if (resource === 'fs' && first === 'snapshot') {
-    return { kind: 'fs-snapshot', snapshotId: isNonEmptySegment(second, 'snapshot id') };
+    const route: Extract<AhUriRoute, { kind: 'fs-snapshot' }> = {
+      kind: 'fs-snapshot',
+      snapshotId: isNonEmptySegment(second, 'snapshot id'),
+    };
+    if (host !== undefined) {
+      route.host = host;
+    }
+    if (token !== undefined) {
+      route.token = token;
+    }
+    return route;
   }
   throw new Error(`unsupported agent-harbor resource type: ${resource ?? '(empty)'}`);
+}
+
+function withoutUndefined<T extends Record<string, unknown>>(value: T): T {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, entryValue]) => entryValue !== undefined),
+  ) as T;
+}
+
+function optionalQueryValue(query: URLSearchParams, key: string): string | undefined {
+  const value = query.get(key);
+  return value !== null && value.trim().length > 0 ? value : undefined;
+}
+
+function validateLoopbackImportHost(host: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(host);
+  } catch (error) {
+    throw new Error(
+      `unsupported Agent Harbor import host ${JSON.stringify(host)}: M31 requires an explicit loopback HTTP URL`,
+      { cause: error },
+    );
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error(
+      `unsupported Agent Harbor import host ${JSON.stringify(host)}: M31 requires an HTTP loopback URL`,
+    );
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const loopback =
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '[::1]' ||
+    hostname === '::1' ||
+    hostname.startsWith('127.');
+  if (!loopback) {
+    throw new Error(
+      `unsupported Agent Harbor import host ${JSON.stringify(host)}: rendezvous host ids are not supported until M39; use an explicit loopback HTTP URL`,
+    );
+  }
 }
 
 function routeFromExtensionUri(uri: vscode.Uri): AhUriRoute {
@@ -103,11 +178,6 @@ function branchSessionId(branch: AgentFsBranchInfo): string | undefined {
 function branchWorkspacePath(branch: AgentFsBranchInfo): string | undefined {
   const raw = branch as AgentFsBranchInfo & { workspace_path?: string };
   return branch.workspacePath ?? raw.workspace_path;
-}
-
-function snapshotWorkspacePath(snapshot: SnapshotMetadata): string | undefined {
-  const raw = snapshot as SnapshotMetadata & { workspace_path?: string };
-  return snapshot.workspacePath ?? raw.workspace_path;
 }
 
 function newestBranch(branches: AgentFsBranchInfo[]): AgentFsBranchInfo | undefined {
@@ -207,6 +277,7 @@ export class AgentHarborUriHandler implements vscode.UriHandler, vscode.Disposab
   private readonly disposables: vscode.Disposable[] = [];
   private lastResult: AhUriOpenResult | undefined;
   private lastError: string | undefined;
+  private lastImportStatus: AhUriImportStatus | undefined;
 
   constructor(
     private readonly output: vscode.OutputChannel,
@@ -247,10 +318,15 @@ export class AgentHarborUriHandler implements vscode.UriHandler, vscode.Disposab
     return this.openRoute(parseAgentHarborUri(uri));
   }
 
-  diagnostics(): { lastResult?: AhUriOpenResult; lastError?: string } {
+  diagnostics(): {
+    lastResult?: AhUriOpenResult;
+    lastError?: string;
+    lastImportStatus?: AhUriImportStatus;
+  } {
     return {
       ...(this.lastResult !== undefined ? { lastResult: this.lastResult } : {}),
       ...(this.lastError !== undefined ? { lastError: this.lastError } : {}),
+      ...(this.lastImportStatus !== undefined ? { lastImportStatus: this.lastImportStatus } : {}),
     };
   }
 
@@ -263,6 +339,14 @@ export class AgentHarborUriHandler implements vscode.UriHandler, vscode.Disposab
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.lastError = message;
+      if (isFsRoute(route)) {
+        this.lastImportStatus = {
+          state: 'error',
+          label: `Fetching ${fsRouteLabel(route)} failed`,
+          route,
+          error: message,
+        };
+      }
       this.output.appendLine(`Agent Harbor URI open failed: ${message}`);
       void vscode.window.showErrorMessage(`Agent Harbor URI open failed: ${message}`);
       throw error;
@@ -291,37 +375,127 @@ export class AgentHarborUriHandler implements vscode.UriHandler, vscode.Disposab
       };
     }
 
-    if (route.kind === 'fs-branch') {
-      const branch = await client.rest.getAgentFsBranch(route.branchId);
-      const rootPath = branchWorkspacePath(branch);
-      if (rootPath === undefined || rootPath.trim().length === 0) {
-        throw new Error(`branch ${route.branchId} does not have a local workspace path`);
-      }
-      await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(rootPath), {
-        forceNewWindow: true,
-      });
-      const sessionId = branchSessionId(branch);
-      return {
-        route,
-        rootPath,
-        branchId: branch.id,
-        ...(sessionId !== undefined ? { sessionId } : {}),
-      };
-    }
+    return this.importAndOpenFsRoute(client, route);
+  }
 
-    const snapshot = await client.rest.getSnapshot(route.snapshotId);
-    const rootPath = snapshotWorkspacePath(snapshot);
-    if (rootPath === undefined || rootPath.trim().length === 0) {
-      throw new Error(`snapshot ${route.snapshotId} does not have a local workspace path`);
+  private async importAndOpenFsRoute(
+    client: AgentHarborDaemonClient,
+    route: Extract<AhUriRoute, { kind: 'fs-branch' | 'fs-snapshot' }>,
+  ): Promise<AhUriOpenResult> {
+    const label = fsRouteLabel(route);
+    const sourceUrl = importSourceUrl(route, client.baseUrl);
+    const request =
+      route.token === undefined ? { url: sourceUrl } : { url: sourceUrl, token: route.token };
+    this.lastImportStatus = {
+      state: 'fetching',
+      label: `Fetching ${label}...`,
+      route,
+      sourceUrl,
+    };
+    this.output.appendLine(`Agent Harbor URI import started: ${sourceUrl}`);
+
+    const imported = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Fetching ${label}...`,
+        cancellable: false,
+      },
+      async () => client.rest.createAgentFsImport(request),
+    );
+    const rootPath = imported.mountPath;
+    if (rootPath.trim().length === 0) {
+      throw new Error(`AgentFS import ${imported.importId} did not return a mount path`);
     }
-    await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(rootPath), {
-      forceNewWindow: true,
-    });
-    return {
+    await replaceWorkspaceRoot(rootPath, `Agent Harbor ${label}`);
+    const lazyFetchEvidence = await importEvidence(client, imported);
+    this.lastImportStatus = {
+      state: 'ready',
+      label: `${label} ready`,
+      route,
+      importId: imported.importId,
+      mountPath: imported.mountPath,
+      sourceUrl: imported.sourceUrl ?? sourceUrl,
+    };
+    this.output.appendLine(
+      `Agent Harbor URI import ready: import=${imported.importId} mount=${imported.mountPath}`,
+    );
+    return withoutUndefined({
       route,
       rootPath,
-      snapshotId: snapshot.id,
-      ...(snapshot.sessionId !== undefined ? { sessionId: snapshot.sessionId } : {}),
-    };
+      mountPath: imported.mountPath,
+      importId: imported.importId,
+      branchId: imported.branchId,
+      sourceUrl: imported.sourceUrl ?? sourceUrl,
+      lazyFetchEvidence,
+      ...(route.kind === 'fs-snapshot' ? { snapshotId: route.snapshotId } : {}),
+    });
   }
+}
+
+function isFsRoute(
+  route: AhUriRoute,
+): route is Extract<AhUriRoute, { kind: 'fs-branch' | 'fs-snapshot' }> {
+  return route.kind === 'fs-branch' || route.kind === 'fs-snapshot';
+}
+
+function fsRouteLabel(route: Extract<AhUriRoute, { kind: 'fs-branch' | 'fs-snapshot' }>): string {
+  return route.kind === 'fs-branch' ? 'branch' : 'snapshot';
+}
+
+function importSourceUrl(
+  route: Extract<AhUriRoute, { kind: 'fs-branch' | 'fs-snapshot' }>,
+  localBaseUrl: string,
+): string {
+  const host = route.host ?? localBaseUrl;
+  validateLoopbackImportHost(host);
+  const id = route.kind === 'fs-branch' ? route.branchId : route.snapshotId;
+  const sourceKind = route.kind === 'fs-branch' ? 'branch' : 'snapshot';
+  const params = new URLSearchParams({ host });
+  return `agent-harbor://fs/${sourceKind}/${encodeURIComponent(id)}?${params.toString()}`;
+}
+
+async function importEvidence(
+  client: AgentHarborDaemonClient,
+  imported: CreateAgentFsImportResponse,
+): Promise<unknown> {
+  try {
+    const status = await client.rest.getAgentFsBranchStatus(imported.branchId);
+    return status.import ?? status.fetch;
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function replaceWorkspaceRoot(rootPath: string, name: string): Promise<void> {
+  const workspaceFolderCount = vscode.workspace.workspaceFolders?.length ?? 0;
+  const updated = vscode.workspace.updateWorkspaceFolders(0, workspaceFolderCount, {
+    uri: vscode.Uri.file(rootPath),
+    name,
+  });
+  if (!updated) {
+    throw new Error(`failed to open imported AgentFS mount path: ${rootPath}`);
+  }
+  if (workspaceContainsRoot(rootPath)) {
+    return;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      subscription.dispose();
+      reject(new Error(`timed out opening imported AgentFS mount path: ${rootPath}`));
+    }, 5000);
+
+    const subscription = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (!workspaceContainsRoot(rootPath)) {
+        return;
+      }
+      clearTimeout(timeout);
+      subscription?.dispose();
+      resolve();
+    });
+  });
+}
+
+function workspaceContainsRoot(rootPath: string): boolean {
+  return vscode.workspace.workspaceFolders?.some(folder => folder.uri.fsPath === rootPath) ?? false;
 }

@@ -3468,6 +3468,60 @@ export interface AgentFsBranchFileDocument {
     path?: string;
     headers: Headers;
 }
+export interface AgentFsMaterializationStatus {
+    state: string;
+    filesTotal: number;
+    filesMaterialized: number;
+    bytesTotal: number;
+    bytesMaterialized: number;
+}
+export interface AgentFsFetchStatus {
+    state: string;
+    blobsTotal: number;
+    blobsFetched: number;
+    bytesTotal: number;
+    bytesFetched: number;
+    missingBlobs: string[];
+}
+export interface AgentFsVerifiedBlobEvidence {
+    hash: string;
+    size: number;
+}
+export interface AgentFsImportErrorEvidence {
+    kind: string;
+    path?: string;
+    expectedHash?: string;
+    actualHash?: string;
+    message: string;
+}
+export interface AgentFsImportEvidence {
+    importId: string;
+    sourceBaseUrl: string;
+    sourceBranchId: string;
+    manifestHash: string;
+    sourceBlobRequests: number;
+    localBlobHits: number;
+    verifiedBlobs: AgentFsVerifiedBlobEvidence[];
+    errors: AgentFsImportErrorEvidence[];
+}
+export interface AgentFsBranchStatusResponse {
+    branchId: string;
+    headSnapshotId: string;
+    source: string;
+    materialization: AgentFsMaterializationStatus;
+    fetch: AgentFsFetchStatus;
+    import?: AgentFsImportEvidence;
+}
+export interface CreateAgentFsImportRequest {
+    url: string;
+    token?: string;
+}
+export interface CreateAgentFsImportResponse {
+    importId: string;
+    branchId: string;
+    mountPath: string;
+    sourceUrl: string;
+}
 export interface SessionFileDocument {
     blob: Blob;
     status: number;

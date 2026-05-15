@@ -267,6 +267,22 @@ async fn create_branch_for_workspace(
     Ok(branch.id)
 }
 
+async fn create_snapshot_for_workspace(
+    client: &RestClient,
+    workspace: &Path,
+    name: &str,
+) -> anyhow::Result<String> {
+    let snapshot = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: Some(workspace.to_string_lossy().to_string()),
+            session_id: None,
+            branch_id: None,
+            name: Some(name.to_string()),
+        })
+        .await?;
+    Ok(snapshot.id)
+}
+
 fn file_entry<'a>(entries: &'a [AgentFsManifestEntry], path: &str) -> &'a AgentFsManifestEntry {
     entries
         .iter()
@@ -291,6 +307,23 @@ async fn import_branch(
         .map_err(Into::into)
 }
 
+async fn import_snapshot(
+    client: &RestClient,
+    snapshot_id: &str,
+    source_base_url: &str,
+) -> anyhow::Result<ah_rest_api_contract::CreateAgentFsImportResponse> {
+    client
+        .create_agentfs_import(&CreateAgentFsImportRequest {
+            url: format!(
+                "agent-harbor://fs/snapshot/{snapshot_id}?host={}",
+                urlencoding::encode(source_base_url)
+            ),
+            token: None,
+        })
+        .await
+        .map_err(Into::into)
+}
+
 fn read_all_manifest_files(
     mount_path: &Path,
     entries: &[AgentFsManifestEntry],
@@ -300,6 +333,74 @@ fn read_all_manifest_files(
         reads.push((entry.path.clone(), fs::read(mount_path.join(&entry.path))?));
     }
     Ok(reads)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_agentfs_snapshot_import_lazy_fetch() -> anyhow::Result<()> {
+    let mut log = TestLog::new("snapshot-lazy-fetch");
+    let temp = tempfile::tempdir()?;
+    let source_workspace = create_workspace(&temp.path().join("source"))?;
+    let source_server = server_for_temp(&temp.path().join("source-server")).await?;
+    let proxy = start_counting_proxy(source_server.base_url.clone()).await?;
+    let receiver_server = server_for_temp(&temp.path().join("receiver-server")).await?;
+    let source_client = RestClient::from_url(&source_server.base_url, AuthConfig::default())?;
+    let receiver_client = RestClient::from_url(&receiver_server.base_url, AuthConfig::default())?;
+    let snapshot_id =
+        create_snapshot_for_workspace(&source_client, &source_workspace, "m31-snapshot-source")
+            .await?;
+    let manifest = source_client.get_agentfs_snapshot_manifest(&snapshot_id, None).await?;
+    let readme_entry = file_entry(&manifest.manifest.entries, "README.md");
+
+    let import = import_snapshot(&receiver_client, &snapshot_id, &proxy.base_url).await?;
+    let mount_path = PathBuf::from(&import.mount_path);
+    assert_eq!(import.branch_id, format!("snapshot-{snapshot_id}"));
+    assert_eq!(
+        import.source_url,
+        format!(
+            "agent-harbor://fs/snapshot/{snapshot_id}?host={}",
+            urlencoding::encode(&proxy.base_url)
+        )
+    );
+    assert!(
+        mount_path.join("src").is_dir(),
+        "snapshot import should expose the manifest tree"
+    );
+    assert_eq!(
+        proxy.blob_requests(),
+        0,
+        "snapshot import/readdir must not fetch blobs"
+    );
+
+    let readme = fs::read(mount_path.join("README.md"))?;
+    assert_eq!(readme, fs::read(source_workspace.join("README.md"))?);
+    assert_eq!(
+        proxy.requested_hashes(),
+        vec![readme_entry.hash.clone()],
+        "snapshot file read must fetch the expected source blob"
+    );
+
+    let status = receiver_client.get_agentfs_branch_status(&import.branch_id).await?;
+    let evidence = status.import.expect("snapshot import evidence");
+    assert_eq!(evidence.source_branch_id, import.branch_id);
+    assert_eq!(evidence.manifest_hash, manifest.manifest.manifest_hash);
+    assert!(
+        evidence
+            .verified_blobs
+            .iter()
+            .any(|blob| blob.hash == readme_entry.hash && blob.size == readme_entry.size)
+    );
+    log.record(format!(
+        "snapshot import {} mounted {} and verified {}",
+        import.import_id,
+        mount_path.display(),
+        readme_entry.hash
+    ));
+
+    receiver_client.delete_agentfs_import(&import.import_id).await?;
+    proxy.stop().await;
+    receiver_server.stop().await;
+    source_server.stop().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

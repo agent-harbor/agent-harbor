@@ -1592,6 +1592,21 @@ export class ApiClient {
         return this.request(`/branches/${encodeURIComponent(id)}/diff`);
     }
     /**
+     * Gets local materialization and lazy-fetch status for an AgentFS branch.
+     */
+    async getAgentFsBranchStatus(id) {
+        return this.request(`/agentfs/branches/${encodeURIComponent(id)}/status`);
+    }
+    /**
+     * Imports an AgentFS branch or snapshot URL into a local read-only mount.
+     */
+    async createAgentFsImport(request) {
+        return this.request('/agentfs/imports', {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
      * Diffs a session through its AgentFS snapshot anchors.
      */
     async diffSession(id) {

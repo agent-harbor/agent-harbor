@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Begin M8 window-per-task workflow proof. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
-  :last_updated: 2026-05-15
+  :last_updated: 2026-05-16
   :current_milestone: M8
   :executive_summary: M0-M7 are implemented through the VS Code extension scaffold, daemon PID-file discovery, auto-start, status-bar smoke coverage, read-only sidebar webview, inline task-entry flow, and sidebar reply/feedback flow with real-editor/real-daemon WDIO evidence. M7 now proves immediate and delayed feedback completion is gated by the editor-submitted REST response; richer editor UI milestones still require their own E2E proof and live-retarget remains probe-gated.
   :END:
@@ -1460,7 +1460,7 @@
 
 ** M31: Editor =agent-harbor://fs/...= URL handling (local-only)
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M24 M30
    :END:
 
@@ -1473,24 +1473,28 @@
     - =remote-branch-import.yaml= passes against a loopback two-daemon setup.
 
 *** Deliverables
-    - [ ] VS Code: =UriRouteVM= handles =fs/branch= / =fs/snapshot= forms;
+    - [X] VS Code: =UriRouteVM= handles =fs/branch= / =fs/snapshot= forms;
       shows "Fetching branch…" placeholder during import.
-    - [ ] Emacs: =agent-harbor-uri-open= delegates to the daemon import endpoint.
-    - [ ] Neovim: =:AgentHarborGoto= handles =fs/...= forms.
+    - [X] Emacs: =agent-harbor-uri-open= delegates to the daemon import endpoint.
+    - [X] Neovim: =:AgentHarborGoto= handles =fs/...= forms.
 
 *** Verification
     - test_name: e2e_vscode_remote_branch_import
       file: ide-plugins/vscode/test/wdio/specs/scenarios/remote-branch-import.e2e.ts
       description: Drives remote-branch-import.yaml with two real daemons; VS Code opens the imported branch, file explorer matches the manifest tree, reading files materializes verified blobs, and source-daemon-offline behavior is surfaced clearly
-      status: pending
+      status: passed 2026-05-16 with =TMPDIR=/home/zahary/blocksense/agent-harbor/3/.tmp/t WEBDRIVER_CACHE_DIR=/home/zahary/blocksense/agent-harbor/3/.tmp/t PREK_HOME=/home/zahary/blocksense/agent-harbor/3/.tmp/prek-home CHROMEDRIVER_PATH=/home/zahary/blocksense/agent-harbor/3/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/remote-branch-import.e2e.ts= from =ide-plugins/vscode=; the short repo-local temp path avoids daemon UDS =SUN_LEN= limits, and the temporary =steam-run= ChromeDriver wrapper is needed because WDIO's downloaded Linux chromedriver is dynamically linked outside the Nix runtime. The spec starts two real daemons, imports through =POST /api/v1/agentfs/imports=, verifies the active workspace root is the returned import mount path, reads through the mount to materialize verified blobs, and confirms source-daemon-offline errors are surfaced.
     - test_name: scenario_emacs_remote_branch_import
       file: tests/ide-e2e/emacs/tests/scenario_remote_import.rs
       description: Emacs opens a remote-branch URL with two real daemons, verifies manifest/hash data, records lazy-fetch evidence, and surfaces source-daemon-offline errors clearly
-      status: pending
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-emacs --test scenario_remote_import=; two real daemons were started from =remote-branch-import.yaml=, Emacs opened an =agent-harbor://fs/branch/<bid>?host=<loopback-http-base>= URL through =agent-harbor-uri-open=, read =imports/remote.txt= through the returned FUSE mount path, verified the manifest hash appeared in import lazy-fetch evidence, and recorded a source-daemon-offline import error containing the source manifest/fetch failure.
     - test_name: scenario_neovim_remote_branch_import
       file: tests/ide-e2e/vim/tests/scenario_remote_import.rs
       description: Neovim opens a remote-branch URL with two real daemons, verifies manifest/hash data, records lazy-fetch evidence, and surfaces source-daemon-offline errors clearly
-      status: pending
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-vim --test scenario_remote_import=; two real daemons were started from =remote-branch-import.yaml=, =:AgentHarborGoto agent-harbor://fs/branch/<bid>?host=<loopback-http-base>= opened and =:tcd= rooted the returned FUSE mount path, read =imports/remote.txt= through the mount, verified lazy-fetch evidence for the manifest blob hash, and surfaced source-daemon-offline as a source manifest/fetch error.
+    - test_name: e2e_agentfs_snapshot_import_lazy_fetch
+      file: crates/ah-rest-server/tests/complete_editor_support_m30_agentfs_import.rs
+      description: REST import accepts =agent-harbor://fs/snapshot/<id>?host=<loopback-http-base>=, imports the snapshot manifest as a mounted branch, and reads through the returned FUSE path with lazy blob verification and evidence
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-rest-server --test complete_editor_support_m30_agentfs_import=.
 
 ** M32: AHR slim mode — =vcs-delta= payload
    :PROPERTIES:

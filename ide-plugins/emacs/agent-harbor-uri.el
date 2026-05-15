@@ -5,9 +5,8 @@
 
 ;;; Commentary:
 
-;; Local-only handling for M24 `agent-harbor://task/...` and
-;; `agent-harbor://fs/...` routes.  Cross-machine `host` and `token` URLs are
-;; intentionally rejected until the later rendezvous milestones are implemented.
+;; Local handling for M24 task routes and M31 `agent-harbor://fs/...` imports.
+;; M31 accepts explicit loopback HTTP hosts; rendezvous host ids remain M39.
 
 ;;; Code:
 
@@ -41,11 +40,28 @@
   "Return parsed QUERY pairs."
   (and query (url-parse-query-string query)))
 
-(defun agent-harbor-uri--reject-cross-machine (query)
-  "Reject cross-machine QUERY parameters."
-  (dolist (pair (agent-harbor-uri--query-pairs query))
-    (when (member (car pair) '("host" "token"))
-      (user-error "cross-machine agent-harbor host/token URLs are not supported locally"))))
+(defun agent-harbor-uri--query-value (query key)
+  "Return first QUERY value for KEY."
+  (when-let ((pair (assoc key (agent-harbor-uri--query-pairs query))))
+    (cadr pair)))
+
+(defun agent-harbor-uri--loopback-host-p (host)
+  "Return non-nil when HOST is an explicit loopback HTTP URL."
+  (let* ((parsed (url-generic-parse-url host))
+         (scheme (url-type parsed))
+         (host-name (downcase (or (url-host parsed) ""))))
+    (and (member scheme '("http" "https"))
+         (or (equal host-name "localhost")
+             (equal host-name "127.0.0.1")
+             (equal host-name "::1")
+             (string-prefix-p "127." host-name)))))
+
+(defun agent-harbor-uri--validate-import-host (host)
+  "Validate HOST as an M31 local-loopback import host."
+  (unless (agent-harbor-uri--loopback-host-p host)
+    (user-error
+     "unsupported Agent Harbor import host %S: rendezvous host ids are not supported until M39; use an explicit loopback HTTP URL"
+     host)))
 
 (defun agent-harbor-uri-parse (uri)
   "Parse and validate URI into a route alist."
@@ -59,7 +75,8 @@
            (path-query (split-string filename "\\?" t))
            (raw-path (car path-query))
            (query (cadr path-query)))
-      (agent-harbor-uri--reject-cross-machine query)
+      (when-let ((host (agent-harbor-uri--query-value query "host")))
+        (agent-harbor-uri--validate-import-host host))
       (let* ((parts (mapcar #'url-unhex-string
                              (delq nil
                                    (append (list (url-host parsed))
@@ -68,10 +85,15 @@
           (`("task" ,task-id)
            `((kind . task) (taskId . ,(agent-harbor-uri--segment task-id "task id"))))
           (`("fs" "branch" ,branch-id)
-           `((kind . fs-branch) (branchId . ,(agent-harbor-uri--segment branch-id "branch id"))))
+           `((kind . fs-branch)
+             (branchId . ,(agent-harbor-uri--segment branch-id "branch id"))
+             (host . ,(agent-harbor-uri--query-value query "host"))
+             (token . ,(agent-harbor-uri--query-value query "token"))))
           (`("fs" "snapshot" ,snapshot-id)
            `((kind . fs-snapshot)
-             (snapshotId . ,(agent-harbor-uri--segment snapshot-id "snapshot id"))))
+             (snapshotId . ,(agent-harbor-uri--segment snapshot-id "snapshot id"))
+             (host . ,(agent-harbor-uri--query-value query "host"))
+             (token . ,(agent-harbor-uri--query-value query "token"))))
           (_ (user-error "unsupported agent-harbor URI path: %s" (string-join parts "/"))))))))
 
 (defun agent-harbor-uri--get (key alist)
@@ -154,6 +176,55 @@
   (dired root)
   root)
 
+(defun agent-harbor-uri--import-source-url (route)
+  "Return daemon import source URL for fs ROUTE."
+  (let* ((kind (agent-harbor-uri--get "kind" route))
+         (source-kind (if (eq kind 'fs-branch) "branch" "snapshot"))
+         (source-id (or (agent-harbor-uri--get "branchId" route)
+                        (agent-harbor-uri--get "snapshotId" route)))
+         (host (or (agent-harbor-uri--get "host" route)
+                   agent-harbor-daemon-endpoint)))
+    (agent-harbor-uri--validate-import-host host)
+    (concat "agent-harbor://fs/" source-kind "/" (url-hexify-string source-id)
+            "?" (agent-harbor-rest--query-string `(("host" . ,host))))))
+
+(defun agent-harbor-uri--branch-status-evidence (branch-id)
+  "Return lazy-fetch evidence for imported BRANCH-ID when available."
+  (condition-case err
+      (let ((status (agent-harbor-rest-branch-status-raw branch-id)))
+        (or (agent-harbor-uri--get "import" status)
+            (agent-harbor-uri--get "fetch" status)))
+    (error `((error . ,(error-message-string err))))))
+
+(defun agent-harbor-uri--import-fs-route (route)
+  "Import fs ROUTE through the daemon and open its returned mount path."
+  (let* ((source-url (agent-harbor-uri--import-source-url route))
+         (token (agent-harbor-uri--get "token" route))
+         (_ (message "Fetching %s..."
+                     (if (eq (agent-harbor-uri--get "kind" route) 'fs-branch)
+                         "branch"
+                       "snapshot")))
+         (import (agent-harbor-rest-create-agentfs-import source-url token))
+         (import-id (or (agent-harbor-uri--get "importId" import)
+                        (agent-harbor-uri--get "import_id" import)))
+         (branch-id (or (agent-harbor-uri--get "branchId" import)
+                        (agent-harbor-uri--get "branch_id" import)))
+         (mount-path (or (agent-harbor-uri--get "mountPath" import)
+                         (agent-harbor-uri--get "mount_path" import)))
+         (source-url-result (or (agent-harbor-uri--get "sourceUrl" import)
+                                (agent-harbor-uri--get "source_url" import)
+                                source-url))
+         (evidence (and branch-id (agent-harbor-uri--branch-status-evidence branch-id))))
+    (agent-harbor-uri--open-directory mount-path)
+    `((kind . ,(agent-harbor-uri--get "kind" route))
+      (branchId . ,branch-id)
+      (snapshotId . ,(agent-harbor-uri--get "snapshotId" route))
+      (importId . ,import-id)
+      (mountPath . ,mount-path)
+      (root . ,mount-path)
+      (sourceUrl . ,source-url-result)
+      (lazyFetchEvidence . ,evidence))))
+
 (defun agent-harbor-uri--open-route (route)
   "Open validated ROUTE."
   (agent-harbor-uri--ensure-daemon)
@@ -175,19 +246,9 @@
        `((kind . task) (taskId . ,task-id) (sessionId . ,session-id)
          (branchId . ,branch-id) (root . ,root))))
     ('fs-branch
-     (let* ((branch-id (agent-harbor-uri--get "branchId" route))
-            (branch (agent-harbor-rest-get-branch-raw branch-id))
-            (root (agent-harbor-uri--branch-root branch)))
-       (agent-harbor-uri--open-directory root)
-       `((kind . fs-branch) (branchId . ,(agent-harbor-uri--get "id" branch))
-         (root . ,root))))
+     (agent-harbor-uri--import-fs-route route))
     ('fs-snapshot
-     (let* ((snapshot-id (agent-harbor-uri--get "snapshotId" route))
-            (snapshot (agent-harbor-rest-get-snapshot-raw snapshot-id))
-            (root (agent-harbor-uri--snapshot-root snapshot)))
-       (agent-harbor-uri--open-directory root)
-       `((kind . fs-snapshot) (snapshotId . ,(agent-harbor-uri--get "id" snapshot))
-         (root . ,root))))
+     (agent-harbor-uri--import-fs-route route))
     (_ (user-error "unsupported Agent Harbor URI route: %S" route))))
 
 ;;;###autoload

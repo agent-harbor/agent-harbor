@@ -84,7 +84,7 @@
 (defun agent-harbor-rest--curl-json (method url &optional body)
   "Fetch URL as JSON through curl using METHOD and optional JSON BODY."
   (let* ((buffer (generate-new-buffer " *agent-harbor-curl*"))
-         (args `("--noproxy" "*" "--fail" "--silent" "--show-error" "--location"
+         (args `("--noproxy" "*" "--fail-with-body" "--silent" "--show-error" "--location"
                  "--max-time" ,(number-to-string agent-harbor-rest-timeout)
                  "--request" ,method
                  "--header" "Accept: application/json"))
@@ -266,6 +266,23 @@
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
                      "/snapshots/" (url-hexify-string snapshot-id))))
+    (agent-harbor-rest-get-json url)))
+
+(defun agent-harbor-rest-create-agentfs-import (source-url &optional token base-url)
+  "Import AgentFS SOURCE-URL through daemon BASE-URL with optional TOKEN."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/agentfs/imports"))
+        (payload `((url . ,source-url))))
+    (when token
+      (setq payload (append payload `((token . ,token)))))
+    (agent-harbor-rest-json-request "POST" url payload)))
+
+(defun agent-harbor-rest-branch-status-raw (branch-id &optional base-url)
+  "Return AgentFS branch status for BRANCH-ID from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/agentfs/branches/" (url-hexify-string branch-id) "/status")))
     (agent-harbor-rest-get-json url)))
 
 (defun agent-harbor-rest-session-history (session-id &optional base-url)

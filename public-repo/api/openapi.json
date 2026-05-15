@@ -1055,7 +1055,8 @@
         "required": [
           "importId",
           "branchId",
-          "mountPath"
+          "mountPath",
+          "sourceUrl"
         ],
         "properties": {
           "branchId": {
@@ -1065,6 +1066,9 @@
             "type": "string"
           },
           "mountPath": {
+            "type": "string"
+          },
+          "sourceUrl": {
             "type": "string"
           }
         }

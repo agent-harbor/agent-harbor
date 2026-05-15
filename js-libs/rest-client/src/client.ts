@@ -39,6 +39,7 @@ import type {
   AgentFsBranchDiffResponse,
   AgentFsBranchFileDocument,
   AgentFsBranchInfo,
+  AgentFsBranchStatusResponse,
   AuthMessageResponse,
   BillingPeriodSummary,
   ChangeRoleRequest,
@@ -48,6 +49,8 @@ import type {
   ConversationExportResponse,
   CreateSnapshotRequest,
   CreateAgentFsBranchRequest,
+  CreateAgentFsImportRequest,
+  CreateAgentFsImportResponse,
   CreateOrgRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
@@ -2009,6 +2012,25 @@ export class ApiClient {
    */
   async diffAgentFsBranch(id: string): Promise<AgentFsBranchDiffResponse> {
     return this.request(`/branches/${encodeURIComponent(id)}/diff`);
+  }
+
+  /**
+   * Gets local materialization and lazy-fetch status for an AgentFS branch.
+   */
+  async getAgentFsBranchStatus(id: string): Promise<AgentFsBranchStatusResponse> {
+    return this.request(`/agentfs/branches/${encodeURIComponent(id)}/status`);
+  }
+
+  /**
+   * Imports an AgentFS branch or snapshot URL into a local read-only mount.
+   */
+  async createAgentFsImport(
+    request: CreateAgentFsImportRequest,
+  ): Promise<CreateAgentFsImportResponse> {
+    return this.request('/agentfs/imports', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**

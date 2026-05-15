@@ -105,7 +105,7 @@ local function system_request(method, url, body, timeout_ms)
     "curl",
     "--noproxy",
     "*",
-    "--fail",
+    "--fail-with-body",
     "--silent",
     "--show-error",
     "--location",
@@ -131,7 +131,13 @@ local function system_request(method, url, body, timeout_ms)
     error(("curl request timed out for %s"):format(url))
   end
   if result.code ~= 0 then
-    error(("curl request failed for %s: %s"):format(url, result.stderr or result.stdout or result.code))
+    error(
+      ("curl request failed for %s: %s%s"):format(
+        url,
+        result.stderr or result.code,
+        result.stdout and result.stdout ~= "" and ("\n" .. result.stdout) or ""
+      )
+    )
   end
   return decode_json(result.stdout or "")
 end
@@ -145,7 +151,7 @@ local function system_bytes_request(method, url, body, timeout_ms, content_type)
     "curl",
     "--noproxy",
     "*",
-    "--fail",
+    "--fail-with-body",
     "--silent",
     "--show-error",
     "--location",
@@ -169,7 +175,13 @@ local function system_bytes_request(method, url, body, timeout_ms, content_type)
     error(("curl byte request timed out for %s"):format(url))
   end
   if result.code ~= 0 then
-    error(("curl byte request failed for %s: %s"):format(url, result.stderr or result.stdout or result.code))
+    error(
+      ("curl byte request failed for %s: %s%s"):format(
+        url,
+        result.stderr or result.code,
+        result.stdout and result.stdout ~= "" and ("\n" .. result.stdout) or ""
+      )
+    )
   end
   return result.stdout or ""
 end
@@ -374,6 +386,18 @@ end
 
 function M.get_snapshot(base_url, snapshot_id, opts)
   return M.get_json(M.api_base_url(base_url) .. "/snapshots/" .. path_escape(snapshot_id), opts)
+end
+
+function M.create_agentfs_import(base_url, source_url, token, opts)
+  local body = { url = source_url }
+  if token then
+    body.token = token
+  end
+  return M.post_json(M.api_base_url(base_url) .. "/agentfs/imports", body, opts)
+end
+
+function M.branch_status(base_url, branch_id, opts)
+  return M.get_json(M.api_base_url(base_url) .. "/agentfs/branches/" .. path_escape(branch_id) .. "/status", opts)
 end
 
 function M.sandbox_diff(base_url, task_id, from_branch_id, to_branch_id, opts)

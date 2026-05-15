@@ -1308,8 +1308,12 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         request: CreateAgentFsImportRequest,
     ) -> ServerResult<CreateAgentFsImportResponse> {
         let spec = parse_import_url(&request.url)?;
-        let manifest =
-            fetch_source_manifest(&spec.source_base_url, &spec.branch_id, &request.token)?;
+        let manifest = fetch_source_manifest(
+            &spec.source_base_url,
+            &spec.source_kind,
+            &spec.source_id,
+            &request.token,
+        )?;
         let import_id = Uuid::new_v4().to_string();
         let mount_path = self.import_mount_path(&import_id);
         remove_dir_all_if_exists(mount_path.parent().unwrap_or(&mount_path))?;
@@ -1322,7 +1326,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
 
         let runtime = Arc::new(ImportedBranchRuntime::new(
             import_id.clone(),
-            spec.branch_id.clone(),
+            spec.local_branch_id.clone(),
             spec.source_base_url,
             request.token,
             manifest,
@@ -1331,7 +1335,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
         let imported = ImportedBranch {
             import_id: import_id.clone(),
-            branch_id: spec.branch_id.clone(),
+            branch_id: spec.local_branch_id.clone(),
             mount_path: mount_path.clone(),
             runtime,
             _mount_session: mount_session,
@@ -1341,13 +1345,14 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             .state
             .lock()
             .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
-        state.imports_by_branch.insert(spec.branch_id.clone(), import_id.clone());
+        state.imports_by_branch.insert(spec.local_branch_id.clone(), import_id.clone());
         state.imports.insert(import_id.clone(), imported);
 
         Ok(CreateAgentFsImportResponse {
             import_id,
-            branch_id: spec.branch_id,
+            branch_id: spec.local_branch_id,
             mount_path: mount_path.to_string_lossy().to_string(),
+            source_url: request.url,
         })
     }
 
@@ -1391,8 +1396,25 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
 }
 
 struct ParsedImportUrl {
-    branch_id: String,
+    source_kind: ImportSourceKind,
+    source_id: String,
+    local_branch_id: String,
     source_base_url: Url,
+}
+
+#[derive(Clone, Copy)]
+enum ImportSourceKind {
+    Branch,
+    Snapshot,
+}
+
+impl ImportSourceKind {
+    fn manifest_path(self, source_id: &str) -> String {
+        match self {
+            Self::Branch => format!("/api/v1/agentfs/branches/{source_id}/manifest"),
+            Self::Snapshot => format!("/api/v1/agentfs/snapshots/{source_id}/manifest"),
+        }
+    }
 }
 
 fn parse_import_url(value: &str) -> ServerResult<ParsedImportUrl> {
@@ -1400,25 +1422,34 @@ fn parse_import_url(value: &str) -> ServerResult<ParsedImportUrl> {
         .map_err(|err| ServerError::BadRequest(format!("invalid AgentFS import URL: {err}")))?;
     if url.scheme() != "agent-harbor" || url.host_str() != Some("fs") {
         return Err(ServerError::BadRequest(
-            "AgentFS imports currently require agent-harbor://fs/branch/<id>?host=<loopback-http-base>"
+            "AgentFS imports currently require agent-harbor://fs/branch/<id>?host=<loopback-http-base> or agent-harbor://fs/snapshot/<id>?host=<loopback-http-base>"
                 .to_string(),
         ));
     }
     let mut segments = url
         .path_segments()
         .ok_or_else(|| ServerError::BadRequest("AgentFS import URL path is empty".to_string()))?;
-    if segments.next() != Some("branch") {
-        return Err(ServerError::BadRequest(
-            "only agent-harbor://fs/branch/<id> imports are supported".to_string(),
-        ));
-    }
-    let branch_id = segments
+    let source_kind = match segments.next() {
+        Some("branch") => ImportSourceKind::Branch,
+        Some("snapshot") => ImportSourceKind::Snapshot,
+        _ => {
+            return Err(ServerError::BadRequest(
+                "only agent-harbor://fs/branch/<id> and agent-harbor://fs/snapshot/<id> imports are supported".to_string(),
+            ));
+        }
+    };
+    let source_id = segments
         .next()
         .filter(|segment| !segment.is_empty())
         .ok_or_else(|| {
-            ServerError::BadRequest("AgentFS branch import URL is missing branch id".to_string())
+            ServerError::BadRequest("AgentFS import URL is missing source id".to_string())
         })?
         .to_string();
+    if segments.next().is_some() {
+        return Err(ServerError::BadRequest(
+            "AgentFS import URL must identify exactly one branch or snapshot id".to_string(),
+        ));
+    }
     let source_base = url
         .query_pairs()
         .find_map(|(key, value)| (key == "host").then(|| value.into_owned()))
@@ -1432,8 +1463,15 @@ fn parse_import_url(value: &str) -> ServerResult<ParsedImportUrl> {
     })?;
     validate_loopback_http_base(&source_base_url)?;
 
+    let local_branch_id = match source_kind {
+        ImportSourceKind::Branch => source_id.clone(),
+        ImportSourceKind::Snapshot => format!("snapshot-{source_id}"),
+    };
+
     Ok(ParsedImportUrl {
-        branch_id,
+        source_kind,
+        source_id,
+        local_branch_id,
         source_base_url,
     })
 }
@@ -1463,11 +1501,12 @@ fn validate_loopback_http_base(url: &Url) -> ServerResult<()> {
 
 fn fetch_source_manifest(
     source_base_url: &Url,
-    branch_id: &str,
+    source_kind: &ImportSourceKind,
+    source_id: &str,
     token: &Option<String>,
 ) -> ServerResult<AgentFsManifestResponse> {
     let url = source_base_url
-        .join(&format!("/api/v1/agentfs/branches/{branch_id}/manifest"))
+        .join(&source_kind.manifest_path(source_id))
         .map_err(|err| ServerError::BadRequest(format!("invalid AgentFS source URL: {err}")))?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))

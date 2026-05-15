@@ -41,6 +41,8 @@ local function parse_query(query)
   return params
 end
 
+local validate_import_host
+
 function M.parse(uri)
   if type(uri) ~= "string" then
     error("agent-harbor URI must be a string")
@@ -57,8 +59,8 @@ function M.parse(uri)
   local path_part, query = without_scheme:match("^([^?#]*).*%?([^#]*)")
   path_part = path_part or without_scheme:gsub("[?#].*$", "")
   local params = parse_query(query)
-  if params.host or params.token then
-    error("cross-machine agent-harbor host/token URLs are not supported locally")
+  if params.host then
+    validate_import_host(params.host)
   end
 
   local parts = {}
@@ -70,12 +72,33 @@ function M.parse(uri)
     return { kind = "task", taskId = segment(parts[2], "task id") }
   end
   if parts[1] == "fs" and parts[2] == "branch" and #parts == 3 then
-    return { kind = "fs-branch", branchId = segment(parts[3], "branch id") }
+    return { kind = "fs-branch", branchId = segment(parts[3], "branch id"), host = params.host, token = params.token }
   end
   if parts[1] == "fs" and parts[2] == "snapshot" and #parts == 3 then
-    return { kind = "fs-snapshot", snapshotId = segment(parts[3], "snapshot id") }
+    return { kind = "fs-snapshot", snapshotId = segment(parts[3], "snapshot id"), host = params.host, token = params.token }
   end
   error("unsupported agent-harbor URI path: " .. table.concat(parts, "/"))
+end
+
+function validate_import_host(host)
+  if type(host) ~= "string" or host == "" then
+    error("unsupported Agent Harbor import host: M31 requires an explicit loopback HTTP URL")
+  end
+  local scheme, authority = host:match("^([%a][%w+.-]*)://([^/?#]+)")
+  if scheme ~= "http" and scheme ~= "https" then
+    error("unsupported Agent Harbor import host " .. vim.inspect(host) .. ": M31 requires an HTTP loopback URL")
+  end
+  local raw_authority = tostring(authority or "")
+  local hostname = raw_authority:match("^%[([^%]]+)%]") or raw_authority:match("^([^:]+)") or ""
+  hostname = hostname:lower()
+  local loopback = hostname == "localhost" or hostname == "127.0.0.1" or hostname == "::1" or hostname:match("^127%.")
+  if not loopback then
+    error(
+      "unsupported Agent Harbor import host "
+        .. vim.inspect(host)
+        .. ": rendezvous host ids are not supported until M39; use an explicit loopback HTTP URL"
+    )
+  end
 end
 
 local function get(value, key)
@@ -174,6 +197,66 @@ local function open_root(root)
   vim.cmd("edit " .. vim.fn.fnameescape(root))
 end
 
+local function query_escape(value)
+  return rest.path_escape(value)
+end
+
+local function import_source_url(route)
+  local host = route.host or daemon.endpoint
+  validate_import_host(host)
+  local source_kind = route.kind == "fs-branch" and "branch" or "snapshot"
+  local source_id = route.kind == "fs-branch" and route.branchId or route.snapshotId
+  return "agent-harbor://fs/"
+    .. source_kind
+    .. "/"
+    .. query_escape(source_id)
+    .. "?host="
+    .. query_escape(host)
+end
+
+local function branch_status_evidence(branch_id)
+  local ok, status = pcall(rest.branch_status, daemon.endpoint, branch_id, { timeout_ms = 1500 })
+  if not ok then
+    return { error = tostring(status) }
+  end
+  return status.import or status.fetch
+end
+
+local function import_fs_route(route)
+  local source_url = import_source_url(route)
+  vim.g.agent_harbor_last_import_status = {
+    state = "fetching",
+    label = "Fetching " .. (route.kind == "fs-branch" and "branch" or "snapshot") .. "...",
+    sourceUrl = source_url,
+  }
+  local imported = rest.create_agentfs_import(daemon.endpoint, source_url, route.token, { timeout_ms = 15000 })
+  local mount_path = get(imported, "mountPath") or get(imported, "mount_path")
+  local import_id = get(imported, "importId") or get(imported, "import_id")
+  local branch_id_value = get(imported, "branchId") or get(imported, "branch_id")
+  if type(mount_path) ~= "string" or mount_path == "" then
+    error("AgentFS import " .. tostring(import_id) .. " did not return a mount path")
+  end
+  open_root(mount_path)
+  local result = {
+    kind = route.kind,
+    branchId = branch_id_value,
+    snapshotId = route.snapshotId,
+    importId = import_id,
+    mountPath = mount_path,
+    root = mount_path,
+    sourceUrl = get(imported, "sourceUrl") or get(imported, "source_url") or source_url,
+    lazyFetchEvidence = branch_id_value and branch_status_evidence(branch_id_value) or nil,
+  }
+  vim.g.agent_harbor_last_import_status = {
+    state = "ready",
+    label = (route.kind == "fs-branch" and "branch" or "snapshot") .. " ready",
+    importId = import_id,
+    mountPath = mount_path,
+    sourceUrl = result.sourceUrl,
+  }
+  return result
+end
+
 local function open_route(route)
   ensure_daemon()
   if route.kind == "task" then
@@ -194,15 +277,9 @@ local function open_route(route)
       root = root,
     }
   elseif route.kind == "fs-branch" then
-    local branch = rest.get_branch(daemon.endpoint, route.branchId, { timeout_ms = 1500 })
-    local root = branch_root(branch)
-    open_root(root)
-    return { kind = "fs-branch", branchId = branch_id(branch), root = root }
+    return import_fs_route(route)
   elseif route.kind == "fs-snapshot" then
-    local snapshot = rest.get_snapshot(daemon.endpoint, route.snapshotId, { timeout_ms = 1500 })
-    local root = snapshot_root(snapshot)
-    open_root(root)
-    return { kind = "fs-snapshot", snapshotId = get(snapshot, "id"), root = root }
+    return import_fs_route(route)
   end
   error("unsupported Agent Harbor URI route: " .. tostring(route.kind))
 end

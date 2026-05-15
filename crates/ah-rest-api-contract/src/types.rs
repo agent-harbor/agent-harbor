@@ -5064,6 +5064,7 @@ pub struct CreateAgentFsImportResponse {
     pub import_id: String,
     pub branch_id: String,
     pub mount_path: String,
+    pub source_url: String,
 }
 
 /// Response for `DELETE /api/v1/agentfs/imports/{id}`.
