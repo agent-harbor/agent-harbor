@@ -1,0 +1,537 @@
+;;; agent-harbor-sidebar.el --- Agent Harbor side window -*- lexical-binding: t; -*-
+
+;; Copyright 2026 Schelling Point Labs Inc
+;; SPDX-License-Identifier: AGPL-3.0-only
+
+;;; Commentary:
+
+;; Dedicated read-only side window for Agent Harbor.  The sidebar state is a
+;; projection of the daemon REST/SSE surface so tests can inspect the rendered
+;; model without taking a separate fake path.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'json)
+(require 'subr-x)
+(require 'agent-harbor-daemon)
+(require 'agent-harbor-rest)
+(require 'agent-harbor-sse)
+(require 'agent-harbor-timeline)
+
+(declare-function agent-harbor--install-header-line "agent-harbor")
+(declare-function agent-harbor-header-line "agent-harbor")
+(defvar agent-harbor-buffer-name)
+
+(defgroup agent-harbor-sidebar nil
+  "Agent Harbor side-window rendering."
+  :group 'agent-harbor)
+
+(defcustom agent-harbor-sidebar-width 82
+  "Width in columns for the Agent Harbor side window."
+  :type 'integer
+  :group 'agent-harbor-sidebar)
+
+(defcustom agent-harbor-sidebar-refresh-interval 0.5
+  "Polling interval in seconds for task/session/sidebar refresh."
+  :type 'number
+  :group 'agent-harbor-sidebar)
+
+(defvar agent-harbor-sidebar--tasks nil)
+(defvar agent-harbor-sidebar--task-sessions (make-hash-table :test #'equal))
+(defvar agent-harbor-sidebar--full-sessions (make-hash-table :test #'equal))
+(defvar agent-harbor-sidebar--session-events (make-hash-table :test #'equal))
+(defvar agent-harbor-sidebar--session-history-counts (make-hash-table :test #'equal))
+(defvar agent-harbor-sidebar--task-diff-files (make-hash-table :test #'equal))
+(defvar agent-harbor-sidebar--sse-clients (make-hash-table :test #'equal))
+(defvar agent-harbor-sidebar--sse-event-count 0)
+(defvar agent-harbor-sidebar--selected-task-id nil)
+(defvar agent-harbor-sidebar--accordion-collapsed-p nil)
+(defvar agent-harbor-sidebar--last-error nil)
+(defvar agent-harbor-sidebar--refresh-timer nil)
+
+(defvar agent-harbor-sidebar-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map agent-harbor-timeline-mode-map)
+    (define-key map (kbd "RET") #'agent-harbor-sidebar-select-task)
+    (define-key map (kbd "TAB") #'agent-harbor-sidebar-tab)
+    (define-key map (kbd "n") #'agent-harbor-timeline-next-card)
+    (define-key map (kbd "p") #'agent-harbor-timeline-previous-card)
+    (define-key map (kbd "f") #'agent-harbor-timeline-toggle-auto-follow)
+    map)
+  "Keymap for `agent-harbor-sidebar-mode'.")
+
+(define-derived-mode agent-harbor-sidebar-mode agent-harbor-timeline-mode "Agent Harbor"
+  "Major mode for the Agent Harbor sidebar."
+  (setq-local truncate-lines nil))
+
+(defun agent-harbor-sidebar--get (key alist)
+  "Return KEY from ALIST, accepting string and symbol keys."
+  (agent-harbor-models--alist-get key alist))
+
+(defun agent-harbor-sidebar--alist (value)
+  "Return VALUE when it is an alist-like object."
+  (and (listp value) value))
+
+(defun agent-harbor-sidebar--task-id (task)
+  "Return TASK id."
+  (agent-harbor-sidebar--get "id" task))
+
+(defun agent-harbor-sidebar--session-id (session)
+  "Return SESSION id."
+  (agent-harbor-sidebar--get "id" session))
+
+(defun agent-harbor-sidebar--task-status (task)
+  "Return TASK status string."
+  (let* ((task-id (agent-harbor-sidebar--task-id task))
+         (sessions (and task-id (agent-harbor-sidebar--task-sessions-for task-id)))
+         (session-statuses (mapcar #'agent-harbor-sidebar--session-status sessions))
+         (event-status (and task-id
+                            (agent-harbor-sidebar--latest-event-status-for-task task-id)))
+         (task-status (or (agent-harbor-sidebar--get "status" task) "unknown")))
+    (cond
+     (event-status event-status)
+     ((cl-some (lambda (status) (member status '("failed" "cancelled" "stopped")))
+               session-statuses)
+      (car (cl-remove-if-not
+            (lambda (status) (member status '("failed" "cancelled" "stopped")))
+            session-statuses)))
+     ((cl-some (lambda (status) (member status '("running" "provisioning")))
+               session-statuses)
+      "running")
+     ((and sessions (cl-every (lambda (status) (equal status "completed")) session-statuses))
+      "completed")
+     ((and (equal task-status "pending")
+           (member "completed" session-statuses))
+      "completed")
+     (t task-status))))
+
+(defun agent-harbor-sidebar--session-status (session)
+  "Return SESSION status string."
+  (or (agent-harbor-sidebar--get "status" session) "unknown"))
+
+(defun agent-harbor-sidebar--event-status (event)
+  "Return status payload from EVENT when it is a status event."
+  (when (equal (agent-harbor-timeline--event-type event) "status")
+    (agent-harbor-timeline--text-field "status" event)))
+
+(defun agent-harbor-sidebar--latest-event-status-for-task (task-id)
+  "Return the latest timeline status for TASK-ID."
+  (let ((latest nil)
+        (latest-timestamp nil))
+    (dolist (session (agent-harbor-sidebar--task-sessions-for task-id))
+      (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+        (dolist (event (gethash session-id agent-harbor-sidebar--session-events))
+          (when-let ((status (agent-harbor-sidebar--event-status event)))
+            (let ((timestamp (agent-harbor-timeline-event-timestamp event)))
+              (when (or (null latest-timestamp)
+                        (>= timestamp latest-timestamp))
+                (setq latest status
+                      latest-timestamp timestamp)))))))
+    latest))
+
+(defun agent-harbor-sidebar--labels-from-full-session (session-id)
+  "Return labels alist for SESSION-ID from the full session list."
+  (let* ((session (gethash session-id agent-harbor-sidebar--full-sessions))
+         (task (agent-harbor-sidebar--alist (agent-harbor-sidebar--get "task" session))))
+    (agent-harbor-sidebar--alist (agent-harbor-sidebar--get "labels" task))))
+
+(defun agent-harbor-sidebar--label (labels key)
+  "Return KEY from LABELS."
+  (or (agent-harbor-sidebar--get key labels)
+      (agent-harbor-sidebar--get (replace-regexp-in-string "\\." "" key) labels)))
+
+(defun agent-harbor-sidebar--task-sessions-for (task-id)
+  "Return session summaries for TASK-ID."
+  (or (gethash task-id agent-harbor-sidebar--task-sessions) nil))
+
+(defun agent-harbor-sidebar--task-title (task)
+  "Return display title for TASK."
+  (let* ((task-id (agent-harbor-sidebar--task-id task))
+         (sessions (agent-harbor-sidebar--task-sessions-for task-id))
+         (labels (and sessions
+                      (agent-harbor-sidebar--labels-from-full-session
+                       (agent-harbor-sidebar--session-id (car sessions))))))
+    (or (and labels (agent-harbor-sidebar--label labels "agentHarbor.taskTitle"))
+        (and labels (agent-harbor-sidebar--label labels "agentHarborTaskTitle"))
+        (agent-harbor-sidebar--get "prompt" task)
+        task-id)))
+
+(defun agent-harbor-sidebar--branch-id (session)
+  "Return branch id for SESSION summary or full session."
+  (or (agent-harbor-sidebar--get "agentfs_branch_id" session)
+      (agent-harbor-sidebar--get "agentfsBranchId" session)))
+
+(defun agent-harbor-sidebar--selected-task ()
+  "Return the selected task alist."
+  (or (cl-find agent-harbor-sidebar--selected-task-id
+               agent-harbor-sidebar--tasks
+               :key #'agent-harbor-sidebar--task-id
+               :test #'equal)
+      (car agent-harbor-sidebar--tasks)))
+
+(defun agent-harbor-sidebar--selected-task-id ()
+  "Return the selected task id."
+  (when-let ((task (agent-harbor-sidebar--selected-task)))
+    (agent-harbor-sidebar--task-id task)))
+
+(defun agent-harbor-sidebar--selected-sessions ()
+  "Return sessions for the selected task."
+  (when-let ((task-id (agent-harbor-sidebar--selected-task-id)))
+    (agent-harbor-sidebar--task-sessions-for task-id)))
+
+(defun agent-harbor-sidebar--selected-session-id ()
+  "Return selected session id for the selected task."
+  (when-let ((sessions (agent-harbor-sidebar--selected-sessions)))
+    (agent-harbor-sidebar--session-id
+     (or (cl-find-if (lambda (session)
+                       (member (agent-harbor-sidebar--session-status session)
+                               '("running" "queued")))
+                     sessions)
+         (car (last sessions))
+         (car sessions)))))
+
+(defun agent-harbor-sidebar--selected-branch-id ()
+  "Return branch metadata for the selected task when available."
+  (or (cl-loop for session in (agent-harbor-sidebar--selected-sessions)
+               for branch = (agent-harbor-sidebar--branch-id session)
+               when branch return branch)
+      (when-let* ((session-id (agent-harbor-sidebar--selected-session-id))
+                  (session (gethash session-id agent-harbor-sidebar--full-sessions)))
+        (agent-harbor-sidebar--branch-id session))))
+
+(defun agent-harbor-sidebar--event-key (session-id event)
+  "Return stable event key for SESSION-ID EVENT."
+  (format "%s:%s" session-id (json-encode event)))
+
+(defun agent-harbor-sidebar--merge-events (session-id events)
+  "Merge chronological EVENTS into SESSION-ID's event list."
+  (let ((combined (copy-sequence (or (gethash session-id agent-harbor-sidebar--session-events)
+                                     nil)))
+        (seen (make-hash-table :test #'equal))
+        (index 0))
+    (dolist (event combined)
+      (setq index (1+ index))
+      (puthash (agent-harbor-sidebar--event-key session-id event) t seen))
+    (dolist (event events)
+      (let ((key (agent-harbor-sidebar--event-key session-id event)))
+        (unless (gethash key seen)
+          (setq index (1+ index))
+          (puthash key t seen)
+          (setq combined (append combined (list event))))))
+    (puthash session-id
+             (sort combined
+                   (lambda (left right)
+                     (< (agent-harbor-timeline-event-timestamp left)
+                        (agent-harbor-timeline-event-timestamp right))))
+             agent-harbor-sidebar--session-events)))
+
+(defun agent-harbor-sidebar--history-events (history)
+  "Return chronological events from daemon HISTORY response."
+  (nreverse (copy-sequence
+             (or (agent-harbor-sidebar--get "events" history) nil))))
+
+(defun agent-harbor-sidebar--start-sse (session-id)
+  "Start SSE for SESSION-ID if it is not already connected."
+  (when (and agent-harbor-daemon-endpoint
+             (not (gethash session-id agent-harbor-sidebar--sse-clients)))
+    (let* ((url (concat (agent-harbor-rest-api-base-url agent-harbor-daemon-endpoint)
+                        "/sessions/" (url-hexify-string session-id) "/events"))
+           (client
+            (agent-harbor-sse-open
+             url
+             (lambda (frame)
+               (let ((data (agent-harbor-sidebar--get "data" frame)))
+                 (when (listp data)
+                   (setq agent-harbor-sidebar--sse-event-count
+                         (1+ agent-harbor-sidebar--sse-event-count))
+                   (agent-harbor-sidebar--merge-events session-id (list data))
+                   (agent-harbor-sidebar-render))))
+             (lambda (_event) nil))))
+      (puthash session-id client agent-harbor-sidebar--sse-clients))))
+
+(defun agent-harbor-sidebar--stop-stale-sse (live-session-ids)
+  "Stop SSE clients whose sessions are not in LIVE-SESSION-IDS."
+  (maphash
+   (lambda (session-id client)
+     (unless (member session-id live-session-ids)
+       (agent-harbor-sse-close client)
+       (remhash session-id agent-harbor-sidebar--sse-clients)))
+   agent-harbor-sidebar--sse-clients))
+
+(defun agent-harbor-sidebar--refresh-diff-files (task-id)
+  "Refresh modified files for TASK-ID from the diff endpoint when available."
+  (condition-case nil
+      (let* ((diff (agent-harbor-rest-task-diff task-id))
+             (untracked (or (agent-harbor-sidebar--get "untracked_files" diff) nil))
+             (stat (or (agent-harbor-sidebar--get "stat" diff) ""))
+             (stat-files
+              (delq nil
+                    (mapcar
+                     (lambda (line)
+                       (when (string-match "\\`[[:space:]]*\\([^|]+?\\)[[:space:]]*|" line)
+                         (string-trim (match-string 1 line))))
+                     (split-string stat "\n" t))))
+             (files (append untracked stat-files)))
+        (puthash task-id (delete-dups files) agent-harbor-sidebar--task-diff-files))
+    (error nil)))
+
+(defun agent-harbor-sidebar-refresh ()
+  "Refresh Agent Harbor sidebar model from the daemon."
+  (interactive)
+  (condition-case err
+      (progn
+        (agent-harbor-daemon-refresh)
+        (setq agent-harbor-sidebar--last-error nil)
+        (when (eq agent-harbor-daemon-state 'connected)
+          (setq agent-harbor-sidebar--tasks (agent-harbor-rest-list-tasks-raw))
+          (clrhash agent-harbor-sidebar--full-sessions)
+          (dolist (session (agent-harbor-rest-list-sessions-raw))
+            (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+              (puthash session-id session agent-harbor-sidebar--full-sessions)))
+          (unless (cl-find agent-harbor-sidebar--selected-task-id
+                           agent-harbor-sidebar--tasks
+                           :key #'agent-harbor-sidebar--task-id
+                           :test #'equal)
+            (setq agent-harbor-sidebar--selected-task-id
+                  (agent-harbor-sidebar--task-id (car agent-harbor-sidebar--tasks))))
+          (let (live-session-ids)
+            (dolist (task agent-harbor-sidebar--tasks)
+              (let* ((task-id (agent-harbor-sidebar--task-id task))
+                     (sessions (agent-harbor-rest-task-sessions task-id)))
+                (puthash task-id sessions agent-harbor-sidebar--task-sessions)
+                (agent-harbor-sidebar--refresh-diff-files task-id)
+                (dolist (session sessions)
+                  (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+                    (push session-id live-session-ids)
+                    (let* ((history (agent-harbor-rest-session-history session-id))
+                           (events (agent-harbor-sidebar--history-events history)))
+                      (puthash session-id
+                               (or (agent-harbor-sidebar--get "total_count" history) 0)
+                               agent-harbor-sidebar--session-history-counts)
+                      (agent-harbor-sidebar--merge-events session-id events))
+                    (agent-harbor-sidebar--start-sse session-id)))))
+            (agent-harbor-sidebar--stop-stale-sse live-session-ids))))
+    (error
+     (setq agent-harbor-sidebar--last-error (error-message-string err))))
+  (agent-harbor-sidebar-render))
+
+(defun agent-harbor-sidebar--timeline-session-events ()
+  "Return selected timeline session events."
+  (mapcar
+   (lambda (session)
+     (let ((session-id (agent-harbor-sidebar--session-id session)))
+       (cons session-id (or (gethash session-id agent-harbor-sidebar--session-events) nil))))
+   (agent-harbor-sidebar--selected-sessions)))
+
+(defun agent-harbor-sidebar--timeline-cards ()
+  "Return rendered timeline cards for the selected task."
+  (agent-harbor-timeline-cards (agent-harbor-sidebar--timeline-session-events)))
+
+(defun agent-harbor-sidebar--modified-files ()
+  "Return modified files for the selected task."
+  (let ((files nil))
+    (dolist (entry (agent-harbor-sidebar--timeline-session-events))
+      (dolist (event (cdr entry))
+        (when (equal (agent-harbor-timeline--event-type event) "file_edit")
+          (when-let ((file (agent-harbor-timeline--text-field "file_path" event)))
+            (push file files)))))
+    (when-let ((task-id (agent-harbor-sidebar--selected-task-id)))
+      (setq files (append files (gethash task-id agent-harbor-sidebar--task-diff-files))))
+    (sort (delete-dups (delq nil files)) #'string<)))
+
+(defun agent-harbor-sidebar--insert-task-row (task selected)
+  "Insert TASK row, marking SELECTED when non-nil."
+  (let* ((task-id (agent-harbor-sidebar--task-id task))
+         (sessions (agent-harbor-sidebar--task-sessions-for task-id))
+         (session-ids (mapcar #'agent-harbor-sidebar--session-id sessions))
+         (branches (delete-dups
+                    (delq nil (mapcar #'agent-harbor-sidebar--branch-id sessions))))
+         (start (point)))
+    (insert (format "%s %s  %s\n"
+                    (if selected "*" " ")
+                    (agent-harbor-sidebar--task-status task)
+                    (agent-harbor-sidebar--task-title task)))
+    (insert (format "    task: %s\n" task-id))
+    (when session-ids
+      (insert (format "    sessions: %s\n" (string-join session-ids ", "))))
+    (when branches
+      (insert (format "    branches: %s\n" (string-join branches ", "))))
+    (add-text-properties start (point)
+                         `(agent-harbor-task-id ,task-id read-only t))))
+
+(defun agent-harbor-sidebar-render ()
+  "Render the Agent Harbor sidebar from current model state."
+  (when-let ((buffer (get-buffer agent-harbor-buffer-name)))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t)
+            (point-was (point)))
+        (erase-buffer)
+        (agent-harbor-sidebar-mode)
+        (agent-harbor--install-header-line)
+        (insert "Agent Harbor\n\n")
+        (insert (format "Daemon: %s\n"
+                        (substring-no-properties (agent-harbor-header-line))))
+        (when agent-harbor-sidebar--last-error
+          (insert (format "Error: %s\n" agent-harbor-sidebar--last-error)))
+        (insert "\n")
+        (let ((task-count (length agent-harbor-sidebar--tasks)))
+          (insert (format "%s Active Tasks (%d)\n"
+                          (if agent-harbor-sidebar--accordion-collapsed-p "[+]" "[-]")
+                          task-count)))
+        (if agent-harbor-sidebar--accordion-collapsed-p
+            (when-let ((task (agent-harbor-sidebar--selected-task)))
+              (insert (format "  %s\n" (agent-harbor-sidebar--task-title task))))
+          (if agent-harbor-sidebar--tasks
+              (dolist (task agent-harbor-sidebar--tasks)
+                (agent-harbor-sidebar--insert-task-row
+                 task
+                 (equal (agent-harbor-sidebar--task-id task)
+                        (agent-harbor-sidebar--selected-task-id))))
+            (insert "  No active tasks.\n")))
+        (insert "\n")
+        (if-let ((task (agent-harbor-sidebar--selected-task)))
+            (progn
+              (insert (format "Focused: %s\n" (agent-harbor-sidebar--task-title task)))
+              (insert (format "Status: %s\n" (agent-harbor-sidebar--task-status task)))
+              (insert (format "Task: %s\n" (agent-harbor-sidebar--task-id task)))
+              (when-let ((session-id (agent-harbor-sidebar--selected-session-id)))
+                (insert (format "Session: %s\n" session-id)))
+              (when-let ((branch (agent-harbor-sidebar--selected-branch-id)))
+                (insert (format "Branch: %s\n" branch))))
+          (insert "Focused: none\n"))
+        (insert "\nModified Files\n")
+        (let ((files (agent-harbor-sidebar--modified-files)))
+          (if files
+              (dolist (file files) (insert (format "  %s\n" file)))
+            (insert "  None\n")))
+        (insert "\n")
+        (agent-harbor-timeline-insert (agent-harbor-sidebar--timeline-cards))
+        (goto-char (min (point-max) point-was))))))
+
+(defun agent-harbor-sidebar-open ()
+  "Open the Agent Harbor buffer in a side window."
+  (let ((buffer (get-buffer-create agent-harbor-buffer-name)))
+    (with-current-buffer buffer
+      (agent-harbor-sidebar-mode)
+      (agent-harbor--install-header-line))
+    (display-buffer-in-side-window
+     buffer
+     `((side . right)
+       (slot . 0)
+       (window-width . ,agent-harbor-sidebar-width)
+       (dedicated . t)))
+    (agent-harbor-daemon-start-monitor)
+    (agent-harbor-sidebar-start-refresh)
+    (agent-harbor-sidebar-refresh)
+    buffer))
+
+(defun agent-harbor-sidebar-start-refresh ()
+  "Start the sidebar refresh timer."
+  (unless (timerp agent-harbor-sidebar--refresh-timer)
+    (setq agent-harbor-sidebar--refresh-timer
+          (run-at-time agent-harbor-sidebar-refresh-interval
+                       agent-harbor-sidebar-refresh-interval
+                       #'agent-harbor-sidebar-refresh))))
+
+(defun agent-harbor-sidebar-stop-refresh ()
+  "Stop the sidebar refresh timer and SSE clients."
+  (when (timerp agent-harbor-sidebar--refresh-timer)
+    (cancel-timer agent-harbor-sidebar--refresh-timer)
+    (setq agent-harbor-sidebar--refresh-timer nil))
+  (maphash (lambda (_session-id client) (agent-harbor-sse-close client))
+           agent-harbor-sidebar--sse-clients)
+  (clrhash agent-harbor-sidebar--sse-clients))
+
+(defun agent-harbor-sidebar-toggle-accordion ()
+  "Toggle the Active Tasks accordion."
+  (interactive)
+  (setq agent-harbor-sidebar--accordion-collapsed-p
+        (not agent-harbor-sidebar--accordion-collapsed-p))
+  (agent-harbor-sidebar-render))
+
+(defun agent-harbor-sidebar--completion-candidates ()
+  "Return completing-read candidates for current tasks."
+  (mapcar (lambda (task)
+            (cons (format "%s  %s"
+                          (agent-harbor-sidebar--task-title task)
+                          (agent-harbor-sidebar--task-id task))
+                  (agent-harbor-sidebar--task-id task)))
+          agent-harbor-sidebar--tasks))
+
+(defun agent-harbor-sidebar-select-task ()
+  "Select and focus a task through `completing-read'."
+  (interactive)
+  (let* ((candidates (agent-harbor-sidebar--completion-candidates))
+         (choice (completing-read "Agent Harbor task: "
+                                  (mapcar #'car candidates)
+                                  nil t nil nil (caar candidates)))
+         (task-id (cdr (assoc choice candidates))))
+    (unless task-id
+      (setq task-id choice))
+    (setq agent-harbor-sidebar--selected-task-id task-id
+          agent-harbor-sidebar--accordion-collapsed-p nil)
+    (agent-harbor-sidebar-render)
+    task-id))
+
+(defun agent-harbor-sidebar-test-select-task (task-id)
+  "Select TASK-ID by exercising the same completion function as RET."
+  (let* ((candidate (car (rassoc task-id (agent-harbor-sidebar--completion-candidates)))))
+    (unless candidate
+      (error "No task candidate for %s" task-id))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (&rest _args) candidate)))
+      (agent-harbor-sidebar-select-task))))
+
+(defun agent-harbor-sidebar-tab ()
+  "Toggle task accordion at its header, otherwise toggle a timeline card."
+  (interactive)
+  (if (get-text-property (point) 'agent-harbor-card-id)
+      (agent-harbor-timeline-toggle-card)
+    (agent-harbor-sidebar-toggle-accordion)))
+
+(defun agent-harbor-test-side-panel-state ()
+  "Return structured Lisp data for automated Agent Harbor sidebar tests."
+  (let* ((task (agent-harbor-sidebar--selected-task))
+         (task-id (agent-harbor-sidebar--selected-task-id))
+         (sessions (agent-harbor-sidebar--selected-sessions))
+         (cards (agent-harbor-sidebar--timeline-cards))
+         (history-total 0))
+    (dolist (session sessions)
+      (setq history-total
+            (+ history-total
+               (or (gethash (agent-harbor-sidebar--session-id session)
+                            agent-harbor-sidebar--session-history-counts)
+                   0))))
+    `((daemon . ((state . ,(symbol-name agent-harbor-daemon-state))
+                 (endpoint . ,agent-harbor-daemon-endpoint)
+                 (error . ,agent-harbor-daemon-last-error)))
+      (tasks . ,(vconcat
+                 (mapcar (lambda (task)
+                           `((id . ,(agent-harbor-sidebar--task-id task))
+                             (status . ,(agent-harbor-sidebar--task-status task))
+                             (title . ,(agent-harbor-sidebar--task-title task))
+                             (sessionIds . ,(vconcat
+                                             (mapcar #'agent-harbor-sidebar--session-id
+                                                     (agent-harbor-sidebar--task-sessions-for
+                                                      (agent-harbor-sidebar--task-id task)))))
+                             (branchIds . ,(vconcat
+                                            (delq nil
+                                                  (mapcar #'agent-harbor-sidebar--branch-id
+                                                          (agent-harbor-sidebar--task-sessions-for
+                                                           (agent-harbor-sidebar--task-id task))))))))
+                         agent-harbor-sidebar--tasks)))
+      (selectedTaskId . ,task-id)
+      (selectedSessionId . ,(agent-harbor-sidebar--selected-session-id))
+      (selectedBranchId . ,(agent-harbor-sidebar--selected-branch-id))
+      (focusedTitle . ,(and task (agent-harbor-sidebar--task-title task)))
+      (focusedStatus . ,(and task (agent-harbor-sidebar--task-status task)))
+      (accordionCollapsed . ,(and agent-harbor-sidebar--accordion-collapsed-p t))
+      (timelineEventCount . ,history-total)
+      (sseEventCount . ,agent-harbor-sidebar--sse-event-count)
+      (timelineCards . ,(vconcat cards))
+      (modifiedFiles . ,(vconcat (agent-harbor-sidebar--modified-files))))))
+
+(provide 'agent-harbor-sidebar)
+
+;;; agent-harbor-sidebar.el ends here

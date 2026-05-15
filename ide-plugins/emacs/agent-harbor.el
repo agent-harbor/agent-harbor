@@ -16,6 +16,7 @@
 (require 'agent-harbor-faces)
 (require 'agent-harbor-models)
 (require 'agent-harbor-rest)
+(require 'agent-harbor-sidebar)
 (require 'agent-harbor-sse)
 
 (defgroup agent-harbor nil
@@ -40,17 +41,9 @@
 
 ;;;###autoload
 (defun agent-harbor ()
-  "Open the placeholder Agent Harbor buffer."
+  "Open the Agent Harbor side window."
   (interactive)
-  (let ((buffer (get-buffer-create agent-harbor-buffer-name)))
-    (with-current-buffer buffer
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert "Agent Harbor\n\nEditor sidebar rendering arrives in a later milestone.\n")
-        (special-mode))
-      (agent-harbor--install-header-line))
-    (agent-harbor-daemon-start-monitor)
-    (pop-to-buffer buffer)))
+  (agent-harbor-sidebar-open))
 
 (provide 'agent-harbor)
 

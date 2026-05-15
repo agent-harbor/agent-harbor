@@ -57,7 +57,9 @@ impl AhWebuiDaemon {
         let xdg_data_home = runtime_dir.join("xdg-data");
         let ah_home = runtime_dir.join("ah-home");
         let home = runtime_dir.join("home");
-        let socket_dir = xdg_runtime_dir.join("ah");
+        let socket_dir = std::env::var_os("AH_SOCKET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| xdg_runtime_dir.join("ah"));
         let daemon_log = evidence_dir.join("daemon.log");
 
         for dir in [

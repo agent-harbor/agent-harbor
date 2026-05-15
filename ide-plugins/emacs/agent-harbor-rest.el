@@ -155,6 +155,45 @@
          (tasks (or (alist-get 'tasks json) (alist-get "tasks" json nil nil #'equal))))
     (mapcar #'agent-harbor-models-task-from-json tasks)))
 
+(defun agent-harbor-rest-list-tasks-raw (&optional base-url)
+  "Return raw daemon task JSON alists from BASE-URL."
+  (let* ((url (concat (agent-harbor-rest-api-base-url
+                       (agent-harbor-rest--base-url base-url))
+                      "/tasks"))
+         (json (agent-harbor-rest-get-json url)))
+    (or (alist-get 'tasks json) (alist-get "tasks" json nil nil #'equal))))
+
+(defun agent-harbor-rest-task-sessions (task-id &optional base-url)
+  "Return raw session summaries for TASK-ID from BASE-URL."
+  (let* ((url (concat (agent-harbor-rest-api-base-url
+                       (agent-harbor-rest--base-url base-url))
+                      "/tasks/" (url-hexify-string task-id) "/sessions"))
+         (json (agent-harbor-rest-get-json url)))
+    (or (alist-get 'sessions json) (alist-get "sessions" json nil nil #'equal))))
+
+(defun agent-harbor-rest-list-sessions-raw (&optional base-url)
+  "Return raw daemon sessions from BASE-URL."
+  (let* ((url (concat (agent-harbor-rest-api-base-url
+                       (agent-harbor-rest--base-url base-url))
+                      "/sessions?perPage=100"))
+         (json (agent-harbor-rest-get-json url)))
+    (or (alist-get 'items json) (alist-get "items" json nil nil #'equal))))
+
+(defun agent-harbor-rest-session-history (session-id &optional base-url)
+  "Return raw event history response for SESSION-ID from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/sessions/" (url-hexify-string session-id)
+                     "/events/history?limit=200")))
+    (agent-harbor-rest-get-json url)))
+
+(defun agent-harbor-rest-task-diff (task-id &optional base-url)
+  "Return raw task diff response for TASK-ID from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/tasks/" (url-hexify-string task-id) "/diff")))
+    (agent-harbor-rest-get-json url)))
+
 (provide 'agent-harbor-rest)
 
 ;;; agent-harbor-rest.el ends here

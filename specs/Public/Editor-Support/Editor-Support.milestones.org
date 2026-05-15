@@ -631,7 +631,7 @@
 
 ** M10: Emacs side window + Active Tasks accordion (read-only)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M9
    :END:
 
@@ -645,21 +645,38 @@
       timeline.
 
 *** Deliverables
-    - [ ] =agent-harbor-sidebar.el= — side window via =display-buffer-in-side-window=.
-    - [ ] =agent-harbor-timeline.el= — activity card rendering using
-      magit-section, with theme-mapped faces and keyboard navigation (=n=/=p=,
-      =TAB= to expand, =f= to toggle auto-follow).
-    - [ ] Filter / drop-down dual mode for the collapsed accordion header.
+    - [X] =agent-harbor-sidebar.el= — side window via =display-buffer-in-side-window=.
+    - [X] =agent-harbor-timeline.el= — activity card rendering using
+      magit-section when available with deterministic fallback rendering and
+      keyboard navigation (=n=/=p=, =TAB= to expand, =f= to toggle auto-follow).
+    - [X] Filter / drop-down dual mode for the collapsed accordion header.
 
 *** Verification
     - test_name: scenario_emacs_renders_single_task
       file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
       description: Drives single-task-impl-then-review.yaml; SidePanel page object reports task/session ids, timeline card sequence, modified-file list, and status transitions matching daemon REST plus SSE/history within 15 s
-      status: pending
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_single_task= — passed; 2 tests run, 2 passed, 0 skipped.
     - test_name: scenario_emacs_accordion_collapsed_dropdown
       file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
       description: With accordion collapsed, RET on header opens a completing-read of tasks; selecting one focuses it in the timeline
-      status: pending
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_single_task= — passed; controlled completing-read wrapper selected the second daemon task and reopened the accordion.
+    - test_name: m9_emacs_smoke_regression
+      file: tests/ide-e2e/emacs/tests/smoke.rs
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test smoke= — passed; 2 tests run, 2 passed, 0 skipped.
+    - test_name: emacs_ert
+      file: ide-plugins/emacs/tests/*.el
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs -L ide-plugins/emacs/tests -l ide-plugins/emacs/tests/agent-harbor-models-test.el -l ide-plugins/emacs/tests/agent-harbor-timeline-test.el -f ert-run-tests-batch-and-exit= — passed; 5 tests, 5 results as expected.
+    - test_name: emacs_byte_compile
+      file: ide-plugins/emacs/*.el
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs --eval '(progn (require '\''bytecomp) (setq byte-compile-error-on-warn t) (dolist (file (directory-files "ide-plugins/emacs" t "[.]el$")) (byte-compile-file file)))'= — passed with no diagnostics; generated =.elc= artifacts were removed.
+    - test_name: rust_lint
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just lint-rust= — passed.
 
 ** M11: Emacs task entry buffer + reply input + feedback flow
    :PROPERTIES:
