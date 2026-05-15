@@ -2472,10 +2472,15 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             "POST",
             "/backend-api/codex/responses"
         ));
-        assert!(!is_known_llm_inference_endpoint(
+        assert!(is_known_llm_inference_endpoint(
             "chatgpt.com",
             "GET",
             "/backend-api/codex/responses"
+        ));
+        assert!(!is_known_llm_inference_endpoint(
+            "chatgpt.com",
+            "GET",
+            "/backend-api/accounts/check"
         ));
     }
 
