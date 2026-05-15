@@ -277,6 +277,8 @@ The existing Linux sandbox launcher ([Sandboxing/Local-Sandboxing-on-Linux.md](.
 3. `move_mount(detached, "", AT_FDCWD, "/workspace", MOVE_MOUNT_F_EMPTY_PATH)` — stack the new mount over `/workspace`.
 4. `umount2("/workspace", MNT_DETACH)` _once_ — peel off the old mount, leaving the new one on top.
 
+The Linux characterization report for this path lives at [AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md); M34 is currently blocked on runners that lack `CAP_SYS_ADMIN` or user/mount namespace support.
+
 The legacy `nsenter -t <pid> -U -m -- mount --bind ...` works on older kernels but the new API is preferred (runc/crun use it). See [setns(2)](https://man7.org/linux/man-pages/man2/setns.2.html), [mount_namespaces(7)](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html), and Christian Brauner’s [Mounting into mount namespaces](https://people.kernel.org/brauner/mounting-into-mount-namespaces).
 
 Caveats — these are editor-level, not kernel-level (covered in the _Editor-level coordination_ section below):

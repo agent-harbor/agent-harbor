@@ -3,6 +3,10 @@
 
 //! Editor-support REST extensions for branch change manifests and dirty-buffer stash.
 
+use crate::editor_retarget::{
+    LinuxRetargetPlan, RetargetAttempt, attempt_linux_retarget, derive_branch_source_path,
+    linux_retarget_enabled, target_mount_path,
+};
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::file_content::raw_file_response;
 use crate::state::AppState;
@@ -143,6 +147,7 @@ pub async fn sandbox_diff(
         &state,
         &query.from,
         &query.to,
+        false,
         SandboxRetargetStatus::NotRequested,
         None,
     )?))
@@ -150,8 +155,9 @@ pub async fn sandbox_diff(
 
 /// Compute the editor change manifest from the caller's branch to the latest task/session branch.
 ///
-/// M3 intentionally reports `retargeted: false`: the manifest is implemented,
-/// while live OS-level editor retarget remains a future, probe-gated action.
+/// By default this remains M3-compatible manifest-only behavior. Linux live
+/// retarget is explicitly gated by `AH_ENABLE_LINUX_SANDBOX_RETARGET=1` and
+/// reports a blocked status instead of pretending success when preflight fails.
 pub async fn sandbox_retarget(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -166,13 +172,52 @@ pub async fn sandbox_retarget(
 
     let scope = resolve_editor_scope(&tenant_ctx, &state, &id).await?;
     let target = latest_branch_for_scope(&state, &scope)?;
+    let (retargeted, retarget_status, retarget_message) = if linux_retarget_enabled() {
+        let source_path = derive_branch_source_path(
+            scope.workspace_path.as_deref(),
+            &request.current_branch_id,
+            &target.id,
+        );
+        let target_path = target_mount_path(scope.workspace_path.as_deref());
+        match (source_path, target_path) {
+            (Some(source_path), Some(target_path)) => {
+                match attempt_linux_retarget(&LinuxRetargetPlan {
+                    editor_pid: request.editor_pid,
+                    source_path,
+                    target_path,
+                }) {
+                    RetargetAttempt::Retargeted(message) => {
+                        (true, SandboxRetargetStatus::Retargeted, Some(message))
+                    }
+                    RetargetAttempt::Blocked(message) => {
+                        (false, SandboxRetargetStatus::Blocked, Some(message))
+                    }
+                }
+            }
+            _ => (
+                false,
+                SandboxRetargetStatus::Blocked,
+                Some(format!(
+                    "blocked: could not derive Linux retarget source/target paths for task/session '{}' from workspace {:?}, current branch '{}', and target branch '{}'; set AH_LINUX_SANDBOX_RETARGET_SOURCE_PATH and AH_LINUX_SANDBOX_RETARGET_TARGET_PATH for the privileged prototype",
+                    scope.task_id, scope.workspace_path, request.current_branch_id, target.id
+                )),
+            ),
+        }
+    } else {
+        (
+            false,
+            SandboxRetargetStatus::ManifestOnly,
+            Some(MANIFEST_ONLY_MESSAGE.to_string()),
+        )
+    };
 
     Ok(Json(branch_change_manifest(
         &state,
         &request.current_branch_id,
         &target.id,
-        SandboxRetargetStatus::ManifestOnly,
-        Some(MANIFEST_ONLY_MESSAGE.to_string()),
+        retargeted,
+        retarget_status,
+        retarget_message,
     )?))
 }
 
@@ -422,6 +467,7 @@ fn branch_change_manifest(
     state: &AppState,
     from_branch_id: &str,
     to_branch_id: &str,
+    retargeted: bool,
     retarget_status: SandboxRetargetStatus,
     retarget_message: Option<String>,
 ) -> ServerResult<SandboxRetargetResponse> {
@@ -434,7 +480,7 @@ fn branch_change_manifest(
     Ok(SandboxRetargetResponse {
         from_branch: from_branch.id,
         to_branch: to_branch.id,
-        retargeted: false,
+        retargeted,
         retarget_status,
         retarget_message,
         changes: manifest_from_file_stats(&diff.files),

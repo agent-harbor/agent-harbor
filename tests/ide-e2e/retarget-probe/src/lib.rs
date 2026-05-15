@@ -1,0 +1,662 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Structured report support for the Linux editor live-retarget probe.
+
+use memmap2::MmapOptions;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::fd::RawFd,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProbeMode {
+    Blocked,
+    Retargeted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetargetProbeReport {
+    pub mode: ProbeMode,
+    pub platform: String,
+    pub kernel_release: String,
+    pub preflight: PreflightReport,
+    pub fd_matrix: Vec<ProbeObservation>,
+    pub watcher_matrix: Vec<ProbeObservation>,
+    pub mmap_page_cache: Vec<ProbeObservation>,
+    pub mid_flight_syscalls: Vec<ProbeObservation>,
+    pub timing: TimingReport,
+    pub error_codes: Vec<ErrorCodeObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightReport {
+    pub checks: Vec<PreflightCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightCheck {
+    pub name: String,
+    pub passed: bool,
+    pub errno: Option<i32>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeObservation {
+    pub category: String,
+    pub name: String,
+    pub before: String,
+    pub during: String,
+    pub after: String,
+    pub expected_when_retargeted: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimingReport {
+    pub attempted_retargets: u32,
+    pub median_us: Option<u64>,
+    pub p99_us: Option<u64>,
+    pub measured_operations: Vec<OperationTiming>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationTiming {
+    pub operation: String,
+    pub duration_us: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorCodeObservation {
+    pub operation: String,
+    pub errno: Option<i32>,
+    pub detail: String,
+}
+
+impl RetargetProbeReport {
+    pub fn blocked_reason(&self) -> String {
+        self.preflight
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| format!("{}: {}", check.name, check.detail))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    pub fn has_observation(&self, category: &str, name: &str) -> bool {
+        [
+            self.fd_matrix.as_slice(),
+            self.watcher_matrix.as_slice(),
+            self.mmap_page_cache.as_slice(),
+            self.mid_flight_syscalls.as_slice(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|entry| entry.category == category && entry.name == name)
+    }
+}
+
+pub fn build_blocked_report(root: &Path) -> anyhow::Result<RetargetProbeReport> {
+    fs::create_dir_all(root)?;
+    let branch_a = root.join("branch-a");
+    let branch_b = root.join("branch-b");
+    fs::create_dir_all(&branch_a)?;
+    fs::create_dir_all(&branch_b)?;
+    fs::create_dir_all(branch_a.join("subdir"))?;
+    fs::create_dir_all(branch_b.join("subdir"))?;
+    fs::write(branch_a.join("changed.txt"), "branch-a\n")?;
+    fs::write(branch_b.join("changed.txt"), "branch-b\n")?;
+    fs::write(branch_a.join("old-only.txt"), "old\n")?;
+    fs::write(branch_b.join("new-only.txt"), "new\n")?;
+    fs::write(branch_a.join("large.bin"), vec![b'a'; 64 * 1024])?;
+    fs::write(branch_b.join("large.bin"), vec![b'b'; 64 * 1024])?;
+
+    let start = Instant::now();
+    let _ = fs::read(branch_a.join("changed.txt"))?;
+    let read_old_us = elapsed_us(start.elapsed());
+
+    let mut preflight = linux_preflight();
+    preflight.checks.push(real_retarget_driver_check());
+    let blocked_detail = preflight
+        .checks
+        .iter()
+        .find(|check| !check.passed)
+        .map(|check| check.detail.clone())
+        .unwrap_or_else(|| {
+            "blocked: real daemon-driven retarget was not executed by this blocked-report probe"
+                .to_string()
+        });
+
+    Ok(RetargetProbeReport {
+        mode: ProbeMode::Blocked,
+        platform: std::env::consts::OS.to_string(),
+        kernel_release: kernel_release(),
+        error_codes: error_codes(&preflight),
+        preflight,
+        fd_matrix: fd_matrix(&branch_a, &branch_b, &blocked_detail),
+        watcher_matrix: watcher_matrix(&branch_a, &blocked_detail),
+        mmap_page_cache: mmap_page_cache(&branch_a, &blocked_detail),
+        mid_flight_syscalls: mid_flight_syscalls(&branch_a, &blocked_detail),
+        timing: TimingReport {
+            attempted_retargets: 0,
+            median_us: None,
+            p99_us: None,
+            measured_operations: vec![OperationTiming {
+                operation: "baseline-read-old-branch".to_string(),
+                duration_us: read_old_us,
+            }],
+        },
+    })
+}
+
+fn fd_matrix(branch_a: &Path, branch_b: &Path, detail: &str) -> Vec<ProbeObservation> {
+    let changed = branch_a.join("changed.txt");
+    let old_only = branch_a.join("old-only.txt");
+    let new_only = branch_b.join("new-only.txt");
+    let cases = [
+        (
+            "read-only-fd-differs-between-branches",
+            probe_read_only_fd(&changed),
+            "existing FD remains bound to old inode",
+        ),
+        (
+            "read-write-fd-differs-between-branches",
+            probe_read_write_fd(&changed),
+            "writes remain on old inode",
+        ),
+        (
+            "append-fd-differs-between-branches",
+            probe_append_fd(&changed),
+            "append remains on old inode",
+        ),
+        (
+            "private-mmap-differs-between-branches",
+            probe_private_mmap(&changed),
+            "private mapping remains old bytes",
+        ),
+        (
+            "shared-mmap-differs-between-branches",
+            probe_shared_mmap(&changed),
+            "shared mapping remains old file",
+        ),
+        (
+            "directory-fd",
+            probe_open_directory(branch_a),
+            "directory FD remains old mount",
+        ),
+        (
+            "old-only-file-fd",
+            probe_read_only_fd(&old_only),
+            "old-only FD remains readable until closed",
+        ),
+        (
+            "new-only-file-open",
+            probe_new_only_fixture(&new_only),
+            "new-only path appears only through new path resolution",
+        ),
+    ];
+    cases
+        .into_iter()
+        .map(|(name, before, expected)| observation("fd-matrix", name, &before, detail, expected))
+        .collect()
+}
+
+fn watcher_matrix(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
+    [
+        (
+            "inotify-workspace-root",
+            probe_inotify_watch(branch_a, libc::IN_ALL_EVENTS),
+            "records IN_UNMOUNT/IN_IGNORED fate",
+        ),
+        (
+            "inotify-subdirectory",
+            probe_inotify_watch(&branch_a.join("subdir"), libc::IN_ALL_EVENTS),
+            "records subtree watch fate",
+        ),
+        (
+            "inotify-single-file",
+            probe_inotify_watch(&branch_a.join("changed.txt"), libc::IN_ALL_EVENTS),
+            "records watched-file fate",
+        ),
+        (
+            "fanotify-mount-mark",
+            probe_fanotify_mount_mark(branch_a),
+            "records fanotify permission/support errors",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| observation("watcher-matrix", name, &before, detail, expected))
+    .collect()
+}
+
+fn mmap_page_cache(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
+    let large = branch_a.join("large.bin");
+    [
+        (
+            "private-mmap-page-cache",
+            probe_private_mmap(&large),
+            "private mmap continues to expose old pages",
+        ),
+        (
+            "shared-mmap-page-cache",
+            probe_shared_mmap(&large),
+            "shared mmap writes target old file",
+        ),
+        (
+            "sequential-page-reader",
+            probe_sequential_read(&large),
+            "reader records page-level latency and errors",
+        ),
+        (
+            "same-file-writer",
+            probe_write_byte(&large),
+            "writer records stale-FD write destination",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| observation("mmap-page-cache", name, &before, detail, expected))
+    .collect()
+}
+
+fn mid_flight_syscalls(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
+    [
+        (
+            "open-loop",
+            probe_open_loop(&branch_a.join("changed.txt")),
+            "never observes mixed branch contents",
+        ),
+        (
+            "stat-loop",
+            probe_stat_loop(&branch_a.join("changed.txt")),
+            "never observes mixed branch metadata",
+        ),
+        (
+            "readdir-loop",
+            probe_readdir_loop(branch_a),
+            "never observes mixed directory entries",
+        ),
+        (
+            "1000-retarget-stress",
+            "blocked before stress loop because no privileged retarget driver is available"
+                .to_string(),
+            "records atomicity under repeated swaps",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| {
+        observation("mid-flight-syscalls", name, &before, detail, expected)
+    })
+    .collect()
+}
+
+fn observation(
+    category: &str,
+    name: &str,
+    before: &str,
+    detail: &str,
+    expected: &str,
+) -> ProbeObservation {
+    ProbeObservation {
+        category: category.to_string(),
+        name: name.to_string(),
+        before: before.to_string(),
+        during: format!("blocked: {detail}"),
+        after: "not observed without privileged daemon-driven retarget".to_string(),
+        expected_when_retargeted: expected.to_string(),
+    }
+}
+
+fn probe_read_only_fd(path: &Path) -> String {
+    match File::open(path).and_then(|mut file| {
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(content)
+    }) {
+        Ok(content) => format!("opened read-only fd; read {:?}", content),
+        Err(err) => format!("open/read failed: {err}"),
+    }
+}
+
+fn probe_read_write_fd(path: &Path) -> String {
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => format!(
+            "opened read-write fd; len={} bytes",
+            file.metadata().map(|meta| meta.len()).unwrap_or(0)
+        ),
+        Err(err) => format!("open read-write failed: {err}"),
+    }
+}
+
+fn probe_append_fd(path: &Path) -> String {
+    match OpenOptions::new().append(true).open(path) {
+        Ok(file) => format!(
+            "opened append fd; len={} bytes",
+            file.metadata().map(|meta| meta.len()).unwrap_or(0)
+        ),
+        Err(err) => format!("open append failed: {err}"),
+    }
+}
+
+fn probe_open_directory(path: &Path) -> String {
+    match File::open(path) {
+        Ok(file) => format!(
+            "opened directory fd; readonly={}",
+            file.metadata().map(|meta| meta.permissions().readonly()).unwrap_or(false)
+        ),
+        Err(err) => format!("open directory failed: {err}"),
+    }
+}
+
+fn probe_new_only_fixture(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(meta) => format!("prepared new-branch-only fixture; len={} bytes", meta.len()),
+        Err(err) => format!("new-branch-only fixture unavailable: {err}"),
+    }
+}
+
+fn probe_private_mmap(path: &Path) -> String {
+    match File::open(path).and_then(|file| {
+        // SAFETY: the file stays open while the map is created, and the probe
+        // only reads the first byte within the mapped file length.
+        let map = unsafe { MmapOptions::new().map_copy_read_only(&file)? };
+        Ok(map.first().copied())
+    }) {
+        Ok(Some(byte)) => format!("opened private mmap; first_byte={byte}"),
+        Ok(None) => "opened private mmap; file was empty".to_string(),
+        Err(err) => format!("private mmap failed: {err}"),
+    }
+}
+
+fn probe_shared_mmap(path: &Path) -> String {
+    match OpenOptions::new().read(true).write(true).open(path).and_then(|file| {
+        // SAFETY: the file is opened read-write and remains alive while the
+        // mutable mapping is created; the probe touches only byte zero.
+        let mut map = unsafe { MmapOptions::new().map_mut(&file)? };
+        if let Some(byte) = map.first_mut() {
+            *byte = byte.saturating_add(0);
+            Ok(Some(*byte))
+        } else {
+            Ok(None)
+        }
+    }) {
+        Ok(Some(byte)) => format!("opened shared mmap; first_byte={byte}"),
+        Ok(None) => "opened shared mmap; file was empty".to_string(),
+        Err(err) => format!("shared mmap failed: {err}"),
+    }
+}
+
+fn probe_sequential_read(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => format!("sequentially read {} bytes", bytes.len()),
+        Err(err) => format!("sequential read failed: {err}"),
+    }
+}
+
+fn probe_write_byte(path: &Path) -> String {
+    match OpenOptions::new().append(true).open(path).and_then(|mut file| {
+        file.write_all(&[])?;
+        file.metadata()
+    }) {
+        Ok(meta) => format!("opened writer fd; len={} bytes", meta.len()),
+        Err(err) => format!("writer fd failed: {err}"),
+    }
+}
+
+fn probe_open_loop(path: &Path) -> String {
+    for _ in 0..16 {
+        if let Err(err) = File::open(path) {
+            return format!("open loop failed: {err}");
+        }
+    }
+    "completed 16 baseline open() calls before blocked retarget".to_string()
+}
+
+fn probe_stat_loop(path: &Path) -> String {
+    for _ in 0..16 {
+        if let Err(err) = fs::metadata(path) {
+            return format!("stat loop failed: {err}");
+        }
+    }
+    "completed 16 baseline stat() calls before blocked retarget".to_string()
+}
+
+fn probe_readdir_loop(path: &Path) -> String {
+    for _ in 0..16 {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(err) => return format!("readdir loop failed: {err}"),
+        };
+        if let Err(err) = entries.collect::<Result<Vec<_>, _>>() {
+            return format!("readdir loop failed: {err}");
+        }
+    }
+    "completed 16 baseline readdir() calls before blocked retarget".to_string()
+}
+
+fn probe_inotify_watch(path: &Path, mask: u32) -> String {
+    let Some(path) = path_to_cstring(path) else {
+        return format!("inotify path contains NUL: {}", path.display());
+    };
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 {
+        return format!("inotify_init1 failed: {}", std::io::Error::last_os_error());
+    }
+    let result = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) };
+    let detail = if result >= 0 {
+        format!("created inotify watch wd={result}")
+    } else {
+        format!(
+            "inotify_add_watch failed: {}",
+            std::io::Error::last_os_error()
+        )
+    };
+    close_fd(fd);
+    detail
+}
+
+fn probe_fanotify_mount_mark(path: &Path) -> String {
+    let Some(path) = path_to_cstring(path) else {
+        return format!("fanotify path contains NUL: {}", path.display());
+    };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_fanotify_init,
+            libc::FAN_CLOEXEC | libc::FAN_NONBLOCK,
+            libc::O_RDONLY | libc::O_LARGEFILE,
+        )
+    } as RawFd;
+    if fd < 0 {
+        return format!("fanotify_init failed: {}", std::io::Error::last_os_error());
+    }
+    let mark = unsafe {
+        libc::syscall(
+            libc::SYS_fanotify_mark,
+            fd,
+            libc::FAN_MARK_ADD | libc::FAN_MARK_MOUNT,
+            libc::FAN_ACCESS,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+        )
+    };
+    let detail = if mark == 0 {
+        "created fanotify mount mark".to_string()
+    } else {
+        format!("fanotify_mark failed: {}", std::io::Error::last_os_error())
+    };
+    close_fd(fd);
+    detail
+}
+
+fn path_to_cstring(path: &Path) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+fn close_fd(fd: RawFd) {
+    if fd >= 0 {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+fn linux_preflight() -> PreflightReport {
+    let mut checks = Vec::new();
+    checks.push(PreflightCheck {
+        name: "platform-linux".to_string(),
+        passed: std::env::consts::OS == "linux",
+        errno: None,
+        detail: format!("running on {}", std::env::consts::OS),
+    });
+
+    let cap_eff = effective_capabilities();
+    checks.push(PreflightCheck {
+        name: "cap-sys-admin-effective".to_string(),
+        passed: cap_eff.is_some_and(|caps| (caps & (1_u64 << 21)) != 0),
+        errno: None,
+        detail: cap_eff
+            .map(|caps| format!("CapEff=0x{caps:016x}"))
+            .unwrap_or_else(|| "could not read CapEff from /proc/self/status".to_string()),
+    });
+
+    checks.push(syscall_check("pidfd-open-self", || unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0);
+        if fd >= 0 {
+            libc::close(fd as i32);
+            Ok("pidfd_open(self) succeeded".to_string())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }));
+
+    checks.push(path_open_check("open-user-namespace", "/proc/self/ns/user"));
+    checks.push(path_open_check("open-mount-namespace", "/proc/self/ns/mnt"));
+    checks.push(fork_unshare_check());
+
+    PreflightReport { checks }
+}
+
+fn real_retarget_driver_check() -> PreflightCheck {
+    let requested = std::env::var_os("AH_RUN_REAL_LINUX_RETARGET_PROBE").is_some();
+    PreflightCheck {
+        name: "real-daemon-retarget-driver".to_string(),
+        passed: false,
+        errno: None,
+        detail: if requested {
+            "blocked: AH_RUN_REAL_LINUX_RETARGET_PROBE was set, but this probe build has no daemon-driven retarget driver wired in; refusing to claim live-retarget observations".to_string()
+        } else {
+            "blocked: real daemon-driven retarget was not requested; set AH_RUN_REAL_LINUX_RETARGET_PROBE only on a privileged runner with a wired daemon driver".to_string()
+        },
+    }
+}
+
+fn syscall_check<F>(name: &str, f: F) -> PreflightCheck
+where
+    F: FnOnce() -> Result<String, std::io::Error>,
+{
+    match f() {
+        Ok(detail) => PreflightCheck {
+            name: name.to_string(),
+            passed: true,
+            errno: None,
+            detail,
+        },
+        Err(err) => PreflightCheck {
+            name: name.to_string(),
+            passed: false,
+            errno: err.raw_os_error(),
+            detail: err.to_string(),
+        },
+    }
+}
+
+fn path_open_check(name: &str, path: &str) -> PreflightCheck {
+    match fs::File::open(path) {
+        Ok(_) => PreflightCheck {
+            name: name.to_string(),
+            passed: true,
+            errno: None,
+            detail: format!("{path} opened"),
+        },
+        Err(err) => PreflightCheck {
+            name: name.to_string(),
+            passed: false,
+            errno: err.raw_os_error(),
+            detail: format!("{path}: {err}"),
+        },
+    }
+}
+
+fn fork_unshare_check() -> PreflightCheck {
+    syscall_check("unshare-mount-namespace", || {
+        let child = unsafe { libc::fork() };
+        if child < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if child == 0 {
+            let code = if unsafe { libc::unshare(libc::CLONE_NEWNS) } == 0 {
+                0
+            } else {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+            };
+            unsafe { libc::_exit(code.min(255)) };
+        }
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+        if waited != child {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+            Ok("child unshare(CLONE_NEWNS) succeeded".to_string())
+        } else {
+            let code = if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                libc::EIO
+            };
+            Err(std::io::Error::from_raw_os_error(code))
+        }
+    })
+}
+
+fn effective_capabilities() -> Option<u64> {
+    fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+}
+
+fn error_codes(preflight: &PreflightReport) -> Vec<ErrorCodeObservation> {
+    preflight
+        .checks
+        .iter()
+        .filter_map(|check| {
+            (!check.passed).then_some(ErrorCodeObservation {
+                operation: check.name.clone(),
+                errno: check.errno,
+                detail: check.detail.clone(),
+            })
+        })
+        .collect()
+}
+
+fn kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|value| value.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+fn elapsed_us(duration: Duration) -> u64 {
+    duration.as_micros().try_into().unwrap_or(u64::MAX)
+}
+
+pub fn default_report_path() -> PathBuf {
+    std::env::temp_dir().join(format!("ah-retarget-probe-{}.json", uuid::Uuid::new_v4()))
+}

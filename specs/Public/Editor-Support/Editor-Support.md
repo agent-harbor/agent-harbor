@@ -70,9 +70,15 @@ Every editor extension implements, at minimum, the following surface — derived
 }
 ```
 
-M3 implements manifest computation. OS-level live retarget remains a future,
-probe-gated action, so current servers truthfully return `retargeted: false`
-with `retarget_status: "manifest-only"` for `sandbox-retarget`. The separate
+M3 implements manifest computation. OS-level live retarget remains a
+probe-gated action by default, so current servers truthfully return
+`retargeted: false` with `retarget_status: "manifest-only"` for
+`sandbox-retarget`. M34 adds the Linux prototype behind
+`AH_ENABLE_LINUX_SANDBOX_RETARGET=1`; if privilege, namespace, kernel, or path
+preconditions are missing, the response remains `retargeted: false` with
+`retarget_status: "blocked"` and an exact `retarget_message`. The Linux
+characterization report is [AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md).
+The separate
 `POST /api/v1/sessions/<task-id>/sandbox-diff?from=<branch-a>&to=<branch-b>`
 endpoint exposes the same manifest without attempting any retarget and returns
 `retarget_status: "not-requested"`.

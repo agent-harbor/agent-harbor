@@ -3859,7 +3859,7 @@ export interface SandboxRetargetRequest {
   current_branch_id: string;
 }
 
-export type SandboxRetargetStatus = 'not-requested' | 'manifest-only' | 'retargeted';
+export type SandboxRetargetStatus = 'not-requested' | 'manifest-only' | 'blocked' | 'retargeted';
 
 export interface SandboxRetargetResponse {
   from_branch: string;

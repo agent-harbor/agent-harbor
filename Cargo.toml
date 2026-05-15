@@ -178,6 +178,7 @@ members = [
   "tests/ide-e2e/emacs",
   "tests/ide-e2e/harness",
   "tests/ide-e2e/harness-macros",
+  "tests/ide-e2e/retarget-probe",
   "tests/ide-e2e/vim",
   "tests/network-enforcement",
   "tests/overlay-enforcement",

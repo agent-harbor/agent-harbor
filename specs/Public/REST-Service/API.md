@@ -3698,8 +3698,11 @@ notably:
   editor-refresh branch change manifest from the caller's current branch to
   the task/session's current AgentFS branch. Current M3 implementations return
   `retargeted: false` with `retarget_status: "manifest-only"` because
-  OS-level live retarget remains future/probe-gated; they do not pretend a
-  mount or process retarget occurred.
+  OS-level live retarget remains probe-gated by default; they do not pretend a
+  mount or process retarget occurred. Linux M34 builds may attempt the live
+  retarget only when `AH_ENABLE_LINUX_SANDBOX_RETARGET=1`; missing
+  `CAP_SYS_ADMIN`, namespace, kernel, or path preconditions return
+  `retarget_status: "blocked"` with the reason in `retarget_message`.
 - `POST /api/v1/sessions/{taskId}/sandbox-diff?from=<branchId>&to=<branchId>` —
   read-only branch-diff manifest for cross-task preview without a retarget
   attempt.
@@ -3749,7 +3752,8 @@ Sandbox-retarget and sandbox-diff response shape:
 `sandbox-diff` uses the same response shape and always reports
 `retargeted: false` with `retarget_status: "not-requested"`. Manifest entry
 `kind` values are exactly `added`, `modified`, `deleted`, and
-`tree-replaced`.
+`tree-replaced`. Retarget status values are `not-requested`, `manifest-only`,
+`blocked`, and `retargeted`.
 
 SSE event taxonomy for sessions:
 

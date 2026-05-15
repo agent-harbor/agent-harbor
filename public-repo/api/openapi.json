@@ -369,6 +369,15 @@
           "manifestHash": {
             "type": "string"
           },
+          "snapshotIndexBlobReads": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "snapshotIndexEntries": {
+            "type": "integer",
+            "minimum": 0
+          },
           "sourceBaseUrl": {
             "type": "string"
           },
@@ -4172,6 +4181,7 @@
         "enum": [
           "not-requested",
           "manifest-only",
+          "blocked",
           "retargeted"
         ]
       },

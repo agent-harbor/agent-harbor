@@ -5269,6 +5269,7 @@ pub struct SandboxRetargetRequest {
 pub enum SandboxRetargetStatus {
     NotRequested,
     ManifestOnly,
+    Blocked,
     Retargeted,
 }
 

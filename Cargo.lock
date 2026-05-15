@@ -7059,6 +7059,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ide-e2e-retarget-probe"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "memmap2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "ide-e2e-vim"
 version = "0.1.0"
 dependencies = [
