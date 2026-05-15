@@ -718,7 +718,7 @@
 
 ** M12: Emacs workspace re-rooting + change-manifest consumer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3 M10
    :END:
 
@@ -732,22 +732,38 @@
     - =branch-switch-with-change-manifest.yaml= passes in Emacs.
 
 *** Deliverables
-    - [ ] =agent-harbor-workspace.el= — the re-rooting state machine.
-    - [ ] Modified-buffer prompt dialog (=prompt=/=stash=/=keep=/=kill= policies).
-    - [ ] Per-buffer revert / kill driven by manifest entries
+    - [X] =agent-harbor-workspace.el= — the re-rooting state machine.
+    - [X] Modified-buffer prompt dialog (=prompt=/=stash=/=keep=/=kill= policies).
+    - [X] Per-buffer revert / kill driven by manifest entries
       (=added=/=modified=/=deleted=/=tree-replaced=).
-    - [ ] =file-notify-rm-watch= cycling.
-    - [ ] =agent-harbor-after-reroot-hook= with =(new-task-id manifest)= signature.
+    - [X] =file-notify-rm-watch= cycling.
+    - [X] =agent-harbor-after-reroot-hook= with =(new-task-id manifest)= signature.
 
 *** Verification
     - test_name: scenario_emacs_branch_switch_clean_buffers
       file: tests/ide-e2e/emacs/tests/scenario_branch_switch.rs
-      description: Two parallel tasks with overlapping edits; switching focus applies the daemon manifest, buffer contents and default-directory move to the new branch hash, unmodified buffers survive, and no old-branch bytes remain visible
-      status: pending
+      description: Two parallel tasks with overlapping edits; switching focus applies the daemon manifest, buffer contents and default-directory move to the new branch hash, unmodified buffers survive, deleted clean buffers are killed, and no old-branch bytes remain visible
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_branch_switch= — passed; clean buffers consumed the daemon =sandbox-diff= manifest, retargeted visited files/default-directory to the selected branch workspace, preserved an unaffected shared buffer, killed a deleted clean buffer, and removed old branch bytes from the modified buffer.
     - test_name: scenario_emacs_branch_switch_modified_prompt
       file: tests/ide-e2e/emacs/tests/scenario_branch_switch.rs
       description: With agent-harbor-on-switch-modified=prompt, switching focus while dirty opens the dialog; save-and-switch writes a daemon stash entry, retargets, and switching back restores the exact dirty content hash
-      status: pending
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_branch_switch= — passed; prompt policy opened the modified-buffer dialog, stash-and-switch wrote through =POST /api/v1/sessions/<task-id>/stash=, and switching back restored the exact dirty SHA-256 from daemon stash.
+    - test_name: emacs_workspace_ert
+      file: ide-plugins/emacs/tests/agent-harbor-workspace-test.el
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs -L ide-plugins/emacs/tests -l ide-plugins/emacs/tests/agent-harbor-models-test.el -l ide-plugins/emacs/tests/agent-harbor-timeline-test.el -l ide-plugins/emacs/tests/agent-harbor-task-entry-reply-test.el -l ide-plugins/emacs/tests/agent-harbor-workspace-test.el -f ert-run-tests-batch-and-exit= — passed; 12 tests, 12 results as expected, including deleted clean-buffer and tree-replaced descendant regressions.
+    - test_name: emacs_byte_compile
+      file: ide-plugins/emacs/*.el
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs --eval '(progn (require '\''bytecomp) (setq byte-compile-error-on-warn t) (dolist (file (directory-files "ide-plugins/emacs" t "[.]el$")) (byte-compile-file file)))'= — passed with warnings as errors; generated =.elc= artifacts removed.
+    - test_name: emacs_m10_m11_regressions
+      status: passed 2026-05-15
+      result: =scenario_single_task=, =smoke=, =scenario_feedback_immediate=, and =scenario_feedback_delayed= passed with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test <name>=.
+    - test_name: rust_lint
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just lint-rust= — passed; cargo reported only the existing future-incompatibility warning for =sqlx-postgres v0.8.0=.
 
 ** M13: Neovim plugin scaffold — REST, SSE, daemon discovery, statusline
    :PROPERTIES:

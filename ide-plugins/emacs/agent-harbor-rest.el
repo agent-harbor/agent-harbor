@@ -10,6 +10,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'json)
 (require 'subr-x)
 (require 'url)
@@ -69,6 +70,16 @@
 (defun agent-harbor-rest--encode-json (value)
   "Encode VALUE as a UTF-8 JSON string."
   (encode-coding-string (json-serialize value) 'utf-8))
+
+(defun agent-harbor-rest--query-string (pairs)
+  "Return URL query string for PAIRS."
+  (mapconcat
+   (lambda (pair)
+     (format "%s=%s"
+             (url-hexify-string (car pair))
+             (url-hexify-string (cdr pair))))
+   pairs
+   "&"))
 
 (defun agent-harbor-rest--curl-json (method url &optional body)
   "Fetch URL as JSON through curl using METHOD and optional JSON BODY."
@@ -156,6 +167,37 @@
   "Fetch URL as JSON, retrying with RETRY-DELAYS at the boundary."
   (agent-harbor-rest-json-request "GET" url nil retry-delays))
 
+(defun agent-harbor-rest--response-body-string ()
+  "Return the current url.el response body as a unibyte string."
+  (goto-char (point-min))
+  (unless (re-search-forward "\r?\n\r?\n" nil t)
+    (signal 'agent-harbor-rest-error '("HTTP response did not contain headers")))
+  (encode-coding-string (buffer-substring-no-properties (point) (point-max)) 'binary))
+
+(defun agent-harbor-rest--url-bytes (method url &optional body content-type)
+  "Fetch URL as raw bytes through url.el using METHOD, BODY, and CONTENT-TYPE."
+  (let ((url-request-method method)
+        (url-request-extra-headers
+         (append '(("Accept" . "application/octet-stream"))
+                 (when content-type `(("Content-Type" . ,content-type)))))
+        (url-request-data (and body (encode-coding-string body 'binary)))
+        (url-proxy-services nil))
+    (let ((buffer (url-retrieve-synchronously url t nil agent-harbor-rest-timeout)))
+      (unless buffer
+        (signal 'agent-harbor-rest-error (list (format "request timed out for %s" url))))
+      (unwind-protect
+          (with-current-buffer buffer
+            (let ((status (bound-and-true-p url-http-response-status)))
+              (unless (and (integerp status) (<= 200 status 299))
+                (signal 'agent-harbor-rest-error
+                        (list (format "request failed for %s with HTTP %s" url status)))))
+            (agent-harbor-rest--response-body-string))
+        (kill-buffer buffer)))))
+
+(defun agent-harbor-rest-bytes-request (method url &optional body content-type)
+  "Request URL as raw bytes with METHOD, optional BODY, and CONTENT-TYPE."
+  (agent-harbor-rest--url-bytes method url body content-type))
+
 (defun agent-harbor-rest--base-url (base-url)
   "Resolve BASE-URL or the discovered daemon endpoint."
   (or base-url
@@ -196,6 +238,22 @@
          (json (agent-harbor-rest-get-json url)))
     (or (alist-get 'items json) (alist-get "items" json nil nil #'equal))))
 
+(defun agent-harbor-rest-list-branches-raw (&optional session-id base-url)
+  "Return raw daemon AgentFS branches for optional SESSION-ID from BASE-URL."
+  (let* ((url (concat (agent-harbor-rest-api-base-url
+                       (agent-harbor-rest--base-url base-url))
+                      "/branches"))
+         (json (agent-harbor-rest-get-json url))
+         (branches (or (alist-get 'branches json) (alist-get "branches" json nil nil #'equal))))
+    (if session-id
+        (cl-remove-if-not
+         (lambda (branch)
+           (equal (or (agent-harbor-models--alist-get "sessionId" branch)
+                      (agent-harbor-models--alist-get "session_id" branch))
+                  session-id))
+         branches)
+      branches)))
+
 (defun agent-harbor-rest-session-history (session-id &optional base-url)
   "Return raw event history response for SESSION-ID from BASE-URL."
   (let ((url (concat (agent-harbor-rest-api-base-url
@@ -210,6 +268,51 @@
                       (agent-harbor-rest--base-url base-url))
                      "/tasks/" (url-hexify-string task-id) "/diff")))
     (agent-harbor-rest-get-json url)))
+
+(defun agent-harbor-rest-sandbox-diff (task-id from-branch-id to-branch-id &optional base-url)
+  "Return daemon change manifest for TASK-ID from FROM-BRANCH-ID to TO-BRANCH-ID."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/sessions/" (url-hexify-string task-id) "/sandbox-diff?"
+                     (agent-harbor-rest--query-string
+                      `(("from" . ,from-branch-id)
+                        ("to" . ,to-branch-id))))))
+    (agent-harbor-rest-json-request "POST" url '())))
+
+(defun agent-harbor-rest-sandbox-retarget (task-id current-branch-id &optional base-url)
+  "Return daemon retarget manifest for TASK-ID from CURRENT-BRANCH-ID."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/sessions/" (url-hexify-string task-id) "/sandbox-retarget")))
+    (agent-harbor-rest-json-request
+     "POST"
+     url
+     `((editor_pid . ,(emacs-pid))
+       (current_branch_id . ,current-branch-id)))))
+
+(defun agent-harbor-rest-stash-buffer (task-id path bytes &optional base-url)
+  "Store dirty buffer BYTES for TASK-ID and PATH in the daemon stash."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/sessions/" (url-hexify-string task-id) "/stash?"
+                     (agent-harbor-rest--query-string
+                      `(("editor_pid" . ,(number-to-string (emacs-pid)))
+                        ("path" . ,path))))))
+    (agent-harbor-rest--decode-json-string
+     (decode-coding-string
+      (agent-harbor-rest-bytes-request
+       "POST" url (encode-coding-string bytes 'binary) "application/octet-stream")
+      'utf-8))))
+
+(defun agent-harbor-rest-get-stash-buffer (task-id path &optional base-url)
+  "Return dirty buffer bytes for TASK-ID and PATH from the daemon stash."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/sessions/" (url-hexify-string task-id) "/stash?"
+                     (agent-harbor-rest--query-string
+                      `(("editor_pid" . ,(number-to-string (emacs-pid)))
+                        ("path" . ,path))))))
+    (agent-harbor-rest-bytes-request "GET" url)))
 
 (defun agent-harbor-rest-create-task (payload &optional base-url)
   "Create a task with daemon JSON PAYLOAD from BASE-URL."

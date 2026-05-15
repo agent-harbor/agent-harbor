@@ -20,6 +20,7 @@
 (require 'agent-harbor-sse)
 (require 'agent-harbor-task-entry)
 (require 'agent-harbor-timeline)
+(require 'agent-harbor-workspace)
 
 (declare-function agent-harbor--install-header-line "agent-harbor")
 (declare-function agent-harbor-header-line "agent-harbor")
@@ -41,6 +42,7 @@
 
 (defvar agent-harbor-sidebar--tasks nil)
 (defvar agent-harbor-sidebar--task-sessions (make-hash-table :test #'equal))
+(defvar agent-harbor-sidebar--task-branches (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--full-sessions (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--session-events (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--session-history-counts (make-hash-table :test #'equal))
@@ -154,6 +156,12 @@
   "Return session summaries for TASK-ID."
   (or (gethash task-id agent-harbor-sidebar--task-sessions) nil))
 
+(defun agent-harbor-sidebar--session-ids-for-task (task-id)
+  "Return session ids for TASK-ID."
+  (delq nil
+        (mapcar #'agent-harbor-sidebar--session-id
+                (agent-harbor-sidebar--task-sessions-for task-id))))
+
 (defun agent-harbor-sidebar--task-title (task)
   "Return display title for TASK."
   (let* ((task-id (agent-harbor-sidebar--task-id task))
@@ -208,6 +216,18 @@
       (when-let* ((session-id (agent-harbor-sidebar--selected-session-id))
                   (session (gethash session-id agent-harbor-sidebar--full-sessions)))
         (agent-harbor-sidebar--branch-id session))))
+
+(defun agent-harbor-sidebar--branch-id-for-task (task-id)
+  "Return best branch id for TASK-ID from daemon session metadata."
+  (or (cl-loop for session in (agent-harbor-sidebar--task-sessions-for task-id)
+               for branch = (agent-harbor-sidebar--branch-id session)
+               when branch return branch)
+      (when-let ((branches (gethash task-id agent-harbor-sidebar--task-branches)))
+        (agent-harbor-sidebar--get "id" (car (last branches))))
+      (cl-loop for session-id in (agent-harbor-sidebar--session-ids-for-task task-id)
+               for session = (gethash session-id agent-harbor-sidebar--full-sessions)
+               for branch = (and session (agent-harbor-sidebar--branch-id session))
+               when branch return branch)))
 
 (defun agent-harbor-sidebar--feedback-created-at (feedback)
   "Return FEEDBACK created timestamp string."
@@ -336,6 +356,7 @@
         (when (eq agent-harbor-daemon-state 'connected)
           (setq agent-harbor-sidebar--tasks (agent-harbor-rest-list-tasks-raw))
           (clrhash agent-harbor-sidebar--full-sessions)
+          (clrhash agent-harbor-sidebar--task-branches)
           (dolist (session (agent-harbor-rest-list-sessions-raw))
             (when-let ((session-id (agent-harbor-sidebar--session-id session)))
               (puthash session-id session agent-harbor-sidebar--full-sessions)))
@@ -350,6 +371,14 @@
               (let* ((task-id (agent-harbor-sidebar--task-id task))
                      (sessions (agent-harbor-rest-task-sessions task-id)))
                 (puthash task-id sessions agent-harbor-sidebar--task-sessions)
+                (puthash task-id
+                         (cl-loop for session in sessions
+                                  for session-id = (agent-harbor-sidebar--session-id session)
+                                  when session-id
+                                  append (condition-case nil
+                                             (agent-harbor-rest-list-branches-raw session-id)
+                                           (error nil)))
+                         agent-harbor-sidebar--task-branches)
                 (agent-harbor-sidebar--refresh-diff-files task-id)
                 (agent-harbor-sidebar--refresh-feedback task-id)
                 (dolist (session sessions)
@@ -560,6 +589,15 @@
          (task-id (cdr (assoc choice candidates))))
     (unless task-id
       (setq task-id choice))
+    (when (and task-id (not (equal task-id agent-harbor-sidebar--selected-task-id)))
+      (let ((session-ids (agent-harbor-sidebar--session-ids-for-task task-id))
+            (branch-id (agent-harbor-sidebar--branch-id-for-task task-id)))
+        (when session-ids
+          (condition-case err
+              (agent-harbor-workspace-reroot task-id session-ids branch-id)
+            (user-error
+             (unless (string-match-p "No AgentFS branch found" (error-message-string err))
+               (signal (car err) (cdr err))))))))
     (setq agent-harbor-sidebar--selected-task-id task-id
           agent-harbor-sidebar--accordion-collapsed-p nil)
     (agent-harbor-sidebar-render)

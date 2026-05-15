@@ -20,6 +20,7 @@
 (require 'agent-harbor-sidebar)
 (require 'agent-harbor-sse)
 (require 'agent-harbor-task-entry)
+(require 'agent-harbor-workspace)
 
 (defgroup agent-harbor nil
   "Agent Harbor editor integration."
