@@ -25,6 +25,7 @@ ah-acp-bridge = { workspace = true }
 
 # AgentFS (FSKit extension enablement)
 agentfs = { workspace = true }
+agentfs-cas = { workspace = true }
 agentfs-core = { workspace = true }
 
 # Core functionality
@@ -127,7 +128,9 @@ tower-http = { version = "0.6", features = [
   "cors",
   "fs",
   "trace",
+  "compression-br",
   "compression-gzip",
+  "compression-zstd",
   "request-id",
   "util",
 ] }

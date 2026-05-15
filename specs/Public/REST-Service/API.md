@@ -1540,6 +1540,13 @@ Implemented M8 AgentFS branch endpoints:
 - `GET /api/v1/branches/{id}/diff` — convenience that computes the diff between the branch's base snapshot and its head. Equivalent to `/snapshots/{base}/diff?against={head}`.
 - `GET /api/v1/branches/{id}/files/{path}` — read file content from the selected branch head snapshot, with path traversal protection and byte `Range` support.
 
+Implemented Editor-Support M29 AgentFS sync endpoints:
+
+- `GET /api/v1/agentfs/blobs/{algo}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algo=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors.
+- `GET /api/v1/agentfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
+- `GET /api/v1/agentfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
+- `GET /api/v1/agentfs/branches/{id}/status` — return local materialization and fetch-progress shape for the branch head. Local branches currently report complete materialization/fetch; imported branches can fill the same counters later.
+
 Implemented M9 session convenience endpoint:
 
 - `GET /api/v1/sessions/{id}/diff` — convenience that computes the diff between the session's starting snapshot and its ending snapshot (or the current head for sessions still running). Equivalent to `/snapshots/{start}/diff?against={end}` with the session's snapshot ids substituted.
@@ -3542,6 +3549,10 @@ claims that an endpoint exists.
 | implemented | DELETE /api/v1/branches/{id}                            | ah branch delete <BRANCH_ID>                                                | -                                                                                |
 | implemented | GET /api/v1/branches/{id}/diff                          | ah branch diff <BRANCH_ID>                                                  | -                                                                                |
 | implemented | GET /api/v1/branches/{id}/files/{path}                  | ah branch file <BRANCH_ID> <PATH>                                           | -                                                                                |
+| implemented | GET /api/v1/agentfs/blobs/{algo}/{hash}                 | -                                                                           | CAS blob fetch; `algo=b3` supported                                              |
+| implemented | GET /api/v1/agentfs/branches/{id}/manifest              | -                                                                           | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
+| implemented | GET /api/v1/agentfs/snapshots/{id}/manifest             | -                                                                           | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
+| implemented | GET /api/v1/agentfs/branches/{id}/status                | -                                                                           | Local materialization/fetch progress shape                                       |
 | implemented | GET /api/v1/tasks/{id}/feedback                         | ah feedback list --task <TASK_ID>                                           | -                                                                                |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                   | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond          | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                |

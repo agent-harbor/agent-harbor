@@ -1380,7 +1380,7 @@
 
 ** M29: REST: =/agentfs/blobs= + =/agentfs/branches/<bid>/manifest=
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M28
    :END:
 
@@ -1394,28 +1394,28 @@
       paginated manifest.
 
 *** Deliverables
-    - [ ] =GET /agentfs/blobs/<algo>/<hash>= endpoint + integration test.
-    - [ ] =GET /agentfs/branches/<bid>/manifest= returning the canonical
+    - [X] =GET /agentfs/blobs/<algo>/<hash>= endpoint + integration test.
+    - [X] =GET /agentfs/branches/<bid>/manifest= returning the canonical
       manifest JSON; ETag = manifest hash.
-    - [ ] =GET /agentfs/snapshots/<sid>/manifest=.
-    - [ ] =GET /agentfs/branches/<bid>/status= reporting fetch progress for
+    - [X] =GET /agentfs/snapshots/<sid>/manifest=.
+    - [X] =GET /agentfs/branches/<bid>/status= reporting fetch progress for
       imports.
-    - [ ] Manifest pagination by path prefix (=?prefix=src/=) for large
+    - [X] Manifest pagination by path prefix (=?prefix=src/=) for large
       workspaces.
 
 *** Verification
     - test_name: e2e_rest_blob_fetch_verifies_hash
-      file: tests/ide-e2e/agentfs_rest.rs
+      file: crates/ah-rest-server/tests/complete_editor_support_m29_agentfs_rest.rs
       description: GET /agentfs/blobs/b3/<hash> returns bytes; client recomputes the hash and confirms equality
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-rest-server e2e_rest_blob_fetch_verifies_hash e2e_rest_manifest_round_trip e2e_rest_manifest_pagination=
     - test_name: e2e_rest_manifest_round_trip
-      file: tests/ide-e2e/agentfs_rest.rs
+      file: crates/ah-rest-server/tests/complete_editor_support_m29_agentfs_rest.rs
       description: Fetch a branch's manifest; rebuild the branch tree from manifest + blobs; compare to source — byte-identical
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-rest-server e2e_rest_blob_fetch_verifies_hash e2e_rest_manifest_round_trip e2e_rest_manifest_pagination=
     - test_name: e2e_rest_manifest_pagination
-      file: tests/ide-e2e/agentfs_rest.rs
+      file: crates/ah-rest-server/tests/complete_editor_support_m29_agentfs_rest.rs
       description: Manifest with ?prefix=src/ returns only matching entries; full pagination reassembles to the unpaginated manifest
-      status: pending
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-rest-server e2e_rest_blob_fetch_verifies_hash e2e_rest_manifest_round_trip e2e_rest_manifest_pagination=
 
 ** M30: Daemon import flow + lazy blob fetch + verification
    :PROPERTIES:

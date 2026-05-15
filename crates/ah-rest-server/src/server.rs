@@ -307,6 +307,23 @@ impl Server {
             )
             .route("/branches/:id", get(handlers::branches::get_branch))
             .route("/branches/:id", delete(handlers::branches::delete_branch))
+            // AgentFS cross-machine sync: manifests and CAS blobs
+            .route(
+                "/agentfs/blobs/:algorithm/:hash",
+                get(handlers::agentfs::read_blob),
+            )
+            .route(
+                "/agentfs/branches/:id/manifest",
+                get(handlers::agentfs::branch_manifest),
+            )
+            .route(
+                "/agentfs/snapshots/:id/manifest",
+                get(handlers::agentfs::snapshot_manifest),
+            )
+            .route(
+                "/agentfs/branches/:id/status",
+                get(handlers::agentfs::branch_status),
+            )
             // Editor window focus broker
             .route(
                 "/editor/windows",

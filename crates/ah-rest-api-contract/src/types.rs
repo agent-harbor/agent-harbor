@@ -4927,6 +4927,123 @@ pub struct AgentFsBranchDiffResponse {
     pub files: Vec<SnapshotDiffFileStat>,
 }
 
+/// Query parameters for AgentFS manifest endpoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsManifestQuery {
+    /// Optional relative POSIX path prefix, e.g. `src/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Maximum number of entries to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Opaque pagination cursor returned by the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// Filesystem object kind returned by AgentFS sync manifests.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentFsManifestEntryKind {
+    File,
+    Directory,
+    Symlink,
+}
+
+/// One inode entry in an AgentFS sync manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsManifestEntry {
+    /// Relative POSIX path from the snapshot root.
+    pub path: String,
+    /// File, directory, or symlink.
+    pub kind: AgentFsManifestEntryKind,
+    /// BLAKE3 content hash for files/symlinks; directory-data hash for directories.
+    pub hash: String,
+    /// Payload size in bytes. Directories report zero.
+    pub size: u64,
+    /// POSIX mode bits when known.
+    pub mode: u32,
+    /// POSIX uid when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// POSIX gid when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    /// Modification time as Unix nanoseconds when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_nanos: Option<i128>,
+}
+
+/// Response for AgentFS branch/snapshot manifest endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsManifestResponse {
+    /// Manifest schema version.
+    pub version: u32,
+    /// Source kind: `branch` or `snapshot`.
+    pub source_kind: String,
+    /// Requested source id.
+    pub source_id: String,
+    /// Snapshot id whose persisted materialized content was indexed.
+    pub snapshot_id: String,
+    /// Hash algorithm used by entry hashes and `manifestHash`.
+    pub algorithm: String,
+    /// BLAKE3 hash of the canonical full manifest, independent of pagination.
+    pub manifest_hash: String,
+    /// Entries in this page.
+    #[serde(default)]
+    pub entries: Vec<AgentFsManifestEntry>,
+    /// Number of entries after applying `prefix`, before pagination.
+    pub total_entries: usize,
+    /// Cursor for the next page, absent when this is the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Current branch materialization state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsMaterializationStatus {
+    pub state: String,
+    pub files_total: usize,
+    pub files_materialized: usize,
+    pub bytes_total: u64,
+    pub bytes_materialized: u64,
+}
+
+/// Current branch blob-fetch state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsFetchStatus {
+    pub state: String,
+    pub blobs_total: usize,
+    pub blobs_fetched: usize,
+    pub bytes_total: u64,
+    pub bytes_fetched: u64,
+    #[serde(default)]
+    pub missing_blobs: Vec<String>,
+}
+
+/// Response for `GET /api/v1/agentfs/branches/{id}/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsBranchStatusResponse {
+    pub branch_id: String,
+    pub head_snapshot_id: String,
+    pub source: String,
+    pub materialization: AgentFsMaterializationStatus,
+    pub fetch: AgentFsFetchStatus,
+}
+
 /// Response for `GET /api/v1/sessions/{id}/diff`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

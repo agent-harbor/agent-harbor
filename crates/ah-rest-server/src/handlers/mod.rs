@@ -3,6 +3,7 @@
 
 //! Request handlers
 
+pub mod agentfs;
 pub mod branches;
 pub mod capabilities;
 pub mod context_files;

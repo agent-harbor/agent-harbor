@@ -238,6 +238,14 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ListAgentFsBranchesResponse,
             DeleteAgentFsBranchResponse,
             AgentFsBranchDiffResponse,
+            // Editor-Support M29 — AgentFS CAS/manifests
+            AgentFsManifestQuery,
+            AgentFsManifestEntryKind,
+            AgentFsManifestEntry,
+            AgentFsManifestResponse,
+            AgentFsMaterializationStatus,
+            AgentFsFetchStatus,
+            AgentFsBranchStatusResponse,
             // Editor-Support M3 — change-manifest and stash endpoints
             EditorWindowInfo,
             EditorWindowListResponse,

@@ -7,8 +7,8 @@ use ah_rest_api_contract::*;
 use reqwest::{
     Client as HttpClient, Method, Response, StatusCode,
     header::{
-        ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap,
-        RANGE,
+        ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+        HeaderMap, RANGE,
     },
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -47,6 +47,24 @@ pub struct AgentFsBranchFileDocument {
     pub branch_id: Option<String>,
     pub snapshot_id: Option<String>,
     pub path: Option<String>,
+}
+
+/// Raw AgentFS CAS blob returned by `GET /api/v1/agentfs/blobs/{algo}/{hash}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentFsBlobDocument {
+    pub bytes: Vec<u8>,
+    pub status: StatusCode,
+    pub content_type: Option<String>,
+    pub content_length: Option<u64>,
+    pub algorithm: Option<String>,
+    pub hash: Option<String>,
+}
+
+/// AgentFS manifest plus response headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentFsManifestDocument {
+    pub manifest: AgentFsManifestResponse,
+    pub etag: Option<String>,
 }
 
 /// Raw session snapshot file bytes returned by `GET /api/v1/sessions/{id}/files/content/{path}`.
@@ -268,6 +286,70 @@ impl RestClient {
         id: &str,
     ) -> RestClientResult<AgentFsBranchDiffResponse> {
         let url = format!("/api/v1/branches/{}/diff", id);
+        self.get(&url).await
+    }
+
+    /// Read a CAS blob by BLAKE3 hash.
+    pub async fn read_agentfs_blob(
+        &self,
+        algorithm: &str,
+        hash: &str,
+    ) -> RestClientResult<AgentFsBlobDocument> {
+        let url = self
+            .base_url
+            .join(&format!("/api/v1/agentfs/blobs/{}/{}", algorithm, hash))?
+            .to_string();
+        let mut request = self.http_client.get(&url);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await?.to_vec();
+        Ok(AgentFsBlobDocument {
+            bytes,
+            status,
+            content_type: header_to_string(&headers, CONTENT_TYPE.as_str()),
+            content_length: header_to_string(&headers, CONTENT_LENGTH.as_str())
+                .and_then(|value| value.parse().ok()),
+            algorithm: header_to_string(&headers, "X-AH-AgentFS-Algorithm"),
+            hash: header_to_string(&headers, "X-AH-AgentFS-Hash"),
+        })
+    }
+
+    /// Fetch a branch-head AgentFS manifest.
+    pub async fn get_agentfs_branch_manifest(
+        &self,
+        id: &str,
+        query: Option<&AgentFsManifestQuery>,
+    ) -> RestClientResult<AgentFsManifestDocument> {
+        let url =
+            self.agentfs_manifest_url(&format!("/api/v1/agentfs/branches/{id}/manifest"), query)?;
+        self.get_agentfs_manifest(url.as_ref()).await
+    }
+
+    /// Fetch a snapshot AgentFS manifest.
+    pub async fn get_agentfs_snapshot_manifest(
+        &self,
+        id: &str,
+        query: Option<&AgentFsManifestQuery>,
+    ) -> RestClientResult<AgentFsManifestDocument> {
+        let url =
+            self.agentfs_manifest_url(&format!("/api/v1/agentfs/snapshots/{id}/manifest"), query)?;
+        self.get_agentfs_manifest(url.as_ref()).await
+    }
+
+    /// Fetch local materialization/fetch status for a branch.
+    pub async fn get_agentfs_branch_status(
+        &self,
+        id: &str,
+    ) -> RestClientResult<AgentFsBranchStatusResponse> {
+        let url = format!("/api/v1/agentfs/branches/{}/status", id);
         self.get(&url).await
     }
 
@@ -1193,6 +1275,40 @@ impl RestClient {
         self.handle_response(response).await
     }
 
+    fn agentfs_manifest_url(
+        &self,
+        path: &str,
+        query: Option<&AgentFsManifestQuery>,
+    ) -> RestClientResult<Url> {
+        let mut url = self.base_url.join(path)?;
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+        Ok(url)
+    }
+
+    async fn get_agentfs_manifest(&self, url: &str) -> RestClientResult<AgentFsManifestDocument> {
+        let mut request = self.http_client.get(url);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+
+        let headers = response.headers().clone();
+        let manifest = response.json::<AgentFsManifestResponse>().await?;
+        Ok(AgentFsManifestDocument {
+            manifest,
+            etag: header_to_string(&headers, ETAG.as_str()),
+        })
+    }
+
     async fn handle_response<T: DeserializeOwned>(
         &self,
         response: Response,
@@ -1242,6 +1358,20 @@ impl RestClient {
 
 fn header_to_string(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|value| value.to_str().ok()).map(ToOwned::to_owned)
+}
+
+async fn response_to_client_error(response: Response) -> RestClientError {
+    let status = response.status();
+    match response.text().await {
+        Ok(text) => match serde_json::from_str::<ProblemDetails>(&text) {
+            Ok(problem) => RestClientError::ServerError {
+                status,
+                details: Box::new(problem),
+            },
+            Err(_) => RestClientError::UnexpectedResponse(text),
+        },
+        Err(err) => RestClientError::Http(err),
+    }
 }
 
 fn filename_from_content_disposition(value: &str) -> Option<String> {

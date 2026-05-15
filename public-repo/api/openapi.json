@@ -235,6 +235,252 @@
           }
         }
       },
+      "AgentFsBranchStatusResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/agentfs/branches/{id}/status`.",
+        "required": [
+          "branchId",
+          "headSnapshotId",
+          "source",
+          "materialization",
+          "fetch"
+        ],
+        "properties": {
+          "branchId": {
+            "type": "string"
+          },
+          "fetch": {
+            "$ref": "#/components/schemas/AgentFsFetchStatus"
+          },
+          "headSnapshotId": {
+            "type": "string"
+          },
+          "materialization": {
+            "$ref": "#/components/schemas/AgentFsMaterializationStatus"
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "AgentFsFetchStatus": {
+        "type": "object",
+        "description": "Current branch blob-fetch state.",
+        "required": [
+          "state",
+          "blobsTotal",
+          "blobsFetched",
+          "bytesTotal",
+          "bytesFetched"
+        ],
+        "properties": {
+          "blobsFetched": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blobsTotal": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bytesFetched": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bytesTotal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "missingBlobs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "AgentFsManifestEntry": {
+        "type": "object",
+        "description": "One inode entry in an AgentFS sync manifest.",
+        "required": [
+          "path",
+          "kind",
+          "hash",
+          "size",
+          "mode"
+        ],
+        "properties": {
+          "gid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "POSIX gid when known.",
+            "nullable": true,
+            "minimum": 0
+          },
+          "hash": {
+            "type": "string",
+            "description": "BLAKE3 content hash for files/symlinks; directory-data hash for directories."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AgentFsManifestEntryKind"
+          },
+          "mode": {
+            "type": "integer",
+            "format": "int32",
+            "description": "POSIX mode bits when known.",
+            "minimum": 0
+          },
+          "mtimeNanos": {
+            "type": "integer",
+            "description": "Modification time as Unix nanoseconds when known.",
+            "nullable": true
+          },
+          "path": {
+            "type": "string",
+            "description": "Relative POSIX path from the snapshot root."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Payload size in bytes. Directories report zero.",
+            "minimum": 0
+          },
+          "uid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "POSIX uid when known.",
+            "nullable": true,
+            "minimum": 0
+          }
+        }
+      },
+      "AgentFsManifestEntryKind": {
+        "type": "string",
+        "description": "Filesystem object kind returned by AgentFS sync manifests.",
+        "enum": [
+          "file",
+          "directory",
+          "symlink"
+        ]
+      },
+      "AgentFsManifestQuery": {
+        "type": "object",
+        "description": "Query parameters for AgentFS manifest endpoints.",
+        "properties": {
+          "cursor": {
+            "type": "string",
+            "description": "Opaque pagination cursor returned by the previous page.",
+            "nullable": true
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of entries to return.",
+            "nullable": true,
+            "minimum": 0
+          },
+          "prefix": {
+            "type": "string",
+            "description": "Optional relative POSIX path prefix, e.g. `src/`.",
+            "nullable": true
+          }
+        }
+      },
+      "AgentFsManifestResponse": {
+        "type": "object",
+        "description": "Response for AgentFS branch/snapshot manifest endpoints.",
+        "required": [
+          "version",
+          "sourceKind",
+          "sourceId",
+          "snapshotId",
+          "algorithm",
+          "manifestHash",
+          "totalEntries"
+        ],
+        "properties": {
+          "algorithm": {
+            "type": "string",
+            "description": "Hash algorithm used by entry hashes and `manifestHash`."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentFsManifestEntry"
+            },
+            "description": "Entries in this page."
+          },
+          "manifestHash": {
+            "type": "string",
+            "description": "BLAKE3 hash of the canonical full manifest, independent of pagination."
+          },
+          "nextCursor": {
+            "type": "string",
+            "description": "Cursor for the next page, absent when this is the last page.",
+            "nullable": true
+          },
+          "snapshotId": {
+            "type": "string",
+            "description": "Snapshot id whose persisted materialized content was indexed."
+          },
+          "sourceId": {
+            "type": "string",
+            "description": "Requested source id."
+          },
+          "sourceKind": {
+            "type": "string",
+            "description": "Source kind: `branch` or `snapshot`."
+          },
+          "totalEntries": {
+            "type": "integer",
+            "description": "Number of entries after applying `prefix`, before pagination.",
+            "minimum": 0
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Manifest schema version.",
+            "minimum": 0
+          }
+        }
+      },
+      "AgentFsMaterializationStatus": {
+        "type": "object",
+        "description": "Current branch materialization state.",
+        "required": [
+          "state",
+          "filesTotal",
+          "filesMaterialized",
+          "bytesTotal",
+          "bytesMaterialized"
+        ],
+        "properties": {
+          "bytesMaterialized": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bytesTotal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "filesMaterialized": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "filesTotal": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
       "AppendContextFileRequest": {
         "type": "object",
         "description": "Body for `POST /api/v1/tasks/{taskId}/context-files/{name}/append`.",
@@ -1341,6 +1587,99 @@
           },
           "task_id": {
             "type": "string"
+          }
+        }
+      },
+      "EditorWindowFocusEvent": {
+        "type": "object",
+        "description": "Focus request event delivered to one registered editor window over SSE.",
+        "required": [
+          "type",
+          "windowId",
+          "rootBranchPath",
+          "requestedAt"
+        ],
+        "properties": {
+          "requestedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "rootBranchPath": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "windowId": {
+            "type": "string"
+          }
+        }
+      },
+      "EditorWindowFocusResponse": {
+        "type": "object",
+        "description": "Response for `POST /api/v1/editor/windows/{id}/focus`.",
+        "required": [
+          "targetWindowId",
+          "delivered"
+        ],
+        "properties": {
+          "delivered": {
+            "type": "boolean"
+          },
+          "targetWindowId": {
+            "type": "string"
+          }
+        }
+      },
+      "EditorWindowInfo": {
+        "type": "object",
+        "description": "Registered editor window tracked by the editor-support focus broker.",
+        "required": [
+          "id",
+          "rootBranchPath",
+          "editor",
+          "registeredAt",
+          "lastSeenAt"
+        ],
+        "properties": {
+          "editor": {
+            "type": "string",
+            "description": "Editor integration name, e.g. `vscode`."
+          },
+          "id": {
+            "type": "string",
+            "description": "Extension-generated stable window ID for the current extension host."
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional human-readable label for diagnostics.",
+            "nullable": true
+          },
+          "lastSeenAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last time this window refreshed its registration."
+          },
+          "registeredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Registration timestamp."
+          },
+          "rootBranchPath": {
+            "type": "string",
+            "description": "Absolute filesystem path that this editor window is rooted at."
+          }
+        }
+      },
+      "EditorWindowListResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/editor/windows`.",
+        "properties": {
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EditorWindowInfo"
+            }
           }
         }
       },
@@ -3195,6 +3534,29 @@
         "properties": {
           "finalized_at": {
             "type": "string"
+          }
+        }
+      },
+      "RegisterEditorWindowRequest": {
+        "type": "object",
+        "description": "Request body for `PUT /api/v1/editor/windows/{id}`.",
+        "required": [
+          "rootBranchPath",
+          "editor"
+        ],
+        "properties": {
+          "editor": {
+            "type": "string",
+            "description": "Editor integration name, e.g. `vscode`."
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional human-readable label for diagnostics.",
+            "nullable": true
+          },
+          "rootBranchPath": {
+            "type": "string",
+            "description": "Absolute filesystem path that this editor window is rooted at."
           }
         }
       },

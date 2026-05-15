@@ -7,6 +7,7 @@ use crate::{
     config::ServerConfig,
     error::{ServerError, ServerResult},
 };
+use agentfs_cas::{BlobOrigin, BlobStore, CasError, DiskBlobStore};
 use agentfs_core::{
     AgentFsSnapshotIdentifier, AgentFsSnapshotMetadata as CoreSnapshotMetadata, BranchId, FsConfig,
     FsCore, FsError, MaterializationMode, SnapshotId,
@@ -14,9 +15,12 @@ use agentfs_core::{
 };
 use ah_rest_api_contract::{
     AgentFsBranchDiffResponse, AgentFsBranchInfo, AgentFsBranchReference,
-    DeleteAgentFsBranchResponse, DeleteSnapshotResponse, ListAgentFsBranchesQuery,
-    ListAgentFsBranchesResponse, ListSnapshotsQuery, ListSnapshotsResponse, SnapshotDiffFileStat,
-    SnapshotDiffResponse, SnapshotMetadata, SnapshotReference,
+    AgentFsBranchStatusResponse, AgentFsFetchStatus, AgentFsManifestEntry,
+    AgentFsManifestEntryKind, AgentFsManifestQuery, AgentFsManifestResponse,
+    AgentFsMaterializationStatus, DeleteAgentFsBranchResponse, DeleteSnapshotResponse,
+    ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSnapshotsQuery,
+    ListSnapshotsResponse, SnapshotDiffFileStat, SnapshotDiffResponse, SnapshotMetadata,
+    SnapshotReference,
 };
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -60,6 +64,14 @@ pub struct AgentFsFileContent {
     pub binary: bool,
 }
 
+/// CAS blob bytes returned to the HTTP layer.
+#[derive(Debug, Clone)]
+pub struct AgentFsBlobContent {
+    pub algorithm: String,
+    pub hash: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Production abstraction used by REST handlers.
 pub trait AgentFsSnapshotManager: Send + Sync {
     fn create_snapshot(&self, request: CreateAgentFsSnapshot) -> ServerResult<SnapshotMetadata>;
@@ -78,11 +90,24 @@ pub trait AgentFsSnapshotManager: Send + Sync {
     fn delete_branch(&self, id: &str) -> ServerResult<DeleteAgentFsBranchResponse>;
     fn diff_branch(&self, id: &str) -> ServerResult<AgentFsBranchDiffResponse>;
     fn read_branch_file(&self, id: &str, path: &str) -> ServerResult<AgentFsFileContent>;
+    fn read_blob(&self, algorithm: &str, hash: &str) -> ServerResult<AgentFsBlobContent>;
+    fn branch_manifest(
+        &self,
+        id: &str,
+        query: &AgentFsManifestQuery,
+    ) -> ServerResult<AgentFsManifestResponse>;
+    fn snapshot_manifest(
+        &self,
+        id: &str,
+        query: &AgentFsManifestQuery,
+    ) -> ServerResult<AgentFsManifestResponse>;
+    fn branch_status(&self, id: &str) -> ServerResult<AgentFsBranchStatusResponse>;
 }
 
 /// AgentFS-backed implementation for task-management snapshots.
 pub struct AgentFsSnapshotService {
     storage_root: PathBuf,
+    cas: DiskBlobStore,
     state: Mutex<SnapshotServiceState>,
 }
 
@@ -143,6 +168,10 @@ impl AgentFsSnapshotService {
             tracing::warn!(error = %err, "falling back to empty REST snapshot store");
             Self {
                 storage_root: std::env::temp_dir().join("agent-harbor-rest-snapshots-fallback"),
+                cas: DiskBlobStore::new(
+                    std::env::temp_dir().join("agent-harbor-rest-snapshots-fallback").join("cas"),
+                )
+                .expect("fallback AgentFS CAS store"),
                 state: Mutex::new(SnapshotServiceState::default()),
             }
         })
@@ -154,8 +183,11 @@ impl AgentFsSnapshotService {
 
     pub fn new_with_storage_root(storage_root: PathBuf) -> ServerResult<Self> {
         let state = SnapshotServiceState::load(&storage_root)?;
+        let cas = DiskBlobStore::new(storage_root.join("cas"))
+            .map_err(|err| ServerError::Internal(format!("failed to initialize CAS: {err}")))?;
         Ok(Self {
             storage_root,
+            cas,
             state: Mutex::new(state),
         })
     }
@@ -474,6 +506,61 @@ impl AgentFsSnapshotService {
         Ok(target)
     }
 
+    fn manifest_for_snapshot_id(
+        &self,
+        source_kind: &str,
+        source_id: &str,
+        snapshot_id: &str,
+        query: &AgentFsManifestQuery,
+    ) -> ServerResult<AgentFsManifestResponse> {
+        let snapshot_id = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            Self::resolve_local_id_locked(&state, snapshot_id)?
+        };
+        let root = self.content_path(&snapshot_id);
+        ensure_snapshot_content_exists(&root, &snapshot_id)?;
+
+        let full_entries = collect_manifest_entries(&self.cas, &root)?;
+        let manifest_hash = canonical_manifest_hash(&snapshot_id, &full_entries)?;
+        let prefix = normalize_manifest_prefix(query.prefix.as_deref())?;
+        let filtered = full_entries
+            .into_iter()
+            .filter(|entry| prefix.as_ref().is_none_or(|prefix| entry.path.starts_with(prefix)))
+            .collect::<Vec<_>>();
+        let total_entries = filtered.len();
+        let cursor = parse_manifest_cursor(query.cursor.as_deref())?;
+        if cursor > total_entries {
+            return Err(ServerError::BadRequest(format!(
+                "manifest cursor '{}' is past the end of the result set",
+                query.cursor.as_deref().unwrap_or_default()
+            )));
+        }
+        let limit = query.limit.unwrap_or(total_entries.saturating_sub(cursor));
+        if limit == 0 && query.limit.is_some() {
+            return Err(ServerError::BadRequest(
+                "manifest limit must be greater than zero".to_string(),
+            ));
+        }
+        let end = cursor.saturating_add(limit).min(total_entries);
+        let entries = filtered[cursor..end].to_vec();
+        let next_cursor = (end < total_entries).then(|| end.to_string());
+
+        Ok(AgentFsManifestResponse {
+            version: 1,
+            source_kind: source_kind.to_string(),
+            source_id: source_id.to_string(),
+            snapshot_id,
+            algorithm: "b3".to_string(),
+            manifest_hash,
+            entries,
+            total_entries,
+            next_cursor,
+        })
+    }
+
     fn storage_root_for_config(config: &ServerConfig) -> ServerResult<PathBuf> {
         if let Some(recordings_dir) = &config.recordings_dir {
             return Ok(recordings_dir.join("agentfs-snapshots"));
@@ -643,6 +730,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let snapshot_id = graph.create_materialized_snapshot(request.name.as_deref())?;
         let metadata = graph.core.snapshot_metadata(snapshot_id).map_err(map_fs_error)?;
         let content_path = self.persist_snapshot_content(graph, snapshot_id)?;
+        index_snapshot_content_to_cas(&self.cas, &content_path)?;
         let persisted = rehash_persisted_snapshot_content(&content_path, &snapshot_id.to_string())?;
         let record = Self::record_from_core(workspace_key, &request, metadata, persisted);
         let contract = Self::to_contract(&record);
@@ -1023,6 +1111,108 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
                 .clone()
         };
         self.read_snapshot_file(&branch.head_snapshot_id, path)
+    }
+
+    fn read_blob(&self, algorithm: &str, hash: &str) -> ServerResult<AgentFsBlobContent> {
+        if algorithm != "b3" {
+            return Err(ServerError::BadRequest(format!(
+                "unsupported AgentFS blob algorithm '{algorithm}'"
+            )));
+        }
+        let bytes = self.cas.read_blob(hash).map_err(|err| map_cas_read_error(err, hash))?;
+        Ok(AgentFsBlobContent {
+            algorithm: algorithm.to_string(),
+            hash: hash.to_string(),
+            bytes,
+        })
+    }
+
+    fn branch_manifest(
+        &self,
+        id: &str,
+        query: &AgentFsManifestQuery,
+    ) -> ServerResult<AgentFsManifestResponse> {
+        let branch = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            state
+                .branches
+                .get(id)
+                .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?
+                .clone()
+        };
+        self.manifest_for_snapshot_id("branch", id, &branch.head_snapshot_id, query)
+    }
+
+    fn snapshot_manifest(
+        &self,
+        id: &str,
+        query: &AgentFsManifestQuery,
+    ) -> ServerResult<AgentFsManifestResponse> {
+        let local_id = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            Self::resolve_local_id_locked(&state, id)?
+        };
+        self.manifest_for_snapshot_id("snapshot", id, &local_id, query)
+    }
+
+    fn branch_status(&self, id: &str) -> ServerResult<AgentFsBranchStatusResponse> {
+        let branch = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            state
+                .branches
+                .get(id)
+                .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?
+                .clone()
+        };
+        let query = AgentFsManifestQuery::default();
+        let manifest =
+            self.manifest_for_snapshot_id("branch", id, &branch.head_snapshot_id, &query)?;
+        let files = manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == AgentFsManifestEntryKind::File)
+            .count();
+        let bytes_total = manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+            .map(|entry| entry.size)
+            .sum();
+        let blobs_total = manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+            .count();
+
+        Ok(AgentFsBranchStatusResponse {
+            branch_id: branch.local_id,
+            head_snapshot_id: branch.head_snapshot_id,
+            source: "local".to_string(),
+            materialization: AgentFsMaterializationStatus {
+                state: "complete".to_string(),
+                files_total: files,
+                files_materialized: files,
+                bytes_total,
+                bytes_materialized: bytes_total,
+            },
+            fetch: AgentFsFetchStatus {
+                state: "complete".to_string(),
+                blobs_total,
+                blobs_fetched: blobs_total,
+                bytes_total,
+                bytes_fetched: bytes_total,
+                missing_blobs: Vec::new(),
+            },
+        })
     }
 }
 
@@ -1503,6 +1693,268 @@ fn hash_string(hasher: &mut blake3::Hasher, value: &str) {
 
 fn hash_len(hasher: &mut blake3::Hasher, value: u64) {
     hasher.update(&value.to_le_bytes());
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CanonicalAgentFsManifest<'a> {
+    version: u32,
+    snapshot_id: &'a str,
+    algorithm: &'a str,
+    entries: &'a [AgentFsManifestEntry],
+}
+
+fn canonical_manifest_hash(
+    snapshot_id: &str,
+    entries: &[AgentFsManifestEntry],
+) -> ServerResult<String> {
+    let bytes = serde_json::to_vec(&CanonicalAgentFsManifest {
+        version: 1,
+        snapshot_id,
+        algorithm: "b3",
+        entries,
+    })
+    .map_err(|err| ServerError::Internal(format!("failed to encode AgentFS manifest: {err}")))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn collect_manifest_entries(
+    cas: &DiskBlobStore,
+    root: &Path,
+) -> ServerResult<Vec<AgentFsManifestEntry>> {
+    let mut entries = Vec::new();
+    collect_manifest_entries_inner(cas, root, root, &mut entries)?;
+    entries
+        .sort_by(|left, right| left.path.cmp(&right.path).then_with(|| left.kind.cmp(&right.kind)));
+    Ok(entries)
+}
+
+fn collect_manifest_entries_inner(
+    cas: &DiskBlobStore,
+    root: &Path,
+    current: &Path,
+    entries: &mut Vec<AgentFsManifestEntry>,
+) -> ServerResult<()> {
+    let mut children = fs::read_dir(current)
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to read snapshot manifest directory '{}': {err}",
+                current.display()
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to read snapshot manifest directory entry '{}': {err}",
+                current.display()
+            ))
+        })?;
+    children.sort_by_key(|entry| entry.file_name());
+
+    for child in children {
+        let path = child.path();
+        let relative = path.strip_prefix(root).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to relativize manifest path '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let manifest_path = relative.to_string_lossy().replace('\\', "/");
+        let metadata = fs::symlink_metadata(&path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to inspect snapshot manifest path '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let (kind, hash, size) = if metadata.file_type().is_symlink() {
+            let target = fs::read_link(&path).map_err(|err| {
+                ServerError::Internal(format!(
+                    "failed to read snapshot manifest symlink '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            let target_bytes = path_os_bytes(target.as_os_str());
+            let write =
+                cas.write_blob(&target_bytes, BlobOrigin::Local).map_err(map_cas_write_error)?;
+            (AgentFsManifestEntryKind::Symlink, write.hash, write.size)
+        } else if metadata.is_file() {
+            let bytes = fs::read(&path).map_err(|err| {
+                ServerError::Internal(format!(
+                    "failed to read snapshot manifest file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            let write = cas.write_blob(&bytes, BlobOrigin::Local).map_err(map_cas_write_error)?;
+            (AgentFsManifestEntryKind::File, write.hash, write.size)
+        } else if metadata.is_dir() {
+            (
+                AgentFsManifestEntryKind::Directory,
+                blake3::hash(b"ah.cas.dir-data.v1").to_hex().to_string(),
+                0,
+            )
+        } else {
+            return Err(ServerError::Internal(format!(
+                "snapshot manifest path '{}' has unsupported file type",
+                path.display()
+            )));
+        };
+
+        entries.push(AgentFsManifestEntry {
+            path: manifest_path,
+            kind: kind.clone(),
+            hash,
+            size,
+            mode: manifest_mode(&metadata),
+            uid: manifest_uid(&metadata),
+            gid: manifest_gid(&metadata),
+            mtime_nanos: manifest_mtime_nanos(&metadata),
+        });
+
+        if kind == AgentFsManifestEntryKind::Directory {
+            collect_manifest_entries_inner(cas, root, &path, entries)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn index_snapshot_content_to_cas(cas: &DiskBlobStore, root: &Path) -> ServerResult<()> {
+    let _ = collect_manifest_entries(cas, root)?;
+    Ok(())
+}
+
+fn normalize_manifest_prefix(prefix: Option<&str>) -> ServerResult<Option<String>> {
+    let Some(prefix) = prefix else {
+        return Ok(None);
+    };
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    if prefix.starts_with('/') || prefix.contains('\\') {
+        return Err(ServerError::BadRequest(format!(
+            "manifest prefix '{}' must be a relative POSIX path prefix",
+            prefix
+        )));
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in Path::new(prefix).components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ServerError::BadRequest(format!(
+                    "manifest prefix '{}' must not traverse outside the snapshot",
+                    prefix
+                )));
+            }
+        }
+    }
+
+    let mut normalized = normalized.to_string_lossy().replace('\\', "/");
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    if prefix.ends_with('/') && !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    Ok(Some(normalized))
+}
+
+fn parse_manifest_cursor(cursor: Option<&str>) -> ServerResult<usize> {
+    match cursor {
+        None | Some("") => Ok(0),
+        Some(cursor) => cursor
+            .parse::<usize>()
+            .map_err(|_| ServerError::BadRequest(format!("manifest cursor '{cursor}' is invalid"))),
+    }
+}
+
+fn map_cas_write_error(err: CasError) -> ServerError {
+    ServerError::Internal(format!("failed to write AgentFS CAS blob: {err}"))
+}
+
+fn map_cas_read_error(err: CasError, hash: &str) -> ServerError {
+    match err {
+        CasError::InvalidHash(_) => {
+            ServerError::BadRequest(format!("invalid AgentFS b3 blob hash '{hash}'"))
+        }
+        CasError::MissingBlob(_) => {
+            ServerError::NotFound(format!("AgentFS blob '{hash}' not found"))
+        }
+        CasError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+            ServerError::NotFound(format!("AgentFS blob '{hash}' not found"))
+        }
+        CasError::HashMismatch { expected, actual } => ServerError::Internal(format!(
+            "AgentFS blob '{expected}' failed verification: computed {actual}"
+        )),
+        err => ServerError::Internal(format!("failed to read AgentFS CAS blob '{hash}': {err}")),
+    }
+}
+
+#[cfg(unix)]
+fn path_os_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_os_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
+    path.to_string_lossy().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn manifest_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.mode()
+}
+
+#[cfg(not(unix))]
+fn manifest_mode(metadata: &fs::Metadata) -> u32 {
+    if metadata.is_dir() {
+        0o040755
+    } else if metadata.permissions().readonly() {
+        0o100444
+    } else {
+        0o100644
+    }
+}
+
+#[cfg(unix)]
+fn manifest_uid(metadata: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.uid())
+}
+
+#[cfg(not(unix))]
+fn manifest_uid(_metadata: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn manifest_gid(metadata: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.gid())
+}
+
+#[cfg(not(unix))]
+fn manifest_gid(_metadata: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn manifest_mtime_nanos(metadata: &fs::Metadata) -> Option<i128> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.mtime() as i128) * 1_000_000_000 + metadata.mtime_nsec() as i128)
+}
+
+#[cfg(not(unix))]
+fn manifest_mtime_nanos(metadata: &fs::Metadata) -> Option<i128> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as i128)
 }
 
 fn load_snapshot_record(path: &Path) -> ServerResult<SnapshotRecord> {
