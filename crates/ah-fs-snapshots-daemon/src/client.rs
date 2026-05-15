@@ -84,11 +84,23 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
+    /// Environment variable that overrides the default socket-path
+    /// resolution.  Set by the bench framework / explicit test harnesses to
+    /// point at the running daemon's socket when the caller's worktree-hash
+    /// doesn't match the daemon's registered worktree.
+    pub const SOCKET_ENV_VAR: &'static str = "AH_FS_SNAPSHOTS_DAEMON_SOCKET";
+
     /// Create a new daemon client with the default socket path.
+    ///
+    /// Resolution order:
+    /// 1. ``AH_FS_SNAPSHOTS_DAEMON_SOCKET`` env var, if set and non-empty.
+    /// 2. ``get_default_socket_path()`` (worktree-derived).
     pub fn new() -> Self {
-        Self {
-            socket_path: get_default_socket_path(),
-        }
+        let socket_path = std::env::var(Self::SOCKET_ENV_VAR)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(get_default_socket_path);
+        Self { socket_path }
     }
 
     /// Create a new daemon client with a custom socket path.

@@ -254,9 +254,18 @@ mod unix_only {
     fn run() -> Result<()> {
         let cli = Cli::parse();
 
-        // Use provided socket path or compute the default (which includes worktree isolation)
-        let socket_path =
-            cli.socket_path.unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
+        // Socket-path resolution order:
+        //   1. ``--socket-path`` CLI override.
+        //   2. ``AH_FS_SNAPSHOTS_DAEMON_SOCKET`` env var (set by bench /
+        //      test harnesses to override worktree-derived defaults).
+        //   3. ``get_default_socket_path()`` (worktree-derived).
+        let socket_path = cli.socket_path.unwrap_or_else(|| {
+            std::env::var(DaemonClient::SOCKET_ENV_VAR)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(get_default_socket_path()))
+        });
         let client = DaemonClient::with_socket_path(&socket_path);
 
         // If no command is given, default to ping
