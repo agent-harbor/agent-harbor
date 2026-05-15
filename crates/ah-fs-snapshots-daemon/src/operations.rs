@@ -222,12 +222,92 @@ pub async fn handle_zfs_snapshot(source: String, snapshot: String) -> Response {
         return Response::error(format!("ZFS snapshot {} already exists", snapshot));
     }
 
+    // Flush dirty pages on the source dataset before snapshotting.
+    //
+    // ZFS-on-Linux uses the kernel page cache for mmap'd writes; those
+    // pages don't reach the on-disk dataset state until syncfs() or the
+    // next txg commit.  Cargo's linker (lld/ld) writes test binaries via
+    // mmap, so a snapshot taken immediately after `cargo build` can
+    // capture the file's size + inode but see ZEROS for the data — the
+    // resulting clone hands out a 48MB file of \0 bytes that exec'd
+    // with ENOEXEC ("Exec format error") because the kernel sees no
+    // ELF magic.
+    //
+    // Best-effort: syncfs() against the source mountpoint forces the
+    // dirty pages to ZFS before we snapshot.  If we can't resolve the
+    // mountpoint (legacy/none) we fall back to a global sync(2) — heavy
+    // but correct.  Errors are logged but non-fatal; an unflushed
+    // snapshot is far worse than a sync that didn't quite catch all
+    // pages.
+    sync_source_before_snapshot(&source).await;
+
     // Execute zfs snapshot with elevated privileges
     match run_privileged_command("zfs", &["snapshot", &snapshot]).await {
         Ok(_) => Response::success(),
         Err(e) => {
             error!(operation = "zfs_snapshot", snapshot = %snapshot, error = %e, "Failed to create ZFS snapshot");
             Response::error(format!("Failed to create ZFS snapshot {}: {}", snapshot, e))
+        }
+    }
+}
+
+/// Flush dirty pages on the ZFS dataset's mountpoint so they're captured
+/// by the next `zfs snapshot`.  Tries `syncfs()` against the mountpoint
+/// first (targets just that filesystem); falls back to a global `sync()`
+/// if the mountpoint can't be resolved.
+async fn sync_source_before_snapshot(source: &str) {
+    let mountpoint = match get_zfs_mountpoint(source).await {
+        Ok(mp) if !mp.is_empty() && mp != "none" && mp != "legacy" && mp != "-" => mp,
+        _ => {
+            // Mountpoint isn't a directory path we can open; resort to
+            // a global sync.  Heavier but always correct.
+            debug!(
+                operation = "zfs_snapshot_sync_fallback",
+                source = %source,
+                "could not resolve mountpoint, doing global sync(2)"
+            );
+            tokio::task::spawn_blocking(|| unsafe { libc::sync() }).await.unwrap_or(());
+            return;
+        }
+    };
+    let mp_for_task = mountpoint.clone();
+    let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(&mp_for_task)?;
+        // syncfs() syncs all writes on the filesystem containing the fd.
+        let rc = unsafe { libc::syncfs(file.as_raw_fd()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {
+            debug!(
+                operation = "zfs_snapshot_synced",
+                source = %source,
+                mountpoint = %mountpoint,
+                "flushed dirty pages on source dataset"
+            );
+        }
+        Ok(Err(e)) => {
+            warn!(
+                operation = "zfs_snapshot_sync_failed",
+                source = %source,
+                mountpoint = %mountpoint,
+                error = %e,
+                "syncfs failed; falling back to global sync(2)"
+            );
+            let _ = tokio::task::spawn_blocking(|| unsafe { libc::sync() }).await;
+        }
+        Err(join_err) => {
+            warn!(
+                operation = "zfs_snapshot_sync_join_failed",
+                source = %source,
+                error = %join_err,
+                "sync task panicked"
+            );
         }
     }
 }
