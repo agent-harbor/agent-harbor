@@ -1248,19 +1248,25 @@ mod tests {
             assert!(is_ok, "screen comprehensive test failed");
         }
 
-        /// Comprehensive zellij test - requires TTY/terminal environment
+        /// Comprehensive zellij test.
+        ///
+        /// Despite zellij being a terminal multiplexer, the test session is
+        /// created via `zellij attach --create-background` (a headless
+        /// command) and all subsequent operations go through the same
+        /// background-session machinery — no controlling terminal is
+        /// required.  An earlier version of this test gated on
+        /// `stdin().is_terminal()`, but that conservative check forced a
+        /// graceful skip under nextest (which pipes stdin) and was masking
+        /// real coverage.
+        ///
         /// Run with: just test-mux-zellij
         #[test]
         #[cfg(feature = "zellij")]
         #[serial_test::file_serial]
         fn test_zellij_comprehensive() {
-            skip_in_ci!("zellij comprehensive tests require TTY environment not available in CI");
-            use std::io::IsTerminal;
-            if !std::io::stdin().is_terminal() {
-                ci_skip_tracker::skip_void!(
-                    "zellij comprehensive test requires a TTY (not available under nextest)"
-                );
-            }
+            skip_in_ci!(
+                "zellij comprehensive tests require multiplexer infrastructure not available in CI"
+            );
             let log_file = init_tracing_with_file("zellij_comprehensive")
                 .expect("Failed to initialize tracing");
             let result = run_zellij_comprehensive_test();
