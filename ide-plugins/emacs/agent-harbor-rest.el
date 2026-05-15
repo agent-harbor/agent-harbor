@@ -66,16 +66,24 @@
   (agent-harbor-rest--decode-json-string
    (decode-coding-string (buffer-substring-no-properties (point) (point-max)) 'utf-8)))
 
-(defun agent-harbor-rest--curl-get-json (url)
-  "Fetch URL as JSON through curl."
+(defun agent-harbor-rest--encode-json (value)
+  "Encode VALUE as a UTF-8 JSON string."
+  (encode-coding-string (json-serialize value) 'utf-8))
+
+(defun agent-harbor-rest--curl-json (method url &optional body)
+  "Fetch URL as JSON through curl using METHOD and optional JSON BODY."
   (let* ((buffer (generate-new-buffer " *agent-harbor-curl*"))
+         (args `("--noproxy" "*" "--fail" "--silent" "--show-error" "--location"
+                 "--max-time" ,(number-to-string agent-harbor-rest-timeout)
+                 "--request" ,method
+                 "--header" "Accept: application/json"))
+         (_ (when body
+              (setq args (append args
+                                 `("--header" "Content-Type: application/json"
+                                   "--data-binary" ,(agent-harbor-rest--encode-json body))))))
          (status (unwind-protect
-                     (call-process
-                      "curl" nil buffer nil
-                      "--noproxy" "*" "--fail" "--silent" "--show-error" "--location"
-                      "--max-time" (number-to-string agent-harbor-rest-timeout)
-                      "--header" "Accept: application/json"
-                      url)
+                     (apply #'call-process "curl" nil buffer nil
+                            (append args (list url)))
                    (unless (buffer-live-p buffer)
                      (setq buffer nil)))))
     (unwind-protect
@@ -89,10 +97,13 @@
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
-(defun agent-harbor-rest--url-get-json (url)
-  "Fetch URL as JSON through url.el."
-  (let ((url-request-method "GET")
-        (url-request-extra-headers '(("Accept" . "application/json")))
+(defun agent-harbor-rest--url-json (method url &optional body)
+  "Fetch URL as JSON through url.el using METHOD and optional JSON BODY."
+  (let ((url-request-method method)
+        (url-request-extra-headers
+         (append '(("Accept" . "application/json"))
+                 (when body '(("Content-Type" . "application/json")))))
+        (url-request-data (and body (agent-harbor-rest--encode-json body)))
         (url-proxy-services nil))
     (let ((buffer (url-retrieve-synchronously url t nil agent-harbor-rest-timeout)))
       (unless buffer
@@ -106,38 +117,44 @@
             (agent-harbor-rest--json-from-current-buffer))
         (kill-buffer buffer)))))
 
-(defun agent-harbor-rest--plz-get-json (url)
-  "Fetch URL as JSON through plz.el."
+(defun agent-harbor-rest--plz-json (method url &optional body)
+  "Fetch URL as JSON through plz.el using METHOD and optional JSON BODY."
   (unless (require 'plz nil t)
     (signal 'agent-harbor-rest-error '("plz is unavailable")))
-  (plz 'get url
+  (plz (intern (downcase method)) url
     :as (lambda ()
           (json-parse-buffer :object-type 'alist :array-type 'list
                              :null-object nil :false-object :false))
-    :headers '(("Accept" . "application/json"))
+    :headers (append '(("Accept" . "application/json"))
+                     (when body '(("Content-Type" . "application/json"))))
+    :body (and body (agent-harbor-rest--encode-json body))
     :timeout agent-harbor-rest-timeout))
 
-(defun agent-harbor-rest--get-json-once (url)
-  "Fetch URL once using the best available backend."
+(defun agent-harbor-rest--json-once (method url &optional body)
+  "Fetch URL once using METHOD and optional BODY with the best backend."
   (cond
-   ((require 'plz nil t) (agent-harbor-rest--plz-get-json url))
-   ((executable-find "curl") (agent-harbor-rest--curl-get-json url))
-   (t (agent-harbor-rest--url-get-json url))))
+   ((require 'plz nil t) (agent-harbor-rest--plz-json method url body))
+   ((executable-find "curl") (agent-harbor-rest--curl-json method url body))
+   (t (agent-harbor-rest--url-json method url body))))
 
-(defun agent-harbor-rest-get-json (url &optional retry-delays)
-  "Fetch URL as JSON, retrying with RETRY-DELAYS at the boundary."
+(defun agent-harbor-rest-json-request (method url &optional body retry-delays)
+  "Request URL as JSON with METHOD, optional BODY, and RETRY-DELAYS."
   (let ((delays (or retry-delays agent-harbor-rest-retry-delays))
         last-error)
     (catch 'done
       (while t
         (condition-case err
-            (throw 'done (agent-harbor-rest--get-json-once url))
+            (throw 'done (agent-harbor-rest--json-once method url body))
           (error (setq last-error err)))
         (if delays
             (progn
               (sleep-for (car delays))
               (setq delays (cdr delays)))
           (signal (car last-error) (cdr last-error)))))))
+
+(defun agent-harbor-rest-get-json (url &optional retry-delays)
+  "Fetch URL as JSON, retrying with RETRY-DELAYS at the boundary."
+  (agent-harbor-rest-json-request "GET" url nil retry-delays))
 
 (defun agent-harbor-rest--base-url (base-url)
   "Resolve BASE-URL or the discovered daemon endpoint."
@@ -193,6 +210,29 @@
                       (agent-harbor-rest--base-url base-url))
                      "/tasks/" (url-hexify-string task-id) "/diff")))
     (agent-harbor-rest-get-json url)))
+
+(defun agent-harbor-rest-create-task (payload &optional base-url)
+  "Create a task with daemon JSON PAYLOAD from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/tasks")))
+    (agent-harbor-rest-json-request "POST" url payload)))
+
+(defun agent-harbor-rest-list-feedback-raw (task-id &optional base-url)
+  "Return raw feedback items for TASK-ID from BASE-URL."
+  (let* ((url (concat (agent-harbor-rest-api-base-url
+                       (agent-harbor-rest--base-url base-url))
+                      "/tasks/" (url-hexify-string task-id) "/feedback"))
+         (json (agent-harbor-rest-get-json url)))
+    (or (alist-get 'items json) (alist-get "items" json nil nil #'equal))))
+
+(defun agent-harbor-rest-respond-feedback (task-id feedback-id payload &optional base-url)
+  "Respond to FEEDBACK-ID on TASK-ID with JSON PAYLOAD from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/tasks/" (url-hexify-string task-id)
+                     "/feedback/" (url-hexify-string feedback-id) "/respond")))
+    (agent-harbor-rest-json-request "POST" url payload)))
 
 (provide 'agent-harbor-rest)
 

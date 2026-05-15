@@ -20,6 +20,21 @@
   "Face for a disconnected Agent Harbor daemon indicator."
   :group 'agent-harbor)
 
+(defface agent-harbor-feedback-banner
+  '((t :inherit warning :weight bold))
+  "Face for pending Agent Harbor feedback banner text."
+  :group 'agent-harbor)
+
+(defface agent-harbor-feedback-task-row
+  '((t :inherit warning :weight bold :box t))
+  "Face for task rows that have pending Agent Harbor feedback."
+  :group 'agent-harbor)
+
+(defface agent-harbor-feedback-action
+  '((t :inherit link :weight bold))
+  "Face for Agent Harbor feedback quick-action text."
+  :group 'agent-harbor)
+
 (provide 'agent-harbor-faces)
 
 ;;; agent-harbor-faces.el ends here

@@ -680,7 +680,7 @@
 
 ** M11: Emacs task entry buffer + reply input + feedback flow
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M10
    :END:
 
@@ -693,25 +693,28 @@
     - Both feedback scenarios complete in Emacs.
 
 *** Deliverables
-    - [ ] =agent-harbor-task-entry.el= — Magit-style field-navigation buffer.
-    - [ ] =agent-harbor-reply.el= — overlay-based reply input at the bottom of
+    - [X] =agent-harbor-task-entry.el= — Magit-style field-navigation buffer.
+    - [X] =agent-harbor-reply.el= — overlay-based reply input at the bottom of
       the side window plus multi-line =*Agent Harbor Reply*= popup.
-    - [ ] Feedback-request visual treatment (pulsing border via overlay
+    - [X] Feedback-request visual treatment (pulsing border via overlay
       properties, banner text, quick-action buttons).
 
 *** Verification
     - test_name: scenario_emacs_feedback_immediate
       file: tests/ide-e2e/emacs/tests/scenario_feedback_immediate.rs
       description: Drives feedback-request-immediate-response.yaml; Emacs reply input submits through REST, SSE/history records feedback_responded, supervisor receives the response, and the task completes
-      status: pending
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_feedback_immediate= — passed; Emacs rendered the pending feedback banner/quick action, submitted quick approve through =POST /api/v1/tasks/<id>/feedback/<fid>/respond=, daemon feedback moved to answered, history recorded =feedback_responded= and the supervisor gate observed the response before completion.
     - test_name: scenario_emacs_feedback_delayed
       file: tests/ide-e2e/emacs/tests/scenario_feedback_delayed.rs
       description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist, supervisor does not advance before response, and late response is delivered through daemon history to the supervisor
-      status: pending
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_feedback_delayed= — passed; Emacs kept the pending feedback UI visible beyond 5 s, direct daemon feedback remained pending before reply, the multi-line =*Agent Harbor Reply*= path submitted via REST, history recorded =feedback_responded=, and the supervisor completed after receiving the delayed response.
     - test_name: scenario_emacs_new_task_flow
       file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
       description: C-c h n opens task entry; submit triggers real POST /tasks, returned task/session ids appear in accordion, first SSE card streams, and branch metadata matches daemon response
-      status: pending
+      status: passed 2026-05-15
+      result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_single_task= — passed; 3 tests run, including the new task-entry flow through real Emacs =agent-harbor-task-entry-submit= and daemon =POST /api/v1/tasks=, returned task/session ids in the accordion, SSE/history activity visible, and branch metadata matching the daemon session summaries.
 
 ** M12: Emacs workspace re-rooting + change-manifest consumer
    :PROPERTIES:

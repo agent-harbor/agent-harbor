@@ -15,9 +15,11 @@
 (require 'agent-harbor-events)
 (require 'agent-harbor-faces)
 (require 'agent-harbor-models)
+(require 'agent-harbor-reply)
 (require 'agent-harbor-rest)
 (require 'agent-harbor-sidebar)
 (require 'agent-harbor-sse)
+(require 'agent-harbor-task-entry)
 
 (defgroup agent-harbor nil
   "Agent Harbor editor integration."
@@ -27,6 +29,14 @@
   "Name of the Agent Harbor buffer."
   :type 'string
   :group 'agent-harbor)
+
+(defvar agent-harbor-command-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "n") #'agent-harbor-task-entry-open)
+    map)
+  "Prefix keymap for Agent Harbor commands.")
+
+(define-key global-map (kbd "C-c h") agent-harbor-command-map)
 
 (defun agent-harbor-header-line ()
   "Return the Agent Harbor header-line indicator."

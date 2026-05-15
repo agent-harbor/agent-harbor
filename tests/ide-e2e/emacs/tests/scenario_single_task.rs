@@ -216,6 +216,126 @@ async fn scenario_emacs_accordion_collapsed_dropdown() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn scenario_emacs_new_task_flow() -> Result<()> {
+    configure_short_socket_dir()?;
+    let mut harness =
+        ScenarioHarness::start(scenario_path("single-task-impl-then-review.yaml")).await?;
+    harness.health_check().await?;
+
+    let repo = repo_root()?;
+    let workspace = prepare_workspace("emacs-m11-new-task")?;
+    let mock_agent =
+        resolve_workspace_binary(&repo, "mock-agent", "mock-agent", "AH_MOCK_AGENT_BINARY")?;
+    let evidence_dir = harness.evidence_dir().join("emacs-m11-new-task");
+    std::fs::create_dir_all(&evidence_dir)
+        .with_context(|| format!("creating {}", evidence_dir.display()))?;
+    let acp_args = vec![
+        "--scenario".to_string(),
+        harness.scenario_path().to_string_lossy().into_owned(),
+        "--disable-follower".to_string(),
+        "--grace-period-ms".to_string(),
+        "0".to_string(),
+        "--log-file".to_string(),
+        evidence_dir.join("mock-agent.log").to_string_lossy().into_owned(),
+        "--log-level".to_string(),
+        "debug".to_string(),
+    ];
+
+    let payload = run_emacs_json(
+        &harness,
+        &format!(
+            r#"
+(progn
+  (require 'agent-harbor-e2e)
+  (agent-harbor-e2e-print-json
+   (agent-harbor-e2e-create-task-from-entry
+    {prompt_json}
+    "Emacs-created task flow"
+    {workspace_json}
+    "editor-emacs-m11"
+    "test-model"
+    {mock_agent_json}
+    (json-parse-string {acp_args_json} :array-type 'list)
+    {llm_base_json}
+    20.0)))
+"#,
+            prompt_json = serde_json::to_string(SINGLE_TASK_PROMPT)?,
+            workspace_json = serde_json::to_string(&workspace)?,
+            mock_agent_json = serde_json::to_string(&mock_agent)?,
+            acp_args_json = serde_json::to_string(&serde_json::to_string(&acp_args)?)?,
+            llm_base_json = serde_json::to_string(&harness.llm_mock_base_url())?,
+        ),
+    )
+    .await?;
+
+    let created = &payload["created"];
+    let state = &payload["state"];
+    let task_id = created["taskId"]
+        .as_str()
+        .context("Emacs task-entry result should include taskId")?;
+    let session_ids = created["sessionIds"]
+        .as_array()
+        .context("Emacs task-entry result should include sessionIds")?;
+    assert!(
+        !session_ids.is_empty(),
+        "daemon response should include session ids: {payload}"
+    );
+    assert_eq!(
+        state["selectedTaskId"].as_str(),
+        Some(task_id),
+        "sidebar should focus the task returned by POST /tasks: {payload}"
+    );
+    let task_row = state["tasks"]
+        .as_array()
+        .context("tasks should be an array")?
+        .iter()
+        .find(|task| task["id"].as_str() == Some(task_id))
+        .with_context(|| format!("accordion should include created task {task_id}: {payload}"))?;
+    for session_id in session_ids {
+        assert!(
+            task_row["sessionIds"]
+                .as_array()
+                .context("task row sessionIds should be an array")?
+                .contains(session_id),
+            "accordion row should include returned session id {session_id}: {payload}"
+        );
+    }
+    assert!(
+        state["timelineEventCount"].as_u64().unwrap_or_default() > 0,
+        "first daemon history card should be visible after task-entry submit: {payload}"
+    );
+    assert!(
+        state["sseEventCount"].as_u64().unwrap_or_default() > 0,
+        "sidebar should stream at least one SSE card for the created task: {payload}"
+    );
+
+    let daemon_sessions = task_sessions(&harness, task_id).await?;
+    let daemon_branch_ids = daemon_sessions
+        .as_array()
+        .context("daemon sessions should be an array")?
+        .iter()
+        .filter_map(|session| {
+            session["agentfs_branch_id"]
+                .as_str()
+                .or_else(|| session["agentfsBranchId"].as_str())
+        })
+        .collect::<HashSet<_>>();
+    match state["selectedBranchId"].as_str() {
+        Some(selected_branch) => assert!(
+            daemon_branch_ids.contains(selected_branch),
+            "Emacs branch metadata should match daemon sessions: state={state}, daemon={daemon_sessions}"
+        ),
+        None => assert!(
+            daemon_branch_ids.is_empty(),
+            "Emacs should omit branch metadata only when daemon sessions do: state={state}, daemon={daemon_sessions}"
+        ),
+    }
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct PostedTask {
     task_id: String,
@@ -385,6 +505,28 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("building HTTP client")?;
+    let value: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/sessions",
+            harness.daemon_base_url()
+        ))
+        .send()
+        .await
+        .context("requesting task sessions")?
+        .error_for_status()
+        .context("task sessions status")?
+        .json()
+        .await
+        .context("parsing task sessions")?;
+    Ok(value["sessions"].clone())
 }
 
 fn collect_decoded_text(value: &Value, out: &mut Vec<String>) {

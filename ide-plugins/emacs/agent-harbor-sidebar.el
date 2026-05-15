@@ -16,7 +16,9 @@
 (require 'subr-x)
 (require 'agent-harbor-daemon)
 (require 'agent-harbor-rest)
+(require 'agent-harbor-reply)
 (require 'agent-harbor-sse)
+(require 'agent-harbor-task-entry)
 (require 'agent-harbor-timeline)
 
 (declare-function agent-harbor--install-header-line "agent-harbor")
@@ -43,6 +45,7 @@
 (defvar agent-harbor-sidebar--session-events (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--session-history-counts (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--task-diff-files (make-hash-table :test #'equal))
+(defvar agent-harbor-sidebar--task-feedback (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--sse-clients (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--sse-event-count 0)
 (defvar agent-harbor-sidebar--selected-task-id nil)
@@ -55,6 +58,12 @@
     (set-keymap-parent map agent-harbor-timeline-mode-map)
     (define-key map (kbd "RET") #'agent-harbor-sidebar-select-task)
     (define-key map (kbd "TAB") #'agent-harbor-sidebar-tab)
+    (define-key map (kbd "+") #'agent-harbor-sidebar-new-task)
+    (define-key map (kbd "N") #'agent-harbor-sidebar-new-task)
+    (define-key map (kbd "C-c C-r") #'agent-harbor-reply-read-and-submit)
+    (define-key map (kbd "C-c C-m") #'agent-harbor-reply-open-popup)
+    (define-key map (kbd "C-c C-a") #'agent-harbor-reply-quick-approve)
+    (define-key map (kbd "C-c C-x") #'agent-harbor-reply-quick-reject)
     (define-key map (kbd "n") #'agent-harbor-timeline-next-card)
     (define-key map (kbd "p") #'agent-harbor-timeline-previous-card)
     (define-key map (kbd "f") #'agent-harbor-timeline-toggle-auto-follow)
@@ -200,6 +209,38 @@
                   (session (gethash session-id agent-harbor-sidebar--full-sessions)))
         (agent-harbor-sidebar--branch-id session))))
 
+(defun agent-harbor-sidebar--feedback-created-at (feedback)
+  "Return FEEDBACK created timestamp string."
+  (or (agent-harbor-sidebar--get "createdAt" feedback)
+      (agent-harbor-sidebar--get "created_at" feedback)
+      ""))
+
+(defun agent-harbor-sidebar--pending-feedback-for-task (task-id)
+  "Return the oldest pending feedback request for TASK-ID."
+  (car
+   (sort
+    (cl-remove-if-not
+     (lambda (feedback)
+       (equal (agent-harbor-sidebar--get "status" feedback) "pending"))
+     (copy-sequence (or (gethash task-id agent-harbor-sidebar--task-feedback) nil)))
+    (lambda (left right)
+      (string< (agent-harbor-sidebar--feedback-created-at left)
+               (agent-harbor-sidebar--feedback-created-at right))))))
+
+(defun agent-harbor-sidebar--selected-pending-feedback ()
+  "Return pending feedback for the selected task."
+  (when-let ((task-id (agent-harbor-sidebar--selected-task-id)))
+    (agent-harbor-sidebar--pending-feedback-for-task task-id)))
+
+(defun agent-harbor-sidebar--pending-feedback-task-ids ()
+  "Return task ids that have pending feedback."
+  (let (task-ids)
+    (dolist (task agent-harbor-sidebar--tasks)
+      (let ((task-id (agent-harbor-sidebar--task-id task)))
+        (when (and task-id (agent-harbor-sidebar--pending-feedback-for-task task-id))
+          (push task-id task-ids))))
+    (nreverse task-ids)))
+
 (defun agent-harbor-sidebar--event-key (session-id event)
   "Return stable event key for SESSION-ID EVENT."
   (format "%s:%s" session-id (json-encode event)))
@@ -276,6 +317,15 @@
         (puthash task-id (delete-dups files) agent-harbor-sidebar--task-diff-files))
     (error nil)))
 
+(defun agent-harbor-sidebar--refresh-feedback (task-id)
+  "Refresh feedback requests for TASK-ID."
+  (condition-case nil
+      (puthash task-id
+               (agent-harbor-rest-list-feedback-raw task-id)
+               agent-harbor-sidebar--task-feedback)
+    (error
+     (puthash task-id nil agent-harbor-sidebar--task-feedback))))
+
 (defun agent-harbor-sidebar-refresh ()
   "Refresh Agent Harbor sidebar model from the daemon."
   (interactive)
@@ -301,6 +351,7 @@
                      (sessions (agent-harbor-rest-task-sessions task-id)))
                 (puthash task-id sessions agent-harbor-sidebar--task-sessions)
                 (agent-harbor-sidebar--refresh-diff-files task-id)
+                (agent-harbor-sidebar--refresh-feedback task-id)
                 (dolist (session sessions)
                   (when-let ((session-id (agent-harbor-sidebar--session-id session)))
                     (push session-id live-session-ids)
@@ -343,6 +394,7 @@
 (defun agent-harbor-sidebar--insert-task-row (task selected)
   "Insert TASK row, marking SELECTED when non-nil."
   (let* ((task-id (agent-harbor-sidebar--task-id task))
+         (pending-feedback (agent-harbor-sidebar--pending-feedback-for-task task-id))
          (sessions (agent-harbor-sidebar--task-sessions-for task-id))
          (session-ids (mapcar #'agent-harbor-sidebar--session-id sessions))
          (branches (delete-dups
@@ -358,7 +410,37 @@
     (when branches
       (insert (format "    branches: %s\n" (string-join branches ", "))))
     (add-text-properties start (point)
-                         `(agent-harbor-task-id ,task-id read-only t))))
+                         `(agent-harbor-task-id ,task-id
+                           agent-harbor-feedback-pending ,(and pending-feedback t)
+                           read-only t
+                           ,@(when pending-feedback
+                               `(face agent-harbor-feedback-task-row))))))
+
+(defun agent-harbor-sidebar--insert-action-row ()
+  "Insert the sidebar action row."
+  (let ((start (point)))
+    (insert "[New Task]\n")
+    (add-text-properties start (point)
+                         '(agent-harbor-action new-task
+                           mouse-face highlight
+                           read-only t))))
+
+(defun agent-harbor-sidebar--insert-feedback-banner (task-id feedback)
+  "Insert pending feedback banner for TASK-ID and FEEDBACK."
+  (let ((start (point)))
+    (insert (format "Feedback required: %s\n"
+                    (or (agent-harbor-sidebar--get "question" feedback)
+                        "Response required")))
+    (insert (format "Feedback: %s  Task: %s\n"
+                    (agent-harbor-sidebar--get "id" feedback)
+                    task-id))
+    (when (equal (agent-harbor-sidebar--get "type" feedback) "confirmation")
+      (insert "Actions: [Approve] [Reject]\n"))
+    (add-text-properties start (point)
+                         `(face agent-harbor-feedback-banner
+                           agent-harbor-feedback-id ,(agent-harbor-sidebar--get "id" feedback)
+                           agent-harbor-task-id ,task-id
+                           read-only t))))
 
 (defun agent-harbor-sidebar-render ()
   "Render the Agent Harbor sidebar from current model state."
@@ -374,6 +456,8 @@
                         (substring-no-properties (agent-harbor-header-line))))
         (when agent-harbor-sidebar--last-error
           (insert (format "Error: %s\n" agent-harbor-sidebar--last-error)))
+        (insert "\n")
+        (agent-harbor-sidebar--insert-action-row)
         (insert "\n")
         (let ((task-count (length agent-harbor-sidebar--tasks)))
           (insert (format "%s Active Tasks (%d)\n"
@@ -400,6 +484,10 @@
               (when-let ((branch (agent-harbor-sidebar--selected-branch-id)))
                 (insert (format "Branch: %s\n" branch))))
           (insert "Focused: none\n"))
+        (when-let* ((task-id (agent-harbor-sidebar--selected-task-id))
+                    (feedback (agent-harbor-sidebar--pending-feedback-for-task task-id)))
+          (insert "\n")
+          (agent-harbor-sidebar--insert-feedback-banner task-id feedback))
         (insert "\nModified Files\n")
         (let ((files (agent-harbor-sidebar--modified-files)))
           (if files
@@ -407,6 +495,9 @@
             (insert "  None\n")))
         (insert "\n")
         (agent-harbor-timeline-insert (agent-harbor-sidebar--timeline-cards))
+        (agent-harbor-reply-render-overlay
+         (agent-harbor-sidebar--selected-task-id)
+         (agent-harbor-sidebar--selected-pending-feedback))
         (goto-char (min (point-max) point-was))))))
 
 (defun agent-harbor-sidebar-open ()
@@ -474,6 +565,11 @@
     (agent-harbor-sidebar-render)
     task-id))
 
+(defun agent-harbor-sidebar-new-task ()
+  "Open the Agent Harbor task-entry buffer from the sidebar."
+  (interactive)
+  (agent-harbor-task-entry-open))
+
 (defun agent-harbor-sidebar-test-select-task (task-id)
   "Select TASK-ID by exercising the same completion function as RET."
   (let* ((candidate (car (rassoc task-id (agent-harbor-sidebar--completion-candidates)))))
@@ -526,6 +622,24 @@
       (selectedBranchId . ,(agent-harbor-sidebar--selected-branch-id))
       (focusedTitle . ,(and task (agent-harbor-sidebar--task-title task)))
       (focusedStatus . ,(and task (agent-harbor-sidebar--task-status task)))
+      (pendingFeedbackTaskIds . ,(vconcat (agent-harbor-sidebar--pending-feedback-task-ids)))
+      (feedbackBanner . ,(when-let ((feedback (agent-harbor-sidebar--selected-pending-feedback)))
+                           `((feedbackId . ,(agent-harbor-sidebar--get "id" feedback))
+                             (question . ,(agent-harbor-sidebar--get "question" feedback))
+                             (type . ,(agent-harbor-sidebar--get "type" feedback)))))
+      (replyRows . ,(if (agent-harbor-sidebar--selected-pending-feedback) 1 0))
+      (quickActionIds . ,(vconcat
+                          (when (equal (agent-harbor-sidebar--get
+                                        "type"
+                                        (agent-harbor-sidebar--selected-pending-feedback))
+                                       "confirmation")
+                            '("reply-quick-approve" "reply-quick-reject"))))
+      (replyOverlay . ,(when (and (overlayp agent-harbor-reply--overlay)
+                                  (overlay-buffer agent-harbor-reply--overlay))
+                         `((taskId . ,(overlay-get agent-harbor-reply--overlay
+                                                    'agent-harbor-task-id))
+                           (feedbackId . ,(overlay-get agent-harbor-reply--overlay
+                                                        'agent-harbor-feedback-id)))))
       (accordionCollapsed . ,(and agent-harbor-sidebar--accordion-collapsed-p t))
       (timelineEventCount . ,history-total)
       (sseEventCount . ,agent-harbor-sidebar--sse-event-count)
