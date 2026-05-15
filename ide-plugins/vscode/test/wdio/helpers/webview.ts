@@ -283,6 +283,12 @@ export class AgentHarborSidebar {
     });
   }
 
+  async submitVoiceReply(): Promise<void> {
+    await this.inWebview(async () => {
+      await $('[data-testid="reply-voice"]').click();
+    });
+  }
+
   async newTaskForm(): Promise<NewTaskFormSnapshot> {
     return this.inWebview(async () =>
       browser.execute(() => {

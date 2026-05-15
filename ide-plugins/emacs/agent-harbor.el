@@ -24,6 +24,7 @@
 (require 'agent-harbor-task-entry)
 (require 'agent-harbor-workspace)
 (require 'agent-harbor-uri)
+(require 'agent-harbor-voice)
 
 (defgroup agent-harbor nil
   "Agent Harbor editor integration."

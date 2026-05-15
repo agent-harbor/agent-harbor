@@ -226,6 +226,7 @@ impl DefaultServerDependencies {
             pdf_renderer: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
+            voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
         };
 
         Ok(Self {

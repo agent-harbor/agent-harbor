@@ -1,0 +1,339 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    fs::{File, metadata},
+    io::Write,
+    path::PathBuf,
+    time::Duration,
+};
+
+use ah_rest_server::{Server, ServerConfig, dependencies::DefaultServerDependencies};
+use base64::Engine;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use serial_test::serial;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+const RESPONSE_TEXT: &str = "Approved from server always-on voice input";
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ah-rest-voice-{name}-{}.log", Uuid::new_v4()));
+        let file = File::create(&path).expect("create log file");
+        Self { path, file }
+    }
+
+    fn record(&mut self, msg: impl AsRef<str>) {
+        writeln!(self.file, "{}", msg.as_ref()).expect("write log line");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}
+
+struct RunningServer {
+    base_url: String,
+    handle: JoinHandle<()>,
+}
+
+impl RunningServer {
+    async fn stop(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_always_on_stream_segments_and_transcribes_real_wav_chunks() -> anyhow::Result<()> {
+    let mut log = TestLog::new("always-on-stream");
+    std::env::set_var("AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT", RESPONSE_TEXT);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let start: Value = client
+        .post(format!("{}/api/v1/voice/always-on", server.base_url))
+        .json(&json!({ "threshold": 0.02, "silenceMs": 20 }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("start: {start}"));
+    let stream_id = start["streamId"].as_str().expect("stream id");
+
+    let voiced = wav_bytes(16_000, 1600, 0.25);
+    let voiced_hash = blake3::hash(&voiced).to_hex().to_string();
+    let first: Value = client
+        .post(format!(
+            "{}/api/v1/voice/always-on/{stream_id}/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .header("x-agent-harbor-voice-sequence", "0")
+        .body(voiced.clone())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("first chunk: {first}"));
+    assert_eq!(first["audioBytes"], voiced.len());
+    assert_eq!(first["audioBlake3"], voiced_hash);
+    assert_eq!(first["openSegment"], true);
+    assert_eq!(first["transcriptions"].as_array().unwrap().len(), 0);
+
+    let silence = wav_bytes(16_000, 800, 0.0);
+    let silence_hash = blake3::hash(&silence).to_hex().to_string();
+    let second: Value = client
+        .post(format!(
+            "{}/api/v1/voice/always-on/{stream_id}/chunks",
+            server.base_url
+        ))
+        .json(&json!({
+            "audioBase64": base64::engine::general_purpose::STANDARD.encode(&silence),
+            "contentType": "audio/wav",
+            "sequence": 1,
+            "last": true
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("second chunk: {second}"));
+    assert_eq!(second["audioBytes"], silence.len());
+    assert_eq!(second["audioBlake3"], silence_hash);
+    assert_eq!(second["openSegment"], false);
+    assert_eq!(second["vad"]["mode"], "always-on-server-segmentation");
+    assert_eq!(
+        second["transcriptions"][0]["correctedTranscript"],
+        RESPONSE_TEXT
+    );
+    assert!(
+        second["segments"][0]["startSample"].as_u64().unwrap() <= 1,
+        "sine fixture should start voice at the first non-zero sample: {second}"
+    );
+    assert_eq!(second["segments"][0]["endSample"], 1600);
+    let segment_samples = second["segments"][0]["endSample"].as_u64().unwrap()
+        - second["segments"][0]["startSample"].as_u64().unwrap();
+    assert_eq!(
+        second["transcriptions"][0]["audioBytes"],
+        44 + segment_samples * 2,
+        "closed segment transcription must use the voiced segment WAV, not the silence chunk"
+    );
+    assert_ne!(second["transcriptions"][0]["audioBytes"], silence.len());
+
+    let finalized: Value = client
+        .delete(format!(
+            "{}/api/v1/voice/always-on/{stream_id}",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("finalized: {finalized}"));
+    assert_eq!(finalized["closedSegments"], 1);
+    assert_eq!(finalized["openSegment"], false);
+
+    let missing = client
+        .delete(format!(
+            "{}/api/v1/voice/always-on/{stream_id}",
+            server.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_endpoints_reject_bad_inputs_and_bound_streams() -> anyhow::Result<()> {
+    std::env::set_var("AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT", RESPONSE_TEXT);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let bad_content_type = client
+        .post(format!("{}/api/v1/voice/transcriptions", server.base_url))
+        .header("content-type", "text/plain")
+        .body(wav_bytes(16_000, 8, 0.25))
+        .send()
+        .await?;
+    assert_eq!(
+        bad_content_type.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    let invalid_wav = client
+        .post(format!("{}/api/v1/voice/transcriptions", server.base_url))
+        .header("content-type", "audio/wav")
+        .body("not wav")
+        .send()
+        .await?;
+    assert_eq!(invalid_wav.status(), StatusCode::BAD_REQUEST);
+
+    let empty_audio = client
+        .post(format!("{}/api/v1/voice/transcriptions", server.base_url))
+        .header("content-type", "audio/wav")
+        .body(Vec::new())
+        .send()
+        .await?;
+    assert_eq!(empty_audio.status(), StatusCode::BAD_REQUEST);
+
+    let oversized_audio = client
+        .post(format!("{}/api/v1/voice/transcriptions", server.base_url))
+        .header("content-type", "audio/wav")
+        .body(vec![0_u8; 16 * 1024 * 1024 + 1])
+        .send()
+        .await?;
+    assert_eq!(oversized_audio.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let missing_stream = client
+        .post(format!(
+            "{}/api/v1/voice/always-on/missing-stream/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .body(wav_bytes(16_000, 8, 0.25))
+        .send()
+        .await?;
+    assert_eq!(missing_stream.status(), StatusCode::NOT_FOUND);
+
+    let start: Value = client
+        .post(format!("{}/api/v1/voice/always-on", server.base_url))
+        .json(&json!({ "threshold": 0.02, "silenceMs": 20 }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let stream_id = start["streamId"].as_str().expect("stream id");
+    client
+        .delete(format!(
+            "{}/api/v1/voice/always-on/{stream_id}",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?;
+    let deleted_stream = client
+        .post(format!(
+            "{}/api/v1/voice/always-on/{stream_id}/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .body(wav_bytes(16_000, 8, 0.25))
+        .send()
+        .await?;
+    assert_eq!(deleted_stream.status(), StatusCode::NOT_FOUND);
+
+    let mut stream_ids = Vec::new();
+    for _ in 0..64 {
+        let response: Value = client
+            .post(format!("{}/api/v1/voice/always-on", server.base_url))
+            .json(&json!({}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        stream_ids.push(response["streamId"].as_str().expect("stream id").to_string());
+    }
+    let too_many = client
+        .post(format!("{}/api/v1/voice/always-on", server.base_url))
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
+    for stream_id in stream_ids {
+        client
+            .delete(format!(
+                "{}/api/v1/voice/always-on/{stream_id}",
+                server.base_url
+            ))
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+
+    server.stop().await;
+    Ok(())
+}
+
+async fn start_server() -> anyhow::Result<RunningServer> {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        enable_cors: true,
+        ..Default::default()
+    };
+    let deps = DefaultServerDependencies::new(config.clone()).await?;
+    let server = Server::with_state(config, deps.into_state()).await?;
+    let bound = server.bind().await?;
+    let addr = bound.local_addr();
+    let base_url = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        bound.serve().await.expect("server should run");
+    });
+    wait_for_health(&base_url).await;
+    Ok(RunningServer { base_url, handle })
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = client.get(format!("{base_url}/api/v1/healthz")).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn wav_bytes(sample_rate: u32, samples: u32, amplitude: f32) -> Vec<u8> {
+    let data_bytes = samples * 2;
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2_u16.to_le_bytes());
+    bytes.extend_from_slice(&16_u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    for index in 0..samples {
+        let phase = (index as f32 / sample_rate as f32) * 440.0 * std::f32::consts::TAU;
+        let sample = (phase.sin() * i16::MAX as f32 * amplitude) as i16;
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}

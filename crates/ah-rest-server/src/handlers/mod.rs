@@ -30,4 +30,5 @@ pub mod snapshots;
 pub mod starting_points;
 pub mod tasks;
 pub mod user;
+pub mod voice;
 pub mod workspaces;

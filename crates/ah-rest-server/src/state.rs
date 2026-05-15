@@ -192,6 +192,131 @@ impl EditorWindowRegistry {
     }
 }
 
+/// Bounded in-memory store for always-on voice streams.
+#[derive(Default)]
+pub struct VoiceAlwaysOnStore {
+    inner: RwLock<HashMap<String, VoiceAlwaysOnSession>>,
+}
+
+impl VoiceAlwaysOnStore {
+    /// Maximum number of concurrently tracked always-on voice sessions.
+    pub const MAX_STREAMS: usize = 64;
+
+    /// Create a new empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a new session. Returns an error when the bounded store is full.
+    pub async fn insert(
+        &self,
+        options: VoiceAlwaysOnOptions,
+    ) -> Result<VoiceAlwaysOnSessionSnapshot, String> {
+        let mut guard = self.inner.write().await;
+        if guard.len() >= Self::MAX_STREAMS {
+            return Err(format!(
+                "too many always-on voice streams; maximum is {}",
+                Self::MAX_STREAMS
+            ));
+        }
+        let stream_id = uuid::Uuid::new_v4().to_string();
+        let session = VoiceAlwaysOnSession::new(stream_id.clone(), options);
+        let snapshot = session.snapshot();
+        guard.insert(stream_id, session);
+        Ok(snapshot)
+    }
+
+    /// Apply a mutation to one session and return its result.
+    pub async fn with_session<R>(
+        &self,
+        stream_id: &str,
+        update: impl FnOnce(&mut VoiceAlwaysOnSession) -> R,
+    ) -> Option<R> {
+        let mut guard = self.inner.write().await;
+        guard.get_mut(stream_id).map(update)
+    }
+
+    /// Remove and return one session.
+    pub async fn remove(&self, stream_id: &str) -> Option<VoiceAlwaysOnSession> {
+        let mut guard = self.inner.write().await;
+        guard.remove(stream_id)
+    }
+}
+
+/// Tunable VAD settings for an always-on voice stream.
+#[derive(Clone, Debug)]
+pub struct VoiceAlwaysOnOptions {
+    pub threshold: f32,
+    pub silence_ms: u32,
+}
+
+impl Default for VoiceAlwaysOnOptions {
+    fn default() -> Self {
+        Self {
+            threshold: 0.02,
+            silence_ms: 250,
+        }
+    }
+}
+
+/// Mutable per-stream VAD state.
+#[derive(Clone, Debug)]
+pub struct VoiceAlwaysOnSession {
+    pub stream_id: String,
+    pub options: VoiceAlwaysOnOptions,
+    pub sample_rate: Option<u32>,
+    pub next_sample: usize,
+    pub next_sequence: u64,
+    pub in_voice: bool,
+    pub segment_start_sample: usize,
+    pub segment_peak_amplitude: f32,
+    pub trailing_silence_samples: usize,
+    pub closed_segments: usize,
+    pub segment_samples: Vec<f32>,
+}
+
+impl VoiceAlwaysOnSession {
+    fn new(stream_id: String, options: VoiceAlwaysOnOptions) -> Self {
+        Self {
+            stream_id,
+            options,
+            sample_rate: None,
+            next_sample: 0,
+            next_sequence: 0,
+            in_voice: false,
+            segment_start_sample: 0,
+            segment_peak_amplitude: 0.0,
+            trailing_silence_samples: 0,
+            closed_segments: 0,
+            segment_samples: Vec::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> VoiceAlwaysOnSessionSnapshot {
+        VoiceAlwaysOnSessionSnapshot {
+            stream_id: self.stream_id.clone(),
+            threshold: self.options.threshold,
+            silence_ms: self.options.silence_ms,
+            next_sequence: self.next_sequence,
+            sample_rate: self.sample_rate,
+            in_voice: self.in_voice,
+            closed_segments: self.closed_segments,
+        }
+    }
+}
+
+/// Serializable snapshot shape used by handlers without exposing locks.
+#[derive(Clone, Debug)]
+pub struct VoiceAlwaysOnSessionSnapshot {
+    pub stream_id: String,
+    pub threshold: f32,
+    pub silence_ms: u32,
+    pub next_sequence: u64,
+    pub sample_rate: Option<u32>,
+    pub in_voice: bool,
+    pub closed_segments: usize,
+}
+
 /// Shared server state
 #[derive(Clone)]
 pub struct AppState {
@@ -277,4 +402,7 @@ pub struct AppState {
 
     /// Tenant-scoped in-memory editor window focus broker.
     pub editor_windows: Arc<EditorWindowRegistry>,
+
+    /// Bounded store for server-side always-on voice VAD sessions.
+    pub voice_always_on: Arc<VoiceAlwaysOnStore>,
 }

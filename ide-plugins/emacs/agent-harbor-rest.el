@@ -387,6 +387,57 @@
                      "/feedback/" (url-hexify-string feedback-id) "/respond")))
     (agent-harbor-rest-json-request "POST" url payload)))
 
+(defun agent-harbor-rest-transcribe-wav-file (path &optional base-url)
+  "Upload WAV file PATH to the daemon transcription endpoint from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/voice/transcriptions")))
+    (agent-harbor-rest--decode-json-string
+     (decode-coding-string
+      (agent-harbor-rest-bytes-request
+       "POST"
+       url
+       (with-temp-buffer
+         (set-buffer-multibyte nil)
+         (insert-file-contents-literally path)
+         (buffer-string))
+       "audio/wav")
+      'utf-8))))
+
+(defun agent-harbor-rest-voice-always-on-start (&optional options base-url)
+  "Start an always-on voice stream with OPTIONS from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/voice/always-on")))
+    (agent-harbor-rest-json-request "POST" url (or options '()))))
+
+(defun agent-harbor-rest-voice-always-on-chunk (stream-id path sequence last &optional base-url)
+  "Upload WAV PATH as always-on stream STREAM-ID chunk SEQUENCE.
+When LAST is non-nil, the daemon finalizes any open VAD segment for the
+stream."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/voice/always-on/" (url-hexify-string stream-id) "/chunks")))
+    (agent-harbor-rest-json-request
+     "POST"
+     url
+     `((audioBase64 . ,(base64-encode-string
+                        (with-temp-buffer
+                          (set-buffer-multibyte nil)
+                          (insert-file-contents-literally path)
+                          (buffer-string))
+                        t))
+       (contentType . "audio/wav")
+       (sequence . ,sequence)
+       (last . ,(if last t :false))))))
+
+(defun agent-harbor-rest-voice-always-on-stop (stream-id &optional base-url)
+  "Finalize and drop always-on voice STREAM-ID from BASE-URL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/voice/always-on/" (url-hexify-string stream-id))))
+    (agent-harbor-rest-json-request "DELETE" url nil)))
+
 (provide 'agent-harbor-rest)
 
 ;;; agent-harbor-rest.el ends here

@@ -242,7 +242,11 @@ When FEEDBACK is nil, remove any existing overlay."
                    (with-current-buffer reply-buffer
                      (buffer-substring-no-properties (point-min) (point-max)))
                  ""))
-      (voiceEnabled . :false)
+      (voiceEnabled . ,(if (not (eq (and (boundp 'agent-harbor-voice-mode)
+                                         agent-harbor-voice-mode)
+                                    'disabled))
+                           t
+                         :false))
       (popupVisible . ,(if popup-visible t :false))
       (lastError . ,(and (buffer-live-p reply-buffer)
                          (with-current-buffer reply-buffer

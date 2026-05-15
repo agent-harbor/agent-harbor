@@ -197,6 +197,10 @@ function M.post_json(url, body, opts)
   return M.json_request("POST", url, body or {}, opts)
 end
 
+function M.delete_json(url, opts)
+  return M.json_request("DELETE", url, nil, opts)
+end
+
 function M.health(base_url, opts)
   local normalized = M.normalize_url(base_url)
   local candidates = {
@@ -325,6 +329,38 @@ function M.respond_feedback(base_url, task_id, feedback_id, payload, opts)
     payload,
     opts
   )
+end
+
+function M.transcribe_wav(base_url, wav_bytes, opts)
+  local response = M.bytes_request(
+    "POST",
+    M.api_base_url(base_url) .. "/voice/transcriptions",
+    wav_bytes,
+    vim.tbl_extend("force", opts or {}, { content_type = "audio/wav" })
+  )
+  return decode_json(response)
+end
+
+function M.voice_always_on_start(base_url, opts)
+  return M.post_json(M.api_base_url(base_url) .. "/voice/always-on", opts or { threshold = 0.02, silenceMs = 25 })
+end
+
+function M.voice_always_on_chunk(base_url, stream_id, wav_bytes, sequence, last, opts)
+  local payload = {
+    audioBase64 = vim.base64.encode(wav_bytes),
+    contentType = "audio/wav",
+    sequence = sequence,
+    last = last == true,
+  }
+  return M.post_json(
+    M.api_base_url(base_url) .. "/voice/always-on/" .. path_escape(stream_id) .. "/chunks",
+    payload,
+    opts
+  )
+end
+
+function M.voice_always_on_stop(base_url, stream_id, opts)
+  return M.delete_json(M.api_base_url(base_url) .. "/voice/always-on/" .. path_escape(stream_id), opts)
 end
 
 function M.list_branches(base_url, opts)

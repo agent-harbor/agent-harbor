@@ -1275,7 +1275,7 @@
 
 ** M27: Voice input — all three editors
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M7 M11 M15
    :END:
 
@@ -1289,28 +1289,47 @@
       and send a transcribed reply to the focused task.
 
 *** Deliverables
-    - [ ] VS Code: =MediaRecorder= in the webview, streamed via =postMessage=
+    - [X] VS Code: =MediaRecorder= in the webview, streamed via =postMessage=
       to the extension host, forwarded to the daemon's transcription endpoint.
-    - [ ] Emacs: =agent-harbor-voice.el= using external recorder (=sox= /
+    - [X] Emacs: =agent-harbor-voice.el= using external recorder (=sox= /
       =arecord=) + REST upload.
-    - [ ] Neovim: =lua/agent-harbor/voice.lua= using =vim.uv.spawn= with the
+    - [X] Neovim: =lua/agent-harbor/voice.lua= using =vim.uv.spawn= with the
       same recorder selection.
-    - [ ] Always-on mode with VAD-based segmentation (server-side; clients
+    - [X] Always-on mode with VAD-based segmentation (server-side; clients
       stream raw audio).
+      The daemon exposes =POST /api/v1/voice/always-on=,
+      =POST /api/v1/voice/always-on/:streamId/chunks=, and
+      =DELETE /api/v1/voice/always-on/:streamId= for bounded always-on
+      sessions. Chunks validate real WAV bytes, preserve byte/hash evidence,
+      derive segment boundaries from sample amplitudes and silence windows, and
+      transcribe closed VAD segments through the configured provider.
 
 *** Verification
     - test_name: e2e_vscode_voice_click_to_talk
       file: ide-plugins/vscode/test/wdio/specs/ui/voice.e2e.ts
       description: With a fixture audio source returning a known transcript, clicking record and stopping sends the transcript to the focused task through REST, emits the expected SSE/history event, and advances the waiting feedback state
-      status: pending
+      status: passed
+      result: Passed with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp yarn --cwd ide-plugins/vscode test:wdio:voice=.
+    - test_name: voice_always_on_stream_segments_and_transcribes_real_wav_chunks
+      file: crates/ah-rest-server/tests/voice.rs
+      description: Public always-on stream endpoints accept real WAV chunks, validate byte hashes, keep server-side VAD state across chunks, close a voiced segment after silence, return the corrected fixture transcript, and finalize/drop the stream
+      status: passed
+      result: Passed with =just test-rust-package ah-rest-server voice=.
+    - test_name: voice_endpoints_reject_bad_inputs_and_bound_streams
+      file: crates/ah-rest-server/tests/voice.rs
+      description: Voice endpoints reject invalid content type, invalid WAV bytes, empty audio, oversized audio, missing/deleted stream ids, and more than 64 concurrent always-on streams
+      status: passed
+      result: Passed with =just test-rust-package ah-rest-server voice=.
     - test_name: scenario_emacs_voice_click_to_talk
       file: tests/ide-e2e/emacs/tests/voice.rs
       description: Emacs records a fixture wav file, receives the known transcript, sends it to the focused task through REST, emits the expected SSE/history event, and advances the waiting feedback state
-      status: pending
+      status: passed
+      result: Passed with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test voice=.
     - test_name: scenario_neovim_voice_click_to_talk
       file: tests/ide-e2e/vim/tests/voice.rs
       description: Neovim records a fixture wav file, receives the known transcript, sends it to the focused task through REST, emits the expected SSE/history event, and advances the waiting feedback state
-      status: pending
+      status: passed
+      result: Passed with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test voice=.
 
 ** M28: AgentFS CAS blob store + identifier scheme
    :PROPERTIES:

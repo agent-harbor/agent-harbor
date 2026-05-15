@@ -10,6 +10,7 @@ local task_entry = require("agent-harbor.task-entry")
 local mux = require("agent-harbor.mux")
 local scm = require("agent-harbor.scm")
 local uri = require("agent-harbor.uri")
+local voice = require("agent-harbor.voice")
 
 local M = {}
 
@@ -69,6 +70,36 @@ local function define_commands()
     end
   end, { bang = true })
 
+  vim.api.nvim_create_user_command("AgentHarborVoiceReply", function()
+    voice.reply_submit()
+  end, {})
+
+  vim.api.nvim_create_user_command("AgentHarborVoice", function(opts)
+    local mode = opts.args
+    if mode == "start" then
+      voice.always_on_start()
+      return
+    end
+    if mode == "stop" then
+      voice.always_on_stop()
+      return
+    end
+    if mode == "finalize" then
+      voice.always_on_finalize()
+      return
+    end
+    if mode == "click-to-talk" or mode == "hold-to-talk" or mode == "always-on" or mode == "disabled" then
+      config.get().voice.mode = mode
+      return
+    end
+    error("unsupported AgentHarborVoice subcommand: " .. mode)
+  end, {
+    nargs = 1,
+    complete = function()
+      return { "click-to-talk", "hold-to-talk", "always-on", "disabled", "start", "stop", "finalize" }
+    end,
+  })
+
   vim.api.nvim_create_user_command("AgentHarborDaemon", function(opts)
     local subcommand = opts.args == "" and "status" or opts.args
     if subcommand ~= "status" then
@@ -103,6 +134,7 @@ M.highlights = highlights
 M.mux = mux
 M.panel = panel
 M.reply = reply
+M.voice = voice
 M.task_entry = task_entry
 M.scm = scm
 M.uri = uri

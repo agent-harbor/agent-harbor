@@ -102,6 +102,16 @@ interface WorkspaceDefaults {
   };
 }
 
+type VoiceMode = 'disabled' | 'click-to-talk' | 'hold-to-talk' | 'always-on';
+
+declare global {
+  interface Window {
+    webkitAudioContext?: typeof AudioContext;
+    __agentHarborVoiceFixtureBase64?: string;
+    __agentHarborVoiceMode?: VoiceMode;
+  }
+}
+
 const bridge = createAgentHarborWebviewBridge();
 const byteStringKeys = new Set([
   'command',
@@ -663,6 +673,11 @@ function App() {
   const [replyDraft, setReplyDraft] = createSignal('');
   const [replyMode, setReplyMode] = createSignal<ReplyInputMode>('single-line');
   const [isSubmittingReply, setIsSubmittingReply] = createSignal(false);
+  const [isRecordingVoice, setIsRecordingVoice] = createSignal(false);
+  const [voiceMode, setVoiceMode] = createSignal<VoiceMode>(
+    window.__agentHarborVoiceMode ?? 'click-to-talk',
+  );
+  const [alwaysOnStreamId, setAlwaysOnStreamId] = createSignal<string | undefined>();
   const [replyError, setReplyError] = createSignal<string | undefined>();
   const [mode, setMode] = createSignal<DraftTaskEntryMode>(restored.mode ?? 'timeline');
   const [newTaskForm, setNewTaskForm] =
@@ -902,6 +917,19 @@ function App() {
       persistState({ selectedTaskId: taskId, mode: 'timeline' });
     });
     bridge.ready();
+    void bridge
+      .request('getVoiceMode')
+      .then(mode => {
+        if (
+          mode === 'disabled' ||
+          mode === 'click-to-talk' ||
+          mode === 'hold-to-talk' ||
+          mode === 'always-on'
+        ) {
+          setVoiceMode(window.__agentHarborVoiceMode ?? mode);
+        }
+      })
+      .catch(() => undefined);
     void refreshSessions();
     refreshTimer = setInterval(() => void refreshSessions(), 500);
     requestAnimationFrame(() => {
@@ -1095,6 +1123,162 @@ function App() {
       return;
     }
     void submitFeedbackResponse(vm.responsePayload);
+  };
+
+  const blobToBase64 = async (blob: Blob): Promise<string> => {
+    const buffer = await blob.arrayBuffer();
+    let binary = '';
+    for (const byte of new Uint8Array(buffer)) {
+      binary += String.fromCharCode(byte);
+    }
+    return btoa(binary);
+  };
+
+  const encodeWav = (chunks: Float32Array[], sampleRate: number): Blob => {
+    const sampleCount = chunks.reduce((total, chunk) => total + chunk.length, 0);
+    const buffer = new ArrayBuffer(44 + sampleCount * 2);
+    const view = new DataView(buffer);
+    const writeString = (offset: number, value: string) => {
+      for (let index = 0; index < value.length; index += 1) {
+        view.setUint8(offset + index, value.charCodeAt(index));
+      }
+    };
+    writeString(0, 'RIFF');
+    view.setUint32(4, 36 + sampleCount * 2, true);
+    writeString(8, 'WAVE');
+    writeString(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeString(36, 'data');
+    view.setUint32(40, sampleCount * 2, true);
+    let offset = 44;
+    for (const chunk of chunks) {
+      for (const sample of chunk) {
+        const clamped = Math.max(-1, Math.min(1, sample));
+        view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+        offset += 2;
+      }
+    }
+    return new Blob([buffer], { type: 'audio/wav' });
+  };
+
+  const recordVoiceBlob = async (): Promise<Blob> => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      throw new Error('MediaRecorder is unavailable');
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const AudioContextCtor = window.AudioContext ?? window.webkitAudioContext;
+    if (!AudioContextCtor) {
+      throw new Error('AudioContext is unavailable');
+    }
+    const context = new AudioContextCtor({ sampleRate: 16000 });
+    const source = context.createMediaStreamSource(stream);
+    const processor = context.createScriptProcessor(4096, 1, 1);
+    const pcmChunks: Float32Array[] = [];
+    processor.onaudioprocess = event => {
+      pcmChunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+    };
+    source.connect(processor);
+    processor.connect(context.destination);
+    try {
+      const recorder = new MediaRecorder(stream);
+      const chunks: BlobPart[] = [];
+      recorder.addEventListener('dataavailable', event => {
+        if (event.data.size > 0) {
+          chunks.push(event.data);
+        }
+      });
+      recorder.start(250);
+      await new Promise(resolve => setTimeout(resolve, 1600));
+      await new Promise<void>((resolve, reject) => {
+        recorder.addEventListener('stop', () => resolve(), { once: true });
+        recorder.addEventListener('error', event => reject(event), { once: true });
+        recorder.stop();
+      });
+      void chunks;
+      return encodeWav(pcmChunks, context.sampleRate);
+    } finally {
+      processor.disconnect();
+      source.disconnect();
+      void context.close();
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+    }
+  };
+
+  const submitVoiceFeedbackResponse = async () => {
+    const vm = replyInputVm();
+    if (!vm.enabled || isRecordingVoice() || isSubmittingReply()) {
+      return;
+    }
+    const mode = window.__agentHarborVoiceMode ?? voiceMode();
+    if (mode === 'disabled') {
+      setReplyError('Agent Harbor voice input is disabled');
+      return;
+    }
+    setIsRecordingVoice(true);
+    setReplyError(undefined);
+    try {
+      let transcription: { correctedTranscript?: string; transcript?: string };
+      const base64Audio =
+        window.__agentHarborVoiceFixtureBase64 ?? (await blobToBase64(await recordVoiceBlob()));
+      if (mode === 'always-on') {
+        const started = (await bridge.request('startAlwaysOnVoice', {
+          threshold: 0.02,
+          silenceMs: 25,
+        })) as { streamId?: string };
+        const streamId = started.streamId;
+        if (!streamId) {
+          throw new Error('always-on voice stream did not return a stream id');
+        }
+        setAlwaysOnStreamId(streamId);
+        try {
+          const chunk = (await bridge.request(
+            'pushAlwaysOnVoiceChunk',
+            streamId,
+            base64Audio,
+            0,
+            true,
+          )) as { transcriptions?: { correctedTranscript?: string; transcript?: string }[] };
+          transcription = chunk.transcriptions?.[0] ?? {};
+        } finally {
+          await bridge.request('stopAlwaysOnVoice', streamId);
+          setAlwaysOnStreamId(undefined);
+        }
+      } else {
+        transcription = await bridge.request('transcribeVoiceAudio', base64Audio);
+      }
+      const text = (transcription.correctedTranscript ?? transcription.transcript ?? '').trim();
+      if (!text) {
+        throw new Error('Voice transcription returned an empty transcript');
+      }
+      setReplyDraft(text);
+      const nextVm = new ReplyInputVM({
+        pendingFeedback: selectedTaskFeedback(),
+        draft: text,
+        mode: replyMode(),
+        isSubmitting: false,
+        ...(selectedTask() !== undefined
+          ? {
+              task: {
+                taskId: selectedTask()!.taskId,
+                taskTitle: selectedTask()!.title,
+              },
+            }
+          : {}),
+      });
+      await submitFeedbackResponse(nextVm.responsePayload);
+    } catch (voiceError) {
+      setReplyError(voiceError instanceof Error ? voiceError.message : String(voiceError));
+    } finally {
+      setIsRecordingVoice(false);
+    }
   };
 
   const selectedAccordionItem = createMemo(() =>
@@ -1382,6 +1566,26 @@ function App() {
                   }
                 >
                   {replyMode() === 'single-line' ? 'Multi' : 'Single'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="reply-voice"
+                  data-voice-mode={voiceMode()}
+                  data-always-on-stream-id={alwaysOnStreamId() ?? ''}
+                  disabled={!replyInputVm().enabled || isRecordingVoice() || isSubmittingReply()}
+                  onClick={() => void submitVoiceFeedbackResponse()}
+                >
+                  {isRecordingVoice()
+                    ? voiceMode() === 'always-on'
+                      ? 'Streaming'
+                      : voiceMode() === 'hold-to-talk'
+                        ? 'Holding'
+                        : 'Listening'
+                    : voiceMode() === 'always-on'
+                      ? 'Always'
+                      : voiceMode() === 'hold-to-talk'
+                        ? 'Hold'
+                        : 'Voice'}
                 </button>
               </div>
 

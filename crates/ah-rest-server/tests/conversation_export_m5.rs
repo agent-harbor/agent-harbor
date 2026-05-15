@@ -81,6 +81,7 @@ async fn spawn_export_server(
         pdf_renderer,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
+        voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
     };
 
     let server = Server::with_state(config, state).await?;

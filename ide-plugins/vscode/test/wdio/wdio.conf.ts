@@ -507,6 +507,9 @@ export const config: Options.Testrunner = {
 
     if (mode === 'activation') {
       resolveLoopDriverScript();
+      if (specs.some(spec => spec.endsWith(path.join('ui', 'voice.e2e.ts')))) {
+        process.env['AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT'] = 'Approved from VS Code voice input';
+      }
       const harness = await startRealDaemon(harnessPaths.root, harnessPaths.webuiPidFilePath);
       harnessChild = harness.child;
       process.env['AH_VSCODE_E2E_DAEMON_PID'] = harness.webuiPid.pid.toString();

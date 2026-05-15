@@ -43,6 +43,7 @@
     "test:wdio:daemon-discovery": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/smoke/daemon-discovery.e2e.ts",
     "test:wdio:single-task-impl-then-review": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts",
     "test:wdio:feedback-immediate-response": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/feedback-request-immediate-response.e2e.ts",
+    "test:wdio:voice": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/ui/voice.e2e.ts",
     "test:wdio:feedback-delayed-response": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/feedback-request-delayed-response.e2e.ts",
     "test:wdio:webview-retention": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/ui/webview-retention.e2e.ts",
     "test:wdio:chat-sessions": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/ui/chat-sessions.e2e.ts",
@@ -151,6 +152,13 @@
           "enum": ["webview", "chat-sessions", "both"],
           "scope": "machine-overridable",
           "markdownDescription": "Surface used for Agent Harbor task activity. `webview` keeps the bespoke sidebar, `chat-sessions` publishes tasks through Agent HQ chat sessions, and `both` enables both surfaces."
+        },
+        "agentHarbor.voiceInput.mode": {
+          "type": "string",
+          "default": "click-to-talk",
+          "enum": ["disabled", "click-to-talk", "hold-to-talk", "always-on"],
+          "scope": "machine-overridable",
+          "markdownDescription": "Voice input mode for feedback replies."
         },
         "agentHarbor.newTask.agentType": {
           "type": "string",

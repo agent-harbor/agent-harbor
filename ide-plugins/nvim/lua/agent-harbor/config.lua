@@ -55,6 +55,11 @@ local defaults = {
   reply = {
     overlay_height = 5,
   },
+  voice = {
+    mode = "click-to-talk",
+    fixture_wav = nil,
+    record_seconds = 2,
+  },
   cross_task_files = "preview",
   workspace = {
     on_switch_modified = "prompt",

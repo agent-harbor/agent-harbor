@@ -170,6 +170,16 @@ endpoints:
     scenarios: [complete-rest-m4-binary-recording-append]
   - endpoint: POST /api/v1/sessions/{id}/recording/finalize
     scenarios: [complete-rest-m4-binary-recording-append]
+  - endpoint: POST /api/v1/voice/transcriptions
+    scenarios: [editor-support-m27-voice-input]
+  - endpoint: POST /api/v1/voice/transcriptions/json
+    scenarios: [editor-support-m27-voice-input]
+  - endpoint: POST /api/v1/voice/always-on
+    scenarios: [editor-support-m27-voice-input]
+  - endpoint: POST /api/v1/voice/always-on/{stream_id}/chunks
+    scenarios: [editor-support-m27-voice-input]
+  - endpoint: DELETE /api/v1/voice/always-on/{stream_id}
+    scenarios: [editor-support-m27-voice-input]
   - endpoint: GET /api/v1/agents
     scenarios: [complete-rest-harness-foundation]
   - endpoint: GET /api/v1/runtimes

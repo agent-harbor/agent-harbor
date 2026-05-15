@@ -312,6 +312,32 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       return this.openAgentFsPreview(args);
     }
 
+    if (method === 'transcribeVoiceAudio') {
+      return this.transcribeVoiceAudio(args);
+    }
+
+    if (method === 'transcribeVoiceFixture') {
+      return this.transcribeVoiceFixture();
+    }
+
+    if (method === 'getVoiceMode') {
+      return vscode.workspace
+        .getConfiguration('agentHarbor')
+        .get<string>('voiceInput.mode', 'click-to-talk');
+    }
+
+    if (method === 'startAlwaysOnVoice') {
+      return this.startAlwaysOnVoice(args);
+    }
+
+    if (method === 'pushAlwaysOnVoiceChunk') {
+      return this.pushAlwaysOnVoiceChunk(args);
+    }
+
+    if (method === 'stopAlwaysOnVoice') {
+      return this.stopAlwaysOnVoice(args);
+    }
+
     const client = await this.daemonClient();
     if (method === 'getSessionEventsHistory') {
       const [sessionId, limit] = args;
@@ -375,6 +401,114 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
     const opened = await this.agentfs.openPreview(payload.uri);
     this.output.appendLine(`Agent Harbor opened agentfs preview ${opened}`);
     return opened;
+  }
+
+  private async transcribeVoiceFixture(): Promise<unknown> {
+    const fixturePath = process.env['AH_VOICE_FIXTURE_WAV'];
+    if (!fixturePath) {
+      throw new Error('AH_VOICE_FIXTURE_WAV is not configured');
+    }
+    const bytes = await fs.readFile(fixturePath);
+    return this.transcribeVoiceBytes(bytes);
+  }
+
+  private async transcribeVoiceAudio(args: unknown[]): Promise<unknown> {
+    const [base64Audio] = args;
+    if (typeof base64Audio !== 'string' || base64Audio.length === 0) {
+      throw new Error('transcribeVoiceAudio requires base64 WAV audio');
+    }
+    return this.transcribeVoiceBytes(Buffer.from(base64Audio, 'base64'));
+  }
+
+  private async transcribeVoiceBytes(bytes: Uint8Array): Promise<unknown> {
+    const client = await this.daemonClient();
+    const response = await fetch(`${client.apiBaseUrl}/voice/transcriptions`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'audio/wav',
+      },
+      body: Buffer.from(bytes),
+    });
+    if (!response.ok) {
+      throw new Error(
+        `voice transcription failed with HTTP ${response.status}: ${await response.text()}`,
+      );
+    }
+    return response.json();
+  }
+
+  private async startAlwaysOnVoice(args: unknown[]): Promise<unknown> {
+    const [options] = args;
+    const client = await this.daemonClient();
+    const response = await fetch(`${client.apiBaseUrl}/voice/always-on`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(isRecord(options) ? options : {}),
+    });
+    if (!response.ok) {
+      throw new Error(
+        `always-on voice start failed with HTTP ${response.status}: ${await response.text()}`,
+      );
+    }
+    return response.json();
+  }
+
+  private async pushAlwaysOnVoiceChunk(args: unknown[]): Promise<unknown> {
+    const [streamId, base64Audio, sequence, last] = args;
+    if (typeof streamId !== 'string' || streamId.length === 0) {
+      throw new Error('pushAlwaysOnVoiceChunk requires a stream id');
+    }
+    if (typeof base64Audio !== 'string' || base64Audio.length === 0) {
+      throw new Error('pushAlwaysOnVoiceChunk requires base64 WAV audio');
+    }
+    const client = await this.daemonClient();
+    const response = await fetch(
+      `${client.apiBaseUrl}/voice/always-on/${encodeURIComponent(streamId)}/chunks`,
+      {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          audioBase64: base64Audio,
+          contentType: 'audio/wav',
+          sequence: typeof sequence === 'number' ? sequence : undefined,
+          last: last === true,
+        }),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(
+        `always-on voice chunk failed with HTTP ${response.status}: ${await response.text()}`,
+      );
+    }
+    return response.json();
+  }
+
+  private async stopAlwaysOnVoice(args: unknown[]): Promise<unknown> {
+    const [streamId] = args;
+    if (typeof streamId !== 'string' || streamId.length === 0) {
+      throw new Error('stopAlwaysOnVoice requires a stream id');
+    }
+    const client = await this.daemonClient();
+    const response = await fetch(
+      `${client.apiBaseUrl}/voice/always-on/${encodeURIComponent(streamId)}`,
+      {
+        method: 'DELETE',
+        headers: { Accept: 'application/json' },
+      },
+    );
+    if (!response.ok) {
+      throw new Error(
+        `always-on voice stop failed with HTTP ${response.status}: ${await response.text()}`,
+      );
+    }
+    return response.json();
   }
 
   private async resolveWorkspaceDefaults(): Promise<WorkspaceDefaults> {

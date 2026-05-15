@@ -166,6 +166,27 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
+            // Voice transcription for editor integrations
+            .route(
+                "/voice/transcriptions",
+                post(handlers::voice::transcribe_wav)
+                    .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/voice/transcriptions/json",
+                post(handlers::voice::transcribe_json)
+                    .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+            )
+            .route("/voice/always-on", post(handlers::voice::start_always_on))
+            .route(
+                "/voice/always-on/:stream_id/chunks",
+                post(handlers::voice::push_always_on_chunk)
+                    .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+            )
+            .route(
+                "/voice/always-on/:stream_id",
+                delete(handlers::voice::finalize_always_on),
+            )
             // Manager-facing TaskOrchestrationSDK discovery
             .route("/sdk", get(handlers::sdk::discover_sdk))
             // Task management

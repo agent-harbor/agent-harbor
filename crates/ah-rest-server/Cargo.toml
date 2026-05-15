@@ -46,6 +46,7 @@ ah-scenario-format = { workspace = true }
 ah-semantic-index = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
+ah-voice = { workspace = true, default-features = false }
 ah-workspace-delta = { workspace = true }
 
 # Error handling

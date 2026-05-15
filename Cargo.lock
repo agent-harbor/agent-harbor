@@ -1876,6 +1876,7 @@ dependencies = [
  "ah-semantic-index",
  "ah-snapshot-service",
  "ah-starting-point",
+ "ah-voice",
  "ah-workspace-delta",
  "anyhow",
  "async-trait",

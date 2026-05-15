@@ -251,6 +251,7 @@ function M.test_state()
     visible = state.winid and vim.api.nvim_win_is_valid(state.winid) or false,
     taskId = state.task_id,
     feedbackId = state.feedback and M.feedback_id(state.feedback) or nil,
+    voiceEnabled = require("agent-harbor.config").get().voice.mode ~= "disabled",
     lastError = state.last_error,
     lastResponse = state.last_response,
     popupVisible = state.popup_bufnr and vim.api.nvim_buf_is_valid(state.popup_bufnr) or false,
