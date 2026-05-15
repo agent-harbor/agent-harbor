@@ -57,6 +57,7 @@ export interface ScenarioDefinition {
   taskAssertionId: string;
   title: string;
   prompt: string;
+  branchId?: string;
 }
 
 export const feedbackImmediateScenario: ScenarioDefinition & {
@@ -325,6 +326,12 @@ export async function postEditorScenario(
         agentHarborTaskTitle: definition.title,
         'agentHarbor.taskId': definition.taskAssertionId,
         'agentHarbor.taskTitle': definition.title,
+        ...(definition.branchId !== undefined
+          ? {
+              agentHarborBranchId: definition.branchId,
+              'agentHarbor.branchId': definition.branchId,
+            }
+          : {}),
       },
     }),
   });

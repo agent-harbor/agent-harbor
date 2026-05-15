@@ -12,10 +12,15 @@ export interface TimelineCardSnapshot {
   type: string;
   sessionId: string;
   text: string;
+  agentFsUri: string;
 }
 
 export interface SidebarSnapshot {
   mode: string;
+  error: string;
+  lastAgentFsPreviewUri: string;
+  lastAgentFsPreviewStatus: string;
+  lastAgentFsPreviewError: string;
   taskIds: string[];
   selectedTaskId: string;
   selectedSessionId: string;
@@ -158,6 +163,29 @@ export class AgentHarborSidebar {
         timeoutMsg: `timeline did not render text containing ${text}`,
       },
     );
+  }
+
+  async clickTimelineCardByAgentFsUri(uri: string): Promise<void> {
+    await this.inWebview(async () => {
+      const clicked = await browser.execute(targetUri => {
+        const cards = Array.from(document.querySelectorAll('[data-testid="activity-card"]'));
+        const card = cards.find(element => element.getAttribute('data-agentfs-uri') === targetUri);
+        if (!(card instanceof HTMLElement)) {
+          return false;
+        }
+        card.scrollIntoView({ block: 'center', inline: 'nearest' });
+        card.click();
+        return true;
+      }, uri);
+      if (!clicked) {
+        throw new Error(`timeline card with agentfs URI not found: ${uri}`);
+      }
+    });
+    await browser.waitUntil(async () => (await this.state()).lastAgentFsPreviewUri === uri, {
+      timeout: 5000,
+      interval: 100,
+      timeoutMsg: `timeline card click did not request agentfs URI: ${uri}`,
+    });
   }
 
   async waitForFeedback(
@@ -307,6 +335,10 @@ export class AgentHarborSidebar {
         const quickActions = Array.from(document.querySelectorAll('[data-testid^="reply-quick-"]'));
         return {
           mode: root?.getAttribute('data-sidebar-mode') ?? '',
+          error: root?.getAttribute('data-agent-harbor-error') ?? '',
+          lastAgentFsPreviewUri: root?.getAttribute('data-agentfs-last-preview-uri') ?? '',
+          lastAgentFsPreviewStatus: root?.getAttribute('data-agentfs-last-preview-status') ?? '',
+          lastAgentFsPreviewError: root?.getAttribute('data-agentfs-last-preview-error') ?? '',
           taskIds: rows.map(row => row.getAttribute('data-task-id') ?? ''),
           pendingFeedbackTaskIds: rows
             .filter(row => row.getAttribute('data-feedback-state') === 'pending')
@@ -319,6 +351,7 @@ export class AgentHarborSidebar {
             id: card.getAttribute('data-card-id') ?? '',
             type: card.getAttribute('data-card-type') ?? '',
             sessionId: card.getAttribute('data-session-id') ?? '',
+            agentFsUri: card.getAttribute('data-agentfs-uri') ?? '',
             text: card.textContent?.replace(/\s+/g, ' ').trim() ?? '',
           })),
           modifiedFiles: files.map(file => file.getAttribute('data-file-path') ?? ''),

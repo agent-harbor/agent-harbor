@@ -12,6 +12,7 @@ import {
   type AutoStartEvidence,
   type DaemonDiscoveryResult,
 } from './daemon-discovery.js';
+import { AgentFsController } from './agentfs.js';
 import { AgentHarborScmController } from './scm.js';
 import { AgentHarborSidebarProvider } from './webview-host.js';
 import { EditorWindowBroker, type FocusOrOpenTaskBranchRequest } from './window-broker.js';
@@ -222,6 +223,10 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
   });
+  const agentfs = new AgentFsController(output, {
+    getDiagnostics: () => controller.getDiagnostics(),
+    refreshDaemonStatus: () => controller.refreshDaemonStatus(),
+  });
   const scm = new AgentHarborScmController(output, {
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
@@ -234,6 +239,9 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
       refreshDaemonStatus: () => controller.refreshDaemonStatus(),
     },
     windowBroker,
+    {
+      openPreview: uri => agentfs.openPreview(uri),
+    },
   );
 
   context.subscriptions.push(
@@ -241,6 +249,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     statusBarItem,
     controller,
     windowBroker,
+    agentfs,
     scm,
     sidebar,
     vscode.window.registerWebviewViewProvider(AgentHarborSidebarProvider.viewType, sidebar, {
@@ -267,6 +276,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
 
   controller.start();
   windowBroker.start();
+  agentfs.start();
   scm.start();
 
   return {

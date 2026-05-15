@@ -64,6 +64,14 @@ const ALLOWED_REST_METHODS = new Set([
   'getTaskMilestones',
 ]);
 
+interface AgentFsPreviewRequest {
+  uri: string;
+}
+
+interface AgentFsPreviewOpener {
+  openPreview(uri: string): Promise<string>;
+}
+
 interface WorkspaceDefaults {
   workspacePath?: string;
   branch?: string;
@@ -118,6 +126,7 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       'getDiagnostics' | 'refreshDaemonStatus'
     >,
     private readonly windowBroker: Pick<EditorWindowBroker, 'focusOrOpenTaskBranch'>,
+    private readonly agentfs: AgentFsPreviewOpener,
   ) {}
 
   async resolveWebviewView(webviewView: vscode.WebviewView): Promise<void> {
@@ -262,8 +271,9 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
   private async handleApiRequest(
     message: Extract<WebviewToHostMessage, { type: 'agentHarbor.api.request' }>,
   ): Promise<void> {
+    const args = Array.isArray(message.args) ? message.args : [];
     try {
-      const value = await this.callApi(message.method, message.args);
+      const value = await this.callApi(message.method, args);
       await this.post({
         type: 'agentHarbor.api.response',
         requestId: message.requestId,
@@ -287,6 +297,10 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
 
     if (method === 'focusOrOpenTaskBranch') {
       return this.focusOrOpenTaskBranch(args);
+    }
+
+    if (method === 'openAgentFsPreview') {
+      return this.openAgentFsPreview(args);
     }
 
     const client = await this.daemonClient();
@@ -334,6 +348,21 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
         : {}),
     };
     return this.windowBroker.focusOrOpenTaskBranch(payload);
+  }
+
+  private async openAgentFsPreview(args: unknown[]): Promise<unknown> {
+    const [request] = args;
+    if (!isRecord(request)) {
+      throw new Error('openAgentFsPreview requires a request object');
+    }
+    const uri = request['uri'];
+    if (typeof uri !== 'string' || !uri.startsWith('agentfs://')) {
+      throw new Error('openAgentFsPreview requires an agentfs:// URI');
+    }
+    const payload: AgentFsPreviewRequest = { uri };
+    const opened = await this.agentfs.openPreview(payload.uri);
+    this.output.appendLine(`Agent Harbor opened agentfs preview ${opened}`);
+    return opened;
   }
 
   private async resolveWorkspaceDefaults(): Promise<WorkspaceDefaults> {

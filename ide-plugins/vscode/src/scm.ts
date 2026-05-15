@@ -226,14 +226,6 @@ function encodePathSegments(value: string): string {
   return value.split('/').map(encodeURIComponent).join('/');
 }
 
-function decodePathSegments(value: string): string {
-  return value
-    .split('/')
-    .filter(segment => segment.length > 0)
-    .map(decodeURIComponent)
-    .join('/');
-}
-
 function originalResourceUri(
   branchId: string,
   sessionId: string,
@@ -289,21 +281,6 @@ async function postCheckpoint(
   return (await response.json()) as CheckpointResponse;
 }
 
-class AgentfsBaseContentProvider implements vscode.TextDocumentContentProvider {
-  constructor(private readonly owner: AgentHarborScmController) {}
-
-  async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
-    const params = new URLSearchParams(uri.query);
-    const sessionId = params.get('sessionId');
-    const snapshotId = params.get('snapshotId');
-    const requestedPath = params.get('path') ?? decodePathSegments(uri.path);
-    if (!sessionId || !snapshotId || !requestedPath) {
-      throw new Error(`agentfs base URI is missing sessionId, snapshotId, or path: ${uri}`);
-    }
-    return this.owner.readSessionFileText(sessionId, requestedPath, snapshotId);
-  }
-}
-
 export class AgentHarborScmController implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private sourceControl: SourceControlHandle | undefined;
@@ -323,9 +300,7 @@ export class AgentHarborScmController implements vscode.Disposable {
   ) {}
 
   start(): void {
-    const contentProvider = new AgentfsBaseContentProvider(this);
     this.disposables.push(
-      vscode.workspace.registerTextDocumentContentProvider('agentfs', contentProvider),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.scheduleRefresh()),
       vscode.workspace.onDidOpenTextDocument(() => this.scheduleRefresh()),
       vscode.commands.registerCommand(CHECKPOINT_COMMAND, (sessionId?: string) =>
@@ -394,24 +369,6 @@ export class AgentHarborScmController implements vscode.Disposable {
       ...(this.lastCheckpoint !== undefined ? { lastCheckpoint: this.lastCheckpoint } : {}),
       ...(this.lastRefresh !== undefined ? { refresh: this.lastRefresh } : {}),
     };
-  }
-
-  async readSessionFileText(
-    sessionId: string,
-    filePath: string,
-    snapshotId: string,
-  ): Promise<string> {
-    const client = await this.daemonClient();
-    try {
-      const document = await client.rest.readSessionFile(sessionId, filePath, { snapshotId });
-      return document.blob.text();
-    } catch (error) {
-      const message = serializeError(error);
-      if (message.includes('404') || message.toLowerCase().includes('not found')) {
-        return '';
-      }
-      throw error;
-    }
   }
 
   private scheduleRefresh(): void {

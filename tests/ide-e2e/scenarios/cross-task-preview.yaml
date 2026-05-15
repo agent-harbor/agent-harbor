@@ -73,6 +73,16 @@ timeline:
       - assistant:
           - relativeTime: 200
             content: 'Review previewed branch-preview-task config.txt without switching the focused task.'
+  - role: reviewer
+    agentEdits:
+      files:
+        - path: config.txt
+          mode: create
+          content: |
+            preview-only config=42
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
   - complete: true
 
 editorAssertions:

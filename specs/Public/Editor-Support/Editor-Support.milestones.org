@@ -1085,8 +1085,8 @@
 
 ** M22: VS Code Model C — =agentfs:= FileSystemProvider (cross-task preview)
    :PROPERTIES:
-   :status: planned
-   :depends_on: M5
+   :status: completed
+   :depends_on: M5, M21
    :external_prereqs: Complete-REST-API-M8
    :END:
 
@@ -1101,17 +1101,18 @@
       =agentfs://<branch>/<path>= read-only with a banner.
 
 *** Deliverables
-    - [ ] =FileSystemProvider= registered for scheme =agentfs=, backed by
+    - [X] =FileSystemProvider= registered for scheme =agentfs=, backed by
+      daemon branch metadata, branch diff/listing data, and
       =GET /branches/<bid>/files/<path>= (Complete-REST-API M8).
-    - [ ] =stat=, =readDirectory=, =readFile=; write methods throw =NoPermissions=.
-    - [ ] Banner extension contributing a top-of-editor warning when an
+    - [X] =stat=, =readDirectory=, =readFile=; write methods throw =NoPermissions=.
+    - [X] Banner extension contributing a top-of-editor warning when an
       =agentfs:= file is open.
 
 *** Verification
     - test_name: e2e_vscode_cross_task_preview
       file: ide-plugins/vscode/test/wdio/specs/scenarios/cross-task-preview.e2e.ts
-      description: Drives cross-task-preview.yaml; click an edited card from the non-focused task, read through the real agentfs FileSystemProvider, verify read-only enforcement, banner text, selected branch id, and file bytes/hash match GET /branches/{id}/files/{path}
-      status: pending
+      description: Drives cross-task-preview.yaml; click an edited card from the non-focused task, open through the real webview-to-extension preview bridge, read through the real agentfs FileSystemProvider, verify daemon-backed directory entries, read-only enforcement, rendered CodeLens warning UI, selected branch id, and file bytes/hash match GET /branches/{id}/files/{path}
+      status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp WEBDRIVER_CACHE_DIR=$PWD/.tmp/codex-tmp DISPLAY=:113 AH_XVFB_AVAILABLE=1 TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/cross-task-preview.e2e.ts= from =ide-plugins/vscode=; the real VS Code extension host clicked a non-focused task edited card and did not invoke a direct test open command, requested =agentfs://branch-preview-task/config.txt= without changing the selected focused task, opened the normalized daemon branch URI through the registered FileSystemProvider, read root and branch directory entries from daemon branch/listing metadata rather than synthetic entries, rejected writes as read-only/no-permission, rendered the AgentFS read-only CodeLens warning in the active editor UI, and matched SHA-256 bytes from =GET /api/v1/branches/{id}/files/config.txt=.
 
 ** M23: Emacs + Vim cross-task preview (read-only buffer / float)
    :PROPERTIES:

@@ -83,6 +83,7 @@ interface TimelineCard {
   sessionId: string;
   timestamp: Date;
   text: string;
+  previewUri?: string;
 }
 
 interface WorkspaceDefaults {
@@ -264,7 +265,12 @@ function normalizeSession(rawSession: unknown): SidebarSession {
     agentCount: numberValue(agent['count'], 1),
   };
   const branchId =
-    optionalString(raw['agentfsBranchId']) ?? optionalString(raw['agentfs_branch_id']);
+    optionalString(raw['agentfsBranchId']) ??
+    optionalString(raw['agentfs_branch_id']) ??
+    optionalString(labels['agentHarbor.branchId']) ??
+    optionalString(labels['agentHarborBranchId']) ??
+    optionalString(labels['branchId']) ??
+    optionalString(labels['branch_id']);
   if (branchId !== undefined) {
     normalized.branchId = branchId;
   }
@@ -315,6 +321,70 @@ function eventForSharedTimeline(event: SessionEvent, fallbackSessionId: string):
 
 function eventSessionId(event: SessionEvent, fallback: string): string {
   return stringValue((event as unknown as Record<string, unknown>)['sessionId'], fallback);
+}
+
+function encodePathSegments(value: string): string {
+  return value.split('/').map(encodeURIComponent).join('/');
+}
+
+function normalizeAgentFsUri(value: string): string {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'agentfs:') {
+      return value;
+    }
+    if (parsed.hostname === 'branches') {
+      const pathSegments = parsed.pathname.split('/').filter(Boolean);
+      const branchId = pathSegments.shift();
+      if (branchId !== undefined) {
+        return `agentfs://${encodeURIComponent(branchId)}/${pathSegments
+          .map(segment => encodeURIComponent(decodeURIComponent(segment)))
+          .join('/')}`;
+      }
+    }
+  } catch {
+    return value;
+  }
+  return value;
+}
+
+function agentFsUriFromText(text: string): string | undefined {
+  const match = /\bagentfs:\/\/[^\s)>'"]+/.exec(text);
+  return match?.[0] ? normalizeAgentFsUri(match[0]) : undefined;
+}
+
+function filePathFromCardText(text: string): string | undefined {
+  const match = /(?:^|\s)([A-Za-z0-9._@/-]+\.[A-Za-z0-9][A-Za-z0-9._-]*)(?:\s|$|,)/.exec(text);
+  return match?.[1];
+}
+
+function previewUriForCard(
+  card: Omit<TimelineCard, 'previewUri'>,
+  session: SidebarSession,
+): string | undefined {
+  const explicit = agentFsUriFromText(card.text);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  if (card.type !== 'edited' || session.branchId === undefined) {
+    return undefined;
+  }
+  const filePath = filePathFromCardText(card.text);
+  if (filePath === undefined) {
+    return undefined;
+  }
+  return `agentfs://${encodeURIComponent(session.branchId)}/${encodePathSegments(filePath)}`;
+}
+
+function withPreviewUri(
+  card: Omit<TimelineCard, 'previewUri'>,
+  session: SidebarSession,
+): TimelineCard {
+  const previewUri = previewUriForCard(card, session);
+  if (previewUri === undefined) {
+    return card;
+  }
+  return { ...card, previewUri };
 }
 
 function eventKey(event: SessionEvent, fallbackSessionId: string): string {
@@ -465,7 +535,7 @@ function summarizeContent(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function fallbackCard(event: SessionEvent, fallbackSessionId: string): TimelineCard | null {
+function fallbackCard(event: SessionEvent, session: SidebarSession): TimelineCard | null {
   const record = event as unknown as Record<string, unknown>;
   const type = stringValue(record['type'], 'event');
   if (type === 'status') {
@@ -478,28 +548,30 @@ function fallbackCard(event: SessionEvent, fallbackSessionId: string): TimelineC
     stringValue(record['path']) ||
     stringValue(record['file_path']) ||
     JSON.stringify(event);
-  return {
-    id: `event-${eventKey(event, fallbackSessionId)}`,
+  const card: Omit<TimelineCard, 'previewUri'> = {
+    id: `event-${eventKey(event, session.id)}`,
     type: type === 'log' ? 'thought' : type,
-    sessionId: eventSessionId(event, fallbackSessionId),
+    sessionId: eventSessionId(event, session.id),
     timestamp: eventDate(event),
     text,
   };
+  return withPreviewUri(card, session);
 }
 
-function toTimelineCard(event: SessionEvent, fallbackSessionId: string): TimelineCard | null {
-  const sharedEvent = eventForSharedTimeline(event, fallbackSessionId);
+function toTimelineCard(event: SessionEvent, session: SidebarSession): TimelineCard | null {
+  const sharedEvent = eventForSharedTimeline(event, session.id);
   const sharedCard: ActivityCard | null = convertSessionEventToCard(sharedEvent);
   if (sharedCard) {
-    return {
+    const card: Omit<TimelineCard, 'previewUri'> = {
       id: sharedCard.id,
       type: sharedCard.type,
-      sessionId: eventSessionId(event, fallbackSessionId),
+      sessionId: eventSessionId(event, session.id),
       timestamp: validDate(sharedCard.timestamp) ? sharedCard.timestamp : eventDate(event),
       text: summarizeContent(sharedCard.content),
     };
+    return withPreviewUri(card, session);
   }
-  return fallbackCard(event, fallbackSessionId);
+  return fallbackCard(event, session);
 }
 
 function fileStatusFromEvent(event: SessionEvent): FileStatus {
@@ -608,6 +680,9 @@ function App() {
   const [activeTasksExpanded, setActiveTasksExpanded] = createSignal(true);
   const [diagnostics, setDiagnostics] = createSignal<unknown>();
   const [error, setError] = createSignal<string | undefined>();
+  const [lastAgentFsPreviewUri, setLastAgentFsPreviewUri] = createSignal('');
+  const [lastAgentFsPreviewStatus, setLastAgentFsPreviewStatus] = createSignal('');
+  const [lastAgentFsPreviewError, setLastAgentFsPreviewError] = createSignal('');
   const [isRefreshing, setIsRefreshing] = createSignal(false);
   const [sseEventCount, setSseEventCount] = createSignal(0);
   const subscriptions = new Map<string, () => void>();
@@ -691,16 +766,32 @@ function App() {
     );
     return Math.max(selectedTaskEvents().length, historyTotal);
   });
-  const timelineCards = createMemo(
-    () =>
-      selectedTask()
-        ?.sessions.flatMap(session =>
-          (eventsBySession().get(session.id) ?? [])
-            .map(event => toTimelineCard(event, session.id))
-            .filter((card): card is TimelineCard => card !== null),
-        )
-        .sort((left, right) => left.timestamp.getTime() - right.timestamp.getTime()) ?? [],
-  );
+  const timelineCards = createMemo(() => {
+    const selected = selectedTask();
+    const groups = taskGroups();
+    const cards: TimelineCard[] = [];
+    const seen = new Set<string>();
+    for (const group of groups) {
+      const isSelected = group.taskId === selected?.taskId;
+      for (const session of group.sessions) {
+        for (const event of eventsBySession().get(session.id) ?? []) {
+          const card = toTimelineCard(event, session);
+          if (card === null) {
+            continue;
+          }
+          if (!isSelected && card.previewUri === undefined) {
+            continue;
+          }
+          if (seen.has(card.id)) {
+            continue;
+          }
+          seen.add(card.id);
+          cards.push(card);
+        }
+      }
+    }
+    return cards.sort((left, right) => left.timestamp.getTime() - right.timestamp.getTime());
+  });
   const modifiedFilesVm = createMemo(
     () => new ModifiedFilesVM({ files: modifiedFilesFromEvents(selectedTaskEvents()) }),
   );
@@ -865,6 +956,25 @@ function App() {
     }
   };
 
+  const openAgentFsPreview = async (card: TimelineCard) => {
+    if (card.previewUri === undefined) {
+      return;
+    }
+    setLastAgentFsPreviewUri(card.previewUri);
+    setLastAgentFsPreviewStatus('pending');
+    setLastAgentFsPreviewError('');
+    try {
+      await bridge.request('openAgentFsPreview', { uri: card.previewUri });
+      setLastAgentFsPreviewStatus('opened');
+      setError(undefined);
+    } catch (openError) {
+      const message = openError instanceof Error ? openError.message : String(openError);
+      setLastAgentFsPreviewStatus('failed');
+      setLastAgentFsPreviewError(message);
+      setError(message);
+    }
+  };
+
   const applyWorkspaceDefaults = async () => {
     try {
       const defaults = await bridge.request<WorkspaceDefaults>('resolveWorkspaceDefaults');
@@ -990,6 +1100,10 @@ function App() {
       data-testid="agent-harbor-webview-root"
       data-refreshing={isRefreshing() ? 'true' : 'false'}
       data-sidebar-mode={mode()}
+      data-agent-harbor-error={error() ?? ''}
+      data-agentfs-last-preview-uri={lastAgentFsPreviewUri()}
+      data-agentfs-last-preview-status={lastAgentFsPreviewStatus()}
+      data-agentfs-last-preview-error={lastAgentFsPreviewError()}
     >
       <header class="ah-header" data-testid="sidebar-header">
         <div>
@@ -1188,6 +1302,16 @@ function App() {
                         data-card-id={card.id}
                         data-card-type={card.type}
                         data-session-id={card.sessionId}
+                        data-agentfs-uri={card.previewUri ?? ''}
+                        role={card.previewUri !== undefined ? 'button' : undefined}
+                        tabIndex={card.previewUri !== undefined ? 0 : undefined}
+                        onClick={() => void openAgentFsPreview(card)}
+                        onKeyDown={event => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            void openAgentFsPreview(card);
+                          }
+                        }}
                       >
                         <header>
                           <span>{card.type}</span>
