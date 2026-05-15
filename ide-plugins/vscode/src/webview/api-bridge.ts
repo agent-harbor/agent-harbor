@@ -26,6 +26,7 @@ export interface SidebarPersistedState {
   selectedTaskId?: string | undefined;
   selectedSessionId?: string | undefined;
   timelineScrollTop?: number | undefined;
+  mode?: 'timeline' | 'task-entry' | 'reply-active' | undefined;
 }
 
 type WebviewToHostMessage =

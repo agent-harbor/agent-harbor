@@ -113,8 +113,12 @@ export interface Agent {
     type: string;
     /** Agent version (e.g., 'latest', 'v1.2.3') */
     version: string;
+    /** Number of instances to launch for this agent. Defaults to 1 server-side. */
+    count?: number;
     /** Agent-specific settings */
     settings?: Record<string, unknown>;
+    /** Optional display name for UI surfaces and persisted session metadata. */
+    display_name?: string;
     /** Optional explicit ACP stdio launch command. When set, the server uses
      * this exact command instead of auto-discovering ACP agents. */
     acpStdioLaunchCommand?: {

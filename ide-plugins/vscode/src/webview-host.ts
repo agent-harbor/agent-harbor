@@ -6,6 +6,8 @@
 import fs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 import type { SessionEvent } from '@agent-harbor/rest-client';
 import type { SSEClient } from '@agent-harbor/sse-client';
@@ -47,8 +49,10 @@ interface EventHistoryResponse {
 const WEBVIEW_DIST_DIR = 'dist/webview';
 const WEBVIEW_MANIFEST_PATH = `${WEBVIEW_DIST_DIR}/.vite/manifest.json`;
 const WEBVIEW_ENTRY = 'src/webview/index.html';
+const execFileAsync = promisify(execFile);
 
 const ALLOWED_REST_METHODS = new Set([
+  'createTask',
   'listSessions',
   'getSession',
   'getTaskSessions',
@@ -57,6 +61,30 @@ const ALLOWED_REST_METHODS = new Set([
   'listFeedback',
   'getTaskMilestones',
 ]);
+
+interface WorkspaceDefaults {
+  workspacePath?: string;
+  branch?: string;
+  workspaceFolderPath?: string;
+  error?: string;
+  launch: {
+    agentType: string;
+    agentVersion: string;
+    model: string;
+    workingCopyMode: string;
+    taskExecutorEngine: string;
+    acpStdioLaunchCommand?: {
+      binary: string;
+      args: string[];
+    };
+    llmProvider?: {
+      apiStyle: 'openai' | 'anthropic';
+      baseUrl: string;
+      apiKey: string;
+      model?: string;
+    };
+  };
+}
 
 function getNonce(): string {
   return randomBytes(24).toString('base64url');
@@ -250,6 +278,10 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
   }
 
   private async callApi(method: string, args: unknown[]): Promise<unknown> {
+    if (method === 'resolveWorkspaceDefaults') {
+      return this.resolveWorkspaceDefaults();
+    }
+
     const client = await this.daemonClient();
     if (method === 'getSessionEventsHistory') {
       const [sessionId, limit] = args;
@@ -276,6 +308,70 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       throw new Error(`REST method ${method} is not implemented by the daemon client`);
     }
     return fn.apply(client.rest, args);
+  }
+
+  private async resolveWorkspaceDefaults(): Promise<WorkspaceDefaults> {
+    const folder = vscode.workspace.workspaceFolders?.find(
+      candidate => candidate.uri.scheme === 'file',
+    );
+    const workspaceFolderPath = folder?.uri.fsPath;
+    let workspacePath = workspaceFolderPath;
+    let branch: string | undefined;
+    let error: string | undefined;
+
+    if (workspaceFolderPath !== undefined) {
+      try {
+        workspacePath =
+          (await gitOutput(['rev-parse', '--show-toplevel'], workspaceFolderPath)) ||
+          workspaceFolderPath;
+        branch = await gitOutput(['rev-parse', '--abbrev-ref', 'HEAD'], workspaceFolderPath);
+      } catch (gitError) {
+        error = serializeError(gitError);
+      }
+    } else {
+      error = 'Open a workspace folder before creating an Agent Harbor task.';
+    }
+
+    const config = vscode.workspace.getConfiguration('agentHarbor');
+    const acpBinary = config.get<string>('newTask.acpCommandBinary', '').trim();
+    const acpArgs = config.get<string[]>('newTask.acpCommandArgs', []);
+    const llmBaseUrl = config.get<string>('newTask.llmProviderBaseUrl', '').trim();
+    const llmApiKey = config.get<string>('newTask.llmProviderApiKey', '').trim();
+    const llmProvider =
+      llmBaseUrl.length > 0 && llmApiKey.length > 0
+        ? {
+            apiStyle: config.get<'openai' | 'anthropic'>(
+              'newTask.llmProviderApiStyle',
+              'anthropic',
+            ),
+            baseUrl: llmBaseUrl,
+            apiKey: llmApiKey,
+            model: config.get<string>('newTask.model', 'sonnet'),
+          }
+        : undefined;
+
+    return {
+      ...(workspacePath !== undefined ? { workspacePath } : {}),
+      ...(branch !== undefined && branch.length > 0 ? { branch } : {}),
+      ...(workspaceFolderPath !== undefined ? { workspaceFolderPath } : {}),
+      ...(error !== undefined ? { error } : {}),
+      launch: {
+        agentType: config.get<string>('newTask.agentType', 'claude'),
+        agentVersion: config.get<string>('newTask.agentVersion', 'latest'),
+        model: config.get<string>('newTask.model', 'sonnet'),
+        workingCopyMode: config.get<string>('newTask.workingCopyMode', 'in_place'),
+        taskExecutorEngine: config.get<string>('newTask.taskExecutorEngine', 'agent-harbor'),
+        ...(acpBinary.length > 0
+          ? {
+              acpStdioLaunchCommand: {
+                binary: acpBinary,
+                args: acpArgs,
+              },
+            }
+          : {}),
+        ...(llmProvider !== undefined ? { llmProvider } : {}),
+      },
+    };
   }
 
   private async getSessionEventsHistory(
@@ -365,4 +461,9 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       this.output.appendLine(`Agent Harbor sidebar message was not delivered: ${message.type}`);
     }
   }
+}
+
+async function gitOutput(args: string[], cwd: string): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, { cwd, timeout: 5000 });
+  return stdout.trim();
 }

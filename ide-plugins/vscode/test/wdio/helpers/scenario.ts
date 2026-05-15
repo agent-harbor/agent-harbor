@@ -95,6 +95,16 @@ export interface PostedScenarioTask {
   llmMock: LlmMockServer;
 }
 
+export interface MockAgentLaunchSettings {
+  agentType: 'acp';
+  model: string;
+  acpCommandBinary: string;
+  acpCommandArgs: string[];
+  llmProviderBaseUrl: string;
+  llmProviderApiStyle: 'anthropic';
+  llmProviderApiKey: string;
+}
+
 export class LlmMockServer {
   private constructor(
     private readonly child: LlmMockChild,
@@ -231,6 +241,37 @@ export async function postSingleTaskScenario(
     workspacePath,
     llmMock,
   };
+}
+
+export async function mockAgentLaunchSettings(
+  evidenceName: string,
+  llmMock: LlmMockServer,
+): Promise<MockAgentLaunchSettings> {
+  const evidenceDir = evidenceDirectory(evidenceName);
+  await fs.mkdir(evidenceDir, { recursive: true });
+  return {
+    agentType: 'acp',
+    model: 'test-model',
+    acpCommandBinary: resolveWorkspaceBinary('mock-agent', 'mock-agent', 'AH_MOCK_AGENT_BINARY'),
+    acpCommandArgs: [
+      '--scenario',
+      scenarioPath,
+      '--disable-follower',
+      '--grace-period-ms',
+      '0',
+      '--log-file',
+      path.join(evidenceDir, 'mock-agent.log'),
+      '--log-level',
+      'debug',
+    ],
+    llmProviderBaseUrl: llmMock.baseUrl,
+    llmProviderApiStyle: 'anthropic',
+    llmProviderApiKey: 'test-key-manager_agent',
+  };
+}
+
+export async function getSessionDetails(sessionId: string): Promise<unknown> {
+  return fetchJson<unknown>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
 }
 
 export async function getTaskSessions(taskId: string): Promise<TaskSessionsResponse> {

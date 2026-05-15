@@ -99,6 +99,109 @@ button {
   opacity: 0.62;
 }
 
+.ah-task-entry {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  padding: 10px;
+  border: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
+  border-radius: 6px;
+  background: var(--vscode-sideBar-background);
+}
+
+.ah-task-entry-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.ah-task-entry-header h2,
+.ah-task-entry-header p {
+  margin: 0;
+}
+
+.ah-task-entry-header h2 {
+  font-size: 13px;
+}
+
+.ah-task-entry-header p,
+.ah-field span,
+.ah-form-errors,
+.ah-form-error {
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+}
+
+.ah-back-button,
+.ah-task-entry-actions button {
+  padding: 5px 8px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+}
+
+.ah-field {
+  display: grid;
+  gap: 4px;
+}
+
+.ah-field input,
+.ah-field textarea {
+  width: 100%;
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  border-radius: 4px;
+  padding: 6px;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  font: inherit;
+}
+
+.ah-field textarea {
+  min-height: 96px;
+  resize: vertical;
+}
+
+.ah-task-entry-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.ah-form-errors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ah-form-errors span,
+.ah-form-error {
+  padding: 4px 6px;
+  border: 1px solid var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
+  border-radius: 4px;
+  color: var(--vscode-errorForeground);
+  background: var(--vscode-inputValidation-errorBackground, transparent);
+}
+
+.ah-task-entry-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ah-task-entry-actions button {
+  min-width: 96px;
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+.ah-task-entry-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.62;
+}
+
 .ah-section-title {
   display: flex;
   align-items: center;

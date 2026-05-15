@@ -38,6 +38,7 @@
     "test:wdio:daemon-discovery": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/smoke/daemon-discovery.e2e.ts",
     "test:wdio:single-task-impl-then-review": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts",
     "test:wdio:webview-retention": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/ui/webview-retention.e2e.ts",
+    "test:wdio:new-task": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/ui/new-task.e2e.ts",
     "vscode:package": "yarn run build && vsce package --out dist/agent-harbor-vscode.vsix --no-dependencies"
   },
   "contributes": {
@@ -104,6 +105,71 @@
           "minimum": 250,
           "scope": "machine",
           "markdownDescription": "Daemon health/capabilities probe cadence in milliseconds."
+        },
+        "agentHarbor.newTask.agentType": {
+          "type": "string",
+          "default": "claude",
+          "scope": "machine-overridable",
+          "markdownDescription": "Default agent type for tasks created from the Agent Harbor sidebar."
+        },
+        "agentHarbor.newTask.agentVersion": {
+          "type": "string",
+          "default": "latest",
+          "scope": "machine-overridable",
+          "markdownDescription": "Default agent version for tasks created from the Agent Harbor sidebar."
+        },
+        "agentHarbor.newTask.model": {
+          "type": "string",
+          "default": "sonnet",
+          "scope": "machine-overridable",
+          "markdownDescription": "Default model for tasks created from the Agent Harbor sidebar."
+        },
+        "agentHarbor.newTask.workingCopyMode": {
+          "type": "string",
+          "default": "in_place",
+          "scope": "machine-overridable",
+          "markdownDescription": "Default working copy mode sent to POST /api/v1/tasks from the Agent Harbor sidebar."
+        },
+        "agentHarbor.newTask.taskExecutorEngine": {
+          "type": "string",
+          "default": "agent-harbor",
+          "enum": ["agent-harbor", "native"],
+          "scope": "machine-overridable",
+          "markdownDescription": "Default task executor engine sent to POST /api/v1/tasks from the Agent Harbor sidebar."
+        },
+        "agentHarbor.newTask.acpCommandBinary": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "Optional ACP command binary used when the sidebar task agent type is `acp`."
+        },
+        "agentHarbor.newTask.acpCommandArgs": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "scope": "machine-overridable",
+          "markdownDescription": "Optional ACP command arguments used when the sidebar task agent type is `acp`."
+        },
+        "agentHarbor.newTask.llmProviderBaseUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "Optional LLM provider base URL sent with sidebar-created tasks."
+        },
+        "agentHarbor.newTask.llmProviderApiStyle": {
+          "type": "string",
+          "default": "anthropic",
+          "enum": ["anthropic", "openai"],
+          "scope": "machine-overridable",
+          "markdownDescription": "API style for the optional LLM provider sent with sidebar-created tasks."
+        },
+        "agentHarbor.newTask.llmProviderApiKey": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "Optional LLM provider API key sent with sidebar-created tasks."
         }
       }
     }

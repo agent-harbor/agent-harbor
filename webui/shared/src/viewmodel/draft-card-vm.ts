@@ -37,7 +37,7 @@
  * ```
  */
 
-import type { DraftTask } from '../api.js';
+import type { CreateTaskRequest, DraftTask } from '../api.js';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus.js';
 import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect.js';
 import type { DraftRepository } from '../components/task-feed/draft/draftCardUtils.js';
@@ -128,6 +128,166 @@ export const formatAgentSummary = (selections: AgentSelection[]): string => {
 
   return `${selections.length} models, ${totalInstances} instances`;
 };
+
+export type DraftTaskEntryMode = 'timeline' | 'task-entry' | 'reply-active';
+
+export interface DraftTaskEntryFormState {
+  prompt: string;
+  workspacePath: string;
+  branch: string;
+  agentType: string;
+  agentVersion: string;
+  model: string;
+  agentCount: number;
+  title?: string;
+}
+
+export interface DraftTaskEntryLaunchDefaults {
+  workingCopyMode?: string;
+  acpStdioLaunchCommand?: NonNullable<CreateTaskRequest['agents'][number]['acpStdioLaunchCommand']>;
+  llmProvider?: CreateTaskRequest['llmProvider'];
+  taskExecutor?: CreateTaskRequest['taskExecutor'];
+  labels?: Record<string, string>;
+}
+
+const DEFAULT_TASK_ENTRY_OUTPUT: CreateTaskRequest['output'] = {
+  format: 'stream-json',
+  flavor: 'ah',
+  nonInteractive: true,
+};
+
+const DEFAULT_TASK_ENTRY_RUNTIME: CreateTaskRequest['runtime'] = {
+  type: 'local',
+};
+
+function taskTitleFromPrompt(prompt: string): string {
+  const firstLine = prompt.trim().split(/\r?\n/, 1)[0]?.trim();
+  if (firstLine && firstLine.length > 0) {
+    return firstLine.length > 80 ? `${firstLine.slice(0, 80)}...` : firstLine;
+  }
+  return 'New task';
+}
+
+function normalizedAgentCount(value: number): number {
+  return Number.isFinite(value) ? Math.max(1, Math.trunc(value)) : 1;
+}
+
+export function draftTaskEntryValidationErrors(state: DraftTaskEntryFormState): string[] {
+  const errors: string[] = [];
+  if (state.prompt.trim().length === 0) {
+    errors.push('Prompt is required');
+  }
+  if (state.workspacePath.trim().length === 0) {
+    errors.push('Workspace is required');
+  }
+  if (state.agentType.trim().length === 0) {
+    errors.push('Agent is required');
+  }
+  if (state.model.trim().length === 0) {
+    errors.push('Model is required');
+  }
+  if (!Number.isFinite(state.agentCount) || state.agentCount < 1) {
+    errors.push('Agent count must be at least 1');
+  }
+  return errors;
+}
+
+export function draftTaskEntryCanSubmit(
+  state: DraftTaskEntryFormState,
+  isSubmitting = false,
+): boolean {
+  return !isSubmitting && draftTaskEntryValidationErrors(state).length === 0;
+}
+
+export function buildDraftTaskEntryCreateTaskRequest(
+  state: DraftTaskEntryFormState,
+  defaults: DraftTaskEntryLaunchDefaults = {},
+): CreateTaskRequest {
+  const validationErrors = draftTaskEntryValidationErrors(state);
+  if (validationErrors.length > 0) {
+    throw new Error(validationErrors.join('; '));
+  }
+
+  const prompt = state.prompt.trim();
+  const title = state.title?.trim() || taskTitleFromPrompt(prompt);
+  const model = state.model.trim();
+  const agentType = state.agentType.trim();
+  const agent: CreateTaskRequest['agents'][number] = {
+    type: agentType,
+    version: state.agentVersion.trim() || 'latest',
+    count: normalizedAgentCount(state.agentCount),
+    settings: { model },
+  };
+  if (agentType.toLowerCase() === 'acp' && defaults.acpStdioLaunchCommand !== undefined) {
+    agent.acpStdioLaunchCommand = defaults.acpStdioLaunchCommand;
+  }
+
+  const branch = state.branch.trim();
+  const repo: CreateTaskRequest['repo'] = {
+    mode: 'none',
+    ...(branch.length > 0 ? { branch } : {}),
+  };
+  const labels = {
+    'agentHarbor.source': 'vscode',
+    agentHarborTaskTitle: title,
+    'agentHarbor.taskTitle': title,
+    ...(defaults.labels ?? {}),
+  };
+  const request: CreateTaskRequest = {
+    prompt,
+    repo,
+    runtime: DEFAULT_TASK_ENTRY_RUNTIME,
+    workspace_path: state.workspacePath.trim(),
+    working_copy_mode: defaults.workingCopyMode ?? 'in_place',
+    agents: [agent],
+    output: DEFAULT_TASK_ENTRY_OUTPUT,
+    taskExecutor: defaults.taskExecutor ?? { engine: 'agent-harbor' },
+    labels,
+  };
+
+  if (defaults.llmProvider !== undefined) {
+    request.llmProvider = {
+      ...defaults.llmProvider,
+      model,
+    };
+  }
+
+  return request;
+}
+
+export interface DraftTaskEntryVMConfig {
+  state: DraftTaskEntryFormState;
+  defaults?: DraftTaskEntryLaunchDefaults;
+  isSubmitting?: boolean;
+}
+
+export class DraftTaskEntryVM {
+  private config: DraftTaskEntryVMConfig;
+
+  constructor(config: DraftTaskEntryVMConfig) {
+    this.config = config;
+  }
+
+  update(updates: Partial<DraftTaskEntryVMConfig>): void {
+    this.config = { ...this.config, ...updates };
+  }
+
+  get validationErrors(): string[] {
+    return draftTaskEntryValidationErrors(this.config.state);
+  }
+
+  get canSubmit(): boolean {
+    return draftTaskEntryCanSubmit(this.config.state, this.config.isSubmitting ?? false);
+  }
+
+  get submitButtonText(): string {
+    return this.config.isSubmitting ? 'Creating...' : 'Create Task';
+  }
+
+  get payload(): CreateTaskRequest {
+    return buildDraftTaskEntryCreateTaskRequest(this.config.state, this.config.defaults);
+  }
+}
 
 // =============================================================================
 // ViewModel Props Interface (output to View)

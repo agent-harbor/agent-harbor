@@ -15,6 +15,7 @@ export interface TimelineCardSnapshot {
 }
 
 export interface SidebarSnapshot {
+  mode: string;
   taskIds: string[];
   selectedTaskId: string;
   selectedSessionId: string;
@@ -25,6 +26,15 @@ export interface SidebarSnapshot {
   timelineEventCount: number;
   sseEventCount: number;
   scrollTop: number;
+}
+
+export interface NewTaskFormSnapshot {
+  prompt: string;
+  workspacePath: string;
+  branch: string;
+  agentType: string;
+  model: string;
+  canSubmit: boolean;
 }
 
 async function switchToFrameContaining(selector: string, depth = 0): Promise<boolean> {
@@ -155,6 +165,63 @@ export class AgentHarborSidebar {
     });
   }
 
+  async clickNewTask(): Promise<void> {
+    await this.inWebview(async () => {
+      await $('[data-testid="sidebar-new-task"]').click();
+      await $('[data-testid="new-task-panel"]').waitForDisplayed({ timeout: 5000 });
+    });
+  }
+
+  async waitForNewTaskDefaults(timeoutMs = 10_000): Promise<NewTaskFormSnapshot> {
+    await browser.waitUntil(
+      async () => {
+        const snapshot = await this.newTaskForm();
+        return Boolean(snapshot.workspacePath && snapshot.agentType && snapshot.model);
+      },
+      {
+        timeout: timeoutMs,
+        interval: 100,
+        timeoutMsg: 'new task form defaults did not populate',
+      },
+    );
+    return this.newTaskForm();
+  }
+
+  async fillNewTaskPrompt(prompt: string): Promise<void> {
+    await this.inWebview(async () => {
+      const promptInput = await $('[data-testid="new-task-prompt"]');
+      await promptInput.setValue(prompt);
+    });
+  }
+
+  async submitNewTask(): Promise<void> {
+    await this.inWebview(async () => {
+      await $('[data-testid="new-task-submit"]').click();
+    });
+  }
+
+  async newTaskForm(): Promise<NewTaskFormSnapshot> {
+    return this.inWebview(async () =>
+      browser.execute(() => {
+        const input = (selector: string) => {
+          const element = document.querySelector(selector);
+          return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
+            ? element.value
+            : '';
+        };
+        const submit = document.querySelector('[data-testid="new-task-submit"]');
+        return {
+          prompt: input('[data-testid="new-task-prompt"]'),
+          workspacePath: input('[data-testid="new-task-workspace"]'),
+          branch: input('[data-testid="new-task-branch"]'),
+          agentType: input('[data-testid="new-task-agent"]'),
+          model: input('[data-testid="new-task-model"]'),
+          canSubmit: submit instanceof HTMLButtonElement ? !submit.disabled : false,
+        };
+      }),
+    );
+  }
+
   async scrollTimeline(top: number): Promise<void> {
     await this.inWebview(async () => {
       await browser.execute(scrollTop => {
@@ -179,7 +246,9 @@ export class AgentHarborSidebar {
         const cards = Array.from(document.querySelectorAll('[data-testid="activity-card"]'));
         const files = Array.from(document.querySelectorAll('[data-testid="modified-file-row"]'));
         const timeline = document.querySelector('[data-testid="activity-timeline"]');
+        const root = document.querySelector('[data-testid="agent-harbor-webview-root"]');
         return {
+          mode: root?.getAttribute('data-sidebar-mode') ?? '',
           taskIds: rows.map(row => row.getAttribute('data-task-id') ?? ''),
           selectedTaskId: attr('[data-testid="focused-task-header"]', 'data-task-id'),
           selectedSessionId: text('[data-testid="selected-session-id"]'),

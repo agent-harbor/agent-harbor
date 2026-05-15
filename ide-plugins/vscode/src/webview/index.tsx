@@ -10,8 +10,18 @@ import {
   type ModifiedFileEntry,
   type FileStatus,
 } from '@agent-harbor/webui-shared/viewmodel/modified-files-vm';
+import {
+  DraftTaskEntryVM,
+  type DraftTaskEntryFormState,
+  type DraftTaskEntryLaunchDefaults,
+  type DraftTaskEntryMode,
+} from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import { convertSessionEventToCard } from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
-import type { SessionEvent } from '@agent-harbor/webui-shared/api';
+import type {
+  CreateTaskRequest,
+  CreateTaskResponse,
+  SessionEvent,
+} from '@agent-harbor/webui-shared/api';
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { render } from 'solid-js/web';
 
@@ -34,6 +44,7 @@ type SessionStatus =
 
 interface SidebarSession {
   id: string;
+  taskId?: string;
   status: SessionStatus;
   prompt: string;
   createdAt: string;
@@ -64,6 +75,22 @@ interface TimelineCard {
   sessionId: string;
   timestamp: Date;
   text: string;
+}
+
+interface WorkspaceDefaults {
+  workspacePath?: string;
+  branch?: string;
+  workspaceFolderPath?: string;
+  error?: string;
+  launch: {
+    agentType: string;
+    agentVersion: string;
+    model: string;
+    workingCopyMode: string;
+    taskExecutorEngine: string;
+    acpStdioLaunchCommand?: DraftTaskEntryLaunchDefaults['acpStdioLaunchCommand'];
+    llmProvider?: DraftTaskEntryLaunchDefaults['llmProvider'];
+  };
 }
 
 const bridge = createAgentHarborWebviewBridge();
@@ -199,6 +226,11 @@ function normalizeSession(rawSession: unknown): SidebarSession {
     ...normalizeLabels(task['labels']),
   };
   const prompt = stringValue(raw['prompt'], stringValue(task['prompt'], id));
+  const taskId =
+    optionalString(task['id']) ??
+    optionalString(task['task_id']) ??
+    optionalString(raw['taskId']) ??
+    optionalString(raw['task_id']);
   const createdAt = stringValue(
     raw['createdAt'],
     stringValue(raw['created_at'], stringValue(raw['started_at'], new Date().toISOString())),
@@ -213,6 +245,7 @@ function normalizeSession(rawSession: unknown): SidebarSession {
 
   const normalized: SidebarSession = {
     id,
+    ...(taskId !== undefined ? { taskId } : {}),
     status: stringValue(raw['status'], 'queued'),
     prompt,
     createdAt,
@@ -359,6 +392,7 @@ function titleFromRoot(root: SidebarSession): string {
 
 function taskIdFromRoot(root: SidebarSession): string {
   return (
+    root.taskId ??
     root.labels['agentHarbor.taskId'] ??
     root.labels['agentHarborTaskId'] ??
     root.labels['taskId'] ??
@@ -503,6 +537,22 @@ function selectedSessionFor(group: TaskGroup | undefined): string | undefined {
   );
 }
 
+function initialTaskEntryState(): DraftTaskEntryFormState {
+  return {
+    prompt: '',
+    workspacePath: '',
+    branch: '',
+    agentType: 'claude',
+    agentVersion: 'latest',
+    model: 'sonnet',
+    agentCount: 1,
+  };
+}
+
+function taskExecutorFromEngine(engine: string): CreateTaskRequest['taskExecutor'] {
+  return engine === 'native' ? { engine: 'native' } : { engine: 'agent-harbor' };
+}
+
 function App() {
   const restored = bridge.getState();
   const [sessions, setSessions] = createSignal<SidebarSession[]>([]);
@@ -510,6 +560,14 @@ function App() {
   const [historyTotalsBySession, setHistoryTotalsBySession] = createSignal(
     new Map<string, number>(),
   );
+  const [knownTaskIdsBySession, setKnownTaskIdsBySession] = createSignal(new Map<string, string>());
+  const [mode, setMode] = createSignal<DraftTaskEntryMode>(restored.mode ?? 'timeline');
+  const [newTaskForm, setNewTaskForm] =
+    createSignal<DraftTaskEntryFormState>(initialTaskEntryState());
+  const [taskEntryDefaults, setTaskEntryDefaults] = createSignal<DraftTaskEntryLaunchDefaults>({});
+  const [taskEntryError, setTaskEntryError] = createSignal<string | undefined>();
+  const [workspaceDefaultsError, setWorkspaceDefaultsError] = createSignal<string | undefined>();
+  const [isCreatingTask, setIsCreatingTask] = createSignal(false);
   const [selectedTaskId, setSelectedTaskId] = createSignal<string | undefined>(
     restored.selectedTaskId,
   );
@@ -547,9 +605,20 @@ function App() {
   });
   const selectedTask = createMemo(() => {
     const groups = orderedTaskGroups();
-    const selected = groups.find(group => group.taskId === selectedTaskId());
-    return selected ?? groups[0];
+    const selectedId = selectedTaskId();
+    if (selectedId !== undefined) {
+      return groups.find(group => group.taskId === selectedId);
+    }
+    return groups[0];
   });
+  const taskEntryVm = createMemo(
+    () =>
+      new DraftTaskEntryVM({
+        state: newTaskForm(),
+        defaults: taskEntryDefaults(),
+        isSubmitting: isCreatingTask(),
+      }),
+  );
   const selectedTaskEvents = createMemo(() => {
     const group = selectedTask();
     if (!group) {
@@ -591,6 +660,7 @@ function App() {
       selectedTaskId: selectedTaskId(),
       selectedSessionId: selectedSessionId(),
       timelineScrollTop: timelineElement?.scrollTop,
+      mode: mode(),
       ...patch,
     });
   };
@@ -644,7 +714,14 @@ function App() {
     setIsRefreshing(true);
     try {
       const response = await bridge.request<{ items: unknown[] }>('listSessions', { perPage: 100 });
-      const normalized = response.items.map(normalizeSession).filter(session => session.id);
+      const knownTaskIds = knownTaskIdsBySession();
+      const normalized = response.items
+        .map(normalizeSession)
+        .filter(session => session.id)
+        .map(session => {
+          const taskId = session.taskId ?? knownTaskIds.get(session.id);
+          return taskId === undefined ? session : { ...session, taskId };
+        });
       setSessions(normalized);
       await Promise.all(normalized.map(ensureHistoryAndSse));
       setError(undefined);
@@ -699,6 +776,92 @@ function App() {
     persistState({ selectedTaskId: group.taskId });
   };
 
+  const applyWorkspaceDefaults = async () => {
+    try {
+      const defaults = await bridge.request<WorkspaceDefaults>('resolveWorkspaceDefaults');
+      setNewTaskForm(previous => ({
+        ...previous,
+        workspacePath: defaults.workspacePath ?? previous.workspacePath,
+        branch: defaults.branch ?? previous.branch,
+        agentType: defaults.launch.agentType,
+        agentVersion: defaults.launch.agentVersion,
+        model: defaults.launch.model,
+      }));
+      setTaskEntryDefaults({
+        workingCopyMode: defaults.launch.workingCopyMode,
+        taskExecutor: taskExecutorFromEngine(defaults.launch.taskExecutorEngine),
+        ...(defaults.launch.acpStdioLaunchCommand !== undefined
+          ? { acpStdioLaunchCommand: defaults.launch.acpStdioLaunchCommand }
+          : {}),
+        ...(defaults.launch.llmProvider !== undefined
+          ? { llmProvider: defaults.launch.llmProvider }
+          : {}),
+      });
+      setWorkspaceDefaultsError(defaults.error);
+    } catch (defaultsError) {
+      setWorkspaceDefaultsError(
+        defaultsError instanceof Error ? defaultsError.message : String(defaultsError),
+      );
+    }
+  };
+
+  const openTaskEntry = () => {
+    setTaskEntryError(undefined);
+    setMode('task-entry');
+    persistState({ mode: 'task-entry' });
+    void applyWorkspaceDefaults();
+  };
+
+  const closeTaskEntry = () => {
+    setTaskEntryError(undefined);
+    setMode('timeline');
+    persistState({ mode: 'timeline' });
+  };
+
+  const updateTaskEntryField = <K extends keyof DraftTaskEntryFormState>(
+    key: K,
+    value: DraftTaskEntryFormState[K],
+  ) => {
+    setNewTaskForm(previous => ({ ...previous, [key]: value }));
+  };
+
+  const submitNewTask = async () => {
+    const vm = taskEntryVm();
+    if (!vm.canSubmit || isCreatingTask()) {
+      return;
+    }
+
+    setIsCreatingTask(true);
+    setTaskEntryError(undefined);
+    try {
+      const payload = vm.payload;
+      const response = await bridge.request<CreateTaskResponse>('createTask', payload);
+      const sessionId = response.session_ids[0];
+      if (sessionId !== undefined) {
+        setKnownTaskIdsBySession(previous => {
+          const next = new Map(previous);
+          for (const createdSessionId of response.session_ids) {
+            next.set(createdSessionId, response.task_id);
+          }
+          return next;
+        });
+        setSelectedSessionId(sessionId);
+      }
+      setSelectedTaskId(response.task_id);
+      setMode('timeline');
+      persistState({
+        mode: 'timeline',
+        selectedTaskId: response.task_id,
+        selectedSessionId: sessionId,
+      });
+      await refreshSessions();
+    } catch (submitError) {
+      setTaskEntryError(submitError instanceof Error ? submitError.message : String(submitError));
+    } finally {
+      setIsCreatingTask(false);
+    }
+  };
+
   const selectedAccordionItem = createMemo(() =>
     accordion().items.find(item => item.taskId === selectedTask()?.taskId),
   );
@@ -708,6 +871,7 @@ function App() {
       class="ah-sidebar"
       data-testid="agent-harbor-webview-root"
       data-refreshing={isRefreshing() ? 'true' : 'false'}
+      data-sidebar-mode={mode()}
     >
       <header class="ah-header" data-testid="sidebar-header">
         <div>
@@ -716,160 +880,284 @@ function App() {
             {error() ? 'Disconnected' : diagnostics() ? 'Connected' : 'Connecting'}
           </p>
         </div>
-        <button data-testid="sidebar-new-task" type="button" disabled title="New Task">
+        <button
+          data-testid="sidebar-new-task"
+          type="button"
+          title="New Task"
+          disabled={mode() === 'task-entry'}
+          onClick={openTaskEntry}
+        >
           New Task
         </button>
       </header>
 
-      <section class="ah-accordion" data-testid="active-tasks-accordion">
-        <button
-          class="ah-section-title ah-accordion-toggle"
-          type="button"
-          aria-expanded={activeTasksExpanded()}
-          aria-controls="active-tasks-panel"
-          data-testid="active-tasks-toggle"
-          onClick={() => setActiveTasksExpanded(expanded => !expanded)}
-        >
-          <span>Active Tasks</span>
-          <span data-testid="active-task-total">{accordion().counts.total}</span>
-        </button>
-        <Show when={activeTasksExpanded()}>
-          <div id="active-tasks-panel" data-testid="active-tasks-panel">
-            <div class="ah-counts" data-testid="active-task-counts">
-              <span data-status="blocked">{accordion().counts.blocked} blocked</span>
-              <span data-status="running">{accordion().counts.running} running</span>
-              <span data-status="queued">{accordion().counts.queued} queued</span>
-              <span data-status="completed">{accordion().counts.completed} completed</span>
-            </div>
-            <Show
-              when={orderedTaskGroups().length > 0}
-              fallback={<p class="ah-empty">No active tasks</p>}
-            >
-              <For each={orderedTaskGroups()}>
-                {group => {
-                  const item = createMemo(() =>
-                    accordion().items.find(candidate => candidate.taskId === group.taskId),
-                  );
-                  return (
-                    <button
-                      type="button"
-                      class="ah-task-row"
-                      classList={{ 'is-selected': selectedTask()?.taskId === group.taskId }}
-                      data-testid="active-task-row"
-                      data-task-id={group.taskId}
-                      data-task-status={item()?.status ?? 'queued'}
-                      data-task-status-history={statusHistoryForGroup(group, eventsBySession())}
-                      onClick={() => selectTask(group)}
-                    >
-                      <span class="ah-task-title">{group.title}</span>
-                      <span class="ah-task-meta">
-                        <span>{item()?.status ?? 'queued'}</span>
-                        <span>{group.sessions.length} agents</span>
-                      </span>
-                    </button>
-                  );
-                }}
-              </For>
-            </Show>
-          </div>
-        </Show>
-      </section>
-
-      <section
-        class="ah-focused"
-        data-testid="focused-task-header"
-        data-task-id={selectedTask()?.taskId ?? ''}
-      >
-        <div>
-          <p class="ah-eyebrow">Focused Task</p>
-          <h2 data-testid="focused-task-title">{selectedTask()?.title ?? 'No task selected'}</h2>
-          <p class="ah-focused-meta">
-            <span data-testid="focused-task-agent-count">
-              {selectedTask()?.sessions.length ?? 0}
-            </span>
-            {' agents · '}
-            <span data-testid="selected-session-id">{selectedSessionId() ?? 'none'}</span>
-          </p>
-        </div>
-        <span
-          class="ah-status-pill"
-          data-testid="focused-task-status"
-          data-task-status={selectedAccordionItem()?.status ?? 'queued'}
-        >
-          {selectedAccordionItem()?.status ?? 'queued'}
-        </span>
-      </section>
-
-      <section class="ah-files" data-testid="modified-file-list">
-        <div class="ah-section-title">
-          <span>Modified Files</span>
-          <span data-testid="modified-file-count">{modifiedFilesVm().fileCount}</span>
-        </div>
-        <Show
-          when={modifiedFilesVm().hasFiles}
-          fallback={<p class="ah-empty">No file changes yet</p>}
-        >
-          <For each={modifiedFilesVm().filteredFiles}>
-            {file => (
-              <div
-                class="ah-file-row"
-                data-testid="modified-file-row"
-                data-file-path={file.path}
-                data-file-status={file.status}
+      <Show
+        when={mode() === 'task-entry'}
+        fallback={
+          <>
+            <section class="ah-accordion" data-testid="active-tasks-accordion">
+              <button
+                class="ah-section-title ah-accordion-toggle"
+                type="button"
+                aria-expanded={activeTasksExpanded()}
+                aria-controls="active-tasks-panel"
+                data-testid="active-tasks-toggle"
+                onClick={() => setActiveTasksExpanded(expanded => !expanded)}
               >
-                <span>{file.path}</span>
-                <span>
-                  +{file.linesAdded} -{file.linesRemoved}
-                </span>
-              </div>
-            )}
-          </For>
-        </Show>
-      </section>
+                <span>Active Tasks</span>
+                <span data-testid="active-task-total">{accordion().counts.total}</span>
+              </button>
+              <Show when={activeTasksExpanded()}>
+                <div id="active-tasks-panel" data-testid="active-tasks-panel">
+                  <div class="ah-counts" data-testid="active-task-counts">
+                    <span data-status="blocked">{accordion().counts.blocked} blocked</span>
+                    <span data-status="running">{accordion().counts.running} running</span>
+                    <span data-status="queued">{accordion().counts.queued} queued</span>
+                    <span data-status="completed">{accordion().counts.completed} completed</span>
+                  </div>
+                  <Show
+                    when={orderedTaskGroups().length > 0}
+                    fallback={<p class="ah-empty">No active tasks</p>}
+                  >
+                    <For each={orderedTaskGroups()}>
+                      {group => {
+                        const item = createMemo(() =>
+                          accordion().items.find(candidate => candidate.taskId === group.taskId),
+                        );
+                        return (
+                          <button
+                            type="button"
+                            class="ah-task-row"
+                            classList={{ 'is-selected': selectedTask()?.taskId === group.taskId }}
+                            data-testid="active-task-row"
+                            data-task-id={group.taskId}
+                            data-task-status={item()?.status ?? 'queued'}
+                            data-task-status-history={statusHistoryForGroup(
+                              group,
+                              eventsBySession(),
+                            )}
+                            onClick={() => selectTask(group)}
+                          >
+                            <span class="ah-task-title">{group.title}</span>
+                            <span class="ah-task-meta">
+                              <span>{item()?.status ?? 'queued'}</span>
+                              <span>{group.sessions.length} agents</span>
+                            </span>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </Show>
+                </div>
+              </Show>
+            </section>
 
-      <section class="ah-timeline-shell">
-        <div class="ah-section-title">
-          <span>Activity Timeline</span>
-          <span data-testid="timeline-card-count">{timelineCards().length}</span>
-        </div>
-        <div class="ah-event-stats">
-          <span data-testid="timeline-event-count">{selectedTaskEventCount()}</span>
-          <span data-testid="sse-event-count">{sseEventCount()}</span>
-        </div>
-        <div
-          class="ah-timeline"
-          data-testid="activity-timeline"
-          ref={element => {
-            timelineElement = element;
-          }}
-          onScroll={() => persistState({ timelineScrollTop: timelineElement?.scrollTop })}
-        >
-          <Show
-            when={timelineCards().length > 0}
-            fallback={<p class="ah-empty">Waiting for activity</p>}
-          >
-            <For each={timelineCards()}>
-              {card => (
-                <article
-                  class="ah-card"
-                  data-testid="activity-card"
-                  data-card-id={card.id}
-                  data-card-type={card.type}
-                  data-session-id={card.sessionId}
+            <section
+              class="ah-focused"
+              data-testid="focused-task-header"
+              data-task-id={selectedTask()?.taskId ?? ''}
+            >
+              <div>
+                <p class="ah-eyebrow">Focused Task</p>
+                <h2 data-testid="focused-task-title">
+                  {selectedTask()?.title ?? 'No task selected'}
+                </h2>
+                <p class="ah-focused-meta">
+                  <span data-testid="focused-task-agent-count">
+                    {selectedTask()?.sessions.length ?? 0}
+                  </span>
+                  {' agents · '}
+                  <span data-testid="selected-session-id">{selectedSessionId() ?? 'none'}</span>
+                </p>
+              </div>
+              <span
+                class="ah-status-pill"
+                data-testid="focused-task-status"
+                data-task-status={selectedAccordionItem()?.status ?? 'queued'}
+              >
+                {selectedAccordionItem()?.status ?? 'queued'}
+              </span>
+            </section>
+
+            <section class="ah-files" data-testid="modified-file-list">
+              <div class="ah-section-title">
+                <span>Modified Files</span>
+                <span data-testid="modified-file-count">{modifiedFilesVm().fileCount}</span>
+              </div>
+              <Show
+                when={modifiedFilesVm().hasFiles}
+                fallback={<p class="ah-empty">No file changes yet</p>}
+              >
+                <For each={modifiedFilesVm().filteredFiles}>
+                  {file => (
+                    <div
+                      class="ah-file-row"
+                      data-testid="modified-file-row"
+                      data-file-path={file.path}
+                      data-file-status={file.status}
+                    >
+                      <span>{file.path}</span>
+                      <span>
+                        +{file.linesAdded} -{file.linesRemoved}
+                      </span>
+                    </div>
+                  )}
+                </For>
+              </Show>
+            </section>
+
+            <section class="ah-timeline-shell">
+              <div class="ah-section-title">
+                <span>Activity Timeline</span>
+                <span data-testid="timeline-card-count">{timelineCards().length}</span>
+              </div>
+              <div class="ah-event-stats">
+                <span data-testid="timeline-event-count">{selectedTaskEventCount()}</span>
+                <span data-testid="sse-event-count">{sseEventCount()}</span>
+              </div>
+              <div
+                class="ah-timeline"
+                data-testid="activity-timeline"
+                ref={element => {
+                  timelineElement = element;
+                }}
+                onScroll={() => persistState({ timelineScrollTop: timelineElement?.scrollTop })}
+              >
+                <Show
+                  when={timelineCards().length > 0}
+                  fallback={<p class="ah-empty">Waiting for activity</p>}
                 >
-                  <header>
-                    <span>{card.type}</span>
-                    <time dateTime={card.timestamp.toISOString()}>
-                      {card.timestamp.toLocaleTimeString()}
-                    </time>
-                  </header>
-                  <p>{card.text}</p>
-                </article>
-              )}
-            </For>
+                  <For each={timelineCards()}>
+                    {card => (
+                      <article
+                        class="ah-card"
+                        data-testid="activity-card"
+                        data-card-id={card.id}
+                        data-card-type={card.type}
+                        data-session-id={card.sessionId}
+                      >
+                        <header>
+                          <span>{card.type}</span>
+                          <time dateTime={card.timestamp.toISOString()}>
+                            {card.timestamp.toLocaleTimeString()}
+                          </time>
+                        </header>
+                        <p>{card.text}</p>
+                      </article>
+                    )}
+                  </For>
+                </Show>
+              </div>
+            </section>
+          </>
+        }
+      >
+        <section class="ah-task-entry" data-testid="new-task-panel">
+          <div class="ah-task-entry-header">
+            <button
+              class="ah-back-button"
+              data-testid="new-task-back"
+              type="button"
+              onClick={closeTaskEntry}
+            >
+              Back
+            </button>
+            <div>
+              <h2>New Task</h2>
+              <p>Workspace task entry</p>
+            </div>
+          </div>
+
+          <label class="ah-field">
+            <span>Prompt</span>
+            <textarea
+              data-testid="new-task-prompt"
+              value={newTaskForm().prompt}
+              rows="5"
+              placeholder="Describe the task"
+              onInput={event => updateTaskEntryField('prompt', event.currentTarget.value)}
+              onKeyDown={event => {
+                if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                  event.preventDefault();
+                  void submitNewTask();
+                }
+              }}
+            />
+          </label>
+
+          <label class="ah-field">
+            <span>Workspace</span>
+            <input
+              data-testid="new-task-workspace"
+              value={newTaskForm().workspacePath}
+              onInput={event => updateTaskEntryField('workspacePath', event.currentTarget.value)}
+            />
+          </label>
+
+          <label class="ah-field">
+            <span>Branch</span>
+            <input
+              data-testid="new-task-branch"
+              value={newTaskForm().branch}
+              onInput={event => updateTaskEntryField('branch', event.currentTarget.value)}
+            />
+          </label>
+
+          <div class="ah-task-entry-grid">
+            <label class="ah-field">
+              <span>Agent</span>
+              <input
+                data-testid="new-task-agent"
+                value={newTaskForm().agentType}
+                onInput={event => updateTaskEntryField('agentType', event.currentTarget.value)}
+              />
+            </label>
+
+            <label class="ah-field">
+              <span>Model</span>
+              <input
+                data-testid="new-task-model"
+                value={newTaskForm().model}
+                onInput={event => updateTaskEntryField('model', event.currentTarget.value)}
+              />
+            </label>
+          </div>
+
+          <Show
+            when={
+              workspaceDefaultsError() !== undefined &&
+              newTaskForm().workspacePath.trim().length === 0
+            }
+          >
+            <p class="ah-form-error" data-testid="new-task-workspace-error">
+              {workspaceDefaultsError()}
+            </p>
           </Show>
-        </div>
-      </section>
+
+          <Show when={taskEntryError() !== undefined}>
+            <p class="ah-form-error" data-testid="new-task-error">
+              {taskEntryError()}
+            </p>
+          </Show>
+
+          <div class="ah-form-errors" data-testid="new-task-validation">
+            <For each={taskEntryVm().validationErrors}>
+              {validationError => <span>{validationError}</span>}
+            </For>
+          </div>
+
+          <div class="ah-task-entry-actions">
+            <button
+              data-testid="new-task-submit"
+              type="button"
+              disabled={!taskEntryVm().canSubmit}
+              onClick={() => void submitNewTask()}
+            >
+              {taskEntryVm().submitButtonText}
+            </button>
+          </div>
+        </section>
+      </Show>
     </main>
   );
 }

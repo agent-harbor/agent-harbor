@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M6 VS Code task-entry flow after the verified M5 read-only sidebar. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
+  :next_steps: Start M7 VS Code reply input and feedback-request flow after the verified M6 task-entry flow. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
   :last_updated: 2026-05-15
-  :current_milestone: M6
-  :executive_summary: M0-M5 are implemented through the VS Code extension scaffold, daemon PID-file discovery, auto-start, status-bar smoke coverage, and read-only sidebar webview with real-editor/real-daemon WDIO evidence; richer editor UI milestones still require their own E2E proof and live-retarget remains probe-gated.
+  :current_milestone: M7
+  :executive_summary: M0-M6 are implemented through the VS Code extension scaffold, daemon PID-file discovery, auto-start, status-bar smoke coverage, read-only sidebar webview, and inline task-entry flow with real-editor/real-daemon WDIO evidence; richer editor UI milestones still require their own E2E proof and live-retarget remains probe-gated.
   :END:
 
 * Introduction
@@ -451,7 +451,7 @@
 
 ** M6: VS Code task entry inline panel + new-task flow
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5
    :END:
 
@@ -465,24 +465,26 @@
       starts producing activity for the new task; the timeline begins streaming.
 
 *** Deliverables
-    - [ ] =DraftTaskEntry= component lifted from =webui/app/= to
+    - [X] =DraftTaskEntry= component lifted from =webui/app/= to
       =webui/shared/= (or imported, if already shared in M0).
-    - [ ] Sidebar state machine: =timeline | task-entry | reply-active=, with
+    - [X] Sidebar state machine: =timeline | task-entry | reply-active=, with
       "back" affordance from task entry.
-    - [ ] Workspace auto-detection: defaults the repository field to the result
+    - [X] Workspace auto-detection: defaults the repository field to the result
       of =git rev-parse --show-toplevel= of the current VS Code workspace folder.
-    - [ ] Submit posts =POST /api/v1/tasks=; on success, switch back to timeline
+    - [X] Submit posts =POST /api/v1/tasks=; on success, switch back to timeline
       with the new task focused.
 
 *** Verification
     - test_name: e2e_vscode_new_task_flow
       file: ide-plugins/vscode/test/wdio/specs/ui/new-task.e2e.ts
       description: Click New Task, fill prompt, submit through the real daemon, verify POST /tasks payload, returned task/session ids, accordion entry, first SSE card, and workspace branch metadata all agree
-      status: pending
+      status: passed 2026-05-15
+      note: Verified with WDIO against cached VS Code Insiders 1.121.0 and a harness-started real =ah daemon serve=. The spec opens a real git workspace, records the production =POST /api/v1/tasks= through a local HTTP recording proxy, verifies the submitted payload, returned task/session ids, focused accordion row, first SSE-backed timeline card, modified files, and daemon session workspace/branch metadata.
     - test_name: vitest_draft_card_vm_submission
       file: webui/shared/src/viewmodel/draft-card-vm.test.ts
       description: Given valid form fields, submission produces the expected REST payload; invalid fields disable the submit button
-      status: pending
+      status: passed 2026-05-15
+      note: The test asserts the exact REST payload for a realistic ACP/mock-agent launch, including workspace path, branch, model, agent count, ACP stdio command, LLM provider, labels, runtime, output, and executor settings, and verifies invalid required fields disable submission and refuse payload generation.
 
 ** M7: VS Code reply input + feedback-request flow
    :PROPERTIES:
