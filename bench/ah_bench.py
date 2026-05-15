@@ -772,6 +772,22 @@ def run_ah_sandbox(
                          if "error" in l.lower() or "fail" in l.lower() or "not available" in l.lower()]
             for line in err_lines[-3:]:
                 print(f"\n    {ansi.sub('', line).strip()}", file=sys.stderr)
+            # Also save the full captured stderr/stdout to disk so root causes
+            # that don't match the err_lines filter (panics, build errors,
+            # missing binaries, sandbox-internal traces) aren't silently lost.
+            try:
+                log_dir = REPO_ROOT / "bench" / "failed-runs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                base = log_dir / f"{project.name}-{config.name}-{stamp}"
+                base.with_suffix(".stderr.log").write_text(stderr_text)
+                base.with_suffix(".stdout.log").write_text(stdout_text)
+                print(
+                    f"    [Full stderr/stdout captured at {base}.{{stderr,stdout}}.log]",
+                    file=sys.stderr,
+                )
+            except Exception as e:
+                print(f"    (could not save failed-run logs: {e})", file=sys.stderr)
 
         # Workspace integrity check for non-in-place modes.
         workspace_dirty = None
@@ -2117,6 +2133,36 @@ def main() -> None:
         repo_cache = _find_main_checkout_cache()
     repo_cache.mkdir(parents=True, exist_ok=True)
     print(f"Repo cache: {repo_cache}")
+
+    # Sweep stale worktree-scoped bench state at start-of-run.  The bench
+    # writes into a small number of fixed, worktree-scoped paths under
+    # REPO_ROOT.  These accumulate across runs (a failed bench can leave a
+    # 20 GB clone or HostFs backstore behind) and there is no other reaper.
+    # `resources/bench-repos/` is *not* swept — those clones are deliberately
+    # persistent (git --reference cache, warm builds).
+    _sweep_paths: list[Path] = [
+        REPO_ROOT / "tmp" / "agentfs-hostfs",
+    ]
+    # Sweep accidentally-nested bench-repos under any project clone (would
+    # only exist if the bench was previously launched from inside a clone, a
+    # known footgun — see `_get_repo_dir_for_config` / `clone_project`).
+    bench_repos_root = repo_cache
+    if bench_repos_root.is_dir():
+        for project_clone in bench_repos_root.iterdir():
+            nested = project_clone / "resources" / "bench-repos"
+            if nested.is_dir():
+                _sweep_paths.append(nested)
+            nested_tmp = project_clone / "tmp" / "agentfs-hostfs"
+            if nested_tmp.is_dir():
+                _sweep_paths.append(nested_tmp)
+    for p in _sweep_paths:
+        if p.exists():
+            print(f"  Sweeping stale bench state: {p}")
+            try:
+                shutil.rmtree(str(p))
+            except Exception as e:
+                print(f"    WARNING: could not remove {p}: {e}", file=sys.stderr)
+
     work_dir = tmp_root / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
 
