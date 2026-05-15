@@ -9,6 +9,100 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 
+is_interactive_terminal() {
+  [ -t 0 ] && [ -t 1 ]
+}
+
+confirm_yes() {
+  local prompt="$1"
+  local reply
+
+  if ! is_interactive_terminal; then
+    return 1
+  fi
+
+  printf "%s [y/N] " "$prompt"
+  IFS= read -r reply || return 1
+  case "$reply" in
+  y | Y | yes | YES | Yes)
+    return 0
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
+path_has_directory_entry() {
+  local path="$1"
+  local parent
+  local base
+  local entry
+
+  parent="$(dirname "$path")"
+  base="$(basename "$path")"
+  [ -d "$parent" ] || return 1
+
+  for entry in "$parent"/* "$parent"/.[!.]* "$parent"/..?*; do
+    if [ "$entry" = "$parent/$base" ]; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+print_fskit_manual_recovery() {
+  cat <<EOF
+Manual FSKit recovery commands:
+  sudo launchctl kickstart -k system/com.apple.filesystems.fskitd
+  sudo launchctl kickstart -k system/com.apple.fskit.fskit_helper
+  sudo /sbin/umount -f "$FSKIT_MOUNT_POINT"
+  sudo /sbin/umount -f "$FSKIT_BUMP_MOUNT_POINT"
+  just cleanup-test-filesystems
+
+If the mountpoint still returns Input/output error after restarting FSKit,
+rebooting macOS may be required.
+EOF
+}
+
+offer_fskit_recovery() {
+  local found=0
+  local mountpoint
+
+  for mountpoint in "$FSKIT_MOUNT_POINT" "$FSKIT_BUMP_MOUNT_POINT"; do
+    if path_has_directory_entry "$mountpoint"; then
+      found=1
+      echo "FSKit mountpoint still exists after teardown: $mountpoint" >&2
+    fi
+  done
+
+  if [ "$found" -eq 0 ]; then
+    return 1
+  fi
+
+  echo "FSKit mountpoint cleanup appears stale or busy." >&2
+  echo "Restarting macOS FSKit services may clear the kernel-side state." >&2
+
+  if ! is_interactive_terminal; then
+    print_fskit_manual_recovery >&2
+    return 1
+  fi
+
+  if ! confirm_yes "Run FSKit recovery commands now?"; then
+    print_fskit_manual_recovery >&2
+    return 1
+  fi
+
+  echo "Running FSKit recovery commands..."
+  sudo launchctl kickstart -k system/com.apple.filesystems.fskitd || true
+  sudo launchctl kickstart -k system/com.apple.fskit.fskit_helper || true
+  sudo /sbin/umount -f "$FSKIT_MOUNT_POINT" 2>/dev/null || true
+  sudo /sbin/umount -f "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null || true
+  rmdir "$FSKIT_MOUNT_POINT" 2>/dev/null || true
+  rmdir "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null || true
+}
+
 echo "Cleaning up test filesystems..."
 
 # Clean up ZFS — handle both native and file-backed modes.
@@ -164,9 +258,16 @@ fi
 if mount | grep -q "$CACHE_DIR"; then
   echo "WARNING: Filesystems still mounted under $CACHE_DIR — skipping removal" >&2
   echo "Run 'mount | grep $CACHE_DIR' to see what's still mounted." >&2
-  exit 1
-else
-  rm -rf "$CACHE_DIR"
+  if [[ "$(uname -s)" != "Darwin" ]] || ! offer_fskit_recovery || mount | grep -q "$CACHE_DIR"; then
+    exit 1
+  fi
+fi
+
+if ! rm -rf "$CACHE_DIR"; then
+  if [[ "$(uname -s)" != "Darwin" ]] || ! offer_fskit_recovery || ! rm -rf "$CACHE_DIR"; then
+    echo "ERROR: Failed to remove $CACHE_DIR after cleanup." >&2
+    exit 1
+  fi
 fi
 
 echo "Cleanup complete."
