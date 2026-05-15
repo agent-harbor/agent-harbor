@@ -650,6 +650,15 @@ The `LlmMockServer` can verify that both ACP agents and native TUI agents correc
 include the loaded session's historical messages in their initial request to the
 LLM server. This proves session loading works correctly regardless of protocol.
 
+The stronger AHR portability proof is specified separately in
+`AHR-Resume-Migration-Test-Design.md`. That design requires a two-stage
+record/migrate/resume test: record a real source agent into AHR, prove exact
+agreement between scenario events, native session files, and AHR events, export
+the AHR into a target agent's native session format, resume the target agent,
+and assert the exact first inference request. It also defines the transparent
+shim-injected request-capture matrix required for production monitoring
+coverage.
+
 **Current Implementation Status:**
 
 - **OpenCode**: Works for new sessions. Session file seeding for `loadSession`

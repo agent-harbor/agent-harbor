@@ -1082,13 +1082,20 @@ impl TaskExecutor {
         // REST API execution is always headless since there's no terminal attached.
         // Note: snapshot_id is None because workspace provisioning is done via `ah agent workspace prepare`
         // and the workspace path is already available in session.workspace.mount_path.
+        let task_prompt = internal_session.session.task.prompt.clone();
+        if internal_session.session.agent.acp_stdio_launch_command.is_some() {
+            self.session_store
+                .add_session_event(session_id, task_prompt_to_user_input_event(&task_prompt))
+                .await?;
+        }
+
         let handle = self
             .agent_executor
             .spawn_agent_process_with_env(
                 session_id,
                 &agent_type,
                 &launch_model, // Use the model from agent config, normalized for OpenCode REST providers
-                &internal_session.session.task.prompt,
+                &task_prompt,
                 working_copy_mode, // Use configured working copy mode
                 Some(&std::path::PathBuf::from(
                     &internal_session.session.workspace.mount_path,
@@ -3005,6 +3012,16 @@ fn convert_core_event_to_api_event(
     }
 }
 
+fn task_prompt_to_user_input_event(prompt: &str) -> SessionEvent {
+    SessionEvent::user_input(
+        prompt.to_string(),
+        "text",
+        None,
+        Some("user".to_string()),
+        chrono::Utc::now().timestamp_millis() as u64,
+    )
+}
+
 /// Feed a core SessionEvent to the ShimEventAdapter.
 ///
 /// This converts the ah_core::task_manager::SessionEvent variants to the
@@ -4655,6 +4672,30 @@ mod tests {
                 user_input.timestamp,
                 ts.timestamp_millis() as u64,
                 "Timestamp should match"
+            );
+        } else {
+            panic!("Expected UserInput event, got {:?}", api_event);
+        }
+    }
+
+    #[test]
+    fn test_task_prompt_to_user_input_event_preserves_prompt() {
+        let api_event = task_prompt_to_user_input_event("Create a utils module");
+
+        if let SessionEvent::UserInput(user_input) = api_event {
+            assert_eq!(
+                String::from_utf8(user_input.content).expect("utf8 content"),
+                "Create a utils module"
+            );
+            assert_eq!(
+                String::from_utf8(user_input.input_type).expect("utf8 input type"),
+                "text"
+            );
+            assert_eq!(
+                user_input
+                    .user_name
+                    .map(|name| String::from_utf8(name).expect("utf8 user name")),
+                Some("user".to_string())
             );
         } else {
             panic!("Expected UserInput event, got {:?}", api_event);

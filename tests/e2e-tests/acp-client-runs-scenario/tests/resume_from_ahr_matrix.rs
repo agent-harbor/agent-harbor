@@ -41,11 +41,6 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::ClaudeSessionEntry;
-use ah_agents::codex_session::{
-    CodexContentBlock, CodexFunctionCallPayload, CodexGitState, CodexLocalShellCallPayload,
-    CodexMessagePayload, CodexMeta, CodexRolloutItem, CodexRolloutLine, CodexSessionMetaPayload,
-    CodexShellAction,
-};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
@@ -77,6 +72,57 @@ fn init() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
         )
         .try_init();
+}
+
+async fn wait_for_child_output(
+    mut child: tokio::process::Child,
+    label: &str,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut stdout) = stdout {
+            stdout.read_to_end(&mut buf).await?;
+        }
+        std::io::Result::Ok(buf)
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut stderr) = stderr {
+            stderr.read_to_end(&mut buf).await?;
+        }
+        std::io::Result::Ok(buf)
+    });
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let status = tokio::select! {
+        status = child.wait() => status.with_context(|| format!("{label} wait failed"))?,
+        _ = tokio::time::sleep_until(deadline) => {
+            tracing::warn!("{label} did not exit within {:?}, killing", timeout);
+            let _ = child.kill().await;
+            anyhow::bail!("{label} did not exit within {:?}", timeout);
+        }
+    };
+
+    let stdout = stdout_task
+        .await
+        .with_context(|| format!("{label} stdout reader task failed"))?
+        .with_context(|| format!("{label} stdout read failed"))?;
+    let stderr = stderr_task
+        .await
+        .with_context(|| format!("{label} stderr reader task failed"))?
+        .with_context(|| format!("{label} stderr read failed"))?;
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Locate the mock-agent binary.
@@ -318,7 +364,7 @@ async fn record_ahr_session(
     let request = CreateTaskRequest {
         tenant_id: None,
         project_id: None,
-        prompt: "Test session capture for resume-from-AHR matrix".to_string(),
+        prompt: "Create a utils module for the project. Read the existing config, update sources, and add tests.".to_string(),
         repo: RepoConfig {
             mode: RepoMode::None,
             url: None,
@@ -508,6 +554,30 @@ fn write_claude_jsonl(path: &Path, entries: &[ClaudeSessionEntry]) -> Result<()>
     Ok(())
 }
 
+/// Return the project path identity Claude Code uses for transcript lookup.
+///
+/// On macOS, temp directories commonly enter the test as `/var/...`, while
+/// Node/Claude Code resolves the process cwd through `/private/var/...`.
+/// The transcript must use the canonical cwd in both the JSONL `cwd` fields
+/// and the `$HOME/.claude/projects/<encoded-path>` directory, otherwise
+/// `claude --resume <id>` reports that the conversation does not exist.
+fn claude_code_project_path(project_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf())
+}
+
+/// Encode a project path exactly like Claude Code's transcript directory key.
+///
+/// The production writer documents Claude Code's `bD()` helper as
+/// `A.replace(/[^a-zA-Z0-9]/g, "-")`: every non-alphanumeric character is
+/// replaced, not just path separators.
+fn encode_claude_code_project_path(project_dir: &Path) -> String {
+    project_dir
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // AHR -> Codex rollout JSONL conversion
 // ---------------------------------------------------------------------------
@@ -517,35 +587,47 @@ fn ahr_events_to_codex_rollout_lines(
     events: &[ApiSessionEvent],
     session_id: &str,
     cwd: &str,
-) -> Vec<CodexRolloutLine> {
+) -> Vec<serde_json::Value> {
     let now = Utc::now();
     let timestamp_str = now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     let mut lines = Vec::new();
 
-    // First line: session_meta header
-    lines.push(CodexRolloutLine {
-        timestamp: timestamp_str.clone(),
-        item: CodexRolloutItem::SessionMeta {
-            payload: CodexSessionMetaPayload {
-                meta: CodexMeta {
-                    id: session_id.to_string(),
-                    timestamp: timestamp_str.clone(),
-                    cwd: cwd.to_string(),
-                    originator: "codex-cli".to_string(),
-                    cli_version: "0.1.0".to_string(),
-                    instructions: None,
-                },
-                git: Some(CodexGitState {
-                    commit_hash: None,
-                    branch: Some("main".to_string()),
-                    repository_url: None,
-                }),
-            },
+    // Current Codex rollouts store session_meta fields directly in `payload`
+    // and store conversational history as OpenAI Responses API items. If we
+    // emit the older nested session_meta/message schema, `codex exec resume`
+    // finds the file but treats the thread as empty.
+    lines.push(serde_json::json!({
+        "timestamp": timestamp_str.clone(),
+        "type": "session_meta",
+        "payload": {
+            "id": session_id,
+            "timestamp": timestamp_str.clone(),
+            "cwd": cwd,
+            "originator": "codex_cli_rs",
+            "cli_version": "0.130.0",
+            "instructions": null,
+            "source": "cli",
+            "model_provider": "agent_harbor",
         },
-    });
+    }));
 
-    let mut exec_id_to_line_idx: HashMap<String, usize> = HashMap::new();
+    lines.push(serde_json::json!({
+        "timestamp": timestamp_str.clone(),
+        "type": "turn_context",
+        "payload": {
+            "cwd": cwd,
+            "approval_policy": "never",
+            "sandbox_policy": {
+                "type": "danger-full-access"
+            },
+            "model": "test-model",
+            "effort": "xhigh",
+            "summary": "none",
+        },
+    }));
+
+    let mut exec_id_to_call_id: HashMap<String, String> = HashMap::new();
 
     for event in events {
         let ts = now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -556,15 +638,18 @@ fn ahr_events_to_codex_rollout_lines(
                 if content.is_empty() {
                     continue;
                 }
-                lines.push(CodexRolloutLine {
-                    timestamp: ts,
-                    item: CodexRolloutItem::Message {
-                        payload: CodexMessagePayload {
-                            role: "user".to_string(),
-                            content: vec![CodexContentBlock::Text { text: content }],
-                        },
+                lines.push(serde_json::json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": content,
+                        }],
                     },
-                });
+                }));
             }
 
             ApiSessionEvent::Thought(t) => {
@@ -572,15 +657,18 @@ fn ahr_events_to_codex_rollout_lines(
                 if content.is_empty() {
                     continue;
                 }
-                lines.push(CodexRolloutLine {
-                    timestamp: ts,
-                    item: CodexRolloutItem::Message {
-                        payload: CodexMessagePayload {
-                            role: "assistant".to_string(),
-                            content: vec![CodexContentBlock::Thinking { thinking: content }],
-                        },
+                lines.push(serde_json::json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": content,
+                        }],
                     },
-                });
+                }));
             }
 
             ApiSessionEvent::ToolUse(tu) => {
@@ -595,66 +683,65 @@ fn ahr_events_to_codex_rollout_lines(
                 );
                 let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
 
-                let is_bash = tool_name.eq_ignore_ascii_case("bash");
-
-                let line = if is_bash {
-                    let command = tool_args
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&tool_args_str)
-                        .to_string();
-                    let tool_cwd =
-                        tool_args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
-
-                    CodexRolloutLine {
-                        timestamp: ts,
-                        item: CodexRolloutItem::LocalShellCall {
-                            payload: CodexLocalShellCallPayload {
-                                call_id: call_id.clone(),
-                                status: "in_progress".to_string(),
-                                action: CodexShellAction {
-                                    command,
-                                    cwd: tool_cwd,
-                                },
-                                output: None,
-                            },
-                        },
-                    }
-                } else {
-                    CodexRolloutLine {
-                        timestamp: ts,
-                        item: CodexRolloutItem::FunctionCall {
-                            payload: CodexFunctionCallPayload {
-                                name: tool_name,
-                                arguments: serde_json::to_string(&tool_args).unwrap_or_default(),
-                                call_id: call_id.clone(),
-                            },
-                        },
-                    }
-                };
-
-                let idx = lines.len();
-                lines.push(line);
-                exec_id_to_line_idx.insert(exec_id, idx);
+                lines.push(serde_json::json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": tool_name,
+                        "arguments": serde_json::to_string(&tool_args).unwrap_or_default(),
+                        "call_id": call_id.clone(),
+                    },
+                }));
+                exec_id_to_call_id.insert(exec_id, call_id);
             }
 
             ApiSessionEvent::ToolResult(tr) => {
                 let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
                 let result_content = String::from_utf8_lossy(&tr.tool_output).to_string();
-                let is_error = matches!(tr.status, ah_rest_api_contract::SessionToolStatus::Failed);
+                let call_id = if let Some(call_id) = exec_id_to_call_id.get(&exec_id).cloned() {
+                    call_id
+                } else {
+                    // AHR can contain tool-result-only events when the
+                    // recording path learns about terminal completion from
+                    // lower-level execution telemetry. Codex rollouts cannot
+                    // contain an orphan function_call_output, so synthesize the
+                    // missing function_call instead of emitting invalid native
+                    // history.
+                    let call_id = format!(
+                        "call_{}",
+                        &Uuid::new_v4().to_string().replace('-', "")[..24]
+                    );
+                    let tool_name = String::from_utf8_lossy(&tr.tool_name).to_string();
+                    let name = if tool_name.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        tool_name
+                    };
 
-                if let Some(&idx) = exec_id_to_line_idx.get(&exec_id) {
-                    if let Some(line) = lines.get_mut(idx) {
-                        if let CodexRolloutItem::LocalShellCall { payload } = &mut line.item {
-                            payload.status = if is_error {
-                                "failed".to_string()
-                            } else {
-                                "completed".to_string()
-                            };
-                            payload.output = Some(result_content);
-                        }
-                    }
-                }
+                    lines.push(serde_json::json!({
+                        "timestamp": ts,
+                        "type": "response_item",
+                        "payload": {
+                            "type": "function_call",
+                            "name": name,
+                            "arguments": "{}",
+                            "call_id": call_id.clone(),
+                        },
+                    }));
+                    exec_id_to_call_id.insert(exec_id, call_id.clone());
+                    call_id
+                };
+
+                lines.push(serde_json::json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": result_content,
+                    },
+                }));
             }
 
             _ => {}
@@ -665,7 +752,7 @@ fn ahr_events_to_codex_rollout_lines(
 }
 
 /// Serialize Codex rollout lines to JSONL string.
-fn codex_lines_to_jsonl(lines: &[CodexRolloutLine]) -> Result<String> {
+fn codex_lines_to_jsonl(lines: &[serde_json::Value]) -> Result<String> {
     let mut content = String::new();
     for line in lines {
         let json = serde_json::to_string(line)?;
@@ -679,9 +766,12 @@ fn codex_lines_to_jsonl(lines: &[CodexRolloutLine]) -> Result<String> {
 // Request log verification
 // ---------------------------------------------------------------------------
 
-/// Check the request log for evidence of historical conversation context.
-/// Returns true if the log contains tool names, tool_use blocks, or
-/// multi-role conversation structure from the original AHR session.
+/// Check the first captured inference request for exact historical markers.
+///
+/// This intentionally inspects only the request payload, not the full
+/// request/response log. Searching the whole log can pass when a mock response
+/// contains the expected fixture text even if the resumed agent did not load
+/// the generated native session file.
 fn verify_request_log_has_history(log_path: &Path) -> (bool, String) {
     if !log_path.exists() {
         return (false, "Request log file does not exist".to_string());
@@ -696,43 +786,82 @@ fn verify_request_log_has_history(log_path: &Path) -> (bool, String) {
         return (false, "Request log is empty".to_string());
     }
 
-    // Check for tool names from the scenario
-    let has_tool_evidence = log_content.contains("readFile")
-        || log_content.contains("Read")
-        || log_content.contains("runCmd")
-        || log_content.contains("Bash")
-        || log_content.contains("bash")
-        || log_content.contains("grep")
-        || log_content.contains("Grep")
-        || log_content.contains("writeFile")
-        || log_content.contains("Write")
-        || log_content.contains("shell");
+    let request_payload = match first_request_payload(&log_content) {
+        Ok(payload) => payload,
+        Err(detail) => return (false, detail),
+    };
+    let request_text = match serde_json::to_string(&request_payload) {
+        Ok(text) => text,
+        Err(e) => {
+            return (
+                false,
+                format!("Failed to serialize first request payload: {e}"),
+            );
+        }
+    };
 
-    // Check for tool_use or tool_result blocks
-    let has_tool_use_block =
-        log_content.contains("tool_use") || log_content.contains("tool_result");
+    // These markers are distributed across the original user prompt, main-agent
+    // tool calls/results, and sub-agent tool calls/results. Requiring all of
+    // them in the first resumed request proves that the target agent loaded a
+    // real migrated history rather than only sending the new continuation turn.
+    let required_markers = [
+        "Create a utils module for the project",
+        "project.toml",
+        "src/utils.rs",
+        "tests/test_utils.rs",
+        "format_greeting",
+        "wrap_error",
+    ];
+    let missing_markers = required_markers
+        .iter()
+        .copied()
+        .filter(|marker| !request_text.contains(marker))
+        .collect::<Vec<_>>();
 
-    // Check for function_call blocks (OpenAI format used by Codex)
-    let has_function_call =
-        log_content.contains("function_call") || log_content.contains("function");
+    let has_tool_history = request_text.contains("tool_use")
+        || request_text.contains("tool_result")
+        || request_text.contains("function_call")
+        || request_text.contains("local_shell_call")
+        || request_text.contains("Bash")
+        || request_text.contains("Read")
+        || request_text.contains("Write");
 
-    // Check for multi-role conversation
-    let has_conversation = log_content.contains("\"role\":\"user\"")
-        || log_content.contains("\"role\":\"assistant\"")
-        || log_content.contains("\"role\": \"user\"")
-        || log_content.contains("\"role\": \"assistant\"");
+    let has_user_role =
+        request_text.contains("\"role\":\"user\"") || request_text.contains("\"role\": \"user\"");
+    let has_assistant_role = request_text.contains("\"role\":\"assistant\"")
+        || request_text.contains("\"role\": \"assistant\"");
+    let has_conversation = has_user_role && has_assistant_role;
 
     let detail = format!(
-        "tool_evidence={}, tool_use_block={}, function_call={}, conversation={}, log_bytes={}",
-        has_tool_evidence,
-        has_tool_use_block,
-        has_function_call,
+        "missing_markers={:?}, tool_history={}, conversation={}, request_bytes={}, log_bytes={}",
+        missing_markers,
+        has_tool_history,
         has_conversation,
+        request_text.len(),
         log_content.len()
     );
 
-    let passed = has_tool_evidence || has_tool_use_block || has_function_call;
+    let passed = missing_markers.is_empty() && has_tool_history && has_conversation;
     (passed, detail)
+}
+
+fn first_request_payload(log_content: &str) -> std::result::Result<serde_json::Value, String> {
+    let stream = serde_json::Deserializer::from_str(log_content).into_iter::<serde_json::Value>();
+    for value in stream {
+        let value = value.map_err(|e| format!("Failed to parse request log JSON stream: {e}"))?;
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("request") {
+            continue;
+        }
+        return value
+            .get("request")
+            .or_else(|| value.get("payload"))
+            .or_else(|| value.get("body"))
+            .cloned()
+            .ok_or_else(|| {
+                "First request log entry does not contain a request payload/body".to_string()
+            });
+    }
+    Err("Request log does not contain a request entry".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -769,14 +898,13 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
     let project_dir = resume_dir.path().join("project");
     std::fs::create_dir_all(&project_dir)?;
     init_git_repo(&project_dir)?;
+    let claude_project_dir = claude_code_project_path(&project_dir);
+    let claude_project_cwd = claude_project_dir.to_string_lossy().to_string();
 
     let resume_session_id = Uuid::new_v4().to_string();
 
-    let entries = ahr_events_to_claude_session_entries(
-        &ahr_events,
-        &resume_session_id,
-        &project_dir.to_string_lossy(),
-    );
+    let entries =
+        ahr_events_to_claude_session_entries(&ahr_events, &resume_session_id, &claude_project_cwd);
 
     tracing::info!(
         "Generated {} Claude session entries from {} AHR events",
@@ -792,7 +920,7 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
 
     // Write to the path Claude Code expects:
     // $HOME/.claude/projects/<encoded-path>/<session-id>.jsonl
-    let encoded_path = project_dir.to_string_lossy().replace(['\\', '/', ':'], "-");
+    let encoded_path = encode_claude_code_project_path(&claude_project_dir);
     let session_dir = resume_home.join(".claude").join("projects").join(&encoded_path);
     std::fs::create_dir_all(&session_dir)?;
 
@@ -812,11 +940,10 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
 
     let resume_scenario_path = resume_scenarios_dir().join("claude_code_resume.yaml");
     if !resume_scenario_path.exists() {
-        tracing::warn!(
-            "Resume scenario not found: {}. Skipping resume phase.",
+        anyhow::bail!(
+            "Resume scenario not found: {}",
             resume_scenario_path.display()
         );
-        return Ok(());
     }
 
     let port = allocate_port().await?;
@@ -855,7 +982,7 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
         .env("ANTHROPIC_BASE_URL", &base_url)
         .env("ANTHROPIC_API_KEY", "test-ahr-resume-key")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .current_dir(&project_dir)
+        .current_dir(&claude_project_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
@@ -867,43 +994,39 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
     let child = cmd.spawn();
 
     match child {
-        Ok(mut child) => {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-            let exit_status = tokio::select! {
-                status = child.wait() => Some(status),
-                _ = tokio::time::sleep_until(deadline) => {
-                    tracing::warn!("Claude Code did not exit within 45s, killing");
-                    let _ = child.kill().await;
-                    None
-                }
-            };
+        Ok(child) => {
+            let output =
+                wait_for_child_output(child, "Claude Code", Duration::from_secs(45)).await?;
+            tracing::info!("Claude Code exited with status: {}", output.status);
 
-            if let Some(Ok(status)) = &exit_status {
-                tracing::info!("Claude Code exited with status: {}", status);
+            let stdout_text = String::from_utf8_lossy(&output.stdout);
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            if !stdout_text.is_empty() {
+                tracing::debug!(
+                    "Claude Code stdout (first 2000 chars): {}",
+                    &stdout_text[..stdout_text.len().min(2000)]
+                );
             }
-
-            // Capture stderr for debugging
-            if let Some(stderr) = child.stderr.take() {
-                use tokio::io::AsyncReadExt;
-                let mut buf = Vec::new();
-                let mut stderr = stderr;
-                let _ = stderr.read_to_end(&mut buf).await;
-                let stderr_text = String::from_utf8_lossy(&buf);
-                if !stderr_text.is_empty() {
-                    tracing::debug!(
-                        "Claude Code stderr (first 2000 chars): {}",
-                        &stderr_text[..stderr_text.len().min(2000)]
-                    );
-                }
+            if !stderr_text.is_empty() {
+                tracing::debug!(
+                    "Claude Code stderr (first 2000 chars): {}",
+                    &stderr_text[..stderr_text.len().min(2000)]
+                );
             }
+            assert!(
+                output.status.success(),
+                "Claude Code resume exited with {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                stdout_text,
+                stderr_text
+            );
         }
         Err(e) => {
-            tracing::warn!("Failed to spawn Claude Code: {}", e);
             if let Err(e) = proxy.kill().await {
                 tracing::warn!("Failed to kill proxy: {}", e);
             }
             orchestrator.cleanup().await?;
-            return Ok(());
+            anyhow::bail!("Failed to spawn Claude Code: {e}");
         }
     }
 
@@ -921,14 +1044,10 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
     }
     orchestrator.cleanup().await?;
 
-    if !verification_passed {
-        tracing::warn!(
-            "Historical message verification did not pass for Claude Code. \
-             This is expected if the claude binary cannot load AHR-derived \
-             session files in this environment. Detail: {}",
-            detail
-        );
-    }
+    assert!(
+        verification_passed,
+        "Claude Code first resumed request did not contain the exact AHR-derived history: {detail}"
+    );
 
     Ok(())
 }
@@ -999,7 +1118,11 @@ async fn resume_from_ahr_codex() -> Result<()> {
         .join(now.format("%d").to_string());
     std::fs::create_dir_all(&session_dir)?;
 
-    let session_file = session_dir.join(format!("{}.rollout.jsonl", resume_session_id));
+    let session_file = session_dir.join(format!(
+        "rollout-{}-{}.jsonl",
+        now.format("%Y-%m-%dT%H-%M-%S"),
+        resume_session_id
+    ));
     let jsonl_content = codex_lines_to_jsonl(&codex_lines)?;
     std::fs::write(&session_file, &jsonl_content)?;
 
@@ -1016,11 +1139,10 @@ async fn resume_from_ahr_codex() -> Result<()> {
 
     let resume_scenario_path = resume_scenarios_dir().join("codex_resume.yaml");
     if !resume_scenario_path.exists() {
-        tracing::warn!(
-            "Resume scenario not found: {}. Skipping resume phase.",
+        anyhow::bail!(
+            "Resume scenario not found: {}",
             resume_scenario_path.display()
         );
-        return Ok(());
     }
 
     let port = allocate_port().await?;
@@ -1047,61 +1169,80 @@ async fn resume_from_ahr_codex() -> Result<()> {
         proxy.pid()
     );
 
-    let base_url = format!("http://localhost:{}", proxy.port());
+    let base_url = format!("http://localhost:{}/v1", proxy.port());
 
-    // Codex uses OPENAI_BASE_URL for its API endpoint
+    // Codex's top-level `resume` command is interactive and requires a TTY.
+    // `codex exec resume` is the non-interactive resume path that still loads
+    // the native rollout file and sends a continuation prompt to the model.
     let mut cmd = tokio::process::Command::new("codex");
-    cmd.arg("resume")
+    cmd.arg("-c")
+        .arg(format!("openai_base_url=\"{}\"", base_url))
+        .arg("-c")
+        .arg(format!(
+            "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = \"{}\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
+            base_url
+        ))
+        .arg("-c")
+        .arg("model_provider=\"agent_harbor\"")
+        .arg("--disable")
+        .arg("responses_websockets")
+        .arg("--disable")
+        .arg("responses_websockets_v2")
+        .arg("exec")
+        .arg("resume")
+        .arg("--dangerously-bypass-approvals-and-sandbox")
+        .arg("--skip-git-repo-check")
+        .arg("--model")
+        .arg("test-model")
         .arg(&resume_session_id)
+        .arg("Continue from where you left off")
         .env("HOME", &resume_home)
         .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_BASE", &base_url)
+        .env("CODEX_API_BASE", &base_url)
         .env("OPENAI_API_KEY", "test-ahr-resume-key")
+        .env("CODEX_API_KEY", "test-ahr-resume-key")
         .current_dir(&project_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    tracing::info!("Launching: codex resume {} ...", resume_session_id);
+    tracing::info!("Launching: codex exec resume {} ...", resume_session_id);
 
     let child = cmd.spawn();
 
     match child {
-        Ok(mut child) => {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-            let exit_status = tokio::select! {
-                status = child.wait() => Some(status),
-                _ = tokio::time::sleep_until(deadline) => {
-                    tracing::warn!("Codex did not exit within 45s, killing");
-                    let _ = child.kill().await;
-                    None
-                }
-            };
+        Ok(child) => {
+            let output = wait_for_child_output(child, "Codex", Duration::from_secs(45)).await?;
+            tracing::info!("Codex exited with status: {}", output.status);
 
-            if let Some(Ok(status)) = &exit_status {
-                tracing::info!("Codex exited with status: {}", status);
+            let stdout_text = String::from_utf8_lossy(&output.stdout);
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            if !stdout_text.is_empty() {
+                tracing::debug!(
+                    "Codex stdout (first 2000 chars): {}",
+                    &stdout_text[..stdout_text.len().min(2000)]
+                );
             }
-
-            // Capture stderr for debugging
-            if let Some(stderr) = child.stderr.take() {
-                use tokio::io::AsyncReadExt;
-                let mut buf = Vec::new();
-                let mut stderr = stderr;
-                let _ = stderr.read_to_end(&mut buf).await;
-                let stderr_text = String::from_utf8_lossy(&buf);
-                if !stderr_text.is_empty() {
-                    tracing::debug!(
-                        "Codex stderr (first 2000 chars): {}",
-                        &stderr_text[..stderr_text.len().min(2000)]
-                    );
-                }
+            if !stderr_text.is_empty() {
+                tracing::debug!(
+                    "Codex stderr (first 2000 chars): {}",
+                    &stderr_text[..stderr_text.len().min(2000)]
+                );
             }
+            assert!(
+                output.status.success(),
+                "Codex resume exited with {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                stdout_text,
+                stderr_text
+            );
         }
         Err(e) => {
-            tracing::warn!("Failed to spawn Codex: {}", e);
             if let Err(e) = proxy.kill().await {
                 tracing::warn!("Failed to kill proxy: {}", e);
             }
             orchestrator.cleanup().await?;
-            return Ok(());
+            anyhow::bail!("Failed to spawn Codex: {e}");
         }
     }
 
@@ -1119,54 +1260,10 @@ async fn resume_from_ahr_codex() -> Result<()> {
     }
     orchestrator.cleanup().await?;
 
-    if !verification_passed {
-        tracing::warn!(
-            "Historical message verification did not pass for Codex. \
-             This is expected if the codex binary cannot load AHR-derived \
-             session files in this environment. Detail: {}",
-            detail
-        );
-    }
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Skipped tests: OpenCode and Goose (SQLite databases)
-// ---------------------------------------------------------------------------
-
-/// Level 3 test placeholder for OpenCode.
-///
-/// OpenCode stores sessions in a SQLite database, not JSONL files. Generating
-/// the correct database schema from AHR events is complex and deferred to a
-/// future iteration. This test documents the intent and skips gracefully.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_opencode() -> Result<()> {
-    init();
-    tracing::info!("Test: resume_from_ahr_opencode -- SKIPPED (SQLite session store)");
-    tracing::info!(
-        "OpenCode uses a SQLite database for session storage. \
-         Generating a valid SQLite database from AHR events requires \
-         knowledge of the internal schema. This will be implemented \
-         once the schema is reverse-engineered or documented."
+    assert!(
+        verification_passed,
+        "Codex first resumed request did not contain the exact AHR-derived history: {detail}"
     );
-    Ok(())
-}
 
-/// Level 3 test placeholder for Goose.
-///
-/// Goose (since 1.10.0) stores sessions in a SQLite database, not JSONL files.
-/// Generating the correct database schema from AHR events is complex and
-/// deferred to a future iteration. This test documents the intent and skips.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_goose() -> Result<()> {
-    init();
-    tracing::info!("Test: resume_from_ahr_goose -- SKIPPED (SQLite session store)");
-    tracing::info!(
-        "Goose uses a SQLite database for session storage (since 1.10.0). \
-         Generating a valid SQLite database from AHR events requires \
-         knowledge of the internal schema. This will be implemented \
-         once the schema is reverse-engineered or documented."
-    );
     Ok(())
 }

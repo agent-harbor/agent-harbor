@@ -589,6 +589,20 @@ impl AcpBridge {
                 return;
             }
 
+            if let Err(e) = session_store
+                .add_session_event(
+                    &session_id,
+                    Self::prompt_to_user_input_event(&config.prompt),
+                )
+                .await
+            {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "Failed to record outbound ACP session/prompt as UserInput event"
+                );
+            }
+
             debug!(session_id = %session_id, "Sent session/prompt request");
 
             // Track the session/prompt request so we can recognize the response with stopReason.
@@ -1239,6 +1253,16 @@ impl AcpBridge {
         None
     }
 
+    fn prompt_to_user_input_event(prompt: &str) -> SessionEvent {
+        SessionEvent::user_input(
+            prompt.to_string(),
+            "text",
+            None,
+            Some("user".to_string()),
+            chrono::Utc::now().timestamp_millis() as u64,
+        )
+    }
+
     /// Get the handle for an active agent session.
     pub async fn get_agent(&self, session_id: &str) -> Option<Arc<AcpAgentHandle>> {
         let agents = self.agents.lock().await;
@@ -1458,6 +1482,30 @@ mod tests {
             assert!(message.contains("Hello, world!"));
         } else {
             panic!("Expected Log event");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prompt_to_user_input_event_preserves_outbound_prompt() {
+        let event = AcpBridge::prompt_to_user_input_event("Create a utils module");
+
+        if let SessionEvent::UserInput(user_input) = event {
+            assert_eq!(
+                String::from_utf8(user_input.content).expect("utf8 content"),
+                "Create a utils module"
+            );
+            assert_eq!(
+                String::from_utf8(user_input.input_type).expect("utf8 input type"),
+                "text"
+            );
+            assert_eq!(
+                user_input
+                    .user_name
+                    .map(|name| String::from_utf8(name).expect("utf8 user name")),
+                Some("user".to_string())
+            );
+        } else {
+            panic!("Expected UserInput event");
         }
     }
 

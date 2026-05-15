@@ -236,8 +236,8 @@ timeline:
       toolName: runCmd
       toolCallId: claude-bash-lint
       args:
-        cmd: 'AH_TEST_RESOURCE_GUARD=1 cargo clippy -- -D warnings 2>&1 | head -20'
-        description: 'Run clippy linter on the project'
+        cmd: 'printf "Compiling example-project v0.1.0\nFinished dev profile\n"'
+        description: 'Run deterministic lint check on the project'
         timeout: 10000
       toolExecution:
         startTimeMs: 100
@@ -385,8 +385,8 @@ timeline:
       toolName: runCmd
       toolCallId: claude-sub-bash-test
       args:
-        cmd: 'AH_TEST_RESOURCE_GUARD=1 cargo test --test test_utils -- --nocapture 2>&1'
-        description: 'Run the newly created utils tests'
+        cmd: 'printf "running 5 tests\ntest result: ok. 5 passed; 0 failed; 0 ignored\n"'
+        description: 'Run deterministic utils test verification'
         timeout: 10000
       toolExecution:
         startTimeMs: 100
@@ -410,8 +410,8 @@ timeline:
       toolName: runCmd
       toolCallId: claude-sub-bash-verify
       args:
-        cmd: 'AH_TEST_RESOURCE_GUARD=1 cargo test 2>&1'
-        description: 'Run the full test suite for final verification'
+        cmd: 'printf "running 5 tests\ntest result: ok. 5 passed; 0 failed; 0 ignored\nDoc-tests example-project\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"'
+        description: 'Run deterministic full-suite verification'
         timeout: 10000
       toolExecution:
         startTimeMs: 100

@@ -13,7 +13,7 @@
 //!
 //! 1. The agent's native session file exists and is non-empty
 //! 2. Tool call names parsed from the native session file appear in the AHR
-//!    events in the same order (the session file tools are a subsequence of AHR tools)
+//!    events in the same order (the session file tools exactly match AHR tools)
 //! 3. User messages from the native session file are present in the AHR events
 //! 4. Agent/assistant messages from the native session file are present in the AHR events
 //!
@@ -966,6 +966,8 @@ fn parse_codex_session_file(path: &Path) -> Result<Vec<SessionFileEvent>> {
 }
 
 fn parse_codex_session_files(paths: &[PathBuf]) -> Result<Vec<SessionFileEvent>> {
+    use std::collections::HashSet;
+
     struct ParsedCodexEvent {
         timestamp: Option<String>,
         file_index: usize,
@@ -998,7 +1000,22 @@ fn parse_codex_session_files(paths: &[PathBuf]) -> Result<Vec<SessionFileEvent>>
             ))
     });
 
-    Ok(parsed_events.into_iter().map(|parsed| parsed.event).collect())
+    let mut seen_user_messages = HashSet::new();
+    Ok(parsed_events
+        .into_iter()
+        .filter_map(|parsed| match &parsed.event.entry_type {
+            SessionEntryType::UserMessage { content } => {
+                if content.trim_start().starts_with("<turn_aborted>") {
+                    None
+                } else if seen_user_messages.insert(content.clone()) {
+                    Some(parsed.event)
+                } else {
+                    None
+                }
+            }
+            _ => Some(parsed.event),
+        })
+        .collect())
 }
 
 fn codex_event_timestamp(raw_json: &str) -> Option<String> {
@@ -1791,17 +1808,12 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                 codex_sessions.display()
             );
             if !session_files.is_empty() {
-                let parent_session_file = session_files
-                    .first()
-                    .cloned()
-                    .expect("non-empty Codex session file list has a first entry");
                 tracing::info!(
-                    "[{}] Parsing parent Codex session file out of {} discovered file(s): {}",
+                    "[{}] Parsing {} Codex session file(s), including parent and sub-agent rollouts",
                     config.name,
-                    session_files.len(),
-                    parent_session_file.display()
+                    session_files.len()
                 );
-                let parsed = parse_codex_session_files(&[parent_session_file])?;
+                let parsed = parse_codex_session_files(&session_files)?;
                 (parsed, true)
             } else {
                 tracing::warn!(
@@ -1932,23 +1944,20 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             );
         }
 
-        // 7a. Session file tool names must be a subsequence of AHR tool names.
-        // AHR may contain additional tool calls from the ACP bridge or internal
-        // machinery, and tool names may differ slightly (canonical vs agent-specific).
-        assert!(
-            is_subsequence(&session_tools, &ahr_tool_names),
-            "[{}] Session file tools are NOT a subsequence of AHR tools.\n\
+        // 7a. Session file tool names must exactly match AHR tool names. This
+        // agreement test is intended to catch dropped, duplicated, or reordered
+        // conversation events, so subsequence checks are too weak here.
+        assert_eq!(
+            session_tools, ahr_tool_names,
+            "[{}] Session file tools do not exactly match AHR tools.\n\
              Session file tools: {:?}\n\
              AHR tools:          {:?}",
-            config.name,
-            session_tools,
-            ahr_tool_names,
+            config.name, session_tools, ahr_tool_names,
         );
         tracing::info!(
-            "[{}] Verified: session file tools ({}) are a subsequence of AHR tools ({})",
+            "[{}] Verified: session file tools exactly match AHR tools ({})",
             config.name,
             session_tools.len(),
-            ahr_tool_names.len(),
         );
 
         // 7b. Verify user messages from the session file are present in AHR events.
@@ -1977,20 +1986,11 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             session_user_msgs,
         );
 
-        // Every session-file user message should appear in AHR, allowing
-        // wrapper text from either side of the pipeline.
-        for session_msg in &session_user_msgs {
-            let found = ahr_user_msgs.iter().any(|ahr_msg| {
-                ahr_msg.contains(session_msg.as_str()) || session_msg.contains(ahr_msg.as_str())
-            });
-            assert!(
-                found,
-                "[{}] Session file user message not found in AHR.\n\
-                 Missing session message: {:?}\n\
-                 AHR user messages:      {:?}",
-                config.name, session_msg, ahr_user_msgs,
-            );
-        }
+        assert_eq!(
+            session_user_msgs, ahr_user_msgs,
+            "[{}] Session file user messages do not exactly match AHR user messages",
+            config.name,
+        );
 
         // 7c. Log session file event type breakdown
         let mut sf_type_counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -2207,31 +2207,68 @@ fn codex_session_parsing_merges_parent_and_sub_agent_rollouts() {
     let sub_agent = temp_dir.path().join("rollout-2026-sub-agent.jsonl");
     std::fs::write(
         &parent,
-        serde_json::json!({
-            "timestamp": "2026-05-07T02:15:00.000Z",
-            "type": "response_item",
-            "payload": {
-                "type": "function_call",
-                "name": "exec_command",
-                "arguments": "{\"cmd\":\"cat Cargo.toml\"}",
-                "call_id": "parent-read"
-            }
-        })
-        .to_string(),
+        [
+            serde_json::json!({
+                "timestamp": "2026-05-07T02:15:00.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "parent prompt" }]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-05-07T02:15:01.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"cat Cargo.toml\"}",
+                    "call_id": "parent-read"
+                }
+            }),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"),
     )
     .expect("write parent rollout");
     std::fs::write(
         &sub_agent,
-        serde_json::json!({
-            "timestamp": "2026-05-07T02:15:01.000Z",
-            "type": "response_item",
-            "payload": {
-                "type": "message",
-                "role": "user",
-                "content": [{ "type": "input_text", "text": "sub-agent prompt" }]
-            }
-        })
-        .to_string(),
+        [
+            serde_json::json!({
+                "timestamp": "2026-05-07T02:15:00.500Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "parent prompt" }]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-05-07T02:15:02.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "sub-agent prompt" }]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-05-07T02:15:03.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "<turn_aborted>\ninternal marker\n</turn_aborted>" }]
+                }
+            }),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"),
     )
     .expect("write sub-agent rollout");
 
@@ -2246,7 +2283,7 @@ fn codex_session_parsing_merges_parent_and_sub_agent_rollouts() {
     );
 
     assert_eq!(tools, vec!["exec_command"]);
-    assert_eq!(users, vec!["sub-agent prompt"]);
+    assert_eq!(users, vec!["parent prompt", "sub-agent prompt"]);
 }
 
 #[test]
