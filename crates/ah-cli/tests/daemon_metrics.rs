@@ -40,6 +40,7 @@ struct TrayActivityFrame {
 }
 
 struct TestEnv {
+    _env: EnvVarGuard,
     _tmp: tempfile::TempDir,
     pid_file: PathBuf,
     control_sock: PathBuf,
@@ -47,14 +48,40 @@ struct TestEnv {
     recordings_dir: PathBuf,
 }
 
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match self.previous.as_ref() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 impl TestEnv {
     fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tmpdir");
+        let ah_home = tmp.path().join("ah-home");
+        std::fs::create_dir_all(&ah_home).expect("create AH_HOME");
+        let env = EnvVarGuard::set_path("AH_HOME", &ah_home);
         let pid_file = tmp.path().join("daemon.pid");
         let control_sock = tmp.path().join("daemon.sock");
         let task_manager_sock = tmp.path().join("tm.sock");
         let recordings_dir = tmp.path().join("recordings");
         Self {
+            _env: env,
             _tmp: tmp,
             pid_file,
             control_sock,
