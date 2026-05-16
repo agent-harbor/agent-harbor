@@ -439,6 +439,52 @@ fn require_binary_path(name: &str) -> anyhow::Result<PathBuf> {
     find_binary(name).with_context(|| format!("required binary `{}` not found", name))
 }
 
+fn copilot_help_text(binary: &Path) -> anyhow::Result<String> {
+    let output = std::process::Command::new(binary)
+        .arg("--help")
+        .output()
+        .with_context(|| format!("run `{}` --help", binary.display()))?;
+
+    let mut text = String::new();
+    text.push_str(&String::from_utf8_lossy(&output.stdout));
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok(text)
+}
+
+fn is_aws_copilot_cli_help(help_text: &str) -> bool {
+    help_text.contains("containerized applications on AWS")
+        || (help_text.contains("Amazon ECS") && help_text.contains("App Runner"))
+}
+
+fn is_github_copilot_coding_cli_help(help_text: &str) -> bool {
+    help_text.contains("--allow-all-tools")
+        && help_text.contains("--add-dir")
+        && help_text.contains("--prompt")
+}
+
+fn require_github_copilot_binary_path() -> anyhow::Result<Option<PathBuf>> {
+    let binary = require_binary_path("copilot")?;
+    let help_text = copilot_help_text(&binary)?;
+
+    if is_aws_copilot_cli_help(&help_text) {
+        eprintln!(
+            "SKIP: `{}` is AWS Copilot CLI, not GitHub Copilot coding-agent CLI",
+            binary.display()
+        );
+        return Ok(None);
+    }
+
+    if !is_github_copilot_coding_cli_help(&help_text) {
+        eprintln!(
+            "SKIP: `{}` does not advertise the GitHub Copilot coding-agent flags required by this scenario",
+            binary.display()
+        );
+        return Ok(None);
+    }
+
+    Ok(Some(binary))
+}
+
 /// Require a binary needed by an active snapshot-indicator scenario.
 macro_rules! require_binary {
     ($name:expr) => {
@@ -1190,6 +1236,33 @@ fn workspace_binary_specs_map_required_binaries_to_build_targets() {
     );
 
     assert!(workspace_binary_spec("claude").is_none());
+}
+
+#[test]
+fn copilot_binary_identity_rejects_aws_copilot_cli() {
+    let aws_help = "\
+Launch and manage containerized applications on AWS.\n\
+Commands\n\
+  svc  Commands for services.\n\
+  task One-off Amazon ECS tasks that terminate once their work is done.\n\
+";
+
+    assert!(is_aws_copilot_cli_help(aws_help));
+    assert!(!is_github_copilot_coding_cli_help(aws_help));
+}
+
+#[test]
+fn copilot_binary_identity_accepts_coding_agent_flags() {
+    let github_help = "\
+GitHub Copilot CLI\n\
+Flags\n\
+  --prompt string\n\
+  --allow-all-tools\n\
+  --add-dir string\n\
+";
+
+    assert!(!is_aws_copilot_cli_help(github_help));
+    assert!(is_github_copilot_coding_cli_help(github_help));
 }
 
 #[test]
@@ -5583,7 +5656,9 @@ async fn snapshot_indicator_codex_tui() -> anyhow::Result<()> {
 #[tokio::test]
 async fn snapshot_indicator_copilot() -> anyhow::Result<()> {
     let _ah = require_binary!("ah");
-    let _copilot = require_binary!("copilot");
+    let Some(_copilot) = require_github_copilot_binary_path()? else {
+        return Ok(());
+    };
     let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(copilot_config()).await
