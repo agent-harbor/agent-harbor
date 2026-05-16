@@ -116,6 +116,55 @@ ah
 
 This opens a dashboard where you can write a new task prompt, select your agent, and launch it.
 
+### Optional: Install the Neovim/Vim plugin
+
+`ah editor install vim` detects `lazy.nvim`, `packer.nvim`, or `vim-plug` in your Vim/Neovim config and writes an Agent Harbor managed block after confirmation. If no plugin manager is detected, it installs the plugin as a native package under `site/pack/agent-harbor/start/`.
+
+```bash
+# Auto-detect the plugin manager and confirm before writing.
+ah editor install vim
+
+# Non-interactive or scripted installs.
+ah editor install vim --manager lazy --config ~/.config/nvim/init.lua --force
+```
+
+Manual plugin-manager snippets are also supported:
+
+```lua
+-- lazy.nvim
+{
+  "blocksense-network/agent-harbor",
+  name = "agent-harbor.nvim",
+  rtp = "ide-plugins/nvim",
+  config = function()
+    require("agent-harbor").setup({})
+  end,
+}
+
+-- packer.nvim
+use {
+  "blocksense-network/agent-harbor",
+  as = "agent-harbor.nvim",
+  rtp = "ide-plugins/nvim",
+  config = function()
+    require("agent-harbor").setup({})
+  end,
+}
+```
+
+```vim
+" vim-plug
+Plug 'blocksense-network/agent-harbor', { 'rtp': 'ide-plugins/nvim' }
+lua require('agent-harbor').setup({})
+```
+
+```bash
+# Native packages from a source checkout
+mkdir -p ~/.local/share/nvim/site/pack/agent-harbor/start
+cp -R /path/to/agent-harbor/ide-plugins/nvim \
+  ~/.local/share/nvim/site/pack/agent-harbor/start/agent-harbor.nvim
+```
+
 ### 3\. Run a Task (CLI)
 
 You can also launch tasks directly from the command line. Agent Harbor will automatically create a new, isolated branch for the task.

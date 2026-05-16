@@ -519,9 +519,60 @@ A `tests/manual.md` covers visual layout in light/dark colorschemes (a `tui-test
 
 ## Packaging and Distribution
 
-- **Plugin managers**: documented installation snippets for `lazy.nvim`, `packer.nvim`, `vim-plug`. The plugin's directory layout is the standard Neovim/Vim layout, so no glue is required. [status:proposed]
-- **Bundled with `ah`**: `ah editor install neovim` writes a recipe into the user's plugin manager (with confirmation) or, for users without one, clones the plugin into `vim.fn.stdpath('data') .. '/site/pack/agent-harbor/start/agent-harbor.nvim'`. [status:proposed]
+- **Plugin managers**: documented installation snippets for `lazy.nvim`, `packer.nvim`, `vim-plug`. The plugin's directory layout is the standard Neovim/Vim layout, so no glue is required. [status:implemented]
+- **Bundled with `ah`**: `ah editor install vim` detects `lazy.nvim`, `packer.nvim`, and `vim-plug` from the selected config file and writes an Agent Harbor managed block after confirmation. For noninteractive installs and tests, `--manager`, `--config`, `--plugin-dir`, `--install-dir`, and `--force` make the write target explicit. If no manager is detected, the command installs the local plugin directory into `vim.fn.stdpath('data') .. '/site/pack/agent-harbor/start/agent-harbor.nvim'`. [status:implemented]
 - **Vim 9**: distribution is the same git repository; Vim 9 users add `autoload/` to `runtimepath` (already standard). [status:proposed]
+
+### Installation snippets
+
+`ah editor install vim` is the preferred path because it refuses Nix-store/read-only config targets and asks before writing unless `--force` is supplied:
+
+```bash
+ah editor install vim
+ah editor install vim --manager lazy --config ~/.config/nvim/init.lua --force
+ah editor install vim --manager native-pack --plugin-dir /path/to/agent-harbor/ide-plugins/nvim --force
+```
+
+Manual `lazy.nvim` install:
+
+```lua
+{
+  "blocksense-network/agent-harbor",
+  name = "agent-harbor.nvim",
+  rtp = "ide-plugins/nvim",
+  config = function()
+    require("agent-harbor").setup({})
+  end,
+}
+```
+
+Manual `packer.nvim` install:
+
+```lua
+use {
+  "blocksense-network/agent-harbor",
+  as = "agent-harbor.nvim",
+  rtp = "ide-plugins/nvim",
+  config = function()
+    require("agent-harbor").setup({})
+  end,
+}
+```
+
+Manual `vim-plug` install:
+
+```vim
+Plug 'blocksense-network/agent-harbor', { 'rtp': 'ide-plugins/nvim' }
+lua require('agent-harbor').setup({})
+```
+
+Manual native package install from a source checkout:
+
+```bash
+mkdir -p ~/.local/share/nvim/site/pack/agent-harbor/start
+cp -R /path/to/agent-harbor/ide-plugins/nvim \
+  ~/.local/share/nvim/site/pack/agent-harbor/start/agent-harbor.nvim
+```
 
 ## Milestones (initial)
 

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_cli::editor::{
-    EditorInstallEmacsArgs, EditorInstallVscodeArgs, EmacsInstallMethod, EmacsMelpaChannel,
-    VscodeMarketplace, build_emacs_install_plan, build_vscode_install_plan, install_emacs,
+    EditorInstallEmacsArgs, EditorInstallVimArgs, EditorInstallVscodeArgs, EmacsInstallMethod,
+    EmacsMelpaChannel, VimPluginManager, VscodeMarketplace, build_emacs_install_plan,
+    build_vim_install_plan, build_vscode_install_plan, install_emacs, install_vim,
 };
 use clap::Parser;
 use url::Url;
@@ -306,6 +307,215 @@ fn editor_install_emacs_framework_modes_copy_artifacts() {
     let dotfile =
         std::fs::read_to_string(spacemacs_plan.spacemacs_file.as_ref().unwrap()).expect("dotfile");
     assert!(dotfile.contains("dotspacemacs-configuration-layers"));
+}
+
+#[test]
+fn editor_install_vim_detects_lazy_and_writes_managed_block() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let init = temp.path().join("init.lua");
+    std::fs::write(
+        &init,
+        r#"-- fixture lazy.nvim setup
+require("lazy").setup({})
+"#,
+    )
+    .expect("write init");
+    let args = EditorInstallVimArgs {
+        manager: None,
+        config_path: Some(init.clone()),
+        plugin_dir: Some(repo_root().join("ide-plugins").join("nvim")),
+        install_dir: None,
+        dry_run: false,
+        force: true,
+    };
+    let plan = build_vim_install_plan(&args).expect("Vim install plan");
+
+    assert_eq!(plan.detected_manager, Some(VimPluginManager::Lazy));
+    assert_eq!(plan.manager, VimPluginManager::Lazy);
+
+    install_vim(&plan).expect("Vim install");
+    install_vim(&plan).expect("idempotent Vim install");
+
+    let contents = std::fs::read_to_string(&init).expect("read init");
+    assert_eq!(
+        contents.matches("BEGIN Agent Harbor Vim installer managed block").count(),
+        1
+    );
+    assert!(contents.contains("lazy.nvim spec"));
+    assert!(contents.contains("vim.opt.runtimepath:prepend"));
+    assert!(contents.contains("require(\"agent-harbor\").setup"));
+}
+
+#[test]
+fn editor_install_vim_cli_parses_manager_config_plugin_dir() {
+    let cli = ah_cli::Cli::parse_from([
+        "ah",
+        "editor",
+        "install",
+        "vim",
+        "--manager",
+        "vim-plug",
+        "--config",
+        "/tmp/ah-vim/init.vim",
+        "--plugin-dir",
+        "/repo/ide-plugins/nvim",
+        "--force",
+        "--dry-run",
+    ]);
+
+    let ah_cli::Commands::Editor(editor_args) = cli.command else {
+        panic!("expected editor command");
+    };
+    let ah_cli::editor::EditorCommand::Install(install) = editor_args.command else {
+        panic!("expected editor install command");
+    };
+    let ah_cli::editor::EditorInstallTarget::Vim(vim) = install.target else {
+        panic!("expected editor install vim command");
+    };
+
+    assert_eq!(vim.manager, Some(VimPluginManager::VimPlug));
+    assert_eq!(
+        vim.config_path.as_deref(),
+        Some(std::path::Path::new("/tmp/ah-vim/init.vim"))
+    );
+    assert_eq!(
+        vim.plugin_dir.as_deref(),
+        Some(std::path::Path::new("/repo/ide-plugins/nvim"))
+    );
+    assert!(vim.force);
+    assert!(vim.dry_run);
+}
+
+#[test]
+fn editor_install_vim_detects_packer_and_vim_plug_configs() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let plugin_dir = repo_root().join("ide-plugins").join("nvim");
+
+    let packer_init = temp.path().join("packer-init.lua");
+    std::fs::write(
+        &packer_init,
+        r#"require("packer").startup(function(use) end)"#,
+    )
+    .expect("write packer init");
+    let packer_plan = build_vim_install_plan(&EditorInstallVimArgs {
+        manager: None,
+        config_path: Some(packer_init),
+        plugin_dir: Some(plugin_dir.clone()),
+        install_dir: None,
+        dry_run: false,
+        force: true,
+    })
+    .expect("packer plan");
+    assert_eq!(packer_plan.detected_manager, Some(VimPluginManager::Packer));
+    assert_eq!(packer_plan.manager, VimPluginManager::Packer);
+
+    let vim_plug_init = temp.path().join("init.vim");
+    std::fs::write(
+        &vim_plug_init,
+        r#"call plug#begin('~/.vim/plugged')
+Plug 'tpope/vim-fugitive'
+call plug#end()
+"#,
+    )
+    .expect("write vim-plug init");
+    let vim_plug_plan = build_vim_install_plan(&EditorInstallVimArgs {
+        manager: None,
+        config_path: Some(vim_plug_init),
+        plugin_dir: Some(plugin_dir),
+        install_dir: None,
+        dry_run: false,
+        force: true,
+    })
+    .expect("vim-plug plan");
+    assert_eq!(
+        vim_plug_plan.detected_manager,
+        Some(VimPluginManager::VimPlug)
+    );
+    assert_eq!(vim_plug_plan.manager, VimPluginManager::VimPlug);
+}
+
+#[test]
+fn editor_install_vim_wraps_lua_manager_snippet_for_init_vim() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let init = temp.path().join("init.vim");
+    std::fs::write(
+        &init,
+        r#"" lazy.nvim can be bootstrapped from Vimscript configs too.
+lua require("lazy").setup({})
+"#,
+    )
+    .expect("write init.vim");
+    let args = EditorInstallVimArgs {
+        manager: None,
+        config_path: Some(init.clone()),
+        plugin_dir: Some(repo_root().join("ide-plugins").join("nvim")),
+        install_dir: None,
+        dry_run: false,
+        force: true,
+    };
+    let plan = build_vim_install_plan(&args).expect("Vim install plan");
+
+    assert_eq!(plan.detected_manager, Some(VimPluginManager::Lazy));
+    assert_eq!(plan.manager, VimPluginManager::Lazy);
+
+    install_vim(&plan).expect("Vim install");
+
+    let contents = std::fs::read_to_string(&init).expect("read init.vim");
+    assert!(contents.contains("\" BEGIN Agent Harbor Vim installer managed block"));
+    assert!(contents.contains("lua << EOF\n-- lazy.nvim spec:"));
+    assert!(contents.contains("vim.opt.runtimepath:prepend"));
+    assert!(contents.contains("\nEOF\n\" END Agent Harbor Vim installer managed block"));
+    assert!(!contents.contains("-- BEGIN Agent Harbor Vim installer managed block"));
+}
+
+#[test]
+fn editor_install_vim_native_pack_copies_plugin_when_no_manager_detected() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let init = temp.path().join("init.lua");
+    std::fs::write(&init, "-- no plugin manager here\n").expect("write init");
+    let install_dir = temp.path().join("site").join("pack").join("agent-harbor.nvim");
+    let args = EditorInstallVimArgs {
+        manager: None,
+        config_path: Some(init),
+        plugin_dir: Some(repo_root().join("ide-plugins").join("nvim")),
+        install_dir: Some(install_dir.clone()),
+        dry_run: false,
+        force: true,
+    };
+    let plan = build_vim_install_plan(&args).expect("native pack plan");
+
+    assert_eq!(plan.detected_manager, None);
+    assert_eq!(plan.manager, VimPluginManager::NativePack);
+
+    install_vim(&plan).expect("native pack install");
+
+    assert!(install_dir.join("lua").join("agent-harbor").join("init.lua").is_file());
+    assert!(install_dir.join("plugin").join("agent_harbor.vim").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn editor_install_vim_refuses_nix_store_config_symlink() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_path = temp.path().join("init.lua");
+    std::os::unix::fs::symlink("/nix/store/agent-harbor-test-init.lua", &config_path)
+        .expect("nix-store symlink");
+    let args = EditorInstallVimArgs {
+        manager: Some(VimPluginManager::Lazy),
+        config_path: Some(config_path),
+        plugin_dir: Some(repo_root().join("ide-plugins").join("nvim")),
+        install_dir: None,
+        dry_run: false,
+        force: true,
+    };
+    let plan = build_vim_install_plan(&args).expect("Vim plan");
+
+    let err = install_vim(&plan).expect_err("Nix-store config symlink must be rejected");
+
+    assert!(
+        err.to_string().contains("symlink into /nix/store"),
+        "unexpected error: {err:#}"
+    );
 }
 
 fn repo_root() -> std::path::PathBuf {

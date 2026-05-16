@@ -2318,7 +2318,7 @@
 
 ** M44: Vim plugin manager docs + =ah editor install vim=
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M14 M15 M16 M20 M41
    :END:
 
@@ -2331,14 +2331,53 @@
       manager (with confirmation) or clones to =site/pack/agent-harbor/start/=.
 
 *** Deliverables
-    - [ ] Installation docs in =README.md= and =specs/Public/Editor-Support/Vim-Extension-PRD.md= update.
-    - [ ] =ah editor install vim= subcommand with manager auto-detection.
+    - [X] Installation docs in =README.md= and =specs/Public/Editor-Support/Vim-Extension-PRD.md= update.
+    - [X] =ah editor install vim= subcommand with manager auto-detection.
+
+*** Changed files
+    - =README.md=
+    - =crates/ah-cli/src/editor.rs=
+    - =crates/ah-cli/tests/editor_install.rs=
+    - =tests/ide-e2e/harness/tests/cli_install.rs=
+    - =specs/Public/Editor-Support/Vim-Extension-PRD.md=
+    - =specs/Public/Editor-Support/Editor-Support.milestones.org=
 
 *** Verification
     - test_name: e2e_ah_editor_install_vim
-      file: tests/ide-e2e/cli_install.rs
+      file: tests/ide-e2e/harness/tests/cli_install.rs
       description: With a fixture lazy.nvim setup, ah editor install vim adds the snippet, nvim --headless requires it, then a real Neovim daemon-smoke scenario discovers the real daemon
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ah_editor_install_vim= passed. The test creates a temporary lazy.nvim fixture config, runs =ah editor install vim --config <fixture> --plugin-dir <repo>/ide-plugins/nvim --force=, verifies the lazy managed block and plugin path insertion, then runs =nvim --headless= against the generated config and verifies =require("agent-harbor")= discovers the real =ScenarioHarness= daemon via the WebUI PID file.
+    - test_name: editor_install
+      file: crates/ah-cli/tests/editor_install.rs
+      description: CLI parser, plan, manager detection, managed config write, native pack copy, and Nix-store symlink protection coverage
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single editor_install= passed 18 tests, including the Vim lazy.nvim detection/write test, packer.nvim and vim-plug auto-detection, =ah editor install vim= parser test, native-pack copy fallback, init.vim Lua-manager heredoc wrapping, and Nix-store config symlink refusal.
+    - test_name: scenario_neovim_daemon_smoke
+      file: tests/ide-e2e/vim/tests/smoke.rs
+      description: Existing Neovim daemon discovery smoke remains green after installer changes
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_daemon_smoke= passed.
+    - test_name: scenario_neovim_renders_single_task
+      file: tests/ide-e2e/vim/tests/scenario_single_task.rs
+      description: Existing richer Neovim scenario remains green after installer changes
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_renders_single_task= passed.
+    - test_name: lint_rust
+      file: Justfile
+      description: Rust clippy lint target
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed.
+    - test_name: diff_check
+      file: git
+      description: Whitespace/error check for patch handoff
+      status: passed 2026-05-16
+      evidence: =git diff --check= passed.
+    - test_name: prek_all_files
+      file: .pre-commit-config.yaml
+      description: Full pre-commit hook suite
+      status: degraded 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= was run twice. The first run applied =cargo fmt=. After accepting that formatter output, the second run passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing dirty-worktree diffs for files that already contain SPDX headers; no missing SPDX header was identified and =git diff --check= remained clean.
 
 ** M45: "Share this task" UX — WebUI, editors, CLI
    :PROPERTIES:

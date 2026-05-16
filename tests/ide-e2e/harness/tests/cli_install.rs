@@ -258,6 +258,103 @@ async fn e2e_ah_editor_install_emacs_melpa() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn e2e_ah_editor_install_vim() -> Result<()> {
+    let temp = tempfile::tempdir().context("creating Vim installer tempdir")?;
+    let log_dir = workspace_root()?.join(".tmp").join("t").join("ide-e2e-logs");
+    fs::create_dir_all(&log_dir).context("creating durable IDE E2E log directory")?;
+    let log_path = log_dir.join(format!(
+        "e2e_ah_editor_install_vim-{}-{}.log",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock before UNIX_EPOCH")?
+            .as_nanos()
+    ));
+
+    require_command("nvim", &log_path)?;
+
+    let home = temp.path().join("home");
+    let config_home = home.join(".config");
+    let data_home = home.join(".local").join("share");
+    let nvim_dir = config_home.join("nvim");
+    let init_path = nvim_dir.join("init.lua");
+    let lazy_stub = temp.path().join("lazy-fixture");
+    fs::create_dir_all(&nvim_dir).context("creating temporary Neovim config directory")?;
+    write_lazy_nvim_fixture(&init_path, &lazy_stub)?;
+
+    let plugin_dir = workspace_root()?.join("ide-plugins").join("nvim");
+    let ah = resolve_ah_binary()?;
+    let output = Command::new(&ah)
+        .args([
+            "editor",
+            "install",
+            "vim",
+            "--config",
+            &init_path.to_string_lossy(),
+            "--plugin-dir",
+            &plugin_dir.to_string_lossy(),
+            "--force",
+        ])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_DATA_HOME", &data_home)
+        .env("TMPDIR", temp.path())
+        .output()
+        .with_context(|| format!("running {}", ah.display()))?;
+    append_command_output(&log_path, "ah editor install vim", &output)?;
+    if !output.status.success() {
+        bail_with_log("ah editor install vim failed", &log_path)?;
+    }
+
+    let init = fs::read_to_string(&init_path).context("reading generated Neovim init")?;
+    if !init.contains("BEGIN Agent Harbor Vim installer managed block")
+        || !init.contains("lazy.nvim spec")
+        || !init.contains(plugin_dir.to_string_lossy().as_ref())
+        || !init.contains("require(\"agent-harbor\").setup")
+    {
+        append_log(
+            &log_path,
+            &format!("unexpected init.lua contents:\n{init}\n"),
+        )?;
+        bail_with_log(
+            "Vim installer did not write the expected lazy.nvim managed block",
+            &log_path,
+        )?;
+    }
+
+    let mut harness = ScenarioHarness::start(vim_fixture_path("empty.yaml")).await?;
+    harness.health_check().await?;
+    let daemon_state = run_installed_neovim_daemon_smoke(
+        &init_path,
+        temp.path(),
+        &home,
+        &config_home,
+        &data_home,
+        harness.webui_pid_file(),
+        &log_path,
+    )?;
+    if daemon_state["state"] != "connected"
+        || daemon_state["endpoint"].as_str() != Some(harness.daemon_base_url())
+        || !daemon_state["capabilities"]["mode"].is_string()
+        || daemon_state["lazyFixtureSetup"] != true
+        || daemon_state["required"] != true
+    {
+        append_log(
+            &log_path,
+            &format!("unexpected Neovim daemon discovery state:\n{daemon_state}\n"),
+        )?;
+        let _ = harness.shutdown().await;
+        bail_with_log(
+            "installed Neovim plugin did not require and discover the real daemon",
+            &log_path,
+        )?;
+    }
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
 fn resolve_packaged_vsix() -> Result<PathBuf> {
     let root = workspace_root()?;
     let vsix = root
@@ -392,6 +489,17 @@ fn emacs_fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn vim_fixture_path(name: &str) -> PathBuf {
+    workspace_root()
+        .expect("workspace root")
+        .join("tests")
+        .join("ide-e2e")
+        .join("vim")
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
 fn require_command(name: &str, log_path: &Path) -> Result<()> {
     let output = Command::new(name)
         .arg("--version")
@@ -444,11 +552,16 @@ fn bail_with_log<T>(message: &str, log_path: &Path) -> Result<T> {
 }
 
 fn extract_marked_json(stdout: &str) -> Result<Value> {
-    const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
-    const JSON_END: &str = "\nAH_JSON_END";
-    let start = stdout.find(JSON_BEGIN).context("missing AH_JSON_BEGIN marker")? + JSON_BEGIN.len();
-    let end = stdout[start..].find(JSON_END).context("missing AH_JSON_END marker")? + start;
-    serde_json::from_str(&stdout[start..end]).context("parsing marked JSON")
+    const JSON_BEGIN: &str = "AH_JSON_BEGIN";
+    const JSON_END: &str = "AH_JSON_END";
+    let normalized = stdout.replace("\r\n", "\n").replace('\r', "\n");
+    let mut start =
+        normalized.find(JSON_BEGIN).context("missing AH_JSON_BEGIN marker")? + JSON_BEGIN.len();
+    if normalized[start..].starts_with('\n') {
+        start += 1;
+    }
+    let end = normalized[start..].find(JSON_END).context("missing AH_JSON_END marker")? + start;
+    serde_json::from_str(normalized[start..end].trim()).context("parsing marked JSON")
 }
 
 fn executable_name(name: &str) -> String {
@@ -505,6 +618,114 @@ fi
     }
 
     Ok(())
+}
+
+fn write_lazy_nvim_fixture(init_path: &Path, lazy_stub: &Path) -> Result<()> {
+    let lazy_module_dir = lazy_stub.join("lua").join("lazy");
+    fs::create_dir_all(&lazy_module_dir)
+        .with_context(|| format!("creating lazy.nvim fixture {}", lazy_module_dir.display()))?;
+    fs::write(
+        lazy_module_dir.join("init.lua"),
+        r#"local M = {}
+function M.setup(_)
+  vim.g.agent_harbor_lazy_fixture_setup = true
+end
+return M
+"#,
+    )
+    .context("writing lazy.nvim fixture module")?;
+    fs::write(
+        init_path,
+        format!(
+            r#"vim.opt.runtimepath:prepend({})
+-- lazy.nvim fixture setup
+require("lazy").setup({{}})
+"#,
+            lua_string(lazy_stub)?
+        ),
+    )
+    .with_context(|| format!("writing Neovim fixture init {}", init_path.display()))
+}
+
+fn run_installed_neovim_daemon_smoke(
+    init_path: &Path,
+    temp_dir: &Path,
+    home: &Path,
+    config_home: &Path,
+    data_home: &Path,
+    webui_pid_file: &Path,
+    log_path: &Path,
+) -> Result<Value> {
+    let script = temp_dir.join("installed-neovim-daemon-smoke.lua");
+    fs::write(
+        &script,
+        r#"local ah = require("agent-harbor")
+local daemon = require("agent-harbor.daemon")
+daemon.refresh()
+local deadline = vim.uv.now() + 5000
+while daemon.state ~= "connected" and vim.uv.now() < deadline do
+  vim.wait(50, function()
+    return daemon.state == "connected"
+  end, 10)
+  if daemon.state ~= "connected" then
+    daemon.refresh()
+  end
+end
+
+local payload = {
+  required = ah ~= nil,
+  lazyFixtureSetup = vim.g.agent_harbor_lazy_fixture_setup == true,
+  state = daemon.state,
+  endpoint = daemon.endpoint,
+  health = daemon.last_health,
+  capabilities = daemon.last_capabilities,
+  error = daemon.last_error,
+  statusline = ah.statusline(),
+}
+print("AH_JSON_BEGIN")
+print(vim.json.encode(payload))
+print("AH_JSON_END")
+vim.cmd("quitall!")
+"#,
+    )
+    .with_context(|| format!("writing Neovim smoke script {}", script.display()))?;
+
+    let output = Command::new("nvim")
+        .args([
+            "--headless",
+            "--clean",
+            "-u",
+            &init_path.to_string_lossy(),
+            "-c",
+            &format!("luafile {}", script.display()),
+        ])
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", config_home)
+        .env("XDG_DATA_HOME", data_home)
+        .env("TMPDIR", temp_dir)
+        .env("AH_WEBUI_PID_FILE", webui_pid_file)
+        .env_remove("AH_DAEMON_URL")
+        .output()
+        .context("running installed Neovim daemon discovery smoke")?;
+    append_command_output(log_path, "nvim installed daemon discovery smoke", &output)?;
+    if !output.status.success() {
+        bail_with_log("installed Neovim daemon discovery smoke failed", log_path)?;
+    }
+    extract_marked_json(&format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+    .with_context(|| {
+        format!(
+            "extracting installed Neovim daemon JSON; see log: {}",
+            log_path.display()
+        )
+    })
+}
+
+fn lua_string(path: &Path) -> Result<String> {
+    serde_json::to_string(&path.to_string_lossy()).context("serializing path as Lua string")
 }
 
 fn file_url(path: &Path) -> Result<String> {

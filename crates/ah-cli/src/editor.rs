@@ -22,6 +22,9 @@ const VSCODE_EXTENSION_MANIFEST: &str = include_str!("../../../ide-plugins/vscod
 const EMACS_PACKAGE_NAME: &str = "agent-harbor";
 const EMACS_INSTALL_BEGIN: &str = ";;; BEGIN Agent Harbor installer managed block";
 const EMACS_INSTALL_END: &str = ";;; END Agent Harbor installer managed block";
+const VIM_INSTALL_BEGIN: &str = "BEGIN Agent Harbor Vim installer managed block";
+const VIM_INSTALL_END: &str = "END Agent Harbor Vim installer managed block";
+const VIM_PLUGIN_NAME: &str = "agent-harbor.nvim";
 
 #[derive(Debug, Clone, Args)]
 pub struct EditorArgs {
@@ -76,6 +79,8 @@ pub enum EditorInstallTarget {
     Vscode(EditorInstallVscodeArgs),
     /// Install the Agent Harbor Emacs package.
     Emacs(EditorInstallEmacsArgs),
+    /// Install the Agent Harbor Vim/Neovim plugin.
+    Vim(EditorInstallVimArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -149,6 +154,28 @@ pub struct EditorInstallEmacsArgs {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct EditorInstallVimArgs {
+    /// Plugin manager to update. Omit to auto-detect lazy.nvim, packer.nvim, or vim-plug.
+    #[arg(long, value_enum)]
+    pub manager: Option<VimPluginManager>,
+    /// Vim/Neovim config file to update. Defaults to common Neovim/Vim config paths.
+    #[arg(long = "config", alias = "config-path")]
+    pub config_path: Option<PathBuf>,
+    /// Local Agent Harbor Vim plugin directory to reference or copy.
+    #[arg(long)]
+    pub plugin_dir: Option<PathBuf>,
+    /// Native package install directory used when no plugin manager is detected.
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
+    /// Print the resolved install plan without writing files.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Confirm config writes/copies noninteractively and overwrite native-pack files.
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorLaunchPlan {
     pub requested_editor: String,
@@ -193,6 +220,17 @@ pub struct EmacsInstallPlan {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct VimInstallPlan {
+    pub manager: VimPluginManager,
+    pub detected_manager: Option<VimPluginManager>,
+    pub config_path: Option<PathBuf>,
+    pub plugin_dir: PathBuf,
+    pub install_dir: Option<PathBuf>,
+    pub force: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 #[value(rename_all = "kebab-case")]
@@ -217,6 +255,16 @@ pub enum EmacsInstallMethod {
 pub enum EmacsMelpaChannel {
     Melpa,
     MelpaStable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
+pub enum VimPluginManager {
+    Lazy,
+    Packer,
+    VimPlug,
+    NativePack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -290,6 +338,7 @@ impl EditorInstallArgs {
         match self.target {
             EditorInstallTarget::Vscode(args) => args.run().await,
             EditorInstallTarget::Emacs(args) => args.run(),
+            EditorInstallTarget::Vim(args) => args.run(),
         }
     }
 }
@@ -315,6 +364,18 @@ impl EditorInstallEmacsArgs {
         }
 
         install_emacs(&plan)
+    }
+}
+
+impl EditorInstallVimArgs {
+    fn run(self) -> Result<()> {
+        let plan = build_vim_install_plan(&self)?;
+        if self.dry_run {
+            write_stdout_line(&serde_json::to_string_pretty(&plan)?)?;
+            return Ok(());
+        }
+
+        install_vim(&plan)
     }
 }
 
@@ -455,6 +516,77 @@ pub fn build_emacs_install_plan(args: &EditorInstallEmacsArgs) -> Result<EmacsIn
         skip_package_install: args.skip_package_install,
         force: args.force,
     })
+}
+
+pub fn build_vim_install_plan(args: &EditorInstallVimArgs) -> Result<VimInstallPlan> {
+    let plugin_dir = args.plugin_dir.clone().unwrap_or_else(default_vim_source_dir);
+    if !plugin_dir.is_dir() {
+        bail!(
+            "Vim plugin directory does not exist: {}",
+            plugin_dir.display()
+        );
+    }
+
+    let config_path = args.config_path.clone().or_else(discover_vim_config_path);
+    let detected_manager = match &config_path {
+        Some(path) => detect_vim_plugin_manager(path)?,
+        None => None,
+    };
+    let manager = args.manager.or(detected_manager).unwrap_or(VimPluginManager::NativePack);
+    let config_path = match manager {
+        VimPluginManager::Lazy | VimPluginManager::Packer | VimPluginManager::VimPlug => {
+            Some(config_path.unwrap_or_else(|| default_vim_config_path_for_manager(manager)))
+        }
+        VimPluginManager::NativePack => config_path,
+    };
+    let install_dir = if manager == VimPluginManager::NativePack {
+        Some(args.install_dir.clone().unwrap_or_else(default_vim_pack_install_dir))
+    } else {
+        args.install_dir.clone()
+    };
+
+    Ok(VimInstallPlan {
+        manager,
+        detected_manager,
+        config_path,
+        plugin_dir,
+        install_dir,
+        force: args.force,
+    })
+}
+
+pub fn install_vim(plan: &VimInstallPlan) -> Result<()> {
+    match plan.manager {
+        VimPluginManager::Lazy | VimPluginManager::Packer | VimPluginManager::VimPlug => {
+            let config_path =
+                plan.config_path.as_ref().context("Vim install config path missing")?;
+            confirm_install(
+                plan.force,
+                &format!(
+                    "Update {} for {}?",
+                    config_path.display(),
+                    plan.manager.display_name()
+                ),
+            )?;
+            append_vim_managed_config_block(
+                config_path,
+                &vim_manager_init_snippet(config_path, plan.manager, &plan.plugin_dir),
+            )
+        }
+        VimPluginManager::NativePack => {
+            let install_dir =
+                plan.install_dir.as_ref().context("native Vim package install dir missing")?;
+            confirm_install(
+                plan.force,
+                &format!(
+                    "Copy {} into {}?",
+                    plan.plugin_dir.display(),
+                    install_dir.display()
+                ),
+            )?;
+            copy_tree(&plan.plugin_dir, install_dir, plan.force)
+        }
+    }
 }
 
 pub fn install_emacs(plan: &EmacsInstallPlan) -> Result<()> {
@@ -688,12 +820,76 @@ fn prompt_for_emacs_method() -> Result<EmacsInstallMethod> {
     }
 }
 
+fn confirm_install(force: bool, prompt: &str) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    if !atty::is(atty::Stream::Stdin) {
+        bail!("confirmation required; rerun with --force in non-interactive mode");
+    }
+
+    write_stdout_line(&format!("{prompt} [y/N]"))?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input).context("reading install confirmation")?;
+    match input.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(()),
+        _ => bail!("installation cancelled"),
+    }
+}
+
 fn home_dir() -> Result<PathBuf> {
     dirs::home_dir().context("could not resolve home directory for Emacs install")
 }
 
 fn default_emacs_source_dir() -> PathBuf {
     workspace_root_from_cli_crate().join("ide-plugins").join("emacs")
+}
+
+fn default_vim_source_dir() -> PathBuf {
+    workspace_root_from_cli_crate().join("ide-plugins").join("nvim")
+}
+
+fn default_vim_config_path_for_manager(manager: VimPluginManager) -> PathBuf {
+    let home = home_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match manager {
+        VimPluginManager::VimPlug => home.join(".vimrc"),
+        VimPluginManager::Lazy | VimPluginManager::Packer | VimPluginManager::NativePack => {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("nvim")
+                .join("init.lua")
+        }
+    }
+}
+
+fn default_vim_pack_install_dir() -> PathBuf {
+    let home = home_dir().unwrap_or_else(|_| PathBuf::from("."));
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local").join("share"))
+        .join("nvim")
+        .join("site")
+        .join("pack")
+        .join("agent-harbor")
+        .join("start")
+        .join(VIM_PLUGIN_NAME)
+}
+
+fn discover_vim_config_path() -> Option<PathBuf> {
+    default_vim_config_candidates().into_iter().find(|path| path.is_file())
+}
+
+fn default_vim_config_candidates() -> Vec<PathBuf> {
+    let home = home_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    vec![
+        xdg_config.join("nvim").join("init.lua"),
+        xdg_config.join("nvim").join("init.vim"),
+        home.join(".vimrc"),
+    ]
 }
 
 fn default_doom_module_source_dir() -> PathBuf {
@@ -786,13 +982,34 @@ fn spacemacs_init_snippet(layer_dir: &Path) -> String {
 }
 
 fn append_managed_config_block(path: &Path, body: &str) -> Result<()> {
+    append_managed_block(path, EMACS_INSTALL_BEGIN, EMACS_INSTALL_END, body, "Emacs")
+}
+
+fn append_vim_managed_config_block(path: &Path, body: &str) -> Result<()> {
+    let prefix = if vim_config_uses_lua(path) {
+        "--"
+    } else {
+        "\""
+    };
+    let begin = format!("{prefix} {VIM_INSTALL_BEGIN}");
+    let end = format!("{prefix} {VIM_INSTALL_END}");
+    append_managed_block(path, &begin, &end, body, "Vim")
+}
+
+fn append_managed_block(
+    path: &Path,
+    begin: &str,
+    end_marker: &str,
+    body: &str,
+    label: &str,
+) -> Result<()> {
     validate_writable_config_target(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
-            .with_context(|| format!("creating Emacs config directory {}", parent.display()))?;
+            .with_context(|| format!("creating {label} config directory {}", parent.display()))?;
     }
 
-    let block = format!("{EMACS_INSTALL_BEGIN}\n{body}\n{EMACS_INSTALL_END}\n");
+    let block = format!("{begin}\n{body}\n{end_marker}\n");
     let existing = match fs::File::open(path) {
         Ok(mut file) => {
             let mut contents = String::new();
@@ -803,12 +1020,17 @@ fn append_managed_config_block(path: &Path, body: &str) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err).with_context(|| format!("opening {}", path.display())),
     };
-    let next = replace_or_append_managed_block(&existing, &block);
-    fs::write(path, next).with_context(|| format!("writing Emacs config {}", path.display()))
+    let next = replace_or_append_managed_block(&existing, begin, end_marker, &block);
+    fs::write(path, next).with_context(|| format!("writing {label} config {}", path.display()))
 }
 
-fn replace_or_append_managed_block(existing: &str, block: &str) -> String {
-    let Some(start) = existing.find(EMACS_INSTALL_BEGIN) else {
+fn replace_or_append_managed_block(
+    existing: &str,
+    begin: &str,
+    end_marker: &str,
+    block: &str,
+) -> String {
+    let Some(start) = existing.find(begin) else {
         let mut next = existing.to_string();
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
@@ -819,7 +1041,7 @@ fn replace_or_append_managed_block(existing: &str, block: &str) -> String {
         next.push_str(block);
         return next;
     };
-    let Some(relative_end) = existing[start..].find(EMACS_INSTALL_END) else {
+    let Some(relative_end) = existing[start..].find(end_marker) else {
         let mut next = existing.to_string();
         if !next.ends_with('\n') {
             next.push('\n');
@@ -827,7 +1049,7 @@ fn replace_or_append_managed_block(existing: &str, block: &str) -> String {
         next.push_str(block);
         return next;
     };
-    let end = start + relative_end + EMACS_INSTALL_END.len();
+    let end = start + relative_end + end_marker.len();
     let mut next = String::with_capacity(existing.len() + block.len());
     next.push_str(&existing[..start]);
     next.push_str(block.trim_end());
@@ -856,11 +1078,11 @@ fn validate_writable_config_target(path: &Path) -> Result<()> {
     match fs::metadata(path) {
         Ok(metadata) => {
             if !metadata.is_file() {
-                bail!("Emacs config target is not a file: {}", path.display());
+                bail!("config target is not a file: {}", path.display());
             }
             if metadata.permissions().readonly() {
                 bail!(
-                    "Emacs config target is read-only: {}; edit the source config instead",
+                    "config target is read-only: {}; edit the source config instead",
                     path.display()
                 );
             }
@@ -878,6 +1100,101 @@ fn validate_writable_config_target(path: &Path) -> Result<()> {
         Err(err) => return Err(err).with_context(|| format!("checking {}", path.display())),
     }
     Ok(())
+}
+
+fn detect_vim_plugin_manager(path: &Path) -> Result<Option<VimPluginManager>> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    Ok(detect_vim_plugin_manager_from_contents(&contents))
+}
+
+fn detect_vim_plugin_manager_from_contents(contents: &str) -> Option<VimPluginManager> {
+    if contents.contains("lazy.nvim")
+        || contents.contains("require(\"lazy\")")
+        || contents.contains("require('lazy')")
+        || contents.contains("require(\"lazy\").setup")
+        || contents.contains("require('lazy').setup")
+    {
+        return Some(VimPluginManager::Lazy);
+    }
+    if contents.contains("packer.nvim")
+        || contents.contains("require(\"packer\")")
+        || contents.contains("require('packer')")
+        || contents.contains("packer.startup")
+    {
+        return Some(VimPluginManager::Packer);
+    }
+    if contents.contains("plug#begin") || contents.contains("Plug ") || contents.contains("Plug'") {
+        return Some(VimPluginManager::VimPlug);
+    }
+    None
+}
+
+fn vim_manager_init_snippet(path: &Path, manager: VimPluginManager, plugin_dir: &Path) -> String {
+    if manager == VimPluginManager::VimPlug {
+        return vimscript_manager_init_snippet(manager, plugin_dir);
+    }
+    let lua = lua_manager_init_snippet(manager, plugin_dir);
+    if vim_config_uses_lua(path) {
+        lua
+    } else {
+        format!("lua << EOF\n{lua}\nEOF")
+    }
+}
+
+fn lua_manager_init_snippet(manager: VimPluginManager, plugin_dir: &Path) -> String {
+    let plugin_dir = escape_lua_string(&plugin_dir.to_string_lossy());
+    let manager_note = match manager {
+        VimPluginManager::Lazy => format!(
+            r#"-- lazy.nvim spec:
+-- {{ dir = "{plugin_dir}", name = "{VIM_PLUGIN_NAME}", config = function() require("agent-harbor").setup({{}}) end }}"#
+        ),
+        VimPluginManager::Packer => format!(
+            r#"-- packer.nvim spec:
+-- use {{ "{plugin_dir}", as = "{VIM_PLUGIN_NAME}", config = function() require("agent-harbor").setup({{}}) end }}"#
+        ),
+        VimPluginManager::VimPlug | VimPluginManager::NativePack => String::new(),
+    };
+    format!(
+        r#"{manager_note}
+local agent_harbor_plugin = "{plugin_dir}"
+vim.opt.runtimepath:prepend(agent_harbor_plugin)
+require("agent-harbor").setup({{}})"#
+    )
+}
+
+fn vimscript_manager_init_snippet(manager: VimPluginManager, plugin_dir: &Path) -> String {
+    let escaped_path = escape_vimscript_string(&plugin_dir.to_string_lossy());
+    let manager_note = match manager {
+        VimPluginManager::VimPlug => {
+            format!("\" vim-plug snippet:\n\" Plug '{}'", escaped_path)
+        }
+        _ => String::new(),
+    };
+    format!(
+        r#"{manager_note}
+execute 'set runtimepath^=' . fnameescape('{escaped_path}')
+if has('nvim')
+  lua require('agent-harbor').setup({{}})
+else
+  silent! call agent_harbor#setup({{}})
+endif"#
+    )
+}
+
+fn vim_config_uses_lua(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()) == Some("lua")
+}
+
+fn escape_lua_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn escape_vimscript_string(value: &str) -> String {
+    value.replace('\'', "''")
 }
 
 fn path_points_into_nix_store(path: &Path) -> bool {
@@ -958,6 +1275,17 @@ impl EmacsMelpaChannel {
         match self {
             EmacsMelpaChannel::Melpa => "melpa",
             EmacsMelpaChannel::MelpaStable => "melpa-stable",
+        }
+    }
+}
+
+impl VimPluginManager {
+    fn display_name(self) -> &'static str {
+        match self {
+            VimPluginManager::Lazy => "lazy.nvim",
+            VimPluginManager::Packer => "packer.nvim",
+            VimPluginManager::VimPlug => "vim-plug",
+            VimPluginManager::NativePack => "native packages",
         }
     }
 }
