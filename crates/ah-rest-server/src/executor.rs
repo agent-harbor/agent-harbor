@@ -70,6 +70,29 @@ fn parse_working_copy_mode(mode_str: &str) -> WorkingCopyMode {
     }
 }
 
+fn session_event_kind(event: &SessionEvent) -> &'static str {
+    match event {
+        SessionEvent::Status(_) => "status",
+        SessionEvent::Log(_) => "log",
+        SessionEvent::Error(_) => "error",
+        SessionEvent::Thought(_) => "thought",
+        SessionEvent::ToolUse(_) => "tool_use",
+        SessionEvent::ToolResult(_) => "tool_result",
+        SessionEvent::FileEdit(_) => "file_edit",
+        SessionEvent::FileRead(_) => "file_read",
+        SessionEvent::Diff(_) => "diff",
+        SessionEvent::UserInput(_) => "user_input",
+        SessionEvent::Plan(_) => "plan",
+        SessionEvent::TurnComplete(_) => "turn_complete",
+        SessionEvent::Workspace(_) => "workspace",
+        SessionEvent::SubAgent(_) => "sub_agent",
+        SessionEvent::Delegation(_) => "delegation",
+        SessionEvent::Orchestration(_) => "orchestration",
+        SessionEvent::LlmRequest(_) => "llm_request",
+        SessionEvent::ContextFiles(_) => "context_files",
+    }
+}
+
 /// Configure agent-specific environment variables based on LLM provider configuration.
 ///
 /// Different agents require different environment variables for LLM backend configuration:
@@ -310,6 +333,11 @@ pub struct TaskExecutor {
     /// When set, the executor will connect to this socket to receive expected events
     /// from the LLM proxy as they are extracted from LLM responses.
     expected_events_socket_path: Option<PathBuf>,
+    /// Environment variables injected into spawned agent processes.
+    ///
+    /// Native session-file watchers consult the same overrides so per-test
+    /// agent homes can be resolved without reading process-global environment.
+    agent_env_overrides: Vec<(String, String)>,
 }
 
 impl TaskExecutor {
@@ -320,6 +348,18 @@ impl TaskExecutor {
         config_file: Option<String>,
     ) -> Self {
         Self::with_options(db, session_store, config_file, false, false, None)
+    }
+
+    /// Create a task executor with environment overrides for spawned agents.
+    pub fn with_agent_env_overrides(
+        db: Arc<Database>,
+        session_store: Arc<DatabaseSessionStore>,
+        config_file: Option<String>,
+        agent_env_overrides: Vec<(String, String)>,
+    ) -> Self {
+        let mut executor = Self::new(db, session_store, config_file);
+        executor.agent_env_overrides = agent_env_overrides;
+        executor
     }
 
     /// Create a new task executor with command tracing option.
@@ -393,6 +433,7 @@ impl TaskExecutor {
             enable_filtered_snapshot_policy,
             filtered_snapshot_policies: Arc::new(Mutex::new(HashMap::new())),
             expected_events_socket_path,
+            agent_env_overrides: Vec::new(),
         }
     }
 
@@ -630,6 +671,7 @@ impl TaskExecutor {
             enable_filtered_snapshot_policy: self.enable_filtered_snapshot_policy,
             filtered_snapshot_policies: Arc::clone(&self.filtered_snapshot_policies),
             expected_events_socket_path: self.expected_events_socket_path.clone(),
+            agent_env_overrides: self.agent_env_overrides.clone(),
         });
 
         tokio::spawn(async move {
@@ -918,7 +960,7 @@ impl TaskExecutor {
             Vec::new()
         };
 
-        let mut env_vars: Vec<(String, String)> = Vec::new();
+        let mut env_vars = self.agent_env_overrides.clone();
 
         // Tell the launcher's task-event forwarder to stream structured
         // `SessionEvent`s directly to our `task_manager_socket_path` instead of
@@ -1089,6 +1131,7 @@ impl TaskExecutor {
                 .await?;
         }
 
+        let session_file_env = env_vars.clone();
         let handle = self
             .agent_executor
             .spawn_agent_process_with_env(
@@ -1118,7 +1161,12 @@ impl TaskExecutor {
         let workspace_path = PathBuf::from(&internal_session.session.workspace.mount_path);
         let agent_software = internal_session.session.agent.agent.software;
         if let Err(e) = self
-            .start_session_file_watcher(session_id, &agent_software, &workspace_path)
+            .start_session_file_watcher(
+                session_id,
+                &agent_software,
+                &workspace_path,
+                &session_file_env,
+            )
             .await
         {
             // Non-fatal: session watcher is supplementary to PTY/shim-based detection
@@ -1975,13 +2023,14 @@ impl TaskExecutor {
         session_id: &str,
         agent_software: &AgentSoftware,
         workspace_path: &Path,
+        agent_env: &[(String, String)],
     ) -> Result<()> {
         use ah_agents::session_watchers::SessionFileWatcher;
 
         // Determine the native agent home the same way `ah agent start` does.
         // The child agent receives this path as HOME, so watching the parent
         // process HOME misses isolated AH_HOME runs.
-        let native_home = match native_agent_home_dir(agent_software) {
+        let native_home = match native_agent_home_dir(agent_software, agent_env) {
             Some(path) => path,
             None => {
                 debug!(
@@ -2397,10 +2446,22 @@ async fn handle_recorder_connection(
         // Decode either the new envelope or legacy session event for logging
         match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&buf) {
             Ok(TaskManagerMessage::SessionEvent(event)) => {
-                info!(
-                    "Task manager socket: received SessionEvent for session {}: {:?}",
-                    session_id, event
-                );
+                match &event {
+                    SessionEvent::Status(status) => {
+                        debug!(
+                            session_id = %session_id,
+                            status = ?status.status,
+                            "Task manager socket: received SessionEvent"
+                        );
+                    }
+                    other => {
+                        debug!(
+                            session_id = %session_id,
+                            event_kind = session_event_kind(other),
+                            "Task manager socket: received SessionEvent"
+                        );
+                    }
+                }
                 let _ = session_store.add_session_event(&session_id, event).await;
             }
             Ok(TaskManagerMessage::InjectInput(_)) => {
@@ -2508,13 +2569,27 @@ fn truncate_str(s: &str, max_len: usize) -> String {
     }
 }
 
-fn native_agent_home_dir(agent_software: &AgentSoftware) -> Option<PathBuf> {
-    let base_dir = std::env::var_os("AH_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join(".agent-harbor")
-    });
+fn env_override<'a>(env_vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env_vars
+        .iter()
+        .rev()
+        .find_map(|(name, value)| (name == key && !value.is_empty()).then_some(value.as_str()))
+}
+
+fn native_agent_home_dir(
+    agent_software: &AgentSoftware,
+    agent_env: &[(String, String)],
+) -> Option<PathBuf> {
+    let base_dir = env_override(agent_env, "AH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("AH_HOME").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            let home = env_override(agent_env, "HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            home.join(".agent-harbor")
+        });
 
     let agent_name = match agent_software {
         AgentSoftware::Claude => "claude",
@@ -2545,16 +2620,10 @@ fn native_session_watch_root(
             Some(native_home.join(".claude").join("projects"))
         }
         AgentSoftware::Codex => {
-            // Codex: $AGENT_HOME/.codex/sessions/YYYY/MM/DD/
-            let now = chrono::Utc::now();
-            Some(
-                native_home
-                    .join(".codex")
-                    .join("sessions")
-                    .join(now.format("%Y").to_string())
-                    .join(now.format("%m").to_string())
-                    .join(now.format("%d").to_string()),
-            )
+            // Codex writes rollouts under .codex/sessions/YYYY/MM/DD, but the
+            // date is based on the CLI's local-time behavior and can differ
+            // from UTC near midnight. Watch the stable root and recurse.
+            Some(native_home.join(".codex").join("sessions"))
         }
         AgentSoftware::Goose => {
             // Goose: $AGENT_HOME/.local/share/goose/sessions/
@@ -3161,6 +3230,19 @@ mod tests {
     }
 
     #[test]
+    fn session_event_kind_summarizes_large_tool_payload() {
+        let event = SessionEvent::tool_use(
+            "writeFile".to_string(),
+            "x".repeat(128 * 1024),
+            "writeFile-1".to_string(),
+            SessionToolStatus::Started,
+            1,
+        );
+
+        assert_eq!(session_event_kind(&event), "tool_use");
+    }
+
+    #[test]
     fn opencode_llm_provider_env_includes_inline_hermetic_config() {
         let provider = test_llm_provider(Some("test-model"));
         let env_vars = opencode_llm_provider_env_vars(&provider);
@@ -3296,6 +3378,33 @@ mod tests {
         let files = find_native_session_files(&sessions_root, AgentSoftware::Codex);
 
         assert_eq!(files, vec![legacy, current]);
+    }
+
+    #[test]
+    fn codex_session_watcher_uses_sessions_root_across_local_date_rollover() {
+        let native_home = PathBuf::from("/tmp/ah-home/agents/codex");
+        let workspace = PathBuf::from("/tmp/workspace");
+
+        let root = native_session_watch_root(&native_home, &AgentSoftware::Codex, &workspace)
+            .expect("Codex should have a native session watch root");
+
+        assert_eq!(root, native_home.join(".codex").join("sessions"));
+    }
+
+    #[test]
+    fn native_agent_home_prefers_explicit_agent_env() {
+        let env = vec![
+            ("HOME".to_string(), "/tmp/ignored-home".to_string()),
+            ("AH_HOME".to_string(), "/tmp/isolated-ah-home".to_string()),
+        ];
+
+        let home = native_agent_home_dir(&AgentSoftware::Codex, &env)
+            .expect("Codex should have a native session home");
+
+        assert_eq!(
+            home,
+            PathBuf::from("/tmp/isolated-ah-home").join("agents").join("codex")
+        );
     }
 
     #[test]

@@ -58,7 +58,6 @@ use futures::StreamExt;
 use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -361,19 +360,6 @@ fn find_codex_session_files(dir: &Path) -> Vec<PathBuf> {
     results
 }
 
-/// Resolve the AH state root used by `ah agent start`.
-///
-/// This mirrors `AgentStartCommand::build_home_dir`: when `AH_HOME` is set it is
-/// the base state directory, otherwise agent homes live below `$HOME/.agent-harbor`.
-fn ah_home_base_from_env() -> PathBuf {
-    std::env::var_os("AH_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join(".agent-harbor")
-    })
-}
-
 fn agent_session_home(ah_home: &Path, software: AgentSoftware) -> Option<PathBuf> {
     let agent_name = match software {
         AgentSoftware::Claude => "claude",
@@ -404,51 +390,22 @@ impl Drop for TestServerHandle {
     }
 }
 
-/// Restores a process environment variable when dropped.
-///
-/// The REST executor and the nested `ah agent start` process inherit environment
-/// from this test process. Guarding those values keeps native agent state under
-/// the test temp directory while restoring the caller's shell environment after
-/// the test completes.
-struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<OsString>,
-}
-
-impl EnvVarGuard {
-    fn set_path(key: &'static str, value: &Path) -> Self {
-        let previous = std::env::var_os(key);
-        std::env::set_var(key, value);
-        Self { key, previous }
-    }
-
-    fn remove(key: &'static str) -> Self {
-        let previous = std::env::var_os(key);
-        std::env::remove_var(key);
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
-
 /// Start a REST server with recordings_dir configured.
-async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<TestServerHandle> {
+async fn start_test_server(
+    db_path: &Path,
+    recordings_dir: &Path,
+    agent_env_overrides: Vec<(String, String)>,
+) -> Result<TestServerHandle> {
     std::fs::create_dir_all(recordings_dir).ok();
 
-    let config = ServerConfig {
+    let mut config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
         enable_cors: true,
         database_path: db_path.to_string_lossy().to_string(),
         recordings_dir: Some(recordings_dir.to_path_buf()),
         ..Default::default()
     };
+    config.execution.agent_env_overrides = agent_env_overrides;
 
     let deps = DefaultServerDependencies::new(config.clone())
         .await
@@ -479,6 +436,16 @@ async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<Test
 struct CollectedSessionEvents {
     events: Vec<serde_json::Value>,
     sse_terminal_status: Option<SessionStatus>,
+}
+
+fn is_terminal_session_status(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
 }
 
 /// Collect events from the SSE stream until a terminal status event is seen.
@@ -512,14 +479,7 @@ async fn collect_events_until_complete(
                     .context("Failed to serialize SessionEvent to Value")?;
 
                 let status = match &api_event {
-                    ApiSessionEvent::Status(s)
-                        if matches!(
-                            s.status,
-                            SessionStatus::Completed
-                                | SessionStatus::Failed
-                                | SessionStatus::Cancelled
-                        ) =>
-                    {
+                    ApiSessionEvent::Status(s) if is_terminal_session_status(&s.status) => {
                         Some(s.status.clone())
                     }
                     _ => None,
@@ -576,10 +536,7 @@ async fn wait_for_rest_terminal_status(
             .get_session(session_id)
             .await
             .with_context(|| format!("Failed to fetch REST session {session_id}"))?;
-        if matches!(
-            session.status,
-            SessionStatus::Completed | SessionStatus::Failed | SessionStatus::Cancelled
-        ) {
+        if is_terminal_session_status(&session.status) {
             return Ok(session.status);
         }
 
@@ -1561,21 +1518,52 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     let _ = std::fs::remove_file(&request_log);
 
     // Keep all Agent Harbor state and native agent session files under this
-    // test's temp directory. `ah agent start` builds per-agent HOME directories
-    // below AH_HOME. `_AH_TEST_HOME` keeps parent-side real-home resolution
-    // inside the temp directory before the local task manager builds the
-    // child's explicit environment.
+    // test's temp directory. These values are passed through the REST server's
+    // per-agent environment instead of mutating this test process, so agreement
+    // cases can run concurrently without racing on process-global variables.
     let fake_home = temp_dir.path().join("home");
     let fake_ah_home = temp_dir.path().join("ah-home");
-    std::fs::create_dir_all(&fake_home)?;
-    std::fs::create_dir_all(&fake_ah_home)?;
-    let _home_guard = EnvVarGuard::set_path("HOME", &fake_home);
-    let _test_home_guard = EnvVarGuard::set_path("_AH_TEST_HOME", &fake_home);
-    let _ah_home_guard = EnvVarGuard::set_path("AH_HOME", &fake_ah_home);
-    let _xdg_config_guard = EnvVarGuard::remove("XDG_CONFIG_HOME");
-    let _xdg_cache_guard = EnvVarGuard::remove("XDG_CACHE_HOME");
-    let _xdg_data_guard = EnvVarGuard::remove("XDG_DATA_HOME");
-    let _xdg_state_guard = EnvVarGuard::remove("XDG_STATE_HOME");
+    let xdg_config_home = fake_home.join(".config");
+    let xdg_cache_home = fake_home.join(".cache");
+    let xdg_data_home = fake_home.join(".local/share");
+    let xdg_state_home = fake_home.join(".local/state");
+    for dir in [
+        &fake_home,
+        &fake_ah_home,
+        &xdg_config_home,
+        &xdg_cache_home,
+        &xdg_data_home,
+        &xdg_state_home,
+    ] {
+        std::fs::create_dir_all(dir)?;
+    }
+    let agent_env_overrides = vec![
+        ("HOME".to_string(), fake_home.to_string_lossy().to_string()),
+        (
+            "_AH_TEST_HOME".to_string(),
+            fake_home.to_string_lossy().to_string(),
+        ),
+        (
+            "AH_HOME".to_string(),
+            fake_ah_home.to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            xdg_config_home.to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME".to_string(),
+            xdg_cache_home.to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME".to_string(),
+            xdg_data_home.to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_STATE_HOME".to_string(),
+            xdg_state_home.to_string_lossy().to_string(),
+        ),
+    ];
 
     // --- Phase 1: Start LlmMockServer proxy ---
 
@@ -1614,7 +1602,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     // --- Phase 2: Start REST server ---
 
-    let server = start_test_server(&db_path, &recordings_dir).await?;
+    let server = start_test_server(&db_path, &recordings_dir, agent_env_overrides).await?;
     let api_url = server.url();
     tracing::info!("[{}] REST server started at {}", config.name, api_url);
 
@@ -1761,12 +1749,8 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     // --- Phase 6: Find and parse native session file ---
 
-    let ah_home = ah_home_base_from_env();
-    let native_home_dir = agent_session_home(&ah_home, config.software).unwrap_or_else(|| {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-    });
+    let native_home_dir =
+        agent_session_home(&fake_ah_home, config.software).unwrap_or_else(|| fake_home.clone());
 
     let (session_file_events, native_file_found) = match config.software {
         AgentSoftware::Claude => {
@@ -2070,36 +2054,39 @@ fn write_test_log(name: &str, content: &str) {
 }
 
 #[test]
+fn terminal_session_status_includes_stopped() {
+    assert!(is_terminal_session_status(&SessionStatus::Completed));
+    assert!(is_terminal_session_status(&SessionStatus::Failed));
+    assert!(is_terminal_session_status(&SessionStatus::Cancelled));
+    assert!(is_terminal_session_status(&SessionStatus::Stopped));
+    assert!(!is_terminal_session_status(&SessionStatus::Running));
+}
+
+#[test]
 fn native_session_home_uses_isolated_ah_home_agent_dir() {
     let temp_dir = tempfile::TempDir::new().expect("create temp dir");
     let fake_home = temp_dir.path().join("home");
     let fake_ah_home = temp_dir.path().join("ah-home");
-    std::fs::create_dir_all(&fake_home).expect("create fake HOME");
     std::fs::create_dir_all(&fake_ah_home).expect("create fake AH_HOME");
 
-    let _home_guard = EnvVarGuard::set_path("HOME", &fake_home);
-    let _ah_home_guard = EnvVarGuard::set_path("AH_HOME", &fake_ah_home);
-
-    let ah_home = ah_home_base_from_env();
     let claude_home =
-        agent_session_home(&ah_home, AgentSoftware::Claude).expect("Claude is supported");
+        agent_session_home(&fake_ah_home, AgentSoftware::Claude).expect("Claude is supported");
     let codex_home =
-        agent_session_home(&ah_home, AgentSoftware::Codex).expect("Codex is supported");
+        agent_session_home(&fake_ah_home, AgentSoftware::Codex).expect("Codex is supported");
     let opencode_home =
-        agent_session_home(&ah_home, AgentSoftware::Opencode).expect("OpenCode is supported");
+        agent_session_home(&fake_ah_home, AgentSoftware::Opencode).expect("OpenCode is supported");
 
     write_test_log(
         "native_session_home_uses_isolated_ah_home_agent_dir",
         &format!(
             "AH_HOME={}\nClaude native home={}\nCodex native home={}\nOpenCode native home={}",
-            ah_home.display(),
+            fake_ah_home.display(),
             claude_home.display(),
             codex_home.display(),
             opencode_home.display()
         ),
     );
 
-    assert_eq!(ah_home, fake_ah_home);
     assert_eq!(claude_home, fake_ah_home.join("agents").join("claude"));
     assert_eq!(codex_home, fake_ah_home.join("agents").join("codex"));
     assert_eq!(opencode_home, fake_ah_home.join("agents").join("opencode"));

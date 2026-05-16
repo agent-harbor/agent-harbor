@@ -162,10 +162,11 @@ impl DefaultServerDependencies {
             Option<Arc<dyn TaskController>>,
             Option<tokio::task::AbortHandle>,
         ) = if start_executor {
-            let task_executor = Arc::new(TaskExecutor::new(
+            let task_executor = Arc::new(TaskExecutor::with_agent_env_overrides(
                 Arc::clone(&db),
                 Arc::clone(&session_store),
                 config.config_file.clone(),
+                config.execution.agent_env_overrides.clone(),
             ));
             let executor_abort_handle = task_executor.start();
             let task_controller: Arc<dyn TaskController> = task_executor.clone();

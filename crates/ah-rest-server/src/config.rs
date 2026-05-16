@@ -194,6 +194,13 @@ pub struct ExecutionConfig {
     /// as their LLM provider base URL. This is primarily used in E2E tests
     /// to route all agents through the `LlmMockServer`.
     pub default_llm_provider_url: Option<String>,
+
+    /// Environment overrides applied to spawned agent processes.
+    ///
+    /// These overrides are also used by server-side native session-file
+    /// watchers so tests and embedded servers can isolate agent state without
+    /// mutating process-global environment variables.
+    pub agent_env_overrides: Vec<(String, String)>,
 }
 
 impl Default for ExecutionConfig {
@@ -207,6 +214,7 @@ impl Default for ExecutionConfig {
             sandbox_enabled: true,
             fs_snapshots_enabled: true,
             default_llm_provider_url: None,
+            agent_env_overrides: Vec::new(),
         }
     }
 }

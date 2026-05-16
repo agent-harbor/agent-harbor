@@ -47,6 +47,39 @@ fn normalize_model_id_for_launch(model_id: &str) -> &str {
     trimmed.strip_prefix("openai/").unwrap_or(trimmed)
 }
 
+fn env_override<'a>(env_vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env_vars
+        .iter()
+        .rev()
+        .find_map(|(name, value)| (name == key && !value.is_empty()).then_some(value.as_str()))
+}
+
+fn recording_path_from_agent_env(
+    env_vars: &[(String, String)],
+    session_id: &str,
+) -> Option<PathBuf> {
+    let ah_home = env_override(env_vars, "AH_HOME")?;
+    let now = Utc::now();
+    Some(
+        PathBuf::from(ah_home)
+            .join("recordings")
+            .join(format!("{:04}", now.year()))
+            .join(format!("{:02}", now.month()))
+            .join(format!("{}.ahr", session_id)),
+    )
+}
+
+fn rewrite_out_file_arg(args: &mut [String], recording_path: &Path) -> bool {
+    let Some(pos) = args.iter().position(|arg| arg == "--out-file") else {
+        return false;
+    };
+    let Some(out_file) = args.get_mut(pos + 1) else {
+        return false;
+    };
+    *out_file = recording_path.to_string_lossy().to_string();
+    true
+}
+
 /// Get the full path to the `ah` CLI binary.
 ///
 /// # Resolution Order
@@ -990,6 +1023,16 @@ impl AgentExecutor {
                 }
             }
 
+            if let Some(recording_path) = recording_path_from_agent_env(&env_vars, &session_id) {
+                if rewrite_out_file_arg(&mut command_args, &recording_path) {
+                    info!(
+                        session_id = %session_id,
+                        out_file = %recording_path.display(),
+                        "Using AH_HOME override for agent recording path"
+                    );
+                }
+            }
+
             info!("Executing command: {}", command_args.join(" "));
 
             if command_args.is_empty() {
@@ -1142,6 +1185,47 @@ mod tests {
             expected,
             "expected {arg} to appear {expected} time(s), got args={args:?}"
         );
+    }
+
+    #[test]
+    fn recording_path_from_agent_env_uses_explicit_ah_home() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let env = vec![(
+            "AH_HOME".to_string(),
+            temp.path().to_string_lossy().to_string(),
+        )];
+
+        let path =
+            recording_path_from_agent_env(&env, "sess-123").expect("path from AH_HOME override");
+
+        let now = Utc::now();
+        assert_eq!(
+            path,
+            temp.path()
+                .join("recordings")
+                .join(format!("{:04}", now.year()))
+                .join(format!("{:02}", now.month()))
+                .join("sess-123.ahr")
+        );
+    }
+
+    #[test]
+    fn rewrite_out_file_arg_updates_recording_command_path() {
+        let mut args = vec![
+            "ah".to_string(),
+            "agent".to_string(),
+            "record".to_string(),
+            "--out-file".to_string(),
+            "/tmp/original.ahr".to_string(),
+            "--".to_string(),
+            "ah".to_string(),
+            "codex".to_string(),
+        ];
+        let replacement = PathBuf::from("/tmp/isolated/recordings/2026/05/sess.ahr");
+
+        assert!(rewrite_out_file_arg(&mut args, &replacement));
+
+        assert_eq!(args[4], replacement.to_string_lossy().as_ref());
     }
 
     #[test]
