@@ -2091,7 +2091,7 @@
 
 ** M41: Vim 9 fallback shim
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M14 M16
    :END:
 
@@ -2105,20 +2105,41 @@
       Vim-9-applicable pass on Vim 9.
 
 *** Deliverables
-    - [ ] =autoload/agent_harbor.vim= entry points.
-    - [ ] =Vim9Host= adapter in =tests/ide-e2e/vim/=
+    - [X] =autoload/agent_harbor.vim= entry points.
+    - [X] =Vim9Host= adapter in =tests/ide-e2e/vim/=
       implementing =EditorHost= via =--servername --remote-expr=.
-    - [ ] Vim 9 popup-buffer renderings of accordion, timeline.
+    - [X] Vim 9 popup-buffer renderings of accordion, timeline.
 
 *** Verification
     - test_name: scenario_vim9_single_task
       file: tests/ide-e2e/vim/tests/vim9_fallback.rs
       description: Drives single-task-impl-then-review.yaml under Vim 9; rendered task/session ids, timeline history, and modified-file hashes match daemon truth for read-path features
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_vim9_single_task= passed. The test drives the real Vim 9 fallback shim, verifies daemon-discovered task/session ids, timeline event count/status history, daemon diff modified files, reveal SHA-256 evidence for =src/lib.rs= against daemon workspace bytes, accordion collapse state, clear non-crashing unsupported messages for task entry/reply/voice, and the =Vim9Host= =--servername --remote-expr= path against the real fallback panel.
     - test_name: scenario_vim9_branch_switch
       file: tests/ide-e2e/vim/tests/vim9_fallback.rs
       description: Vim 9 reroot applies the daemon manifest, modified-buffer dialog falls back to a plain split, and branch byte/hash evidence matches the daemon-selected branch after switch
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_vim9_branch_switch= passed. The test creates daemon branch manifests, switches through =agent_harbor#focus= under Vim 9, verifies reroot state against the daemon manifest, verifies the modified-buffer plain split prompt buffer and selected action, and compares visible branch-B bytes plus SHA-256 evidence.
+    - test_name: scenario_neovim_renders_single_task
+      file: tests/ide-e2e/vim/tests/scenario_single_task.rs
+      description: Existing Neovim single-task regression still passes with the Vimscript fallback plugin loader guarded out of Neovim.
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_renders_single_task= passed.
+    - test_name: scenario_neovim_branch_switch_modified_prompt
+      file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
+      description: Existing Neovim reroot/workspace modified-buffer regression still passes with the Vim 9 fallback files present on runtimepath.
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_branch_switch_modified_prompt= passed.
+    - check_name: lint_rust
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed with the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning.
+    - check_name: diff_check
+      status: passed 2026-05-16
+      evidence: =git diff --check= passed.
+    - check_name: prek_all_files
+      status: failed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, spelling, eslint, markdown, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while reporting the already-reviewed dependency additions in =tests/ide-e2e/vim/Cargo.toml=; that file already contains SPDX headers. Unrelated generated =request.json= files remained dirty and were not staged.
 
 ** M42: VS Code Marketplace + Open VSX publishing pipeline
    :PROPERTIES:

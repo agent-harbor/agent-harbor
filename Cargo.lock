@@ -7079,11 +7079,13 @@ name = "ide-e2e-vim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "ide-e2e-harness",
  "reqwest 0.12.28",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tui-testing",
  "urlencoding",
 ]
 

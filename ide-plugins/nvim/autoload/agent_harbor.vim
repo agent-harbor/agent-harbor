@@ -1,0 +1,989 @@
+" Copyright 2026 Schelling Point Labs Inc
+" SPDX-License-Identifier: AGPL-3.0-only
+
+let s:defaults = {
+      \ 'daemon': {
+      \   'url': v:null,
+      \   'pid_file': v:null,
+      \   'probe_timeout_ms': 1000,
+      \ },
+      \ 'panel': {
+      \   'history_limit': 200,
+      \   'mode': 'popup',
+      \   'width': 82,
+      \ },
+      \ 'workspace': {
+      \   'on_switch_modified': 'prompt',
+      \ },
+      \ }
+
+let s:config = deepcopy(s:defaults)
+
+let s:state = {
+      \ 'daemon': {'state': 'disconnected', 'endpoint': v:null, 'error': v:null},
+      \ 'panel_popup': 0,
+      \ 'panel_bufnr': 0,
+      \ 'tasks': [],
+      \ 'branches': [],
+      \ 'task_sessions': {},
+      \ 'full_sessions': {},
+      \ 'session_events': {},
+      \ 'session_history_counts': {},
+      \ 'task_diff_files': {},
+      \ 'task_diff_status': {},
+      \ 'selected_task_id': v:null,
+      \ 'accordion_collapsed': v:false,
+      \ 'timeline_cards': [],
+      \ 'modified_files': [],
+      \ 'last_error': v:null,
+      \ 'workspace': {
+      \   'taskId': v:null,
+      \   'branchId': v:null,
+      \   'root': v:null,
+      \   'lastRetarget': v:null,
+      \ },
+      \ 'prompt': {'visible': v:false, 'text': v:null, 'bufnr': 0, 'winnr': 0},
+      \ }
+
+function! s:Get(value, key, ...) abort
+  if type(a:value) != v:t_dict || !has_key(a:value, a:key) || a:value[a:key] is v:null
+    return a:0 ? a:1 : v:null
+  endif
+  return a:value[a:key]
+endfunction
+
+function! s:MergeConfig(base, override) abort
+  let l:out = deepcopy(a:base)
+  if type(a:override) != v:t_dict
+    return l:out
+  endif
+  for [l:key, l:value] in items(a:override)
+    if has_key(l:out, l:key) && type(l:out[l:key]) == v:t_dict && type(l:value) == v:t_dict
+      let l:out[l:key] = s:MergeConfig(l:out[l:key], l:value)
+    else
+      let l:out[l:key] = l:value
+    endif
+  endfor
+  return l:out
+endfunction
+
+function! s:Trim(value) abort
+  return substitute(substitute(a:value, '^\s\+', '', ''), '\s\+$', '', '')
+endfunction
+
+function! s:PathEscape(value) abort
+  return substitute(string(a:value)[1:-2], '[^A-Za-z0-9_.~-]', '\=printf("%%%02X", char2nr(submatch(0)))', 'g')
+endfunction
+
+function! s:NormalizeUrl(url) abort
+  let l:url = s:Trim(a:url)
+  if l:url ==# ''
+    throw 'daemon URL is empty'
+  endif
+  if l:url !~# '^[A-Za-z][A-Za-z0-9+.-]*://'
+    let l:url = 'http://' .. l:url
+  endif
+  return substitute(l:url, '/\+$', '', '')
+endfunction
+
+function! s:ApiBase() abort
+  return s:state.daemon.endpoint .. '/api/v1'
+endfunction
+
+function! s:Request(method, path, body, ...) abort
+  if s:state.daemon.endpoint is v:null
+    throw 'Agent Harbor daemon is not connected'
+  endif
+  let l:timeout = a:0 && has_key(a:1, 'timeout_ms') ? a:1.timeout_ms : 2000
+  let l:cmd = [
+        \ 'curl',
+        \ '--noproxy', '*',
+        \ '--fail-with-body',
+        \ '--silent',
+        \ '--show-error',
+        \ '--location',
+        \ '--max-time', printf('%.3f', l:timeout / 1000.0),
+        \ '--request', a:method,
+        \ '--header', 'Accept: application/json',
+        \ ]
+  let l:stdin = ''
+  if a:body isnot v:null
+    call extend(l:cmd, ['--header', 'Content-Type: application/json', '--data-binary', '@-'])
+    let l:stdin = json_encode(a:body)
+  endif
+  call add(l:cmd, s:ApiBase() .. a:path)
+  let l:out = systemlist(join(map(copy(l:cmd), 'shellescape(v:val)'), ' '), l:stdin)
+  if v:shell_error != 0
+    throw printf('daemon request failed for %s %s: %s', a:method, a:path, join(l:out, "\n"))
+  endif
+  let l:text = join(l:out, "\n")
+  return l:text ==# '' ? {} : json_decode(l:text)
+endfunction
+
+function! s:ResolvePidFile() abort
+  if s:Get(s:config.daemon, 'pid_file') isnot v:null
+    return s:config.daemon.pid_file
+  endif
+  if exists('$AH_WEBUI_PID_FILE') && $AH_WEBUI_PID_FILE !=# ''
+    return $AH_WEBUI_PID_FILE
+  endif
+  if exists('$AH_HOME') && $AH_HOME !=# ''
+    return $AH_HOME .. '/webui.pid'
+  endif
+  if has('mac')
+    return expand('~/Library/Application Support/agent-harbor/webui.pid')
+  endif
+  let l:data_home = exists('$XDG_DATA_HOME') && $XDG_DATA_HOME !=# '' ? $XDG_DATA_HOME : expand('~/.local/share')
+  return l:data_home .. '/agent-harbor/webui.pid'
+endfunction
+
+function! s:DiscoverDaemon() abort
+  let l:override = s:Get(s:config.daemon, 'url')
+  if (l:override is v:null || l:override ==# '') && exists('$AH_DAEMON_URL') && $AH_DAEMON_URL !=# ''
+    let l:override = $AH_DAEMON_URL
+  endif
+  if l:override isnot v:null && l:override !=# ''
+    return s:NormalizeUrl(l:override)
+  endif
+  let l:pid_file = s:ResolvePidFile()
+  if !filereadable(l:pid_file)
+    throw 'PID file missing: ' .. l:pid_file
+  endif
+  let l:pid = json_decode(join(readfile(l:pid_file), "\n"))
+  return s:NormalizeUrl('http://' .. l:pid.host .. ':' .. string(l:pid.port))
+endfunction
+
+function! s:DaemonRefresh() abort
+  try
+    let l:endpoint = s:DiscoverDaemon()
+    let s:state.daemon.endpoint = l:endpoint
+    let s:state.daemon.state = 'connected'
+    let s:state.daemon.error = v:null
+    call s:Request('GET', '/platform/capabilities', v:null, {'timeout_ms': s:config.daemon.probe_timeout_ms})
+  catch
+    let s:state.daemon.state = 'disconnected'
+    let s:state.daemon.error = v:exception
+  endtry
+  return s:state.daemon.state
+endfunction
+
+function! s:TaskId(task) abort
+  return s:Get(a:task, 'id')
+endfunction
+
+function! s:SessionId(session) abort
+  return s:Get(a:session, 'id')
+endfunction
+
+function! s:BranchIdFromSession(session) abort
+  return s:Get(a:session, 'agentfsBranchId', s:Get(a:session, 'agentfs_branch_id'))
+endfunction
+
+function! s:BranchId(branch) abort
+  return s:Get(a:branch, 'id')
+endfunction
+
+function! s:BranchSessionId(branch) abort
+  return s:Get(a:branch, 'sessionId', s:Get(a:branch, 'session_id'))
+endfunction
+
+function! s:BranchRoot(branch) abort
+  return s:Get(a:branch, 'workspacePath', s:Get(a:branch, 'workspace_path'))
+endfunction
+
+function! s:SessionStatus(session) abort
+  return s:Get(a:session, 'status', 'unknown')
+endfunction
+
+function! s:TaskSessions(task_id) abort
+  return get(s:state.task_sessions, a:task_id, [])
+endfunction
+
+function! s:SessionIdsForTask(task_id) abort
+  let l:ids = []
+  for l:session in s:TaskSessions(a:task_id)
+    if s:SessionId(l:session) isnot v:null
+      call add(l:ids, s:SessionId(l:session))
+    endif
+  endfor
+  return l:ids
+endfunction
+
+function! s:Label(labels, key) abort
+  if type(a:labels) != v:t_dict
+    return v:null
+  endif
+  return s:Get(a:labels, a:key, s:Get(a:labels, substitute(a:key, '\.', '', 'g')))
+endfunction
+
+function! s:TaskTitle(task) abort
+  let l:id = s:TaskId(a:task)
+  let l:sessions = l:id is v:null ? [] : s:TaskSessions(l:id)
+  let l:first = empty(l:sessions) ? {} : get(s:state.full_sessions, s:SessionId(l:sessions[0]), {})
+  let l:labels = s:Get(s:Get(l:first, 'task', {}), 'labels', {})
+  return s:Label(l:labels, 'agentHarbor.taskTitle') ?? s:Label(l:labels, 'agentHarborTaskTitle') ?? s:Get(a:task, 'prompt', l:id)
+endfunction
+
+function! s:SelectedTask() abort
+  for l:task in s:state.tasks
+    if s:TaskId(l:task) ==# s:state.selected_task_id
+      return l:task
+    endif
+  endfor
+  return empty(s:state.tasks) ? v:null : s:state.tasks[0]
+endfunction
+
+function! s:SelectedTaskId() abort
+  let l:task = s:SelectedTask()
+  return l:task is v:null ? v:null : s:TaskId(l:task)
+endfunction
+
+function! s:SelectedSessions() abort
+  let l:id = s:SelectedTaskId()
+  return l:id is v:null ? [] : s:TaskSessions(l:id)
+endfunction
+
+function! s:SelectedSessionId() abort
+  let l:sessions = s:SelectedSessions()
+  for l:session in l:sessions
+    if index(['running', 'queued'], s:SessionStatus(l:session)) >= 0
+      return s:SessionId(l:session)
+    endif
+  endfor
+  return empty(l:sessions) ? v:null : s:SessionId(l:sessions[-1])
+endfunction
+
+function! s:SelectedBranchId() abort
+  for l:session in s:SelectedSessions()
+    let l:branch = s:BranchIdFromSession(l:session)
+    if l:branch isnot v:null
+      return l:branch
+    endif
+  endfor
+  let l:wanted = {}
+  for l:sid in s:SessionIdsForTask(s:SelectedTaskId())
+    let l:wanted[l:sid] = v:true
+  endfor
+  for l:branch in s:state.branches
+    if has_key(l:wanted, s:BranchSessionId(l:branch))
+      return s:BranchId(l:branch)
+    endif
+  endfor
+  return v:null
+endfunction
+
+function! s:WorkspaceRootFrom(value) abort
+  if type(a:value) != v:t_dict
+    return v:null
+  endif
+  for l:key in ['workspacePath', 'workspace_path', 'workingDirectory', 'working_directory', 'cwd', 'root']
+    let l:root = s:Get(a:value, l:key)
+    if type(l:root) == v:t_string && l:root !=# ''
+      return l:root
+    endif
+  endfor
+  return v:null
+endfunction
+
+function! s:SelectedWorkspaceRoot() abort
+  for l:session in s:SelectedSessions()
+    let l:root = s:WorkspaceRootFrom(l:session)
+    if l:root isnot v:null
+      return l:root
+    endif
+    let l:full = get(s:state.full_sessions, s:SessionId(l:session), {})
+    let l:root = s:WorkspaceRootFrom(l:full)
+    if l:root isnot v:null
+      return l:root
+    endif
+  endfor
+  return s:WorkspaceRootFrom(s:SelectedTask())
+endfunction
+
+function! s:IsByteArray(value) abort
+  if type(a:value) != v:t_list || empty(a:value)
+    return v:false
+  endif
+  for l:item in a:value
+    if type(l:item) != v:t_number || l:item < 0 || l:item > 255
+      return v:false
+    endif
+  endfor
+  return v:true
+endfunction
+
+function! s:TextField(event, key) abort
+  let l:value = s:Get(a:event, a:key)
+  if l:value is v:null
+    return v:null
+  endif
+  if type(l:value) == v:t_string
+    return l:value
+  endif
+  if s:IsByteArray(l:value)
+    return join(map(copy(l:value), 'nr2char(v:val)'), '')
+  endif
+  if type(l:value) == v:t_dict || type(l:value) == v:t_list
+    return json_encode(l:value)
+  endif
+  return string(l:value)
+endfunction
+
+function! s:EventType(event) abort
+  return s:TextField(a:event, 'type') ?? 'event'
+endfunction
+
+function! s:CardType(event) abort
+  let l:type = s:EventType(a:event)
+  if l:type ==# 'file_edit' || l:type ==# 'diff'
+    return 'edited'
+  endif
+  if l:type ==# 'file_read'
+    return 'read'
+  endif
+  if l:type ==# 'user_input'
+    return 'user'
+  endif
+  if l:type ==# 'turn_complete'
+    return 'completed'
+  endif
+  if l:type ==# 'tool_use'
+    return 'ran'
+  endif
+  return l:type
+endfunction
+
+function! s:EventTimestamp(event) abort
+  let l:ts = s:Get(a:event, 'timestamp', 0)
+  return type(l:ts) == v:t_number ? l:ts : str2nr(string(l:ts))
+endfunction
+
+function! s:EventText(event) abort
+  let l:type = s:EventType(a:event)
+  if l:type ==# 'status'
+    return 'Status: ' .. (s:TextField(a:event, 'status') ?? 'unknown')
+  elseif l:type ==# 'thought'
+    return s:TextField(a:event, 'thought') ?? s:TextField(a:event, 'reasoning') ?? 'Agent reasoning'
+  elseif l:type ==# 'tool_use'
+    return s:Trim(join(filter(['Tool started:', s:TextField(a:event, 'tool_name'), s:TextField(a:event, 'tool_args')], 'v:val isnot v:null'), ' '))
+  elseif l:type ==# 'tool_result'
+    return s:Trim(join(filter(['Tool finished:', s:TextField(a:event, 'tool_name'), s:TextField(a:event, 'tool_output')], 'v:val isnot v:null'), ' '))
+  elseif l:type ==# 'file_edit'
+    return s:Trim(join(filter(['Edited', s:TextField(a:event, 'file_path'), s:TextField(a:event, 'description')], 'v:val isnot v:null'), ' '))
+  elseif l:type ==# 'diff'
+    return s:Trim(join(filter(['Edited', s:TextField(a:event, 'path'), s:TextField(a:event, 'diff_preview')], 'v:val isnot v:null'), ' '))
+  elseif l:type ==# 'file_read'
+    return 'Read ' .. (s:TextField(a:event, 'file_path') ?? 'file')
+  elseif l:type ==# 'user_input'
+    return s:TextField(a:event, 'content') ?? 'User input'
+  elseif l:type ==# 'log'
+    return s:TextField(a:event, 'message') ?? 'Log entry'
+  elseif l:type ==# 'error'
+    return 'Error: ' .. (s:TextField(a:event, 'message') ?? 'unknown')
+  elseif index(['orchestration', 'delegation', 'sub_agent'], l:type) >= 0
+    return s:TextField(a:event, 'description') ?? s:TextField(a:event, 'kind') ?? l:type
+  elseif l:type ==# 'turn_complete'
+    return 'Turn complete: ' .. (s:TextField(a:event, 'stop_reason') ?? 'complete')
+  endif
+  return json_encode(a:event)
+endfunction
+
+function! s:CompareCards(left, right) abort
+  if a:left.timestamp == a:right.timestamp
+    return a:left.order == a:right.order ? 0 : (a:left.order > a:right.order ? 1 : -1)
+  endif
+  return a:left.timestamp > a:right.timestamp ? 1 : -1
+endfunction
+
+function! s:TimelineCards() abort
+  let l:cards = []
+  let l:order = 0
+  for l:session in s:SelectedSessions()
+    let l:sid = s:SessionId(l:session)
+    let l:index = 0
+    for l:event in get(s:state.session_events, l:sid, [])
+      let l:index += 1
+      let l:order += 1
+      let l:type = s:EventType(l:event)
+      call add(l:cards, {
+            \ 'id': printf('%s:%s:%s:%s', l:sid, s:EventTimestamp(l:event), l:type, l:index),
+            \ 'sessionId': l:sid,
+            \ 'type': s:CardType(l:event),
+            \ 'eventType': l:type,
+            \ 'timestamp': s:EventTimestamp(l:event),
+            \ 'filePath': s:TextField(l:event, 'file_path') ?? s:TextField(l:event, 'path'),
+            \ 'text': s:EventText(l:event),
+            \ 'order': l:order,
+            \ })
+    endfor
+  endfor
+  call sort(l:cards, 's:CompareCards')
+  for l:card in l:cards
+    call remove(l:card, 'order')
+  endfor
+  return l:cards
+endfunction
+
+function! s:TaskStatus(task) abort
+  let l:id = s:TaskId(a:task)
+  let l:latest = v:null
+  let l:latest_ts = -1
+  for l:session in s:TaskSessions(l:id)
+    let l:sid = s:SessionId(l:session)
+    for l:event in get(s:state.session_events, l:sid, [])
+      if s:EventType(l:event) ==# 'status'
+        let l:ts = s:EventTimestamp(l:event)
+        if l:ts >= l:latest_ts
+          let l:latest_ts = l:ts
+          let l:latest = s:TextField(l:event, 'status')
+        endif
+      endif
+    endfor
+  endfor
+  if l:latest isnot v:null
+    return l:latest
+  endif
+  let l:statuses = map(copy(s:TaskSessions(l:id)), 's:SessionStatus(v:val)')
+  for l:status in l:statuses
+    if index(['failed', 'cancelled', 'stopped'], l:status) >= 0
+      return l:status
+    endif
+  endfor
+  for l:status in l:statuses
+    if index(['running', 'provisioning'], l:status) >= 0
+      return 'running'
+    endif
+  endfor
+  if !empty(l:statuses) && empty(filter(copy(l:statuses), 'v:val !=# "completed"'))
+    return 'completed'
+  endif
+  return s:Get(a:task, 'status', 'unknown')
+endfunction
+
+function! s:DiffFiles(diff) abort
+  let l:files = {}
+  for l:file in s:Get(a:diff, 'untracked_files', [])
+    let l:files[l:file] = v:true
+  endfor
+  for l:line in split(s:Get(a:diff, 'stat', ''), "\n")
+    let l:match = matchlist(l:line, '^\s*\([^|]\{-}\)\s*|')
+    if !empty(l:match) && s:Trim(l:match[1]) !=# ''
+      let l:files[s:Trim(l:match[1])] = v:true
+    endif
+  endfor
+  return sort(keys(l:files))
+endfunction
+
+function! s:ModifiedFiles() abort
+  let l:files = {}
+  for l:card in s:state.timeline_cards
+    if s:Get(l:card, 'filePath') isnot v:null
+      let l:files[l:card.filePath] = v:true
+    endif
+  endfor
+  let l:selected = s:SelectedTaskId()
+  for l:file in get(s:state.task_diff_files, l:selected, [])
+    let l:files[l:file] = v:true
+  endfor
+  return sort(keys(l:files))
+endfunction
+
+function! s:RenderLines() abort
+  let l:lines = ['Agent Harbor', '', 'Daemon: AH ' .. s:state.daemon.state, '']
+  let l:count = len(s:state.tasks)
+  call add(l:lines, (s:state.accordion_collapsed ? '[+]' : '[-]') .. ' Active Tasks (' .. l:count .. ')')
+  if s:state.accordion_collapsed
+    let l:task = s:SelectedTask()
+    if l:task isnot v:null
+      call add(l:lines, '  ' .. s:TaskTitle(l:task))
+    endif
+  elseif empty(s:state.tasks)
+    call add(l:lines, '  No active tasks.')
+  else
+    for l:task in s:state.tasks
+      let l:id = s:TaskId(l:task)
+      call add(l:lines, (l:id ==# s:SelectedTaskId() ? '* ' : '  ') .. s:TaskStatus(l:task) .. '  ' .. s:TaskTitle(l:task))
+      call add(l:lines, '    task: ' .. l:id)
+      let l:sessions = s:SessionIdsForTask(l:id)
+      if !empty(l:sessions)
+        call add(l:lines, '    sessions: ' .. join(l:sessions, ', '))
+      endif
+    endfor
+  endif
+  call add(l:lines, '')
+  let l:task = s:SelectedTask()
+  if l:task isnot v:null
+    call add(l:lines, 'Focused: ' .. s:TaskTitle(l:task))
+    call add(l:lines, 'Status: ' .. s:TaskStatus(l:task))
+    call add(l:lines, 'Task: ' .. s:TaskId(l:task))
+    if s:SelectedSessionId() isnot v:null
+      call add(l:lines, 'Session: ' .. s:SelectedSessionId())
+    endif
+    if s:SelectedBranchId() isnot v:null
+      call add(l:lines, 'Branch: ' .. s:SelectedBranchId())
+    endif
+  else
+    call add(l:lines, 'Focused: none')
+  endif
+  call extend(l:lines, ['', 'Modified Files'])
+  if empty(s:state.modified_files)
+    call add(l:lines, '  None')
+  else
+    for l:file in s:state.modified_files
+      call add(l:lines, '  ' .. l:file)
+    endfor
+  endif
+  call extend(l:lines, ['', 'Activity Timeline'])
+  if empty(s:state.timeline_cards)
+    call add(l:lines, '  No activity yet.')
+  else
+    for l:card in s:state.timeline_cards
+      call add(l:lines, '> ' .. l:card.type .. '  ' .. l:card.sessionId)
+      call add(l:lines, '  ' .. l:card.text)
+      call add(l:lines, '')
+    endfor
+  endif
+  return l:lines
+endfunction
+
+function! s:Render() abort
+  let s:state.timeline_cards = s:TimelineCards()
+  let s:state.modified_files = s:ModifiedFiles()
+  let l:lines = s:RenderLines()
+  if s:config.panel.mode ==# 'split'
+    if !bufexists(s:state.panel_bufnr)
+      botright vertical new
+      let s:state.panel_bufnr = bufnr('%')
+      file Agent\ Harbor
+      setlocal buftype=nofile bufhidden=hide noswapfile nowrap
+    endif
+    let l:current = bufnr('%')
+    execute 'buffer' s:state.panel_bufnr
+    setlocal modifiable noreadonly
+    call setline(1, l:lines)
+    if line('$') > len(l:lines)
+      execute (len(l:lines) + 1) .. ',$delete _'
+    endif
+    setlocal nomodifiable readonly
+    execute 'buffer' l:current
+  elseif exists('*popup_create')
+    if s:state.panel_popup <= 0
+      let s:state.panel_popup = popup_create(l:lines, {
+            \ 'title': ' Agent Harbor ',
+            \ 'minwidth': s:config.panel.width,
+            \ 'maxwidth': s:config.panel.width,
+            \ 'minheight': 20,
+            \ 'border': [],
+            \ 'padding': [0, 1, 0, 1],
+            \ })
+    else
+      call popup_settext(s:state.panel_popup, l:lines)
+    endif
+  endif
+endfunction
+
+function! s:HistoryEvents(history) abort
+  let l:events = deepcopy(s:Get(a:history, 'events', []))
+  return reverse(l:events)
+endfunction
+
+function! s:RefreshTaskData() abort
+  let l:task_response = s:Request('GET', '/tasks', v:null, {'timeout_ms': 1500})
+  let s:state.tasks = s:Get(l:task_response, 'tasks', [])
+  let l:sessions_response = s:Request('GET', '/sessions?perPage=100', v:null, {'timeout_ms': 1500})
+  let s:state.full_sessions = {}
+  for l:session in s:Get(l:sessions_response, 'items', [])
+    if s:SessionId(l:session) isnot v:null
+      let s:state.full_sessions[s:SessionId(l:session)] = l:session
+    endif
+  endfor
+  let s:state.branches = s:Get(s:Request('GET', '/branches', v:null, {'timeout_ms': 1500}), 'branches', [])
+  let l:selected_exists = v:false
+  for l:task in s:state.tasks
+    let l:selected_exists = l:selected_exists || s:TaskId(l:task) ==# s:state.selected_task_id
+  endfor
+  if !l:selected_exists
+    let s:state.selected_task_id = empty(s:state.tasks) ? v:null : s:TaskId(s:state.tasks[0])
+  endif
+  for l:task in s:state.tasks
+    let l:id = s:TaskId(l:task)
+    if l:id is v:null
+      continue
+    endif
+    let l:task_sessions = s:Get(s:Request('GET', '/tasks/' .. s:PathEscape(l:id) .. '/sessions', v:null, {'timeout_ms': 1500}), 'sessions', [])
+    let s:state.task_sessions[l:id] = l:task_sessions
+    try
+      let l:diff = s:Request('GET', '/tasks/' .. s:PathEscape(l:id) .. '/diff', v:null, {'timeout_ms': 1500})
+      let s:state.task_diff_files[l:id] = s:DiffFiles(l:diff)
+      let s:state.task_diff_status[l:id] = {'ok': v:true, 'error': v:null}
+    catch
+      let s:state.task_diff_files[l:id] = []
+      let s:state.task_diff_status[l:id] = {'ok': v:false, 'error': v:exception}
+    endtry
+    for l:session in l:task_sessions
+      let l:sid = s:SessionId(l:session)
+      if l:sid is v:null
+        continue
+      endif
+      let l:history = s:Request('GET', '/sessions/' .. s:PathEscape(l:sid) .. '/events/history?limit=' .. s:config.panel.history_limit, v:null, {'timeout_ms': 1500})
+      let s:state.session_history_counts[l:sid] = s:Get(l:history, 'total_count', 0)
+      let s:state.session_events[l:sid] = s:HistoryEvents(l:history)
+    endfor
+  endfor
+endfunction
+
+function! s:NormalizeDir(path) abort
+  let l:path = fnamemodify(a:path, ':p')
+  return l:path =~# '/$' ? l:path : l:path .. '/'
+endfunction
+
+function! s:RelativePath(path, root) abort
+  return substitute(fnamemodify(a:path, ':p')[len(s:NormalizeDir(a:root)):], '\\', '/', 'g')
+endfunction
+
+function! s:InRoot(path, root) abort
+  return a:path !=# '' && a:root !=# '' && fnamemodify(a:path, ':p')[:len(s:NormalizeDir(a:root)) - 1] ==# s:NormalizeDir(a:root)
+endfunction
+
+function! s:Join(root, relative) abort
+  return s:NormalizeDir(a:root) .. a:relative
+endfunction
+
+function! s:RootFileBuffers(root) abort
+  let l:buffers = []
+  for l:bufnr in range(1, bufnr('$'))
+    if bufloaded(l:bufnr) && s:InRoot(bufname(l:bufnr), a:root)
+      call add(l:buffers, l:bufnr)
+    endif
+  endfor
+  return l:buffers
+endfunction
+
+function! s:ChangeKind(change) abort
+  return tolower(substitute(substitute(string(s:Get(a:change, 'kind', '')), "'", '', 'g'), '_', '-', 'g'))
+endfunction
+
+function! s:ChangeFor(relative, manifest) abort
+  for l:change in s:Get(a:manifest, 'changes', [])
+    let l:path = s:Get(l:change, 'path')
+    if l:path is v:null
+      continue
+    endif
+    if s:ChangeKind(l:change) ==# 'tree-replaced'
+      if a:relative ==# l:path || a:relative[:len(l:path)] ==# l:path .. '/'
+        return l:change
+      endif
+    elseif a:relative ==# l:path
+      return l:change
+    endif
+  endfor
+  return v:null
+endfunction
+
+function! s:OpenModifiedPrompt() abort
+  let l:lines = [
+        \ 'Modified buffers are open in this Agent Harbor branch.',
+        \ '',
+        \ '[s] stash and switch   [k] keep buffers',
+        \ '[d] kill buffers       [a] abort switch',
+        \ ]
+  botright new
+  let s:state.prompt.bufnr = bufnr('%')
+  let s:state.prompt.winnr = winnr()
+  let s:state.prompt.text = join(l:lines, "\n")
+  let s:state.prompt.visible = v:true
+  file Agent\ Harbor\ Modified\ Buffers
+  setlocal buftype=nofile bufhidden=wipe noswapfile
+  call setline(1, l:lines)
+  setlocal nomodifiable readonly
+endfunction
+
+function! s:ModifiedAction(root) abort
+  let l:modified = []
+  for l:bufnr in s:RootFileBuffers(a:root)
+    if getbufvar(l:bufnr, '&modified')
+      call add(l:modified, l:bufnr)
+    endif
+  endfor
+  if empty(l:modified)
+    return 'none'
+  endif
+  let l:policy = s:config.workspace.on_switch_modified
+  if l:policy ==# 'prompt'
+    call s:OpenModifiedPrompt()
+    if exists('g:agent_harbor_prompt_action')
+      return g:agent_harbor_prompt_action
+    endif
+    let l:key = getcharstr()
+    return get({'s': 'stash', 'k': 'keep', 'd': 'kill', 'a': 'abort'}, l:key, 'abort')
+  endif
+  return l:policy
+endfunction
+
+function! s:RetargetBuffer(bufnr, new_root, relative, reload) abort
+  if !bufexists(a:bufnr)
+    return v:false
+  endif
+  let l:current = bufnr('%')
+  let l:view = winsaveview()
+  execute 'buffer' a:bufnr
+  let l:new_file = s:Join(a:new_root, a:relative)
+  execute 'file ' .. fnameescape(l:new_file)
+  if !filereadable(l:new_file)
+    setlocal nomodified
+    execute 'bdelete! ' .. a:bufnr
+    if bufexists(l:current)
+      execute 'buffer' l:current
+      call winrestview(l:view)
+    endif
+    return v:false
+  endif
+  if a:reload
+    silent keepalt edit!
+  endif
+  if bufexists(l:current)
+    execute 'buffer' l:current
+    call winrestview(l:view)
+  endif
+  return v:true
+endfunction
+
+function! s:ApplyManifest(old_root, new_root, manifest) abort
+  for l:bufnr in s:RootFileBuffers(a:old_root)
+    if !bufexists(l:bufnr) || getbufvar(l:bufnr, '&modified')
+      continue
+    endif
+    let l:relative = s:RelativePath(bufname(l:bufnr), a:old_root)
+    let l:change = s:ChangeFor(l:relative, a:manifest)
+    if l:change is v:null
+      call s:RetargetBuffer(l:bufnr, a:new_root, l:relative, v:false)
+    elseif s:ChangeKind(l:change) ==# 'deleted'
+      execute 'bdelete! ' .. l:bufnr
+    else
+      call s:RetargetBuffer(l:bufnr, a:new_root, l:relative, v:true)
+    endif
+  endfor
+endfunction
+
+function! s:ResolveBranch(task_id, requested_branch_id) abort
+  if s:state.daemon.state !=# 'connected'
+    call s:DaemonRefresh()
+  endif
+  let l:sessions = s:Get(s:Request('GET', '/tasks/' .. s:PathEscape(a:task_id) .. '/sessions', v:null, {'timeout_ms': 1500}), 'sessions', [])
+  let l:wanted = {}
+  for l:session in l:sessions
+    let l:wanted[s:SessionId(l:session)] = v:true
+  endfor
+  let l:branches = s:Get(s:Request('GET', '/branches', v:null, {'timeout_ms': 1500}), 'branches', [])
+  let l:fallback = v:null
+  for l:branch in l:branches
+    if has_key(l:wanted, s:BranchSessionId(l:branch))
+      if a:requested_branch_id isnot v:null && s:BranchId(l:branch) ==# a:requested_branch_id
+        return l:branch
+      endif
+      let l:fallback = l:branch
+    endif
+  endfor
+  return l:fallback
+endfunction
+
+function! agent_harbor#setup(...) abort
+  let s:config = s:MergeConfig(s:defaults, a:0 ? a:1 : {})
+  call s:DaemonRefresh()
+  return s:state.daemon.state
+endfunction
+
+function! agent_harbor#open() abort
+  call agent_harbor#refresh()
+  return s:state.panel_popup > 0 ? s:state.panel_popup : s:state.panel_bufnr
+endfunction
+
+function! agent_harbor#refresh() abort
+  call s:DaemonRefresh()
+  if s:state.daemon.state ==# 'connected'
+    try
+      call s:RefreshTaskData()
+      let s:state.last_error = v:null
+    catch
+      let s:state.last_error = v:exception
+    endtry
+  endif
+  call s:Render()
+  return agent_harbor#side_panel_state()
+endfunction
+
+function! agent_harbor#select_task(task_id) abort
+  let s:state.selected_task_id = a:task_id
+  let s:state.accordion_collapsed = v:false
+  call agent_harbor#refresh()
+  return agent_harbor#side_panel_state()
+endfunction
+
+function! agent_harbor#toggle_accordion() abort
+  let s:state.accordion_collapsed = !s:state.accordion_collapsed
+  call s:Render()
+endfunction
+
+function! agent_harbor#focus(task_id, ...) abort
+  let l:opts = a:0 ? a:1 : {}
+  let l:branch = s:ResolveBranch(a:task_id, s:Get(l:opts, 'branch_id'))
+  if l:branch is v:null || s:BranchId(l:branch) is v:null || s:BranchRoot(l:branch) is v:null
+    throw 'Branch metadata for task ' .. a:task_id .. ' is incomplete'
+  endif
+  let l:target_branch = s:BranchId(l:branch)
+  let l:target_root = s:BranchRoot(l:branch)
+  if s:state.workspace.branchId is v:null
+    let s:state.workspace.taskId = a:task_id
+    let s:state.workspace.branchId = l:target_branch
+    let s:state.workspace.root = s:NormalizeDir(l:target_root)
+    let s:state.workspace.lastRetarget = {'action': 'initialized-current-task', 'retargeted': v:false, 'fallback': v:false}
+    execute 'cd ' .. fnameescape(l:target_root)
+    return agent_harbor#workspace_state()
+  endif
+  if l:target_branch !=# s:state.workspace.branchId
+    let l:old_root = s:state.workspace.root
+    let l:manifest = s:Request('POST', '/sessions/' .. s:PathEscape(a:task_id) .. '/sandbox-diff?from=' .. s:PathEscape(s:state.workspace.branchId) .. '&to=' .. s:PathEscape(l:target_branch), {}, {'timeout_ms': 3000})
+    let l:action = s:ModifiedAction(l:old_root)
+    if l:action ==# 'abort'
+      throw 'Agent Harbor task switch aborted'
+    elseif l:action ==# 'kill'
+      for l:bufnr in s:RootFileBuffers(l:old_root)
+        if getbufvar(l:bufnr, '&modified')
+          call setbufvar(l:bufnr, '&modified', 0)
+          execute 'bdelete! ' .. l:bufnr
+        endif
+      endfor
+    endif
+    call s:ApplyManifest(l:old_root, l:target_root, l:manifest)
+    execute 'cd ' .. fnameescape(l:target_root)
+    let s:state.workspace.taskId = a:task_id
+    let s:state.workspace.branchId = l:target_branch
+    let s:state.workspace.root = s:NormalizeDir(l:target_root)
+    let s:state.workspace.lastRetarget = {
+          \ 'action': 'sandbox-diff',
+          \ 'retargeted': v:false,
+          \ 'fallback': v:false,
+          \ 'fromBranchId': s:Get(l:manifest, 'from_branch_id', v:null),
+          \ 'toBranchId': l:target_branch,
+          \ 'oldRoot': l:old_root,
+          \ 'targetRoot': l:target_root,
+          \ 'manifest': l:manifest,
+          \ 'modifiedAction': l:action,
+          \ }
+  else
+    let s:state.workspace.taskId = a:task_id
+    execute 'cd ' .. fnameescape(l:target_root)
+  endif
+  return agent_harbor#workspace_state()
+endfunction
+
+function! agent_harbor#reveal_file(path) abort
+  let l:root = s:Get(s:state.workspace, 'root')
+  if l:root is v:null
+    let l:branch_id = s:SelectedBranchId()
+    for l:branch in s:state.branches
+      if s:BranchId(l:branch) ==# l:branch_id
+        let l:root = s:BranchRoot(l:branch)
+      endif
+    endfor
+  endif
+  if l:root is v:null
+    let l:root = s:SelectedWorkspaceRoot()
+  endif
+  if l:root is v:null && exists('g:agent_harbor_workspace_root')
+    let l:root = g:agent_harbor_workspace_root
+  endif
+  if l:root is v:null
+    throw 'No Agent Harbor branch root is selected'
+  endif
+  let l:file = s:Join(l:root, a:path)
+  execute 'edit ' .. fnameescape(l:file)
+  let l:content = join(getline(1, '$'), "\n") .. "\n"
+  return {'path': a:path, 'file': expand('%:p'), 'content': l:content, 'sha256': sha256(l:content)}
+endfunction
+
+function! agent_harbor#side_panel_state() abort
+  let l:tasks = []
+  for l:task in s:state.tasks
+    let l:id = s:TaskId(l:task)
+    let l:branches = []
+    for l:session in s:TaskSessions(l:id)
+      if s:BranchIdFromSession(l:session) isnot v:null && index(l:branches, s:BranchIdFromSession(l:session)) < 0
+        call add(l:branches, s:BranchIdFromSession(l:session))
+      endif
+    endfor
+    call add(l:tasks, {
+          \ 'id': l:id,
+          \ 'status': s:TaskStatus(l:task),
+          \ 'title': s:TaskTitle(l:task),
+          \ 'sessionIds': s:SessionIdsForTask(l:id),
+          \ 'branchIds': l:branches,
+          \ 'selected': l:id ==# s:SelectedTaskId(),
+          \ })
+  endfor
+  let l:history_total = 0
+  for l:session in s:SelectedSessions()
+    let l:history_total += get(s:state.session_history_counts, s:SessionId(l:session), 0)
+  endfor
+  let l:task = s:SelectedTask()
+  let l:selected = s:SelectedTaskId()
+  let l:diff_status = get(s:state.task_diff_status, l:selected, {'ok': v:false, 'error': v:null})
+  let l:diff_files = deepcopy(get(s:state.task_diff_files, l:selected, []))
+  return {
+        \ 'daemon': deepcopy(s:state.daemon),
+        \ 'header': {'newTaskButtonVisible': v:false},
+        \ 'tasks': l:tasks,
+        \ 'activeTasks': {'filter': v:null, 'count': len(l:tasks), 'dropdownAvailable': !empty(l:tasks)},
+        \ 'selectedTaskId': l:selected,
+        \ 'selectedSessionId': s:SelectedSessionId(),
+        \ 'selectedBranchId': s:SelectedBranchId(),
+        \ 'focusedTask': {
+        \   'title': l:task is v:null ? v:null : s:TaskTitle(l:task),
+        \   'status': l:task is v:null ? v:null : s:TaskStatus(l:task),
+        \   'taskId': l:selected,
+        \   'agentCount': len(s:SelectedSessions()),
+        \   'streamOptions': s:SessionIdsForTask(l:selected),
+        \   'actionRow': [],
+        \   'branchId': s:SelectedBranchId(),
+        \ },
+        \ 'focusedTitle': l:task is v:null ? v:null : s:TaskTitle(l:task),
+        \ 'focusedStatus': l:task is v:null ? v:null : s:TaskStatus(l:task),
+        \ 'replyRows': 0,
+        \ 'quickActionIds': [],
+        \ 'replyOverlay': {'visible': v:false, 'popupVisible': v:false},
+        \ 'taskEntry': {'visible': v:false},
+        \ 'notifications': {'channelRoutingIndicator': v:null, 'bannerText': s:state.last_error},
+        \ 'panel': {'error': s:state.last_error, 'activeSseCount': 0},
+        \ 'accordionCollapsed': s:state.accordion_collapsed,
+        \ 'timelineEventCount': l:history_total,
+        \ 'sseEventCount': 0,
+        \ 'timeline': {'autoFollow': v:true, 'searchQuery': v:null},
+        \ 'timelineCards': deepcopy(s:state.timeline_cards),
+        \ 'modifiedFiles': deepcopy(s:state.modified_files),
+        \ 'daemonDiffModifiedFiles': l:diff_files,
+        \ 'daemonDiff': {'ok': s:Get(l:diff_status, 'ok') == v:true, 'error': s:Get(l:diff_status, 'error'), 'modifiedFiles': l:diff_files},
+        \ }
+endfunction
+
+function! agent_harbor#workspace_state() abort
+  return {'workspace': deepcopy(s:state.workspace), 'prompt': deepcopy(s:state.prompt)}
+endfunction
+
+function! agent_harbor#unsupported(feature) abort
+  echohl WarningMsg
+  echom 'Agent Harbor Vim 9 fallback is read-only; ' .. a:feature .. ' is available in Neovim only.'
+  echohl None
+  return v:false
+endfunction
+
+function! agent_harbor#new_task() abort
+  return agent_harbor#unsupported('task entry')
+endfunction
+
+function! agent_harbor#reply(...) abort
+  return agent_harbor#unsupported('reply input')
+endfunction
+
+function! agent_harbor#voice(...) abort
+  return agent_harbor#unsupported('voice input')
+endfunction
