@@ -302,7 +302,7 @@ Practical implications for the macOS user:
 - There is no in-window "switch task" gesture on macOS. The corresponding command palette entry on macOS simply opens the chosen task in a new window (and surfaces the existing window if one exists).
 - The DYLD interpose shim previously discussed for cached-path translation is no longer needed.
 
-This drops the chroot-wrapper sandbox launcher from the macOS critical path, the FSKit "current-branch" XPC ask from the AgentFS FSKit adapter, and the multi-`FSResource` adapter mode. The AgentFS FSKit adapter retains its current responsibilities (mount per-task branch directories under `/Volumes/AgentFS/branches/<bid>/` for the Branch-Directory architecture) but does not need to grow daemon-controlled current-branch semantics.
+This [M36 decision record](Editor-Support.milestones.org) means macOS does not support Model B or live in-window retarget for user-launched editors. It drops the chroot-wrapper sandbox launcher from the macOS critical path, the FSKit "current-branch" XPC ask from the AgentFS FSKit adapter, and the multi-`FSResource` adapter mode. The AgentFS FSKit adapter retains its current responsibilities (mount per-task branch directories under `/Volumes/AgentFS/branches/<bid>/` for the Branch-Directory architecture) but does not need to grow daemon-controlled current-branch semantics.
 
 References (kept for historical context — the constraints they document are what ruled out user-launched Model B on macOS): [unmount(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/unmount.2.html), [chroot(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/chroot.2.html), [FSKit framework](https://developer.apple.com/documentation/FSKit).
 
@@ -348,7 +348,7 @@ The full **graceful refresh** sequence:
    - **Discard**: drops the dirty content with a confirmation.
      Default: prompt the user with the choice.
 3. **Close all editor tabs and terminals** that hold FDs under `/workspace`, since their handles are pinned to the old branch. Tabs are tracked via `vscode.window.tabGroups`; terminals via `vscode.window.terminals` (matched by CWD).
-4. **Trigger the OS-level retarget** by calling `POST /api/v1/sessions/<new-task>/sandbox-retarget`. The daemon performs the platform-appropriate retarget (Linux `open_tree`+`move_mount`, Windows `NtSetInformationProcess(ProcessDeviceMap)`, macOS chroot-sub-path mount swap), then **returns the change manifest** (added/modified/deleted/tree-replaced per path) computed from the AgentFS branch diff. The editor process itself is not killed on any platform.
+4. **Trigger the OS-level retarget** by calling `POST /api/v1/sessions/<new-task>/sandbox-retarget` on supported Model B platforms. The daemon performs the platform-appropriate retarget (Linux `open_tree`+`move_mount`, Windows `NtSetInformationProcess(ProcessDeviceMap)`), then **returns the change manifest** (added/modified/deleted/tree-replaced per path) computed from the AgentFS branch diff. macOS does not support Model B; the macOS task-focus command does not call daemon live retarget and instead opens or focuses the task's Model A window.
 5. **Drive the file explorer and watchers off the manifest, not the OS notifications:**
    - For each `modified` path in the manifest, if a file watcher is registered, dispose and recreate it via `vscode.workspace.createFileSystemWatcher`. For each `deleted` path, dispose the watcher.
    - Refresh the file explorer with `vscode.commands.executeCommand('workbench.files.action.refreshFilesExplorer')`.
@@ -358,7 +358,7 @@ The full **graceful refresh** sequence:
 9. **Reopen editor tabs and terminals** at corresponding paths on the new branch. Terminal CWD is set to `/workspace` (the new branch).
 10. **Resume input** — close the modal.
 
-This is the **same sequence on all three OSes**; the only platform-specific work is at step 4 (which OS primitive the daemon uses). All three flow through a single `daemon.retargetSession()` API in the extension — the platform-specific details live in the daemon, not in the extension. The change manifest is the single signal that drives steps 5–8; OS file-watcher events are ignored during the refresh window.
+This is the same Model B refresh sequence on Linux and Windows; the only platform-specific work is at step 4 (which OS primitive the daemon uses). macOS stays on Model A (window-per-task) per the shared M36 decision record. The extension still flows through a single task-focus API, but the macOS branch opens or focuses another window instead of calling daemon live retarget. The change manifest is the single signal that drives steps 5–8; OS file-watcher events are ignored during the refresh window.
 
 ### Models [status:proposed]
 
@@ -376,11 +376,11 @@ Why this is the MVP recommendation:
 
 This is the recommended default for the MVP. Model B below adds the same-window experience on top, opt-in, and is delivered after Model A.
 
-#### Model B — Single-window live retarget (opt-in, all three OSes)
+#### Model B — Single-window live retarget (opt-in, Linux and Windows only)
 
 The user runs **one** VS Code window. Selecting a different task in the sidebar performs the OS-level retarget + graceful refresh described above. Enabled by `agentHarbor.workspaceMode: "single-window-live-retarget"`. Default remains `"window-per-task"`.
 
-Phased delivery (the _UX_ is identical on every OS once shipped; the engineering work is per-platform):
+Phased delivery (the _UX_ is identical on Linux and Windows once shipped; the engineering work is per-platform):
 
 - **Phase 1** (Linux): the daemon adds the `POST /api/v1/sessions/<id>/sandbox-retarget` endpoint; the daemon implementation uses `open_tree`+`move_mount`; the extension adds the graceful-refresh sequence behind a flag.
 - **Phase 2** (Windows): the Windows sandboxer switches from `subst` to `NtSetInformationProcess(ProcessDeviceMap)` for opted-in editors; the daemon's `sandbox-retarget` endpoint gains a Windows implementation.
@@ -446,8 +446,8 @@ When the user is focused on Task A and clicks an `edited` card from Task B in th
 
 ### What is explicitly out of scope [status:proposed]
 
-- **AgentFS-internal per-process FS view swap.** The [AgentFS Branch-Directory architecture](../AgentFS/Branch-Directory-Architecture.md) deliberately rejects that approach because of VFS-cache pollution. All retargeting in this spec happens _above_ AgentFS — at the OS-mount layer (Linux + macOS) or at the NT device-map layer (Windows).
-- **External chroot retarget.** No Unix shipping today exposes a `chroot_pid()` syscall, and `chroot(2)` is not retroactively inherited by children that have already forked. The macOS approach therefore swaps the mount _under_ the editor's existing chroot rather than trying to change the chroot itself.
+- **AgentFS-internal per-process FS view swap.** The [AgentFS Branch-Directory architecture](../AgentFS/Branch-Directory-Architecture.md) deliberately rejects that approach because of VFS-cache pollution. All Model B retargeting in this spec happens _above_ AgentFS — at the OS-mount layer on Linux or at the NT device-map layer on Windows. macOS does not support Model B.
+- **External chroot retarget.** No Unix shipping today exposes a `chroot_pid()` syscall, and `chroot(2)` is not retroactively inherited by children that have already forked. The rejected macOS chroot-wrapper + FSKit mount-swap design required AH-controlled IDE startup; it is documented only as historical rationale for the M36 decision record.
 - **Transparent migration of open file descriptors.** On every platform, FDs the editor has already opened keep pointing at the old branch's files (or become dead-fs errors under `MNT_FORCE`). The extension closes them as part of the graceful-refresh sequence; this is not negotiable.
 - **A custom-scheme primary workspace** (`agentfs://...` as the only workspace folder). VS Code's [Virtual Workspaces guide](https://code.visualstudio.com/api/extension-guides/virtual-workspaces) is explicit that terminals, debug, tasks, and any `URI.fsPath`-dependent extension are disabled or broken when the workspace root is on a non-`file://` scheme. The extension wants those to work.
 

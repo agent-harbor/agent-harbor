@@ -289,6 +289,8 @@ The editor PRDs ([VS Code](../Editor-Support/VS-Code-Extension-PRD.md), [Emacs](
 - The editor's "Open in new window/frame/pane" action (per editor) sets the workspace folder to the local mount path. From the editor's perspective, the foreign branch is now indistinguishable from a local one — same file watchers, same LSP, same git plugin behaviour.
 - Cross-task preview (Model C in the VS Code spec) for _remote_ tasks fetches via the daemon rather than reading a local path, but the in-editor URI scheme can stay the same — the daemon hides the locality difference.
 
+This spec does not add a macOS FSKit current-branch volume teardown or live-retarget path. The macOS Model B question is resolved by the shared M36 decision record in [Editor Support milestones](../Editor-Support/Editor-Support.milestones.org): macOS opens imported or focused branches via Model A (window-per-task) and does not support live in-window retarget.
+
 The change manifest used by the [retarget protocol](../Editor-Support/Editor-Support.md#the-retarget-protocol) is the same diff format used by branch sync: editor extensions implement one consumer of the manifest, regardless of whether the diff came from a local mount swap or a remote branch advertisement.
 
 ## "Share This" Gestures
