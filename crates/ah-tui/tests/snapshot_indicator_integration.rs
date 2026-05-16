@@ -856,6 +856,48 @@ fn screen_prefix(screen: &str, max_bytes: usize) -> &str {
     &screen[..end]
 }
 
+fn prompt_fragment_visible(screen: &str, prompt: &str) -> bool {
+    let words = prompt.split_whitespace().collect::<Vec<_>>();
+    if words.len() < 6 {
+        return screen.contains(prompt);
+    }
+
+    let head = words[..6].join(" ");
+    let tail = words[words.len().saturating_sub(4)..].join(" ");
+    screen.contains(&head) && screen.contains(&tail)
+}
+
+fn screen_shows_unsubmitted_initial_prompt(screen: &str, prompt: &str) -> bool {
+    regex::Regex::new(r"Snapshots:\s*0\b").unwrap().is_match(screen)
+        && prompt_fragment_visible(screen, prompt)
+}
+
+#[test]
+fn unsubmitted_initial_prompt_detector_handles_wrapped_prompt() {
+    let screen = "\
+Snapshots: 0 | Scroll: 12/12
+  > Create a utils module for the project. Read the existing config, search
+    for related patterns, then create and refine the module. Delegate test file
+    creation to a sub-agent.";
+
+    assert!(screen_shows_unsubmitted_initial_prompt(
+        screen,
+        CLAUDE_SNAPSHOT_TEST_PROMPT
+    ));
+}
+
+#[test]
+fn unsubmitted_initial_prompt_detector_ignores_started_sessions() {
+    let screen = "\
+Snapshots: 1 | Last snapshot at line 42
+  > Create a utils module for the project. Delegate test file creation to a sub-agent.";
+
+    assert!(!screen_shows_unsubmitted_initial_prompt(
+        screen,
+        CLAUDE_SNAPSHOT_TEST_PROMPT
+    ));
+}
+
 // ── Agent test configuration ───────────────────────────────────────────
 
 /// Configuration for running the snapshot indicator test with a specific agent.
@@ -1430,6 +1472,10 @@ struct TestHarness {
     proxy: tokio::process::Child,
     /// Agent name for golden snapshot naming
     agent_name: String,
+    /// Prompt injected through the child PTY, used to detect a missed submit.
+    initial_prompt: Option<&'static str>,
+    /// Whether the live-screen fallback submit has already been sent.
+    initial_prompt_submit_retry_sent: bool,
     /// Unique per-run snapshot trace log used by structural shim assertions.
     trace_log_path: Option<PathBuf>,
     /// Opt-in AHR path used by replay-based placement assertions.
@@ -1840,6 +1886,8 @@ impl TestHarness {
             recorder,
             proxy,
             agent_name: snapshot_name.to_string(),
+            initial_prompt: config.initial_recorder_input.is_some().then_some(config.test_prompt),
+            initial_prompt_submit_retry_sent: false,
             trace_log_path,
             recording_path,
             provider_passthrough_task: provider_passthrough.map(|(_, handle)| handle),
@@ -2064,6 +2112,33 @@ impl TestHarness {
         Self::parse_snapshot_count(&self.recorder.screen_text())
     }
 
+    async fn retry_initial_prompt_submit_if_needed(&mut self, screen: &str) -> bool {
+        if self.initial_prompt_submit_retry_sent {
+            return true;
+        }
+        let Some(prompt) = self.initial_prompt else {
+            return true;
+        };
+        if !screen_shows_unsubmitted_initial_prompt(screen, prompt) {
+            return true;
+        }
+
+        eprintln!(
+            "Initial PTY prompt is still visible with zero snapshots; sending fallback submit"
+        );
+        self.initial_prompt_submit_retry_sent = true;
+        match self.recorder.send("\r").await {
+            Ok(()) => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                true
+            }
+            Err(err) => {
+                eprintln!("Fallback initial prompt submit failed: {err:#}");
+                false
+            }
+        }
+    }
+
     async fn pump_output_for(&mut self, duration: Duration) {
         let deadline = Instant::now() + duration;
         while Instant::now() < deadline {
@@ -2134,6 +2209,10 @@ impl TestHarness {
             let screen = self.recorder.screen_text();
             if !screen.is_empty() {
                 last_screen = screen.clone();
+            }
+
+            if !self.retry_initial_prompt_submit_if_needed(&screen).await {
+                pty_closed = true;
             }
 
             // Parse snapshot count from the current screen
