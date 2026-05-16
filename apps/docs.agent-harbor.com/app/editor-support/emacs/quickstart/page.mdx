@@ -1,0 +1,41 @@
+# Emacs Quickstart
+
+## Start the Daemon
+
+```bash
+ah webui --background
+```
+
+## Open Agent Harbor
+
+Run:
+
+```elisp
+M-x agent-harbor
+```
+
+The side window shows daemon status, active tasks, the focused task, modified
+files, timeline cards, and feedback prompts.
+
+## Common Commands
+
+| Command                               | Use                                            |
+| ------------------------------------- | ---------------------------------------------- |
+| `M-x agent-harbor`                    | Open the side window.                          |
+| `M-x agent-harbor-task-entry-open`    | Create a task.                                 |
+| `M-x agent-harbor-share-task`         | Copy a branch share URL for the selected task. |
+| `M-x agent-harbor-open-documentation` | Open these docs.                               |
+
+The default prefix map is `C-c h`. In the sidebar, press `N` for a new task,
+`s` to share the selected task, and `RET` to select or open the item at point.
+
+## Tutorial
+
+<video
+  controls
+  src="/videos/editor-support/emacs-quickstart.mp4"
+  style={{ width: '100%', maxWidth: 720 }}
+/>
+
+Transcript: open `M-x agent-harbor`, confirm daemon status, create a task, share
+the task branch, and open the docs command.

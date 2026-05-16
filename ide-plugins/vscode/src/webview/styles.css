@@ -101,6 +101,22 @@ button {
   color: var(--vscode-button-secondaryForeground);
 }
 
+.ah-header-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.ah-docs-link {
+  padding: 5px 8px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+  text-decoration: none;
+}
+
 .ah-header button:disabled {
   cursor: not-allowed;
   opacity: 0.62;

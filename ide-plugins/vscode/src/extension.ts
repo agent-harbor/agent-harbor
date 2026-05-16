@@ -49,6 +49,7 @@ const STATUS_TEXT: Record<DaemonStatus, string> = {
 
 const LAST_AUTOSTART_EVIDENCE_KEY = 'agentHarbor.lastAutoStartEvidence';
 const MIN_AUTOSTART_RETRY_MS = 60_000;
+const DEFAULT_DOCUMENTATION_URL = 'https://docs.agent-harbor.com/editor-support/vscode';
 
 function setting<T>(key: string, fallback: T): T {
   return vscode.workspace.getConfiguration('agentHarbor').get<T>(key, fallback);
@@ -57,6 +58,10 @@ function setting<T>(key: string, fallback: T): T {
 function optionalStringSetting(key: string): string | undefined {
   const value = setting<string>(key, '').trim();
   return value.length > 0 ? value : undefined;
+}
+
+function documentationUrl(): string {
+  return optionalStringSetting('documentationUrl') ?? DEFAULT_DOCUMENTATION_URL;
 }
 
 function clampProbeInterval(value: number): number {
@@ -285,6 +290,9 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     uriHandler,
     vscode.commands.registerCommand('agentHarbor.daemon.showDiagnostics', () => {
       controller.showDiagnostics();
+    }),
+    vscode.commands.registerCommand('agentHarbor.openDocumentation', async () => {
+      await vscode.env.openExternal(vscode.Uri.parse(documentationUrl()));
     }),
     vscode.commands.registerCommand('agentHarbor.sidebar.focus', async () => {
       try {

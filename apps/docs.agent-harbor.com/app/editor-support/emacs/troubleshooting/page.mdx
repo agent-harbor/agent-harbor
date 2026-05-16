@@ -1,0 +1,38 @@
+# Emacs Troubleshooting
+
+## The Side Window Shows Disconnected
+
+Run:
+
+```bash
+ah health
+ah webui --background
+```
+
+If discovery still fails, set `agent-harbor-daemon-url` to the loopback URL.
+
+## Package Install Fails
+
+MELPA submission is prepared but may not be accepted in the public archive yet.
+Use:
+
+```bash
+ah editor install emacs --method direct-clone
+```
+
+## Doom or Spacemacs Does Not Load the Module
+
+Run the distribution sync command after installing. For Doom:
+
+```bash
+doom sync
+```
+
+For Spacemacs, make sure the layer directory is listed in
+`dotspacemacs-configuration-layer-path`.
+
+## Share URL Fails to Import
+
+Confirm the URL contains `agent-harbor://fs/branch/` and a `token=` query value.
+If the URL uses a rendezvous host ID, configure the local rendezvous backend with
+`ah config set rendezvous.url <url>`.

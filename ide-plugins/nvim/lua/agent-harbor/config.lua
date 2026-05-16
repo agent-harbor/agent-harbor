@@ -75,6 +75,9 @@ local defaults = {
     nvim_client_args = { "." },
     open_new_mode = "mux",
   },
+  docs = {
+    url = "https://docs.agent-harbor.com/editor-support/vim",
+  },
 }
 
 M.options = vim.deepcopy(defaults)

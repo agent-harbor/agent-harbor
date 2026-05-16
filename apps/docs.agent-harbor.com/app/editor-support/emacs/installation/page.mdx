@@ -1,0 +1,58 @@
+# Install the Emacs Package
+
+## Prerequisites
+
+- GNU Emacs 29.1 or newer.
+- Agent Harbor installed and available as `ah`.
+- A local daemon from `ah webui --background`, or daemon auto-start configured.
+
+## Recommended Until MELPA Is Live
+
+The MELPA recipe artifact and installer support exist, but upstream MELPA
+publication is still an external review step. Use direct clone for a local
+install:
+
+```bash
+ah editor install emacs --method direct-clone
+```
+
+Then restart Emacs and run:
+
+```elisp
+M-x agent-harbor
+```
+
+## MELPA
+
+After the MELPA recipe is accepted upstream:
+
+```elisp
+M-x package-install RET agent-harbor RET
+```
+
+The CLI also supports:
+
+```bash
+ah editor install emacs --method melpa
+```
+
+## Doom Emacs
+
+```bash
+ah editor install emacs --method doom
+doom sync
+```
+
+Enable the repo-local module as `:tools agent-harbor`.
+
+## Spacemacs
+
+```bash
+ah editor install emacs --method spacemacs
+```
+
+Add `agent-harbor` to `dotspacemacs-configuration-layers`.
+
+## Next
+
+Continue with the [Emacs quickstart](../quickstart).

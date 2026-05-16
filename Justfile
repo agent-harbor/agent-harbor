@@ -2177,6 +2177,18 @@ generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
 # Agent Harbor Dev Site Development Targets
 # ==========================================
 
+# Build Agent Harbor Docs site (Next.js static export + Pagefind index)
+docs-site-build:
+    yarn workspace @agent-harbor/docs.agent-harbor.com run build
+
+# Verify links in editor-support docs
+verify_docs_site_lychee:
+    yarn workspace @agent-harbor/docs.agent-harbor.com run verify:links
+
+# Verify Pagefind returns editor-support docs for required queries
+verify_docs_search_indexing:
+    yarn workspace @agent-harbor/docs.agent-harbor.com run verify:search
+
 # Build Agent Harbor Dev site (Next.js static export)
 website-build:
     yarn workspace @agent-harbor/agent-harbor.com run build

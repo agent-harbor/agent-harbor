@@ -15,6 +15,9 @@ let s:defaults = {
       \ 'workspace': {
       \   'on_switch_modified': 'prompt',
       \ },
+      \ 'docs': {
+      \   'url': 'https://docs.agent-harbor.com/editor-support/vim',
+      \ },
       \ }
 
 let s:config = deepcopy(s:defaults)
@@ -543,6 +546,7 @@ endfunction
 
 function! s:RenderLines() abort
   let l:lines = ['Agent Harbor', '', 'Daemon: AH ' .. s:state.daemon.state, '']
+  call add(l:lines, 'Help: :AgentHarborDocs')
   let l:count = len(s:state.tasks)
   call add(l:lines, (s:state.accordion_collapsed ? '[+]' : '[-]') .. ' Active Tasks (' .. l:count .. ')')
   if s:state.accordion_collapsed
@@ -845,6 +849,18 @@ function! agent_harbor#setup(...) abort
   let s:config = s:MergeConfig(s:defaults, a:0 ? a:1 : {})
   call s:DaemonRefresh()
   return s:state.daemon.state
+endfunction
+
+function! agent_harbor#open_docs() abort
+  let l:url = s:Get(s:config.docs, 'url', 'https://docs.agent-harbor.com/editor-support/vim')
+  if has('win32') || has('win64')
+    execute 'silent !start "" ' .. shellescape(l:url)
+  elseif has('mac')
+    call system('open ' .. shellescape(l:url))
+  else
+    call system('xdg-open ' .. shellescape(l:url))
+  endif
+  return l:url
 endfunction
 
 function! agent_harbor#open() abort

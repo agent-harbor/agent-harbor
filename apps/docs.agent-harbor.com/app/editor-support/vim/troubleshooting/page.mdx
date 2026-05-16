@@ -1,0 +1,36 @@
+# Vim / Neovim Troubleshooting
+
+## `:AgentHarbor` Shows Disconnected
+
+Run:
+
+```bash
+ah health
+ah webui --background
+```
+
+If discovery still fails, configure `daemon.url`.
+
+## The Plugin Does Not Load
+
+Check that your plugin manager points at `ide-plugins/nvim` and that the setup
+call runs after the plugin is on `runtimepath`.
+
+```vim
+:set runtimepath?
+:lua print(vim.inspect(require("agent-harbor").config.get()))
+```
+
+## Share URL Fails to Import
+
+Confirm the URL starts with `agent-harbor://fs/branch/` and includes the scoped
+`token=` value. For rendezvous host IDs, configure:
+
+```bash
+ah config set rendezvous.url <url>
+```
+
+## Vim 9 Has Fewer UI Features
+
+The Vim 9 fallback is a compatibility path. Use Neovim for the full sidebar,
+timeline, preview, reply, voice, and workspace interaction set.

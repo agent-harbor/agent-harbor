@@ -28,9 +28,11 @@
 (require 'agent-harbor-workspace)
 (require 'agent-harbor-uri)
 (require 'agent-harbor-voice)
+(require 'browse-url)
 
 (defgroup agent-harbor nil
   "Agent Harbor editor integration."
+  :link '(url-link :tag "Documentation" "https://docs.agent-harbor.com/editor-support/emacs")
   :group 'tools)
 
 (defcustom agent-harbor-buffer-name "*Agent Harbor*"
@@ -38,10 +40,17 @@
   :type 'string
   :group 'agent-harbor)
 
+(defcustom agent-harbor-documentation-url
+  "https://docs.agent-harbor.com/editor-support/emacs"
+  "Documentation URL opened by `agent-harbor-open-documentation'."
+  :type 'string
+  :group 'agent-harbor)
+
 (defvar agent-harbor-command-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "n") #'agent-harbor-task-entry-open)
     (define-key map (kbd "O") #'agent-harbor-open-in-new-instance)
+    (define-key map (kbd "?") #'agent-harbor-open-documentation)
     map)
   "Prefix keymap for Agent Harbor commands.")
 
@@ -70,6 +79,12 @@
   "Open the Agent Harbor side window."
   (interactive)
   (agent-harbor-sidebar-open))
+
+;;;###autoload
+(defun agent-harbor-open-documentation ()
+  "Open the Agent Harbor Emacs documentation."
+  (interactive)
+  (browse-url agent-harbor-documentation-url))
 
 (provide 'agent-harbor)
 

@@ -69,6 +69,15 @@ local function define_commands()
     scm.open()
   end, {})
 
+  vim.api.nvim_create_user_command("AgentHarborDocs", function()
+    local url = config.get().docs.url
+    if type(vim.ui.open) == "function" then
+      vim.ui.open(url)
+    else
+      vim.fn.jobstart({ "xdg-open", url }, { detach = true })
+    end
+  end, {})
+
   vim.api.nvim_create_user_command("AgentHarborReply", function(opts)
     if opts.bang then
       reply.open_popup()

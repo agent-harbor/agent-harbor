@@ -115,6 +115,7 @@ declare global {
 }
 
 const bridge = createAgentHarborWebviewBridge();
+const docsUrl = 'https://docs.agent-harbor.com/editor-support/vscode';
 const byteStringKeys = new Set([
   'command',
   'content',
@@ -1401,15 +1402,20 @@ function App() {
             {error() ? 'Disconnected' : diagnostics() ? 'Connected' : 'Connecting'}
           </p>
         </div>
-        <button
-          data-testid="sidebar-new-task"
-          type="button"
-          title="New Task"
-          disabled={mode() === 'task-entry'}
-          onClick={openTaskEntry}
-        >
-          New Task
-        </button>
+        <div class="ah-header-actions">
+          <a class="ah-docs-link" href={docsUrl} target="_blank" rel="noreferrer">
+            Docs
+          </a>
+          <button
+            data-testid="sidebar-new-task"
+            type="button"
+            title="New Task"
+            disabled={mode() === 'task-entry'}
+            onClick={openTaskEntry}
+          >
+            New Task
+          </button>
+        </div>
       </header>
 
       <Show

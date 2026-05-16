@@ -824,6 +824,7 @@ function M.render()
   if state.last_error then
     add_line(lines, "Error: " .. state.last_error)
   end
+  add_line(lines, "Help: [Docs]", { docs_action = true })
   add_line(lines, "")
   add_line(lines, accordion.header(state.accordion_collapsed, #state.tasks), { accordion_header = true })
   if state.accordion_collapsed then
@@ -1161,7 +1162,9 @@ function M.select_task_at_cursor()
   end
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local meta = state.line_map[row]
-  if meta and meta.share_action then
+  if meta and meta.docs_action then
+    vim.cmd("AgentHarborDocs")
+  elseif meta and meta.share_action then
     M.share_task(meta.task_id)
   elseif meta and meta.task_id then
     M.select_task(meta.task_id)

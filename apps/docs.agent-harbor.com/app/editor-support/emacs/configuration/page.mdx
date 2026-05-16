@@ -1,0 +1,28 @@
+# Emacs Configuration
+
+Customize the `agent-harbor` groups with `M-x customize-group RET agent-harbor`.
+
+| Variable                                | Default       | Use                                                              |
+| --------------------------------------- | ------------- | ---------------------------------------------------------------- |
+| `agent-harbor-daemon-url`               | `nil`         | Override daemon discovery with a loopback URL.                   |
+| `agent-harbor-daemon-pid-file`          | `nil`         | Override PID-file discovery.                                     |
+| `agent-harbor-daemon-poll-interval`     | `1.0`         | Daemon polling interval in seconds.                              |
+| `agent-harbor-daemon-probe-timeout`     | `1.0`         | Probe timeout in seconds.                                        |
+| `agent-harbor-daemon-auto-start`        | `nil`         | Start the daemon from Emacs.                                     |
+| `agent-harbor-daemon-executable`        | `ah`          | Executable used for auto-start.                                  |
+| `agent-harbor-sidebar-width`            | `82`          | Side-window width.                                               |
+| `agent-harbor-sidebar-refresh-interval` | `0.5`         | Task and session refresh interval.                               |
+| `agent-harbor-cross-task-files`         | `preview`     | Preview, switch, or open a new frame for files from other tasks. |
+| `agent-harbor-share-task-default-ttl`   | `24h`         | Default TTL for share URLs.                                      |
+| `agent-harbor-documentation-url`        | docs site URL | Page opened by `agent-harbor-open-documentation`.                |
+
+Example:
+
+```elisp
+(setq agent-harbor-daemon-url "http://127.0.0.1:3001"
+      agent-harbor-daemon-auto-start t
+      agent-harbor-sidebar-width 90)
+```
+
+For Doom or Spacemacs, place the same `setq` forms in the normal private config
+file for that distribution.

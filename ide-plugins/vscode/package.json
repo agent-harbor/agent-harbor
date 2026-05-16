@@ -35,6 +35,7 @@
     "onStartupFinished",
     "onUri",
     "onCommand:agentHarbor.daemon.showDiagnostics",
+    "onCommand:agentHarbor.openDocumentation",
     "onCommand:agentHarbor.uri.open",
     "onCommand:agentHarbor.sidebar.focus",
     "onView:agentHarbor.sidebar"
@@ -71,6 +72,11 @@
       {
         "command": "agentHarbor.daemon.showDiagnostics",
         "title": "Agent Harbor: Show Daemon Diagnostics",
+        "category": "Agent Harbor"
+      },
+      {
+        "command": "agentHarbor.openDocumentation",
+        "title": "Agent Harbor: Open Documentation",
         "category": "Agent Harbor"
       },
       {
@@ -125,7 +131,13 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "Override the auto-discovered daemon URL, for example `http://127.0.0.1:3001`."
+          "markdownDescription": "Override the auto-discovered daemon URL, for example `http://127.0.0.1:3001`. See the [Agent Harbor VS Code configuration guide](https://docs.agent-harbor.com/editor-support/vscode/configuration)."
+        },
+        "agentHarbor.documentationUrl": {
+          "type": "string",
+          "default": "https://docs.agent-harbor.com/editor-support/vscode",
+          "scope": "machine-overridable",
+          "markdownDescription": "Documentation page opened by `Agent Harbor: Open Documentation`. See the [Agent Harbor VS Code docs](https://docs.agent-harbor.com/editor-support/vscode)."
         },
         "agentHarbor.autoStartDaemon": {
           "type": "boolean",

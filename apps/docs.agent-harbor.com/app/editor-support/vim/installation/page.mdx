@@ -1,0 +1,60 @@
+# Install the Vim / Neovim Plugin
+
+## Prerequisites
+
+- Neovim 0.10 or newer for the full Lua UI.
+- Vim 9 for the fallback UI.
+- Agent Harbor installed and available as `ah`.
+
+## CLI Install
+
+The installer detects lazy.nvim, packer.nvim, vim-plug, or falls back to native
+packages:
+
+```bash
+ah editor install vim
+```
+
+Use `--force` in automation after reviewing the planned change.
+
+## lazy.nvim
+
+```lua
+{
+  dir = "/path/to/agent-harbor/ide-plugins/nvim",
+  name = "agent-harbor",
+  config = function()
+    require("agent-harbor").setup()
+  end,
+}
+```
+
+## packer.nvim
+
+```lua
+use({
+  "/path/to/agent-harbor/ide-plugins/nvim",
+  config = function()
+    require("agent-harbor").setup()
+  end,
+})
+```
+
+## vim-plug
+
+```vim
+Plug '/path/to/agent-harbor/ide-plugins/nvim'
+lua require("agent-harbor").setup()
+```
+
+## Native Package
+
+Clone or copy the plugin to:
+
+```text
+~/.local/share/nvim/site/pack/agent-harbor/start/agent-harbor
+```
+
+## Next
+
+Continue with the [Vim / Neovim quickstart](../quickstart).

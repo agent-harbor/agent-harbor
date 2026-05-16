@@ -1,0 +1,42 @@
+# Vim / Neovim Quickstart
+
+## Start the Daemon
+
+```bash
+ah webui --background
+```
+
+## Neovim
+
+Open your project and run:
+
+```vim
+:AgentHarbor
+```
+
+Use:
+
+| Command                               | Use                       |
+| ------------------------------------- | ------------------------- |
+| `:AgentHarbor`                        | Open the panel.           |
+| `:AgentHarborNew`                     | Create a task.            |
+| `:AgentHarborShareTask`               | Copy a branch share URL.  |
+| `:AgentHarborDocs`                    | Open these docs.          |
+| `:AgentHarborGoto agent-harbor://...` | Open an Agent Harbor URL. |
+
+## Vim 9 Fallback
+
+Vim 9 exposes the same basic commands but the fallback surface is intentionally
+lighter than the Neovim Lua UI. Use Neovim when you need the full timeline,
+preview, and interactive panel behavior.
+
+## Tutorial
+
+<video
+  controls
+  src="/videos/editor-support/vim-quickstart.mp4"
+  style={{ width: '100%', maxWidth: 720 }}
+/>
+
+Transcript: open `:AgentHarbor`, confirm daemon status, create a task, share the
+task branch, and open the docs command.

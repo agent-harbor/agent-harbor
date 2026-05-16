@@ -1,0 +1,37 @@
+# VS Code Troubleshooting
+
+## Sidebar Stays Disconnected
+
+Check the daemon:
+
+```bash
+ah health
+ah webui --background
+```
+
+If your daemon runs on a non-default port, set `agentHarbor.daemonUrl`.
+
+## The Extension Cannot Find `ah`
+
+Set `agentHarbor.ahPath` to the absolute path printed by:
+
+```bash
+which ah
+```
+
+## Workspace Did Not Switch
+
+Use `window-per-task` first. `single-window-live-retarget` is more advanced and
+falls back when OS retarget primitives are unavailable.
+
+## Marketplace Install Is Unavailable
+
+The packaging and publish pipeline exists, but live Visual Studio Marketplace
+and Open VSX publication depends on external publisher account setup. Use the
+local VSIX installation path from [installation](../installation)
+until a release appears in the marketplace.
+
+## Local WDIO Tests Fail on Nix
+
+Some local Nix runners cannot start the generic downloaded Chromedriver binary.
+That is a test runner limitation; it does not indicate a failed extension build.

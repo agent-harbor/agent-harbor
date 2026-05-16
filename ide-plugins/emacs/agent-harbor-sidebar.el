@@ -25,6 +25,7 @@
 
 (declare-function agent-harbor--install-header-line "agent-harbor")
 (declare-function agent-harbor-header-line "agent-harbor")
+(declare-function agent-harbor-open-documentation "agent-harbor")
 (declare-function agent-harbor-open-in-new-instance "agent-harbor-mux")
 (defvar agent-harbor-buffer-name)
 
@@ -606,9 +607,16 @@
 (defun agent-harbor-sidebar--insert-action-row ()
   "Insert the sidebar action row."
   (let ((start (point)))
-    (insert "[New Task]\n")
+    (insert "[New Task]")
     (add-text-properties start (point)
                          '(agent-harbor-action new-task
+                           mouse-face highlight
+                           read-only t))
+    (insert " ")
+    (setq start (point))
+    (insert "[Docs]\n")
+    (add-text-properties start (point)
+                         '(agent-harbor-action docs
                            mouse-face highlight
                            read-only t))))
 
@@ -752,9 +760,15 @@
 (defun agent-harbor-sidebar--run-action-at-point ()
   "Run a sidebar action at point, returning non-nil when handled."
   (pcase (get-text-property (point) 'agent-harbor-action)
+    ('new-task
+     (agent-harbor-sidebar-new-task)
+     t)
     ('share-task
      (agent-harbor-share-task
       (get-text-property (point) 'agent-harbor-task-id))
+     t)
+    ('docs
+     (agent-harbor-open-documentation)
      t)
     (_ nil)))
 

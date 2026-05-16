@@ -2670,7 +2670,7 @@
 
 ** M48: Documentation site updates + tutorial videos
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M42 M43 M44 M45
    :END:
 
@@ -2684,18 +2684,85 @@
       in their preferred editor in under 10 minutes.
 
 *** Deliverables
-    - [ ] =docs/editor-support/{vscode,emacs,vim}/installation.md=,
-      =quickstart.md=, =configuration.md=, =troubleshooting.md=.
-    - [ ] Sharing tutorial covering the URL scheme and the AHR carrying modes.
-    - [ ] Three short tutorial videos (one per editor) hosted on the docs site.
-    - [ ] Link out from each editor's settings UI to the relevant docs page.
+    - [X] Docs-site editor support pages under
+      =apps/docs.agent-harbor.com/app/editor-support/{vscode,emacs,vim}/=
+      for installation, quickstart, configuration, and troubleshooting. The
+      source path follows the Nextra App Router layout rather than the older
+      =docs/editor-support/*.md= wording from the milestone sketch.
+    - [X] Sharing tutorial covering =agent-harbor://fs/branch/...= and
+      =agent-harbor://fs/snapshot/...= URL forms, the separate local
+      =agent-harbor://task/...= focus route, rendezvous host resolution,
+      scoped capability tokens, and AHR slim/full snapshot-carrying modes.
+    - [X] Three short playable MP4 tutorial videos hosted under
+      =apps/docs.agent-harbor.com/public/videos/editor-support/= and embedded
+      from the docs pages. These are scripted quickstart tutorial assets, not
+      live editor screencast recordings.
+    - [X] Link out from editor settings/help surfaces to the relevant docs page:
+      VS Code command/settings/sidebar, Emacs customize/help/sidebar, and
+      Neovim/Vim command/panel/help text.
+
+*** Changed files
+    - =Justfile=
+    - =scripts/verify-docs-search-indexing.mjs=
+    - =apps/docs.agent-harbor.com/package.json=
+    - =apps/docs.agent-harbor.com/app/_meta.ts=
+    - =apps/docs.agent-harbor.com/app/editor-support/**=
+    - =apps/docs.agent-harbor.com/public/videos/editor-support/{vscode,emacs,vim}-quickstart.mp4=
+    - =ide-plugins/vscode/package.json=
+    - =ide-plugins/vscode/src/extension.ts=
+    - =ide-plugins/vscode/src/webview/index.tsx=
+    - =ide-plugins/vscode/src/webview/styles.css=
+    - =ide-plugins/emacs/agent-harbor.el=
+    - =ide-plugins/emacs/agent-harbor-sidebar.el=
+    - =ide-plugins/nvim/lua/agent-harbor/config.lua=
+    - =ide-plugins/nvim/lua/agent-harbor/init.lua=
+    - =ide-plugins/nvim/lua/agent-harbor/panel.lua=
+    - =ide-plugins/nvim/plugin/agent_harbor.vim=
+    - =ide-plugins/nvim/autoload/agent_harbor.vim=
 
 *** Verification
     - test_name: verify_docs_site_lychee
       file: lychee.toml
       description: All links in the new editor-support docs resolve (existing lychee CI step)
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just verify_docs_site_lychee= passed with 18 links checked, 18 OK, 0 errors.
     - test_name: verify_docs_search_indexing
       file: docs-site CI
       description: Docs site search returns the editor-support pages for queries like "install vscode extension", "agent-harbor emacs"
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just verify_docs_search_indexing= passed. The Pagefind verifier searches the generated docs bundle and requires hits for =install vscode extension=, =agent-harbor emacs=, and =agent harbor vim neovim install=.
+    - test_name: docs_site_build
+      file: apps/docs.agent-harbor.com
+      description: Next/Nextra static export builds and Pagefind index is generated with editor-support routes
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace @agent-harbor/docs.agent-harbor.com run build= passed; generated routes include =/editor-support=, every editor installation/quickstart/configuration/troubleshooting page, =/editor-support/sharing=, and =/editor-support/videos=. Pagefind indexed 61 pages.
+    - test_name: tutorial_video_assets_playable
+      file: apps/docs.agent-harbor.com/public/videos/editor-support
+      description: Three hosted tutorial videos are playable H.264 MP4 assets
+      status: passed 2026-05-16
+      evidence: =ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,duration,nb_frames ...= reported =h264,1280,720,8.000000,192= for =vscode-quickstart.mp4=, =emacs-quickstart.mp4=, and =vim-quickstart.mp4=. Midpoint frame inspection showed editor-specific quickstart slide content rather than blank/corrupt placeholders.
+    - test_name: vscode_typecheck
+      file: ide-plugins/vscode
+      description: VS Code docs command/settings/sidebar link changes typecheck with the extension and WDIO test project
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension typecheck= passed.
+    - test_name: emacs_byte_compile_docs_links
+      file: ide-plugins/emacs/agent-harbor.el, ide-plugins/emacs/agent-harbor-sidebar.el
+      description: Emacs documentation command/customize/sidebar link changes byte-compile
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home emacs --quick --batch -L ide-plugins/emacs ... -f batch-byte-compile ide-plugins/emacs/agent-harbor.el ide-plugins/emacs/agent-harbor-sidebar.el= passed; generated =.elc= files were removed.
+    - test_name: vim_neovim_docs_command_smoke
+      file: ide-plugins/nvim
+      description: Neovim plugin and Vim fallback load and expose callable docs commands
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home nvim --headless -u NONE -c 'set rtp+=ide-plugins/nvim' ... vim.cmd("AgentHarborDocs") ...= passed with =vim.ui.open= stubbed to assert the docs URL. =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home vim -Nu NONE -n -es -c 'set rtp+=ide-plugins/nvim' -c 'runtime plugin/agent_harbor.vim' -c 'let g:agent_harbor_docs_url = agent_harbor#open_docs()' ...= passed after correcting the Vimscript fallback from Neovim-style =system(List)= to Vim-compatible string commands.
+    - test_name: git_diff_check
+      file: workspace
+      description: Whitespace/conflict sanity
+      status: passed 2026-05-16
+      evidence: =git diff --check= passed after the M48 changes.
+    - test_name: prek_all_files
+      file: .pre-commit-config.yaml
+      description: Full pre-commit hook sweep with repo-local temp/cache environment
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, SPDX/addlicense, milestone lint, taplo, and webui type-check. Pre-existing generated =request.json= files remained dirty and were not staged.

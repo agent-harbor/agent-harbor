@@ -22,6 +22,9 @@ export default {
   tui: {
     title: 'TUI',
   },
+  'editor-support': {
+    title: 'Editor Support',
+  },
   agentfs: {
     title: 'AgentFS',
   },

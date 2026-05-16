@@ -1,0 +1,33 @@
+# Editor Support
+
+Agent Harbor ships editor integrations for VS Code, Emacs, and Vim/Neovim. Each
+extension connects to the local `ah webui` daemon, shows active tasks, opens the
+task workspace, submits replies, and creates branch share URLs.
+
+## Pick Your Editor
+
+| Editor       | Install                                  | First run                               | Configure                                     | Fix issues                                        |
+| ------------ | ---------------------------------------- | --------------------------------------- | --------------------------------------------- | ------------------------------------------------- |
+| VS Code      | [Install VS Code](vscode/installation)   | [VS Code quickstart](vscode/quickstart) | [VS Code configuration](vscode/configuration) | [VS Code troubleshooting](vscode/troubleshooting) |
+| Emacs        | [Install Emacs](emacs/installation)      | [Emacs quickstart](emacs/quickstart)    | [Emacs configuration](emacs/configuration)    | [Emacs troubleshooting](emacs/troubleshooting)    |
+| Vim / Neovim | [Install Vim / Neovim](vim/installation) | [Vim quickstart](vim/quickstart)        | [Vim configuration](vim/configuration)        | [Vim troubleshooting](vim/troubleshooting)        |
+
+## Common Flow
+
+1. Install Agent Harbor and make sure `ah` is on `PATH`.
+2. Start or let the editor start the local daemon: `ah webui --background`.
+3. Install the editor plugin.
+4. Open the Agent Harbor sidebar in your editor.
+5. Create or select a task, then open the task branch when you need the files.
+
+## Sharing
+
+Use [the sharing guide](sharing) when you need to send a task
+branch or snapshot to another machine. Editor sidebars expose a `Share Task`
+action that creates a scoped `agent-harbor://fs/...` URL and copies it to the
+clipboard.
+
+## Tutorial Videos
+
+The [tutorial videos](videos) are hosted by this docs site and
+cover the shortest path for each editor.

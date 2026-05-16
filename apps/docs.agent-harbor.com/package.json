@@ -2,13 +2,16 @@
   "name": "@agent-harbor/docs.agent-harbor.com",
   "version": "0.2.0",
   "license": "ISC",
+  "type": "module",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "dev": "next --turbopack",
     "build": "next build && yarn build:pagefind",
-    "build:pagefind": "pagefind --site .next/server/app --output-path public/_pagefind && cp -r public/_pagefind/ out/"
+    "build:pagefind": "pagefind --site .next/server/app --output-path public/_pagefind && cp -r public/_pagefind/ out/",
+    "verify:links": "lychee --config ../../lychee.toml --accept \"200..=299,403\" --no-progress --require-https --max-concurrency 8 \"app/editor-support/**/*.mdx\"",
+    "verify:search": "node ../../scripts/verify-docs-search-indexing.mjs"
   },
   "dependencies": {
     "@tailwindcss/postcss": "^4.1.17",
