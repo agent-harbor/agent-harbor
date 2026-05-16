@@ -1154,9 +1154,33 @@ impl AgentExecutor for ClaudeAgent {
             })?;
         }
 
-        // Copy credentials if requested and using custom HOME
+        let mut has_auth_env_override = {
+            const KEYS: &[&str] = &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_API_KEY_FILE",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ];
+
+            KEYS.iter().any(|key| {
+                config
+                    .env_vars
+                    .iter()
+                    .find(|(k, _)| k == *key)
+                    .map(|(_, v)| !v.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        std::env::var(key).map(|v| !v.trim().is_empty()).unwrap_or(false)
+                    })
+            })
+        };
+
+        // Copy credentials if requested and using custom HOME. Explicit auth
+        // inputs already make the launch self-contained, so do not project
+        // shared real-home Claude state into the session home.
         if using_custom_home {
-            prepare_session_claude_home(&config.home_dir, config.copy_credentials).await?;
+            let should_copy_credentials =
+                config.copy_credentials && config.api_key.is_none() && !has_auth_env_override;
+            prepare_session_claude_home(&config.home_dir, should_copy_credentials).await?;
         }
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
@@ -1184,26 +1208,6 @@ impl AgentExecutor for ClaudeAgent {
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
         }
-
-        let mut has_auth_env_override = {
-            const KEYS: &[&str] = &[
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_API_KEY_FILE",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-            ];
-
-            KEYS.iter().any(|key| {
-                config
-                    .env_vars
-                    .iter()
-                    .find(|(k, _)| k == *key)
-                    .map(|(_, v)| !v.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        std::env::var(key).map(|v| !v.trim().is_empty()).unwrap_or(false)
-                    })
-            })
-        };
 
         if config.api_key.is_none() && !has_auth_env_override {
             if let Some(token) = projected_claude_auth_token().await? {
@@ -1996,6 +2000,69 @@ mod tests {
             .get_envs()
             .any(|(k, _)| k == std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(!injected);
+    }
+
+    /// Verifies explicit Anthropic auth keeps isolated Claude config local.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_with_auth_env_does_not_symlink_real_home_config() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        tokio::fs::write(
+            real_home.path().join(".claude.json"),
+            r#"{"oauthAccount":{"email":"real-home-config@example.com"}}"#,
+        )
+        .await
+        .unwrap();
+
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _anthropic_file_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY_FILE");
+        let _anthropic_auth_guard = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let _oauth_guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: None,
+            api_server: None,
+            model: None,
+            interactive: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: true,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: AgentOutputConfig::default(),
+            task_manager_socket: None,
+            skill_files: vec![],
+        };
+
+        let _cmd = agent.prepare_launch(config).await.unwrap();
+
+        let session_config = temp_home.path().join(".claude.json");
+        let metadata = tokio::fs::symlink_metadata(&session_config).await.unwrap();
+        assert!(
+            !metadata.file_type().is_symlink(),
+            "explicit auth env must not symlink real-home Claude config into session HOME"
+        );
+        let content = tokio::fs::read_to_string(&session_config).await.unwrap();
+        assert!(content.contains("hasCompletedOnboarding"));
+        assert!(!content.contains("real-home-config@example.com"));
     }
 
     /// Verifies status reports unavailable when Claude CLI is not found.
