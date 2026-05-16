@@ -7032,6 +7032,7 @@ dependencies = [
  "ah-scenario-format",
  "anyhow",
  "async-trait",
+ "axum 0.7.9",
  "chrono",
  "ide-e2e-harness-macros",
  "libc",

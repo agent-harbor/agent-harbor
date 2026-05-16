@@ -40,6 +40,13 @@ pub struct ScenarioHarness {
 
 impl ScenarioHarness {
     pub async fn start(scenario_path: impl AsRef<Path>) -> Result<Self> {
+        Self::start_with_daemon_config(scenario_path, None).await
+    }
+
+    pub async fn start_with_daemon_config(
+        scenario_path: impl AsRef<Path>,
+        daemon_config_toml: Option<&str>,
+    ) -> Result<Self> {
         let scenario_path = scenario_path.as_ref().to_path_buf();
         let scenario = Scenario::from_file(&scenario_path)
             .with_context(|| format!("loading scenario YAML {}", scenario_path.display()))?;
@@ -61,7 +68,13 @@ impl ScenarioHarness {
             .with_context(|| format!("copying scenario YAML {}", scenario_path.display()))?;
 
         let llm_mock = LlmMockServer::start(&scenario_path, &evidence_dir).await?;
-        let daemon = AhWebuiDaemon::start(&runtime_dir, &evidence_dir).await?;
+        let daemon = match daemon_config_toml {
+            Some(config) => {
+                AhWebuiDaemon::start_with_user_config(&runtime_dir, &evidence_dir, Some(config))
+                    .await?
+            }
+            None => AhWebuiDaemon::start(&runtime_dir, &evidence_dir).await?,
+        };
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))

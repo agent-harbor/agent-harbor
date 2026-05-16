@@ -6,6 +6,8 @@
 use anyhow::Result;
 use clap::Subcommand;
 use config_core::{load_all, paths};
+use std::path::PathBuf;
+use url::Url;
 
 #[derive(Subcommand)]
 pub enum ConfigCommands {
@@ -126,23 +128,125 @@ async fn set_config_value(
         );
     }
 
+    let parsed_value = parse_config_value(key, value)?;
+
     // Validate that the key exists in schema by trying to set it in a temp config
-    let temp_json = serde_json::json!({});
-    let mut test_config = temp_json.clone();
+    let mut test_config = serde_json::json!({});
     config_core::merge::insert_dotted(
         &mut test_config,
         key,
-        serde_json::Value::String(value.to_string()),
+        serde_json::Value::String(parsed_value.clone()),
     );
 
     if let Err(e) = config_core::loader::validate_against_schema(&test_config) {
         anyhow::bail!("Invalid configuration: {}", e);
     }
 
-    // TODO: Actually write to the appropriate config file based on scope
-    println!("Setting {}={} in {} scope", key, value, scope);
-    println!("Note: Configuration writing not yet implemented");
+    let target = config_write_path(scope, &paths)?;
+    write_config_value(&target, key, &parsed_value)?;
 
+    println!(
+        "Set {}={} in {} scope ({})",
+        key,
+        parsed_value,
+        scope,
+        target.display()
+    );
+
+    Ok(())
+}
+
+fn parse_config_value(key: &str, value: &str) -> Result<String> {
+    if key == "rendezvous.url" {
+        let url = Url::parse(value)
+            .map_err(|err| anyhow::anyhow!("rendezvous.url must be a valid URL: {err}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            anyhow::bail!("rendezvous.url must use http or https");
+        }
+        if url.host_str().is_none() {
+            anyhow::bail!("rendezvous.url must include a host");
+        }
+    }
+    Ok(value.to_string())
+}
+
+fn config_write_path(scope: &str, paths: &config_core::paths::Paths) -> Result<PathBuf> {
+    match scope {
+        "user" => Ok(paths.user.clone()),
+        "repo" => paths
+            .repo
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("repo scope is unavailable outside a repository")),
+        "repo-user" => paths
+            .repo_user
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("repo-user scope is unavailable outside a repository")),
+        "cli-config" => paths
+            .cli_config
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("cli-config scope requires --config <path>")),
+        other => anyhow::bail!(
+            "unsupported config scope '{}'; expected user, repo, repo-user, or cli-config",
+            other
+        ),
+    }
+}
+
+fn write_config_value(path: &std::path::Path, key: &str, value: &str) -> Result<()> {
+    let mut document = if path.exists() {
+        let content = std::fs::read_to_string(path)
+            .map_err(|err| anyhow::anyhow!("failed to read config '{}': {err}", path.display()))?;
+        if content.trim().is_empty() {
+            toml::Value::Table(Default::default())
+        } else {
+            content.parse::<toml::Value>().map_err(|err| {
+                anyhow::anyhow!("failed to parse config '{}': {err}", path.display())
+            })?
+        }
+    } else {
+        toml::Value::Table(Default::default())
+    };
+
+    insert_toml_dotted(&mut document, key, toml::Value::String(value.to_string()))?;
+    let rendered = toml::to_string_pretty(&document)
+        .map_err(|err| anyhow::anyhow!("failed to serialize config '{}': {err}", path.display()))?;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            anyhow::anyhow!(
+                "failed to create config directory '{}': {err}",
+                parent.display()
+            )
+        })?;
+    }
+    std::fs::write(path, rendered)
+        .map_err(|err| anyhow::anyhow!("failed to write config '{}': {err}", path.display()))?;
+    Ok(())
+}
+
+fn insert_toml_dotted(root: &mut toml::Value, dotted: &str, value: toml::Value) -> Result<()> {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        anyhow::bail!("configuration key '{}' is invalid", dotted);
+    }
+
+    let mut current = root;
+    for part in &parts[..parts.len() - 1] {
+        if !current.is_table() {
+            *current = toml::Value::Table(Default::default());
+        }
+        let table = current
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("configuration key '{}' is invalid", dotted))?;
+        current = table
+            .entry((*part).to_string())
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+    }
+
+    let table = current
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("configuration key '{}' is invalid", dotted))?;
+    table.insert(parts[parts.len() - 1].to_string(), value);
     Ok(())
 }
 
@@ -223,5 +327,112 @@ fn format_scope(scope: config_core::Scope) -> &'static str {
         config_core::Scope::CliConfig => "cli-config",
 
         config_core::Scope::Flags => "command-line",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn config_set_rendezvous_url_writes_user_config() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let xdg_config_home = temp.path().join("xdg-config");
+        std::fs::create_dir_all(&home)?;
+        let _ah_home = EnvGuard::remove("AH_HOME");
+        let _home = EnvGuard::set("HOME", &home);
+        let _xdg_config_home = EnvGuard::set("XDG_CONFIG_HOME", &xdg_config_home);
+
+        let expected_config_path = config_core::paths::discover_paths(None).user;
+        assert!(
+            expected_config_path.starts_with(&xdg_config_home)
+                || expected_config_path.starts_with(&home),
+            "user config path should come from temp HOME/config env, got {}",
+            expected_config_path.display()
+        );
+
+        set_config_value(
+            "rendezvous.url",
+            "https://rendezvous.example.com",
+            "user",
+            None,
+        )
+        .await?;
+
+        let content = std::fs::read_to_string(&expected_config_path)?;
+        assert!(
+            content.contains("[rendezvous]"),
+            "config should contain a rendezvous table: {content}"
+        );
+        assert!(
+            content.contains("url = \"https://rendezvous.example.com\""),
+            "config should contain the rendezvous URL: {content}"
+        );
+
+        let paths = config_core::paths::discover_paths(None);
+        let resolved = config_core::load_all(&paths, None)?;
+        assert_eq!(
+            resolved.json.pointer("/rendezvous/url").and_then(serde_json::Value::as_str),
+            Some("https://rendezvous.example.com")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn config_set_rejects_invalid_rendezvous_url() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let xdg_config_home = temp.path().join("xdg-config");
+        std::fs::create_dir_all(&home)?;
+        let _ah_home = EnvGuard::remove("AH_HOME");
+        let _home = EnvGuard::set("HOME", &home);
+        let _xdg_config_home = EnvGuard::set("XDG_CONFIG_HOME", &xdg_config_home);
+
+        let err = set_config_value("rendezvous.url", "not-a-url", "user", None)
+            .await
+            .expect_err("invalid rendezvous URL should fail");
+        assert!(
+            err.to_string().contains("rendezvous.url must be a valid URL"),
+            "unexpected error: {err}"
+        );
+        Ok(())
     }
 }

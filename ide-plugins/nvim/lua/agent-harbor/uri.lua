@@ -82,11 +82,14 @@ end
 
 function validate_import_host(host)
   if type(host) ~= "string" or host == "" then
-    error("unsupported Agent Harbor import host: M31 requires an explicit loopback HTTP URL")
+    error("unsupported Agent Harbor import host: expected a rendezvous host id or explicit HTTP URL")
   end
   local scheme, authority = host:match("^([%a][%w+.-]*)://([^/?#]+)")
+  if not scheme then
+    return
+  end
   if scheme ~= "http" and scheme ~= "https" then
-    error("unsupported Agent Harbor import host " .. vim.inspect(host) .. ": M31 requires an HTTP loopback URL")
+    error("unsupported Agent Harbor import host " .. vim.inspect(host) .. ": explicit URLs must use HTTP or HTTPS")
   end
   local raw_authority = tostring(authority or "")
   local hostname = raw_authority:match("^%[([^%]]+)%]") or raw_authority:match("^([^:]+)") or ""
@@ -96,7 +99,7 @@ function validate_import_host(host)
     error(
       "unsupported Agent Harbor import host "
         .. vim.inspect(host)
-        .. ": rendezvous host ids are not supported until M39; use an explicit loopback HTTP URL"
+        .. ": direct HTTP imports must use a loopback URL; use a rendezvous host id for cross-machine imports"
     )
   end
 end

@@ -130,6 +130,23 @@ agent-harbor://fs/task/<task-id>[/<path>][?host=<host>&token=<t>]
   - `host=https://example.com:8443`: explicit endpoint URL. Bypasses rendezvous.
 - `token` (query, optional) — a one-time or short-lived bearer token that grants the recipient access without an existing account relationship. Treated as a capability URL.
 
+### Rendezvous directory lookup
+
+The Phase 3 daemon implementation resolves host IDs with:
+
+```
+GET {rendezvous.url}/hosts/{host-id}
+```
+
+The response is JSON. A direct response returns an `endpoint` (aliases `baseUrl` /
+`base_url`) and may include `bearerToken` (aliases `bearer_token`, `authToken`,
+`auth_token`, or `token`). A NAT/proxy response may instead return `proxy` with
+`endpoint`, `mode`, optional `sourceHostId`, and optional bearer token. The
+receiving daemon uses the selected endpoint as the AgentFS source base URL,
+attaches the returned bearer token to manifest/blob requests, and, for proxy
+responses, sends `X-Agent-Harbor-Source-Host` and `X-Agent-Harbor-Proxy-Mode`
+headers so a relay can route to the source host.
+
 ### Examples
 
 ```

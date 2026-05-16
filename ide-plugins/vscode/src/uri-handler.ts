@@ -70,7 +70,7 @@ function parseAgentHarborUri(value: string): AhUriRoute {
   const host = optionalQueryValue(url.searchParams, 'host');
   const token = optionalQueryValue(url.searchParams, 'token');
   if (host !== undefined) {
-    validateLoopbackImportHost(host);
+    validateImportHost(host);
   }
 
   const parts = [url.hostname, ...url.pathname.split('/').filter(Boolean)].map(decodeURIComponent);
@@ -122,21 +122,22 @@ function optionalQueryValue(query: URLSearchParams, key: string): string | undef
   return value !== null && value.trim().length > 0 ? value : undefined;
 }
 
-function validateLoopbackImportHost(host: string): void {
+function validateImportHost(host: string): void {
   let parsed: URL;
   try {
     parsed = new URL(host);
-  } catch (error) {
-    throw new Error(
-      `unsupported Agent Harbor import host ${JSON.stringify(host)}: M31 requires an explicit loopback HTTP URL`,
-      { cause: error },
-    );
+  } catch {
+    return;
   }
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new Error(
-      `unsupported Agent Harbor import host ${JSON.stringify(host)}: M31 requires an HTTP loopback URL`,
+      `unsupported Agent Harbor import host ${JSON.stringify(host)}: explicit URLs must use HTTP or HTTPS`,
     );
   }
+  validateLoopbackImportHost(host, parsed);
+}
+
+function validateLoopbackImportHost(host: string, parsed = new URL(host)): void {
   const hostname = parsed.hostname.toLowerCase();
   const loopback =
     hostname === 'localhost' ||
@@ -146,7 +147,7 @@ function validateLoopbackImportHost(host: string): void {
     hostname.startsWith('127.');
   if (!loopback) {
     throw new Error(
-      `unsupported Agent Harbor import host ${JSON.stringify(host)}: rendezvous host ids are not supported until M39; use an explicit loopback HTTP URL`,
+      `unsupported Agent Harbor import host ${JSON.stringify(host)}: direct HTTP imports must use a loopback URL; use a rendezvous host id for cross-machine imports`,
     );
   }
 }
@@ -447,7 +448,7 @@ function importSourceUrl(
   localBaseUrl: string,
 ): string {
   const host = route.host ?? localBaseUrl;
-  validateLoopbackImportHost(host);
+  validateImportHost(host);
   const id = route.kind === 'fs-branch' ? route.branchId : route.snapshotId;
   const sourceKind = route.kind === 'fs-branch' ? 'branch' : 'snapshot';
   const params = new URLSearchParams({ host });

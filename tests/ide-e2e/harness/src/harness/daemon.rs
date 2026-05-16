@@ -42,6 +42,14 @@ pub(crate) struct AhWebuiDaemon {
 
 impl AhWebuiDaemon {
     pub(crate) async fn start(runtime_dir: &Path, evidence_dir: &Path) -> Result<Self> {
+        Self::start_with_user_config(runtime_dir, evidence_dir, None).await
+    }
+
+    pub(crate) async fn start_with_user_config(
+        runtime_dir: &Path,
+        evidence_dir: &Path,
+        user_config_toml: Option<&str>,
+    ) -> Result<Self> {
         let binary = resolve_or_build_workspace_binary("ah")?;
         std::fs::create_dir_all(runtime_dir)
             .with_context(|| format!("creating runtime dir {}", runtime_dir.display()))?;
@@ -72,6 +80,10 @@ impl AhWebuiDaemon {
         ] {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creating isolated daemon dir {}", dir.display()))?;
+        }
+        if let Some(user_config_toml) = user_config_toml {
+            std::fs::write(ah_home.join("config.toml"), user_config_toml)
+                .with_context(|| format!("writing daemon config under {}", ah_home.display()))?;
         }
 
         let stdout_log = evidence_dir.join("ah-webui.stdout.log");

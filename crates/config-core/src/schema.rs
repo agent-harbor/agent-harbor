@@ -35,6 +35,9 @@ pub struct SchemaRoot {
     /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` for details.
     pub sandbox: Option<ah_config_types::sandbox::SandboxConfig>,
 
+    /// AH backend used for cross-machine AgentFS rendezvous lookups.
+    pub rendezvous: Option<ah_config_types::rendezvous::RendezvousConfig>,
+
     /// Collections stay at known top-level keys
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,

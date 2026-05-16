@@ -314,6 +314,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             bind_addr: bound,
             enable_cors: true,
             enable_webui: true,
+            rendezvous_url: load_daemon_rendezvous_url(),
             ..ah_rest_server::ServerConfig::default()
         };
 
@@ -632,6 +633,21 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     drop(webui_cleanup);
     drop(cleanup);
     result
+}
+
+fn load_daemon_rendezvous_url() -> Option<String> {
+    let paths = config_core::paths::discover_paths(None);
+    match config_core::load_all(&paths, None) {
+        Ok(resolved) => resolved
+            .json
+            .pointer("/rendezvous/url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        Err(err) => {
+            warn!(error = %err, "failed to load daemon rendezvous configuration");
+            None
+        }
+    }
 }
 
 #[cfg(unix)]

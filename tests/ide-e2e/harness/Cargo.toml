@@ -33,4 +33,5 @@ ah-domain-types = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
+axum = { version = "0.7" }
 serial_test = { workspace = true }

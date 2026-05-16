@@ -1,6 +1,7 @@
-#![allow(clippy::disallowed_methods)] // Build scripts must emit Cargo directives via println!
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
+
+#![allow(clippy::disallowed_methods)] // Build scripts must emit Cargo directives via println!
 
 use std::{env, fs, path::Path};
 
@@ -100,6 +101,12 @@ mod schema {
         pub kind: Option<String>,
     }
 
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub struct Rendezvous {
+        pub url: Option<String>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
@@ -114,6 +121,7 @@ mod schema {
         pub fleet: Vec<Fleet>,
         #[serde(default)]
         pub sandbox: Vec<Sandbox>,
+        pub rendezvous: Option<Rendezvous>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }

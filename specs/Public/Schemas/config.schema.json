@@ -93,6 +93,13 @@
         "apiUrl": { "$ref": "#/$defs/Uri" }
       }
     },
+    "rendezvous": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": { "$ref": "#/$defs/Uri" }
+      }
+    },
     "browserAutomation": {
       "type": "object",
       "additionalProperties": false,

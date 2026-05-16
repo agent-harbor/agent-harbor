@@ -8,6 +8,7 @@
 //! application startup and distributed to subsystems as typed objects.
 
 use ah_config_types::ask::AskConfig;
+use ah_config_types::rendezvous::RendezvousConfig;
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_config_types::research::ResearchConfig;
 use ah_config_types::sandbox::SandboxConfig;
@@ -71,6 +72,9 @@ pub struct Config {
     /// Ask command configuration.
     /// See `ah ask --help` for usage details.
     pub ask: Option<AskConfig>,
+
+    /// Rendezvous directory configuration for cross-machine AgentFS imports.
+    pub rendezvous: Option<RendezvousConfig>,
 
     /// Starting-point configuration for session workspace persistence.
     ///
@@ -262,6 +266,11 @@ impl Config {
         self.ask.as_ref()
     }
 
+    /// Get rendezvous directory configuration.
+    pub fn rendezvous(&self) -> Option<&RendezvousConfig> {
+        self.rendezvous.as_ref()
+    }
+
     /// Get starting-point configuration
     pub fn starting_point(&self) -> Option<&StartingPointConfig> {
         self.starting_point.as_ref()
@@ -404,6 +413,7 @@ mod tests {
                 thinking_level: None,
             }),
             ask: None,
+            rendezvous: None,
             starting_point: None,
             ah_lib_config: None,
         };
@@ -440,6 +450,7 @@ mod tests {
         );
         assert_eq!(research.timeout, Some(600));
         assert_eq!(research.stream, Some(true));
+        assert!(config.rendezvous().is_none());
     }
 
     /// Tests TOML config loading with system/user/repo precedence order.

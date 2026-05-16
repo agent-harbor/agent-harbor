@@ -149,6 +149,9 @@ pub struct ServerConfig {
     /// containing `recording.ahr` (PTY output) and `events.ahr` (session events).
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
+
+    /// AH rendezvous directory URL used to resolve cross-machine AgentFS host IDs.
+    pub rendezvous_url: Option<String>,
 }
 
 /// Execution environment configuration
@@ -240,6 +243,7 @@ impl Default for ServerConfig {
             platform: PlatformConfig::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
+            rendezvous_url: None,
         }
     }
 }
@@ -450,6 +454,9 @@ pub struct TomlConfig {
 
     #[serde(default)]
     pub platform: TomlPlatformConfig,
+
+    #[serde(default)]
+    pub rendezvous: TomlRendezvousConfig,
 }
 
 /// Server section of TOML config
@@ -534,6 +541,13 @@ pub struct TomlPlatformConfig {
 
     /// Billing service URL
     pub billing_service_url: Option<String>,
+}
+
+/// Rendezvous section of TOML config
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TomlRendezvousConfig {
+    /// Base URL for AgentFS host-id directory lookups.
+    pub url: Option<String>,
 }
 
 impl ServerConfig {
@@ -671,6 +685,10 @@ impl ServerConfig {
 
         if let Some(url) = &toml.platform.billing_service_url {
             config.platform.billing_service_url = Some(url.clone());
+        }
+
+        if let Some(url) = &toml.rendezvous.url {
+            config.rendezvous_url = Some(url.clone());
         }
 
         config

@@ -23,11 +23,11 @@ use ah_rest_server::{
     Server, ServerConfig, dependencies::DefaultServerDependencies, state::AppState,
 };
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     extract::{OriginalUri, State},
-    http::{HeaderMap, Method, Response, StatusCode},
-    routing::any,
+    http::{HeaderMap, HeaderName, Method, Response, StatusCode},
+    routing::{any, get},
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 use uuid::Uuid;
@@ -161,19 +161,41 @@ async fn start_counting_proxy(target_base_url: String) -> anyhow::Result<Running
         target_base_url,
         ..ProxyState::default()
     });
-    let app = Router::new().fallback(any(proxy_request)).with_state(state.clone());
+    let app = Router::new()
+        .route(
+            "/healthz",
+            get(|| async { Json(serde_json::json!({"ok": true})) }),
+        )
+        .fallback(any(proxy_request))
+        .with_state(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr: SocketAddr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("proxy should run");
     });
     let base_url = format!("http://{addr}");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_proxy_health(&base_url).await?;
     Ok(RunningProxy {
         base_url,
         state,
         handle,
     })
+}
+
+async fn wait_for_proxy_health(base_url: &str) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build()?;
+    let healthz = format!("{base_url}/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+    loop {
+        match client.get(&healthz).send().await {
+            Ok(response) if response.status().is_success() => return Ok(()),
+            _ if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            _ => anyhow::bail!("proxy did not become healthy at {healthz}"),
+        }
+    }
 }
 
 async fn proxy_request(
@@ -184,10 +206,14 @@ async fn proxy_request(
     body: axum::body::Bytes,
 ) -> Response<Body> {
     let target = format!("{}{}", state.target_base_url, uri);
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("proxy HTTP client");
     let mut request = client.request(method, target);
     for (name, value) in headers.iter() {
-        if name.as_str().eq_ignore_ascii_case("host") {
+        if is_hop_by_hop_header(name) {
             continue;
         }
         request = request.header(name, value);
@@ -219,9 +245,27 @@ async fn proxy_request(
 
     let mut builder = Response::builder().status(status);
     for (name, value) in headers.iter() {
+        if is_hop_by_hop_header(name) {
+            continue;
+        }
         builder = builder.header(name, value);
     }
     builder.body(Body::from(bytes)).expect("proxy response")
+}
+
+fn is_hop_by_hop_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str().to_ascii_lowercase().as_str(),
+        "connection"
+            | "host"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
 }
 
 fn create_workspace(root: &Path) -> anyhow::Result<PathBuf> {

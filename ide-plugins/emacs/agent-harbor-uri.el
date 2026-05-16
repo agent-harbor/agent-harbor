@@ -5,8 +5,9 @@
 
 ;;; Commentary:
 
-;; Local handling for M24 task routes and M31 `agent-harbor://fs/...` imports.
-;; M31 accepts explicit loopback HTTP hosts; rendezvous host ids remain M39.
+;; Local handling for task routes and `agent-harbor://fs/...` imports.
+;; Explicit HTTP hosts stay loopback-only; rendezvous host ids are forwarded
+;; to the daemon for M39 resolution.
 
 ;;; Code:
 
@@ -57,11 +58,16 @@
              (string-prefix-p "127." host-name)))))
 
 (defun agent-harbor-uri--validate-import-host (host)
-  "Validate HOST as an M31 local-loopback import host."
-  (unless (agent-harbor-uri--loopback-host-p host)
-    (user-error
-     "unsupported Agent Harbor import host %S: rendezvous host ids are not supported until M39; use an explicit loopback HTTP URL"
-     host)))
+  "Validate HOST as either a rendezvous id or explicit loopback URL."
+  (let* ((parsed (url-generic-parse-url host))
+         (scheme (url-type parsed)))
+    (when scheme
+      (unless (member scheme '("http" "https"))
+        (user-error "unsupported Agent Harbor import host %S: explicit URLs must use HTTP or HTTPS" host))
+      (unless (agent-harbor-uri--loopback-host-p host)
+        (user-error
+         "unsupported Agent Harbor import host %S: direct HTTP imports must use a loopback URL; use a rendezvous host id for cross-machine imports"
+         host)))))
 
 (defun agent-harbor-uri-parse (uri)
   "Parse and validate URI into a route alist."

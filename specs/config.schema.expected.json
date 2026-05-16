@@ -93,6 +93,20 @@
         "null"
       ]
     },
+    "rendezvous": {
+      "properties": {
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "repo": {
       "description": "Minimal repo section for schema generation",
       "properties": {

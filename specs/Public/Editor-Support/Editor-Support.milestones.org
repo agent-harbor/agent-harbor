@@ -1945,7 +1945,7 @@
 
 ** M39: Cross-machine rendezvous via configurable AH backend
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M30 M31
    :END:
 
@@ -1961,17 +1961,49 @@
       receiving daemon resolves the host, authenticates, fetches blobs.
 
 *** Deliverables
-    - [ ] Configuration: =ah config set rendezvous.url <url>= writes to
+    - [x] Configuration: =ah config set rendezvous.url <url>= writes to
       =~/.config/agent-harbor/config.toml=.
-    - [ ] Daemon: directory-server lookup for host IDs; auth token
+    - [x] Daemon: directory-server lookup for host IDs; auth token
       attachment per the existing AH auth model.
-    - [ ] Optional proxy mode for NAT-bound source hosts.
+    - [x] Optional proxy mode for NAT-bound source hosts.
 
 *** Verification
     - test_name: e2e_rendezvous_resolves_host
-      file: tests/ide-e2e/rendezvous.rs
+      file: tests/ide-e2e/harness/tests/rendezvous.rs
       description: Two daemons + a stub rendezvous server; daemon A imports a branch from daemon B via host=<id>; rendezvous lookup succeeds; transfer completes
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_rendezvous_resolves_host= passed. The test starts two real daemon instances, a stub rendezvous directory, and a proxy stub; the receiving daemon imports =agent-harbor://fs/branch/<bid>?host=acme.ah.example.com=, sends the directory bearer token plus proxy source-host headers, prefetches a blob, and records verified import evidence.
+    - test_name: e2e_agentfs_import_lazy_fetch
+      file: crates/ah-rest-server/tests/complete_editor_support_m30_agentfs_import.rs
+      description: Regression coverage for existing explicit loopback HTTP AgentFS imports through =host=http://127.0.0.1:<port>=
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_agentfs_import_lazy_fetch= passed after preserving no-proxy loopback import fetches and hardening the counting proxy readiness/header forwarding.
+    - test_name: e2e_agentfs_import_prefetch
+      file: crates/ah-rest-server/tests/complete_editor_support_m30_agentfs_import.rs
+      description: Additional explicit-loopback HTTP AgentFS import regression coverage beyond lazy fetch
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_agentfs_import_prefetch= passed.
+    - test_name: config_set_rendezvous_url_writes_user_config
+      file: crates/ah-cli/src/config_commands.rs
+      description: =ah config set rendezvous.url <url>= writes the user config path derived from temp =HOME=/=XDG_CONFIG_HOME= with =AH_HOME= removed
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single config_set_rendezvous_url_writes_user_config= passed and wrote under the temp XDG config tree.
+    - test_name: config_set_rejects_invalid_rendezvous_url
+      file: crates/ah-cli/src/config_commands.rs
+      description: Invalid rendezvous URLs are rejected before writing user config
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single config_set_rejects_invalid_rendezvous_url= passed.
+    - test_name: missing-config/proxy unit tests
+      file: crates/ah-rest-server/src/agentfs_snapshots.rs
+      description: Host IDs without =rendezvous.url= fail with actionable configuration guidance; rendezvous proxy responses select proxy endpoint, bearer token, source-host header, and proxy mode
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single import_url_rejects_host_id_without_rendezvous_config= and =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single rendezvous_directory_proxy_response_selects_proxy_endpoint_and_headers= passed.
+    - check_name: rust_lint
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed.
+    - check_name: prek_all_files
+      status: blocked 2026-05-16 dirty-worktree-spdx-hook
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file, merge-conflict, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo fmt, and webui type-check, then failed only at =spdx-addlicense= because the hook runs =git diff --exit-code -- "$@"= and M39 files were intentionally dirty before commit. Header inspection found =SPDX-License-Identifier= headers in new and changed hook-covered M39 files, including =crates/ah-config-types/src/rendezvous.rs=, =tests/ide-e2e/harness/tests/rendezvous.rs=, and the corrected =crates/config-core/build.rs= header ordering. Unrelated generated =request.json= files remain dirty and were not staged.
 
 ** M40: Capability tokens for public share URLs
    :PROPERTIES:

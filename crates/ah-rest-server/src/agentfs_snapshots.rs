@@ -128,6 +128,7 @@ pub struct AgentFsSnapshotService {
     storage_root: PathBuf,
     cas: DiskBlobStore,
     state: Mutex<SnapshotServiceState>,
+    rendezvous_url: Option<Url>,
 }
 
 #[derive(Default)]
@@ -200,6 +201,8 @@ struct ImportedBranchRuntime {
     source_base_url: Url,
     ahr_offline_source: bool,
     token: Option<String>,
+    source_host_id: Option<String>,
+    proxy_mode: Option<String>,
     manifest: AgentFsManifestResponse,
     cas: DiskBlobStore,
     nodes: BTreeMap<u64, ImportedNode>,
@@ -239,22 +242,35 @@ impl AgentFsSnapshotService {
                 )
                 .expect("fallback AgentFS CAS store"),
                 state: Mutex::new(SnapshotServiceState::default()),
+                rendezvous_url: None,
             }
         })
     }
 
     pub fn for_config(config: &ServerConfig) -> ServerResult<Self> {
-        Self::new_with_storage_root(Self::storage_root_for_config(config)?)
+        Self::new_with_storage_root_and_rendezvous(
+            Self::storage_root_for_config(config)?,
+            config.rendezvous_url.as_deref(),
+        )
     }
 
     pub fn new_with_storage_root(storage_root: PathBuf) -> ServerResult<Self> {
+        Self::new_with_storage_root_and_rendezvous(storage_root, None)
+    }
+
+    pub fn new_with_storage_root_and_rendezvous(
+        storage_root: PathBuf,
+        rendezvous_url: Option<&str>,
+    ) -> ServerResult<Self> {
         let state = SnapshotServiceState::load(&storage_root)?;
         let cas = DiskBlobStore::new(storage_root.join("cas"))
             .map_err(|err| ServerError::Internal(format!("failed to initialize CAS: {err}")))?;
+        let rendezvous_url = rendezvous_url.map(parse_rendezvous_url).transpose()?;
         Ok(Self {
             storage_root,
             cas,
             state: Mutex::new(state),
+            rendezvous_url,
         })
     }
 
@@ -1315,12 +1331,15 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         &self,
         request: CreateAgentFsImportRequest,
     ) -> ServerResult<CreateAgentFsImportResponse> {
-        let spec = parse_import_url(&request.url)?;
+        let spec = parse_import_url(&request.url, self.rendezvous_url.as_ref())?;
+        let token = request.token.or(spec.token);
         let manifest = fetch_source_manifest(
             &spec.source_base_url,
             &spec.source_kind,
             &spec.source_id,
-            &request.token,
+            &token,
+            spec.source_host_id.as_deref(),
+            spec.proxy_mode.as_deref(),
         )?;
         let import_id = Uuid::new_v4().to_string();
         let mount_path = self.import_mount_path(&import_id);
@@ -1332,15 +1351,17 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             ))
         })?;
 
-        let runtime = Arc::new(ImportedBranchRuntime::new(
-            import_id.clone(),
-            spec.local_branch_id.clone(),
-            spec.source_base_url,
-            false,
-            request.token,
+        let runtime = Arc::new(ImportedBranchRuntime::new(ImportedBranchRuntimeConfig {
+            import_id: import_id.clone(),
+            branch_id: spec.local_branch_id.clone(),
+            source_base_url: spec.source_base_url,
+            ahr_offline_source: false,
+            token,
+            source_host_id: spec.source_host_id.clone(),
+            proxy_mode: spec.proxy_mode.clone(),
             manifest,
-            self.cas.clone(),
-        )?);
+            cas: self.cas.clone(),
+        })?);
         let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
         let imported = ImportedBranch {
             import_id: import_id.clone(),
@@ -1421,15 +1442,17 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             ))
         })?;
 
-        let runtime = Arc::new(ImportedBranchRuntime::new(
-            import_id.clone(),
-            branch_id.clone(),
+        let runtime = Arc::new(ImportedBranchRuntime::new(ImportedBranchRuntimeConfig {
+            import_id: import_id.clone(),
+            branch_id: branch_id.clone(),
             source_base_url,
-            true,
-            None,
-            payload.manifest,
-            self.cas.clone(),
-        )?);
+            ahr_offline_source: true,
+            token: None,
+            source_host_id: None,
+            proxy_mode: None,
+            manifest: payload.manifest,
+            cas: self.cas.clone(),
+        })?);
         runtime.set_snapshot_index_evidence(
             read_evidence.index_entries,
             read_evidence.indexed_blob_reads,
@@ -1497,14 +1520,18 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
     }
 }
 
+#[derive(Debug)]
 struct ParsedImportUrl {
     source_kind: ImportSourceKind,
     source_id: String,
     local_branch_id: String,
     source_base_url: Url,
+    token: Option<String>,
+    source_host_id: Option<String>,
+    proxy_mode: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum ImportSourceKind {
     Branch,
     Snapshot,
@@ -1519,7 +1546,53 @@ impl ImportSourceKind {
     }
 }
 
-fn parse_import_url(value: &str) -> ServerResult<ParsedImportUrl> {
+#[derive(Debug, Clone, Deserialize)]
+struct RendezvousHostResponse {
+    #[serde(alias = "baseUrl", alias = "base_url")]
+    endpoint: Option<String>,
+    #[serde(
+        default,
+        alias = "bearerToken",
+        alias = "bearer_token",
+        alias = "authToken",
+        alias = "auth_token"
+    )]
+    token: Option<String>,
+    #[serde(default)]
+    proxy: Option<RendezvousProxyResponse>,
+    #[serde(default, alias = "proxyEndpoint", alias = "proxy_endpoint")]
+    proxy_endpoint: Option<String>,
+    #[serde(default, alias = "proxyMode", alias = "proxy_mode")]
+    proxy_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RendezvousProxyResponse {
+    #[serde(alias = "baseUrl", alias = "base_url")]
+    endpoint: Option<String>,
+    #[serde(default, alias = "mode")]
+    proxy_mode: Option<String>,
+    #[serde(
+        default,
+        alias = "bearerToken",
+        alias = "bearer_token",
+        alias = "authToken",
+        alias = "auth_token"
+    )]
+    token: Option<String>,
+    #[serde(default, alias = "sourceHostId", alias = "source_host_id")]
+    source_host_id: Option<String>,
+}
+
+#[derive(Debug)]
+struct ResolvedImportHost {
+    source_base_url: Url,
+    token: Option<String>,
+    source_host_id: Option<String>,
+    proxy_mode: Option<String>,
+}
+
+fn parse_import_url(value: &str, rendezvous_url: Option<&Url>) -> ServerResult<ParsedImportUrl> {
     let url = Url::parse(value)
         .map_err(|err| ServerError::BadRequest(format!("invalid AgentFS import URL: {err}")))?;
     if url.scheme() != "agent-harbor" || url.host_str() != Some("fs") {
@@ -1560,10 +1633,7 @@ fn parse_import_url(value: &str) -> ServerResult<ParsedImportUrl> {
                 "AgentFS import URL is missing host query parameter".to_string(),
             )
         })?;
-    let source_base_url = Url::parse(&source_base).map_err(|err| {
-        ServerError::BadRequest(format!("invalid AgentFS import host URL: {err}"))
-    })?;
-    validate_loopback_http_base(&source_base_url)?;
+    let resolved_host = resolve_import_host(&source_base, rendezvous_url)?;
 
     let local_branch_id = match source_kind {
         ImportSourceKind::Branch => source_id.clone(),
@@ -1574,8 +1644,173 @@ fn parse_import_url(value: &str) -> ServerResult<ParsedImportUrl> {
         source_kind,
         source_id,
         local_branch_id,
-        source_base_url,
+        source_base_url: resolved_host.source_base_url,
+        token: resolved_host.token,
+        source_host_id: resolved_host.source_host_id,
+        proxy_mode: resolved_host.proxy_mode,
     })
+}
+
+fn resolve_import_host(
+    host: &str,
+    rendezvous_url: Option<&Url>,
+) -> ServerResult<ResolvedImportHost> {
+    match Url::parse(host) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => {
+            validate_loopback_http_base(&url)?;
+            Ok(ResolvedImportHost {
+                source_base_url: url,
+                token: None,
+                source_host_id: None,
+                proxy_mode: None,
+            })
+        }
+        Ok(url) => Err(ServerError::BadRequest(format!(
+            "AgentFS import host URL must use http or https, got '{}'",
+            url.scheme()
+        ))),
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            let Some(rendezvous_url) = rendezvous_url else {
+                return Err(ServerError::BadRequest(
+                    "AgentFS import host is a rendezvous host id, but rendezvous.url is not configured; run `ah config set rendezvous.url <url>`"
+                        .to_string(),
+                ));
+            };
+            resolve_rendezvous_host(rendezvous_url, host)
+        }
+        Err(err) => Err(ServerError::BadRequest(format!(
+            "invalid AgentFS import host URL or host id: {err}"
+        ))),
+    }
+}
+
+fn parse_rendezvous_url(value: &str) -> ServerResult<Url> {
+    let url = Url::parse(value)
+        .map_err(|err| ServerError::BadRequest(format!("invalid rendezvous.url: {err}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ServerError::BadRequest(
+            "rendezvous.url must use http or https".to_string(),
+        ));
+    }
+    if url.host_str().is_none() {
+        return Err(ServerError::BadRequest(
+            "rendezvous.url must include a host".to_string(),
+        ));
+    }
+    Ok(url)
+}
+
+fn validate_rendezvous_host_id(host_id: &str) -> ServerResult<()> {
+    if host_id.is_empty()
+        || host_id.len() > 253
+        || !host_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return Err(ServerError::BadRequest(format!(
+            "AgentFS rendezvous host id '{}' is invalid",
+            host_id
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_rendezvous_host(
+    rendezvous_url: &Url,
+    host_id: &str,
+) -> ServerResult<ResolvedImportHost> {
+    validate_rendezvous_host_id(host_id)?;
+    let mut base = rendezvous_url.to_string();
+    if !base.ends_with('/') {
+        base.push('/');
+    }
+    let lookup_url = Url::parse(&base)
+        .and_then(|base| base.join(&format!("hosts/{host_id}")))
+        .map_err(|err| ServerError::BadRequest(format!("invalid rendezvous lookup URL: {err}")))?;
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to create rendezvous directory client: {err}"
+            ))
+        })?;
+    let response = client.get(lookup_url).send().map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to resolve AgentFS rendezvous host '{host_id}': {err}"
+        ))
+    })?;
+    if !response.status().is_success() {
+        return Err(ServerError::Internal(format!(
+            "AgentFS rendezvous lookup for host '{}' failed with status {}",
+            host_id,
+            response.status()
+        )));
+    }
+    let directory = response.json::<RendezvousHostResponse>().map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to decode AgentFS rendezvous host '{host_id}' response: {err}"
+        ))
+    })?;
+    resolved_import_host_from_directory(host_id, directory)
+}
+
+fn resolved_import_host_from_directory(
+    host_id: &str,
+    directory: RendezvousHostResponse,
+) -> ServerResult<ResolvedImportHost> {
+    if let Some(proxy) = directory.proxy {
+        let endpoint = proxy.endpoint.or(directory.proxy_endpoint).ok_or_else(|| {
+            ServerError::Internal(format!(
+                "AgentFS rendezvous host '{host_id}' proxy response is missing endpoint"
+            ))
+        })?;
+        return Ok(ResolvedImportHost {
+            source_base_url: parse_rendezvous_endpoint(host_id, &endpoint)?,
+            token: proxy.token.or(directory.token),
+            source_host_id: Some(proxy.source_host_id.unwrap_or_else(|| host_id.to_string())),
+            proxy_mode: proxy
+                .proxy_mode
+                .or(directory.proxy_mode)
+                .or_else(|| Some("proxy".to_string())),
+        });
+    }
+
+    if let Some(endpoint) = directory.proxy_endpoint {
+        return Ok(ResolvedImportHost {
+            source_base_url: parse_rendezvous_endpoint(host_id, &endpoint)?,
+            token: directory.token,
+            source_host_id: Some(host_id.to_string()),
+            proxy_mode: directory.proxy_mode.or_else(|| Some("proxy".to_string())),
+        });
+    }
+
+    let endpoint = directory.endpoint.ok_or_else(|| {
+        ServerError::Internal(format!(
+            "AgentFS rendezvous host '{host_id}' response is missing endpoint"
+        ))
+    })?;
+    Ok(ResolvedImportHost {
+        source_base_url: parse_rendezvous_endpoint(host_id, &endpoint)?,
+        token: directory.token,
+        source_host_id: None,
+        proxy_mode: None,
+    })
+}
+
+fn parse_rendezvous_endpoint(host_id: &str, endpoint: &str) -> ServerResult<Url> {
+    let url = Url::parse(endpoint).map_err(|err| {
+        ServerError::Internal(format!(
+            "AgentFS rendezvous host '{host_id}' returned invalid endpoint: {err}"
+        ))
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ServerError::Internal(format!(
+            "AgentFS rendezvous host '{host_id}' returned non-HTTP endpoint"
+        )));
+    }
+    Ok(url)
 }
 
 fn validate_loopback_http_base(url: &Url) -> ServerResult<()> {
@@ -1606,22 +1841,27 @@ fn fetch_source_manifest(
     source_kind: &ImportSourceKind,
     source_id: &str,
     token: &Option<String>,
+    source_host_id: Option<&str>,
+    proxy_mode: Option<&str>,
 ) -> ServerResult<AgentFsManifestResponse> {
     let url = source_base_url
         .join(&source_kind.manifest_path(source_id))
         .map_err(|err| ServerError::BadRequest(format!("invalid AgentFS source URL: {err}")))?;
     let client = reqwest::blocking::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|err| {
             ServerError::Internal(format!("failed to create AgentFS import client: {err}"))
         })?;
-    let mut request = client.get(url);
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
+    let request = import_fetch_request(
+        client.get(url),
+        token.as_deref(),
+        source_host_id,
+        proxy_mode,
+    );
     let response = request.send().map_err(|err| {
-        ServerError::Internal(format!("failed to fetch AgentFS source manifest: {err}"))
+        ServerError::Internal(format!("failed to fetch AgentFS source manifest: {err:?}"))
     })?;
     if !response.status().is_success() {
         return Err(ServerError::Internal(format!(
@@ -1632,6 +1872,24 @@ fn fetch_source_manifest(
     response.json::<AgentFsManifestResponse>().map_err(|err| {
         ServerError::Internal(format!("failed to decode AgentFS source manifest: {err}"))
     })
+}
+
+fn import_fetch_request(
+    mut request: reqwest::blocking::RequestBuilder,
+    token: Option<&str>,
+    source_host_id: Option<&str>,
+    proxy_mode: Option<&str>,
+) -> reqwest::blocking::RequestBuilder {
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(source_host_id) = source_host_id {
+        request = request.header("X-Agent-Harbor-Source-Host", source_host_id);
+    }
+    if let Some(proxy_mode) = proxy_mode {
+        request = request.header("X-Agent-Harbor-Proxy-Mode", proxy_mode);
+    }
+    request
 }
 
 fn spawn_import_mount(
@@ -1729,25 +1987,31 @@ fn unmount_import_path(mount_path: &Path) {
     }
 }
 
+struct ImportedBranchRuntimeConfig {
+    import_id: String,
+    branch_id: String,
+    source_base_url: Url,
+    ahr_offline_source: bool,
+    token: Option<String>,
+    source_host_id: Option<String>,
+    proxy_mode: Option<String>,
+    manifest: AgentFsManifestResponse,
+    cas: DiskBlobStore,
+}
+
 impl ImportedBranchRuntime {
-    fn new(
-        import_id: String,
-        branch_id: String,
-        source_base_url: Url,
-        ahr_offline_source: bool,
-        token: Option<String>,
-        manifest: AgentFsManifestResponse,
-        cas: DiskBlobStore,
-    ) -> ServerResult<Self> {
-        let nodes = imported_manifest_tree(&manifest)?;
+    fn new(config: ImportedBranchRuntimeConfig) -> ServerResult<Self> {
+        let nodes = imported_manifest_tree(&config.manifest)?;
         Ok(Self {
-            import_id,
-            branch_id,
-            source_base_url,
-            ahr_offline_source,
-            token,
-            manifest,
-            cas,
+            import_id: config.import_id,
+            branch_id: config.branch_id,
+            source_base_url: config.source_base_url,
+            ahr_offline_source: config.ahr_offline_source,
+            token: config.token,
+            source_host_id: config.source_host_id,
+            proxy_mode: config.proxy_mode,
+            manifest: config.manifest,
+            cas: config.cas,
             nodes,
             blob_locks: Mutex::new(HashMap::new()),
             evidence: Mutex::new(ImportEvidenceState::default()),
@@ -2008,18 +2272,21 @@ impl ImportedBranchRuntime {
                 ServerError::Internal(format!("invalid AgentFS source blob URL: {err}"))
             })?;
         let client = reqwest::blocking::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|err| {
                 ServerError::Internal(format!("failed to create AgentFS blob client: {err}"))
             })?;
-        let mut request = client.get(url);
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
+        let request = import_fetch_request(
+            client.get(url),
+            self.token.as_deref(),
+            self.source_host_id.as_deref(),
+            self.proxy_mode.as_deref(),
+        );
         let response = request.send().map_err(|err| {
             ServerError::Internal(format!(
-                "failed to fetch AgentFS blob '{}': {err}",
+                "failed to fetch AgentFS blob '{}': {err:?}",
                 entry.hash
             ))
         })?;
@@ -3520,5 +3787,77 @@ fn map_fs_error(err: FsError) -> ServerError {
         }
         FsError::Busy => ServerError::BadRequest("snapshot is still in use".to_string()),
         other => ServerError::Internal(format!("AgentFS snapshot error: {}", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_url_rejects_host_id_without_rendezvous_config() {
+        let err = parse_import_url(
+            "agent-harbor://fs/branch/branch-1?host=acme.ah.example.com",
+            None,
+        )
+        .expect_err("host id imports require rendezvous.url");
+        assert!(
+            err.to_string().contains("ah config set rendezvous.url"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rendezvous_directory_proxy_response_selects_proxy_endpoint_and_headers() {
+        let resolved = resolved_import_host_from_directory(
+            "acme.ah.example.com",
+            RendezvousHostResponse {
+                endpoint: Some("http://10.0.0.5:3001".to_string()),
+                token: Some("directory-token".to_string()),
+                proxy: Some(RendezvousProxyResponse {
+                    endpoint: Some("https://proxy.example.com".to_string()),
+                    proxy_mode: Some("relay".to_string()),
+                    token: None,
+                    source_host_id: None,
+                }),
+                proxy_endpoint: None,
+                proxy_mode: None,
+            },
+        )
+        .expect("proxy directory response should resolve");
+
+        assert_eq!(
+            resolved.source_base_url.as_str(),
+            "https://proxy.example.com/"
+        );
+        assert_eq!(resolved.token.as_deref(), Some("directory-token"));
+        assert_eq!(
+            resolved.source_host_id.as_deref(),
+            Some("acme.ah.example.com")
+        );
+        assert_eq!(resolved.proxy_mode.as_deref(), Some("relay"));
+    }
+
+    #[test]
+    fn rendezvous_directory_direct_response_selects_endpoint_and_token() {
+        let resolved = resolved_import_host_from_directory(
+            "acme.ah.example.com",
+            RendezvousHostResponse {
+                endpoint: Some("https://source.example.com".to_string()),
+                token: Some("direct-token".to_string()),
+                proxy: None,
+                proxy_endpoint: None,
+                proxy_mode: None,
+            },
+        )
+        .expect("direct directory response should resolve");
+
+        assert_eq!(
+            resolved.source_base_url.as_str(),
+            "https://source.example.com/"
+        );
+        assert_eq!(resolved.token.as_deref(), Some("direct-token"));
+        assert_eq!(resolved.source_host_id, None);
+        assert_eq!(resolved.proxy_mode, None);
     }
 }
