@@ -347,6 +347,42 @@ async fn e2e_rest_sandbox_diff_two_branches() -> anyhow::Result<()> {
     );
     assert_eq!(gated_retarget.changes, diff.changes);
 
+    if !cfg!(windows) {
+        let _windows_enabled = EnvVarGuard::set("AH_ENABLE_WINDOWS_SANDBOX_RETARGET", "1");
+        let _windows_dir = EnvVarGuard::set(
+            "AH_WINDOWS_SANDBOX_RETARGET_DEVICE_MAP_DIR",
+            r"\??\ah-sandbox-test",
+        );
+        let _windows_target = EnvVarGuard::set(
+            "AH_WINDOWS_SANDBOX_RETARGET_TARGET",
+            r"\Device\AgentFS-test\branches\branch-b",
+        );
+        let windows_gated_retarget = client
+            .sandbox_retarget(
+                &task.task_id,
+                &SandboxRetargetRequest {
+                    editor_pid: std::process::id(),
+                    current_branch_id: branch_a.id.clone(),
+                },
+            )
+            .await?;
+        assert_eq!(windows_gated_retarget.from_branch, branch_a.id);
+        assert_eq!(windows_gated_retarget.to_branch, branch_b.id);
+        assert!(!windows_gated_retarget.retargeted);
+        assert_eq!(
+            windows_gated_retarget.retarget_status,
+            SandboxRetargetStatus::Blocked
+        );
+        assert!(
+            windows_gated_retarget
+                .retarget_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Windows per-process device-map retarget is unsupported")
+        );
+        assert_eq!(windows_gated_retarget.changes, diff.changes);
+    }
+
     assert_server_status(
         client.sandbox_diff(&task.task_id, &branch_a.id, "missing-branch").await,
         StatusCode::NOT_FOUND,

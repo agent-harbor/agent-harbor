@@ -318,6 +318,8 @@ The retarget recipe:
 
 This requires the [Windows sandbox launcher](../Sandboxing/Local-Sandboxing-on-Windows.md) to switch from `subst` (or `DefineDosDevice` with `DDD_LUID_BROADCAST_DRIVE`) to `NtSetInformationProcess(ProcessDeviceMap)` for any editor that opts into live retargeting. Both APIs can coexist for backwards compatibility, but live retarget specifically requires the per-process device map.
 
+The Windows characterization report for this path lives at [AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md); M35 is currently blocked in this Linux environment because no Windows daemon-driven device-map retarget was exercised.
+
 Caveats — again editor-level, not OS-level:
 
 - Existing `HANDLE`s the editor holds against files inside the old branch survive and continue to refer to the old branch's file objects. **Writes through those handles go to the old branch.**

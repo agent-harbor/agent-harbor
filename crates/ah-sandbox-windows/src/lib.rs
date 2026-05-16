@@ -33,6 +33,7 @@ pub mod appcontainer;
 pub mod cache_paths;
 #[cfg(windows)]
 pub mod conpty;
+pub mod device_map_per_process;
 #[cfg(windows)]
 pub mod drive_subst;
 #[cfg(windows)]

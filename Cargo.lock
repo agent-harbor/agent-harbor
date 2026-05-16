@@ -1887,6 +1887,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-mock-client",
+ "ah-sandbox-windows",
  "ah-scenario-format",
  "ah-semantic-index",
  "ah-snapshot-service",
@@ -7062,6 +7063,7 @@ dependencies = [
 name = "ide-e2e-retarget-probe"
 version = "0.2.0"
 dependencies = [
+ "ah-sandbox-windows",
  "anyhow",
  "libc",
  "memmap2",

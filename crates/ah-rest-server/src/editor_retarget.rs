@@ -13,6 +13,14 @@ pub struct LinuxRetargetPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsRetargetPlan {
+    pub editor_pid: u32,
+    pub device_map_directory: String,
+    pub drive: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetargetAttempt {
     Retargeted(String),
     Blocked(String),
@@ -342,6 +350,12 @@ pub fn linux_retarget_enabled() -> bool {
         .unwrap_or(false)
 }
 
+pub fn windows_retarget_enabled() -> bool {
+    std::env::var("AH_ENABLE_WINDOWS_SANDBOX_RETARGET")
+        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
 pub fn attempt_linux_retarget(plan: &LinuxRetargetPlan) -> RetargetAttempt {
     #[cfg(target_os = "linux")]
     {
@@ -354,6 +368,49 @@ pub fn attempt_linux_retarget(plan: &LinuxRetargetPlan) -> RetargetAttempt {
             "blocked: live sandbox retarget is currently implemented only on Linux".to_string(),
         )
     }
+}
+
+pub fn attempt_windows_retarget(plan: &WindowsRetargetPlan) -> RetargetAttempt {
+    let result = ah_sandbox_windows::device_map_per_process::retarget_process_device_map(
+        &ah_sandbox_windows::device_map_per_process::DeviceMapRetargetPlan {
+            editor_pid: plan.editor_pid,
+            directory: plan.device_map_directory.clone(),
+            drive: plan.drive.clone(),
+            target: plan.target.clone(),
+        },
+    );
+    match result {
+        Ok(report) => RetargetAttempt::Retargeted(report.message),
+        Err(err) => RetargetAttempt::Blocked(err.blocked_message()),
+    }
+}
+
+pub fn derive_windows_retarget_plan(
+    editor_pid: u32,
+    target_branch_id: &str,
+) -> Result<WindowsRetargetPlan, String> {
+    let device_map_directory = required_env("AH_WINDOWS_SANDBOX_RETARGET_DEVICE_MAP_DIR")?;
+    let drive = std::env::var("AH_WINDOWS_SANDBOX_RETARGET_DRIVE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "W:".to_string());
+    let target = std::env::var("AH_WINDOWS_SANDBOX_RETARGET_TARGET").map_err(|_| {
+        format!(
+            "blocked: AH_WINDOWS_SANDBOX_RETARGET_TARGET must name the target NT object path for branch '{target_branch_id}'"
+        )
+    })?;
+    if target.trim().is_empty() {
+        return Err(format!(
+            "blocked: AH_WINDOWS_SANDBOX_RETARGET_TARGET must not be empty for branch '{target_branch_id}'"
+        ));
+    }
+
+    Ok(WindowsRetargetPlan {
+        editor_pid,
+        device_map_directory,
+        drive,
+        target,
+    })
 }
 
 pub fn derive_branch_source_path(
@@ -397,4 +454,11 @@ pub fn target_mount_path(workspace_path: Option<&Path>) -> Option<PathBuf> {
         }
     }
     workspace_path.map(PathBuf::from).or_else(|| Some(PathBuf::from("/workspace")))
+}
+
+fn required_env(name: &str) -> Result<String, String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| format!("blocked: {name} must be set for Windows device-map retarget"))
 }

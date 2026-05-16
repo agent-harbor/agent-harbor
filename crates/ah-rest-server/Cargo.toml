@@ -43,6 +43,7 @@ ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-mock-client = { workspace = true }
+ah-sandbox-windows = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-semantic-index = { workspace = true }
 ah-snapshot-service = { workspace = true }

@@ -16,6 +16,20 @@ use crate::drive_subst::{self, DriveSubstError};
 use crate::job_object::{JobObjectConfig, JobObjectContainer};
 use ah_proc_contain::ContainedProcess;
 
+/// Windows namespace strategy used for sandbox drive resolution.
+#[derive(Debug, Clone)]
+pub enum LaunchNamespaceMode {
+    /// Existing session-scoped `subst` drive mapping.
+    DriveSubst,
+    /// Opt-in private `ProcessDeviceMap` directory for live-retargetable editors.
+    DeviceMapPerProcess {
+        /// NT object directory containing the drive-letter symlink.
+        directory: String,
+        /// Initial NT object target for the sandbox drive.
+        initial_target: String,
+    },
+}
+
 /// Errors from sandbox launcher operations.
 #[derive(Debug, thiserror::Error)]
 pub enum LauncherError {
@@ -33,6 +47,8 @@ pub enum LauncherError {
     AppContainer(#[from] crate::appcontainer::AppContainerError),
     #[error("process security error: {0}")]
     ProcessSecurity(#[from] crate::process_security::SecurityError),
+    #[error("device-map error: {0}")]
+    DeviceMap(#[from] crate::device_map_per_process::DeviceMapError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -70,6 +86,8 @@ pub struct SandboxSession {
     pub appcontainer_name: Option<String>,
     /// Session registry for tracking, if enabled.
     pub registry: Option<crate::session_registry::SessionRegistry>,
+    /// Namespace strategy for the sandbox drive.
+    pub namespace_mode: LaunchNamespaceMode,
 }
 
 impl SandboxSession {
@@ -110,22 +128,73 @@ impl SandboxSession {
             session_id: config.session_id.clone(),
             appcontainer_name: None,
             registry: None,
+            namespace_mode: LaunchNamespaceMode::DriveSubst,
+        })
+    }
+
+    /// Set up an opt-in live-retargetable sandbox session.
+    ///
+    /// This preserves the existing drive-substitution launcher path by living
+    /// behind a separate constructor. The private device map is applied to each
+    /// launched editor process while it is still suspended.
+    pub fn setup_device_map_per_process(
+        config: &LauncherConfig,
+        sandbox_drive: &str,
+    ) -> Result<Self, LauncherError> {
+        let target = format!(
+            r"\??\{winfsp}\branches\{branch}",
+            winfsp = config.winfsp_drive,
+            branch = config.branch_id
+        );
+        let directory =
+            crate::device_map_per_process::sandbox_device_map_directory(&config.session_id)?;
+
+        let job_name = format!("ah-sandbox-{}", config.session_id);
+        let job = JobObjectContainer::create(&job_name, &config.job_config)?;
+
+        Ok(Self {
+            job,
+            sandbox_drive: sandbox_drive.to_string(),
+            winfsp_drive: config.winfsp_drive.clone(),
+            session_id: config.session_id.clone(),
+            appcontainer_name: None,
+            registry: None,
+            namespace_mode: LaunchNamespaceMode::DeviceMapPerProcess {
+                directory,
+                initial_target: target,
+            },
         })
     }
 
     /// Build the environment variables for the sandboxed process.
     pub fn env_vars(&self) -> Vec<(String, String)> {
-        vec![
+        let mut vars = vec![
             (
                 "AH_SANDBOX_OVERLAY_DRIVE".to_string(),
                 self.sandbox_drive.clone(),
+            ),
+            (
+                "AH_SANDBOX_WINDOWS_NAMESPACE_MODE".to_string(),
+                match &self.namespace_mode {
+                    LaunchNamespaceMode::DriveSubst => "drive-subst".to_string(),
+                    LaunchNamespaceMode::DeviceMapPerProcess { .. } => {
+                        crate::device_map_per_process::MODE_NAME.to_string()
+                    }
+                },
             ),
             ("AH_SANDBOX_SESSION_ID".to_string(), self.session_id.clone()),
             (
                 "AH_SANDBOX_IPC_PIPE".to_string(),
                 format!(r"\\.\pipe\ah-sandbox-{}", self.session_id),
             ),
-        ]
+        ];
+        if let LaunchNamespaceMode::DeviceMapPerProcess { directory, .. } = &self.namespace_mode {
+            vars.push((
+                "AH_SANDBOX_DEVICE_MAP_DIRECTORY".to_string(),
+                directory.clone(),
+            ));
+        }
+        vars
     }
 
     /// Build environment variables with auto-detected cache and blacklist paths.
@@ -216,9 +285,11 @@ impl SandboxSession {
         // Step 2: Wait briefly for processes to exit
         let _ = self.job.wait_empty(std::time::Duration::from_secs(5));
 
-        // Step 3: Remove drive substitution
-        if let Err(e) = drive_subst::remove_drive_substitution(&self.sandbox_drive) {
-            tracing::warn!("Failed to remove drive substitution: {e}");
+        // Step 3: Remove drive substitution if this session created one.
+        if matches!(self.namespace_mode, LaunchNamespaceMode::DriveSubst) {
+            if let Err(e) = drive_subst::remove_drive_substitution(&self.sandbox_drive) {
+                tracing::warn!("Failed to remove drive substitution: {e}");
+            }
         }
 
         // Step 4: Delete AppContainer profile if one was created
@@ -241,6 +312,24 @@ impl SandboxSession {
 
 #[cfg(windows)]
 impl SandboxSession {
+    fn apply_device_map_if_needed(&self, editor_pid: u32) -> Result<(), LauncherError> {
+        if let LaunchNamespaceMode::DeviceMapPerProcess {
+            directory,
+            initial_target,
+        } = &self.namespace_mode
+        {
+            crate::device_map_per_process::apply_launch_device_map(
+                &crate::device_map_per_process::DeviceMapLaunchPlan {
+                    editor_pid,
+                    directory: directory.clone(),
+                    drive: self.sandbox_drive.clone(),
+                    target: initial_target.clone(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Launch a process inside the sandbox with DLL injection.
     ///
     /// Uses `DetourCreateProcessWithDllsW` to inject the interpose DLL and
@@ -346,6 +435,15 @@ impl SandboxSession {
             return Err(LauncherError::JobObject(e));
         }
 
+        if let Err(e) = self.apply_device_map_if_needed(pi.dwProcessId) {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+            return Err(e);
+        }
+
         // Step 3: Resume the process
         let resume_result = unsafe { ResumeThread(pi.hThread) };
         if resume_result == u32::MAX {
@@ -440,6 +538,15 @@ impl SandboxSession {
                 CloseHandle(pi.hThread);
             }
             return Err(LauncherError::JobObject(e));
+        }
+
+        if let Err(e) = self.apply_device_map_if_needed(pi.dwProcessId) {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+            return Err(e);
         }
 
         // Step 6: Resume the process
@@ -637,6 +744,15 @@ impl SandboxSession {
                 CloseHandle(pi.hThread);
             }
             return Err(LauncherError::JobObject(e));
+        }
+
+        if let Err(e) = self.apply_device_map_if_needed(pi.dwProcessId) {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+            return Err(e);
         }
 
         // Step 7: Resume the process

@@ -11,6 +11,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-sandbox-windows = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }
 memmap2 = { workspace = true }

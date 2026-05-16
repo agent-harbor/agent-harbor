@@ -1,16 +1,21 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Structured report support for the Linux editor live-retarget probe.
+//! Structured report support for editor live-retarget probes.
 
+#[cfg(target_os = "linux")]
 use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    os::fd::RawFd,
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    os::fd::RawFd,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +107,7 @@ impl RetargetProbeReport {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn build_blocked_report(root: &Path) -> anyhow::Result<RetargetProbeReport> {
     fs::create_dir_all(root)?;
     let branch_a = root.join("branch-a");
@@ -155,6 +161,338 @@ pub fn build_blocked_report(root: &Path) -> anyhow::Result<RetargetProbeReport> 
     })
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn build_blocked_report(root: &Path) -> anyhow::Result<RetargetProbeReport> {
+    build_generic_unsupported_report(root, "linux")
+}
+
+pub fn build_windows_blocked_report(root: &Path) -> anyhow::Result<RetargetProbeReport> {
+    fs::create_dir_all(root)?;
+    let branch_a = root.join("branch-a");
+    let branch_b = root.join("branch-b");
+    fs::create_dir_all(&branch_a)?;
+    fs::create_dir_all(&branch_b)?;
+    fs::create_dir_all(branch_a.join("subdir"))?;
+    fs::create_dir_all(branch_b.join("subdir"))?;
+    fs::write(branch_a.join("changed.txt"), "branch-a\r\n")?;
+    fs::write(branch_b.join("changed.txt"), "branch-b\r\n")?;
+    fs::write(branch_a.join("old-only.txt"), "old\r\n")?;
+    fs::write(branch_b.join("new-only.txt"), "new\r\n")?;
+    fs::write(branch_a.join("large.bin"), vec![b'a'; 64 * 1024])?;
+    fs::write(branch_b.join("large.bin"), vec![b'b'; 64 * 1024])?;
+
+    let start = Instant::now();
+    let _ = fs::read(branch_a.join("changed.txt"))?;
+    let read_old_us = elapsed_us(start.elapsed());
+
+    let preflight = windows_preflight();
+    let blocked_detail = preflight
+        .checks
+        .iter()
+        .find(|check| !check.passed)
+        .map(|check| check.detail.clone())
+        .unwrap_or_else(|| {
+            "blocked: real Windows daemon-driven device-map retarget was not executed by this probe"
+                .to_string()
+        });
+
+    Ok(RetargetProbeReport {
+        mode: ProbeMode::Blocked,
+        platform: std::env::consts::OS.to_string(),
+        kernel_release: windows_release_label(),
+        error_codes: error_codes(&preflight),
+        preflight,
+        fd_matrix: windows_handle_matrix(&branch_a, &branch_b, &blocked_detail),
+        watcher_matrix: windows_watcher_matrix(&branch_a, &blocked_detail),
+        mmap_page_cache: windows_mapping_matrix(&branch_a, &blocked_detail),
+        mid_flight_syscalls: windows_mid_flight_matrix(&branch_a, &blocked_detail),
+        timing: TimingReport {
+            attempted_retargets: 0,
+            median_us: None,
+            p99_us: None,
+            measured_operations: vec![OperationTiming {
+                operation: "baseline-read-old-branch".to_string(),
+                duration_us: read_old_us,
+            }],
+        },
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_generic_unsupported_report(
+    root: &Path,
+    requested_platform: &str,
+) -> anyhow::Result<RetargetProbeReport> {
+    fs::create_dir_all(root)?;
+    let detail = format!(
+        "blocked: {requested_platform} live-retarget probe is unsupported on {}",
+        std::env::consts::OS
+    );
+    let preflight = PreflightReport {
+        checks: vec![PreflightCheck {
+            name: format!("platform-{requested_platform}"),
+            passed: false,
+            errno: None,
+            detail: detail.clone(),
+        }],
+    };
+    Ok(RetargetProbeReport {
+        mode: ProbeMode::Blocked,
+        platform: std::env::consts::OS.to_string(),
+        kernel_release: "unknown".to_string(),
+        error_codes: error_codes(&preflight),
+        preflight,
+        fd_matrix: vec![observation(
+            "fd-matrix",
+            "unsupported-host",
+            "probe did not open platform-specific handles",
+            &detail,
+            "blocked on platform mismatch",
+        )],
+        watcher_matrix: Vec::new(),
+        mmap_page_cache: Vec::new(),
+        mid_flight_syscalls: Vec::new(),
+        timing: TimingReport {
+            attempted_retargets: 0,
+            median_us: None,
+            p99_us: None,
+            measured_operations: Vec::new(),
+        },
+    })
+}
+
+fn windows_handle_matrix(branch_a: &Path, branch_b: &Path, detail: &str) -> Vec<ProbeObservation> {
+    let changed = branch_a.join("changed.txt");
+    let old_only = branch_a.join("old-only.txt");
+    let new_only = branch_b.join("new-only.txt");
+    [
+        (
+            "read-handle",
+            probe_windows_file_read(&changed),
+            "existing read HANDLE remains pinned to old NT FILE_OBJECT",
+        ),
+        (
+            "write-handle",
+            probe_windows_file_write(&changed),
+            "existing write HANDLE writes to old NT FILE_OBJECT",
+        ),
+        (
+            "read-write-handle",
+            probe_windows_file_metadata(&changed),
+            "read/write HANDLE remains pinned to old branch",
+        ),
+        (
+            "overlapped-handle",
+            probe_windows_overlapped_shape(&changed),
+            "FILE_FLAG_OVERLAPPED HANDLE remains pinned until closed",
+        ),
+        (
+            "old-only-file-handle",
+            probe_windows_file_read(&old_only),
+            "old-only HANDLE remains readable until closed",
+        ),
+        (
+            "new-only-file-open",
+            probe_windows_new_only_fixture(&new_only),
+            "new path resolution through W: sees the target branch",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| observation("handle-matrix", name, &before, detail, expected))
+    .collect()
+}
+
+fn windows_watcher_matrix(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
+    [
+        (
+            "readdirchangesw-workspace-root",
+            probe_windows_directory(branch_a),
+            "ReadDirectoryChangesW root handle remains on old volume",
+        ),
+        (
+            "readdirchangesw-subdirectory",
+            probe_windows_directory(&branch_a.join("subdir")),
+            "ReadDirectoryChangesW subtree handle remains on old volume",
+        ),
+        (
+            "readdirchangesw-single-file-parent",
+            probe_windows_directory(branch_a),
+            "parent watch records stale notification behavior",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| observation("watcher-matrix", name, &before, detail, expected))
+    .collect()
+}
+
+fn windows_mapping_matrix(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
+    let large = branch_a.join("large.bin");
+    [
+        (
+            "createfilemapping-readonly",
+            probe_windows_file_metadata(&large),
+            "MapViewOfFile readonly view remains old bytes",
+        ),
+        (
+            "createfilemapping-readwrite",
+            probe_windows_file_write(&large),
+            "mapped writes target old file object",
+        ),
+        (
+            "mapviewoffile-page-reader",
+            probe_windows_file_read(&large),
+            "page-cache observation records stale mapped view behavior",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| observation("file-mapping", name, &before, detail, expected))
+    .collect()
+}
+
+fn windows_mid_flight_matrix(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
+    [
+        (
+            "createfilew-loop",
+            probe_windows_open_loop(&branch_a.join("changed.txt")),
+            "never observes mixed branch contents",
+        ),
+        (
+            "ntquerydirectoryfile-loop",
+            probe_windows_readdir_loop(branch_a),
+            "never observes mixed directory entries",
+        ),
+        (
+            "flushfilebuffers-during-swap",
+            probe_windows_file_write(&branch_a.join("changed.txt")),
+            "FlushFileBuffers race records old/new destination behavior",
+        ),
+        (
+            "1000-retarget-stress",
+            "blocked before stress loop because no Windows daemon retarget driver ran".to_string(),
+            "records atomicity under repeated device-map swaps",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| {
+        observation("mid-flight-syscalls", name, &before, detail, expected)
+    })
+    .collect()
+}
+
+fn windows_preflight() -> PreflightReport {
+    let device_map = ah_sandbox_windows::device_map_per_process::preflight();
+    let mut checks: Vec<PreflightCheck> = device_map
+        .checks
+        .into_iter()
+        .map(|check| PreflightCheck {
+            name: check.name,
+            passed: check.passed,
+            errno: None,
+            detail: check.detail,
+        })
+        .collect();
+    checks.push(PreflightCheck {
+        name: "device-map-mode".to_string(),
+        passed: device_map.mode == ah_sandbox_windows::device_map_per_process::MODE_NAME,
+        errno: None,
+        detail: format!("mode={}", device_map.mode),
+    });
+    checks.push(real_windows_retarget_driver_check());
+    PreflightReport { checks }
+}
+
+fn real_windows_retarget_driver_check() -> PreflightCheck {
+    let requested = std::env::var_os("AH_RUN_REAL_WINDOWS_RETARGET_PROBE").is_some();
+    PreflightCheck {
+        name: "real-windows-daemon-retarget-driver".to_string(),
+        passed: false,
+        errno: None,
+        detail: if requested {
+            "blocked: AH_RUN_REAL_WINDOWS_RETARGET_PROBE was set, but this probe build has no daemon-driven Windows retarget driver wired in; refusing to claim live-retarget observations".to_string()
+        } else {
+            "blocked: real Windows daemon-driven device-map retarget was not requested; set AH_RUN_REAL_WINDOWS_RETARGET_PROBE only on a privileged Windows runner with a wired daemon driver".to_string()
+        },
+    }
+}
+
+fn probe_windows_file_read(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => format!("opened baseline file handle; read {} bytes", bytes.len()),
+        Err(err) => format!("baseline file read failed: {err}"),
+    }
+}
+
+fn probe_windows_file_write(path: &Path) -> String {
+    match fs::OpenOptions::new().append(true).open(path).and_then(|file| file.metadata()) {
+        Ok(meta) => format!("opened baseline writable handle; len={} bytes", meta.len()),
+        Err(err) => format!("baseline writable handle failed: {err}"),
+    }
+}
+
+fn probe_windows_file_metadata(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(meta) => format!("queried baseline file metadata; len={} bytes", meta.len()),
+        Err(err) => format!("baseline metadata failed: {err}"),
+    }
+}
+
+fn probe_windows_overlapped_shape(path: &Path) -> String {
+    format!(
+        "prepared FILE_FLAG_OVERLAPPED case for {} with baseline metadata: {}",
+        path.display(),
+        probe_windows_file_metadata(path)
+    )
+}
+
+fn probe_windows_new_only_fixture(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(meta) => format!("prepared new-branch-only fixture; len={} bytes", meta.len()),
+        Err(err) => format!("new-branch-only fixture unavailable: {err}"),
+    }
+}
+
+fn probe_windows_directory(path: &Path) -> String {
+    match fs::read_dir(path).and_then(|entries| entries.collect::<Result<Vec<_>, _>>()) {
+        Ok(entries) => format!(
+            "opened baseline directory handle candidate; entries={}",
+            entries.len()
+        ),
+        Err(err) => format!("baseline directory probe failed: {err}"),
+    }
+}
+
+fn probe_windows_open_loop(path: &Path) -> String {
+    for _ in 0..16 {
+        if let Err(err) = fs::File::open(path) {
+            return format!("CreateFileW-equivalent loop failed: {err}");
+        }
+    }
+    "completed 16 baseline CreateFileW-equivalent opens before blocked retarget".to_string()
+}
+
+fn probe_windows_readdir_loop(path: &Path) -> String {
+    for _ in 0..16 {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(err) => return format!("NtQueryDirectoryFile-equivalent loop failed: {err}"),
+        };
+        if let Err(err) = entries.collect::<Result<Vec<_>, _>>() {
+            return format!("NtQueryDirectoryFile-equivalent loop failed: {err}");
+        }
+    }
+    "completed 16 baseline NtQueryDirectoryFile-equivalent reads before blocked retarget"
+        .to_string()
+}
+
+fn windows_release_label() -> String {
+    if cfg!(windows) {
+        "windows".to_string()
+    } else {
+        format!("blocked-on-{}", std::env::consts::OS)
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn fd_matrix(branch_a: &Path, branch_b: &Path, detail: &str) -> Vec<ProbeObservation> {
     let changed = branch_a.join("changed.txt");
     let old_only = branch_a.join("old-only.txt");
@@ -207,6 +545,7 @@ fn fd_matrix(branch_a: &Path, branch_b: &Path, detail: &str) -> Vec<ProbeObserva
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn watcher_matrix(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
     [
         (
@@ -235,6 +574,7 @@ fn watcher_matrix(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
     .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn mmap_page_cache(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
     let large = branch_a.join("large.bin");
     [
@@ -264,6 +604,7 @@ fn mmap_page_cache(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
     .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn mid_flight_syscalls(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
     [
         (
@@ -312,6 +653,7 @@ fn observation(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_read_only_fd(path: &Path) -> String {
     match File::open(path).and_then(|mut file| {
         let mut content = String::new();
@@ -323,6 +665,7 @@ fn probe_read_only_fd(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_read_write_fd(path: &Path) -> String {
     match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => format!(
@@ -333,6 +676,7 @@ fn probe_read_write_fd(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_append_fd(path: &Path) -> String {
     match OpenOptions::new().append(true).open(path) {
         Ok(file) => format!(
@@ -343,6 +687,7 @@ fn probe_append_fd(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_open_directory(path: &Path) -> String {
     match File::open(path) {
         Ok(file) => format!(
@@ -353,6 +698,7 @@ fn probe_open_directory(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_new_only_fixture(path: &Path) -> String {
     match fs::metadata(path) {
         Ok(meta) => format!("prepared new-branch-only fixture; len={} bytes", meta.len()),
@@ -360,6 +706,7 @@ fn probe_new_only_fixture(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_private_mmap(path: &Path) -> String {
     match File::open(path).and_then(|file| {
         // SAFETY: the file stays open while the map is created, and the probe
@@ -373,6 +720,7 @@ fn probe_private_mmap(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_shared_mmap(path: &Path) -> String {
     match OpenOptions::new().read(true).write(true).open(path).and_then(|file| {
         // SAFETY: the file is opened read-write and remains alive while the
@@ -391,6 +739,7 @@ fn probe_shared_mmap(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_sequential_read(path: &Path) -> String {
     match fs::read(path) {
         Ok(bytes) => format!("sequentially read {} bytes", bytes.len()),
@@ -398,6 +747,7 @@ fn probe_sequential_read(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_write_byte(path: &Path) -> String {
     match OpenOptions::new().append(true).open(path).and_then(|mut file| {
         file.write_all(&[])?;
@@ -408,6 +758,7 @@ fn probe_write_byte(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn probe_open_loop(path: &Path) -> String {
     for _ in 0..16 {
         if let Err(err) = File::open(path) {
@@ -417,6 +768,7 @@ fn probe_open_loop(path: &Path) -> String {
     "completed 16 baseline open() calls before blocked retarget".to_string()
 }
 
+#[cfg(target_os = "linux")]
 fn probe_stat_loop(path: &Path) -> String {
     for _ in 0..16 {
         if let Err(err) = fs::metadata(path) {
@@ -426,6 +778,7 @@ fn probe_stat_loop(path: &Path) -> String {
     "completed 16 baseline stat() calls before blocked retarget".to_string()
 }
 
+#[cfg(target_os = "linux")]
 fn probe_readdir_loop(path: &Path) -> String {
     for _ in 0..16 {
         let entries = match fs::read_dir(path) {
@@ -439,6 +792,7 @@ fn probe_readdir_loop(path: &Path) -> String {
     "completed 16 baseline readdir() calls before blocked retarget".to_string()
 }
 
+#[cfg(target_os = "linux")]
 fn probe_inotify_watch(path: &Path, mask: u32) -> String {
     let Some(path) = path_to_cstring(path) else {
         return format!("inotify path contains NUL: {}", path.display());
@@ -460,6 +814,7 @@ fn probe_inotify_watch(path: &Path, mask: u32) -> String {
     detail
 }
 
+#[cfg(target_os = "linux")]
 fn probe_fanotify_mount_mark(path: &Path) -> String {
     let Some(path) = path_to_cstring(path) else {
         return format!("fanotify path contains NUL: {}", path.display());
@@ -493,11 +848,13 @@ fn probe_fanotify_mount_mark(path: &Path) -> String {
     detail
 }
 
+#[cfg(target_os = "linux")]
 fn path_to_cstring(path: &Path) -> Option<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(path.as_os_str().as_bytes()).ok()
 }
 
+#[cfg(target_os = "linux")]
 fn close_fd(fd: RawFd) {
     if fd >= 0 {
         unsafe {
@@ -506,6 +863,7 @@ fn close_fd(fd: RawFd) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn linux_preflight() -> PreflightReport {
     let mut checks = Vec::new();
     checks.push(PreflightCheck {
@@ -542,6 +900,7 @@ fn linux_preflight() -> PreflightReport {
     PreflightReport { checks }
 }
 
+#[cfg(target_os = "linux")]
 fn real_retarget_driver_check() -> PreflightCheck {
     let requested = std::env::var_os("AH_RUN_REAL_LINUX_RETARGET_PROBE").is_some();
     PreflightCheck {
@@ -556,6 +915,7 @@ fn real_retarget_driver_check() -> PreflightCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn syscall_check<F>(name: &str, f: F) -> PreflightCheck
 where
     F: FnOnce() -> Result<String, std::io::Error>,
@@ -576,6 +936,7 @@ where
     }
 }
 
+#[cfg(target_os = "linux")]
 fn path_open_check(name: &str, path: &str) -> PreflightCheck {
     match fs::File::open(path) {
         Ok(_) => PreflightCheck {
@@ -593,6 +954,7 @@ fn path_open_check(name: &str, path: &str) -> PreflightCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn fork_unshare_check() -> PreflightCheck {
     syscall_check("unshare-mount-namespace", || {
         let child = unsafe { libc::fork() };
@@ -625,6 +987,7 @@ fn fork_unshare_check() -> PreflightCheck {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn effective_capabilities() -> Option<u64> {
     fs::read_to_string("/proc/self/status")
         .ok()?

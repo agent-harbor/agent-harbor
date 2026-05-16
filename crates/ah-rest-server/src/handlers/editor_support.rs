@@ -4,8 +4,9 @@
 //! Editor-support REST extensions for branch change manifests and dirty-buffer stash.
 
 use crate::editor_retarget::{
-    LinuxRetargetPlan, RetargetAttempt, attempt_linux_retarget, derive_branch_source_path,
-    linux_retarget_enabled, target_mount_path,
+    LinuxRetargetPlan, RetargetAttempt, attempt_linux_retarget, attempt_windows_retarget,
+    derive_branch_source_path, derive_windows_retarget_plan, linux_retarget_enabled,
+    target_mount_path, windows_retarget_enabled,
 };
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::file_content::raw_file_response;
@@ -172,7 +173,19 @@ pub async fn sandbox_retarget(
 
     let scope = resolve_editor_scope(&tenant_ctx, &state, &id).await?;
     let target = latest_branch_for_scope(&state, &scope)?;
-    let (retargeted, retarget_status, retarget_message) = if linux_retarget_enabled() {
+    let (retargeted, retarget_status, retarget_message) = if windows_retarget_enabled() {
+        match derive_windows_retarget_plan(request.editor_pid, &target.id) {
+            Ok(plan) => match attempt_windows_retarget(&plan) {
+                RetargetAttempt::Retargeted(message) => {
+                    (true, SandboxRetargetStatus::Retargeted, Some(message))
+                }
+                RetargetAttempt::Blocked(message) => {
+                    (false, SandboxRetargetStatus::Blocked, Some(message))
+                }
+            },
+            Err(message) => (false, SandboxRetargetStatus::Blocked, Some(message)),
+        }
+    } else if linux_retarget_enabled() {
         let source_path = derive_branch_source_path(
             scope.workspace_path.as_deref(),
             &request.current_branch_id,
