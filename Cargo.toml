@@ -429,6 +429,7 @@ validator = { version = "0.20", features = ["derive"] }
 which = "7.0"
 whoami = "2.1"
 winfsp-sys = { git = "https://github.com/SnowflakePowered/winfsp-rs", branch = "master" }
+x11rb = { version = "0.13", default-features = false }
 zstd = "0.13"
 
 # Email channel SMTP support

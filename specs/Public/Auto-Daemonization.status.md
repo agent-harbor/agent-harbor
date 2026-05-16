@@ -789,23 +789,54 @@ ah-tier1 --all-targets`, `cargo clippy -p ah-tier1 --all-targets
       full-suite-style `cargo nextest run --workspace --exclude
 agentfs-fuse-host -p ah-tier1 --no-run` under
       `scripts/run-test-suite.sh scripts/xvfb-run-test.sh`.)
-- [ ] L1b `cargo run -p ah-tier1` opens a hidden 800×600 Slint
+- [x] L1b `cargo run -p ah-tier1` opens a hidden 800×600 Slint
       window, registers Cmd+Shift+Space (configurable) as the global
-      hotkey via `global-hotkey`, and shows the window on hotkey
-      press. (Code path implemented in `Tier1Config`,
-      `LauncherController`, and `RegisteredHotKey`; left unchecked until
-      exercised in a real desktop session with global hotkey support.)
+      hotkey via `global-hotkey`, and shows the window on hotkey press.
+      Verified on 2026-05-16 with a fresh Xvfb X11 display. The
+      diagnostic path starts the real runtime hidden, registers the
+      default `shift+super+Space` hotkey through crates.io
+      `global-hotkey`, synthesizes that OS hotkey through the X Test
+      extension, and only then shows the Slint window.
+
+      <!-- cspell:disable -->
+      ```console
+      XCURSOR=/nix/store/c0z5kfib8j6xcmbkdknwkkqy38nwph4c-libXcursor-1.2.3
+      XI=/nix/store/frfb398wg8imfw5r0ac18gy389by0vap-libXi-1.8.2
+      DISPLAY=:203 XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 WINIT_UNIX_BACKEND=x11 WAYLAND_DISPLAY= LD_LIBRARY_PATH="$XCURSOR/lib:$XI/lib:${LD_LIBRARY_PATH:-}" cargo run -p ah-tier1 -- --verify-hotkey-x11 --verify-hotkey-x11-timeout-ms 5000
+      ```
+      <!-- cspell:enable -->
+
+      ```text
+      ah-tier1 verify-hotkey-x11: registered hotkey=shift+super+Space hidden=true size=800x600
+      ah-tier1 verify-hotkey-x11: visible=true
+      ```
+
 - [x] L1c Window dismisses on Esc; on focus loss; or on a second
       hotkey press. (`tests/hotkey_smoke.rs` drives a synthetic hotkey
       show, second-hotkey hide, Slint Escape key event, and a narrow
       Slint testing hook that focuses and clears the same `FocusScope`
       used by the UI. A broken Slint `focus-lost` callback no longer
       hides the window and fails the smoke test.)
-- [ ] L1d Idle CPU < 0.1 % when window is hidden (event-driven).
-      Verified with `top` / `pidstat` for 60 s. (Implementation is
-      event-driven via `GlobalHotKeyEvent::set_event_handler` and
-      `slint::invoke_from_event_loop`; left unchecked because no 60 s
-      desktop `top`/`pidstat` measurement was run.)
+- [x] L1d Idle CPU < 0.1 % when window is hidden (event-driven).
+      Verified with `/proc/self/stat` for 60 s on 2026-05-16 with a
+      fresh Xvfb X11 display. The hidden launcher registers the same
+      default `shift+super+Space` global hotkey, keeps the Slint window
+      hidden, samples `/proc/self/stat` over the full 60 s window, and
+      does not run the Slint window event loop while hidden.
+
+      <!-- cspell:disable -->
+      ```console
+      XCURSOR=/nix/store/c0z5kfib8j6xcmbkdknwkkqy38nwph4c-libXcursor-1.2.3
+      XI=/nix/store/frfb398wg8imfw5r0ac18gy389by0vap-libXi-1.8.2
+      DISPLAY=:204 XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 WINIT_UNIX_BACKEND=x11 WAYLAND_DISPLAY= LD_LIBRARY_PATH="$XCURSOR/lib:$XI/lib:${LD_LIBRARY_PATH:-}" cargo run -p ah-tier1 -- --measure-idle-cpu-seconds 60
+      ```
+      <!-- cspell:enable -->
+
+      ```text
+      ah-tier1 measure-idle-cpu: registered hotkey=shift+super+Space hidden=true duration_s=60.000
+      ah-tier1 measure-idle-cpu: elapsed_s=60.000 process_cpu_s=0.020000 cpu_percent=0.0333
+      ```
+
 - [x] L1e Smoke test (`crates/ah-tier1/tests/hotkey_smoke.rs`) using
       Slint's `i-slint-backend-testing` to drive a synthetic show
       event and assert the window becomes visible. (`cargo test -p

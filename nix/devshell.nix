@@ -302,6 +302,8 @@
         pkgs.xorg.libXdamage
         pkgs.xorg.libXext
         pkgs.xorg.libXfixes
+        pkgs.xorg.libXcursor
+        pkgs.xorg.libXi
         pkgs.xorg.libXrandr
         pkgs.mesa
         pkgs.libgbm

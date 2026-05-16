@@ -2170,9 +2170,11 @@ dependencies = [
  "anyhow",
  "global-hotkey",
  "i-slint-backend-testing",
+ "libc",
  "pkg-config",
  "slint",
  "tray-icon",
+ "x11rb",
 ]
 
 [[package]]
