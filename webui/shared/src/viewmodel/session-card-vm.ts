@@ -199,6 +199,9 @@ export interface SessionCardViewProps {
   /** Whether the Cancel button should be visible */
   canCancel: boolean;
 
+  /** Whether the Share button should be visible */
+  canShare?: boolean;
+
   // -- Change summary --
 
   /**
@@ -238,6 +241,9 @@ export interface SessionCardViewProps {
 
   /** Called when the Cancel button is clicked */
   onCancel: () => void;
+
+  /** Called when the Share button or context-menu share action is requested */
+  onShare?: () => void;
 }
 
 // =============================================================================
@@ -275,6 +281,9 @@ export interface SessionCardVMConfig {
   /** Whether the session can be cancelled (derived from live status) */
   canCancel: boolean;
 
+  /** Whether this session has a branch or snapshot that can be shared */
+  canShare?: boolean;
+
   /**
    * Pre-formatted change summary string (e.g. '3 files (+42 -18)').
    * Only meaningful for terminal session states.
@@ -289,6 +298,9 @@ export interface SessionCardVMConfig {
 
   /** Callback when the cancel button is clicked */
   onCancel: () => void;
+
+  /** Callback when share is requested */
+  onShare?: () => void;
 
   /**
    * Optional milestone progress data for running/completed sessions.
@@ -416,6 +428,11 @@ export class SessionCardVM {
     return this.config.canCancel;
   }
 
+  /** Whether the share action is visible. */
+  get canShare(): boolean {
+    return this.config.canShare ?? false;
+  }
+
   /** Pre-formatted change summary for terminal sessions. */
   get changeSummary(): string | undefined {
     return this.config.changeSummary;
@@ -456,6 +473,11 @@ export class SessionCardVM {
     return this.config.onCancel;
   }
 
+  /** Share action handler. */
+  get onShare(): (() => void) | undefined {
+    return this.config.onShare;
+  }
+
   // -- Convenience: produce the full props object --
 
   /**
@@ -481,6 +503,7 @@ export class SessionCardVM {
       activityLines: this.activityLines,
       canStop: this.canStop,
       canCancel: this.canCancel,
+      canShare: this.canShare,
       changeSummary: this.changeSummary,
       milestoneProgress: this.milestoneProgress ?? null,
       ...(this.pendingFeedbackCount != null
@@ -491,6 +514,7 @@ export class SessionCardVM {
       onSelect: this.onSelect,
       onStop: this.onStop,
       onCancel: this.onCancel,
+      ...(this.onShare != null ? { onShare: this.onShare } : {}),
     };
   }
 }

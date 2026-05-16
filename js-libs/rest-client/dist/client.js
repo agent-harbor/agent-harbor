@@ -1607,6 +1607,23 @@ export class ApiClient {
         });
     }
     /**
+     * Issues a short-lived public AgentFS share URL for a branch or snapshot.
+     */
+    async createAgentFsShare(request) {
+        return this.request('/agentfs/share', {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Revokes an AgentFS share capability token by revocation ID.
+     */
+    async deleteAgentFsShare(tokenId) {
+        return this.request(`/agentfs/share/${encodeURIComponent(tokenId)}`, {
+            method: 'DELETE',
+        });
+    }
+    /**
      * Diffs a session through its AgentFS snapshot anchors.
      */
     async diffSession(id) {

@@ -53,6 +53,12 @@ local function define_commands()
     nargs = "?",
   })
 
+  vim.api.nvim_create_user_command("AgentHarborShareTask", function(opts)
+    panel.share_task(opts.args ~= "" and opts.args or nil)
+  end, {
+    nargs = "?",
+  })
+
   vim.api.nvim_create_user_command("AgentHarborGoto", function(opts)
     uri.open(opts.args)
   end, {

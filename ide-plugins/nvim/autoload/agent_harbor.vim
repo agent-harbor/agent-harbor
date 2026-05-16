@@ -35,6 +35,7 @@ let s:state = {
       \ 'accordion_collapsed': v:false,
       \ 'timeline_cards': [],
       \ 'modified_files': [],
+      \ 'last_share': v:null,
       \ 'last_error': v:null,
       \ 'workspace': {
       \   'taskId': v:null,
@@ -262,6 +263,28 @@ function! s:SelectedBranchId() abort
   endfor
   let l:wanted = {}
   for l:sid in s:SessionIdsForTask(s:SelectedTaskId())
+    let l:wanted[l:sid] = v:true
+  endfor
+  for l:branch in s:state.branches
+    if has_key(l:wanted, s:BranchSessionId(l:branch))
+      return s:BranchId(l:branch)
+    endif
+  endfor
+  return v:null
+endfunction
+
+function! s:BranchIdForTask(task_id) abort
+  if a:task_id is v:null
+    return v:null
+  endif
+  for l:session in s:TaskSessions(a:task_id)
+    let l:branch = s:BranchIdFromSession(l:session)
+    if l:branch isnot v:null
+      return l:branch
+    endif
+  endfor
+  let l:wanted = {}
+  for l:sid in s:SessionIdsForTask(a:task_id)
     let l:wanted[l:sid] = v:true
   endfor
   for l:branch in s:state.branches
@@ -522,6 +545,7 @@ function! s:RenderLines() abort
     if s:SelectedBranchId() isnot v:null
       call add(l:lines, 'Branch: ' .. s:SelectedBranchId())
     endif
+    call add(l:lines, 'Actions: [Share Task] [Reply] [New Task]')
   else
     call add(l:lines, 'Focused: none')
   endif
@@ -819,6 +843,41 @@ function! agent_harbor#select_task(task_id) abort
   return agent_harbor#side_panel_state()
 endfunction
 
+function! agent_harbor#share_task(...) abort
+  let l:task_id = a:0 && a:1 !=# '' ? a:1 : s:SelectedTaskId()
+  if l:task_id is v:null || l:task_id ==# ''
+    throw 'No Agent Harbor task is selected'
+  endif
+  let l:branch_id = s:BranchIdForTask(l:task_id)
+  if l:branch_id is v:null || l:branch_id ==# ''
+    throw 'Task ' .. l:task_id .. ' does not have an AgentFS branch to share'
+  endif
+  let l:ttl = a:0 > 1 && a:2 !=# '' ? a:2 : '24h'
+  let l:share = s:Request('POST', '/agentfs/share', {
+        \ 'identifier': l:branch_id,
+        \ 'scope': 'branch',
+        \ 'ttl': l:ttl,
+        \ }, {'timeout_ms': 3000})
+  let l:url = s:Get(l:share, 'url')
+  if type(l:url) != v:t_string || l:url ==# ''
+    throw 'Share response did not include a URL'
+  endif
+  call setreg('"', l:url)
+  if has('clipboard')
+    call setreg('+', l:url)
+  endif
+  let s:state.last_share = {
+        \ 'taskId': l:task_id,
+        \ 'branchId': l:branch_id,
+        \ 'scope': 'branch',
+        \ 'ttl': l:ttl,
+        \ 'url': l:url,
+        \ 'response': l:share,
+        \ }
+  echom 'Agent Harbor share URL copied'
+  return l:url
+endfunction
+
 function! agent_harbor#toggle_accordion() abort
   let s:state.accordion_collapsed = !s:state.accordion_collapsed
   call s:Render()
@@ -943,9 +1002,10 @@ function! agent_harbor#side_panel_state() abort
         \   'taskId': l:selected,
         \   'agentCount': len(s:SelectedSessions()),
         \   'streamOptions': s:SessionIdsForTask(l:selected),
-        \   'actionRow': [],
+        \   'actionRow': ['share', 'reply', 'new-task'],
         \   'branchId': s:SelectedBranchId(),
         \ },
+        \ 'lastShare': deepcopy(s:state.last_share),
         \ 'focusedTitle': l:task is v:null ? v:null : s:TaskTitle(l:task),
         \ 'focusedStatus': l:task is v:null ? v:null : s:TaskStatus(l:task),
         \ 'replyRows': 0,

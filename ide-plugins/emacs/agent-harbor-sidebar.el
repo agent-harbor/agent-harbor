@@ -49,6 +49,11 @@
                  (const :tag "Open in new frame" new-frame))
   :group 'agent-harbor-sidebar)
 
+(defcustom agent-harbor-share-task-default-ttl "24h"
+  "Default TTL for `agent-harbor-share-task' URLs."
+  :type 'string
+  :group 'agent-harbor-sidebar)
+
 (defvar agent-harbor-sidebar--tasks nil)
 (defvar agent-harbor-sidebar--task-sessions (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--task-branches (make-hash-table :test #'equal))
@@ -63,6 +68,7 @@
 (defvar agent-harbor-sidebar--accordion-collapsed-p nil)
 (defvar agent-harbor-sidebar--last-error nil)
 (defvar agent-harbor-sidebar--refresh-timer nil)
+(defvar agent-harbor-sidebar-last-share nil)
 (defvar-local agent-harbor-preview nil)
 (defvar-local agent-harbor-preview-branch-id nil)
 (defvar-local agent-harbor-preview-path nil)
@@ -76,6 +82,7 @@
     (define-key map (kbd "+") #'agent-harbor-sidebar-new-task)
     (define-key map (kbd "N") #'agent-harbor-sidebar-new-task)
     (define-key map (kbd "O") #'agent-harbor-open-in-new-instance)
+    (define-key map (kbd "s") #'agent-harbor-share-task)
     (define-key map (kbd "C-c C-r") #'agent-harbor-reply-read-and-submit)
     (define-key map (kbd "C-c C-m") #'agent-harbor-reply-open-popup)
     (define-key map (kbd "C-c C-a") #'agent-harbor-reply-quick-approve)
@@ -581,6 +588,16 @@
                            mouse-face highlight
                            read-only t))))
 
+(defun agent-harbor-sidebar--insert-focused-action-row (task-id)
+  "Insert focused task actions for TASK-ID."
+  (let ((start (point)))
+    (insert "Actions: [Share Task] [Reply] [New Task]\n")
+    (add-text-properties start (point)
+                         `(agent-harbor-task-id ,task-id
+                           agent-harbor-action share-task
+                           mouse-face highlight
+                           read-only t))))
+
 (defun agent-harbor-sidebar--insert-feedback-banner (task-id feedback)
   "Insert pending feedback banner for TASK-ID and FEEDBACK."
   (let ((start (point)))
@@ -638,7 +655,9 @@
               (when-let ((session-id (agent-harbor-sidebar--selected-session-id)))
                 (insert (format "Session: %s\n" session-id)))
               (when-let ((branch (agent-harbor-sidebar--selected-branch-id)))
-                (insert (format "Branch: %s\n" branch))))
+                (insert (format "Branch: %s\n" branch)))
+              (agent-harbor-sidebar--insert-focused-action-row
+               (agent-harbor-sidebar--task-id task)))
           (insert "Focused: none\n"))
         (when-let* ((task-id (agent-harbor-sidebar--selected-task-id))
                     (feedback (agent-harbor-sidebar--pending-feedback-for-task task-id)))
@@ -706,10 +725,20 @@
                   (agent-harbor-sidebar--task-id task)))
           agent-harbor-sidebar--tasks))
 
+(defun agent-harbor-sidebar--run-action-at-point ()
+  "Run a sidebar action at point, returning non-nil when handled."
+  (pcase (get-text-property (point) 'agent-harbor-action)
+    ('share-task
+     (agent-harbor-share-task
+      (get-text-property (point) 'agent-harbor-task-id))
+     t)
+    (_ nil)))
+
 (defun agent-harbor-sidebar-select-task ()
   "Select and focus a task through `completing-read'."
   (interactive)
-  (unless (agent-harbor-sidebar-open-card-at-point)
+  (unless (or (agent-harbor-sidebar-open-card-at-point)
+              (agent-harbor-sidebar--run-action-at-point))
     (let* ((candidates (agent-harbor-sidebar--completion-candidates))
            (choice (completing-read "Agent Harbor task: "
                                     (mapcar #'car candidates)
@@ -736,6 +765,7 @@
   (interactive "e")
   (mouse-set-point event)
   (or (agent-harbor-sidebar-open-card-at-point)
+      (agent-harbor-sidebar--run-action-at-point)
       (agent-harbor-sidebar-select-task)))
 
 (defun agent-harbor-sidebar--preview-banner (branch-id path)
@@ -859,6 +889,33 @@
   (interactive)
   (agent-harbor-task-entry-open))
 
+(defun agent-harbor-share-task (&optional task-id ttl)
+  "Create and copy a scoped share URL for TASK-ID using TTL."
+  (interactive)
+  (let* ((task-id (or task-id
+                      (get-text-property (point) 'agent-harbor-task-id)
+                      (agent-harbor-sidebar--selected-task-id)))
+         (branch-id (and task-id (agent-harbor-sidebar--branch-id-for-task task-id)))
+         (ttl (or ttl agent-harbor-share-task-default-ttl)))
+    (unless task-id
+      (user-error "No Agent Harbor task is selected"))
+    (unless branch-id
+      (user-error "Task %s does not have an AgentFS branch to share" task-id))
+    (let* ((share (agent-harbor-rest-create-agentfs-share branch-id "branch" ttl))
+           (url (agent-harbor-sidebar--get "url" share)))
+      (unless (and (stringp url) (not (string-empty-p url)))
+        (user-error "Share response did not include a URL"))
+      (kill-new url)
+      (setq agent-harbor-sidebar-last-share
+            `((taskId . ,task-id)
+              (branchId . ,branch-id)
+              (scope . "branch")
+              (ttl . ,ttl)
+              (url . ,url)
+              (response . ,share)))
+      (message "Agent Harbor share URL copied")
+      url)))
+
 (defun agent-harbor-sidebar-test-select-task (task-id)
   "Select TASK-ID by exercising the same completion function as RET."
   (let* ((candidate (car (rassoc task-id (agent-harbor-sidebar--completion-candidates)))))
@@ -922,11 +979,12 @@
                       (agentCount . ,(length sessions))
                       (streamOptions . ,(vconcat
                                          (mapcar #'agent-harbor-sidebar--session-id sessions)))
-                      (actionRow . ,(vconcat '("reply" "new-task")))
+                      (actionRow . ,(vconcat '("share" "reply" "new-task")))
                       (branchId . ,(agent-harbor-sidebar--selected-branch-id))))
       (selectedTaskId . ,task-id)
       (selectedSessionId . ,(agent-harbor-sidebar--selected-session-id))
       (selectedBranchId . ,(agent-harbor-sidebar--selected-branch-id))
+      (lastShare . ,agent-harbor-sidebar-last-share)
       (focusedTitle . ,(and task (agent-harbor-sidebar--task-title task)))
       (focusedStatus . ,(and task (agent-harbor-sidebar--task-status task)))
       (pendingFeedbackTaskIds . ,(vconcat (agent-harbor-sidebar--pending-feedback-task-ids)))

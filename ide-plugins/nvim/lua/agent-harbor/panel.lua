@@ -26,6 +26,7 @@ local state = {
   task_diff_files = {},
   task_diff_status = {},
   task_feedback = {},
+  last_share = nil,
   sse_clients = {},
   sse_event_count = 0,
   refresh_scheduled = false,
@@ -817,6 +818,7 @@ function M.render()
     if selected_branch_id() then
       add_line(lines, "Branch: " .. selected_branch_id())
     end
+    add_line(lines, "Actions: [Share Task] [Reply] [New Task]", { task_id = task_id(task), share_action = true })
   else
     add_line(lines, "Focused: none")
   end
@@ -1114,7 +1116,9 @@ function M.select_task_at_cursor()
   end
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local meta = state.line_map[row]
-  if meta and meta.task_id then
+  if meta and meta.share_action then
+    M.share_task(meta.task_id)
+  elseif meta and meta.task_id then
     M.select_task(meta.task_id)
   elseif meta and meta.accordion_header then
     M.toggle_accordion()
@@ -1129,6 +1133,34 @@ end
 
 function M.quick_reject(comment)
   return reply.quick_reject(comment)
+end
+
+function M.share_task(id, ttl)
+  local target_task_id = id or selected_task_id()
+  if not target_task_id then
+    error("No Agent Harbor task is selected")
+  end
+  local branch = branch_id_for_task(target_task_id)
+  if not branch then
+    error("Task " .. target_task_id .. " does not have an AgentFS branch to share")
+  end
+  local response = rest.create_agentfs_share(daemon.endpoint, branch, "branch", ttl or "24h")
+  local url = response and response.url or nil
+  if type(url) ~= "string" or url == "" then
+    error("Share response did not include a URL")
+  end
+  vim.fn.setreg('"', url)
+  pcall(vim.fn.setreg, "+", url)
+  state.last_share = {
+    taskId = target_task_id,
+    branchId = branch,
+    scope = "branch",
+    ttl = ttl or "24h",
+    url = url,
+    response = response,
+  }
+  vim.notify("Agent Harbor share URL copied", vim.log.levels.INFO)
+  return url
 end
 
 function M.side_panel_state()
@@ -1203,7 +1235,7 @@ function M.side_panel_state()
       taskId = selected_id,
       agentCount = #selected_sessions(),
       streamOptions = selected_id and session_ids_for_task(selected_id) or {},
-      actionRow = { "reply", "new-task" },
+      actionRow = { "share", "reply", "new-task" },
       branchId = selected_branch_id(),
     },
     focusedTitle = task and task_title(task) or nil,
@@ -1229,6 +1261,7 @@ function M.side_panel_state()
       error = state.last_error,
       activeSseCount = active_sse_count,
     },
+    lastShare = state.last_share,
     accordionCollapsed = state.accordion_collapsed and true or false,
     timelineEventCount = history_total,
     sseEventCount = state.sse_event_count,

@@ -176,6 +176,46 @@ async fn test_cli_branch_share_prints_token_url() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cli_branch_share_defaults_to_clipboard_ready_url() -> Result<()> {
+    let mut log = TestLog::new("branch-share-default-url");
+    let temp = tempfile::tempdir()?;
+    let ah_home = temp.path().join("ah-home");
+    fs::create_dir_all(&ah_home)?;
+    let capture = Capture::default();
+    let server = start_share_stub(capture.clone()).await?;
+
+    let stdout = run_ah_stdout(
+        &ah_home,
+        temp.path(),
+        &[
+            "branch",
+            "share",
+            "branch-cli-1",
+            "--remote-server",
+            &server.base_url,
+        ],
+    )?;
+    log.record(format!("stdout={stdout}"));
+
+    assert_eq!(
+        stdout.trim(),
+        "agent-harbor://fs/branch/branch-cli-1?host=http%3A%2F%2F127.0.0.1%3A1&token=raw-token-redacted-in-cli-test"
+    );
+    let request = capture
+        .request
+        .lock()
+        .expect("capture mutex")
+        .clone()
+        .expect("CLI should POST share request");
+    assert_eq!(request.identifier, "branch-cli-1");
+    assert_eq!(request.scope, "branch");
+    assert_eq!(request.ttl, "24h");
+
+    server.stop().await;
+    Ok(())
+}
+
 #[test]
 fn test_cli_branch_share_rejects_invalid_duration() -> Result<()> {
     let mut log = TestLog::new("branch-share-invalid-duration");

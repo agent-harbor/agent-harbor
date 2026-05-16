@@ -396,6 +396,14 @@ function M.create_agentfs_import(base_url, source_url, token, opts)
   return M.post_json(M.api_base_url(base_url) .. "/agentfs/imports", body, opts)
 end
 
+function M.create_agentfs_share(base_url, identifier, scope, ttl, opts)
+  return M.post_json(M.api_base_url(base_url) .. "/agentfs/share", {
+    identifier = identifier,
+    scope = scope,
+    ttl = ttl,
+  }, opts)
+end
+
 function M.branch_status(base_url, branch_id, opts)
   return M.get_json(M.api_base_url(base_url) .. "/agentfs/branches/" .. path_escape(branch_id) .. "/status", opts)
 end

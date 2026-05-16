@@ -51,12 +51,15 @@ import type {
   CreateAgentFsBranchRequest,
   CreateAgentFsImportRequest,
   CreateAgentFsImportResponse,
+  CreateAgentFsShareRequest,
+  CreateAgentFsShareResponse,
   CreateOrgRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
   DeleteOrgConfirmation,
   DeleteSnapshotResponse,
   DeleteAgentFsBranchResponse,
+  DeleteAgentFsShareResponse,
   CreateTaskResponse,
   DraftCreate,
   DraftTask,
@@ -2030,6 +2033,27 @@ export class ApiClient {
     return this.request('/agentfs/imports', {
       method: 'POST',
       body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Issues a short-lived public AgentFS share URL for a branch or snapshot.
+   */
+  async createAgentFsShare(
+    request: CreateAgentFsShareRequest,
+  ): Promise<CreateAgentFsShareResponse> {
+    return this.request('/agentfs/share', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Revokes an AgentFS share capability token by revocation ID.
+   */
+  async deleteAgentFsShare(tokenId: string): Promise<DeleteAgentFsShareResponse> {
+    return this.request(`/agentfs/share/${encodeURIComponent(tokenId)}`, {
+      method: 'DELETE',
     });
   }
 

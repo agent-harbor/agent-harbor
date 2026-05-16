@@ -272,7 +272,15 @@ button {
   min-width: 0;
 }
 
-.ah-task-open-window {
+.ah-task-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ah-task-open-window,
+.ah-task-share {
   min-width: 92px;
   max-width: 118px;
   padding: 4px 6px;
@@ -285,8 +293,19 @@ button {
   white-space: normal;
 }
 
-.ah-task-open-window:hover {
+.ah-task-share {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+.ah-task-open-window:hover,
+.ah-task-share:hover {
   background: var(--vscode-button-hoverBackground, var(--vscode-button-secondaryBackground));
+}
+
+.ah-task-share:disabled {
+  cursor: not-allowed;
+  opacity: 0.62;
 }
 
 @keyframes ah-feedback-pulse {

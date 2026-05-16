@@ -278,6 +278,18 @@
       (setq payload (append payload `((token . ,token)))))
     (agent-harbor-rest-json-request "POST" url payload)))
 
+(defun agent-harbor-rest-create-agentfs-share (identifier scope ttl &optional base-url)
+  "Create a public AgentFS share URL for IDENTIFIER with SCOPE and TTL."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/agentfs/share")))
+    (agent-harbor-rest-json-request
+     "POST"
+     url
+     `((identifier . ,identifier)
+       (scope . ,scope)
+       (ttl . ,ttl)))))
+
 (defun agent-harbor-rest-branch-status-raw (branch-id &optional base-url)
   "Return AgentFS branch status for BRANCH-ID from BASE-URL."
   (let ((url (concat (agent-harbor-rest-api-base-url

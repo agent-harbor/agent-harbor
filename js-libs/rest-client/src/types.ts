@@ -4021,6 +4021,26 @@ export interface CreateAgentFsImportResponse {
   sourceUrl: string;
 }
 
+export interface CreateAgentFsShareRequest {
+  identifier: string;
+  scope: 'branch' | 'snapshot' | string;
+  ttl: string;
+}
+
+export interface CreateAgentFsShareResponse {
+  tokenId: string;
+  token: string;
+  identifier: string;
+  scope: string;
+  expiresAt: string;
+  url: string;
+}
+
+export interface DeleteAgentFsShareResponse {
+  tokenId: string;
+  revoked: boolean;
+}
+
 export interface SessionFileDocument {
   blob: Blob;
   status: number;

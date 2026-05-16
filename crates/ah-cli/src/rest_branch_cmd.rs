@@ -97,8 +97,8 @@ pub struct RestBranchShareArgs {
     pub branch_id: String,
     /// Token lifetime, e.g. 30s, 15m, 2h, or 1d.
     #[arg(long = "expires")]
-    pub expires: String,
-    /// Print the share URL with the bearer token in the query string.
+    pub expires: Option<String>,
+    /// Include the bearer token in the share URL. Accepted for compatibility; branch shares are tokenized by default.
     #[arg(long = "token")]
     pub token: bool,
 }
@@ -221,22 +221,22 @@ impl RestBranchFileArgs {
 
 impl RestBranchShareArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
-        validate_duration_hint(&self.expires)?;
+        let expires = self.expires.unwrap_or_else(|| "24h".to_string());
+        validate_duration_hint(&expires)?;
         let target = self.rest.client(config)?;
         let response = target
             .rest_client()
             .create_agentfs_share(&CreateAgentFsShareRequest {
                 identifier: self.branch_id,
                 scope: "branch".to_string(),
-                ttl: self.expires,
+                ttl: expires,
             })
             .await?;
         if json {
             print_json(&response)
-        } else if self.token {
-            write_stdout_line(response.url)
         } else {
-            write_stdout_line(response.token_id)
+            let _ = self.token;
+            write_stdout_line(response.url)
         }
     }
 }

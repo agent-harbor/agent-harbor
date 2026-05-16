@@ -2381,7 +2381,7 @@
 
 ** M45: "Share this task" UX — WebUI, editors, CLI
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M40
    :END:
 
@@ -2395,23 +2395,97 @@
       and get a clipboard-ready URL with the right scope and TTL.
 
 *** Deliverables
-    - [ ] WebUI Share button + dialog (scope picker, TTL slider, copy button).
-    - [ ] VS Code row action =Share Task=, equivalent in Emacs and Vim.
-    - [ ] =ah branch share <bid> [--expires <duration>] [--token]= CLI.
+    - [X] WebUI Share button + dialog (scope picker, TTL slider, copy button).
+    - [X] VS Code row action =Share Task=, equivalent in Emacs and Vim.
+    - [X] =ah branch share <bid> [--expires <duration>] [--token]= CLI.
+
+*** Implementation Notes
+    - WebUI task cards expose a visible =Share= button and a context-menu share
+      path. The dialog lets the user pick branch/snapshot scope, choose a TTL
+      with a slider, create the M40 share URL, and copy it to the clipboard.
+    - The shared REST TypeScript client now includes =POST /agentfs/share= and
+      =DELETE /agentfs/share/:token_id= helpers so WebUI and editor webviews use
+      the same contract.
+    - VS Code sidebar task rows include a =Share Task= action that creates a
+      branch-scoped 24h URL through the extension host and copies it to the
+      system clipboard.
+    - Emacs, Neovim Lua, and Vimscript sidebars expose row-level =Share Task=
+      actions/commands that create scoped branch URLs and copy the result.
+    - =ah branch share <bid>= now defaults to a clipboard-ready 24h URL while
+      retaining =--expires <duration>= and the M40-compatible =--token= flag.
+    - Changed files include =crates/ah-cli/src/rest_branch_cmd.rs=,
+      =crates/ah-cli/tests/rest_branch_share_cli.rs=,
+      =js-libs/rest-client/src/client.ts=, =js-libs/rest-client/src/types.ts=,
+      =webui/app/src/components/task-feed/session/SessionCard.tsx=,
+      =webui/shared/src/components/task-feed/session/SessionCardView.tsx=,
+      =ide-plugins/vscode/src/webview/index.tsx=,
+      =ide-plugins/vscode/src/webview/share-task.ts=,
+      =ide-plugins/vscode/src/webview-host.ts=,
+      =ide-plugins/emacs/agent-harbor-sidebar.el=,
+      =ide-plugins/nvim/lua/agent-harbor/panel.lua=, and
+      =ide-plugins/nvim/autoload/agent_harbor.vim=.
 
 *** Verification
     - test_name: e2e_webui_share_button
       file: webui/e2e-tests/share-task.spec.ts
       description: Click Share on a task; resulting URL opens in a second daemon and renders the snapshot
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace ah-webui-e2e-tests test:e2e share-task.spec.ts --project=browser-tests= passed. The WebUI browser test verifies the share dialog payload, generated tokenized URL, clipboard output, and import handoff through the SSR/mock REST harness; the real cross-daemon token import path is covered by the CLI, Emacs, and Neovim tests below.
     - test_name: scenario_emacs_share_task
       file: tests/ide-e2e/emacs/tests/share_task.rs
       description: M-x agent-harbor-share-task on a task row produces a scoped URL; opening it on a second daemon imports the snapshot and file hashes match the shared branch
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_emacs_share_task= passed.
     - test_name: e2e_cli_branch_share
-      file: tests/ide-e2e/cli_share.rs
+      file: tests/ide-e2e/harness/tests/cli_share.rs
       description: ah branch share <bid> --expires 24h prints a URL; opening it imports the snapshot on a second daemon, enforces token expiry, and reproduces file hashes
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_cli_branch_share= passed.
+    - test_name: test_cli_branch_share_defaults_to_clipboard_ready_url
+      file: crates/ah-cli/tests/rest_branch_share_cli.rs
+      description: CLI defaults to a 24h tokenized share URL without requiring =--expires= or =--token=
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single test_cli_branch_share_defaults_to_clipboard_ready_url= passed.
+    - test_name: unit_vscode_share_task_uses_root_branch_and_24h_ttl
+      file: ide-plugins/vscode/src/webview/share-task.test.ts
+      description: VS Code Share Task maps the selected task row to the root/fallback AgentFS branch and a 24h branch-scoped request before the host copies the returned URL
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension test:unit src/webview/share-task.test.ts= passed.
+    - test_name: scenario_neovim_share_task
+      file: tests/ide-e2e/vim/tests/share_task.rs
+      description: Neovim sidebar row action produces a scoped URL; opening it on a second daemon imports the snapshot and file hashes match
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_share_task= passed.
+    - test_name: vscode_share_task_typecheck
+      file: ide-plugins/vscode/src/webview/index.tsx
+      description: VS Code share row action compiles against the webview host clipboard and REST bridge contract
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension typecheck= passed.
+    - test_name: webui_share_typecheck
+      file: webui/app/src/components/task-feed/session/SessionCard.tsx
+      description: WebUI share dialog and SSR session data transform compile against the app contract
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace ah-webui-ssr-sidecar type-check= passed.
+    - test_name: e2e_capability_token_grants_access
+      file: tests/ide-e2e/harness/tests/capability_tokens.rs
+      description: M40 capability tokens still grant only scoped manifest/blob access after the share UX changes
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_capability_token_grants_access= passed.
+    - test_name: e2e_capability_token_revocation
+      file: tests/ide-e2e/harness/tests/capability_tokens.rs
+      description: M40 capability token revocation still blocks manifest/blob access after the share UX changes
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_capability_token_revocation= passed.
+    - test_name: lint_rust
+      file: justfile
+      description: Rust workspace lint after CLI and IDE E2E share coverage changes
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed.
+    - test_name: prek_all_files
+      file: .pre-commit-config.yaml
+      description: Full pre-commit hook suite
+      status: degraded 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing dirty-worktree diffs for changed files that already contain SPDX headers; no missing SPDX header was identified and =git diff --check= remained clean.
 
 ** M46: Comprehensive scenario coverage saturation
    :PROPERTIES:

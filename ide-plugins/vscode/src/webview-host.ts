@@ -65,6 +65,7 @@ const ALLOWED_REST_METHODS = new Set([
   'listFeedback',
   'respondToFeedback',
   'getTaskMilestones',
+  'createAgentFsShare',
 ]);
 
 interface AgentFsPreviewRequest {
@@ -341,6 +342,15 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
 
     if (method === 'stopAlwaysOnVoice') {
       return this.stopAlwaysOnVoice(args);
+    }
+
+    if (method === 'copyTextToClipboard') {
+      const [text] = args;
+      if (typeof text !== 'string' || text.length === 0) {
+        throw new Error('copyTextToClipboard requires non-empty text');
+      }
+      await vscode.env.clipboard.writeText(text);
+      return { copied: true };
     }
 
     const client = await this.daemonClient();

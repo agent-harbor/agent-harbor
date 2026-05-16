@@ -18,6 +18,7 @@
     "tests/**/*",
     "test-helpers/**/*",
     "reporters/**/*",
+    "*.spec.ts",
     "playwright.config.ts",
     "global.d.ts"
   ],
@@ -25,4 +26,3 @@
     "node_modules"
   ]
 }
-

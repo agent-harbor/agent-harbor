@@ -68,6 +68,9 @@ export interface MockSessionInput {
   endedAt?: string | null;
   parentSessionIds?: string[];
   continuesFrom?: string;
+  agentfsBranchId?: string;
+  baseSnapshot?: { kind: string; id: string; contentId?: string };
+  headSnapshot?: { kind: string; id: string; contentId?: string };
 }
 
 /**
@@ -360,6 +363,9 @@ export class TestContext {
         ended_at: session.endedAt || null,
         parentSessionIds: session.parentSessionIds || [],
         ...(session.continuesFrom ? { continuesFrom: session.continuesFrom } : {}),
+        ...(session.agentfsBranchId ? { agentfsBranchId: session.agentfsBranchId } : {}),
+        ...(session.baseSnapshot ? { baseSnapshot: session.baseSnapshot } : {}),
+        ...(session.headSnapshot ? { headSnapshot: session.headSnapshot } : {}),
         links: session.links || {
           self: `/api/v1/sessions/${sessionId}`,
           events: `/api/v1/sessions/${sessionId}/events`,

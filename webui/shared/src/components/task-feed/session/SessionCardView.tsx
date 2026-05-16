@@ -57,6 +57,13 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       }}
       tabindex={props.isSelected ? '0' : '-1'}
       onClick={props.onSelect}
+      onContextMenu={event => {
+        if (!props.canShare || !props.onShare) {
+          return;
+        }
+        event.preventDefault();
+        props.onShare();
+      }}
     >
       {/* Floating label title - positioned on border like fieldset legend */}
       <div
@@ -157,6 +164,25 @@ export const SessionCardView = (props: SessionCardViewProps) => {
 
           {/* Action buttons - right-aligned, won't collide with metadata */}
           <div class="flex gap-2 flex-shrink-0 ml-3">
+            <Show when={props.canShare && props.onShare}>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  props.onShare?.();
+                }}
+                class={`
+                  px-2.5 py-1 rounded text-[9px]
+                  bg-surface-hover text-secondary border border-bdr
+                  hover:bg-surface-overlay hover:text-primary transition-colors
+                  focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
+                  cursor-pointer
+                `}
+                aria-label="Share task"
+                data-testid="task-share-button"
+              >
+                Share
+              </button>
+            </Show>
             <Show when={props.canStop}>
               <button
                 onClick={e => {

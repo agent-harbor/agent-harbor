@@ -28,11 +28,13 @@ import type {
   FeedbackResponseItem,
   RespondToFeedbackRequest,
   SessionEvent,
+  CreateAgentFsShareResponse,
 } from '@agent-harbor/webui-shared/api';
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { render } from 'solid-js/web';
 
 import { createAgentHarborWebviewBridge, type SidebarPersistedState } from './api-bridge.js';
+import { createShareTaskRequest } from './share-task.js';
 import './styles.css';
 
 type SessionStatus =
@@ -705,6 +707,8 @@ function App() {
   const [lastAgentFsPreviewUri, setLastAgentFsPreviewUri] = createSignal('');
   const [lastAgentFsPreviewStatus, setLastAgentFsPreviewStatus] = createSignal('');
   const [lastAgentFsPreviewError, setLastAgentFsPreviewError] = createSignal('');
+  const [lastShareTaskId, setLastShareTaskId] = createSignal('');
+  const [lastShareStatus, setLastShareStatus] = createSignal('');
   const [isRefreshing, setIsRefreshing] = createSignal(false);
   const [sseEventCount, setSseEventCount] = createSignal(0);
   const subscriptions = new Map<string, () => void>();
@@ -1018,6 +1022,31 @@ function App() {
     }
   };
 
+  const shareTask = async (group: TaskGroup) => {
+    selectTask(group);
+    const request = createShareTaskRequest(group);
+    if (request === undefined) {
+      setLastShareTaskId(group.taskId);
+      setLastShareStatus('failed');
+      setError(`Task ${group.taskId} does not have an AgentFS branch to share`);
+      return;
+    }
+    try {
+      setLastShareTaskId(group.taskId);
+      setLastShareStatus('creating');
+      const response = await bridge.request<CreateAgentFsShareResponse>(
+        'createAgentFsShare',
+        request,
+      );
+      await bridge.request('copyTextToClipboard', response.url);
+      setLastShareStatus('copied');
+      setError(undefined);
+    } catch (shareError) {
+      setLastShareStatus('failed');
+      setError(shareError instanceof Error ? shareError.message : String(shareError));
+    }
+  };
+
   const applyWorkspaceDefaults = async () => {
     try {
       const defaults = await bridge.request<WorkspaceDefaults>('resolveWorkspaceDefaults');
@@ -1303,6 +1332,8 @@ function App() {
       data-agentfs-last-preview-uri={lastAgentFsPreviewUri()}
       data-agentfs-last-preview-status={lastAgentFsPreviewStatus()}
       data-agentfs-last-preview-error={lastAgentFsPreviewError()}
+      data-last-share-task-id={lastShareTaskId()}
+      data-last-share-status={lastShareStatus()}
     >
       <header class="ah-header" data-testid="sidebar-header">
         <div>
@@ -1398,18 +1429,34 @@ function App() {
                                 </Show>
                               </span>
                             </div>
-                            <button
-                              class="ah-task-open-window"
-                              type="button"
-                              data-testid="active-task-open-window"
-                              title="Open in new window"
-                              onClick={event => {
-                                event.stopPropagation();
-                                void focusOrOpenTaskBranch(group, true);
-                              }}
-                            >
-                              Open in new window
-                            </button>
+                            <div class="ah-task-actions">
+                              <button
+                                class="ah-task-open-window"
+                                type="button"
+                                data-testid="active-task-open-window"
+                                title="Open in new window"
+                                onClick={event => {
+                                  event.stopPropagation();
+                                  void focusOrOpenTaskBranch(group, true);
+                                }}
+                              >
+                                Open in new window
+                              </button>
+                              <button
+                                class="ah-task-share"
+                                type="button"
+                                data-testid="active-task-share"
+                                title="Share Task"
+                                aria-label={`Share Task ${group.title}`}
+                                disabled={lastShareStatus() === 'creating'}
+                                onClick={event => {
+                                  event.stopPropagation();
+                                  void shareTask(group);
+                                }}
+                              >
+                                Share
+                              </button>
+                            </div>
                           </div>
                         );
                       }}

@@ -110,7 +110,7 @@ const nixBrowserLaunchOptions = useFirefox
     : {};
 
 export default defineConfig({
-  testDir: './tests',
+  testDir: '.',
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
@@ -175,6 +175,7 @@ export default defineConfig({
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',
         '**/complete-rest-m13-open-ide-modes.spec.ts',
         '**/complete-rest-m17-custom-form-feedback.spec.ts',
+        '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',
       ],
     },
