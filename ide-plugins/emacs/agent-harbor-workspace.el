@@ -42,6 +42,9 @@ dirty buffers after clearing their modified flag."
 (defvar agent-harbor-workspace--current-task-id nil)
 (defvar agent-harbor-workspace--current-branch-id nil)
 (defvar agent-harbor-workspace--current-root nil)
+(defvar agent-harbor-workspace--last-retarget nil)
+(defvar agent-harbor-workspace--retarget-call-count 0)
+(defvar agent-harbor-workspace--watch-cycle-count 0)
 (defvar agent-harbor-workspace--stashed-paths (make-hash-table :test #'equal))
 (defvar agent-harbor-workspace--managed-watch-descriptors nil)
 (defvar agent-harbor-workspace-prompt-function nil
@@ -88,6 +91,10 @@ Each function is called with (NEW-TASK-ID MANIFEST).")
 (defun agent-harbor-workspace--branch-updated-at (branch)
   "Return updated-at string from BRANCH."
   (or (agent-harbor-workspace--get "updatedAt" branch) ""))
+
+(defun agent-harbor-workspace-sandboxed-p ()
+  "Return non-nil when this Emacs process is in Agent Harbor sandboxed mode."
+  (equal (getenv "AH_SANDBOXED") "1"))
 
 (defun agent-harbor-workspace--latest-branch (session-ids)
   "Return latest branch alist for SESSION-IDS."
@@ -340,6 +347,8 @@ old branch bytes cannot remain visible after manifest-driven re-rooting."
 
 (defun agent-harbor-workspace--cycle-file-notify-watches (old-root new-root)
   "Remove file notification watches associated with OLD-ROOT or NEW-ROOT."
+  (setq agent-harbor-workspace--watch-cycle-count
+        (1+ agent-harbor-workspace--watch-cycle-count))
   (dolist (watch (copy-sequence agent-harbor-workspace--managed-watch-descriptors))
     (agent-harbor-workspace--remove-watch watch))
   (setq agent-harbor-workspace--managed-watch-descriptors nil)
@@ -386,9 +395,61 @@ old branch bytes cannot remain visible after manifest-driven re-rooting."
   (setq agent-harbor-workspace--current-task-id task-id
         agent-harbor-workspace--current-branch-id branch-id
         agent-harbor-workspace--current-root
-        (agent-harbor-workspace--normalize-directory new-root))
+        (agent-harbor-workspace--normalize-directory new-root)
+        agent-harbor-workspace--last-retarget
+        `((status . "not-requested")
+          (message . "initial focus only")
+          (retargeted . :false)
+          (fallback . :false)
+          (action . "initialized-current-task")))
   (setq-default default-directory agent-harbor-workspace--current-root)
   (run-hook-with-args 'agent-harbor-after-reroot-hook task-id nil))
+
+(defun agent-harbor-workspace--request-manifest
+    (new-task-id current-branch-id target-branch-id old-root target-root)
+  "Return retarget/diff manifest response for NEW-TASK-ID.
+When `AH_SANDBOXED=1', call the daemon sandbox-retarget endpoint.  Otherwise
+keep the existing sandbox-diff behavior.  The returned alist contains the
+change manifest plus local diagnostics used by tests and user-visible state."
+  (let* ((sandboxed (agent-harbor-workspace-sandboxed-p))
+         (response (if sandboxed
+                       (progn
+                         (setq agent-harbor-workspace--retarget-call-count
+                               (1+ agent-harbor-workspace--retarget-call-count))
+                         (agent-harbor-rest-sandbox-retarget
+                          new-task-id current-branch-id))
+                     (agent-harbor-rest-sandbox-diff
+                      new-task-id current-branch-id target-branch-id)))
+         (status (format "%s"
+                         (or (agent-harbor-workspace--get "retarget_status" response)
+                             (agent-harbor-workspace--get "retargetStatus" response)
+                             "not-requested")))
+         (message (or (agent-harbor-workspace--get "retarget_message" response)
+                      (agent-harbor-workspace--get "retargetMessage" response)
+                      (if sandboxed
+                          "sandbox-retarget returned no diagnostic message"
+                        "sandbox-diff manifest only")))
+         (retargeted (eq (agent-harbor-workspace--get "retargeted" response) t))
+         (effective-root (if retargeted old-root target-root))
+         (fallback (and sandboxed (not retargeted))))
+    (setq agent-harbor-workspace--last-retarget
+          `((status . ,status)
+            (message . ,(if fallback
+                            (format "%s; fallback/editor-level reroot to %s"
+                                    message target-root)
+                          message))
+            (retargeted . ,(if retargeted t :false))
+            (fallback . ,(if fallback t :false))
+            (action . ,(cond
+                        (retargeted "retargeted")
+                        (fallback "fallback/editor-level-reroot")
+                        (t "sandbox-diff")))
+            (fromBranchId . ,current-branch-id)
+            (toBranchId . ,target-branch-id)
+            (oldRoot . ,old-root)
+            (targetRoot . ,target-root)
+            (effectiveRoot . ,effective-root)))
+    (cons `(effectiveRoot . ,effective-root) response)))
 
 ;;;###autoload
 (defun agent-harbor-workspace-reroot (new-task-id session-ids &optional new-branch-id)
@@ -408,21 +469,24 @@ metadata."
       (unless (equal target-branch-id agent-harbor-workspace--current-branch-id)
         (let* ((old-task-id agent-harbor-workspace--current-task-id)
                (old-root agent-harbor-workspace--current-root)
-               (manifest (agent-harbor-rest-sandbox-diff
+               (manifest (agent-harbor-workspace--request-manifest
                           new-task-id
                           agent-harbor-workspace--current-branch-id
-                          target-branch-id)))
+                          target-branch-id
+                          old-root
+                          target-root))
+               (effective-root (agent-harbor-workspace--get "effectiveRoot" manifest)))
           (agent-harbor-workspace--handle-modified-buffers old-task-id old-root)
-          (agent-harbor-workspace--cycle-file-notify-watches old-root target-root)
+          (agent-harbor-workspace--cycle-file-notify-watches old-root effective-root)
           (agent-harbor-workspace--apply-manifest-to-buffers
-           old-root target-root manifest)
-          (agent-harbor-workspace--update-default-directories old-root target-root)
+           old-root effective-root manifest)
+          (agent-harbor-workspace--update-default-directories old-root effective-root)
           (setq agent-harbor-workspace--current-task-id new-task-id
                 agent-harbor-workspace--current-branch-id target-branch-id
                 agent-harbor-workspace--current-root
-                (agent-harbor-workspace--normalize-directory target-root))
-          (agent-harbor-workspace--restore-stash new-task-id target-root)
-          (agent-harbor-workspace--refresh-vc-and-magit target-root)
+                (agent-harbor-workspace--normalize-directory effective-root))
+          (agent-harbor-workspace--restore-stash new-task-id effective-root)
+          (agent-harbor-workspace--refresh-vc-and-magit effective-root)
           (run-hook-with-args 'agent-harbor-after-reroot-hook new-task-id manifest))))
     `((taskId . ,agent-harbor-workspace--current-task-id)
       (branchId . ,agent-harbor-workspace--current-branch-id)
@@ -433,6 +497,10 @@ metadata."
   `((taskId . ,agent-harbor-workspace--current-task-id)
     (branchId . ,agent-harbor-workspace--current-branch-id)
     (root . ,agent-harbor-workspace--current-root)
+    (sandboxed . ,(if (agent-harbor-workspace-sandboxed-p) t :false))
+    (retargetCallCount . ,agent-harbor-workspace--retarget-call-count)
+    (watchCycleCount . ,agent-harbor-workspace--watch-cycle-count)
+    (lastRetarget . ,agent-harbor-workspace--last-retarget)
     (stashed . ,(let (items)
                   (maphash
                    (lambda (task paths)

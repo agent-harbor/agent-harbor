@@ -1892,7 +1892,7 @@
 
 ** M38: Emacs + Vim sandboxed-mode operation under Model B (Linux + Windows)
    :PROPERTIES:
-   :status: planned
+   :status: degraded-blocked
    :depends_on: M12 M16 M34 M35
    :END:
 
@@ -1911,22 +1911,37 @@
       user switches tasks.
 
 *** Deliverables
-    - [ ] =ah editor launch <editor> --sandboxed= subcommand.
-    - [ ] Sandbox-detection in the editor packages (env var
+    - [X] =ah editor launch <editor> --sandboxed= subcommand.
+    - [X] Sandbox-detection in the editor packages (env var
       =AH_SANDBOXED=1=); modeline / statusline indicator.
-    - [ ] Wire the editor's switch-task path to call =sandbox-retarget=
+    - [X] Wire the editor's switch-task path to call =sandbox-retarget=
       (the daemon performs the OS-level swap; the editor's existing
       reroot-and-refresh code consumes the resulting manifest).
+
+*** Status note
+
+    Implementation is present for the CLI, Emacs, and Neovim, but M38 is
+    degraded/blocked on this runner rather than complete. The editor launch
+    command sets up =AH_SANDBOXED=1= and provides structured dry-run/preflight
+    evidence; it does not claim OS isolation. In sandboxed editor mode, Emacs
+    and Neovim call daemon =sandbox-retarget= on task switch, record
+    =retarget_status= / =retarget_message= / =retargeted= in editor state, and
+    only treat =retargeted=true= as OS retarget proof. Because M34/M35 remain
+    blocked here, focused verification proves the truthful degraded path:
+    daemon =manifest-only= or =blocked= response, followed by editor-level
+    reroot to the target branch path using the returned manifest.
 
 *** Verification
     - test_name: e2e_emacs_sandboxed_retarget
       file: tests/ide-e2e/emacs/tests/sandboxed_retarget.rs
-      description: Launch Emacs sandboxed at branch A; switch focused task; daemon performs mount/device retarget, Emacs refreshes from the manifest, buffer bytes/hash match branch B, and dirty-buffer stash policy still isolates branch A content
-      status: pending
+      description: Launch real batch Emacs with AH_SANDBOXED=1 at branch A; switch focused task; assert sandbox-retarget call evidence and status/message recording; if daemon retargeted=true, treat that as OS proof, otherwise assert degraded manifest-only/blocked fallback with editor-level reroot to branch B; verify sandboxed header-line indicator, manifest refresh, watcher-cycle evidence, and dirty-buffer stash isolation
+      status: passed 2026-05-16 degraded
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-emacs --test sandboxed_retarget= passed. The test requires =retargetCallCount>=1=, =lastRetarget.status= in =manifest-only|blocked|retargeted=, =retargeted=true= only for OS proof, and on degraded status requires =fallback/editor-level reroot= diagnostics plus branch-B buffer bytes/path and exact branch-A dirty stash bytes.
     - test_name: e2e_neovim_sandboxed_retarget
       file: tests/ide-e2e/vim/tests/sandboxed_retarget.rs
-      description: Launch Neovim sandboxed at branch A; switch focused task; daemon retargets the mount/device map, Neovim refreshes to branch B byte/hash state, watcher/LSP evidence is recorded, and dirty-buffer stash remains isolated
-      status: pending
+      description: Launch real headless Neovim with AH_SANDBOXED=1 at branch A; switch focused task through the panel; assert sandbox-retarget call evidence and status/message recording; if daemon retargeted=true, treat that as OS proof, otherwise assert degraded manifest-only/blocked fallback with editor-level reroot to branch B; verify sandboxed statusline indicator, manifest refresh, watcher-cycle evidence, fake LSP watched-files notification, and dirty-buffer stash isolation
+      status: passed 2026-05-16 degraded
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-vim --test sandboxed_retarget= passed. The test requires =retargetCallCount>=1=, =lastRetarget.status= in =manifest-only|blocked|retargeted=, =retargeted=true= only for OS proof, and on degraded status requires =fallback/editor-level reroot= diagnostics plus branch-B buffer bytes/path, watcher cycling, LSP =workspace/didChangeWatchedFiles= evidence, and exact branch-A dirty stash bytes.
 
 ** M39: Cross-machine rendezvous via configurable AH backend
    :PROPERTIES:

@@ -26,7 +26,8 @@ local function icon_for_state(state)
 end
 
 function M.statusline()
-  return ("AH %s %s"):format(icon_for_state(daemon.state), daemon.state)
+  local suffix = vim.env.AH_SANDBOXED == "1" and " sandboxed" or ""
+  return ("AH %s %s%s"):format(icon_for_state(daemon.state), daemon.state, suffix)
 end
 
 function M.native_statusline()

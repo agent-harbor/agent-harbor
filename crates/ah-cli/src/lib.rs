@@ -25,6 +25,7 @@ pub mod credentials;
 pub mod daemon;
 pub mod daemon_footprint;
 pub(crate) mod display_session;
+pub mod editor;
 pub mod editor_mux;
 pub mod executor;
 pub mod feedback_cmd;
@@ -221,6 +222,9 @@ pub enum Commands {
     /// Executor management commands
     Executor(executor::ExecutorArgs),
     /// Editor integration helpers
+    #[command(name = "editor")]
+    Editor(editor::EditorArgs),
+    /// Editor integration multiplexer helpers
     #[command(name = "editor-mux")]
     EditorMux(editor_mux::EditorMuxArgs),
     /// Garbage collection commands
@@ -413,6 +417,7 @@ impl Cli {
             Commands::Search(_) => {}
             Commands::Server(_) => {}
             Commands::Executor(_) => {}
+            Commands::Editor(_) => {}
             Commands::EditorMux(_) => {}
             Commands::Gc(_) => {}
             Commands::Lint(_) => {}

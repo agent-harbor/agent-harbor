@@ -46,10 +46,17 @@
 
 (defun agent-harbor-header-line ()
   "Return the Agent Harbor header-line indicator."
-  (pcase agent-harbor-daemon-state
-    ('connected (propertize "AH ● connected" 'face 'agent-harbor-header-connected))
-    ('starting (propertize "AH ● starting" 'face 'agent-harbor-header-starting))
-    (_ (propertize "AH ● disconnected" 'face 'agent-harbor-header-disconnected))))
+  (let ((suffix (if (agent-harbor-workspace-sandboxed-p) " sandboxed" "")))
+    (pcase agent-harbor-daemon-state
+      ('connected
+       (propertize (concat "AH ● connected" suffix)
+                   'face 'agent-harbor-header-connected))
+      ('starting
+       (propertize (concat "AH ● starting" suffix)
+                   'face 'agent-harbor-header-starting))
+      (_
+       (propertize (concat "AH ● disconnected" suffix)
+                   'face 'agent-harbor-header-disconnected)))))
 
 (defun agent-harbor--install-header-line ()
   "Install the Agent Harbor header line in the current buffer."

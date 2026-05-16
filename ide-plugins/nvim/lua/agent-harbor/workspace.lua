@@ -13,6 +13,9 @@ local state = {
   current_task_id = nil,
   current_branch_id = nil,
   current_root = nil,
+  last_retarget = nil,
+  retarget_call_count = 0,
+  watch_cycle_count = 0,
   stashed_paths = {},
   watches = {},
   prompt = {
@@ -85,6 +88,10 @@ end
 
 local function branch_root(branch)
   return get(branch, "workspacePath") or get(branch, "workspace_path")
+end
+
+local function sandboxed()
+  return vim.env.AH_SANDBOXED == "1"
 end
 
 local function session_id(session)
@@ -404,6 +411,7 @@ local function set_tab_cwd(root)
 end
 
 local function cycle_fs_event_watches(old_root, new_root)
+  state.watch_cycle_count = state.watch_cycle_count + 1
   local next_watches = {}
   for _, watch in ipairs(state.watches) do
     local path = watch.path
@@ -526,9 +534,49 @@ local function initial_focus(task_id, target_branch_id, target_root)
   state.current_task_id = task_id
   state.current_branch_id = target_branch_id
   state.current_root = normalize_dir(target_root)
+  state.last_retarget = {
+    status = "not-requested",
+    message = "initial focus only",
+    retargeted = false,
+    fallback = false,
+    action = "initialized-current-task",
+  }
   set_tab_cwd(target_root)
   restore_stash(task_id, target_root)
   fire_rerooted(task_id, target_branch_id, state.current_root, nil)
+end
+
+local function request_manifest(task_id, current_branch_id, target_branch_id, old_root, target_root)
+  local response
+  if sandboxed() then
+    state.retarget_call_count = state.retarget_call_count + 1
+    response = rest.sandbox_retarget(daemon.endpoint, task_id, current_branch_id, { timeout_ms = 3000 })
+  else
+    response = rest.sandbox_diff(daemon.endpoint, task_id, current_branch_id, target_branch_id, { timeout_ms = 3000 })
+  end
+
+  local retargeted = get(response, "retargeted") == true
+  local status = get(response, "retarget_status") or get(response, "retargetStatus") or "not-requested"
+  local message = get(response, "retarget_message") or get(response, "retargetMessage") or "sandbox-diff manifest only"
+  local effective_root = retargeted and old_root or target_root
+  local fallback = sandboxed() and not retargeted
+  if fallback then
+    message = tostring(message) .. "; fallback/editor-level reroot to " .. tostring(target_root)
+  end
+  state.last_retarget = {
+    status = tostring(status),
+    message = tostring(message),
+    retargeted = retargeted,
+    fallback = fallback,
+    action = retargeted and "retargeted" or (fallback and "fallback/editor-level-reroot" or "sandbox-diff"),
+    fromBranchId = current_branch_id,
+    toBranchId = target_branch_id,
+    oldRoot = old_root,
+    targetRoot = target_root,
+    effectiveRoot = effective_root,
+  }
+  response.effectiveRoot = effective_root
+  return response
 end
 
 function M.focus(task_id, opts)
@@ -545,22 +593,17 @@ function M.focus(task_id, opts)
   elseif target_branch_id ~= state.current_branch_id then
     local old_task_id = state.current_task_id
     local old_root = state.current_root
-    local manifest = rest.sandbox_diff(
-      daemon.endpoint,
-      task_id,
-      state.current_branch_id,
-      target_branch_id,
-      { timeout_ms = 3000 }
-    )
+    local manifest = request_manifest(task_id, state.current_branch_id, target_branch_id, old_root, target_root)
+    local effective_root = manifest.effectiveRoot or target_root
     handle_modified_buffers(old_task_id, old_root)
-    cycle_fs_event_watches(old_root, target_root)
-    apply_manifest_to_buffers(old_root, target_root, manifest)
-    set_tab_cwd(target_root)
+    cycle_fs_event_watches(old_root, effective_root)
+    apply_manifest_to_buffers(old_root, effective_root, manifest)
+    set_tab_cwd(effective_root)
     state.current_task_id = task_id
     state.current_branch_id = target_branch_id
-    state.current_root = normalize_dir(target_root)
-    restore_stash(task_id, target_root)
-    update_lsp_clients(target_root, manifest)
+    state.current_root = normalize_dir(effective_root)
+    restore_stash(task_id, effective_root)
+    update_lsp_clients(effective_root, manifest)
     fire_rerooted(task_id, target_branch_id, state.current_root, manifest)
   else
     state.current_task_id = task_id
@@ -583,6 +626,10 @@ function M.current_state()
     taskId = state.current_task_id,
     branchId = state.current_branch_id,
     root = state.current_root,
+    sandboxed = sandboxed(),
+    retargetCallCount = state.retarget_call_count,
+    watchCycleCount = state.watch_cycle_count,
+    lastRetarget = state.last_retarget,
     stashed = stashed,
   }
 end
