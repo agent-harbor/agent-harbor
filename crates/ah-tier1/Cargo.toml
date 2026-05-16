@@ -1,0 +1,41 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-tier1"
+description = "Tier-1 native launcher daemon with Slint UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lib]
+name = "ah_tier1"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-tier1"
+path = "src/main.rs"
+
+[features]
+default = []
+tray = ["dep:tray-icon", "tray-icon/gtk"]
+
+[dependencies]
+anyhow = { workspace = true }
+global-hotkey = { workspace = true }
+slint = { workspace = true, default-features = false, features = [
+  "std",
+  "backend-winit",
+  "renderer-skia",
+  "compat-1-2",
+] }
+tray-icon = { workspace = true, default-features = false, optional = true }
+
+[dev-dependencies]
+i-slint-backend-testing = { workspace = true }
+
+[build-dependencies]
+pkg-config = { workspace = true }

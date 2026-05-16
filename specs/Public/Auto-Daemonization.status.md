@@ -767,25 +767,50 @@ daemon (Tier-2) over the M4 control socket.
 
 ##### M12a — Tier-1 crate scaffold + global hotkey + minimal show-on-hotkey window
 
+<!-- cspell:words fontconfig freetype -->
+
 Scope: empty Slint window that opens on a global hotkey. No form
 yet, no Tier-2 wiring. The point is to land the binary, the
 build, the workspace integration, and the hotkey plumbing — once.
 
-- [ ] L1a New crate `crates/ah-tier1` builds in the workspace with
+- [x] L1a New crate `crates/ah-tier1` builds in the workspace with
       SPDX headers; depends on `slint`, `global-hotkey`, `tray-icon`
       (or platform-native equivalent for the system tray; the system
-      tray itself is M12h, but the dep can be reserved).
+      tray itself is M12h, but the dep can be reserved). (`crates/ah-tier1`
+      adds SPDX-bearing `Cargo.toml`, `build.rs`, `src/lib.rs`,
+      `src/main.rs`, and `tests/hotkey_smoke.rs`; workspace deps use
+      Slint 1.13.1 with the Skia renderer, `global-hotkey` 0.8, and
+      reserved optional `tray-icon` 0.24. `build.rs` probes
+      `fontconfig`/`freetype2` with `pkg-config` so Skia link search
+      paths are emitted by Cargo, and `nix/devshell.nix` includes the
+      Linux library + `.dev` outputs. Verified with `cargo test -p
+ah-tier1 --all-targets`, `cargo clippy -p ah-tier1 --all-targets
+-- -D warnings`, `just test-rust-package ah-tier1`, and a
+      full-suite-style `cargo nextest run --workspace --exclude
+agentfs-fuse-host -p ah-tier1 --no-run` under
+      `scripts/run-test-suite.sh scripts/xvfb-run-test.sh`.)
 - [ ] L1b `cargo run -p ah-tier1` opens a hidden 800×600 Slint
       window, registers Cmd+Shift+Space (configurable) as the global
       hotkey via `global-hotkey`, and shows the window on hotkey
-      press.
-- [ ] L1c Window dismisses on Esc; on focus loss; or on a second
-      hotkey press.
+      press. (Code path implemented in `Tier1Config`,
+      `LauncherController`, and `RegisteredHotKey`; left unchecked until
+      exercised in a real desktop session with global hotkey support.)
+- [x] L1c Window dismisses on Esc; on focus loss; or on a second
+      hotkey press. (`tests/hotkey_smoke.rs` drives a synthetic hotkey
+      show, second-hotkey hide, Slint Escape key event, and a narrow
+      Slint testing hook that focuses and clears the same `FocusScope`
+      used by the UI. A broken Slint `focus-lost` callback no longer
+      hides the window and fails the smoke test.)
 - [ ] L1d Idle CPU < 0.1 % when window is hidden (event-driven).
-      Verified with `top` / `pidstat` for 60 s.
-- [ ] L1e Smoke test (`crates/ah-tier1/tests/hotkey_smoke.rs`) using
+      Verified with `top` / `pidstat` for 60 s. (Implementation is
+      event-driven via `GlobalHotKeyEvent::set_event_handler` and
+      `slint::invoke_from_event_loop`; left unchecked because no 60 s
+      desktop `top`/`pidstat` measurement was run.)
+- [x] L1e Smoke test (`crates/ah-tier1/tests/hotkey_smoke.rs`) using
       Slint's `i-slint-backend-testing` to drive a synthetic show
-      event and assert the window becomes visible.
+      event and assert the window becomes visible. (`cargo test -p
+ah-tier1 --all-targets` passes 2/2 tests, including
+      `synthetic_hotkey_shows_window_and_dismisses_it`.)
 
 ##### M12b — TTFP measurement harness + Linux X11/Wayland validation
 

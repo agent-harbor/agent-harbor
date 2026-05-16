@@ -163,6 +163,17 @@
           pkgs.mitmproxy
           # ALSA audio library (required by alsa-sys crate for whisper/voice features)
           pkgs.alsa-lib
+          # Native libraries linked by Slint's Skia renderer for the Tier-1 launcher.
+          pkgs.fontconfig
+          pkgs.fontconfig.dev
+          pkgs.freetype
+          pkgs.freetype.dev
+          # Native libraries required when the reserved Tier-1 tray feature is
+          # built by all-features lint hooks.
+          pkgs.gtk3
+          pkgs.gtk3.dev
+          pkgs.libappindicator-gtk3
+          pkgs.libappindicator-gtk3.dev
           # Seccomp library for sandboxing functionality
           pkgs.libseccomp # Required for seccomp-based sandboxing
           pkgs.pkg-config # Required for libseccomp-sys to find libseccomp

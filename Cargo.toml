@@ -119,6 +119,7 @@ members = [
   "crates/ah-starting-point",
   "crates/ah-status-lint",
   "crates/ah-test-scenarios",
+  "crates/ah-tier1",
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
@@ -301,6 +302,7 @@ ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
 ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
+ah-tier1 = { path = "./crates/ah-tier1" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
@@ -374,13 +376,16 @@ ethereum_ssz_derive = "0.8"
 eventsource-client = "0.13"
 futures = "0.3"
 gethostname = "0.5"
+global-hotkey = "0.8"
 hex = "0.4"
+i-slint-backend-testing = "=1.13.1"
 libc = "0.2"
 log = "0.4"
 memmap2 = "0.9"
 mockall = "0.13"
 nix = "0.30"
 once_cell = "1.19"
+pkg-config = "0.3"
 predicates = "3.1"
 quinn = { version = "0.11", default-features = false, features = [
   "runtime-tokio",
@@ -407,6 +412,7 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 serial_test = { version = "3.2", features = ["file_locks"] }
 sha2 = "0.10"
+slint = { version = "1.13.1", default-features = false }
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 tar = "0.4"
 tempfile = "3.0"
@@ -415,6 +421,7 @@ tokio = { version = "1.47", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = { version = "0.24", default-features = false }
 ureq = { version = "2.0", features = ["json"] }
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.18", features = ["v4", "v7", "serde"] }
