@@ -338,6 +338,11 @@ impl Server {
                 "/agentfs/branches/:id/prefetch",
                 post(handlers::agentfs::prefetch_branch),
             )
+            .route("/agentfs/share", post(handlers::agentfs::create_share))
+            .route(
+                "/agentfs/share/:id",
+                delete(handlers::agentfs::delete_share),
+            )
             // Editor window focus broker
             .route(
                 "/editor/windows",

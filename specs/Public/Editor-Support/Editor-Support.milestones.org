@@ -2007,7 +2007,7 @@
 
 ** M40: Capability tokens for public share URLs
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :depends_on: M39
    :END:
 
@@ -2021,20 +2021,73 @@
       account can open the URL and view the snapshot until the token expires.
 
 *** Deliverables
-    - [ ] =POST /agentfs/share= endpoint; revocation; token-issuance audit log.
-    - [ ] Token verification in the daemon's blob/manifest endpoints.
-    - [ ] CLI: =ah branch share <bid> --expires <duration> --token= prints
+    - [X] =POST /agentfs/share= endpoint; revocation; token-issuance audit log.
+    - [X] Token verification in the daemon's blob/manifest endpoints.
+    - [X] CLI: =ah branch share <bid> --expires <duration> --token= prints
       the URL.
+
+*** Implementation Notes
+    - Added capability-token REST contract types, daemon-local high-entropy
+      bearer-token issuance, token-id based revocation, expiry enforcement,
+      scoped branch/snapshot manifest and blob authorization, and redacted
+      audit logs in =crates/ah-rest-api-contract=,
+      =crates/ah-rest-server=, and =crates/ah-rest-client=.
+    - Added =ah branch share <bid> --expires <duration> --token= in
+      =crates/ah-cli=; the command prints the share URL containing
+      =token=<t>= only when explicitly requested.
+    - Capability tokens are stored in daemon-local memory for the milestone
+      scope; existing no-token local AgentFS access and M39 import URL
+      handling are preserved.
+    - Changed files: =crates/ah-cli/src/rest_branch_cmd.rs=,
+      =crates/ah-cli/tests/rest_branch_share_cli.rs=,
+      =crates/ah-rest-api-contract/src/types.rs=,
+      =crates/ah-rest-client/src/client.rs=,
+      =crates/ah-rest-server/src/agentfs_snapshots.rs=,
+      =crates/ah-rest-server/src/handlers/agentfs.rs=,
+      =crates/ah-rest-server/src/server.rs=,
+      =crates/ah-rest-server/tests/complete_editor_support_m29_agentfs_rest.rs=,
+      and =tests/ide-e2e/harness/tests/capability_tokens.rs=.
 
 *** Verification
     - test_name: e2e_capability_token_grants_access
-      file: tests/ide-e2e/capability_token.rs
-      description: Issue a token for a snapshot; recipient without an account fetches manifest + blobs successfully; same recipient fetching after expiry receives 403
-      status: pending
+      file: tests/ide-e2e/harness/tests/capability_tokens.rs
+      description: Issue a token for a snapshot; recipient without an account fetches manifest + blob successfully, wrong-scope manifest/blob requests receive 403, Authorization Bearer works, and the same recipient fetching after expiry receives 403
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_capability_token_grants_access= passed.
     - test_name: e2e_capability_token_revocation
-      file: tests/ide-e2e/capability_token.rs
+      file: tests/ide-e2e/harness/tests/capability_tokens.rs
       description: Issued token revoked mid-fetch; subsequent requests return 403
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_capability_token_revocation= passed.
+    - test_name: test_cli_branch_share_prints_token_url
+      file: crates/ah-cli/tests/rest_branch_share_cli.rs
+      description: CLI calls =POST /agentfs/share= for a branch and prints the token-bearing share URL when =--token= is present
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single test_cli_branch_share_prints_token_url= passed.
+    - test_name: test_cli_branch_share_rejects_invalid_duration
+      file: crates/ah-cli/tests/rest_branch_share_cli.rs
+      description: CLI rejects non-positive share durations before issuing a REST request
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single test_cli_branch_share_rejects_invalid_duration= passed.
+    - test_name: e2e_rendezvous_resolves_host
+      file: tests/ide-e2e/harness/tests/rendezvous.rs
+      description: Regression coverage for M39 host-token import URL handling after sharing URLs gained =token=<t>= support
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_rendezvous_resolves_host= passed.
+    - test_name: e2e_agentfs_import_lazy_fetch
+      file: crates/ah-rest-server/tests/complete_editor_support_m30_agentfs_import.rs
+      description: Regression coverage for existing explicit-loopback AgentFS import lazy fetch behavior
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_agentfs_import_lazy_fetch= passed.
+    - check_name: rust_lint
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed with the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning.
+    - check_name: diff_check
+      status: passed 2026-05-16
+      evidence: =git diff --check= passed.
+    - check_name: prek_all_files
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed after staging only M40 files. Before staging, the same command passed every hook except =spdx-addlicense=, which failed only because the M40 source files were intentionally unstaged; the new M40 Rust test files contain SPDX headers. Unrelated generated =request.json= files remained dirty and were not staged.
 
 ** M41: Vim 9 fallback shim
    :PROPERTIES:

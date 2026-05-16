@@ -4941,6 +4941,9 @@ pub struct AgentFsManifestQuery {
     /// Opaque pagination cursor returned by the previous page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Short-lived capability token for public share access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 /// Filesystem object kind returned by AgentFS sync manifests.
@@ -5100,6 +5103,44 @@ pub struct AgentFsPrefetchResponse {
     pub fetched_blobs: usize,
     pub bytes_fetched: u64,
     pub already_local_blobs: usize,
+}
+
+/// Request for `POST /api/v1/agentfs/share`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAgentFsShareRequest {
+    /// AgentFS branch or snapshot identifier to share.
+    pub identifier: String,
+    /// Resource scope, currently `branch` or `snapshot`.
+    pub scope: String,
+    /// Time to live, e.g. `30s`, `15m`, `2h`, or `1d`.
+    pub ttl: String,
+}
+
+/// Response for `POST /api/v1/agentfs/share`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAgentFsShareResponse {
+    /// Stable revocation identifier. This is not the bearer token.
+    pub token_id: String,
+    /// Raw bearer token. Redact this in logs.
+    pub token: String,
+    pub identifier: String,
+    pub scope: String,
+    pub expires_at: DateTime<Utc>,
+    /// Share URL containing the token query parameter.
+    pub url: String,
+}
+
+/// Response for `DELETE /api/v1/agentfs/share/{token_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAgentFsShareResponse {
+    pub token_id: String,
+    pub revoked: bool,
 }
 
 /// Structured import evidence exposed through imported branch status.

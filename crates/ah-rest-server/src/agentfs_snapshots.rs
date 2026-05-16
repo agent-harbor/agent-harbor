@@ -20,11 +20,13 @@ use ah_rest_api_contract::{
     AgentFsImportEvidence, AgentFsManifestEntry, AgentFsManifestEntryKind, AgentFsManifestQuery,
     AgentFsManifestResponse, AgentFsMaterializationStatus, AgentFsPrefetchRequest,
     AgentFsPrefetchResponse, AgentFsVerifiedBlobEvidence, CreateAgentFsImportRequest,
-    CreateAgentFsImportResponse, DeleteAgentFsBranchResponse, DeleteAgentFsImportResponse,
+    CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse,
+    DeleteAgentFsBranchResponse, DeleteAgentFsImportResponse, DeleteAgentFsShareResponse,
     DeleteSnapshotResponse, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse,
     ListSnapshotsQuery, ListSnapshotsResponse, SnapshotDiffFileStat, SnapshotDiffResponse,
     SnapshotMetadata, SnapshotReference,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -121,6 +123,19 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         branch_id: &str,
         request: &AgentFsPrefetchRequest,
     ) -> ServerResult<AgentFsPrefetchResponse>;
+    fn create_share(
+        &self,
+        request: CreateAgentFsShareRequest,
+        public_base_url: &Url,
+    ) -> ServerResult<CreateAgentFsShareResponse>;
+    fn revoke_share(&self, token_id: &str) -> ServerResult<DeleteAgentFsShareResponse>;
+    fn authorize_share_manifest(
+        &self,
+        token: &str,
+        source_kind: &str,
+        source_id: &str,
+    ) -> ServerResult<()>;
+    fn authorize_share_blob(&self, token: &str, algorithm: &str, hash: &str) -> ServerResult<()>;
 }
 
 /// AgentFS-backed implementation for task-management snapshots.
@@ -139,6 +154,8 @@ struct SnapshotServiceState {
     branches: HashMap<String, BranchRecord>,
     imports: HashMap<String, ImportedBranch>,
     imports_by_branch: HashMap<String, String>,
+    share_tokens_by_hash: HashMap<String, ShareTokenRecord>,
+    share_token_hashes_by_id: HashMap<String, String>,
 }
 
 struct WorkspaceGraph {
@@ -172,6 +189,39 @@ struct BranchRecord {
     head_snapshot_id: String,
     created_at_unix_ms: u64,
     updated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShareScope {
+    Branch,
+    Snapshot,
+}
+
+impl ShareScope {
+    fn parse(value: &str) -> ServerResult<Self> {
+        match value {
+            "branch" => Ok(Self::Branch),
+            "snapshot" => Ok(Self::Snapshot),
+            other => Err(ServerError::BadRequest(format!(
+                "unsupported AgentFS share scope '{other}'; expected 'branch' or 'snapshot'"
+            ))),
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::Snapshot => "snapshot",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ShareTokenRecord {
+    scope: ShareScope,
+    identifier: String,
+    expires_at_unix_ms: u64,
+    revoked: bool,
 }
 
 struct PersistedSnapshotHash {
@@ -693,6 +743,30 @@ impl AgentFsSnapshotService {
             return Ok(None);
         };
         Ok(state.imports.get(import_id).map(|imported| imported.runtime.clone()))
+    }
+
+    fn valid_share_record(&self, token: &str) -> ServerResult<ShareTokenRecord> {
+        let token_hash = share_token_hash(token);
+        let now_ms = Self::now_unix_ms();
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let record = state
+            .share_tokens_by_hash
+            .get(&token_hash)
+            .ok_or_else(|| ServerError::Forbidden("AgentFS share token is invalid".to_string()))?;
+        if record.revoked {
+            return Err(ServerError::Forbidden(
+                "AgentFS share token has been revoked".to_string(),
+            ));
+        }
+        if now_ms >= record.expires_at_unix_ms {
+            return Err(ServerError::Forbidden(
+                "AgentFS share token has expired".to_string(),
+            ));
+        }
+        Ok(record.clone())
     }
 }
 
@@ -1518,6 +1592,142 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         })?;
         runtime.prefetch(request)
     }
+
+    fn create_share(
+        &self,
+        request: CreateAgentFsShareRequest,
+        public_base_url: &Url,
+    ) -> ServerResult<CreateAgentFsShareResponse> {
+        let scope = ShareScope::parse(request.scope.trim())?;
+        let identifier = request.identifier.trim();
+        if identifier.is_empty() {
+            return Err(ServerError::BadRequest(
+                "AgentFS share identifier cannot be empty".to_string(),
+            ));
+        }
+        let ttl = parse_share_ttl(&request.ttl)?;
+        let now_ms = Self::now_unix_ms();
+        let ttl_ms = u64::try_from(ttl.as_millis())
+            .map_err(|_| ServerError::BadRequest("AgentFS share ttl is too large".to_string()))?;
+        let expires_at_unix_ms = now_ms.checked_add(ttl_ms).ok_or_else(|| {
+            ServerError::BadRequest("AgentFS share ttl overflows expiration time".to_string())
+        })?;
+
+        match &scope {
+            ShareScope::Branch => {
+                let _ = self.get_branch(identifier)?;
+            }
+            ShareScope::Snapshot => {
+                let _ = self.get_snapshot(identifier)?;
+            }
+        }
+
+        let token = generate_share_bearer_token();
+        let token_hash = share_token_hash(&token);
+        let token_id = share_token_id_from_hash(&token_hash);
+        let expires_at =
+            Utc.timestamp_millis_opt(expires_at_unix_ms as i64).single().ok_or_else(|| {
+                ServerError::Internal("failed to construct share token expiration".to_string())
+            })?;
+        let url = build_agentfs_share_url(public_base_url, scope.as_str(), identifier, &token)?;
+        let record = ShareTokenRecord {
+            scope: scope.clone(),
+            identifier: identifier.to_string(),
+            expires_at_unix_ms,
+            revoked: false,
+        };
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        state.share_token_hashes_by_id.insert(token_id.clone(), token_hash.clone());
+        state.share_tokens_by_hash.insert(token_hash, record);
+        tracing::info!(
+            audit_event = "agentfs.share_token_issued",
+            token_id = %token_id,
+            identifier = %identifier,
+            scope = %scope.as_str(),
+            ttl_seconds = ttl.as_secs(),
+            expires_at = %expires_at.to_rfc3339(),
+            "issued AgentFS share capability token"
+        );
+        Ok(CreateAgentFsShareResponse {
+            token_id,
+            token,
+            identifier: identifier.to_string(),
+            scope: scope.as_str().to_string(),
+            expires_at,
+            url,
+        })
+    }
+
+    fn revoke_share(&self, token_id: &str) -> ServerResult<DeleteAgentFsShareResponse> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let token_hash = state
+            .share_token_hashes_by_id
+            .get(token_id)
+            .ok_or_else(|| ServerError::NotFound(format!("share token '{}' not found", token_id)))?
+            .clone();
+        let record = state.share_tokens_by_hash.get_mut(&token_hash).ok_or_else(|| {
+            ServerError::NotFound(format!("share token '{}' not found", token_id))
+        })?;
+        record.revoked = true;
+        tracing::info!(
+            audit_event = "agentfs.share_token_revoked",
+            token_id = %token_id,
+            identifier = %record.identifier,
+            scope = %record.scope.as_str(),
+            "revoked AgentFS share capability token"
+        );
+        Ok(DeleteAgentFsShareResponse {
+            token_id: token_id.to_string(),
+            revoked: true,
+        })
+    }
+
+    fn authorize_share_manifest(
+        &self,
+        token: &str,
+        source_kind: &str,
+        source_id: &str,
+    ) -> ServerResult<()> {
+        let record = self.valid_share_record(token)?;
+        if record.scope.as_str() == source_kind && record.identifier == source_id {
+            Ok(())
+        } else {
+            Err(ServerError::Forbidden(
+                "AgentFS share token is not scoped to this manifest".to_string(),
+            ))
+        }
+    }
+
+    fn authorize_share_blob(&self, token: &str, algorithm: &str, hash: &str) -> ServerResult<()> {
+        if algorithm != "b3" {
+            return Err(ServerError::BadRequest(format!(
+                "unsupported AgentFS blob algorithm '{algorithm}'"
+            )));
+        }
+        let record = self.valid_share_record(token)?;
+        let query = AgentFsManifestQuery::default();
+        let manifest = match record.scope {
+            ShareScope::Branch => self.branch_manifest(&record.identifier, &query)?,
+            ShareScope::Snapshot => self.snapshot_manifest(&record.identifier, &query)?,
+        };
+        let allowed = manifest
+            .entries
+            .iter()
+            .any(|entry| entry.kind != AgentFsManifestEntryKind::Directory && entry.hash == hash);
+        if allowed {
+            Ok(())
+        } else {
+            Err(ServerError::Forbidden(
+                "AgentFS share token is not scoped to this blob".to_string(),
+            ))
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1634,6 +1844,10 @@ fn parse_import_url(value: &str, rendezvous_url: Option<&Url>) -> ServerResult<P
             )
         })?;
     let resolved_host = resolve_import_host(&source_base, rendezvous_url)?;
+    let token = url
+        .query_pairs()
+        .find_map(|(key, value)| (key == "token").then(|| value.into_owned()))
+        .or(resolved_host.token);
 
     let local_branch_id = match source_kind {
         ImportSourceKind::Branch => source_id.clone(),
@@ -1645,7 +1859,7 @@ fn parse_import_url(value: &str, rendezvous_url: Option<&Url>) -> ServerResult<P
         source_id,
         local_branch_id,
         source_base_url: resolved_host.source_base_url,
-        token: resolved_host.token,
+        token,
         source_host_id: resolved_host.source_host_id,
         proxy_mode: resolved_host.proxy_mode,
     })
@@ -3415,6 +3629,78 @@ fn parse_manifest_cursor(cursor: Option<&str>) -> ServerResult<usize> {
             .parse::<usize>()
             .map_err(|_| ServerError::BadRequest(format!("manifest cursor '{cursor}' is invalid"))),
     }
+}
+
+fn parse_share_ttl(ttl: &str) -> ServerResult<Duration> {
+    let ttl = ttl.trim();
+    if ttl.is_empty() {
+        return Err(ServerError::BadRequest(
+            "AgentFS share ttl cannot be empty".to_string(),
+        ));
+    }
+    let split_at = ttl.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(ttl.len());
+    let (amount, unit) = ttl.split_at(split_at);
+    if amount.is_empty() {
+        return Err(ServerError::BadRequest(format!(
+            "invalid AgentFS share ttl '{ttl}'"
+        )));
+    }
+    let amount = amount.parse::<u64>().map_err(|_| {
+        ServerError::BadRequest(format!("invalid AgentFS share ttl amount in '{ttl}'"))
+    })?;
+    if amount == 0 {
+        return Err(ServerError::BadRequest(
+            "AgentFS share ttl must be greater than zero".to_string(),
+        ));
+    }
+    let seconds = match unit {
+        "" | "s" | "sec" | "secs" => Some(amount),
+        "m" | "min" | "mins" => amount.checked_mul(60),
+        "h" | "hr" | "hrs" => amount.checked_mul(60 * 60),
+        "d" | "day" | "days" => amount.checked_mul(24 * 60 * 60),
+        _ => {
+            return Err(ServerError::BadRequest(format!(
+                "unsupported AgentFS share ttl unit in '{ttl}'"
+            )));
+        }
+    }
+    .ok_or_else(|| ServerError::BadRequest(format!("AgentFS share ttl '{ttl}' is too large")))?;
+    const MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+    if seconds > MAX_TTL_SECS {
+        return Err(ServerError::BadRequest(
+            "AgentFS share ttl must not exceed 30 days".to_string(),
+        ));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+fn generate_share_bearer_token() -> String {
+    let mut bytes = Vec::with_capacity(32);
+    bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+    bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+    format!("ahct_{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn share_token_hash(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()
+}
+
+fn share_token_id_from_hash(token_hash: &str) -> String {
+    token_hash.chars().take(32).collect()
+}
+
+fn build_agentfs_share_url(
+    public_base_url: &Url,
+    scope: &str,
+    identifier: &str,
+    token: &str,
+) -> ServerResult<String> {
+    let mut url = Url::parse(&format!("agent-harbor://fs/{scope}/{identifier}"))
+        .map_err(|err| ServerError::Internal(format!("failed to build share URL: {err}")))?;
+    url.query_pairs_mut()
+        .append_pair("host", public_base_url.as_str().trim_end_matches('/'))
+        .append_pair("token", token);
+    Ok(url.to_string())
 }
 
 fn map_cas_write_error(err: CasError) -> ServerError {

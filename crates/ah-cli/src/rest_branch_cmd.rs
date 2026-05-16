@@ -3,8 +3,10 @@
 
 //! REST-backed AgentFS branch commands.
 
-use ah_rest_api_contract::{CreateAgentFsBranchRequest, ListAgentFsBranchesQuery};
-use anyhow::Result;
+use ah_rest_api_contract::{
+    CreateAgentFsBranchRequest, CreateAgentFsShareRequest, ListAgentFsBranchesQuery,
+};
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::json;
 
@@ -33,6 +35,8 @@ pub enum RestBranchCommands {
     Diff(RestBranchDiffArgs),
     /// Preview a file from the branch head snapshot.
     File(RestBranchFileArgs),
+    /// Issue a short-lived public share URL for a branch.
+    Share(RestBranchShareArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -86,6 +90,19 @@ pub struct RestBranchFileArgs {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct RestBranchShareArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    pub branch_id: String,
+    /// Token lifetime, e.g. 30s, 15m, 2h, or 1d.
+    #[arg(long = "expires")]
+    pub expires: String,
+    /// Print the share URL with the bearer token in the query string.
+    #[arg(long = "token")]
+    pub token: bool,
+}
+
 impl RestBranchArgs {
     pub async fn run(self, config: &Config, json: bool) -> Result<()> {
         match self.command {
@@ -95,6 +112,7 @@ impl RestBranchArgs {
             RestBranchCommands::Delete(args) => args.run(config, json).await,
             RestBranchCommands::Diff(args) => args.run(config, json).await,
             RestBranchCommands::File(args) => args.run(config, json).await,
+            RestBranchCommands::Share(args) => args.run(config, json).await,
         }
     }
 }
@@ -199,4 +217,53 @@ impl RestBranchFileArgs {
             write_stdout(String::from_utf8_lossy(&raw.bytes))
         }
     }
+}
+
+impl RestBranchShareArgs {
+    async fn run(self, config: &Config, json: bool) -> Result<()> {
+        validate_duration_hint(&self.expires)?;
+        let target = self.rest.client(config)?;
+        let response = target
+            .rest_client()
+            .create_agentfs_share(&CreateAgentFsShareRequest {
+                identifier: self.branch_id,
+                scope: "branch".to_string(),
+                ttl: self.expires,
+            })
+            .await?;
+        if json {
+            print_json(&response)
+        } else if self.token {
+            write_stdout_line(response.url)
+        } else {
+            write_stdout_line(response.token_id)
+        }
+    }
+}
+
+fn validate_duration_hint(value: &str) -> Result<()> {
+    let value = value.trim();
+    let split_at = value.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(value.len());
+    let (amount, unit) = value.split_at(split_at);
+    if amount.is_empty() || amount.parse::<u64>().ok().filter(|amount| *amount > 0).is_none() {
+        bail!("--expires must be a positive duration such as 30s, 15m, 2h, or 1d");
+    }
+    if !matches!(
+        unit,
+        "" | "s"
+            | "sec"
+            | "secs"
+            | "m"
+            | "min"
+            | "mins"
+            | "h"
+            | "hr"
+            | "hrs"
+            | "d"
+            | "day"
+            | "days"
+    ) {
+        bail!("--expires uses an unsupported unit; use s, m, h, or d");
+    }
+    Ok(())
 }

@@ -11,7 +11,8 @@ use ah_recorder::AhrSnapshotPayloadReader;
 use ah_rest_api_contract::{
     AgentFsBranchStatusResponse, AgentFsManifestQuery, AgentFsManifestResponse,
     AgentFsPrefetchRequest, AgentFsPrefetchResponse, CreateAgentFsImportRequest,
-    CreateAgentFsImportResponse, DeleteAgentFsImportResponse,
+    CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse,
+    DeleteAgentFsImportResponse, DeleteAgentFsShareResponse,
 };
 use axum::{
     Json,
@@ -19,16 +20,29 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, State},
     http::{
-        HeaderName, HeaderValue,
-        header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG},
+        HeaderMap, HeaderName, HeaderValue,
+        header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG},
     },
     response::{IntoResponse, Response},
 };
+use serde::Deserialize;
+use url::Url;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentFsBlobQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
 
 pub async fn read_blob(
     State(state): State<AppState>,
     Path((algorithm, hash)): Path<(String, String)>,
+    Query(query): Query<AgentFsBlobQuery>,
+    headers: HeaderMap,
 ) -> ServerResult<Response> {
+    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+        state.agentfs_snapshots.authorize_share_blob(&token, &algorithm, &hash)?;
+    }
     let blob = state.agentfs_snapshots.read_blob(&algorithm, &hash)?;
     let content_length = blob.bytes.len();
     let mut response = Body::from(blob.bytes).into_response();
@@ -62,7 +76,11 @@ pub async fn branch_manifest(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<AgentFsManifestQuery>,
+    headers: HeaderMap,
 ) -> ServerResult<Response> {
+    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+        state.agentfs_snapshots.authorize_share_manifest(&token, "branch", &id)?;
+    }
     manifest_response(state.agentfs_snapshots.branch_manifest(&id, &query)?)
 }
 
@@ -70,7 +88,11 @@ pub async fn snapshot_manifest(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<AgentFsManifestQuery>,
+    headers: HeaderMap,
 ) -> ServerResult<Response> {
+    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+        state.agentfs_snapshots.authorize_share_manifest(&token, "snapshot", &id)?;
+    }
     manifest_response(state.agentfs_snapshots.snapshot_manifest(&id, &query)?)
 }
 
@@ -133,6 +155,24 @@ pub async fn delete_import(
     Ok(Json(response))
 }
 
+pub async fn create_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateAgentFsShareRequest>,
+) -> ServerResult<Json<CreateAgentFsShareResponse>> {
+    let public_base_url = public_base_url_from_headers(&headers)?;
+    Ok(Json(
+        state.agentfs_snapshots.create_share(request, &public_base_url)?,
+    ))
+}
+
+pub async fn delete_share(
+    State(state): State<AppState>,
+    Path(token_id): Path<String>,
+) -> ServerResult<Json<DeleteAgentFsShareResponse>> {
+    Ok(Json(state.agentfs_snapshots.revoke_share(&token_id)?))
+}
+
 pub async fn prefetch_branch(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -154,4 +194,43 @@ fn manifest_response(manifest: AgentFsManifestResponse) -> ServerResult<Response
             .map_err(|err| ServerError::Internal(format!("invalid AgentFS ETag: {err}")))?,
     );
     Ok(response)
+}
+
+fn capability_token(
+    query_token: Option<&str>,
+    headers: &HeaderMap,
+) -> ServerResult<Option<String>> {
+    if let Some(token) = query_token.filter(|token| !token.is_empty()) {
+        return Ok(Some(token.to_string()));
+    }
+    let Some(value) = headers.get(AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| ServerError::Forbidden("invalid Authorization header".to_string()))?;
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return Ok(None);
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(ServerError::Forbidden(
+            "empty AgentFS share bearer token".to_string(),
+        ));
+    }
+    Ok(Some(token.to_string()))
+}
+
+fn public_base_url_from_headers(headers: &HeaderMap) -> ServerResult<Url> {
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get("host"))
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ServerError::BadRequest("Host header is required".to_string()))?;
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("http");
+    Url::parse(&format!("{scheme}://{host}"))
+        .map_err(|err| ServerError::BadRequest(format!("invalid public base URL: {err}")))
 }

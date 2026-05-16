@@ -400,6 +400,23 @@ impl RestClient {
         self.post(&url, request).await
     }
 
+    /// Issue a short-lived AgentFS share capability token.
+    pub async fn create_agentfs_share(
+        &self,
+        request: &CreateAgentFsShareRequest,
+    ) -> RestClientResult<CreateAgentFsShareResponse> {
+        self.post("/api/v1/agentfs/share", request).await
+    }
+
+    /// Revoke an AgentFS share capability token by revocation ID.
+    pub async fn delete_agentfs_share(
+        &self,
+        token_id: &str,
+    ) -> RestClientResult<DeleteAgentFsShareResponse> {
+        let url = format!("/api/v1/agentfs/share/{}", token_id);
+        self.delete(&url).await
+    }
+
     /// Diff a session through its AgentFS snapshot anchors.
     pub async fn diff_session(&self, session_id: &str) -> RestClientResult<SessionDiffResponse> {
         let url = format!("/api/v1/sessions/{}/diff", session_id);

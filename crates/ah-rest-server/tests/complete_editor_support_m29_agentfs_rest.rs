@@ -333,6 +333,7 @@ async fn e2e_rest_manifest_pagination() -> anyhow::Result<()> {
                     prefix: None,
                     limit: Some(2),
                     cursor: cursor.clone(),
+                    token: None,
                 }),
             )
             .await?;
@@ -353,6 +354,7 @@ async fn e2e_rest_manifest_pagination() -> anyhow::Result<()> {
                 prefix: Some("src/".to_string()),
                 limit: None,
                 cursor: None,
+                token: None,
             }),
         )
         .await?;
