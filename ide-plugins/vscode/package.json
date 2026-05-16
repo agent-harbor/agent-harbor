@@ -2,21 +2,31 @@
   "name": "agent-harbor-vscode-extension",
   "displayName": "Agent Harbor",
   "description": "VS Code integration for the local Agent Harbor daemon.",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.1.0",
   "publisher": "agent-harbor",
   "license": "AGPL-3.0-only",
+  "icon": "media/agent-harbor.png",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/blocksense-network/agent-harbor.git",
     "directory": "ide-plugins/vscode"
   },
+  "bugs": {
+    "url": "https://github.com/blocksense-network/agent-harbor/issues"
+  },
+  "homepage": "https://github.com/blocksense-network/agent-harbor/tree/main/ide-plugins/vscode#readme",
   "engines": {
     "vscode": "^1.107.0",
     "node": ">=20.0.0"
   },
   "categories": [
     "Other"
+  ],
+  "keywords": [
+    "agent-harbor",
+    "agents",
+    "daemon",
+    "automation"
   ],
   "enabledApiProposals": [
     "chatSessionsProvider"
@@ -52,7 +62,8 @@
     "test:wdio:window-per-task": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/window-per-task.e2e.ts",
     "test:wdio:multi-root": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/multi-root.e2e.ts",
     "test:wdio:live-retarget": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/live-retarget.e2e.ts",
-    "vscode:package": "yarn run build && vsce package --out dist/agent-harbor-vscode.vsix --no-dependencies"
+    "vscode:package": "yarn run build && vsce package --out dist/agent-harbor-vscode.vsix --no-dependencies",
+    "publish:marketplaces": "node ../../scripts/ide-publish-vscode.cjs"
   },
   "contributes": {
     "commands": [
@@ -143,14 +154,23 @@
         "agentHarbor.workspaceMode": {
           "type": "string",
           "default": "window-per-task",
-          "enum": ["window-per-task", "multi-root-worktrees", "single-window-live-retarget"],
+          "enum": [
+            "window-per-task",
+            "multi-root-worktrees",
+            "single-window-live-retarget"
+          ],
           "scope": "machine-overridable",
           "markdownDescription": "Workspace coupling mode. `window-per-task` opens or focuses a task-specific VS Code window. `multi-root-worktrees` keeps one VS Code window and adds focused task branches as workspace folders. `single-window-live-retarget` uses the Linux/Windows daemon retarget manifest with an editor-level fallback when the OS retarget primitive reports blocked or manifest-only; macOS falls back to `window-per-task`."
         },
         "agentHarbor.liveRetarget.dirtyBufferPolicy": {
           "type": "string",
           "default": "stash",
-          "enum": ["stash", "prompt", "discard", "keep"],
+          "enum": [
+            "stash",
+            "prompt",
+            "discard",
+            "keep"
+          ],
           "scope": "machine-overridable",
           "markdownDescription": "Dirty-buffer handling for `single-window-live-retarget`. `stash` stores exact unsaved bytes in the daemon before reverting stale editors. `prompt` currently uses the same nonblocking stash path. `discard` reverts without storing. `keep` leaves dirty buffers open and should be reserved for debugging."
         },
@@ -166,14 +186,23 @@
         "agentHarbor.sidebar.surface": {
           "type": "string",
           "default": "webview",
-          "enum": ["webview", "chat-sessions", "both"],
+          "enum": [
+            "webview",
+            "chat-sessions",
+            "both"
+          ],
           "scope": "machine-overridable",
           "markdownDescription": "Surface used for Agent Harbor task activity. `webview` keeps the bespoke sidebar, `chat-sessions` publishes tasks through Agent HQ chat sessions, and `both` enables both surfaces."
         },
         "agentHarbor.voiceInput.mode": {
           "type": "string",
           "default": "click-to-talk",
-          "enum": ["disabled", "click-to-talk", "hold-to-talk", "always-on"],
+          "enum": [
+            "disabled",
+            "click-to-talk",
+            "hold-to-talk",
+            "always-on"
+          ],
           "scope": "machine-overridable",
           "markdownDescription": "Voice input mode for feedback replies."
         },
@@ -204,7 +233,10 @@
         "agentHarbor.newTask.taskExecutorEngine": {
           "type": "string",
           "default": "agent-harbor",
-          "enum": ["agent-harbor", "native"],
+          "enum": [
+            "agent-harbor",
+            "native"
+          ],
           "scope": "machine-overridable",
           "markdownDescription": "Default task executor engine sent to POST /api/v1/tasks from the Agent Harbor sidebar."
         },
@@ -232,7 +264,10 @@
         "agentHarbor.newTask.llmProviderApiStyle": {
           "type": "string",
           "default": "anthropic",
-          "enum": ["anthropic", "openai"],
+          "enum": [
+            "anthropic",
+            "openai"
+          ],
           "scope": "machine-overridable",
           "markdownDescription": "API style for the optional LLM provider sent with sidebar-created tasks."
         },
@@ -261,6 +296,7 @@
     "@wdio/mocha-framework": "^8.46.0",
     "@wdio/spec-reporter": "^8.43.0",
     "@wdio/types": "^8.41.0",
+    "ovsx": "^0.10.12",
     "ts-node": "^10.9.2",
     "typescript": "5.9.3",
     "vite": "^7.1.9",

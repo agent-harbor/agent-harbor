@@ -1,0 +1,61 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Publish VS Code Extension
+
+on:
+  push:
+    tags:
+      - 'vscode-extension-v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate and package without publishing'
+        type: boolean
+        default: true
+
+concurrency:
+  group: vscode-extension-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish extension marketplaces
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      OVSX_PAT: ${{ secrets.OVSX_PAT }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: yarn
+
+      - name: Setup just
+        uses: extractions/setup-just@v3
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Reject manual live publish
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
+        run: |
+          echo "Live marketplace publishing is only allowed from vscode-extension-v* release tags." >&2
+          exit 1
+
+      - name: Validate dry-run inputs
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: just ide-publish-vscode --dry-run
+
+      - name: Publish to VS Marketplace and Open VSX
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/vscode-extension-v') }}
+        run: just ide-publish-vscode

@@ -2202,6 +2202,10 @@ webui-build-libs:
 ide-build-vscode-vsix:
     yarn workspace agent-harbor-vscode-extension run vscode:package
 
+# Validate, package, and publish the VS Code extension to VS Marketplace and Open VSX.
+ide-publish-vscode *args:
+    node scripts/ide-publish-vscode.cjs {{args}}
+
 # Build WebUI application (SSR mode - default for development/testing)
 webui-build: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run build

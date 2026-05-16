@@ -2143,7 +2143,7 @@
 
 ** M42: VS Code Marketplace + Open VSX publishing pipeline
    :PROPERTIES:
-   :status: planned
+   :status: degraded-blocked
    :depends_on: M5 M8 M21 M25
    :END:
 
@@ -2157,21 +2157,78 @@
 
 *** Deliverables
     - [ ] Marketplace publisher account registration; PAT in CI secrets.
-    - [ ] =ovsx= CLI in CI for Open VSX.
-    - [ ] Justfile target =just ide-publish-vscode= and a CI workflow
+    - [X] =ovsx= CLI in CI for Open VSX.
+    - [X] Justfile target =just ide-publish-vscode= and a CI workflow
       that runs it on release tags.
-    - [ ] =ah editor install vscode= subcommand that downloads the matching
+    - [X] =ah editor install vscode= subcommand that downloads the matching
       =.vsix= from the marketplace.
+
+*** Status note
+
+    Local implementation is complete and verified for the publish pipeline
+    mechanics: marketplace metadata validation, VSIX packaging, Open VSX CLI
+    availability, release-tag-gated GitHub Actions publishing, and the
+    =ah editor install vscode= download/install/launch command contract. The
+    milestone remains =degraded-blocked= because Visual Studio Marketplace and
+    Open VSX publisher account registration plus CI secret creation
+    (=VSCE_PAT=, =OVSX_PAT=) are external account operations and were not
+    verifiable from this workspace. No live marketplace publish was attempted.
+
+*** Changed files
+
+    - =Justfile=
+    - =.github/workflows/vscode-extension-publish.yml=
+    - =scripts/ide-publish-vscode.cjs=
+    - =ide-plugins/vscode/package.json=
+    - =ide-plugins/vscode/README.md=
+    - =ide-plugins/vscode/media/agent-harbor.png=
+    - =crates/ah-cli/src/editor.rs=
+    - =crates/ah-cli/tests/editor_install.rs=
+    - =crates/ah-cli/tests/editor_launch.rs=
+    - =tests/ide-e2e/harness/tests/cli_install.rs=
+    - =yarn.lock=
 
 *** Verification
     - test_name: just ide-publish-vscode --dry-run
       file: Justfile
       description: Dry-run publish validates the extension manifest against marketplace requirements (icon present, no obvious metadata issues, version format)
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just ide-publish-vscode --dry-run= validated the manifest, verified =vsce= and =ovsx= publish command availability, built the extension/webview, packaged =ide-plugins/vscode/dist/agent-harbor-vscode.vsix=, and printed the non-secret live publish commands without sending publish requests.
     - test_name: e2e_ah_editor_install_vscode
-      file: tests/ide-e2e/cli_install.rs
+      file: tests/ide-e2e/harness/tests/cli_install.rs
       description: ah editor install vscode downloads the published .vsix, installs it via code --install-extension, launches VS Code, discovers a real daemon, and passes the activation smoke scenario
-      status: pending
+      status: passed 2026-05-16 with hermetic marketplace/VS Code double
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ah_editor_install_vscode= passed after verifying =ah editor install vscode --vsix-url file://... --code-binary <fixture> --download-dir ... --extension-version 0.1.0 --force= copies the real packaged VSIX, verifies the downloaded artifact is a ZIP-format VSIX, invokes =code --install-extension <downloaded.vsix> --force=, and launches =code --reuse-window=. Real VS Code/daemon activation is covered by the WDIO smoke contract, which was not executable in this local Nix environment because the cached generic Chromedriver could not start.
+    - test_name: editor_install
+      file: crates/ah-cli/tests/editor_install.rs
+      description: CLI parser and install-plan unit coverage for fixture URLs and Open VSX URL construction
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single editor_install= passed 3 tests (=editor_install_vscode_builds_marketplace_plan=, =editor_install_vscode_cli_parses_fixture_url=, and =e2e_ah_editor_install_vscode=).
+    - test_name: vscode_extension_unit_build
+      file: ide-plugins/vscode/package.json
+      description: VS Code extension build/typecheck/unit coverage for daemon discovery
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension run test:unit= passed after building the shared client/server bundles and running 5 daemon-discovery unit tests.
+    - test_name: e2e_vscode_activation_smoke
+      file: ide-plugins/vscode/test/wdio/specs/smoke/activation.e2e.ts
+      description: Real VS Code activation smoke against a real Agent Harbor daemon
+      status: degraded-blocked 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension run test:wdio:activation= failed before extension execution because the cached generic Chromedriver could not start under Nix (=ECONNREFUSED 127.0.0.1:<port>= after dynamic-linker warning). No extension assertion failed.
+    - test_name: lint-rust
+      file: Justfile
+      description: Workspace Rust lint
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed.
+    - test_name: git_diff_check
+      file: repository
+      description: Whitespace/error check for patch handoff
+      status: passed 2026-05-16
+      evidence: =git diff --check= passed.
+    - test_name: prek_all_files
+      file: .pre-commit-config.yaml
+      description: Full pre-commit hook suite
+      status: degraded 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing diffs for already-headered Rust files; no missing SPDX header was identified and =git diff --check= remained clean.
 
 ** M43: Emacs MELPA submission
    :PROPERTIES:

@@ -83,7 +83,9 @@ fn editor_launch_cli_parses_trailing_editor_args() {
     let ah_cli::Commands::Editor(editor_args) = cli.command else {
         panic!("expected editor command");
     };
-    let ah_cli::editor::EditorCommand::Launch(launch) = editor_args.command;
+    let ah_cli::editor::EditorCommand::Launch(launch) = editor_args.command else {
+        panic!("expected editor launch command");
+    };
     assert_eq!(launch.editor, "emacs");
     assert!(launch.sandboxed);
     assert_eq!(launch.args, ["--quick", "README.md"]);
