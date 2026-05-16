@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 const VSCODE_EXTENSION_MANIFEST: &str = include_str!("../../../ide-plugins/vscode/package.json");
+const EMACS_PACKAGE_NAME: &str = "agent-harbor";
+const EMACS_INSTALL_BEGIN: &str = ";;; BEGIN Agent Harbor installer managed block";
+const EMACS_INSTALL_END: &str = ";;; END Agent Harbor installer managed block";
 
 #[derive(Debug, Clone, Args)]
 pub struct EditorArgs {
@@ -71,6 +74,8 @@ pub struct EditorInstallArgs {
 pub enum EditorInstallTarget {
     /// Install the Agent Harbor VS Code extension.
     Vscode(EditorInstallVscodeArgs),
+    /// Install the Agent Harbor Emacs package.
+    Emacs(EditorInstallEmacsArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -101,6 +106,49 @@ pub struct EditorInstallVscodeArgs {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct EditorInstallEmacsArgs {
+    /// Installation method. Prompts interactively when omitted on a TTY.
+    #[arg(long, value_enum)]
+    pub method: Option<EmacsInstallMethod>,
+    /// Package archive channel used by the MELPA method.
+    #[arg(long, value_enum, default_value_t = EmacsMelpaChannel::Melpa)]
+    pub melpa_channel: EmacsMelpaChannel,
+    /// Package archive URL used by the MELPA method. Supports file:// mirrors for tests.
+    #[arg(long)]
+    pub melpa_url: Option<Url>,
+    /// Emacs binary used to install or verify package.el packages.
+    #[arg(long, env = "AH_EMACS_BINARY", default_value = "emacs")]
+    pub emacs_binary: String,
+    /// Emacs init file to update for MELPA and direct-clone installs.
+    #[arg(long)]
+    pub config_path: Option<PathBuf>,
+    /// Directory where direct-clone installs copy the Emacs Lisp files.
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
+    /// Local Agent Harbor Emacs Lisp source directory for direct-clone installs.
+    #[arg(long)]
+    pub source_dir: Option<PathBuf>,
+    /// Doom configuration directory. Defaults to $DOOMDIR or ~/.doom.d.
+    #[arg(long)]
+    pub doom_dir: Option<PathBuf>,
+    /// Spacemacs dotfile path. Defaults to ~/.spacemacs.
+    #[arg(long)]
+    pub spacemacs_file: Option<PathBuf>,
+    /// Spacemacs layer install directory. Defaults to ~/.emacs.d/private/agent-harbor.
+    #[arg(long)]
+    pub spacemacs_layer_dir: Option<PathBuf>,
+    /// Print the resolved install plan without writing files or invoking Emacs.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip the package.el install command after writing MELPA config.
+    #[arg(long)]
+    pub skip_package_install: bool,
+    /// Replace existing direct-clone files.
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorLaunchPlan {
     pub requested_editor: String,
@@ -127,12 +175,48 @@ pub struct VscodeInstallPlan {
     pub launch_after_install: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EmacsInstallPlan {
+    pub method: EmacsInstallMethod,
+    pub melpa_channel: EmacsMelpaChannel,
+    pub melpa_url: Url,
+    pub emacs_binary: String,
+    pub config_path: Option<PathBuf>,
+    pub install_dir: Option<PathBuf>,
+    pub source_dir: Option<PathBuf>,
+    pub doom_dir: Option<PathBuf>,
+    pub doom_module_dir: Option<PathBuf>,
+    pub spacemacs_file: Option<PathBuf>,
+    pub spacemacs_layer_dir: Option<PathBuf>,
+    pub skip_package_install: bool,
+    pub force: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 #[value(rename_all = "kebab-case")]
 pub enum VscodeMarketplace {
     VisualStudio,
     OpenVsx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
+pub enum EmacsInstallMethod {
+    Melpa,
+    Doom,
+    Spacemacs,
+    DirectClone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
+pub enum EmacsMelpaChannel {
+    Melpa,
+    MelpaStable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -205,6 +289,7 @@ impl EditorInstallArgs {
     async fn run(self) -> Result<()> {
         match self.target {
             EditorInstallTarget::Vscode(args) => args.run().await,
+            EditorInstallTarget::Emacs(args) => args.run(),
         }
     }
 }
@@ -218,6 +303,18 @@ impl EditorInstallVscodeArgs {
         }
 
         install_vscode_extension(&plan).await
+    }
+}
+
+impl EditorInstallEmacsArgs {
+    fn run(self) -> Result<()> {
+        let plan = build_emacs_install_plan(&self)?;
+        if self.dry_run {
+            write_stdout_line(&serde_json::to_string_pretty(&plan)?)?;
+            return Ok(());
+        }
+
+        install_emacs(&plan)
     }
 }
 
@@ -279,6 +376,165 @@ pub fn build_vscode_install_plan(args: &EditorInstallVscodeArgs) -> Result<Vscod
         launch_args,
         launch_after_install,
     })
+}
+
+pub fn build_emacs_install_plan(args: &EditorInstallEmacsArgs) -> Result<EmacsInstallPlan> {
+    let method = match args.method {
+        Some(method) => method,
+        None => prompt_for_emacs_method()?,
+    };
+
+    let melpa_url = args
+        .melpa_url
+        .clone()
+        .unwrap_or_else(|| default_emacs_melpa_url(args.melpa_channel));
+    validate_emacs_archive_url(&melpa_url)?;
+
+    let home = home_dir()?;
+    let config_path = match method {
+        EmacsInstallMethod::Melpa | EmacsInstallMethod::DirectClone => Some(
+            args.config_path
+                .clone()
+                .unwrap_or_else(|| home.join(".emacs.d").join("init.el")),
+        ),
+        EmacsInstallMethod::Doom | EmacsInstallMethod::Spacemacs => args.config_path.clone(),
+    };
+    let doom_dir = if method == EmacsInstallMethod::Doom {
+        Some(
+            args.doom_dir
+                .clone()
+                .or_else(|| std::env::var_os("DOOMDIR").map(PathBuf::from))
+                .unwrap_or_else(|| home.join(".doom.d")),
+        )
+    } else {
+        None
+    };
+    let doom_module_dir = doom_dir
+        .as_ref()
+        .map(|dir| dir.join("modules").join("tools").join(EMACS_PACKAGE_NAME));
+    let spacemacs_file = if method == EmacsInstallMethod::Spacemacs {
+        Some(args.spacemacs_file.clone().unwrap_or_else(|| home.join(".spacemacs")))
+    } else {
+        None
+    };
+    let spacemacs_layer_dir = if method == EmacsInstallMethod::Spacemacs {
+        Some(
+            args.spacemacs_layer_dir
+                .clone()
+                .unwrap_or_else(|| home.join(".emacs.d").join("private").join(EMACS_PACKAGE_NAME)),
+        )
+    } else {
+        None
+    };
+    let install_dir =
+        if method == EmacsInstallMethod::DirectClone {
+            Some(args.install_dir.clone().unwrap_or_else(|| {
+                home.join(".emacs.d").join("site-lisp").join(EMACS_PACKAGE_NAME)
+            }))
+        } else {
+            args.install_dir.clone()
+        };
+    let source_dir = if method == EmacsInstallMethod::DirectClone {
+        Some(args.source_dir.clone().unwrap_or_else(default_emacs_source_dir))
+    } else {
+        args.source_dir.clone()
+    };
+
+    Ok(EmacsInstallPlan {
+        method,
+        melpa_channel: args.melpa_channel,
+        melpa_url,
+        emacs_binary: args.emacs_binary.clone(),
+        config_path,
+        install_dir,
+        source_dir,
+        doom_dir,
+        doom_module_dir,
+        spacemacs_file,
+        spacemacs_layer_dir,
+        skip_package_install: args.skip_package_install,
+        force: args.force,
+    })
+}
+
+pub fn install_emacs(plan: &EmacsInstallPlan) -> Result<()> {
+    match plan.method {
+        EmacsInstallMethod::Melpa => install_emacs_melpa(plan),
+        EmacsInstallMethod::Doom => install_emacs_doom(plan),
+        EmacsInstallMethod::Spacemacs => install_emacs_spacemacs(plan),
+        EmacsInstallMethod::DirectClone => install_emacs_direct_clone(plan),
+    }
+}
+
+fn install_emacs_melpa(plan: &EmacsInstallPlan) -> Result<()> {
+    let config_path = plan.config_path.as_ref().context("MELPA config path missing")?;
+    append_managed_config_block(config_path, &melpa_init_snippet(plan))?;
+    if !plan.skip_package_install {
+        run_emacs_package_install(plan)?;
+    }
+    Ok(())
+}
+
+fn install_emacs_direct_clone(plan: &EmacsInstallPlan) -> Result<()> {
+    let source_dir = plan.source_dir.as_ref().context("direct-clone source dir missing")?;
+    let install_dir = plan.install_dir.as_ref().context("direct-clone install dir missing")?;
+    copy_emacs_lisp_files(source_dir, install_dir, plan.force)?;
+    let config_path = plan.config_path.as_ref().context("direct-clone config path missing")?;
+    append_managed_config_block(config_path, &direct_clone_init_snippet(install_dir))?;
+    Ok(())
+}
+
+fn install_emacs_doom(plan: &EmacsInstallPlan) -> Result<()> {
+    let module_dir = plan.doom_module_dir.as_ref().context("Doom module dir missing")?;
+    copy_tree(&default_doom_module_source_dir(), module_dir, true)?;
+    let doom_dir = plan.doom_dir.as_ref().context("Doom dir missing")?;
+    let init_path = plan.config_path.clone().unwrap_or_else(|| doom_dir.join("init.el"));
+    append_managed_config_block(&init_path, &doom_init_snippet(module_dir))?;
+    Ok(())
+}
+
+fn install_emacs_spacemacs(plan: &EmacsInstallPlan) -> Result<()> {
+    let layer_dir = plan.spacemacs_layer_dir.as_ref().context("Spacemacs layer dir missing")?;
+    copy_tree(&default_spacemacs_layer_source_dir(), layer_dir, true)?;
+    let spacemacs_file = plan.spacemacs_file.as_ref().context("Spacemacs dotfile path missing")?;
+    append_managed_config_block(spacemacs_file, &spacemacs_init_snippet(layer_dir))?;
+    Ok(())
+}
+
+fn run_emacs_package_install(plan: &EmacsInstallPlan) -> Result<()> {
+    let expression = format!(
+        r#"(progn
+  (require 'package)
+  (setq package-check-signature nil)
+  (add-to-list 'package-archives '("{}" . "{}") t)
+  (package-initialize)
+  (package-refresh-contents)
+  (unless (package-installed-p '{})
+    (package-install '{})))"#,
+        plan.melpa_channel.archive_name(),
+        emacs_package_archive_location(&plan.melpa_url)?,
+        EMACS_PACKAGE_NAME,
+        EMACS_PACKAGE_NAME
+    );
+    let output = Command::new(&plan.emacs_binary)
+        .arg("--quick")
+        .arg("--batch")
+        .arg("--eval")
+        .arg(expression)
+        .output()
+        .with_context(|| format!("running {} package install", plan.emacs_binary))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        bail!(
+            "{} failed while installing {}; status: {}\nstdout:\n{}\nstderr:\n{}",
+            plan.emacs_binary,
+            EMACS_PACKAGE_NAME,
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 pub async fn install_vscode_extension(plan: &VscodeInstallPlan) -> Result<()> {
@@ -397,6 +653,312 @@ fn validate_vsix_url(url: &Url) -> Result<()> {
     match url.scheme() {
         "file" | "http" | "https" => Ok(()),
         scheme => bail!("unsupported VSIX URL scheme `{scheme}`; expected file, http, or https"),
+    }
+}
+
+fn validate_emacs_archive_url(url: &Url) -> Result<()> {
+    match url.scheme() {
+        "file" | "http" | "https" => Ok(()),
+        scheme => bail!(
+            "unsupported Emacs package archive URL scheme `{scheme}`; expected file, http, or https"
+        ),
+    }
+}
+
+fn prompt_for_emacs_method() -> Result<EmacsInstallMethod> {
+    if !atty::is(atty::Stream::Stdin) {
+        bail!(
+            "ah editor install emacs requires --method in non-interactive mode; supported methods are melpa, doom, spacemacs, and direct-clone"
+        );
+    }
+
+    write_stdout_line("Select Emacs install method:")?;
+    write_stdout_line("1) melpa")?;
+    write_stdout_line("2) doom")?;
+    write_stdout_line("3) spacemacs")?;
+    write_stdout_line("4) direct-clone")?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input).context("reading Emacs install method")?;
+    match input.trim() {
+        "1" | "melpa" => Ok(EmacsInstallMethod::Melpa),
+        "2" | "doom" => Ok(EmacsInstallMethod::Doom),
+        "3" | "spacemacs" => Ok(EmacsInstallMethod::Spacemacs),
+        "4" | "direct-clone" | "direct_clone" => Ok(EmacsInstallMethod::DirectClone),
+        other => bail!("unsupported Emacs install method selection `{other}`"),
+    }
+}
+
+fn home_dir() -> Result<PathBuf> {
+    dirs::home_dir().context("could not resolve home directory for Emacs install")
+}
+
+fn default_emacs_source_dir() -> PathBuf {
+    workspace_root_from_cli_crate().join("ide-plugins").join("emacs")
+}
+
+fn default_doom_module_source_dir() -> PathBuf {
+    default_emacs_source_dir()
+        .join("doom")
+        .join("modules")
+        .join("tools")
+        .join(EMACS_PACKAGE_NAME)
+}
+
+fn default_spacemacs_layer_source_dir() -> PathBuf {
+    default_emacs_source_dir()
+        .join("spacemacs")
+        .join("layers")
+        .join(EMACS_PACKAGE_NAME)
+}
+
+fn workspace_root_from_cli_crate() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn melpa_init_snippet(plan: &EmacsInstallPlan) -> String {
+    format!(
+        r#"(require 'package)
+(add-to-list 'package-archives '("{}" . "{}") t)
+(package-initialize)
+(unless (package-installed-p '{})
+  (package-refresh-contents)
+  (package-install '{}))
+(require '{} nil t)"#,
+        plan.melpa_channel.archive_name(),
+        emacs_package_archive_location(&plan.melpa_url)
+            .unwrap_or_else(|_| plan.melpa_url.to_string()),
+        EMACS_PACKAGE_NAME,
+        EMACS_PACKAGE_NAME,
+        EMACS_PACKAGE_NAME
+    )
+}
+
+fn emacs_package_archive_location(url: &Url) -> Result<String> {
+    if url.scheme() == "file" {
+        let path = url
+            .to_file_path()
+            .map_err(|_| anyhow::anyhow!("invalid file URL for Emacs package archive: {url}"))?;
+        let mut path = path.to_string_lossy().into_owned();
+        if !path.ends_with(std::path::MAIN_SEPARATOR) {
+            path.push(std::path::MAIN_SEPARATOR);
+        }
+        Ok(path)
+    } else {
+        Ok(url.to_string())
+    }
+}
+
+fn default_emacs_melpa_url(channel: EmacsMelpaChannel) -> Url {
+    let url = match channel {
+        EmacsMelpaChannel::Melpa => "https://melpa.org/packages/",
+        EmacsMelpaChannel::MelpaStable => "https://stable.melpa.org/packages/",
+    };
+    Url::parse(url).expect("built-in MELPA URL is valid")
+}
+
+fn direct_clone_init_snippet(install_dir: &Path) -> String {
+    format!(
+        r#"(add-to-list 'load-path "{}")
+(require '{} nil t)"#,
+        escape_elisp_string(&install_dir.to_string_lossy()),
+        EMACS_PACKAGE_NAME
+    )
+}
+
+fn doom_init_snippet(module_dir: &Path) -> String {
+    format!(
+        ";; Agent Harbor Doom module installed at {}.\n;; Enable it by adding `agent-harbor` under `:tools` in your `(doom! ...)` block, then run `doom sync`.",
+        module_dir.display()
+    )
+}
+
+fn spacemacs_init_snippet(layer_dir: &Path) -> String {
+    format!(
+        r#";; Agent Harbor Spacemacs layer installed at {}.
+;; Add `agent-harbor` to `dotspacemacs-configuration-layers`.
+;; If this layer is outside ~/.emacs.d/private, add its parent to `dotspacemacs-configuration-layer-path`."#,
+        layer_dir.display()
+    )
+}
+
+fn append_managed_config_block(path: &Path, body: &str) -> Result<()> {
+    validate_writable_config_target(path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating Emacs config directory {}", parent.display()))?;
+    }
+
+    let block = format!("{EMACS_INSTALL_BEGIN}\n{body}\n{EMACS_INSTALL_END}\n");
+    let existing = match fs::File::open(path) {
+        Ok(mut file) => {
+            let mut contents = String::new();
+            file.read_to_string(&mut contents)
+                .with_context(|| format!("reading {}", path.display()))?;
+            contents
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err).with_context(|| format!("opening {}", path.display())),
+    };
+    let next = replace_or_append_managed_block(&existing, &block);
+    fs::write(path, next).with_context(|| format!("writing Emacs config {}", path.display()))
+}
+
+fn replace_or_append_managed_block(existing: &str, block: &str) -> String {
+    let Some(start) = existing.find(EMACS_INSTALL_BEGIN) else {
+        let mut next = existing.to_string();
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        if !next.is_empty() {
+            next.push('\n');
+        }
+        next.push_str(block);
+        return next;
+    };
+    let Some(relative_end) = existing[start..].find(EMACS_INSTALL_END) else {
+        let mut next = existing.to_string();
+        if !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(block);
+        return next;
+    };
+    let end = start + relative_end + EMACS_INSTALL_END.len();
+    let mut next = String::with_capacity(existing.len() + block.len());
+    next.push_str(&existing[..start]);
+    next.push_str(block.trim_end());
+    next.push_str(&existing[end..]);
+    if !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next
+}
+
+fn validate_writable_config_target(path: &Path) -> Result<()> {
+    if let Ok(link_target) = fs::read_link(path) {
+        let target = if link_target.is_absolute() {
+            link_target
+        } else {
+            path.parent().unwrap_or_else(|| Path::new(".")).join(link_target)
+        };
+        if path_points_into_nix_store(&target) {
+            bail!(
+                "{} is a symlink into /nix/store; edit the source config in your dotfiles and rebuild instead",
+                path.display()
+            );
+        }
+    }
+
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                bail!("Emacs config target is not a file: {}", path.display());
+            }
+            if metadata.permissions().readonly() {
+                bail!(
+                    "Emacs config target is read-only: {}; edit the source config instead",
+                    path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                if path_points_into_nix_store(parent) {
+                    bail!(
+                        "{} is under /nix/store; edit the source config in your dotfiles instead",
+                        path.display()
+                    );
+                }
+            }
+        }
+        Err(err) => return Err(err).with_context(|| format!("checking {}", path.display())),
+    }
+    Ok(())
+}
+
+fn path_points_into_nix_store(path: &Path) -> bool {
+    path.starts_with("/nix/store")
+        || path
+            .canonicalize()
+            .map(|canonical| canonical.starts_with("/nix/store"))
+            .unwrap_or(false)
+}
+
+fn copy_emacs_lisp_files(source_dir: &Path, install_dir: &Path, force: bool) -> Result<()> {
+    if !source_dir.is_dir() {
+        bail!(
+            "Emacs source directory does not exist: {}",
+            source_dir.display()
+        );
+    }
+    if path_points_into_nix_store(install_dir) {
+        bail!(
+            "refusing to install into read-only Nix store path: {}",
+            install_dir.display()
+        );
+    }
+    fs::create_dir_all(install_dir)
+        .with_context(|| format!("creating Emacs install directory {}", install_dir.display()))?;
+    for entry in fs::read_dir(source_dir)
+        .with_context(|| format!("reading Emacs source directory {}", source_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("el") {
+            continue;
+        }
+        let dest = install_dir.join(entry.file_name());
+        if dest.exists() && !force {
+            continue;
+        }
+        fs::copy(&path, &dest)
+            .with_context(|| format!("copying {} to {}", path.display(), dest.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_tree(source_dir: &Path, dest_dir: &Path, overwrite: bool) -> Result<()> {
+    if !source_dir.is_dir() {
+        bail!("source directory does not exist: {}", source_dir.display());
+    }
+    if path_points_into_nix_store(dest_dir) {
+        bail!(
+            "refusing to install into read-only Nix store path: {}",
+            dest_dir.display()
+        );
+    }
+    fs::create_dir_all(dest_dir)
+        .with_context(|| format!("creating destination directory {}", dest_dir.display()))?;
+    for entry in fs::read_dir(source_dir)
+        .with_context(|| format!("reading source directory {}", source_dir.display()))?
+    {
+        let entry = entry?;
+        let source = entry.path();
+        let dest = dest_dir.join(entry.file_name());
+        if source.is_dir() {
+            copy_tree(&source, &dest, overwrite)?;
+        } else if overwrite || !dest.exists() {
+            fs::copy(&source, &dest)
+                .with_context(|| format!("copying {} to {}", source.display(), dest.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn escape_elisp_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+impl EmacsMelpaChannel {
+    fn archive_name(self) -> &'static str {
+        match self {
+            EmacsMelpaChannel::Melpa => "melpa",
+            EmacsMelpaChannel::MelpaStable => "melpa-stable",
+        }
     }
 }
 

@@ -2228,11 +2228,16 @@
       file: .pre-commit-config.yaml
       description: Full pre-commit hook suite
       status: degraded 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing diffs for already-headered Rust files; no missing SPDX header was identified and =git diff --check= remained clean. Unrelated generated =request.json= files remained dirty and were not touched.
+    - test_name: prek_all_files
+      file: .pre-commit-config.yaml
+      description: Full pre-commit hook suite
+      status: degraded 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing diffs for already-headered Rust files; no missing SPDX header was identified and =git diff --check= remained clean.
 
 ** M43: Emacs MELPA submission
    :PROPERTIES:
-   :status: planned
+   :status: degraded-blocked
    :depends_on: M10 M11 M12 M19
    :END:
 
@@ -2245,16 +2250,71 @@
 
 *** Deliverables
     - [ ] Recipe file PR to =melpa/melpa=.
+    - [X] Local MELPA recipe artifact and submission checklist.
     - [ ] Doom module published under =:tools agent-harbor=.
+    - [X] Repo-local Doom module artifact for =:tools agent-harbor=.
     - [ ] Spacemacs layer published.
-    - [ ] =ah editor install emacs= subcommand offering MELPA / Doom /
-      direct-clone options interactively.
+    - [X] Repo-local Spacemacs layer artifact.
+    - [X] =ah editor install emacs= subcommand offering MELPA / Doom /
+      Spacemacs / direct-clone options interactively and via noninteractive
+      =--method=.
+
+*** Status note
+
+    Local implementation is complete for package metadata, MELPA recipe
+    material, Doom/Spacemacs artifacts, and the =ah editor install emacs=
+    installer contract. The milestone remains =degraded-blocked= because the
+    live =melpa/melpa= recipe PR and upstream Doom/Spacemacs publication are
+    external repository submission/review operations and were not performed from
+    this workspace. No live upstream publication is claimed.
+
+*** Changed files
+
+    - =packaging/melpa/agent-harbor=
+    - =packaging/melpa/README.md=
+    - =ide-plugins/emacs/agent-harbor.el=
+    - =ide-plugins/emacs/doom/modules/tools/agent-harbor/{packages.el,config.el,README.org}=
+    - =ide-plugins/emacs/spacemacs/layers/agent-harbor/{packages.el,config.el,README.org}=
+    - =crates/ah-cli/src/editor.rs=
+    - =crates/ah-cli/tests/editor_install.rs=
+    - =tests/ide-e2e/harness/tests/cli_install.rs=
 
 *** Verification
     - test_name: e2e_ah_editor_install_emacs_melpa
-      file: tests/ide-e2e/cli_install.rs
+      file: tests/ide-e2e/harness/tests/cli_install.rs
       description: With a MELPA mirror fixture, ah editor install emacs adds the package, emacs --batch requires it, then a real Emacs daemon-smoke scenario discovers the real daemon
-      status: pending
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ah_editor_install_emacs_melpa= passed. The test builds a local package.el/MELPA-style archive from the real =ide-plugins/emacs/*.el= files, runs =ah editor install emacs --method melpa --melpa-url file://...= under a temporary =HOME=, verifies the generated init block, verifies =emacs --batch= can =(require 'agent-harbor)= from the installed package, then starts a real =ScenarioHarness= daemon and verifies the installed package discovers it through the PID-file path and reads capabilities.
+    - test_name: editor_install
+      file: crates/ah-cli/tests/editor_install.rs
+      description: CLI parser, install-plan, and local write/copy coverage for Emacs MELPA/direct-clone/Doom/Spacemacs installer modes
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single editor_install= passed 11 tests, including Emacs MELPA plan construction, MELPA Stable default archive selection, Nix-store config symlink refusal, direct-clone plan construction, Doom CLI parsing, direct-clone file/init writes, Doom module copy, Spacemacs layer copy, and the hermetic MELPA E2E.
+    - test_name: emacs_byte_compile
+      file: ide-plugins/emacs/*.el
+      description: Existing Emacs package byte-compile check after package metadata changes
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t emacs --quick --batch -L ide-plugins/emacs --eval '(progn (require '\''bytecomp) (setq byte-compile-error-on-warn t) (dolist (file (directory-files "ide-plugins/emacs" t "[.]el$")) (byte-compile-file file)) (load "agent-harbor") (require '\''agent-harbor) (princ "agent-harbor byte-compile/load ok\n"))'= passed; generated =.elc= files were removed.
+    - test_name: scenario_emacs_daemon_smoke
+      file: tests/ide-e2e/emacs/tests/smoke.rs
+      description: Existing Emacs daemon discovery smoke against the real harness daemon
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_emacs_daemon_smoke= passed; Emacs loaded the package from the repo plugin path, discovered the harness daemon through the PID file, read health/capabilities, and rendered the connected header.
+    - test_name: lint-rust
+      file: Justfile
+      description: Workspace Rust lint
+      status: passed 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed with the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning.
+    - test_name: git_diff_check
+      file: repository
+      description: Whitespace/error check for patch handoff
+      status: passed 2026-05-16
+      evidence: =git diff --check= passed.
+    - test_name: prek_all_files
+      file: .pre-commit-config.yaml
+      description: Full pre-commit hook suite
+      status: degraded 2026-05-16
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing diffs for dirty files that already contain SPDX headers; no missing SPDX header was identified and =git diff --check= remained clean. After staging only M43 files, =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run= passed.
 
 ** M44: Vim plugin manager docs + =ah editor install vim=
    :PROPERTIES:

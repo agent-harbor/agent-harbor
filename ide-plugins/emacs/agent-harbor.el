@@ -3,7 +3,10 @@
 ;; Copyright 2026 Schelling Point Labs Inc
 ;; SPDX-License-Identifier: AGPL-3.0-only
 
+;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1"))
+;; URL: https://github.com/agent-harbor/agent-harbor
+;; Keywords: tools, ai, convenience
 ;;; Commentary:
 
 ;; Emacs package scaffold for Agent Harbor.  M9 provides daemon discovery, REST
