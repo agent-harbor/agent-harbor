@@ -390,7 +390,6 @@ fn binary_matches_probe(path: &Path, probe_args: &[&str], probe_marker: &str) ->
 
     let output = match Command::new(path)
         .args(probe_args)
-        .env("AH_CMDTRACE_ENABLED", "0")
         .env_remove("AH_CMDTRACE_SOCKET")
         .env_remove("AH_CMDTRACE_LOG")
         .output()

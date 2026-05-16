@@ -120,7 +120,6 @@ fn binary_matches_probe(path: &Path, probe_args: &[&str], probe_marker: &str) ->
 
     let output = match Command::new(path)
         .args(probe_args)
-        .env("AH_CMDTRACE_ENABLED", "0")
         .env_remove("AH_CMDTRACE_SOCKET")
         .env_remove("AH_CMDTRACE_LOG")
         .output()
@@ -361,10 +360,6 @@ fn test_shim_environment_vars() {
     // Verify we get the expected variables
     let env_map: std::collections::HashMap<_, _> = env_vars.into_iter().collect();
 
-    assert!(
-        env_map.contains_key("AH_CMDTRACE_ENABLED"),
-        "Should include AH_CMDTRACE_ENABLED"
-    );
     assert_eq!(
         env_map.get("AH_CMDTRACE_SOCKET"),
         Some(&"/tmp/test.sock".to_string()),

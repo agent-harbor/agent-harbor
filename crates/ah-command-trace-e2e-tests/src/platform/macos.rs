@@ -24,7 +24,6 @@ pub async fn inject_shim_and_run(
     let output = tokio::process::Command::new(command)
         .args(args)
         .env("DYLD_INSERT_LIBRARIES", shim_path_str.as_ref())
-        .env("AH_CMDTRACE_ENABLED", "1")
         .env("AH_CMDTRACE_SOCKET", socket_path)
         .env("AH_CMDTRACE_LOG", "1")
         .output()

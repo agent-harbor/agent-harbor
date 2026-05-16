@@ -368,7 +368,6 @@ impl E2ETestHarness {
                     shim_path.to_string_lossy().as_ref(),
                 );
             }
-            cmd.env("AH_CMDTRACE_ENABLED", "1");
             cmd.env("AH_CMDTRACE_SOCKET", socket_path.to_string_lossy().as_ref());
             cmd.env("AH_CMDTRACE_LOG", "1");
 

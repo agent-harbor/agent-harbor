@@ -49,7 +49,6 @@
 //!
 //!     // The socket path can be passed to commands via environment variables:
 //!     // AH_CMDTRACE_SOCKET=/tmp/trace.sock
-//!     // AH_CMDTRACE_ENABLED=1
 //!
 //!     // When commands run under the shim, events will be received:
 //!     while let Ok(event) = event_rx.recv().await {
@@ -426,7 +425,6 @@ pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(Strin
             "LD_PRELOAD".to_string(),
             shim_path.to_string_lossy().to_string(),
         ),
-        ("AH_CMDTRACE_ENABLED".to_string(), "1".to_string()),
         (
             "AH_CMDTRACE_SOCKET".to_string(),
             socket_path.to_string_lossy().to_string(),
@@ -442,7 +440,6 @@ pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(Strin
             "DYLD_INSERT_LIBRARIES".to_string(),
             shim_path.to_string_lossy().to_string(),
         ),
-        ("AH_CMDTRACE_ENABLED".to_string(), "1".to_string()),
         (
             "AH_CMDTRACE_SOCKET".to_string(),
             socket_path.to_string_lossy().to_string(),
@@ -453,26 +450,20 @@ pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(Strin
 /// Create environment variables needed for command trace shim injection (Windows).
 #[cfg(target_os = "windows")]
 pub fn shim_environment_vars(socket_path: &Path, _shim_path: &Path) -> Vec<(String, String)> {
-    vec![
-        ("AH_CMDTRACE_ENABLED".to_string(), "1".to_string()),
-        (
-            "AH_CMDTRACE_SOCKET".to_string(),
-            socket_path.to_string_lossy().to_string(),
-        ),
-    ]
+    vec![(
+        "AH_CMDTRACE_SOCKET".to_string(),
+        socket_path.to_string_lossy().to_string(),
+    )]
 }
 
 /// Create environment variables needed for command trace shim injection (fallback).
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn shim_environment_vars(socket_path: &Path, _shim_path: &Path) -> Vec<(String, String)> {
     tracing::warn!("Command trace shim not supported on this platform");
-    vec![
-        ("AH_CMDTRACE_ENABLED".to_string(), "0".to_string()),
-        (
-            "AH_CMDTRACE_SOCKET".to_string(),
-            socket_path.to_string_lossy().to_string(),
-        ),
-    ]
+    vec![(
+        "AH_CMDTRACE_SOCKET".to_string(),
+        socket_path.to_string_lossy().to_string(),
+    )]
 }
 
 #[cfg(test)]

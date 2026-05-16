@@ -367,7 +367,6 @@ async fn run_https_child(
         .arg(origin_host)
         .arg(ca_cert_path)
         .arg(request_path)
-        .env("AH_CMDTRACE_ENABLED", "0")
         .env("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule)
         .env_remove("AH_CMDTRACE_SOCKET")
         .env_remove("AH_CMDTRACE_LOG");

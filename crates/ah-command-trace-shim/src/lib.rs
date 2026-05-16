@@ -51,13 +51,12 @@ pub mod core {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tracing::{debug, info, warn};
+    use tracing::{debug, info};
 
     // One-time tracing subscriber initialization guard
     static TRACING_INIT: AtomicBool = AtomicBool::new(false);
 
     /// Environment variable names for configuration
-    pub const ENV_ENABLED: &str = "AH_CMDTRACE_ENABLED";
     pub const ENV_SOCKET: &str = "AH_CMDTRACE_SOCKET";
     pub const ENV_LOG: &str = "AH_CMDTRACE_LOG";
 
@@ -102,22 +101,10 @@ pub mod core {
         }
         debug!("Initializing shim state");
         debug!(
-            enabled = ?std::env::var(ENV_ENABLED),
             socket = ?std::env::var(ENV_SOCKET),
             log = ?std::env::var(ENV_LOG),
             "Environment variables"
         );
-
-        let enabled = std::env::var(ENV_ENABLED)
-            .map(|v| v == "1" || v.to_lowercase() == "true")
-            .unwrap_or(true); // Default to enabled
-
-        debug!(enabled, "Shim enabled setting evaluated");
-
-        if !enabled {
-            warn!("Shim disabled via environment");
-            return ShimState::Disabled;
-        }
 
         let socket_path = match std::env::var(ENV_SOCKET) {
             Ok(path) if !path.is_empty() => {

@@ -122,7 +122,6 @@ async fn run_probe_with_args(
         .args(extra_args)
         .arg(dest_addr.to_string())
         .arg(payload)
-        .env("AH_CMDTRACE_ENABLED", "0")
         .env_remove("AH_CMDTRACE_SOCKET")
         .env_remove("AH_CMDTRACE_LOG")
         .env_remove("AH_CMDTRACE_CONNECT_REDIRECTS");

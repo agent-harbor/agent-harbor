@@ -380,8 +380,7 @@ impl TestOrchestrator {
         #[cfg(target_os = "macos")]
         cmd.env("DYLD_INSERT_LIBRARIES", shim_path_str.as_ref());
 
-        cmd.env("AH_CMDTRACE_ENABLED", "1")
-            .env("AH_CMDTRACE_SOCKET", socket_path_str.as_ref())
+        cmd.env("AH_CMDTRACE_SOCKET", socket_path_str.as_ref())
             .env("AH_CMDTRACE_LOG", "1");
 
         // Add custom environment variables

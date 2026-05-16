@@ -247,8 +247,9 @@ AH_CMDTRACE_CONNECT_REDIRECTS=[2606:2800:220:1:248:1893:25c8:1946]:443=[::1]:180
 The configuration is process-scoped through the child environment. Missing,
 empty, or malformed redirect configuration fails open and preserves normal
 `connect()` behavior. The feature is independent of the command recorder
-socket, so it can be used with `AH_CMDTRACE_ENABLED=0` when the goal is network
-redirection only.
+socket, so it can be used without setting `AH_CMDTRACE_SOCKET` when the goal
+is network redirection only (the shim then self-disables tracing while
+connect redirection remains active).
 
 Regression coverage:
 

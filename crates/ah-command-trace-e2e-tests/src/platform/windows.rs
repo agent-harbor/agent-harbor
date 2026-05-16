@@ -185,7 +185,6 @@ fn inject_shim_and_run_blocking(
         shim_path.display()
     ));
 
-    let _enabled = EnvGuard::set("AH_CMDTRACE_ENABLED", "1");
     let _socket = EnvGuard::set("AH_CMDTRACE_SOCKET", &socket_path);
     let _log = EnvGuard::set("AH_CMDTRACE_LOG", "1");
 

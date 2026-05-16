@@ -147,15 +147,17 @@ pub async fn execute_test_scenario(
     Ok(output)
 }
 
-/// Execute a test scenario with shim disabled
+/// Execute a test scenario without shim injection.
+///
+/// The shim self-disables when `AH_CMDTRACE_SOCKET` is unset, so this helper
+/// simply runs the command with no socket configured and no preload.
 pub async fn execute_test_scenario_disabled(
     command: &str,
     args: &[&str],
 ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
-    // Run without shim injection, explicitly disabling it
     let output = tokio::process::Command::new(command)
         .args(args)
-        .env("AH_CMDTRACE_ENABLED", "0")
+        .env_remove("AH_CMDTRACE_SOCKET")
         .output()
         .await?;
 

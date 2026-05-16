@@ -1028,7 +1028,6 @@ impl Redirector {
 
 fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String)> {
     vec![
-        ("AH_CMDTRACE_ENABLED", "0".to_string()),
         ("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string()),
         // The raw MITM launcher uses the native shim only for connect(2)
         // redirection in the agent process. Automatic propagation is disabled
@@ -5122,7 +5121,7 @@ mod tests {
         let env = native_connect_redirect_env("93.184.216.34:443=127.0.0.1:5555");
         let by_key: std::collections::HashMap<_, _> = env.into_iter().collect();
 
-        assert_eq!(by_key["AH_CMDTRACE_ENABLED"], "0");
+        assert!(!by_key.contains_key("AH_CMDTRACE_ENABLED"));
         assert_eq!(
             by_key["AH_CMDTRACE_CONNECT_REDIRECTS"],
             "93.184.216.34:443=127.0.0.1:5555"

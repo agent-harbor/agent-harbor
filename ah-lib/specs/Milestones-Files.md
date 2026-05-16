@@ -459,7 +459,7 @@ specs/Public/R9.milestones.org:
 
     - test_name: test_shim_disabled_dormant
       file: crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs
-      description: Verifies shim stays dormant when AH_CMDTRACE_ENABLED=0
+      description: Verifies shim stays dormant when AH_CMDTRACE_SOCKET is unset
       status: passing
 
 *** Implementation Details

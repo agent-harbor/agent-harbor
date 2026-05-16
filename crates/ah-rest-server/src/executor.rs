@@ -1018,7 +1018,6 @@ impl TaskExecutor {
                         "AH_CMDTRACE_SOCKET".to_string(),
                         socket_path.to_string_lossy().to_string(),
                     ));
-                    env_vars.push(("AH_CMDTRACE_ENABLED".to_string(), "1".to_string()));
                 }
                 Err(e) => {
                     // Log the error but don't fail the task - command tracing is optional

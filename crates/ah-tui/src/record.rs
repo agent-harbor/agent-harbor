@@ -2686,19 +2686,33 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         has_notification_socket && tool_result_snapshots_enabled;
     let uses_terminal_marker_snapshots =
         goose_terminal_marker_snapshots_enabled || copilot_terminal_marker_snapshots_enabled;
+    // Transparent request capture needs the shim loaded for connect(2)
+    // redirection even when the agent provides its own snapshot triggers
+    // (hooks / protocol tool_result / terminal markers). In that mode the
+    // shim runs but does not trigger snapshots; the agent-side mechanism
+    // remains authoritative.
+    let transparent_request_capture_active = env::var("AH_REQUEST_CAPTURE")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on" | "required"
+            )
+        })
+        .unwrap_or(false);
     let inject_command_trace_shim = !args.no_monitoring
-        && ((!args.hooks_available
-            && !uses_protocol_tool_result_snapshots
-            && !uses_terminal_marker_snapshots)
+        && (transparent_request_capture_active
+            || (!args.hooks_available
+                && !uses_protocol_tool_result_snapshots
+                && !uses_terminal_marker_snapshots)
             || args.agent_activity_ui);
     if inject_command_trace_shim {
-        // Propagate AH_CMDTRACE_SOCKET and AH_CMDTRACE_ENABLED to child
-        // processes so the shim knows where to send events.
+        // Propagate AH_CMDTRACE_SOCKET to child processes so the shim knows
+        // where to send events.
         pty_config.env_vars.push((
             "AH_CMDTRACE_SOCKET".into(),
             cmdtrace_socket_path.to_string_lossy().into_owned(),
         ));
-        pty_config.env_vars.push(("AH_CMDTRACE_ENABLED".into(), "1".into()));
         if env::var_os("AH_CMDTRACE_LOG").is_none() {
             pty_config.env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
         }

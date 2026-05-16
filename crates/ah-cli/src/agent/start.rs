@@ -4070,7 +4070,6 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
     };
 
     config = config
-        .env("AH_CMDTRACE_ENABLED", "0")
         .env("AH_CMDTRACE_CONNECT_REDIRECTS", redirects)
         .env("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1")
         .env("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1");
