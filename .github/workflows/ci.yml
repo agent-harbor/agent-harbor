@@ -343,6 +343,52 @@ jobs:
       #   env:
       #     BASE_URL: http://localhost:3000
 
+  editor-support-benchmarks:
+    name: Editor support benchmarks (warning-only)
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    continue-on-error: true
+    env:
+      AH_IDE_BENCH_FULL: '1'
+      TMPDIR: ${{ github.workspace }}/.tmp/t
+      WEBDRIVER_CACHE_DIR: ${{ github.workspace }}/.tmp/t
+      PREK_HOME: ${{ github.workspace }}/.tmp/prek-home
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Prepare repo-local temp dirs
+        run: mkdir -p "$TMPDIR" "$PREK_HOME"
+
+      - name: Install JS deps
+        run: yarn install
+
+      - name: Run Rust editor benchmarks
+        continue-on-error: true
+        run: just ide-bench-rust
+
+      - name: Run VS Code cold-start benchmark
+        continue-on-error: true
+        run: just ide-bench-vscode-cold-start
+
+      - name: Upload editor benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-support-benchmarks
+          path: |
+            target/ide-e2e-bench/
+            ide-plugins/vscode/test-results/wdio/
+          if-no-files-found: ignore
+
   build-electron-windows:
     name: Build Electron Windows packages (DIY env)
     runs-on: windows-latest

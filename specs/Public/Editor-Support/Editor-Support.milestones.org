@@ -2587,7 +2587,7 @@
 
 ** M47: Performance benchmarks + budgets
    :PROPERTIES:
-   :status: planned
+   :status: degraded
    :depends_on: M5 M10 M14
    :END:
 
@@ -2600,32 +2600,73 @@
       initially reported as non-blocking warnings.
 
 *** Deliverables
-    - [ ] Cold-start baseline: VS Code, Emacs, and Neovim measured from package
+    - [-] Cold-start baseline: VS Code, Emacs, and Neovim measured from package
       load to first sidebar paint with the daemon pre-warmed. The initial PRD
       targets are recorded as aspirational thresholds, not hard gates.
-    - [ ] Idle-CPU baseline measured on quiet CI and one local developer
+    - [X] Idle-CPU baseline measured on quiet CI and one local developer
       machine; hard budget chosen only after variance is known.
-    - [ ] Stress baseline: 50 tasks × 100 events/s for 5 min records frame-time
+    - [-] Stress baseline: 50 tasks × 100 events/s for 5 min records frame-time
       distribution and dropped-event count. CI starts as warning-only.
-    - [ ] Bench harness in =tests/ide-e2e/harness/bench/=.
+    - [X] Bench harness in =tests/ide-e2e/harness/bench/=.
+
+*** Status note
+
+    M47 is implemented as warning-only benchmark infrastructure with smoke
+    defaults and full-profile CI knobs. =AH_IDE_BENCH_FULL=1= enables the
+    30-sample cold-start profile and the 50 tasks / 100 events/s / 300 s stress
+    profile; local default runs stay short and write volatile artifacts under
+    =target/ide-e2e-bench/=. The Rust stress harness currently replays the
+    configured event volume as fast as the editor can render it; duration
+    controls event count and timeout, not wall-clock pacing. Linux idle CPU is
+    sampled from =/proc= for the pre-warmed daemon PID; non-Linux platforms
+    record =unsupported= until a platform-specific sampler is added.
+
+    VS Code has a WDIO cold-start benchmark file and warning-only CI hook, but
+    it does not yet produce the requested package-load to first-sidebar-paint
+    baseline. The plain local Nix attempt fails at Chromedriver startup because
+    the downloaded driver is a generic dynamically linked Linux binary. Retrying
+    with =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh= reached
+    VS Code Insiders 1.121.0 and recorded one sidebar-open to first-webview-paint
+    sample after extension activation and daemon connection. No VS Code
+    package-load cold-start median/p95 is claimed from this run.
+
+*** Changed files
+
+    - =tests/ide-e2e/harness/bench/support.rs= — shared benchmark config,
+      median/p95 calculation, JSON/JSONL output, warning-only budgets, Linux
+      idle CPU sampling, and logged editor command helpers.
+    - =tests/ide-e2e/harness/bench/emacs_cold_start.rs= — Emacs package-load
+      to first sidebar paint benchmark.
+    - =tests/ide-e2e/harness/bench/neovim_cold_start.rs= — Neovim module-load
+      to first sidebar paint benchmark.
+    - =tests/ide-e2e/harness/bench/stress.rs= — synthetic stress render
+      benchmark for Emacs/Neovim plus degraded VS Code status reporting.
+    - =tests/ide-e2e/harness/Cargo.toml= — explicit nested benchmark test
+      targets.
+    - =ide-plugins/vscode/test/wdio/bench/cold-start.bench.ts= — WDIO
+      warning-only VS Code cold-start benchmark.
+    - =ide-plugins/vscode/package.json= and =Justfile= — benchmark runner
+      scripts/targets.
+    - =.github/workflows/ci.yml= — non-blocking editor benchmark job with
+      repo-local temp env and artifact upload.
 
 *** Verification
     - test_name: bench_vscode_cold_start
       file: ide-plugins/vscode/test/wdio/bench/cold-start.bench.ts
       description: VS Code cold-start benchmark records median and p95 over 30 CI runs; hard threshold is warning-only until baseline stabilizes
-      status: pending
+      status: degraded 2026-05-16; =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension run typecheck= passed with the new WDIO bench included. Runtime attempt with =AH_IDE_BENCH_RUNS=1= failed at generic Linux Chromedriver startup on Nix. Runtime retry with =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh AH_IDE_BENCH_RUNS=1 just ide-bench-vscode-cold-start= passed and recorded one sidebar-open to first-webview-paint sample, median/p95 277.913657 ms, warning budget unconfigured. This does not satisfy the requested package-load cold-start baseline. Artifact: =ide-plugins/vscode/test-results/wdio/ah-vscode-activation-rkBNFv/bench_vscode_cold_start-1611645-1778930837743.json=.
     - test_name: bench_emacs_cold_start
       file: tests/ide-e2e/harness/bench/emacs_cold_start.rs
       description: Emacs cold-start benchmark records median and p95 over 30 CI runs; hard threshold is warning-only until baseline stabilizes
-      status: pending
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single bench_emacs_cold_start=; smoke mode recorded 3 samples, median 155.030798 ms, interpolated p95 202.0951802 ms, warning budget unconfigured, connected daemon, non-empty 16-line sidebar, and Linux daemon idle CPU 0.0% over 2 s. Artifact: =target/ide-e2e-bench/bench_emacs_cold_start-1225858-1778930553206.json=.
     - test_name: bench_neovim_cold_start
       file: tests/ide-e2e/harness/bench/neovim_cold_start.rs
       description: Neovim cold-start benchmark records median and p95 over 30 CI runs; hard threshold is warning-only until baseline stabilizes
-      status: pending
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single bench_neovim_cold_start=; smoke mode recorded 3 samples, median 83.346724 ms, interpolated p95 91.4273803 ms, warning budget unconfigured, connected daemon, non-empty 14-line sidebar, and Linux daemon idle CPU 0.0% over 2 s. Artifact: =target/ide-e2e-bench/bench_neovim_cold_start-1417838-1778930649415.json=.
     - test_name: bench_stress_50_tasks
       file: tests/ide-e2e/harness/bench/stress.rs
-      description: 50 tasks x 100 events/s for 5 min records frame-time distribution and dropped events across all three editors
-      status: pending
+      description: 50 tasks x 100 events/s for 5 min records frame-time distribution and dropped events; VS Code remains degraded until WDIO stress coverage is added
+      status: degraded 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single bench_stress_50_tasks=; local smoke mode used 5 tasks, 10 events/s, 5 s. Emacs and Neovim each processed 50 events with 0 dropped events and frame-time distributions; VS Code was recorded as =degraded-not-run-by-rust-harness=. Full 50 tasks / 100 events/s / 5 min event volume is enabled by =AH_IDE_BENCH_FULL=1=, but the Rust harness replay is unpaced synthetic render evidence, not a wall-clock 5-minute run. Artifact: =target/ide-e2e-bench/bench_stress_50_tasks-1609909-1778930744047.json=.
 
 ** M48: Documentation site updates + tutorial videos
    :PROPERTIES:

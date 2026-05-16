@@ -35,3 +35,15 @@ ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
 axum = { version = "0.7" }
 serial_test = { workspace = true }
+
+[[test]]
+name = "emacs_cold_start_bench"
+path = "bench/emacs_cold_start.rs"
+
+[[test]]
+name = "neovim_cold_start_bench"
+path = "bench/neovim_cold_start.rs"
+
+[[test]]
+name = "stress_bench"
+path = "bench/stress.rs"

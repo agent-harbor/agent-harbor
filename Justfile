@@ -2202,6 +2202,25 @@ webui-build-libs:
 ide-build-vscode-vsix:
     yarn workspace agent-harbor-vscode-extension run vscode:package
 
+# Run warning-only Editor Support benchmark smoke/full profiles.
+# Set AH_IDE_BENCH_FULL=1 for the 30-sample cold-start and 50x100x300s stress profile.
+ide-bench-emacs-cold-start *args:
+    just test-rust-single bench_emacs_cold_start {{args}}
+
+ide-bench-neovim-cold-start *args:
+    just test-rust-single bench_neovim_cold_start {{args}}
+
+ide-bench-stress *args:
+    just test-rust-single bench_stress_50_tasks {{args}}
+
+ide-bench-rust *args:
+    just ide-bench-emacs-cold-start {{args}}
+    just ide-bench-neovim-cold-start {{args}}
+    just ide-bench-stress {{args}}
+
+ide-bench-vscode-cold-start:
+    yarn workspace agent-harbor-vscode-extension run test:wdio:bench:cold-start
+
 # Validate, package, and publish the VS Code extension to VS Marketplace and Open VSX.
 ide-publish-vscode *args:
     node scripts/ide-publish-vscode.cjs {{args}}

@@ -1,0 +1,155 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod support;
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use ide_e2e_harness::ScenarioHarness;
+use serde::Serialize;
+use serde_json::json;
+
+use support::{
+    EditorBenchSample, append_jsonl, cold_start_config, command_with_editor_env, distribution,
+    environment_metadata, extract_marked_json, fixture_path, make_paths, measure_idle_cpu,
+    print_bench_result, repo_root, run_logged_command, sample_timeout, warning_only_budget,
+    write_summary,
+};
+
+#[derive(Debug, Serialize)]
+struct ColdStartSummary {
+    benchmark: String,
+    editor: String,
+    config: support::BenchConfig,
+    environment: support::EnvMetadata,
+    idle_cpu: support::IdleCpuSample,
+    distribution: support::Distribution,
+    budget: support::WarningOnlyBudget,
+    samples: Vec<EditorBenchSample>,
+}
+
+#[tokio::test]
+async fn bench_emacs_cold_start() -> Result<()> {
+    let config = cold_start_config("emacs");
+    let paths = make_paths(&config.output_dir, "bench_emacs_cold_start")?;
+    let mut harness = ScenarioHarness::start(fixture_path("m1_macro_empty.yaml")).await?;
+    harness.health_check().await?;
+
+    let idle_cpu = measure_idle_cpu(harness.daemon_pid(), Duration::from_secs(2)).await;
+    let mut samples = Vec::with_capacity(config.samples);
+    for index in 0..config.samples {
+        let sample = run_emacs_sample(&harness, index, &paths.log_file, sample_timeout(&config))
+            .await
+            .with_context(|| format!("running Emacs cold-start sample {index}"))?;
+        append_jsonl(&paths.samples_jsonl, &sample)?;
+        samples.push(sample);
+    }
+
+    let values: Vec<f64> = samples.iter().map(|sample| sample.load_to_first_paint_ms).collect();
+    let distribution = distribution(&values)?;
+    let budget = warning_only_budget(
+        "load_to_first_paint.p95_ms",
+        config.warning_budget_ms,
+        distribution.p95_ms,
+    );
+    let summary = ColdStartSummary {
+        benchmark: "bench_emacs_cold_start".into(),
+        editor: "emacs".into(),
+        config,
+        environment: environment_metadata(),
+        idle_cpu,
+        distribution,
+        budget,
+        samples,
+    };
+    write_summary(&paths.summary_json, &summary)?;
+    harness.shutdown().await?;
+    print_bench_result(
+        "bench_emacs_cold_start",
+        &paths.summary_json,
+        &paths.samples_jsonl,
+        &paths.log_file,
+    );
+    Ok(())
+}
+
+async fn run_emacs_sample(
+    harness: &ScenarioHarness,
+    sample_index: usize,
+    log_path: &std::path::Path,
+    timeout: Duration,
+) -> Result<EditorBenchSample> {
+    let emacs_dir = repo_root()?.join("ide-plugins").join("emacs");
+    let expression = r#"
+(progn
+  (require 'json)
+  (let ((start-time (current-time)))
+    (require 'agent-harbor)
+    (setq agent-harbor-daemon-poll-interval 0.1)
+    (setq agent-harbor-daemon-probe-timeout 1.0)
+    (setq agent-harbor-sidebar-refresh-interval 60.0)
+    (agent-harbor)
+    (agent-harbor-sidebar-stop-refresh)
+    (let ((deadline (+ (float-time) 5.0)))
+      (while (and (not (eq agent-harbor-daemon-state 'connected))
+                  (< (float-time) deadline))
+        (agent-harbor-daemon-refresh)
+        (accept-process-output nil 0.05)
+        (sleep-for 0.05)))
+    (agent-harbor-sidebar-refresh)
+    (agent-harbor-sidebar-render)
+    (redisplay t)
+    (let* ((buffer (get-buffer agent-harbor-buffer-name))
+           (line-count (with-current-buffer buffer (count-lines (point-min) (point-max))))
+           (elapsed-ms (* 1000.0 (float-time (time-subtract (current-time) start-time))))
+           (payload `((loadToFirstPaintMs . ,elapsed-ms)
+                      (daemonState . ,(symbol-name agent-harbor-daemon-state))
+                      (endpoint . ,agent-harbor-daemon-endpoint)
+                      (lineCount . ,line-count)
+                      (sseEventCount . ,agent-harbor-sidebar--sse-event-count)
+                      (mode . "package-load-to-first-sidebar-paint"))))
+      (agent-harbor-sidebar-stop-refresh)
+      (princ "AH_JSON_BEGIN\n")
+      (princ (json-encode payload))
+      (princ "\nAH_JSON_END\n"))))
+"#;
+
+    let mut command = command_with_editor_env("emacs", harness)?;
+    command
+        .arg("--quick")
+        .arg("--batch")
+        .arg("-L")
+        .arg(emacs_dir)
+        .arg("--eval")
+        .arg(expression);
+    let output =
+        run_logged_command(command, timeout, log_path, "emacs cold-start benchmark").await?;
+    let value = extract_marked_json(&output)?;
+    let elapsed = value["loadToFirstPaintMs"]
+        .as_f64()
+        .context("Emacs benchmark JSON missing loadToFirstPaintMs")?;
+    let daemon_state = value["daemonState"]
+        .as_str()
+        .context("Emacs benchmark JSON missing daemonState")?;
+    if daemon_state != "connected" {
+        bail!("Emacs cold-start sample did not reach connected daemon state: {daemon_state}");
+    }
+    let line_count =
+        value["lineCount"].as_u64().context("Emacs benchmark JSON missing lineCount")?;
+    if line_count == 0 {
+        bail!("Emacs cold-start sample rendered an empty sidebar buffer");
+    }
+    Ok(EditorBenchSample {
+        editor: "emacs".into(),
+        sample_index,
+        load_to_first_paint_ms: elapsed,
+        details: json!({
+            "daemonState": value["daemonState"],
+            "endpoint": value["endpoint"],
+            "lineCount": value["lineCount"],
+            "sseEventCount": value["sseEventCount"],
+            "mode": value["mode"],
+        }),
+    })
+}

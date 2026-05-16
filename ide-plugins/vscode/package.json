@@ -62,6 +62,7 @@
     "test:wdio:window-per-task": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/window-per-task.e2e.ts",
     "test:wdio:multi-root": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/multi-root.e2e.ts",
     "test:wdio:live-retarget": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/live-retarget.e2e.ts",
+    "test:wdio:bench:cold-start": "yarn run build && TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/bench/cold-start.bench.ts",
     "vscode:package": "yarn run build && vsce package --out dist/agent-harbor-vscode.vsix --no-dependencies",
     "publish:marketplaces": "node ../../scripts/ide-publish-vscode.cjs"
   },
