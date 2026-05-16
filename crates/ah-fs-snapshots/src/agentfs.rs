@@ -3002,11 +3002,14 @@ mod fskit_control {
     use super::*;
     use agentfs_proto::{Request, Response};
     use ssz::{Decode, Encode};
+    use std::sync::OnceLock;
 
     #[derive(Clone)]
     pub struct FSKitControlClient {
         /// The mount point root directory, used as the xattr RPC target.
         control_path: PathBuf,
+        /// Serializes the request/response xattr exchange for this mount.
+        rpc_lock: Arc<Mutex<()>>,
     }
 
     impl FSKitControlClient {
@@ -3019,9 +3022,22 @@ mod fskit_control {
                     mount_point.display()
                 )));
             }
+            let control_path = mount_point.to_path_buf();
             Ok(Self {
-                control_path: mount_point.to_path_buf(),
+                rpc_lock: Self::rpc_lock_for_path(&control_path),
+                control_path,
             })
+        }
+
+        fn rpc_lock_for_path(control_path: &Path) -> Arc<Mutex<()>> {
+            static RPC_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+            let locks = RPC_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut locks = locks.lock().expect("FSKit control RPC lock registry poisoned");
+            locks
+                .entry(control_path.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
         }
 
         fn send_request(&self, request: Request) -> Result<Response> {
@@ -3041,6 +3057,11 @@ mod fskit_control {
             let xattr_name = std::ffi::CString::new("user.afs.rpc").unwrap();
             let path_cstr = std::ffi::CString::new(self.control_path.as_os_str().as_bytes())
                 .map_err(|e| Error::provider(format!("invalid control path: {}", e)))?;
+
+            let _rpc_guard = self
+                .rpc_lock
+                .lock()
+                .map_err(|_| Error::provider("FSKit control RPC lock poisoned"))?;
 
             // Set the request xattr (triggers processing in the extension)
             let rc = unsafe {
@@ -3288,6 +3309,24 @@ mod fskit_control {
                     other
                 ))),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn fskit_control_clients_for_same_mount_share_rpc_lock() {
+            let mount = Path::new("/tmp/agentfs-fskit-shared-rpc-lock");
+            let other_mount = Path::new("/tmp/agentfs-fskit-other-rpc-lock");
+
+            let first = FSKitControlClient::rpc_lock_for_path(mount);
+            let second = FSKitControlClient::rpc_lock_for_path(mount);
+            let other = FSKitControlClient::rpc_lock_for_path(other_mount);
+
+            assert!(Arc::ptr_eq(&first, &second));
+            assert!(!Arc::ptr_eq(&first, &other));
         }
     }
 }
