@@ -14,7 +14,8 @@ rendered UI against daemon truth:
 - `branches[].expectedFiles[]`: deterministic SHA-256 hash inputs and hashes for
   file or AgentFS content checks.
 - Optional scenario-specific sections such as `feedbackRequests`,
-  `presenceChanges`, `changeManifests`, `previews`, and `imports`.
+  `presenceChanges`, `changeManifests`, `previews`, `imports`,
+  `streamSwitching`, `checkpoints`, and `heartbeat`.
 
 | Scenario                                   | Editor surfaces exercised                                                   |
 | ------------------------------------------ | --------------------------------------------------------------------------- |
@@ -26,3 +27,6 @@ rendered UI against daemon truth:
 | `branch-switch-with-change-manifest.yaml`  | Focus switch, branch ids, daemon change manifest refresh                    |
 | `cross-task-preview.yaml`                  | Non-focused task preview via `agentfs://` content                           |
 | `remote-branch-import.yaml`                | `agent-harbor://fs/branch/...` import and mounted branch open               |
+| `multi-agent-task-stream-switching.yaml`   | Multi-session stream picker and per-session timeline filtering              |
+| `long-running-task-with-checkpoints.yaml`  | Long-running task checkpoints and phase status cards                        |
+| `heartbeat-late-response.yaml`             | Anti-halting heartbeat indicator before a late agent response               |

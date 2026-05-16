@@ -629,6 +629,30 @@ function modifiedFilesFromEvents(events: SessionEvent[]): ModifiedFileEntry[] {
   return Array.from(files.values());
 }
 
+function channelRoutingIndicatorFromEvents(events: SessionEvent[]): string | undefined {
+  let route: string | undefined;
+  for (const event of events) {
+    const record = event as unknown as Record<string, unknown>;
+    const message =
+      stringValue(record['message']) ||
+      stringValue(record['tool_output']) ||
+      stringValue(record['toolOutput']) ||
+      stringValue(record['content']) ||
+      JSON.stringify(normalizeEventValue(event));
+    const match =
+      /presence change:.*active_channel: "([^"]+)"/.exec(message) ??
+      /notification_route=([\w-]+)/.exec(message);
+    if (match?.[1]) {
+      route = match[1];
+    }
+  }
+  return route === undefined ? undefined : `Notifications routed to: ${capitalize(route)}`;
+}
+
+function capitalize(value: string): string {
+  return value.length === 0 ? value : `${value[0]!.toUpperCase()}${value.slice(1)}`;
+}
+
 function selectedSessionFor(group: TaskGroup | undefined): string | undefined {
   if (!group) {
     return undefined;
@@ -743,6 +767,17 @@ function App() {
     }
     return groups[0];
   });
+  const selectedTaskSessionIds = createMemo(
+    () => selectedTask()?.sessions.map(session => session.id) ?? [],
+  );
+  const selectedStreamSessionId = createMemo(() => {
+    const selected = selectedSessionId();
+    const sessionIds = selectedTaskSessionIds();
+    if (selected !== undefined && sessionIds.includes(selected)) {
+      return selected;
+    }
+    return selectedSessionFor(selectedTask());
+  });
   const taskEntryVm = createMemo(
     () =>
       new DraftTaskEntryVM({
@@ -776,7 +811,12 @@ function App() {
     if (!group) {
       return [];
     }
-    return group.sessions
+    const streamSessionId = selectedStreamSessionId();
+    const sessions =
+      streamSessionId === undefined
+        ? group.sessions
+        : group.sessions.filter(session => session.id === streamSessionId);
+    return sessions
       .flatMap(session => eventsBySession().get(session.id) ?? [])
       .sort((left, right) => timestampOf(left) - timestampOf(right));
   });
@@ -786,7 +826,12 @@ function App() {
       return 0;
     }
     const historyTotals = historyTotalsBySession();
-    const historyTotal = group.sessions.reduce(
+    const streamSessionId = selectedStreamSessionId();
+    const sessions =
+      streamSessionId === undefined
+        ? group.sessions
+        : group.sessions.filter(session => session.id === streamSessionId);
+    const historyTotal = sessions.reduce(
       (total, session) => total + (historyTotals.get(session.id) ?? 0),
       0,
     );
@@ -799,7 +844,11 @@ function App() {
     const seen = new Set<string>();
     for (const group of groups) {
       const isSelected = group.taskId === selected?.taskId;
+      const selectedStream = isSelected ? selectedStreamSessionId() : undefined;
       for (const session of group.sessions) {
+        if (selectedStream !== undefined && session.id !== selectedStream) {
+          continue;
+        }
         for (const event of eventsBySession().get(session.id) ?? []) {
           const card = toTimelineCard(event, session);
           if (card === null) {
@@ -820,6 +869,9 @@ function App() {
   });
   const modifiedFilesVm = createMemo(
     () => new ModifiedFilesVM({ files: modifiedFilesFromEvents(selectedTaskEvents()) }),
+  );
+  const channelRoutingIndicator = createMemo(() =>
+    channelRoutingIndicatorFromEvents(selectedTaskEvents()),
   );
 
   const persistState = (patch: Partial<SidebarPersistedState>) => {
@@ -967,8 +1019,9 @@ function App() {
     if (currentTask && currentTask.taskId !== selectedTaskId()) {
       setSelectedTaskId(currentTask.taskId);
     }
-    const nextSession = selectedSessionFor(currentTask);
-    if (nextSession && nextSession !== selectedSessionId()) {
+    const currentSession = selectedSessionId();
+    const nextSession = selectedStreamSessionId();
+    if (nextSession && currentSession !== nextSession) {
       setSelectedSessionId(nextSession);
     }
   });
@@ -978,9 +1031,15 @@ function App() {
   });
 
   const selectTask = (group: TaskGroup) => {
+    const nextSession = selectedSessionFor(group);
     setSelectedTaskId(group.taskId);
-    setSelectedSessionId(selectedSessionFor(group));
-    persistState({ selectedTaskId: group.taskId });
+    setSelectedSessionId(nextSession);
+    persistState({ selectedTaskId: group.taskId, selectedSessionId: nextSession });
+  };
+
+  const selectStream = (sessionId: string) => {
+    setSelectedSessionId(sessionId);
+    persistState({ selectedSessionId: sessionId });
   };
 
   const focusOrOpenTaskBranch = async (group: TaskGroup, forceNewWindow = false) => {
@@ -1482,6 +1541,28 @@ function App() {
                   </span>
                   {' agents · '}
                   <span data-testid="selected-session-id">{selectedSessionId() ?? 'none'}</span>
+                  <Show when={(selectedTask()?.sessions.length ?? 0) > 1}>
+                    <span class="ah-stream-picker" data-testid="stream-picker">
+                      <For each={selectedTask()?.sessions ?? []}>
+                        {session => (
+                          <button
+                            type="button"
+                            data-testid="stream-picker-option"
+                            data-session-id={session.id}
+                            aria-pressed={selectedStreamSessionId() === session.id}
+                            onClick={() => selectStream(session.id)}
+                          >
+                            {session.agentType}
+                          </button>
+                        )}
+                      </For>
+                    </span>
+                  </Show>
+                  <Show when={channelRoutingIndicator()}>
+                    {indicator => (
+                      <span data-testid="channel-routing-indicator">{indicator()}</span>
+                    )}
+                  </Show>
                 </p>
               </div>
               <span
@@ -1787,4 +1868,16 @@ function App() {
   );
 }
 
-render(() => <App />, document.getElementById('root')!);
+export const __test__ = {
+  buildTaskGroups,
+  channelRoutingIndicatorFromEvents,
+  latestStatusFromEvents,
+  modifiedFilesFromEvents,
+  selectedSessionFor,
+  toTimelineCard,
+};
+
+const root = typeof document === 'undefined' ? null : document.getElementById('root');
+if (root) {
+  render(() => <App />, root);
+}

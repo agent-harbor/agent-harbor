@@ -1,0 +1,129 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: heartbeat-late-response
+description: Anti-halting heartbeat is surfaced while a late agent response eventually completes the task.
+tags: [ide-e2e, editor-support-m46, heartbeat, anti-halting]
+
+repo:
+  init: true
+  branch: main
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M46 heartbeat kickoff'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: 'You are the heartbeat supervisor'
+
+timeline:
+  - role: implementation
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M46 heartbeat kickoff: continue after a late response'
+        expectedResponse:
+          stopReason: end_turn
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 20
+            content: 'Heartbeat phase started; the editor should show the anti-halting heartbeat.'
+  - log: 'heartbeat pending response after 30s'
+  - status: heartbeat_waiting
+  - baseTimeDelta: 750
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 820
+            content: 'Late response arrived after heartbeat; continuing without halting.'
+  - role: implementation
+    agentEdits:
+      files:
+        - path: .ah/heartbeat/result.txt
+          mode: create
+          content: |
+            heartbeat=late-response-observed
+            anti_halting=continued
+          linesAdded: 2
+          linesRemoved: 0
+      verifyWrite: true
+  - role: supervisor
+    userInputs:
+      - relativeTime: 900
+        input: 'You are the heartbeat supervisor. Verify the late response did not halt.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 930
+            content: 'Supervisor verified heartbeat recovery and completed the task.'
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: implementation
+    prompt: 'Editor M46 heartbeat kickoff: continue after a late response'
+    expectedResponseContains: 'Heartbeat phase started'
+  tasks:
+    - id: ide-task-heartbeat-late-response
+      title: 'Heartbeat late response'
+      expectedStatus: completed
+      sessionIds:
+        - ide-session-heartbeat-implementation
+        - ide-session-heartbeat-supervisor
+      branchIds:
+        - branch-heartbeat
+  sessions:
+    - id: ide-session-heartbeat-implementation
+      role: implementation
+      taskId: ide-task-heartbeat-late-response
+      branchId: branch-heartbeat
+    - id: ide-session-heartbeat-supervisor
+      role: supervisor
+      taskId: ide-task-heartbeat-late-response
+      branchId: branch-heartbeat
+  heartbeat:
+    expectedIndicatorText: 'heartbeat pending response'
+    lateResponseText: 'Late response arrived after heartbeat'
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-heartbeat-implementation
+      type: user
+      textContains: 'heartbeat kickoff'
+    - sequence: 2
+      sessionId: ide-session-heartbeat-implementation
+      type: completed
+      textContains: 'Heartbeat phase started'
+    - sequence: 3
+      sessionId: ide-session-heartbeat-implementation
+      type: log
+      textContains: 'heartbeat pending response'
+    - sequence: 4
+      sessionId: ide-session-heartbeat-implementation
+      type: completed
+      textContains: 'Late response arrived after heartbeat'
+    - sequence: 5
+      sessionId: ide-session-heartbeat-supervisor
+      type: completed
+      textContains: 'heartbeat recovery'
+  branches:
+    - id: branch-heartbeat
+      taskId: ide-task-heartbeat-late-response
+      mountPath: /agentfs/branches/branch-heartbeat
+      expectedFiles:
+        - path: .ah/heartbeat/result.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            heartbeat=late-response-observed
+            anti_halting=continued
+          contentSha256: 54b4ecb5aa9f64076d3aeed26d5adf8548ecfac4ef0bceda2e98aa051f0eafef

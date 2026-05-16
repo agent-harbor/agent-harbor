@@ -76,6 +76,13 @@ button {
   margin: 0;
 }
 
+.ah-focused-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
 .ah-header p,
 .ah-focused-meta,
 .ah-empty,
@@ -362,6 +369,26 @@ button {
   color: var(--vscode-badge-foreground);
   background: var(--vscode-badge-background);
   font-size: 11px;
+}
+
+.ah-stream-picker {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ah-stream-picker button {
+  padding: 2px 6px;
+  border: 1px solid var(--vscode-button-border, var(--vscode-panel-border));
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+  cursor: pointer;
+}
+
+.ah-stream-picker button[aria-pressed='true'] {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
 }
 
 .ah-files {

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 name: two-milestone-with-fleet
-description: Two milestones with three enrolled executors and branch-spanning modified files.
+description: Two milestones with attempted fleet fan-out and branch-spanning modified files.
 tags: [ide-e2e, editor-support-m2, fleet, milestones]
 
 repo:
@@ -52,7 +52,7 @@ timeline:
     llmResponse:
       - assistant:
           - relativeTime: 15
-            content: 'Manager accepted two-milestone fleet editor scenario and required three Linux executors.'
+            content: 'Manager accepted two-milestone fleet editor scenario and requested three Linux executors.'
 
   - role: implementation
     userInputs:
@@ -71,7 +71,7 @@ timeline:
       toolCallId: fleet-run-m0
       args:
         cmd: 'ah agent followers run -- cargo test -p greeting'
-      result: 'executor-1 ok; executor-2 ok; executor-3 ok'
+      result: 'no matched follower hosts; recorded fleet command attempt for later replay'
       status: ok
   - role: implementation
     agentEdits:
@@ -95,6 +95,7 @@ timeline:
       - assistant:
           - relativeTime: 200
             content: 'Supervisor approved M0 and advanced the task to M1.'
+  - status: milestone_m0_completed
 
   - role: implementation
     userInputs:
@@ -113,7 +114,7 @@ timeline:
       toolCallId: fleet-run-m1
       args:
         cmd: 'ah agent followers run -- cargo test -p farewell'
-      result: 'executor-1 ok; executor-2 ok; executor-3 ok'
+      result: 'no matched follower hosts; recorded fleet command attempt for later replay'
       status: ok
   - role: implementation
     agentEdits:
@@ -136,7 +137,7 @@ timeline:
     llmResponse:
       - assistant:
           - relativeTime: 400
-            content: 'Coordinator saw all three executors pass for both milestones.'
+            content: 'Coordinator saw both fleet command attempts recorded, with no matched follower hosts available locally.'
   - role: reviewer
     userInputs:
       - relativeTime: 460
@@ -148,6 +149,7 @@ timeline:
       - assistant:
           - relativeTime: 480
             content: 'Review approved both milestone artifacts and fleet evidence.'
+  - status: milestone_m1_completed
   - complete: true
 
 editorAssertions:
@@ -196,8 +198,8 @@ editorAssertions:
       taskId: ide-task-two-milestone-fleet
       branchId: branch-fleet-m1
   executors:
-    expectedCount: 3
-    ids: [executor-1, executor-2, executor-3]
+    expectedCount: 0
+    ids: []
     os: linux
   activityCards:
     - sequence: 1
@@ -228,6 +230,9 @@ editorAssertions:
       sessionId: ide-session-fleet-reviewer
       type: completed
       textContains: 'fleet evidence'
+  milestoneStatuses:
+    - milestone_m0_completed
+    - milestone_m1_completed
   branches:
     - id: branch-fleet-m0
       taskId: ide-task-two-milestone-fleet

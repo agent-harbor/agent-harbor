@@ -65,6 +65,7 @@
 (defvar agent-harbor-sidebar--sse-clients (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--sse-event-count 0)
 (defvar agent-harbor-sidebar--selected-task-id nil)
+(defvar agent-harbor-sidebar--selected-stream-session-id nil)
 (defvar agent-harbor-sidebar--accordion-collapsed-p nil)
 (defvar agent-harbor-sidebar--last-error nil)
 (defvar agent-harbor-sidebar--refresh-timer nil)
@@ -252,13 +253,16 @@
 (defun agent-harbor-sidebar--selected-session-id ()
   "Return selected session id for the selected task."
   (when-let ((sessions (agent-harbor-sidebar--selected-sessions)))
-    (agent-harbor-sidebar--session-id
-     (or (cl-find-if (lambda (session)
-                       (member (agent-harbor-sidebar--session-status session)
-                               '("running" "queued")))
-                     sessions)
-         (car (last sessions))
-         (car sessions)))))
+    (let ((session-ids (mapcar #'agent-harbor-sidebar--session-id sessions)))
+      (or (and (member agent-harbor-sidebar--selected-stream-session-id session-ids)
+               agent-harbor-sidebar--selected-stream-session-id)
+          (agent-harbor-sidebar--session-id
+           (or (cl-find-if (lambda (session)
+                             (member (agent-harbor-sidebar--session-status session)
+                                     '("running" "queued")))
+                           sessions)
+               (car (last sessions))
+               (car sessions)))))))
 
 (defun agent-harbor-sidebar--selected-branch-id ()
   "Return branch metadata for the selected task when available."
@@ -511,11 +515,27 @@
 
 (defun agent-harbor-sidebar--timeline-session-events ()
   "Return selected timeline session events."
-  (mapcar
-   (lambda (session)
-     (let ((session-id (agent-harbor-sidebar--session-id session)))
-       (cons session-id (or (gethash session-id agent-harbor-sidebar--session-events) nil))))
-   (agent-harbor-sidebar--selected-sessions)))
+  (when-let ((session-id (agent-harbor-sidebar--selected-session-id)))
+    (list (cons session-id (or (gethash session-id agent-harbor-sidebar--session-events) nil)))))
+
+(defun agent-harbor-sidebar--channel-routing-indicator ()
+  "Return the latest user presence route rendered for the focused task."
+  (let (route)
+    (dolist (session (agent-harbor-sidebar--selected-sessions))
+      (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+        (dolist (event (or (gethash session-id agent-harbor-sidebar--session-events) nil))
+          (let ((message (or (agent-harbor-timeline--text-field "message" event)
+                             (agent-harbor-timeline--text-field "tool_output" event)
+                             (agent-harbor-timeline-event-text event))))
+            (when (and (stringp message)
+                       (string-match
+                        "presence change:.*active_channel: \"\\([^\"]+\\)\"" message))
+              (setq route (match-string 1 message)))
+            (when (and (stringp message)
+                       (string-match "notification_route=\\([[:alnum:]_-]+\\)" message))
+              (setq route (match-string 1 message)))))))
+    (when route
+      (format "Notifications routed to: %s" (capitalize route)))))
 
 (defun agent-harbor-sidebar--timeline-cards ()
   "Return rendered timeline cards for the selected task."
@@ -526,11 +546,15 @@
              (selected (equal task-id selected-id)))
         (dolist (session (agent-harbor-sidebar--task-sessions-for task-id))
           (let* ((session-id (agent-harbor-sidebar--session-id session))
+                 (render-session (or (not selected)
+                                     (equal session-id
+                                            (agent-harbor-sidebar--selected-session-id))))
                  (session-cards
-                  (agent-harbor-timeline-cards
-                   (list (cons session-id
-                               (or (gethash session-id agent-harbor-sidebar--session-events)
-                                   nil))))))
+                  (and render-session
+                       (agent-harbor-timeline-cards
+                        (list (cons session-id
+                                    (or (gethash session-id agent-harbor-sidebar--session-events)
+                                        nil)))))))
             (dolist (card session-cards)
               (let ((with-preview
                      (agent-harbor-sidebar--card-with-preview card session task-id)))
@@ -928,10 +952,26 @@
 (defun agent-harbor-sidebar-focus-task (task-id)
   "Focus TASK-ID in the Agent Harbor sidebar and refresh its metadata."
   (setq agent-harbor-sidebar--selected-task-id task-id
+        agent-harbor-sidebar--selected-stream-session-id nil
         agent-harbor-sidebar--accordion-collapsed-p nil)
   (agent-harbor-sidebar-refresh)
   (agent-harbor-sidebar-render)
   (agent-harbor-sidebar--selected-task-id))
+
+(defun agent-harbor-sidebar-select-stream (session-id)
+  "Select SESSION-ID as the focused activity stream for the current task."
+  (interactive
+   (list (completing-read "Session: "
+                          (agent-harbor-sidebar--session-ids-for-task
+                           (agent-harbor-sidebar--selected-task-id))
+                          nil t)))
+  (unless (member session-id
+                  (agent-harbor-sidebar--session-ids-for-task
+                   (agent-harbor-sidebar--selected-task-id)))
+    (signal 'user-error (list (format "Session %s is not part of the selected task" session-id))))
+  (setq agent-harbor-sidebar--selected-stream-session-id session-id)
+  (agent-harbor-sidebar-render)
+  session-id)
 
 (defun agent-harbor-sidebar-tab ()
   "Toggle task accordion at its header, otherwise toggle a timeline card."
@@ -947,12 +987,10 @@
          (sessions (agent-harbor-sidebar--selected-sessions))
          (cards (agent-harbor-sidebar--timeline-cards))
          (history-total 0))
-    (dolist (session sessions)
+    (when-let ((session-id (agent-harbor-sidebar--selected-session-id)))
       (setq history-total
-            (+ history-total
-               (or (gethash (agent-harbor-sidebar--session-id session)
-                            agent-harbor-sidebar--session-history-counts)
-                   0))))
+            (or (gethash session-id agent-harbor-sidebar--session-history-counts)
+                0)))
     `((daemon . ((state . ,(symbol-name agent-harbor-daemon-state))
                  (endpoint . ,agent-harbor-daemon-endpoint)
                  (error . ,agent-harbor-daemon-last-error)))
@@ -1001,7 +1039,7 @@
                             '("reply-quick-approve" "reply-quick-reject"))))
       (replyOverlay . ,(agent-harbor-reply-test-state))
       (taskEntry . ,(agent-harbor-task-entry-test-state))
-      (notifications . ((channelRoutingIndicator . nil)
+      (notifications . ((channelRoutingIndicator . ,(agent-harbor-sidebar--channel-routing-indicator))
                         (bannerText . ,(or agent-harbor-daemon-last-error
                                            (when-let ((feedback (agent-harbor-sidebar--selected-pending-feedback)))
                                              (agent-harbor-sidebar--get "question" feedback))))))

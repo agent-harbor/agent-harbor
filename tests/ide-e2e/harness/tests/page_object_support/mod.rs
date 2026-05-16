@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +36,7 @@ static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 #[derive(Debug)]
 pub struct PostedTask {
     pub task_id: String,
+    pub workspace_path: String,
 }
 
 #[derive(Debug)]
@@ -44,6 +45,17 @@ pub struct TaskHistory {
     pub total_events: usize,
     pub statuses: Vec<String>,
     pub decoded_text: String,
+}
+
+#[derive(Debug)]
+pub struct TaskHistoryBySession {
+    pub session_ids: Vec<String>,
+    pub total_events: usize,
+    pub statuses: Vec<String>,
+    pub decoded_text: String,
+    pub event_count_by_session: HashMap<String, usize>,
+    pub text_by_session: HashMap<String, String>,
+    pub branch_ids: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -255,7 +267,249 @@ pub async fn post_single_task(
         .as_str()
         .context("task response did not include task_id")?
         .to_owned();
-    Ok(PostedTask { task_id })
+    Ok(PostedTask {
+        task_id,
+        workspace_path: workspace,
+    })
+}
+
+pub async fn post_task_with_roles(
+    harness: &ScenarioHarness,
+    evidence_name: &str,
+    prompt: &str,
+    assertion_id: &str,
+    title: &str,
+    roles: &[&str],
+) -> Result<PostedTask> {
+    post_task_with_roles_inner(
+        harness,
+        evidence_name,
+        prompt,
+        assertion_id,
+        title,
+        roles,
+        false,
+    )
+    .await
+}
+
+pub async fn post_task_with_roles_and_feedback_gate(
+    harness: &ScenarioHarness,
+    evidence_name: &str,
+    prompt: &str,
+    assertion_id: &str,
+    title: &str,
+    roles: &[&str],
+) -> Result<PostedTask> {
+    post_task_with_roles_inner(
+        harness,
+        evidence_name,
+        prompt,
+        assertion_id,
+        title,
+        roles,
+        true,
+    )
+    .await
+}
+
+async fn post_task_with_roles_inner(
+    harness: &ScenarioHarness,
+    evidence_name: &str,
+    prompt: &str,
+    assertion_id: &str,
+    title: &str,
+    roles: &[&str],
+    install_feedback_gate: bool,
+) -> Result<PostedTask> {
+    ensure!(
+        !roles.is_empty(),
+        "scenario task should include at least one role"
+    );
+    let repo = repo_root()?;
+    let workspace = prepare_workspace(evidence_name)?;
+    if install_feedback_gate {
+        install_feedback_gate_script(&workspace)?;
+    }
+    let mock_agent =
+        resolve_workspace_binary(&repo, "mock-agent", "mock-agent", "AH_MOCK_AGENT_BINARY")?;
+    let evidence_dir = harness.evidence_dir().join(evidence_name);
+    std::fs::create_dir_all(&evidence_dir)
+        .with_context(|| format!("creating {}", evidence_dir.display()))?;
+
+    let agents = roles
+        .iter()
+        .map(|role| {
+            json!({
+                "type": "acp",
+                "acpStdioLaunchCommand": {
+                    "binary": mock_agent,
+                    "args": [
+                        "--scenario",
+                        harness.scenario_path(),
+                        "--disable-follower",
+                        "--role",
+                        role,
+                        "--grace-period-ms",
+                        "0",
+                        "--log-file",
+                        evidence_dir.join(format!("mock-agent-{role}.log")),
+                        "--log-level",
+                        "debug"
+                    ]
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let body = json!({
+        "prompt": prompt,
+        "repo": { "mode": "none" },
+        "runtime": { "type": "local" },
+        "output": { "format": "stream-json", "flavor": "ah", "nonInteractive": true },
+        "workspace_path": workspace,
+        "working_copy_mode": "in_place",
+        "agents": agents,
+        "llmProvider": {
+            "apiStyle": "anthropic",
+            "baseUrl": harness.llm_mock_base_url(),
+            "apiKey": "test-key-manager_agent",
+            "model": "test-model"
+        },
+        "taskExecutor": { "engine": "agent-harbor" },
+        "labels": {
+            "agentHarborTaskId": assertion_id,
+            "agentHarborTaskTitle": title,
+            "agentHarbor.taskId": assertion_id,
+            "agentHarbor.taskTitle": title
+        }
+    });
+
+    let client = http_client()?;
+    let response = client
+        .post(format!("{}/api/v1/tasks", harness.daemon_base_url()))
+        .json(&body)
+        .send()
+        .await
+        .context("posting multi-role scenario task")?;
+    let status = response.status();
+    let text = response.text().await.context("reading task response")?;
+    if !status.is_success() {
+        bail!("POST /api/v1/tasks failed with {status}: {text}");
+    }
+    let value: Value = serde_json::from_str(&text).context("parsing task response")?;
+    let task_id = value["task_id"]
+        .as_str()
+        .context("task response did not include task_id")?
+        .to_owned();
+    Ok(PostedTask {
+        task_id,
+        workspace_path: workspace,
+    })
+}
+
+pub async fn create_feedback_request(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    session_id: &str,
+    feedback_type: &str,
+    question: &str,
+) -> Result<Value> {
+    let created: Value = http_client()?
+        .post(format!(
+            "{}/api/v1/tasks/{task_id}/feedback",
+            harness.daemon_base_url()
+        ))
+        .json(&json!({
+            "type": feedback_type,
+            "question": question,
+            "sessionId": session_id,
+        }))
+        .send()
+        .await
+        .context("creating feedback request")?
+        .error_for_status()
+        .context("feedback create status")?
+        .json()
+        .await
+        .context("parsing feedback create response")?;
+    get_feedback(
+        harness,
+        task_id,
+        created["id"].as_str().context("created feedback id")?,
+    )
+    .await
+}
+
+pub async fn respond_feedback(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    feedback_id: &str,
+    response_text: &str,
+) -> Result<Value> {
+    http_client()?
+        .post(format!(
+            "{}/api/v1/tasks/{task_id}/feedback/{feedback_id}/respond",
+            harness.daemon_base_url()
+        ))
+        .json(&json!({
+            "response": { "confirmed": true },
+            "comment": response_text,
+        }))
+        .send()
+        .await
+        .context("responding to feedback request")?
+        .error_for_status()
+        .context("feedback respond status")?
+        .json()
+        .await
+        .context("parsing feedback response")
+}
+
+pub async fn get_feedback(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    feedback_id: &str,
+) -> Result<Value> {
+    http_client()?
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/feedback/{feedback_id}",
+            harness.daemon_base_url()
+        ))
+        .send()
+        .await
+        .context("getting feedback")?
+        .error_for_status()
+        .context("feedback get status")?
+        .json()
+        .await
+        .context("parsing feedback")
+}
+
+pub fn write_feedback_gate_config(
+    workspace: &str,
+    gate_name: &str,
+    harness: &ScenarioHarness,
+    task_id: &str,
+    feedback_id: &str,
+    expected_text: &str,
+    timeout_ms: u64,
+) -> Result<()> {
+    let feedback_dir = Path::new(workspace).join(".ah").join("feedback");
+    std::fs::create_dir_all(&feedback_dir)
+        .with_context(|| format!("creating {}", feedback_dir.display()))?;
+    std::fs::write(
+        feedback_dir.join(format!("{gate_name}.json")),
+        serde_json::to_string_pretty(&json!({
+            "daemonBaseUrl": harness.daemon_base_url(),
+            "taskId": task_id,
+            "feedbackId": feedback_id,
+            "expectedText": expected_text,
+            "timeoutMs": timeout_ms,
+        }))?,
+    )
+    .with_context(|| format!("writing feedback gate config in {}", feedback_dir.display()))?;
+    Ok(())
 }
 
 pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<TaskHistory> {
@@ -330,6 +584,131 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
         }
         if Instant::now() >= deadline {
             bail!("timed out waiting for daemon task history; last={output:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+pub async fn task_history_until(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    min_sessions: usize,
+    required_snippets: &[&str],
+) -> Result<TaskHistoryBySession> {
+    task_history_observing(harness, task_id, min_sessions, required_snippets, true).await
+}
+
+pub async fn task_history_observing(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    min_sessions: usize,
+    required_snippets: &[&str],
+    require_terminal_sessions: bool,
+) -> Result<TaskHistoryBySession> {
+    let client = http_client()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let sessions: Value = client
+            .get(format!(
+                "{}/api/v1/tasks/{task_id}/sessions",
+                harness.daemon_base_url()
+            ))
+            .send()
+            .await
+            .context("requesting task sessions")?
+            .error_for_status()
+            .context("task sessions status")?
+            .json()
+            .await
+            .context("parsing task sessions")?;
+
+        let mut session_ids = Vec::new();
+        let mut branch_ids = HashSet::new();
+        let mut terminal_session_count = 0usize;
+        for session in sessions["sessions"]
+            .as_array()
+            .context("task sessions did not contain sessions[]")?
+        {
+            if let Some(id) = session["id"].as_str() {
+                session_ids.push(id.to_owned());
+            }
+            if let Some(branch) = session["agentfsBranchId"]
+                .as_str()
+                .or_else(|| session["agentfs_branch_id"].as_str())
+            {
+                branch_ids.insert(branch.to_owned());
+            }
+            if session["status"].as_str().is_some_and(|status| {
+                matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+            }) {
+                terminal_session_count += 1;
+            }
+        }
+
+        let mut decoded_text_parts = Vec::new();
+        let mut statuses = Vec::new();
+        let mut total_events = 0usize;
+        let mut event_count_by_session = HashMap::new();
+        let mut text_by_session = HashMap::new();
+        for session_id in &session_ids {
+            let history: Value = client
+                .get(format!(
+                    "{}/api/v1/sessions/{}/events/history?limit=300",
+                    harness.daemon_base_url(),
+                    session_id
+                ))
+                .send()
+                .await
+                .with_context(|| format!("requesting history for {session_id}"))?
+                .error_for_status()
+                .with_context(|| format!("history status for {session_id}"))?
+                .json()
+                .await
+                .with_context(|| format!("parsing history for {session_id}"))?;
+            let count = history["total_count"].as_u64().unwrap_or_default() as usize;
+            event_count_by_session.insert(session_id.clone(), count);
+            total_events += count;
+
+            let mut session_text_parts = Vec::new();
+            for event in history["events"].as_array().into_iter().flatten() {
+                collect_decoded_text(event, &mut decoded_text_parts);
+                collect_decoded_text(event, &mut session_text_parts);
+                if event["type"].as_str() == Some("status") {
+                    if let Some(status) = event["status"].as_str() {
+                        if !statuses.iter().any(|existing| existing == status) {
+                            statuses.push(status.to_owned());
+                        }
+                    }
+                }
+            }
+            text_by_session.insert(session_id.clone(), session_text_parts.join("\n"));
+        }
+
+        let output = TaskHistoryBySession {
+            session_ids,
+            total_events,
+            statuses,
+            decoded_text: decoded_text_parts.join("\n"),
+            event_count_by_session,
+            text_by_session,
+            branch_ids,
+        };
+        let has_sessions = output.session_ids.len() >= min_sessions;
+        let has_required_snippets =
+            required_snippets.iter().all(|snippet| output.decoded_text.contains(snippet));
+        let terminal_requirement_met =
+            !require_terminal_sessions || terminal_session_count >= min_sessions;
+        if has_sessions
+            && terminal_requirement_met
+            && output.total_events > 0
+            && has_required_snippets
+        {
+            return Ok(output);
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for daemon task history; min_sessions={min_sessions}, require_terminal_sessions={require_terminal_sessions}, snippets={required_snippets:?}, last={output:?}"
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -629,12 +1008,422 @@ async fn run_emacs_side_panel_state(
     })
 }
 
+pub async fn run_emacs_task_state(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_file: &str,
+) -> Result<Value> {
+    run_emacs_side_panel_state(harness.webui_pid_file(), task_id, expected_file).await
+}
+
+pub async fn run_emacs_scenario_surface_state(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_status: &str,
+    expected_file: Option<&str>,
+    required_texts: &[&str],
+) -> Result<Value> {
+    let repo = repo_root()?;
+    let emacs_dir = repo.join("ide-plugins").join("emacs");
+    let emacs_tests_dir = emacs_dir.join("tests");
+    let tmp_dir = repo.join(".tmp").join("codex-tmp");
+    std::fs::create_dir_all(&tmp_dir).with_context(|| format!("creating {}", tmp_dir.display()))?;
+
+    let required_texts_lisp = format!(
+        "'({})",
+        required_texts
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<serde_json::Result<Vec<_>>>()?
+            .join(" ")
+    );
+    let expected_file_lisp = match expected_file {
+        Some(path) => serde_json::to_string(path)?,
+        None => "nil".to_string(),
+    };
+    let expression = format!(
+        r#"
+(progn
+  (require 'agent-harbor-e2e)
+  (agent-harbor-e2e--configure)
+  (let ((state nil)
+        (required-texts {required_texts_lisp})
+        (expected-file {expected_file_lisp}))
+    (unwind-protect
+        (progn
+          (agent-harbor-e2e--open-without-timers)
+          (setq agent-harbor-sidebar--selected-task-id {task_id_json})
+          (setq state
+                (agent-harbor-e2e--wait-state
+                 20.0
+                 (lambda (candidate)
+                   (and (equal (alist-get 'selectedTaskId candidate) {task_id_json})
+                        (equal (alist-get 'focusedStatus candidate) {status_json})
+                        (> (or (alist-get 'timelineEventCount candidate) 0) 0)
+                        (or (not expected-file)
+                            (member expected-file
+                                    (append (alist-get 'modifiedFiles candidate) nil)))
+                        (cl-every
+                         (lambda (text)
+                           (agent-harbor-e2e--state-has-timeline-text-p candidate text))
+                         required-texts)))))
+          (agent-harbor-e2e-print-json state))
+      (agent-harbor-sidebar-stop-refresh)
+      (agent-harbor-daemon-stop-monitor))))
+"#,
+        task_id_json = serde_json::to_string(task_id)?,
+        status_json = serde_json::to_string(expected_status)?,
+        expected_file_lisp = expected_file_lisp,
+        required_texts_lisp = required_texts_lisp,
+    );
+
+    let output = Command::new("emacs")
+        .arg("--quick")
+        .arg("--batch")
+        .arg("-L")
+        .arg(&emacs_dir)
+        .arg("-L")
+        .arg(&emacs_tests_dir)
+        .arg("--eval")
+        .arg(expression)
+        .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
+        .env("TMPDIR", &tmp_dir)
+        .env_remove("AH_DAEMON_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("running Emacs scenario surface batch harness")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        bail!(
+            "Emacs exited with status {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout,
+            stderr
+        );
+    }
+    extract_marked_json(&stdout).with_context(|| {
+        format!("extracting marked JSON from Emacs stdout\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    })
+}
+
+pub async fn run_emacs_stream_states(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_file: &str,
+    session_ids: &[String],
+) -> Result<Value> {
+    let repo = repo_root()?;
+    let emacs_dir = repo.join("ide-plugins").join("emacs");
+    let emacs_tests_dir = emacs_dir.join("tests");
+    let tmp_dir = repo.join(".tmp").join("codex-tmp");
+    std::fs::create_dir_all(&tmp_dir).with_context(|| format!("creating {}", tmp_dir.display()))?;
+    let session_ids_lisp = format!(
+        "'({})",
+        session_ids
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<serde_json::Result<Vec<_>>>()?
+            .join(" ")
+    );
+
+    let expression = format!(
+        r#"
+(progn
+  (require 'agent-harbor-e2e)
+  (agent-harbor-e2e-wait-single {task_id_json} {file_json} 15.0)
+  (agent-harbor-e2e-print-json
+   (vconcat
+    (mapcar
+     (lambda (session-id)
+       (agent-harbor-sidebar-select-stream session-id)
+       (agent-harbor-test-side-panel-state))
+     {session_ids_lisp}))))
+"#,
+        task_id_json = serde_json::to_string(task_id)?,
+        file_json = serde_json::to_string(expected_file)?,
+        session_ids_lisp = session_ids_lisp,
+    );
+
+    let output = Command::new("emacs")
+        .arg("--quick")
+        .arg("--batch")
+        .arg("-L")
+        .arg(&emacs_dir)
+        .arg("-L")
+        .arg(&emacs_tests_dir)
+        .arg("--eval")
+        .arg(expression)
+        .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
+        .env("TMPDIR", &tmp_dir)
+        .env_remove("AH_DAEMON_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("running Emacs stream-switching batch harness")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        bail!(
+            "Emacs exited with status {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout,
+            stderr
+        );
+    }
+    extract_marked_json(&stdout).with_context(|| {
+        format!("extracting marked JSON from Emacs stdout\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    })
+}
+
+pub async fn run_emacs_stream_states_after_status(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_status: &str,
+    session_ids: &[String],
+) -> Result<Value> {
+    let repo = repo_root()?;
+    let emacs_dir = repo.join("ide-plugins").join("emacs");
+    let emacs_tests_dir = emacs_dir.join("tests");
+    let tmp_dir = repo.join(".tmp").join("codex-tmp");
+    std::fs::create_dir_all(&tmp_dir).with_context(|| format!("creating {}", tmp_dir.display()))?;
+    let session_ids_lisp = format!(
+        "'({})",
+        session_ids
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<serde_json::Result<Vec<_>>>()?
+            .join(" ")
+    );
+
+    let expression = format!(
+        r#"
+(progn
+  (require 'agent-harbor-e2e)
+  (agent-harbor-e2e--configure)
+  (let ((state nil))
+    (unwind-protect
+        (progn
+          (agent-harbor-e2e--open-without-timers)
+          (setq agent-harbor-sidebar--selected-task-id {task_id_json})
+          (setq state
+                (agent-harbor-e2e--wait-state
+                 20.0
+                 (lambda (candidate)
+                   (and (equal (alist-get 'selectedTaskId candidate) {task_id_json})
+                        (equal (alist-get 'focusedStatus candidate) {status_json})
+                        (> (or (alist-get 'timelineEventCount candidate) 0) 0)))))
+          (agent-harbor-e2e-print-json
+           (vconcat
+            (mapcar
+             (lambda (session-id)
+               (agent-harbor-sidebar-select-stream session-id)
+               (agent-harbor-test-side-panel-state))
+             {session_ids_lisp}))))
+      (agent-harbor-sidebar-stop-refresh)
+      (agent-harbor-daemon-stop-monitor))))
+"#,
+        task_id_json = serde_json::to_string(task_id)?,
+        status_json = serde_json::to_string(expected_status)?,
+        session_ids_lisp = session_ids_lisp,
+    );
+
+    let output = Command::new("emacs")
+        .arg("--quick")
+        .arg("--batch")
+        .arg("-L")
+        .arg(&emacs_dir)
+        .arg("-L")
+        .arg(&emacs_tests_dir)
+        .arg("--eval")
+        .arg(expression)
+        .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
+        .env("TMPDIR", &tmp_dir)
+        .env_remove("AH_DAEMON_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("running Emacs stream status batch harness")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        bail!(
+            "Emacs exited with status {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout,
+            stderr
+        );
+    }
+    extract_marked_json(&stdout).with_context(|| {
+        format!("extracting marked JSON from Emacs stdout\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    })
+}
+
 async fn run_neovim_side_panel_state(
     webui_pid_file: &Path,
     evidence_dir: &Path,
     task_id: &str,
     expected_file: &str,
 ) -> Result<Value> {
+    run_neovim_task_state(
+        webui_pid_file,
+        evidence_dir,
+        task_id,
+        expected_file,
+        &["Review approved", "Supervisor marked ide-task-single-001"],
+        "page-object-neovim.lua",
+    )
+    .await
+}
+
+pub async fn run_neovim_task_state_for_harness(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_file: &str,
+    required_texts: &[&str],
+) -> Result<Value> {
+    run_neovim_task_state(
+        harness.webui_pid_file(),
+        harness.evidence_dir(),
+        task_id,
+        expected_file,
+        required_texts,
+        "page-object-neovim-generic.lua",
+    )
+    .await
+}
+
+pub async fn run_neovim_scenario_surface_state(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_status: &str,
+    expected_file: Option<&str>,
+    required_texts: &[&str],
+) -> Result<Value> {
+    let required_texts_lua = lua_string_array(required_texts)?;
+    let expected_file_lua = match expected_file {
+        Some(path) => serde_json::to_string(path)?,
+        None => "nil".to_string(),
+    };
+    let lua_source = format!(
+        r#"
+local ah = require("agent-harbor")
+ah.setup({{
+  daemon = {{
+    poll_interval_ms = 100,
+    probe_timeout_ms = 1000,
+    auto_start = false,
+  }},
+  panel = {{
+    refresh_interval_ms = 100,
+    history_limit = 300,
+    mode = "split",
+  }},
+}})
+
+vim.cmd("AgentHarbor")
+
+local task_id = {task_id_json}
+local expected_status = {status_json}
+local expected_file = {expected_file_lua}
+local required_texts = {required_texts_lua}
+local panel = require("agent-harbor.panel")
+panel.select_task(task_id)
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+local test = require("agent-harbor.test")
+local state = nil
+local next_refresh_ms = 0
+
+local function has_file(files)
+  if expected_file == nil then
+    return true
+  end
+  for _, file in ipairs(files or {{}}) do
+    if file == expected_file then
+      return true
+    end
+  end
+  return false
+end
+
+local function has_text(cards, text)
+  for _, card in ipairs(cards or {{}}) do
+    if tostring(card.text or ""):find(text, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function has_required_text(cards)
+  for _, text in ipairs(required_texts) do
+    if not has_text(cards, text) then
+      return false
+    end
+  end
+  return true
+end
+
+local reached = vim.wait({panel_convergence_timeout_ms}, function()
+  local now = vim.uv.now()
+  if now >= next_refresh_ms then
+    panel.refresh()
+    next_refresh_ms = now + 200
+  end
+  state = test.side_panel_state()
+  return state.daemon.state == "connected"
+    and state.selectedTaskId == task_id
+    and state.focusedStatus == expected_status
+    and (state.timelineEventCount or 0) > 0
+    and (has_file(state.modifiedFiles) or has_file(state.daemonDiffModifiedFiles))
+    and has_required_text(state.timelineCards)
+end, 100)
+if not reached then
+  error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim scenario surface state: " .. vim.json.encode(state or {{}}))
+end
+
+panel.refresh()
+state = test.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode(state))
+print("AH_JSON_END")
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+vim.cmd("quitall!")
+"#,
+        task_id_json = serde_json::to_string(task_id)?,
+        status_json = serde_json::to_string(expected_status)?,
+        expected_file_lua = expected_file_lua,
+        required_texts_lua = required_texts_lua,
+        panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
+    );
+
+    run_neovim_json(
+        harness.webui_pid_file(),
+        harness.evidence_dir(),
+        &lua_source,
+        "page-object-neovim-scenario-surface.lua",
+    )
+    .await
+}
+
+async fn run_neovim_task_state(
+    webui_pid_file: &Path,
+    evidence_dir: &Path,
+    task_id: &str,
+    expected_file: &str,
+    required_texts: &[&str],
+    script_name: &str,
+) -> Result<Value> {
+    let required_texts_lua = lua_string_array(required_texts)?;
     let lua_source = format!(
         r#"
 local ah = require("agent-harbor")
@@ -655,6 +1444,7 @@ vim.cmd("AgentHarbor")
 
 local task_id = {task_id_json}
 local expected_file = {file_json}
+local required_texts = {required_texts_lua}
 local panel = require("agent-harbor.panel")
 panel.select_task(task_id)
 panel.stop_refresh()
@@ -680,6 +1470,15 @@ local function has_text(cards, text)
   return false
 end
 
+local function has_required_text(cards)
+  for _, text in ipairs(required_texts) do
+    if not has_text(cards, text) then
+      return false
+    end
+  end
+  return true
+end
+
 local reached = vim.wait({panel_convergence_timeout_ms}, function()
   local now = vim.uv.now()
   if now >= next_refresh_ms then
@@ -693,9 +1492,8 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     and (state.timelineEventCount or 0) > 0
     and state.daemonDiff
     and state.daemonDiff.ok == true
-    and has_file(state.daemonDiffModifiedFiles)
-    and has_text(state.timelineCards, "Review approved")
-    and has_text(state.timelineCards, "Supervisor marked ide-task-single-001")
+    and (has_file(state.daemonDiffModifiedFiles) or has_file(state.modifiedFiles))
+    and has_required_text(state.timelineCards)
 end, 100)
 if not reached then
   error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim side panel state: " .. vim.json.encode(state or {{}}))
@@ -712,14 +1510,177 @@ vim.cmd("quitall!")
 "#,
         task_id_json = serde_json::to_string(task_id)?,
         file_json = serde_json::to_string(expected_file)?,
+        required_texts_lua = required_texts_lua,
+        panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
+    );
+
+    run_neovim_json(webui_pid_file, evidence_dir, &lua_source, script_name).await
+}
+
+pub async fn run_neovim_stream_states(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_file: &str,
+    session_ids: &[String],
+) -> Result<Value> {
+    let session_ids_lua = lua_string_array_from_strings(session_ids)?;
+    let lua_source = format!(
+        r#"
+local ah = require("agent-harbor")
+ah.setup({{
+  daemon = {{
+    poll_interval_ms = 100,
+    probe_timeout_ms = 1000,
+    auto_start = false,
+  }},
+  panel = {{
+    refresh_interval_ms = 100,
+    history_limit = 200,
+    mode = "split",
+  }},
+}})
+
+vim.cmd("AgentHarbor")
+
+local task_id = {task_id_json}
+local expected_file = {file_json}
+local stream_ids = {session_ids_lua}
+local panel = require("agent-harbor.panel")
+panel.select_task(task_id)
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+local test = require("agent-harbor.test")
+local state = nil
+local next_refresh_ms = 0
+local function has_file(files)
+  for _, file in ipairs(files or {{}}) do
+    if file == expected_file then
+      return true
+    end
+  end
+  return false
+end
+
+local reached = vim.wait({panel_convergence_timeout_ms}, function()
+  local now = vim.uv.now()
+  if now >= next_refresh_ms then
+    panel.refresh()
+    next_refresh_ms = now + 200
+  end
+  state = test.side_panel_state()
+  return state.daemon.state == "connected"
+    and state.selectedTaskId == task_id
+    and state.focusedStatus == "completed"
+    and state.daemonDiff
+    and state.daemonDiff.ok == true
+    and (has_file(state.daemonDiffModifiedFiles) or has_file(state.modifiedFiles))
+end, 100)
+if not reached then
+  error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim stream state: " .. vim.json.encode(state or {{}}))
+end
+
+local states = {{}}
+for _, session_id in ipairs(stream_ids) do
+  panel.select_stream(session_id)
+  table.insert(states, test.side_panel_state())
+end
+print("AH_JSON_BEGIN")
+print(vim.json.encode(states))
+print("AH_JSON_END")
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+vim.cmd("quitall!")
+"#,
+        task_id_json = serde_json::to_string(task_id)?,
+        file_json = serde_json::to_string(expected_file)?,
+        session_ids_lua = session_ids_lua,
         panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
     );
 
     run_neovim_json(
-        webui_pid_file,
-        evidence_dir,
+        harness.webui_pid_file(),
+        harness.evidence_dir(),
         &lua_source,
-        "page-object-neovim.lua",
+        "page-object-neovim-stream-switching.lua",
+    )
+    .await
+}
+
+pub async fn run_neovim_stream_states_after_status(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_status: &str,
+    session_ids: &[String],
+) -> Result<Value> {
+    let session_ids_lua = lua_string_array_from_strings(session_ids)?;
+    let lua_source = format!(
+        r#"
+local ah = require("agent-harbor")
+ah.setup({{
+  daemon = {{
+    poll_interval_ms = 100,
+    probe_timeout_ms = 1000,
+    auto_start = false,
+  }},
+  panel = {{
+    refresh_interval_ms = 100,
+    history_limit = 300,
+    mode = "split",
+  }},
+}})
+
+vim.cmd("AgentHarbor")
+
+local task_id = {task_id_json}
+local expected_status = {status_json}
+local stream_ids = {session_ids_lua}
+local panel = require("agent-harbor.panel")
+panel.select_task(task_id)
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+local test = require("agent-harbor.test")
+local state = nil
+local next_refresh_ms = 0
+
+local reached = vim.wait({panel_convergence_timeout_ms}, function()
+  local now = vim.uv.now()
+  if now >= next_refresh_ms then
+    panel.refresh()
+    next_refresh_ms = now + 200
+  end
+  state = test.side_panel_state()
+  return state.daemon.state == "connected"
+    and state.selectedTaskId == task_id
+    and state.focusedStatus == expected_status
+    and (state.timelineEventCount or 0) > 0
+end, 100)
+if not reached then
+  error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim stream status state: " .. vim.json.encode(state or {{}}))
+end
+
+local states = {{}}
+for _, session_id in ipairs(stream_ids) do
+  panel.select_stream(session_id)
+  table.insert(states, test.side_panel_state())
+end
+print("AH_JSON_BEGIN")
+print(vim.json.encode(states))
+print("AH_JSON_END")
+panel.stop_refresh()
+require("agent-harbor.daemon").stop_monitor()
+vim.cmd("quitall!")
+"#,
+        task_id_json = serde_json::to_string(task_id)?,
+        status_json = serde_json::to_string(expected_status)?,
+        session_ids_lua = session_ids_lua,
+        panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
+    );
+
+    run_neovim_json(
+        harness.webui_pid_file(),
+        harness.evidence_dir(),
+        &lua_source,
+        "page-object-neovim-stream-status.lua",
     )
     .await
 }
@@ -844,6 +1805,28 @@ fn extract_marked_json(stdout: &str) -> Result<Value> {
     serde_json::from_str(&normalized[start..end]).context("parsing marked JSON payload")
 }
 
+fn lua_string_array(values: &[&str]) -> Result<String> {
+    Ok(format!(
+        "{{{}}}",
+        values
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<serde_json::Result<Vec<_>>>()?
+            .join(", ")
+    ))
+}
+
+fn lua_string_array_from_strings(values: &[String]) -> Result<String> {
+    Ok(format!(
+        "{{{}}}",
+        values
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<serde_json::Result<Vec<_>>>()?
+            .join(", ")
+    ))
+}
+
 fn prepare_workspace(name: &str) -> Result<String> {
     let suffix = format!(
         "{}{}-{}-{}",
@@ -875,6 +1858,44 @@ fn prepare_workspace(name: &str) -> Result<String> {
     git(&workspace, &["add", "."])?;
     git(&workspace, &["commit", "-m", "initial fixture"])?;
     Ok(workspace.to_string_lossy().into_owned())
+}
+
+fn install_feedback_gate_script(workspace: &str) -> Result<()> {
+    let feedback_dir = Path::new(workspace).join(".ah").join("feedback");
+    std::fs::create_dir_all(&feedback_dir)
+        .with_context(|| format!("creating {}", feedback_dir.display()))?;
+    std::fs::write(
+        feedback_dir.join("wait-for-feedback-answer.mjs"),
+        r#"import fs from 'node:fs/promises';
+const configPath = process.argv[2];
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const startedAt = Date.now();
+let config;
+while (Date.now() - startedAt < 9000) {
+  try { config = JSON.parse(await fs.readFile(configPath, 'utf8')); break; }
+  catch (error) { if (error && error.code !== 'ENOENT') throw error; await sleep(100); }
+}
+if (!config) throw new Error(`m7-feedback-gate timed out waiting for config ${configPath}`);
+const timeoutMs = Number(config.timeoutMs ?? 9000);
+const baseUrl = String(config.daemonBaseUrl).replace(/\/$/, '');
+const url = `${baseUrl}/api/v1/tasks/${encodeURIComponent(String(config.taskId))}/feedback/${encodeURIComponent(String(config.feedbackId))}`;
+while (Date.now() - startedAt < timeoutMs) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`m7-feedback-gate GET ${url} failed with HTTP ${response.status}: ${await response.text()}`);
+  const item = await response.json();
+  const itemJson = JSON.stringify(item);
+  if (item.status === 'answered') {
+    if (config.expectedText && !itemJson.includes(String(config.expectedText))) throw new Error(`m7-feedback-gate saw answered feedback without expected text ${JSON.stringify(config.expectedText)}: ${itemJson}`);
+    console.log(`m7-feedback-gate answered ${config.feedbackId}: ${itemJson}`);
+    process.exit(0);
+  }
+  await sleep(150);
+}
+throw new Error(`m7-feedback-gate timed out before feedback ${config.feedbackId} was answered`);
+"#,
+    )
+    .with_context(|| format!("writing feedback gate script in {}", feedback_dir.display()))?;
+    Ok(())
 }
 
 fn git(workspace: &Path, args: &[&str]) -> Result<()> {

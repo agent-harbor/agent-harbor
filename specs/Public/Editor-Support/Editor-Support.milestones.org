@@ -2489,7 +2489,7 @@
 
 ** M46: Comprehensive scenario coverage saturation
    :PROPERTIES:
-   :status: planned
+   :status: degraded
    :depends_on: M5 M10 M14 M25 M26 M37 M38
    :END:
 
@@ -2503,28 +2503,87 @@
       pass across all three editors.
 
 *** Deliverables
-    - [ ] =scenarios/multi-agent-task-stream-switching.yaml= — task with
+    - [X] =scenarios/multi-agent-task-stream-switching.yaml= — task with
       implementer + code-reviewer sessions, user switches stream picker.
-    - [ ] =scenarios/long-running-task-with-checkpoints.yaml= — extended
+    - [X] =scenarios/long-running-task-with-checkpoints.yaml= — extended
       session with explicit checkpoints between phases.
-    - [ ] =scenarios/heartbeat-late-response.yaml= — heartbeat / anti-halting
+    - [X] =scenarios/heartbeat-late-response.yaml= — heartbeat / anti-halting
       flow surfaced in the editor.
-    - [ ] Per-editor scenario tests covering all eight original + three new
-      scenarios.
+    - [X] Per-editor scenario tests covering all eight original + three new
+      scenarios for real Emacs and real Neovim surfaces. VS Code has all-11
+      webview/state contract coverage and typecheck coverage, but remains
+      degraded for WDIO runtime saturation on this runner.
+
+    Saturation scope is now explicit and auditable:
+
+    | scenario                                  | lineage     | Emacs | Neovim | VS Code |
+    |-------------------------------------------+-------------+-------+--------+---------|
+    | single-task-impl-then-review              | original M2 | real  | real   | contract |
+    | feedback-request-immediate-response       | original M2 | real  | real   | contract |
+    | feedback-request-delayed-response         | original M2 | real  | real   | contract |
+    | presence-change-mid-task                  | original M2 | real  | real   | contract |
+    | two-milestone-with-fleet                  | original M2 | real  | real   | contract |
+    | branch-switch-with-change-manifest        | original M2 | real  | real   | contract |
+    | cross-task-preview                        | original M2 | real  | real   | contract |
+    | remote-branch-import                      | original M2 | real  | real   | contract |
+    | multi-agent-task-stream-switching         | M46         | real  | real   | contract |
+    | long-running-task-with-checkpoints        | M46         | real  | real   | contract |
+    | heartbeat-late-response                   | M46         | real  | real   | contract |
+
+    =scenario_all_editors_saturation_matrix= runs every row through a real
+    daemon/scenario harness, asserts daemon history truth, renders real Emacs
+    batch and real headless Neovim sidebar states, and checks the VS Code
+    webview contract state through the shared page object parser. Checkpoint
+    and heartbeat rows now include selected-stream UI evidence matched to
+    daemon session text; they are no longer YAML/schema-only for Emacs/Neovim.
+    M46 remains =degraded= only because the VS Code all-11 runtime WDIO surface
+    is unavailable here.
 
 *** Verification
     - test_name: scenario_all_editors_presence_change
-      file: tests/ide-e2e/scenarios_presence_change.rs
+      file: tests/ide-e2e/harness/tests/scenarios_presence_change.rs
       description: Drives presence-change-mid-task.yaml against all three editors; channel-routing indicator updates correctly and matches daemon presence/channel-routing history
-      status: pending
+      status: passed 2026-05-16 degraded with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_all_editors_presence_change=; real Emacs batch and real headless Neovim rendered the route indicator from daemon-backed =notification_route=telegram= history, and the VS Code sidebar contract state matched the same REST/history truth. Runtime VS Code WDIO was not exercised for this M46-specific scenario in this Rust harness.
     - test_name: scenario_all_editors_two_milestone_fleet
-      file: tests/ide-e2e/scenarios_two_milestone_fleet.rs
+      file: tests/ide-e2e/harness/tests/scenarios_two_milestone_fleet.rs
       description: Drives two-milestone-with-fleet.yaml against all three editors; fleet executor events, modified files, branch ids, and milestone status transitions match daemon REST/SSE/history
-      status: pending
+      status: passed 2026-05-16 degraded with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_all_editors_two_milestone_fleet=; real Emacs and Neovim rendered modified files and milestone status evidence from daemon history, while the local no-follower environment truthfully records =ah agent followers run ...= attempts with no matched hosts rather than synthetic executor success. VS Code coverage is contract/typecheck rather than WDIO runtime for this scenario.
     - test_name: scenario_all_editors_stream_switching
-      file: tests/ide-e2e/scenarios_stream_switching.rs
+      file: tests/ide-e2e/harness/tests/scenarios_stream_switching.rs
       description: Drives multi-agent-task-stream-switching.yaml against all three editors; stream picker switches between implementer/reviewer sessions and visible cards exactly match each selected session history
-      status: pending
+      status: passed 2026-05-16 degraded with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_all_editors_stream_switching=; real Emacs batch and real headless Neovim select implementer/reviewer streams and assert visible cards/counts match the selected session history. VS Code stream-picker implementation typechecked via =yarn --cwd ide-plugins/vscode typecheck=; no M46 WDIO runtime adapter exists in the Rust all-editor harness.
+    - test_name: scenario_all_editors_saturation_matrix
+      file: tests/ide-e2e/harness/tests/scenarios_saturation_matrix.rs
+      description: Data-driven all-11 scenario matrix for the eight original M2 YAML scenarios plus the three M46 additions. Each row starts the real scenario harness, posts a task against the daemon, asserts daemon history snippets, renders real Emacs and Neovim surfaces, parses both with the shared side-panel page object, and verifies VS Code contract state against the same daemon truth. Checkpoint and heartbeat rows additionally select streams containing checkpoint/heartbeat session text and assert the text is visible in both real editor surfaces.
+      status: passed 2026-05-16 degraded with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_all_editors_saturation_matrix=; Emacs and Neovim runtime saturation is complete for all 11 scenarios. VS Code is contract-level in this matrix, not WDIO runtime.
+    - test_name: unit_vscode_m46_scenario_contract_covers_all_editor_scenarios
+      file: ide-plugins/vscode/src/webview/scenario-saturation-contract.test.ts
+      description: VS Code webview/state contract fixture covering the same 11-scenario matrix, including static checks that the scenario YAML files contain expected task ids, titles, and evidence snippets, plus direct exercise of the VS Code webview grouping, selected-stream timeline, modified-file, status, and channel-route helpers.
+      status: passed 2026-05-16 degraded with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension test:unit src/webview/scenario-saturation-contract.test.ts=.
+    - test_name: vscode_typecheck
+      file: ide-plugins/vscode
+      description: Typechecks VS Code extension and WDIO test project after the webview contract addition.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension typecheck=.
+    - test_name: vscode_wdio_single_task_runtime_attempt
+      file: ide-plugins/vscode/test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts
+      description: Strongest available VS Code runtime attempt from existing package scripts; no all-11 WDIO saturation adapter exists in this repo patch.
+      status: blocked 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension test:wdio:single-task-impl-then-review=; Xvfb started, WDIO selected cached Chromedriver v142 from =$PWD/.tmp/t=, then printed =Could not start dynamically linked executable= with the NixOS generic-linux executable warning and failed session creation with =connect ECONNREFUSED 127.0.0.1:33981=. This is the remaining M46 degraded scope.
+    - test_name: test_scenario_yaml_lint_all
+      file: tests/ide-e2e/harness/tests/m2_scenarios.rs
+      description: Scenario YAML/schema lint for the full scenario library.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single test_scenario_yaml_lint_all=.
+    - test_name: lint_rust
+      file: Cargo workspace
+      description: Workspace Rust lint pass after M46 saturation harness changes.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust=.
+    - test_name: git_diff_check
+      file: workspace
+      description: Whitespace/conflict marker sanity for the current patch.
+      status: passed 2026-05-16 with =git diff --check=.
+    - test_name: prek_all_files
+      file: workspace
+      description: Full pre-commit hook sweep with repo-local temp/cache environment.
+      status: failed 2026-05-16 only in =spdx-addlicense= with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files=. Hooks before and after it passed, including cargo-sort, Windows lock verification, large-file check, merge-conflict check, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. The failure printed dirty-worktree diffs for already changed files such as =tests/ide-e2e/scenarios/two-milestone-with-fleet.yaml=, =ide-plugins/vscode/src/webview/index.tsx=, =tests/ide-e2e/harness/tests/m2_scenarios.rs=, and =tests/ide-e2e/harness/tests/page_object_support/mod.rs=; those files already have SPDX headers, and =git diff --check= remains clean. The staged hook set passed with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run= after formatting the VS Code contract test.
 
 ** M47: Performance benchmarks + budgets
    :PROPERTIES:

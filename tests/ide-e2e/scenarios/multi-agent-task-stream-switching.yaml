@@ -1,0 +1,171 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: multi-agent-task-stream-switching
+description: One task with implementer and code-reviewer sessions; the editor stream picker switches visible history.
+tags: [ide-e2e, editor-support-m46, stream-switching, multi-session]
+
+repo:
+  init: true
+  branch: main
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    implementer:
+      llmApiStyle: anthropic
+      promptContains: 'You are the stream switching implementer'
+    code_reviewer:
+      llmApiStyle: anthropic
+      promptContains: 'You are the stream switching code reviewer'
+
+timeline:
+  - role: implementer
+    userInputs:
+      - relativeTime: 0
+        input: 'You are the stream switching implementer. Implement ide-task-stream-switching.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementer
+    llmResponse:
+      - assistant:
+          - relativeTime: 20
+            content: 'Implementer stream: writing deterministic plan implementation.'
+  - role: implementer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: stream-impl-write-plan
+      args:
+        path: src/plan.ts
+        content: |
+          export function plan() { return "implemented"; }
+      result: 'src/plan.ts written by implementer'
+      status: ok
+  - role: implementer
+    agentEdits:
+      files:
+        - path: src/plan.ts
+          mode: create
+          content: |
+            export function plan() { return "implemented"; }
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: code_reviewer
+    userInputs:
+      - relativeTime: 100
+        input: 'You are the stream switching code reviewer. Review ide-task-stream-switching.'
+        expectedResponse:
+          stopReason: tool_use
+  - role: code_reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 120
+            content: 'Reviewer stream: checking the implementer output and writing approval notes.'
+  - role: code_reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: stream-review-write-notes
+      args:
+        path: review/notes.txt
+        content: |
+          review=approved
+          issue_count=0
+      result: 'review notes written by code reviewer'
+      status: ok
+  - role: code_reviewer
+    agentEdits:
+      files:
+        - path: review/notes.txt
+          mode: create
+          content: |
+            review=approved
+            issue_count=0
+          linesAdded: 2
+          linesRemoved: 0
+      verifyWrite: true
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: implementer
+    prompt: 'You are the stream switching implementer. Implement ide-task-stream-switching.'
+    expectedResponseContains: 'Implementer stream: writing deterministic plan implementation'
+  tasks:
+    - id: ide-task-stream-switching
+      title: 'Multi-agent stream switching'
+      expectedStatus: completed
+      sessionIds:
+        - ide-session-stream-implementer
+        - ide-session-stream-reviewer
+      branchIds:
+        - branch-stream-implementer
+        - branch-stream-reviewer
+  sessions:
+    - id: ide-session-stream-implementer
+      role: implementer
+      taskId: ide-task-stream-switching
+      branchId: branch-stream-implementer
+    - id: ide-session-stream-reviewer
+      role: code_reviewer
+      taskId: ide-task-stream-switching
+      branchId: branch-stream-reviewer
+  streamSwitching:
+    pickerLabels: [implementer, code_reviewer]
+    expectations:
+      - role: implementer
+        mustContain:
+          - 'Implementer stream: writing deterministic plan implementation'
+          - 'src/plan.ts written by implementer'
+        mustNotContain:
+          - 'Reviewer stream: checking the implementer output'
+      - role: code_reviewer
+        mustContain:
+          - 'Reviewer stream: checking the implementer output'
+          - 'review notes written by code reviewer'
+        mustNotContain:
+          - 'Implementer stream: writing deterministic plan implementation'
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-stream-implementer
+      type: user
+      textContains: 'stream switching implementer'
+    - sequence: 2
+      sessionId: ide-session-stream-implementer
+      type: edited
+      textContains: 'src/plan.ts'
+    - sequence: 3
+      sessionId: ide-session-stream-reviewer
+      type: user
+      textContains: 'stream switching code reviewer'
+    - sequence: 4
+      sessionId: ide-session-stream-reviewer
+      type: completed
+      textContains: 'review notes written by code reviewer'
+  branches:
+    - id: branch-stream-implementer
+      taskId: ide-task-stream-switching
+      mountPath: /agentfs/branches/branch-stream-implementer
+      expectedFiles:
+        - path: src/plan.ts
+          hashAlgorithm: sha256
+          hashInput: |
+            export function plan() { return "implemented"; }
+          contentSha256: 7bc7cca30d683d7d57e11837bb1cc5c5deb4f5123206fca2c51e77baa73c502c
+    - id: branch-stream-reviewer
+      taskId: ide-task-stream-switching
+      mountPath: /agentfs/branches/branch-stream-reviewer
+      expectedFiles:
+        - path: review/notes.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            review=approved
+            issue_count=0
+          contentSha256: ef92eb8dc571aa0d1baa1f56d3c417916c0f2c0ba31eee49a6ab1de80860d5f6

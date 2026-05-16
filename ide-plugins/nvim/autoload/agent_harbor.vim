@@ -32,6 +32,7 @@ let s:state = {
       \ 'task_diff_files': {},
       \ 'task_diff_status': {},
       \ 'selected_task_id': v:null,
+      \ 'selected_stream_session_id': v:null,
       \ 'accordion_collapsed': v:false,
       \ 'timeline_cards': [],
       \ 'modified_files': [],
@@ -246,6 +247,13 @@ endfunction
 
 function! s:SelectedSessionId() abort
   let l:sessions = s:SelectedSessions()
+  if s:state.selected_stream_session_id isnot v:null
+    for l:session in l:sessions
+      if s:SessionId(l:session) ==# s:state.selected_stream_session_id
+        return s:state.selected_stream_session_id
+      endif
+    endfor
+  endif
   for l:session in l:sessions
     if index(['running', 'queued'], s:SessionStatus(l:session)) >= 0
       return s:SessionId(l:session)
@@ -421,8 +429,8 @@ endfunction
 function! s:TimelineCards() abort
   let l:cards = []
   let l:order = 0
-  for l:session in s:SelectedSessions()
-    let l:sid = s:SessionId(l:session)
+  let l:sid = s:SelectedSessionId()
+  if l:sid isnot v:null
     let l:index = 0
     for l:event in get(s:state.session_events, l:sid, [])
       let l:index += 1
@@ -439,12 +447,34 @@ function! s:TimelineCards() abort
             \ 'order': l:order,
             \ })
     endfor
-  endfor
+  endif
   call sort(l:cards, 's:CompareCards')
   for l:card in l:cards
     call remove(l:card, 'order')
   endfor
   return l:cards
+endfunction
+
+function! s:ChannelRoutingIndicator() abort
+  let l:route = v:null
+  for l:session in s:SelectedSessions()
+    let l:sid = s:SessionId(l:session)
+    if l:sid is v:null
+      continue
+    endif
+    for l:event in get(s:state.session_events, l:sid, [])
+      let l:message = s:TextField(l:event, 'message') ?? s:EventText(l:event)
+      let l:match = matchlist(l:message, 'presence change:.*active_channel: "\([^"]\+\)"')
+      if !empty(l:match)
+        let l:route = l:match[1]
+      endif
+      let l:match = matchlist(l:message, 'notification_route=\([[:alnum:]_-]\+\)')
+      if !empty(l:match)
+        let l:route = l:match[1]
+      endif
+    endfor
+  endfor
+  return l:route is v:null ? v:null : 'Notifications routed to: ' .. toupper(l:route[0]) .. l:route[1:]
 endfunction
 
 function! s:TaskStatus(task) abort
@@ -838,9 +868,20 @@ endfunction
 
 function! agent_harbor#select_task(task_id) abort
   let s:state.selected_task_id = a:task_id
+  let s:state.selected_stream_session_id = v:null
   let s:state.accordion_collapsed = v:false
   call agent_harbor#refresh()
   return agent_harbor#side_panel_state()
+endfunction
+
+function! agent_harbor#select_stream(session_id) abort
+  let l:task_id = s:SelectedTaskId()
+  if l:task_id is v:null || index(s:SessionIdsForTask(l:task_id), a:session_id) < 0
+    throw 'Session ' .. a:session_id .. ' is not part of the selected task'
+  endif
+  let s:state.selected_stream_session_id = a:session_id
+  call s:Render()
+  return a:session_id
 endfunction
 
 function! agent_harbor#share_task(...) abort
@@ -981,9 +1022,10 @@ function! agent_harbor#side_panel_state() abort
           \ })
   endfor
   let l:history_total = 0
-  for l:session in s:SelectedSessions()
-    let l:history_total += get(s:state.session_history_counts, s:SessionId(l:session), 0)
-  endfor
+  let l:selected_session = s:SelectedSessionId()
+  if l:selected_session isnot v:null
+    let l:history_total = get(s:state.session_history_counts, l:selected_session, 0)
+  endif
   let l:task = s:SelectedTask()
   let l:selected = s:SelectedTaskId()
   let l:diff_status = get(s:state.task_diff_status, l:selected, {'ok': v:false, 'error': v:null})
@@ -1012,7 +1054,7 @@ function! agent_harbor#side_panel_state() abort
         \ 'quickActionIds': [],
         \ 'replyOverlay': {'visible': v:false, 'popupVisible': v:false},
         \ 'taskEntry': {'visible': v:false},
-        \ 'notifications': {'channelRoutingIndicator': v:null, 'bannerText': s:state.last_error},
+        \ 'notifications': {'channelRoutingIndicator': s:ChannelRoutingIndicator(), 'bannerText': s:state.last_error},
         \ 'panel': {'error': s:state.last_error, 'activeSseCount': 0},
         \ 'accordionCollapsed': s:state.accordion_collapsed,
         \ 'timelineEventCount': l:history_total,

@@ -1,0 +1,139 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: long-running-task-with-checkpoints
+description: Extended task session with explicit design, implementation, and review checkpoints between phases.
+tags: [ide-e2e, editor-support-m46, checkpoints, long-running]
+
+repo:
+  init: true
+  branch: main
+
+acp:
+  capabilities:
+    loadSession: false
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    implementation:
+      llmApiStyle: anthropic
+      promptContains: 'Editor M46 checkpoint kickoff'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: 'You are the checkpoint supervisor'
+
+timeline:
+  - role: implementation
+    userInputs:
+      - relativeTime: 0
+        input: 'Editor M46 checkpoint kickoff: run the long task through checkpoints'
+        expectedResponse:
+          stopReason: end_turn
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 20
+            content: 'Checkpoint phase 1 complete: design recorded.'
+  - status: checkpoint_design_complete
+  - baseTimeDelta: 250
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 320
+            content: 'Checkpoint phase 2 complete: implementation recorded.'
+  - status: checkpoint_implementation_complete
+  - role: implementation
+    agentEdits:
+      files:
+        - path: .ah/checkpoints/task.txt
+          mode: create
+          content: |
+            checkpoint=design-complete
+            checkpoint=implementation-complete
+            checkpoint=review-complete
+          linesAdded: 3
+          linesRemoved: 0
+      verifyWrite: true
+  - role: supervisor
+    userInputs:
+      - relativeTime: 480
+        input: 'You are the checkpoint supervisor. Verify all checkpoint cards.'
+        expectedResponse:
+          stopReason: end_turn
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: 'Checkpoint phase 3 complete: review accepted all prior checkpoints.'
+  - status: checkpoint_review_complete
+  - complete: true
+
+editorAssertions:
+  version: 1
+  kickoff:
+    role: implementation
+    prompt: 'Editor M46 checkpoint kickoff: run the long task through checkpoints'
+    expectedResponseContains: 'Checkpoint phase 1 complete'
+  tasks:
+    - id: ide-task-checkpoints
+      title: 'Long running checkpoints'
+      expectedStatus: completed
+      sessionIds:
+        - ide-session-checkpoint-implementation
+        - ide-session-checkpoint-supervisor
+      branchIds:
+        - branch-checkpoints
+  sessions:
+    - id: ide-session-checkpoint-implementation
+      role: implementation
+      taskId: ide-task-checkpoints
+      branchId: branch-checkpoints
+    - id: ide-session-checkpoint-supervisor
+      role: supervisor
+      taskId: ide-task-checkpoints
+      branchId: branch-checkpoints
+  checkpoints:
+    - id: checkpoint-design
+      expectedStatus: checkpoint_design_complete
+      expectedText: 'Checkpoint phase 1 complete'
+    - id: checkpoint-implementation
+      expectedStatus: checkpoint_implementation_complete
+      expectedText: 'Checkpoint phase 2 complete'
+    - id: checkpoint-review
+      expectedStatus: checkpoint_review_complete
+      expectedText: 'Checkpoint phase 3 complete'
+  activityCards:
+    - sequence: 1
+      sessionId: ide-session-checkpoint-implementation
+      type: user
+      textContains: 'checkpoint kickoff'
+    - sequence: 2
+      sessionId: ide-session-checkpoint-implementation
+      type: completed
+      textContains: 'Checkpoint phase 1 complete'
+    - sequence: 3
+      sessionId: ide-session-checkpoint-implementation
+      type: completed
+      textContains: 'Checkpoint phase 2 complete'
+    - sequence: 4
+      sessionId: ide-session-checkpoint-implementation
+      type: edited
+      textContains: '.ah/checkpoints/task.txt'
+    - sequence: 5
+      sessionId: ide-session-checkpoint-supervisor
+      type: completed
+      textContains: 'Checkpoint phase 3 complete'
+  branches:
+    - id: branch-checkpoints
+      taskId: ide-task-checkpoints
+      mountPath: /agentfs/branches/branch-checkpoints
+      expectedFiles:
+        - path: .ah/checkpoints/task.txt
+          hashAlgorithm: sha256
+          hashInput: |
+            checkpoint=design-complete
+            checkpoint=implementation-complete
+            checkpoint=review-complete
+          contentSha256: d8c50610c51a2c8d034186a9b048f24e58ab99134ecfed1f2dcad2ce301b4082

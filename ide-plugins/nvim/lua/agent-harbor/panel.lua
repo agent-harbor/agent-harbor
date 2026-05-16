@@ -32,6 +32,7 @@ local state = {
   refresh_scheduled = false,
   refreshing = false,
   selected_task_id = nil,
+  selected_stream_session_id = nil,
   accordion_collapsed = false,
   last_error = nil,
   line_map = {},
@@ -163,6 +164,14 @@ end
 
 local function selected_session_id()
   local sessions = selected_sessions()
+  local wanted = state.selected_stream_session_id
+  if wanted then
+    for _, session in ipairs(sessions) do
+      if session_id(session) == wanted then
+        return wanted
+      end
+    end
+  end
   for _, session in ipairs(sessions) do
     if session_status(session) == "running" or session_status(session) == "queued" then
       return session_id(session)
@@ -635,11 +644,34 @@ end
 
 local function timeline_session_events()
   local entries = {}
-  for _, session in ipairs(selected_sessions()) do
-    local sid = session_id(session)
-    table.insert(entries, { sessionId = sid, events = sid and state.session_events[sid] or {} })
+  local sid = selected_session_id()
+  if sid then
+    table.insert(entries, { sessionId = sid, events = state.session_events[sid] or {} })
   end
   return entries
+end
+
+local function channel_routing_indicator()
+  local route = nil
+  for _, session in ipairs(selected_sessions()) do
+    local sid = session_id(session)
+    if sid then
+      for _, event in ipairs(state.session_events[sid] or {}) do
+        local message = timeline.text_field("message", event) or timeline.event_text(event)
+        if message then
+          local channel = tostring(message):match('presence change:.*active_channel: "([^"]+)"')
+            or tostring(message):match("notification_route=([%w_-]+)")
+          if channel then
+            route = channel
+          end
+        end
+      end
+    end
+  end
+  if not route then
+    return nil
+  end
+  return "Notifications routed to: " .. route:gsub("^%l", string.upper)
 end
 
 local function timeline_cards()
@@ -650,8 +682,9 @@ local function timeline_cards()
     local is_selected = id == selected
     for _, session in ipairs(task_sessions_for(id)) do
       local sid = session_id(session)
+      local render_session = not is_selected or sid == selected_session_id()
       local session_cards = timeline.cards({
-        { sessionId = sid, events = sid and state.session_events[sid] or {} },
+        { sessionId = sid, events = render_session and sid and state.session_events[sid] or {} },
       })
       for _, card in ipairs(session_cards) do
         card.sourceTaskId = id
@@ -991,6 +1024,7 @@ end
 function M.select_task(id)
   if id then
     state.selected_task_id = id
+    state.selected_stream_session_id = nil
     state.accordion_collapsed = false
     M.refresh()
     if selected_branch_id() then
@@ -1002,6 +1036,17 @@ function M.select_task(id)
       end
     end
   end
+end
+
+function M.select_stream(session_id_value)
+  for _, sid in ipairs(session_ids_for_task(selected_task_id())) do
+    if sid == session_id_value then
+      state.selected_stream_session_id = session_id_value
+      M.render()
+      return session_id_value
+    end
+  end
+  error("Session " .. tostring(session_id_value) .. " is not part of the selected task")
 end
 
 local function set_preview_buffer_state(bufnr, branch_id_value, path, root)
@@ -1199,8 +1244,9 @@ function M.side_panel_state()
     })
   end
   local history_total = 0
-  for _, session in ipairs(selected_sessions()) do
-    history_total = history_total + (state.session_history_counts[session_id(session)] or 0)
+  local selected_session = selected_session_id()
+  if selected_session then
+    history_total = state.session_history_counts[selected_session] or 0
   end
   local task = selected_task()
   local active_sse_count = 0
@@ -1254,7 +1300,7 @@ function M.side_panel_state()
     replyOverlay = require("agent-harbor.reply").test_state(),
     taskEntry = require("agent-harbor.task-entry").test_state(),
     notifications = {
-      channelRoutingIndicator = nil,
+      channelRoutingIndicator = channel_routing_indicator(),
       bannerText = daemon.last_error or (feedback and feedback_question(feedback) or nil),
     },
     panel = {
