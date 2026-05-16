@@ -51,6 +51,7 @@
     "test:wdio:scm": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scm/per-task-scm.e2e.ts",
     "test:wdio:window-per-task": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/window-per-task.e2e.ts",
     "test:wdio:multi-root": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/multi-root.e2e.ts",
+    "test:wdio:live-retarget": "TS_NODE_COMPILER_OPTIONS='{\"module\":\"CommonJS\",\"moduleResolution\":\"Node\"}' ../../scripts/xvfb-run-test.sh wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/live-retarget.e2e.ts",
     "vscode:package": "yarn run build && vsce package --out dist/agent-harbor-vscode.vsix --no-dependencies"
   },
   "contributes": {
@@ -142,9 +143,25 @@
         "agentHarbor.workspaceMode": {
           "type": "string",
           "default": "window-per-task",
-          "enum": ["window-per-task", "multi-root-worktrees"],
+          "enum": ["window-per-task", "multi-root-worktrees", "single-window-live-retarget"],
           "scope": "machine-overridable",
-          "markdownDescription": "Workspace coupling mode. `window-per-task` opens or focuses a task-specific VS Code window. `multi-root-worktrees` keeps one VS Code window and adds focused task branches as workspace folders."
+          "markdownDescription": "Workspace coupling mode. `window-per-task` opens or focuses a task-specific VS Code window. `multi-root-worktrees` keeps one VS Code window and adds focused task branches as workspace folders. `single-window-live-retarget` uses the Linux/Windows daemon retarget manifest with an editor-level fallback when the OS retarget primitive reports blocked or manifest-only; macOS falls back to `window-per-task`."
+        },
+        "agentHarbor.liveRetarget.dirtyBufferPolicy": {
+          "type": "string",
+          "default": "stash",
+          "enum": ["stash", "prompt", "discard", "keep"],
+          "scope": "machine-overridable",
+          "markdownDescription": "Dirty-buffer handling for `single-window-live-retarget`. `stash` stores exact unsaved bytes in the daemon before reverting stale editors. `prompt` currently uses the same nonblocking stash path. `discard` reverts without storing. `keep` leaves dirty buffers open and should be reserved for debugging."
+        },
+        "agentHarbor.lsp.restartCommands": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "scope": "machine-overridable",
+          "markdownDescription": "Allow-list of VS Code command IDs to run after a live-retarget manifest is applied. Use language-server restart commands that are safe for your workspace."
         },
         "agentHarbor.sidebar.surface": {
           "type": "string",

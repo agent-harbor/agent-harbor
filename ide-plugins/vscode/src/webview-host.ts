@@ -15,6 +15,7 @@ import * as vscode from 'vscode';
 
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
 import type { AgentHarborExtensionDiagnostics, AgentHarborExtensionApi } from './extension.js';
+import type { GracefulRefreshVM } from './graceful-refresh.js';
 import type { EditorWindowBroker, FocusOrOpenTaskBranchRequest } from './window-broker.js';
 import type { WorkspaceFoldersVM } from './workspace-folders.js';
 
@@ -129,6 +130,10 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
     >,
     private readonly windowBroker: Pick<EditorWindowBroker, 'focusOrOpenTaskBranch'>,
     private readonly workspaceFolders: Pick<WorkspaceFoldersVM, 'focusTaskBranch' | 'mode'>,
+    private readonly gracefulRefresh: Pick<
+      GracefulRefreshVM,
+      'focusTaskBranch' | 'recordMacModelAFallback'
+    >,
     private readonly agentfs: AgentFsPreviewOpener,
   ) {}
 
@@ -378,12 +383,21 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
     const payload: FocusOrOpenTaskBranchRequest = {
       branchPath,
       ...(typeof request['taskId'] === 'string' ? { taskId: request['taskId'] } : {}),
+      ...(typeof request['branchId'] === 'string' ? { branchId: request['branchId'] } : {}),
       ...(typeof request['forceNewWindow'] === 'boolean'
         ? { forceNewWindow: request['forceNewWindow'] }
         : {}),
     };
-    if (this.workspaceFolders.mode() === 'multi-root-worktrees') {
+    const mode = this.workspaceFolders.mode();
+    if (mode === 'multi-root-worktrees') {
       return this.workspaceFolders.focusTaskBranch(payload);
+    }
+    if (mode === 'single-window-live-retarget' && payload.forceNewWindow !== true) {
+      if (process.platform === 'darwin') {
+        this.gracefulRefresh.recordMacModelAFallback(payload);
+        return this.windowBroker.focusOrOpenTaskBranch(payload);
+      }
+      return this.gracefulRefresh.focusTaskBranch(payload);
     }
     return this.windowBroker.focusOrOpenTaskBranch(payload);
   }

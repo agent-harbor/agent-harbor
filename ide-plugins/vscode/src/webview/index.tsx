@@ -643,6 +643,13 @@ function branchPathForGroup(group: TaskGroup): string | undefined {
   );
 }
 
+function branchIdForGroup(group: TaskGroup): string | undefined {
+  return (
+    group.sessions.find(session => session.id === group.rootSessionId)?.branchId ??
+    group.sessions.find(session => session.branchId !== undefined)?.branchId
+  );
+}
+
 function initialTaskEntryState(): DraftTaskEntryFormState {
   return {
     prompt: '',
@@ -981,8 +988,9 @@ function App() {
     }
     try {
       await bridge.request('focusOrOpenTaskBranch', {
-        taskId: group.taskId,
+        taskId: selectedSessionFor(group) ?? group.taskId,
         branchPath,
+        branchId: branchIdForGroup(group),
         forceNewWindow,
       });
       setError(undefined);
@@ -1364,6 +1372,7 @@ function App() {
                             data-testid="active-task-row"
                             data-task-id={group.taskId}
                             data-branch-path={branchPathForGroup(group) ?? ''}
+                            data-branch-id={branchIdForGroup(group) ?? ''}
                             data-task-status={item()?.status ?? 'queued'}
                             data-feedback-state={pendingFeedback().length > 0 ? 'pending' : 'none'}
                             data-feedback-count={pendingFeedback().length}

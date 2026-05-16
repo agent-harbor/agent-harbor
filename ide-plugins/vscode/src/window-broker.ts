@@ -16,6 +16,7 @@ import type { AgentHarborExtensionApi } from './extension.js';
 export interface FocusOrOpenTaskBranchRequest {
   taskId?: string;
   branchPath: string;
+  branchId?: string;
   forceNewWindow?: boolean;
   dryRun?: boolean;
 }

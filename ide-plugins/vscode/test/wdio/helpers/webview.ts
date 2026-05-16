@@ -58,7 +58,22 @@ async function switchToFrameContaining(selector: string, depth = 0): Promise<boo
     return false;
   }
 
-  const frames = await $$('iframe');
+  const frames = await browser.execute(() => {
+    const found: HTMLIFrameElement[] = [];
+    const visit = (root: Document | ShadowRoot) => {
+      for (const frame of Array.from(root.querySelectorAll('iframe'))) {
+        found.push(frame);
+      }
+      for (const element of Array.from(root.querySelectorAll('*'))) {
+        const shadowRoot = element.shadowRoot;
+        if (shadowRoot !== null) {
+          visit(shadowRoot);
+        }
+      }
+    };
+    visit(document);
+    return found;
+  });
   for (const frame of frames) {
     await browser.switchToFrame(frame);
     if (await switchToFrameContaining(selector, depth + 1)) {
@@ -212,14 +227,20 @@ export class AgentHarborSidebar {
 
   async clickTask(taskId: string): Promise<void> {
     await this.inWebview(async () => {
-      const rows = await $$('[data-testid="active-task-row"]');
-      for (const row of rows) {
-        if ((await row.getAttribute('data-task-id')) === taskId) {
-          await row.click();
-          return;
+      const clicked = await browser.execute(selectedTaskId => {
+        const row = Array.from(document.querySelectorAll('[data-testid="active-task-row"]')).find(
+          element => element.getAttribute('data-task-id') === selectedTaskId,
+        );
+        if (!(row instanceof HTMLElement)) {
+          return false;
         }
+        row.scrollIntoView({ block: 'center', inline: 'nearest' });
+        row.click();
+        return true;
+      }, taskId);
+      if (!clicked) {
+        throw new Error(`task row not found: ${taskId}`);
       }
-      throw new Error(`task row not found: ${taskId}`);
     });
   }
 

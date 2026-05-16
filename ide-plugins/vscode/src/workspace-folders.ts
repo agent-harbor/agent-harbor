@@ -15,7 +15,10 @@ const SCOPE_SEARCH_COMMAND = 'agentHarbor.scopeSearchToFocused';
 const TEST_STATE_COMMAND = 'agentHarbor.test.workspaceFolders.state';
 const TEST_FOCUS_COMMAND = 'agentHarbor.test.workspaceFolders.focusTaskBranch';
 
-export type WorkspaceMode = 'window-per-task' | 'multi-root-worktrees';
+export type WorkspaceMode =
+  | 'window-per-task'
+  | 'multi-root-worktrees'
+  | 'single-window-live-retarget';
 
 export interface WorkspaceFolderFocusResult {
   action: 'focused-existing-folder' | 'added-workspace-folder';
