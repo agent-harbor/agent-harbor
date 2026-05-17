@@ -1,29 +1,31 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Integration test: access-point merges models from multiple upstream agents and preserves
-//! agent prefixes (including agentInfo.name when provided).
+//! Integration test: access-point merges models from multiple real upstream agents and preserves
+//! unique agent prefixes.
 //!
 //! Layout:
-//! - Launch `ah agent access-point` with two upstreams:
-//!     1) mock-agent with a scenario that advertises two models.
-//!     2) opencode-local acp (requires `opencode-local` on PATH); test is skipped if missing.
+//! - Launch `ah agent access-point` with two real `opencode-local acp` upstreams.
+//! - Give each OpenCode process its own HOME, config, and workspace so startup state is isolated
+//!   without replacing the third-party binary.
 //! - Launch `ah acp --uds <socket> --daemonize disabled` and speak ACP over its stdio.
 //! - Call initialize + session/new, then assert the merged model list contains
-//!   prefixed entries from both upstreams (at least 2 from opencode).
+//!   prefixed entries from both upstreams.
 
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use agent_client_protocol::{
     Agent, ClientCapabilities, ClientSideConnection, Error as AcpError, InitializeRequest,
     InitializeResponse, NewSessionRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SessionNotification,
 };
+use anyhow::Context;
+use serde_json::json;
 use tokio::{fs, process::Command, task::LocalSet};
-
-fn which(bin: &str) -> bool {
-    which::which(bin).is_ok()
-}
 
 fn ah_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin("ah")
@@ -31,8 +33,7 @@ fn ah_bin() -> PathBuf {
 
 /// Send SIGKILL to an entire process group on Unix. We make `ap_child` the
 /// group leader (`process_group(0)`) so that the access-point and every
-/// upstream agent it `fork+exec`'d (mock-agent, opencode-local, plus any
-/// shell-wrapper grandchildren) are reaped together. Plain `Child::kill()`
+/// upstream agent it `fork+exec`'d are reaped together. Plain `Child::kill()`
 /// only SIGKILLs the access-point itself; its children are reparented to
 /// `init` and survive past the test boundary, where nextest correctly flags
 /// them as a leak and where they go on to starve subsequent parallel runs
@@ -47,47 +48,187 @@ fn kill_process_group(pid: u32) {
     }
 }
 
-/// Tests access-point merges models from multiple agents with prefixes.
+struct IsolatedOpenCode {
+    home: PathBuf,
+    config_path: PathBuf,
+    workspace: PathBuf,
+    provider_id: String,
+    model_name: String,
+}
+
+impl IsolatedOpenCode {
+    async fn create(
+        root: &Path,
+        name: &str,
+        provider_id: &str,
+        model_name: &str,
+    ) -> anyhow::Result<Self> {
+        let home = root.join(format!("{name}-home"));
+        let workspace = root.join(format!("{name}-workspace"));
+        let config_path = root.join(format!("{name}-opencode.jsonc"));
+
+        fs::create_dir_all(&home).await?;
+        fs::create_dir_all(&workspace).await?;
+        write_opencode_config(&config_path, provider_id, model_name).await?;
+
+        Ok(Self {
+            home,
+            config_path,
+            workspace,
+            provider_id: provider_id.to_string(),
+            model_name: model_name.to_string(),
+        })
+    }
+
+    async fn prewarm(&self) -> anyhow::Result<()> {
+        let mut cmd = Command::new("opencode-local");
+        cmd.arg("acp")
+            .arg("--pure")
+            .arg("--cwd")
+            .arg(&self.workspace)
+            .envs(self.env())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child =
+            cmd.spawn().with_context(|| "failed to prewarm isolated opencode-local acp")?;
+
+        let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
+            Ok(status) => status?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                anyhow::bail!("timed out prewarming isolated opencode-local acp");
+            }
+        };
+
+        anyhow::ensure!(
+            status.success(),
+            "prewarming isolated opencode-local acp failed with status {status}"
+        );
+        Ok(())
+    }
+
+    fn acp_command(&self) -> String {
+        let env_args = self
+            .env()
+            .into_iter()
+            .map(|(key, value)| format!("{key}={}", quote_shell_arg(&value)))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        format!(
+            "env {env_args} opencode-local acp --pure --cwd {}",
+            quote_shell_arg(&self.workspace.to_string_lossy())
+        )
+    }
+
+    fn expected_prefixed_model_id(&self, prefix: &str) -> String {
+        format!("{prefix}/{}/{}", self.provider_id, self.model_name)
+    }
+
+    fn env(&self) -> Vec<(String, String)> {
+        vec![
+            ("HOME".to_string(), self.home.to_string_lossy().to_string()),
+            (
+                "OPENCODE_CONFIG".to_string(),
+                self.config_path.to_string_lossy().to_string(),
+            ),
+            (
+                "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "OPENCODE_DISABLE_MODELS_FETCH".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS".to_string(),
+                "true".to_string(),
+            ),
+        ]
+    }
+}
+
+async fn write_opencode_config(
+    config_path: &Path,
+    provider_id: &str,
+    model_name: &str,
+) -> anyhow::Result<()> {
+    let mut provider_models = serde_json::Map::new();
+    provider_models.insert(
+        model_name.to_string(),
+        json!({
+            "id": "gpt-4",
+            "tool_call": true,
+            "limit": {
+                "context": 128000,
+                "output": 4096
+            }
+        }),
+    );
+
+    let mut providers = serde_json::Map::new();
+    providers.insert(
+        provider_id.to_string(),
+        json!({
+            "name": format!("Test provider {provider_id}"),
+            "npm": "@ai-sdk/openai-compatible",
+            "options": {
+                "baseURL": "http://127.0.0.1:9/v1",
+                "apiKey": "test-key"
+            },
+            "models": provider_models
+        }),
+    );
+
+    let model_id = format!("{provider_id}/{model_name}");
+    let config = json!({
+        "$schema": "https://opencode.ai/config.json",
+        "provider": providers,
+        "model": model_id.clone(),
+        "small_model": model_id,
+        "lsp": false,
+        "disabled_providers": ["anthropic", "openai", "google"]
+    });
+
+    let config = serde_json::to_string_pretty(&config)?;
+    fs::write(config_path, config).await?;
+    Ok(())
+}
+
+fn quote_shell_arg(value: &str) -> String {
+    shell_words::quote(value).into_owned()
+}
+
+/// Tests access-point merges models from multiple real agents with prefixes.
 ///
-/// This test requires `opencode-local` and `mock-agent` on `PATH`. The
-/// project's Nix dev-shell provides both unconditionally, and `mock-agent`
-/// is built by the workspace's `build-rust-test-binaries` step before the
-/// suite runs (see Justfile). Per M14 strict-test rules, this test asserts
-/// (rather than gracefully skips) when either binary is missing.
+/// This test requires `opencode-local` on `PATH`. The project's Nix dev-shell
+/// provides it unconditionally. Per M14 strict-test rules, this test asserts
+/// (rather than gracefully skips) when the binary is missing.
 #[tokio::test]
 async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
-    assert!(
-        which("opencode-local"),
-        "opencode-local must be on PATH (provided by the Nix dev-shell). \
-         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
-    );
-    assert!(
-        which("mock-agent"),
-        "mock-agent must be on PATH; the workspace builds it via \
-         `just build-rust-test-binaries` (or any `just test-rust*` target) \
-         before the suite runs. Run that first if invoking the test directly."
+    which::which("opencode-local").expect(
+        "opencode-local must be on PATH; the workspace Nix dev-shell provides it. \
+         Use a `just test-rust*` target so the test runs in that environment.",
     );
 
     let tmp = tempfile::tempdir()?;
     let uds_path = tmp.path().join("acp.sock");
-    let scenario_path = tmp.path().join("scenario_models.yaml");
+    let first =
+        IsolatedOpenCode::create(tmp.path(), "first", "test-proxy-a", "test-model-a").await?;
+    let second =
+        IsolatedOpenCode::create(tmp.path(), "second", "test-proxy-b", "test-model-b").await?;
 
-    // Scenario with two mock models
-    let scenario = r#"
-name: mock_models
-tags: [acp]
-acp:
-  unstable: true
-  models:
-    - modelId: mock-fast-1
-      name: Mock Fast
-    - modelId: mock-smart-1
-      name: Mock Smart
-timeline: []
-"#;
-    fs::write(&scenario_path, scenario).await?;
+    // OpenCode may run first-start database migrations. Warm each isolated HOME
+    // before the access point's bounded ACP model probe so full-suite CPU/IO
+    // contention does not turn migration time into a probe timeout.
+    first.prewarm().await?;
+    second.prewarm().await?;
 
-    // Spawn access-point with mock-agent + opencode
+    // Spawn access-point with two isolated real OpenCode ACP processes.
     let mut ap = Command::new(ah_bin());
     ap.arg("agent")
         .arg("access-point")
@@ -96,25 +237,24 @@ timeline: []
         .arg("--acp-uds")
         .arg(&uds_path)
         .arg("--acp-agent-cmd")
-        .arg(format!("mock-agent --scenario {}", scenario_path.display()))
+        .arg(first.acp_command())
         .arg("--fs-snapshots")
         .arg("disable")
         .arg("--acp-agent-cmd")
-        .arg("opencode-local acp")
+        .arg(second.acp_command())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     // `kill_on_drop` so the OS reaps the access-point process if the test
     // panics before we explicitly wait. Without this, the access-point's
-    // spawned upstream children (mock-agent, opencode-local) leak between
+    // spawned upstream children leak between
     // tests and starve later parallel runs of file descriptors.
     //
     // `process_group(0)` makes the access-point the leader of a brand-new
     // process group. Combined with the `killpg` cleanup below, this lets
-    // us SIGKILL every descendant — including grandchildren spawned by
-    // bash wrappers like `opencode-local` — in one atomic step. Without
+    // us SIGKILL every descendant in one atomic step. Without
     // this, `Child::kill()` only signals the access-point process itself,
-    // its mock-agent / opencode-local children get reparented to init,
+    // its upstream children get reparented to init,
     // and nextest detects them as leaked subprocesses (and the next test
     // in parallel mode can collide with the still-bound UDS listener).
     ap.kill_on_drop(true);
@@ -155,6 +295,9 @@ timeline: []
     let ah_pgid = ah_child.id().expect("ah child has a pid");
     let ah_stdin = ah_child.stdin.take().expect("ah stdin");
     let ah_stdout = ah_child.stdout.take().expect("ah stdout");
+
+    let first_expected_model = first.expected_prefixed_model_id("OpenCode");
+    let second_expected_model = second.expected_prefixed_model_id("OpenCode-2");
 
     // Build ACP client over ah acp stdio using a LocalSet (RPC uses !Send)
     let local = LocalSet::new();
@@ -197,22 +340,18 @@ timeline: []
                 .cloned()
                 .unwrap_or_default();
 
-            let has_mock = models.iter().any(|m| m.model_id.0.starts_with("mock-"));
-            let opencode_count = models
+            let model_ids = models
                 .iter()
-                .filter(|m| m.model_id.0.to_lowercase().starts_with("opencode/"))
-                .count();
+                .map(|m| m.model_id.0.to_string())
+                .collect::<Vec<_>>();
 
             assert!(
-                has_mock,
-                "mock models missing from merged list: {:?}",
-                models
+                model_ids.contains(&first_expected_model),
+                "first OpenCode model missing from merged list. expected: {first_expected_model}; models: {model_ids:?}",
             );
             assert!(
-                opencode_count >= 2,
-                "opencode models missing from merged list (count: {}). models: {:?}",
-                opencode_count,
-                models
+                model_ids.contains(&second_expected_model),
+                "second OpenCode model missing from merged list. expected: {second_expected_model}; models: {model_ids:?}",
             );
 
             Ok::<(), anyhow::Error>(())
@@ -224,8 +363,7 @@ timeline: []
     // access-point process and never awaited any child's exit. The follow-up
     // fix added `kill_on_drop` + an awaited `wait()` on `ap_child`, which
     // closed the test-process leak but still left the access-point's
-    // *grandchildren* (mock-agent, opencode-local, plus opencode-local's
-    // bash-wrapper exec'd `opencode` binary) reparented to `init` once the
+    // *grandchildren* reparented to `init` once the
     // access-point itself died from SIGKILL. Those orphans kept holding the
     // UDS listener and FDs they had inherited; nextest reported them as
     // leaks and parallel-load runs flaked on a follow-up test that observed

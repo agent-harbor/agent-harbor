@@ -39,7 +39,6 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -1567,13 +1566,6 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     // --- Phase 1: Start LlmMockServer proxy ---
 
-    let proxy_port = allocate_port().await?;
-    tracing::info!(
-        "[{}] Allocated port {} for LlmMockServer proxy",
-        config.name,
-        proxy_port
-    );
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(&working_dir)
         .with_spawn_timeout(Duration::from_secs(60))
@@ -1582,7 +1574,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &scenario_path,
-            proxy_port,
+            0,
             config.proxy_agent_type,
             None,
             Some(Path::new(request_log_str.as_str())),
@@ -2319,6 +2311,67 @@ fn codex_all_events_sub_agent_tools_use_inherited_session_cursor() {
             (Some("main_agent"), "codex-sub-run-tests".to_string()),
         ],
         "Codex sub-agent tool calls must remain visible to the inherited main_agent session"
+    );
+}
+
+#[test]
+fn claude_all_events_sub_agent_tools_are_sequential_turns() {
+    let scenario_path = scenarios_dir().join("claude_code_all_events.yaml");
+    let scenario = Scenario::from_file(&scenario_path).expect("parse Claude all-events scenario");
+
+    let sub_agent_tool_steps = scenario
+        .timeline
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tagged)| {
+            let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+                return None;
+            };
+            let tool_call_id = agent_tool_use.tool_call_id.as_deref()?;
+            if !tool_call_id.starts_with("claude-sub-") {
+                return None;
+            }
+            let previous_is_sub_agent_response = index
+                .checked_sub(1)
+                .and_then(|previous_index| scenario.timeline.get(previous_index))
+                .is_some_and(|previous| {
+                    previous.role.as_deref() == Some("sub_agent")
+                        && matches!(previous.event, TimelineEvent::LlmResponse { .. })
+                });
+            Some((
+                index,
+                tagged.role.as_deref(),
+                tool_call_id.to_string(),
+                previous_is_sub_agent_response,
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    write_test_log(
+        "claude_all_events_sub_agent_tools_are_sequential_turns",
+        &format!("sub_agent_tool_steps={sub_agent_tool_steps:?}"),
+    );
+
+    let tool_ids = sub_agent_tool_steps
+        .iter()
+        .map(|(_, _, tool_call_id, _)| tool_call_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tool_ids,
+        vec![
+            "claude-sub-read-utils",
+            "claude-sub-write-tests",
+            "claude-sub-bash-test",
+            "claude-sub-bash-verify",
+        ],
+        "Claude sub-agent coverage should keep read, write, and both bash tools"
+    );
+    assert!(
+        sub_agent_tool_steps.iter().all(|(_, role, _, previous_is_sub_agent_response)| {
+            *role == Some("sub_agent") && *previous_is_sub_agent_response
+        }),
+        "Each Claude sub-agent tool should be emitted from its own response turn; \
+         batching multiple sub-agent tools can leave Claude Code waiting under full-suite load"
     );
 }
 

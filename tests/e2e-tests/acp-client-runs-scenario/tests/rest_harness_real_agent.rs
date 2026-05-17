@@ -14,12 +14,19 @@
 //!
 //! Tests automatically skip if the required binary is not available in PATH.
 
+use acp_client_runs_scenario::agent_types::AgentType;
+use acp_client_runs_scenario::config_gen;
+use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::test_harness::TestHarness;
 use acp_client_runs_scenario::{RestTaskHarnessBuilder, SpawnMode};
+use ah_domain_types::AcpLaunchCommand;
+use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::process::Command;
 use tracing::info;
 
 /// Get the path to the test scenarios directory
@@ -53,6 +60,63 @@ fn init_tracing() {
 /// Get the echo_response scenario path for mock-agent tests.
 fn echo_response_scenario() -> PathBuf {
     scenarios_dir().join("e2e").join("echo_response.yaml")
+}
+
+fn opencode_acp_command(config_path: &Path, home: &Path) -> String {
+    let mut args = vec![format!("HOME={}", home.to_string_lossy())];
+    args.extend(
+        config_gen::opencode_test_env(config_path)
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
+    args.extend([
+        "opencode-local".to_string(),
+        "acp".to_string(),
+        "--pure".to_string(),
+        "--print-logs".to_string(),
+    ]);
+
+    AcpLaunchCommand {
+        binary: PathBuf::from("env"),
+        args,
+    }
+    .to_command_string()
+}
+
+async fn prewarm_opencode(config_path: &Path, home: &Path, cwd: &Path) -> Result<()> {
+    tokio::fs::create_dir_all(home).await?;
+
+    let mut cmd = Command::new("opencode-local");
+    cmd.arg("acp")
+        .arg("--pure")
+        .arg("--print-logs")
+        .arg("--cwd")
+        .arg(cwd)
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    for (key, value) in config_gen::opencode_test_env(config_path) {
+        cmd.env(key, value);
+    }
+
+    let mut child = cmd.spawn()?;
+    let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
+        Ok(status) => status?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!("timed out prewarming opencode-local acp");
+        }
+    };
+
+    anyhow::ensure!(
+        status.success(),
+        "opencode-local acp prewarm failed with status {status}"
+    );
+    Ok(())
 }
 
 /// Test RestTaskHarness creation in real agent mode.
@@ -311,8 +375,7 @@ async fn test_real_agent_timeout_handling() -> Result<()> {
 /// This is the full integration test using opencode-local acp.
 /// It requires:
 /// - opencode-local binary in PATH
-/// - Valid API key configuration
-/// - Network access to LLM provider
+/// - llm-api-proxy binary in PATH
 #[tokio::test]
 async fn test_opencode_real_agent() -> Result<()> {
     init_tracing();
@@ -320,34 +383,72 @@ async fn test_opencode_real_agent() -> Result<()> {
         which::which("opencode-local").is_ok(),
         "opencode-local required; install via nix develop or comparable"
     );
-
     let temp_dir = TempDir::new()?;
     info!("Working directory: {:?}", temp_dir.path());
 
-    // Create harness with opencode-local
-    let mut harness = RestTaskHarnessBuilder::new_real_agent("opencode-local acp")
-        .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(120)) // Longer timeout for real LLM
-        .prompt("Create a file named hello.txt containing 'Hello World'")
-        .build()
+    let scenario_file = scenarios_dir().join("e2e").join("tool_write_file.yaml");
+    let scenario = ah_scenario_format::Scenario::from_file(&scenario_file)?;
+    let prompt = scenario.effective_initial_prompt().unwrap_or_else(|| {
+        "Create a file called output.txt with the text \"Hello, World!\"".into()
+    });
+
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(temp_dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+    let proxy = orchestrator
+        .spawn_proxy_for_agent(&scenario_file, 0, AgentType::OpenCode, None)
         .await?;
 
+    let config_dir = temp_dir.path().join("opencode-config");
+    let session_id = format!("rest-real-agent-{}", uuid::Uuid::new_v4());
+    let config_path = config_gen::generate_opencode_config(&config_dir, proxy.port(), &session_id)?;
+    let opencode_home = temp_dir.path().join("opencode-home");
+    prewarm_opencode(&config_path, &opencode_home, temp_dir.path()).await?;
+
+    let llm_provider_config = LlmProviderConfig {
+        api_style: LlmApiStyle::OpenAi,
+        base_url: format!("http://127.0.0.1:{}", proxy.port()).parse()?,
+        api_key: "test-api-key".to_string(),
+        model: Some(config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
+    };
+
+    // Create harness with the real OpenCode ACP binary, isolated HOME/config,
+    // and the per-test LLM proxy that serves the scripted response.
+    let mut harness =
+        RestTaskHarnessBuilder::new_real_agent(opencode_acp_command(&config_path, &opencode_home))
+            .working_dir(temp_dir.path().to_path_buf())
+            .timeout(Duration::from_secs(45))
+            .prompt(&prompt)
+            .llm_provider(llm_provider_config)
+            .build()
+            .await?;
+
     // Execute the task
-    let events = harness.send_prompt("Create hello.txt with Hello World").await?;
+    let events_result = harness.send_prompt(&prompt).await;
 
-    info!("Received {} events from opencode-local", events.len());
-
-    // Verify the file was created
-    let hello_file = temp_dir.path().join("hello.txt");
-    if hello_file.exists() {
-        let content = std::fs::read_to_string(&hello_file)?;
-        info!("Created file contents: {}", content);
-        assert!(content.contains("Hello"), "File should contain 'Hello'");
-    } else {
-        info!("Note: File was not created - agent may have responded differently");
+    if let Ok(events) = &events_result {
+        info!("Received {} events from opencode-local", events.len());
     }
 
-    harness.cleanup().await?;
+    let file_result = std::fs::read_to_string(temp_dir.path().join("output.txt"));
+
+    let harness_cleanup = harness.cleanup().await;
+    let orchestrator_cleanup = orchestrator.cleanup().await;
+
+    let events = events_result?;
+    harness_cleanup?;
+    orchestrator_cleanup?;
+
+    assert!(
+        !events.is_empty(),
+        "Expected events from real opencode-local run"
+    );
+    let content = file_result?;
+    assert!(
+        content.contains("Hello, World!"),
+        "output.txt should contain the scripted file content, got: {content:?}"
+    );
 
     Ok(())
 }

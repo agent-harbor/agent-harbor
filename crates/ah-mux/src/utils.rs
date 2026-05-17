@@ -573,7 +573,8 @@ mod tests {
         command.args(["-c", "printf started; sleep 5"]);
 
         let started = Instant::now();
-        let result = command_output_with_timeout(command, None, Duration::from_millis(250));
+        let timeout = Duration::from_secs(1);
+        let result = command_output_with_timeout(command, None, timeout);
         let elapsed = started.elapsed();
 
         let TimedCommandError::Timeout {
@@ -593,9 +594,9 @@ mod tests {
         )
         .expect("write timeout diagnostics");
 
-        assert_eq!(timeout, Duration::from_millis(250));
+        assert_eq!(timeout, Duration::from_secs(1));
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(3),
             "timeout helper waited too long ({elapsed:?}); {}",
             log_status(&log_path)
         );
@@ -622,7 +623,7 @@ mod tests {
         command.args(["-c", "printf started; sleep 5 &"]);
 
         let started = Instant::now();
-        let result = command_output_with_timeout(command, None, Duration::from_millis(250));
+        let result = command_output_with_timeout(command, None, Duration::from_secs(1));
         let elapsed = started.elapsed();
 
         std::fs::write(
@@ -632,7 +633,7 @@ mod tests {
         .expect("write descendant diagnostics");
 
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(3),
             "pipe-holding descendant kept the helper blocked ({elapsed:?}); {}",
             log_status(&log_path)
         );

@@ -2463,22 +2463,17 @@ impl ModelInfoExt for ModelInfo {
 }
 
 async fn build_agent_descriptors(commands: Vec<AcpLaunchCommand>) -> Result<Vec<AgentDescriptor>> {
-    let mut seen = HashMap::<String, usize>::new();
+    let mut probe_seen = HashMap::<String, usize>::new();
+    let mut final_seen = HashMap::<String, usize>::new();
     let mut descriptors = Vec::new();
 
     for cmd in commands {
         let stem = cmd.binary.file_stem().and_then(|s| s.to_str()).unwrap_or("agent").to_string();
-        let count = seen.entry(stem.clone()).or_insert(0);
-        let prefix = if *count == 0 {
-            stem.clone()
-        } else {
-            format!("{stem}-{}", *count + 1)
-        };
-        *seen.get_mut(&stem).unwrap() += 1;
+        let probe_prefix = unique_agent_prefix(&mut probe_seen, &stem);
 
         let mut descriptor = AgentDescriptor {
             cmd: cmd.clone(),
-            prefix,
+            prefix: probe_prefix,
             // Default identity: basename of executable/command
             agent_name: Some(stem.clone()),
             models: Vec::new(),
@@ -2488,14 +2483,24 @@ async fn build_agent_descriptors(commands: Vec<AcpLaunchCommand>) -> Result<Vec<
             .await
             .unwrap_or_default();
         descriptor.models = models;
-        if let Some(name) = agent_name {
-            descriptor.prefix = name.clone();
-            descriptor.agent_name = Some(name);
-        }
+        let final_prefix_base = agent_name.as_deref().unwrap_or(&stem);
+        descriptor.prefix = unique_agent_prefix(&mut final_seen, final_prefix_base);
+        descriptor.agent_name = Some(agent_name.unwrap_or(stem));
         descriptors.push(descriptor);
     }
 
     Ok(descriptors)
+}
+
+fn unique_agent_prefix(seen: &mut HashMap<String, usize>, base: &str) -> String {
+    let count = seen.entry(base.to_string()).or_insert(0);
+    let prefix = if *count == 0 {
+        base.to_string()
+    } else {
+        format!("{base}-{}", *count + 1)
+    };
+    *count += 1;
+    prefix
 }
 
 async fn handle_connection(
@@ -3281,6 +3286,16 @@ mod tests {
         assert_eq!(cli.args.acp_agent_cmd[0], "opencode-local");
         assert_eq!(cli.args.acp_agent_cmd[1], "goose");
         assert!(cli.args.fleet_listen.is_some());
+    }
+
+    #[test]
+    fn duplicate_agent_info_names_get_stable_unique_prefixes() {
+        let mut seen = HashMap::new();
+
+        assert_eq!(unique_agent_prefix(&mut seen, "OpenCode"), "OpenCode");
+        assert_eq!(unique_agent_prefix(&mut seen, "OpenCode"), "OpenCode-2");
+        assert_eq!(unique_agent_prefix(&mut seen, "OpenCode"), "OpenCode-3");
+        assert_eq!(unique_agent_prefix(&mut seen, "Goose"), "Goose");
     }
 
     #[test]

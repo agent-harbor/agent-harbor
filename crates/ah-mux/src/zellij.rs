@@ -2860,58 +2860,99 @@ esac"#
     /// Verifies that `start_session` does NOT create a duplicate when the
     /// session already exists.
     #[test]
+    #[cfg(not(windows))]
     fn test_start_session_no_duplicate_for_existing_session() {
         init_tracing();
-        skip_in_ci!("zellij not available in CI environment");
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ah-mux-fake-zellij-no-duplicate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fake_zellij = temp_dir.join("zellij");
+        let invocation_log = temp_dir.join("invocations.log");
+        std::fs::create_dir_all(&temp_dir).expect("create fake zellij dir");
 
-        match ZellijMultiplexer::new() {
-            Ok(m) if m.is_available() => {}
-            _ => return,
-        };
-
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let session_name = format!("test-ss-zjdup-{}", ts);
-
-        // Pre-create the session via the test helper.
-        let session = match start_zellij_session(&session_name) {
-            Some(s) => s,
-            None => return, // zellij not usable, skip
-        };
-
-        // Count how many sessions match our name.
-        let count_sessions = || -> usize {
-            let name = session_name.clone();
-            let mut list_command = zellij_command();
-            list_command.arg("list-sessions");
-            zellij_output_with_timeout(list_command, "list-sessions", ZELLIJ_SESSION_PROBE_TIMEOUT)
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(&name)).count()
-                })
-                .unwrap_or(0)
-        };
-        let before = count_sessions();
-
-        let name_for_thread = session_name.clone();
-        let handle = thread::spawn(move || {
-            let mux = ZellijMultiplexer::new().unwrap();
-            let opts = WindowOptions::default();
-            mux.start_session(&name_for_thread, Some("echo should-not-run"), &opts)
-        });
-
-        thread::sleep(Duration::from_millis(500));
-        let after = count_sessions();
-
-        assert_eq!(
-            before, after,
-            "start_session must not create a duplicate Zellij session"
+        let session_name = format!(
+            "test-ss-zjdup-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
         );
 
-        // Clean up.
-        kill_zellij_session(&session);
-        let _ = handle.join();
+        {
+            use std::io::Write;
+            let mut script = std::fs::File::create(&fake_zellij).expect("create fake zellij");
+            writeln!(
+                script,
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_ZELLIJ_LOG"
+case "$1" in
+  --version)
+    printf 'zellij 0.43.1\n'
+    exit 0
+    ;;
+  list-sessions)
+    printf '%s\n' "$FAKE_ZELLIJ_SESSION"
+    exit 0
+    ;;
+  attach)
+    exit 0
+    ;;
+  *)
+    printf 'unexpected fake zellij invocation: %s\n' "$*" >&2
+    exit 1
+    ;;
+esac
+"#
+            )
+            .expect("write fake zellij");
+            script.flush().expect("flush fake zellij");
+            script.sync_all().expect("sync fake zellij");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions =
+                std::fs::metadata(&fake_zellij).expect("fake zellij metadata").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&fake_zellij, permissions).expect("chmod fake zellij");
+        }
+
+        let old_path = env::var_os("PATH").unwrap_or_default();
+        let fake_path = format!("{}:{}", temp_dir.display(), old_path.to_string_lossy());
+        let _path_guard = EnvVarGuard::set("PATH", fake_path);
+        let _session_guard = EnvVarGuard::remove("ZELLIJ_SESSION_NAME");
+        let _socket_guard = EnvVarGuard::remove("ZELLIJ_TEST_SOCKET_DIR");
+        let _log_guard = EnvVarGuard::set("FAKE_ZELLIJ_LOG", &invocation_log);
+        let _fake_session_guard = EnvVarGuard::set("FAKE_ZELLIJ_SESSION", &session_name);
+
+        let mux = ZellijMultiplexer::new().expect("fake zellij should be available");
+        let opts = WindowOptions::default();
+        mux.start_session(&session_name, Some("echo should-not-run"), &opts)
+            .expect("existing fake zellij session should attach without creating a duplicate");
+
+        let log =
+            std::fs::read_to_string(&invocation_log).expect("read fake zellij invocation log");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert!(
+            log.contains("list-sessions --short"),
+            "start_session must probe existing sessions; invocations: {log}"
+        );
+        assert!(
+            log.contains(&format!("attach {session_name}")),
+            "start_session must attach to the existing session; invocations: {log}"
+        );
+        assert!(
+            !log.contains("attach --create-background")
+                && !log.contains(&format!("attach {session_name} --create")),
+            "start_session must not create a duplicate session; invocations: {log}"
+        );
     }
 
     /// Verifies that `start_session` detects when already inside any Zellij

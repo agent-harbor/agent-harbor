@@ -28,6 +28,13 @@ pub struct GitProvider {
     include_untracked: bool,
     /// Tracks readonly mounts so we can release them on cleanup.
     readonly_mounts: Arc<Mutex<Vec<ReadonlyMount>>>,
+    /// Per-repository locks for Git commands that mutate `.git/worktrees`.
+    ///
+    /// Git stores worktree metadata in the common repository directory and
+    /// `git worktree add/remove/prune` are not safe to run concurrently against
+    /// the same repository. Keep the lock scoped to those metadata mutations so
+    /// different repositories can still be prepared in parallel.
+    repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +57,7 @@ impl GitProvider {
                 .join("git-worktrees"),
             include_untracked: false,
             readonly_mounts: Arc::new(Mutex::new(Vec::new())),
+            repo_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -64,6 +72,7 @@ impl GitProvider {
             worktree_dir,
             include_untracked,
             readonly_mounts: Arc::new(Mutex::new(Vec::new())),
+            repo_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -107,6 +116,36 @@ impl GitProvider {
     /// Get the path for a worktree for a given session and branch.
     fn worktree_path(&self, session_id: &str, branch_id: &str) -> PathBuf {
         self.worktree_dir.join(format!("{}_{}", session_id, branch_id))
+    }
+
+    fn repo_lock(&self, repo: &Path) -> Arc<Mutex<()>> {
+        let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        let mut locks = self.repo_locks.lock().unwrap();
+        Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    fn lock_poisoned_error(
+        repo: &Path,
+        err: std::sync::PoisonError<std::sync::MutexGuard<'_, ()>>,
+    ) -> ah_fs_snapshots_traits::Error {
+        ah_fs_snapshots_traits::Error::provider(format!(
+            "Git repository lock poisoned for {}: {}",
+            repo.display(),
+            err
+        ))
+    }
+
+    fn parent_repo_from_worktree(worktree_path: &Path) -> Option<PathBuf> {
+        let git_file = worktree_path.join(".git");
+        let content = std::fs::read_to_string(git_file).ok()?;
+        let gitdir = content.strip_prefix("gitdir: ")?.trim();
+        let common_dir = Path::new(gitdir).parent()?.parent()?.to_path_buf();
+
+        if common_dir.file_name().is_some_and(|name| name == ".git") {
+            common_dir.parent().map(Path::to_path_buf)
+        } else {
+            Some(common_dir)
+        }
     }
 
     /// Collect diagnostic metadata for health reporting.
@@ -227,6 +266,9 @@ impl GitProvider {
     /// Ensure the shadow repository exists and is properly configured.
     fn ensure_shadow_repo(&self, repo_path: &Path) -> Result<PathBuf> {
         let shadow_path = self.shadow_repo_path(repo_path);
+        let repo_lock = self.repo_lock(&shadow_path);
+        let _guard =
+            repo_lock.lock().map_err(|err| Self::lock_poisoned_error(&shadow_path, err))?;
 
         if !shadow_path.exists() {
             // Create shadow repository
@@ -717,6 +759,10 @@ impl FsSnapshotProvider for GitProvider {
                     })?;
                 }
 
+                let repo_lock = self.repo_lock(repo);
+                let _guard =
+                    repo_lock.lock().map_err(|err| Self::lock_poisoned_error(repo, err))?;
+
                 // Create worktree - capture stderr for debugging
                 let output = Command::new("git")
                     .args([
@@ -810,6 +856,10 @@ impl FsSnapshotProvider for GitProvider {
             })?;
         }
 
+        let repo_lock = self.repo_lock(&shadow_repo);
+        let _guard =
+            repo_lock.lock().map_err(|err| Self::lock_poisoned_error(&shadow_repo, err))?;
+
         let output = Command::new("git")
             .args([
                 "worktree",
@@ -881,6 +931,10 @@ impl FsSnapshotProvider for GitProvider {
                     })?;
                 }
 
+                let repo_lock = self.repo_lock(&shadow_repo);
+                let _guard =
+                    repo_lock.lock().map_err(|err| Self::lock_poisoned_error(&shadow_repo, err))?;
+
                 // Create worktree from snapshot commit
                 let output = Command::new("git")
                     .args([
@@ -951,34 +1005,26 @@ impl FsSnapshotProvider for GitProvider {
                 let worktree_path = self.worktree_path(session_id, branch_name);
 
                 // Read the .git file to find the parent repo for pruning later
-                let parent_repo = worktree_path
-                    .join(".git")
-                    .is_file()
-                    .then(|| {
-                        std::fs::read_to_string(worktree_path.join(".git")).ok().and_then(
-                            |content| {
-                                // Format: gitdir: /path/to/parent/.git/worktrees/name
-                                content.strip_prefix("gitdir: ").and_then(|p| {
-                                    // Navigate up from .git/worktrees/name to repo root
-                                    let p = p.trim();
-                                    std::path::Path::new(p)
-                                        .parent() // .git/worktrees
-                                        .and_then(|p| p.parent()) // .git
-                                        .and_then(|p| p.parent()) // repo root
-                                        .map(|p| p.to_path_buf())
-                                })
-                            },
-                        )
-                    })
-                    .flatten();
+                let parent_repo = Self::parent_repo_from_worktree(&worktree_path);
+                let repo_lock = parent_repo.as_ref().map(|repo| self.repo_lock(repo));
+                let _guard = match (&repo_lock, &parent_repo) {
+                    (Some(lock), Some(repo)) => {
+                        Some(lock.lock().map_err(|err| Self::lock_poisoned_error(repo, err))?)
+                    }
+                    _ => None,
+                };
 
                 // Try to remove worktree using git command (this also cleans up the entry)
-                let _ = Command::new("git")
+                let mut remove_cmd = Command::new("git");
+                remove_cmd
                     .args(["worktree", "remove", "--force"])
                     .arg(&worktree_path)
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .stderr(Stdio::null());
+                if let Some(parent) = &parent_repo {
+                    remove_cmd.current_dir(parent);
+                }
+                let _ = remove_cmd.status();
 
                 // Remove worktree directory if it still exists
                 let _ = std::fs::remove_dir_all(&worktree_path);
@@ -1004,33 +1050,26 @@ impl FsSnapshotProvider for GitProvider {
                 let worktree_path = self.worktree_path(session_id, branch_name);
 
                 // Read the .git file to find the parent repo for pruning later
-                let parent_repo = worktree_path
-                    .join(".git")
-                    .is_file()
-                    .then(|| {
-                        std::fs::read_to_string(worktree_path.join(".git")).ok().and_then(
-                            |content| {
-                                // Format: gitdir: /path/to/parent/.git/worktrees/name
-                                content.strip_prefix("gitdir: ").and_then(|p| {
-                                    let p = p.trim();
-                                    std::path::Path::new(p)
-                                        .parent() // .git/worktrees
-                                        .and_then(|p| p.parent()) // .git
-                                        .and_then(|p| p.parent()) // repo root
-                                        .map(|p| p.to_path_buf())
-                                })
-                            },
-                        )
-                    })
-                    .flatten();
+                let parent_repo = Self::parent_repo_from_worktree(&worktree_path);
+                let repo_lock = parent_repo.as_ref().map(|repo| self.repo_lock(repo));
+                let _guard = match (&repo_lock, &parent_repo) {
+                    (Some(lock), Some(repo)) => {
+                        Some(lock.lock().map_err(|err| Self::lock_poisoned_error(repo, err))?)
+                    }
+                    _ => None,
+                };
 
                 // Remove worktree
-                let _ = Command::new("git")
+                let mut remove_cmd = Command::new("git");
+                remove_cmd
                     .args(["worktree", "remove", "--force"])
                     .arg(&worktree_path)
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .stderr(Stdio::null());
+                if let Some(parent) = &parent_repo {
+                    remove_cmd.current_dir(parent);
+                }
+                let _ = remove_cmd.status();
 
                 // Remove worktree directory if it still exists
                 let _ = std::fs::remove_dir_all(&worktree_path);

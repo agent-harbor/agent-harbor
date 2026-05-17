@@ -379,6 +379,14 @@ timeline:
       result: 'File written: tests/test_utils.rs'
       status: ok
 
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Created tests/test_utils.rs. I'll run the targeted unit tests
+              now.
+
   # Sub-agent runs the tests to verify
   - role: sub_agent
     agentToolUse:
@@ -404,6 +412,13 @@ timeline:
 
         test result: ok. 5 passed; 0 failed; 0 ignored
       status: ok
+
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              The targeted tests pass. I'll run the full verification now.
 
   - role: sub_agent
     agentToolUse:
