@@ -1598,19 +1598,26 @@ path, snapshot_ref, cleanup_token, host_handle }` where
       `ah-cli`. The subprocess path is the same one already used by
       `local_task_manager::prepare_workspace_inner`, so the runtime
       behavior is unchanged._
-- [ ] N4c **Remote mode** dispatcher proxies the request to the
-      remote `ah serve` (over the existing REST contract), which
-      selects an executor, prepares the workspace there, and spawns
-      the agent under the remote daemon's passthrough recorder;
-      `host_handle = Remote { executor_id, session_socket_path }`
-      where `session_socket_path` is the UDS path on the executor
-      that M13e2's `OpenSessionSocketTunnel` will bridge to. `path`
-      is the workspace path inside the executor's filesystem (used
-      for diagnostics; the follower never opens it directly).
-      _Deferred — depends on remote `ah serve`'s prepare-workspace
-      endpoint contract, which is not yet defined. The wire format
-      carries `HostHandle::Remote` so the future remote-mode
-      dispatcher slot is reserved._
+- [x] N4c **Remote mode** dispatcher proxies the request to the
+      remote `ah serve` (over the REST workspace-prep contract), which
+      prepares the workspace on the executor side and returns
+      `host_handle = Remote { executor_id, session_socket_path }`.
+      `session_socket_path` is the UDS path on the executor that
+      M13e2's `OpenSessionSocketTunnel` will bridge to, and `path` is
+      the workspace path inside the executor's filesystem (used for
+      diagnostics; the follower never opens it directly).
+      _Implemented with `POST /api/v1/workspaces/prepare` carrying
+      `PrepareWorkspaceRequestPayload` and returning
+      `PreparedWorkspace`. When `ah daemon serve --remote-server` is
+      configured with an HTTP(S) URL, the control-socket dispatcher
+      proxies `PrepareWorkspace` through `RemoteWorkspaceProxy` and
+      rejects empty paths, empty remote-handle fields, or
+      `HostHandle::Local`. The REST handler reuses
+      `prepare_workspace_local` on the serving host, then tags the
+      response as `HostHandle::Remote` using `AH_EXECUTOR_ID` (or a
+      `local-{pid}` fallback) and a reserved executor session-socket
+      path. Remote agent launch/recorder wiring is not part of this
+      path and remains M13e work._
 - [x] N4d TUI's task-launch path calls this RPC before pane
       creation in both modes.
       _Wired in `crates/ah-tui/src/view_model/agents_selector_model.rs`
@@ -1633,10 +1640,13 @@ path, snapshot_ref, cleanup_token, host_handle }` where
       The TUI's per-session event loop in
       `agents_selector_model.rs` calls
       `RpcTaskManager::cleanup_workspace` when the broadcast
-      channel closes or a terminal status is observed. Remote-mode
-      forwarding is part of the deferred N4c work._
-- [x] N4f Integration test (local): TUI launches two parallel tasks
-      against the same repo, daemon prepares two distinct CoW
+      channel closes or a terminal status is observed. When an
+      HTTP(S) remote workspace proxy is configured, daemon cleanup now
+      posts `CleanupWorkspaceRequestPayload` to
+      `POST /api/v1/workspaces/cleanup`, whose REST handler runs
+      `cleanup_workspace_local` on the executor side._
+- [x] N4f Integration test (local): daemon RPC prepares two parallel
+      workspaces against the same repo, producing two distinct CoW
       snapshots, they don't conflict.
       _`crates/ah-cli/tests/daemon_workspace.rs::prepare_workspace_local_parallel_yields_distinct_paths`
       spins up an in-process daemon backed by
@@ -1647,10 +1657,17 @@ path, snapshot_ref, cleanup_token, host_handle }` where
       `cleanup_workspace` for each.
       `prepare_workspace_inplace_returns_repo_path` is the smoke
       test for the InPlace short-circuit path._
-- [ ] N4g Integration test (remote, mock server): TUI launches a
-      task with `remote-server` configured, daemon proxies to the
+- [x] N4g Integration test (remote, mock server): daemon RPC prepares
+      a task with `remote-server` configured, proxies to the
       mock, the response carries a remote `host_handle` and path.
-      _Deferred — paired with N4c._
+      _`crates/ah-cli/tests/daemon_workspace.rs::prepare_workspace_remote_proxy_returns_remote_handle`
+      starts an in-process mock REST server for
+      `/api/v1/workspaces/prepare` and `/api/v1/workspaces/cleanup`,
+      drives `RpcTaskManager::prepare_workspace` through a daemon
+      control socket configured with `RemoteWorkspaceProxy`, asserts
+      the mock received the expected payload, and verifies the
+      returned remote path, executor id, session socket path,
+      snapshot ref, cleanup token, and cleanup forwarding._
 
 ##### M13e1 — Refactor: split `show-sandbox-execution` into transport-agnostic protocol + client/server
 

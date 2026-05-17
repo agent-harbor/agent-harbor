@@ -19,10 +19,11 @@ use ah_core::task_manager::{
     TaskStopResult,
 };
 use ah_core::workspace_prep::{
-    PrepareWorkspaceRequestPayload, PreparedWorkspace, cleanup_workspace_local,
-    prepare_workspace_local,
+    CleanupWorkspaceRequestPayload, HostHandle, PrepareWorkspaceRequestPayload, PreparedWorkspace,
+    cleanup_workspace_local, prepare_workspace_local,
 };
 use ah_domain_types::AgentChoice;
+use ah_rest_client::{RestClient, auth::AuthConfig};
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -48,12 +49,117 @@ pub type SessionSocketResolver = Arc<
         + 'static,
 >;
 
+const REMOTE_WORKSPACE_PREPARE_PATH: &str = "/api/v1/workspaces/prepare";
+const REMOTE_WORKSPACE_CLEANUP_PATH: &str = "/api/v1/workspaces/cleanup";
+
+/// Remote `ah serve` workspace-prep proxy used when the daemon runs with
+/// `--remote-server <http(s)://...>`.
+#[derive(Clone)]
+pub struct RemoteWorkspaceProxy {
+    client: RestClient,
+}
+
+impl RemoteWorkspaceProxy {
+    pub fn from_url(remote_url: &str) -> Result<Self, String> {
+        let client = RestClient::from_url(remote_url, rest_auth_from_env())
+            .map_err(|err| format!("construct remote workspace REST client: {err}"))?;
+        Ok(Self { client })
+    }
+
+    async fn prepare_workspace(
+        &self,
+        payload: &PrepareWorkspaceRequestPayload,
+    ) -> Result<PreparedWorkspace, String> {
+        let prepared: PreparedWorkspace = self
+            .client
+            .post_json(REMOTE_WORKSPACE_PREPARE_PATH, payload)
+            .await
+            .map_err(|err| {
+                format!(
+                    "remote prepare_workspace POST {REMOTE_WORKSPACE_PREPARE_PATH} failed: {err}"
+                )
+            })?;
+
+        validate_remote_prepared_workspace(prepared)
+    }
+
+    async fn cleanup_workspace(
+        &self,
+        cleanup_token: &str,
+        exec_path: &std::path::Path,
+    ) -> Result<(), String> {
+        let payload = CleanupWorkspaceRequestPayload {
+            cleanup_token: cleanup_token.to_string(),
+            exec_path: exec_path.to_path_buf(),
+        };
+        self.client
+            .post_json::<(), _>(REMOTE_WORKSPACE_CLEANUP_PATH, &payload)
+            .await
+            .map_err(|err| {
+                format!(
+                    "remote cleanup_workspace POST {REMOTE_WORKSPACE_CLEANUP_PATH} failed: {err}"
+                )
+            })
+    }
+}
+
+fn rest_auth_from_env() -> AuthConfig {
+    if let Ok(token) = std::env::var("AH_REST_TOKEN") {
+        if !token.is_empty() {
+            return AuthConfig::with_api_key(token);
+        }
+    }
+    if let Ok(token) = std::env::var("AH_REST_BEARER") {
+        if !token.is_empty() {
+            return AuthConfig::with_bearer(token);
+        }
+    }
+    AuthConfig::default()
+}
+
+fn validate_remote_prepared_workspace(
+    prepared: PreparedWorkspace,
+) -> Result<PreparedWorkspace, String> {
+    if prepared.path.as_os_str().is_empty() {
+        return Err("remote prepare_workspace returned an empty path".to_string());
+    }
+
+    match &prepared.host_handle {
+        HostHandle::Remote {
+            executor_id,
+            session_socket_path,
+        } => {
+            if executor_id.trim().is_empty() {
+                return Err("remote prepare_workspace returned an empty executor_id".to_string());
+            }
+            if session_socket_path.as_os_str().is_empty() {
+                return Err(
+                    "remote prepare_workspace returned an empty session_socket_path".to_string(),
+                );
+            }
+            Ok(prepared)
+        }
+        HostHandle::Local => {
+            Err("remote prepare_workspace returned HostHandle::Local; expected Remote".to_string())
+        }
+    }
+}
+
 #[cfg(unix)]
 pub async fn serve_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: UnixStream,
 ) -> Result<()> {
-    serve_control_socket_with_tunnel(task_manager, stream, None).await
+    serve_control_socket_inner(task_manager, stream, None, None).await
+}
+
+#[cfg(unix)]
+pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: UnixStream,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+) -> Result<()> {
+    serve_control_socket_inner(task_manager, stream, None, remote_workspace).await
 }
 
 /// M13e2 (N6a): same as [`serve_control_socket`] but with an optional
@@ -75,6 +181,16 @@ pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static
     task_manager: Arc<TM>,
     stream: UnixStream,
     resolver: Option<SessionSocketResolver>,
+) -> Result<()> {
+    serve_control_socket_inner(task_manager, stream, resolver, None).await
+}
+
+#[cfg(unix)]
+async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: UnixStream,
+    resolver: Option<SessionSocketResolver>,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
 ) -> Result<()> {
     let (mut reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
@@ -196,6 +312,7 @@ pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static
             task_manager.clone(),
             writer.clone(),
             next_subscription_id.clone(),
+            remote_workspace.clone(),
         )
         .await;
     }
@@ -213,6 +330,7 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
     tm: Arc<TM>,
     writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
     next_subscription_id: Arc<AtomicU64>,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
 ) {
     match req {
         ControlRequest::Ping(id) => {
@@ -611,11 +729,10 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             .await;
         }
         ControlRequest::PrepareWorkspace(r) => {
-            // M13d (N4a/N4b/N4c): in local mode, dispatch to the
-            // existing `ah agent workspace prepare` subprocess via
-            // `prepare_workspace_local`. Remote mode is deferred to a
-            // follow-up milestone (N4g) since the remote `ah serve`
-            // contract for prepare-workspace is not yet defined.
+            // M13d (N4a/N4b/N4c): local mode shells out through the
+            // existing `ah agent workspace prepare` flow; remote mode
+            // proxies the same JSON payload to the configured REST
+            // `ah serve` and requires a remote host handle in return.
             let id = r.request_id;
             let payload: PrepareWorkspaceRequestPayload =
                 match serde_json::from_slice(&r.payload_json) {
@@ -632,7 +749,10 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                         return;
                     }
                 };
-            let result: Result<PreparedWorkspace, String> = prepare_workspace_local(&payload).await;
+            let result: Result<PreparedWorkspace, String> = match remote_workspace.as_ref() {
+                Some(remote) => remote.prepare_workspace(&payload).await,
+                None => prepare_workspace_local(&payload).await,
+            };
             let result_json = match serde_json::to_vec(&result) {
                 Ok(v) => v,
                 Err(e) => {
@@ -661,8 +781,10 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             let cleanup_token = String::from_utf8_lossy(&r.cleanup_token).to_string();
             let exec_path =
                 std::path::PathBuf::from(String::from_utf8_lossy(&r.exec_path).to_string());
-            let result: Result<(), String> =
-                cleanup_workspace_local(&cleanup_token, &exec_path).await;
+            let result: Result<(), String> = match remote_workspace.as_ref() {
+                Some(remote) => remote.cleanup_workspace(&cleanup_token, &exec_path).await,
+                None => cleanup_workspace_local(&cleanup_token, &exec_path).await,
+            };
             let result_json = match serde_json::to_vec(&result) {
                 Ok(v) => v,
                 Err(e) => {

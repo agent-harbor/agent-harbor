@@ -571,6 +571,14 @@ impl Server {
             )
             // Workspaces
             .route("/workspaces", get(handlers::workspaces::list_workspaces))
+            .route(
+                "/workspaces/prepare",
+                post(handlers::workspaces::prepare_workspace),
+            )
+            .route(
+                "/workspaces/cleanup",
+                post(handlers::workspaces::cleanup_workspace),
+            )
             .route("/workspaces/:id", get(handlers::workspaces::get_workspace))
             // Drafts
             .route("/drafts", get(handlers::drafts::list_drafts))

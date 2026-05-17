@@ -134,6 +134,19 @@ impl RestClient {
         &self.auth
     }
 
+    /// POST an authenticated JSON body to a REST endpoint and deserialize
+    /// the JSON response.
+    ///
+    /// This intentionally stays generic so higher-level crates can use their
+    /// own contract types without adding those dependencies to `ah-rest-client`.
+    pub async fn post_json<T, B>(&self, path: &str, body: &B) -> RestClientResult<T>
+    where
+        T: DeserializeOwned,
+        B: serde::Serialize,
+    {
+        self.post(path, body).await
+    }
+
     /// Create a task/session
     pub async fn create_task(
         &self,

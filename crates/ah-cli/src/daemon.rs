@@ -411,15 +411,31 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let pre_listeners = pre_bound.take_listeners();
     let mut pre_iter = pre_listeners.into_iter();
     let mut handlers: Vec<ah_daemon::lifecycle::BoundListenerWithHandler> = Vec::with_capacity(3);
+    let remote_workspace_proxy = match args.remote_server.as_deref() {
+        Some(url) if url.starts_with("http://") || url.starts_with("https://") => Some(
+            ah_daemon::rpc::server::RemoteWorkspaceProxy::from_url(url).map_err(|err| {
+                anyhow::anyhow!("daemon failed to construct remote workspace proxy: {err}")
+            })?,
+        ),
+        _ => None,
+    };
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
+    let remote_workspace_for_loop = remote_workspace_proxy.clone();
     handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
         control_pre,
         move |stream| {
             let tm = task_manager_for_loop.clone();
+            let remote_workspace = remote_workspace_for_loop.clone();
             async move {
-                if let Err(err) = ah_daemon::rpc::server::serve_control_socket(tm, stream).await {
+                if let Err(err) = ah_daemon::rpc::server::serve_control_socket_with_remote(
+                    tm,
+                    stream,
+                    remote_workspace,
+                )
+                .await
+                {
                     warn!(?err, "control-socket session ended with error");
                 }
             }

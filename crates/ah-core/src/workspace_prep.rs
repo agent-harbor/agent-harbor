@@ -78,6 +78,17 @@ pub struct PreparedWorkspace {
     pub host_handle: HostHandle,
 }
 
+/// JSON payload for REST `POST /api/v1/workspaces/cleanup`.
+///
+/// The control-plane RPC keeps these fields directly in its SSZ envelope,
+/// while REST uses this small JSON body so the remote cleanup contract stays
+/// structurally aligned with the RPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupWorkspaceRequestPayload {
+    pub cleanup_token: String,
+    pub exec_path: PathBuf,
+}
+
 /// Find the `ah` binary the daemon should shell out to.
 ///
 /// Mirrors `local_task_manager::prepare_workspace_inner`'s strategy of
@@ -284,6 +295,17 @@ mod tests {
         let s2 = serde_json::to_string(&pw2).expect("encode2");
         let d2: PreparedWorkspace = serde_json::from_str(&s2).expect("decode2");
         assert_eq!(pw2, d2);
+    }
+
+    #[test]
+    fn cleanup_payload_roundtrip() {
+        let payload = CleanupWorkspaceRequestPayload {
+            cleanup_token: "git:abc".to_string(),
+            exec_path: PathBuf::from("/tmp/exec"),
+        };
+        let s = serde_json::to_string(&payload).expect("encode");
+        let d: CleanupWorkspaceRequestPayload = serde_json::from_str(&s).expect("decode");
+        assert_eq!(payload, d);
     }
 
     #[tokio::test]
