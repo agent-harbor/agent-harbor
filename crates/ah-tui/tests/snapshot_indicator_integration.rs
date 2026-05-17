@@ -617,10 +617,153 @@ fn provider_passthrough_response(agent_cmd: &str, target: &str) -> (&'static str
         }
     }
 
+    if agent_cmd == "gemini" {
+        // Bootstrap responses for Google Cloud Code Assist (cloudcode-pa.googleapis.com).
+        // Shapes mirror real responses captured via `just test-mitm-gemini`; the
+        // minimum keys keep `gemini` from short-circuiting before it issues
+        // `generateContent` to the mock LLM backend.
+        if path.ends_with(":loadCodeAssist") {
+            return (
+                "application/json; charset=UTF-8",
+                gemini_load_code_assist_response(),
+            );
+        }
+        if path.ends_with(":retrieveUserQuota") {
+            return (
+                "application/json; charset=UTF-8",
+                gemini_retrieve_user_quota_response(),
+            );
+        }
+        if path.ends_with(":listExperiments") {
+            return (
+                "application/json; charset=UTF-8",
+                br#"{"experimentIds":[]}"#.to_vec(),
+            );
+        }
+        if path.ends_with(":fetchAdminControls") {
+            return ("application/json; charset=UTF-8", b"{}".to_vec());
+        }
+        if path.ends_with(":onboardUser") {
+            // Long-running operation handshake — mark the operation done so
+            // the CLI does not block waiting for completion.
+            return (
+                "application/json; charset=UTF-8",
+                br#"{"name":"operations/test","done":true,"response":{}}"#.to_vec(),
+            );
+        }
+    }
+
+    if agent_cmd == "codex" {
+        // Bootstrap responses for chatgpt.com backend-api. The smoke test
+        // showed real `plugins/featured` returns 403, but codex tolerates it;
+        // here we return an empty list to keep the structural-snapshot
+        // validation path deterministic.
+        if path.starts_with("/backend-api/plugins/")
+            || path.starts_with("/backend-api/connectors/")
+            || path.starts_with("/backend-api//connectors/")
+        {
+            return ("application/json", br#"{"items":[]}"#.to_vec());
+        }
+        if path.starts_with("/backend-api/codex/models") {
+            return (
+                "application/json",
+                codex_models_response("gpt-5-codex-mini"),
+            );
+        }
+        if path.starts_with("/backend-api/codex/responses") {
+            // GET /backend-api/codex/responses is a session-listing endpoint;
+            // returning an empty list keeps codex from blocking on history.
+            return ("application/json", br#"{"items":[]}"#.to_vec());
+        }
+        if path.starts_with("/backend-api/wham/apps") {
+            // MCP-style connector capability response. The empty tools list
+            // signals to codex that no connectors are registered.
+            return (
+                "application/json",
+                br#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"agent-harbor-passthrough","version":"0.1.0"}}}"#.to_vec(),
+            );
+        }
+    }
+
     (
         "application/json",
         br#"{"ok":true,"source":"agent-harbor-provider-passthrough"}"#.to_vec(),
     )
+}
+
+fn gemini_load_code_assist_response() -> Vec<u8> {
+    // Minimum shape required by the Gemini CLI's loadCodeAssist parser. The
+    // CLI uses `currentTier` to decide which API endpoint to call next and
+    // `allowedTiers` to populate UI affordances; both must be present and
+    // non-empty.
+    let body = r#"{
+  "currentTier": {
+    "id": "standard-tier",
+    "name": "Gemini Code Assist",
+    "userDefinedCloudaicompanionProject": false,
+    "privacyNotice": {},
+    "usesGcpTos": true
+  },
+  "allowedTiers": [
+    {
+      "id": "standard-tier",
+      "name": "Gemini Code Assist"
+    }
+  ],
+  "cloudaicompanionProject": "agent-harbor-test"
+}"#;
+    body.as_bytes().to_vec()
+}
+
+fn gemini_retrieve_user_quota_response() -> Vec<u8> {
+    let body = r#"{
+  "buckets": [
+    {
+      "tokenType": "REQUESTS",
+      "modelId": "gemini-2.5-flash",
+      "remainingFraction": 1
+    },
+    {
+      "tokenType": "REQUESTS",
+      "modelId": "gemini-2.5-pro",
+      "remainingFraction": 1
+    }
+  ]
+}"#;
+    body.as_bytes().to_vec()
+}
+
+fn codex_models_response(default_model: &str) -> Vec<u8> {
+    // Codex 0.118+ uses `prefer_websockets` to decide between the WebSocket
+    // and HTTP backend. The mock LLM backend in the test harness speaks the
+    // /v1/responses HTTP shape, so disable the WebSocket path.
+    let body = format!(
+        r#"{{
+  "models": [
+    {{
+      "prefer_websockets": false,
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "apply_patch_tool_type": "freeform",
+      "input_modalities": ["text"],
+      "truncation_policy": {{"mode": "tokens", "limit": 10000}},
+      "supports_parallel_tool_calls": true,
+      "context_window": 272000,
+      "max_context_window": 1000000,
+      "reasoning_summary_format": "experimental",
+      "default_reasoning_summary": "none",
+      "slug": "{model}",
+      "display_name": "{model}",
+      "description": "Test model",
+      "default_reasoning_level": "low",
+      "supports_image_detail_original": false
+    }}
+  ],
+  "default_model": "{model}"
+}}"#,
+        model = default_model,
+    );
+    body.into_bytes()
 }
 
 fn encode_cursor_test_get_me_response() -> Vec<u8> {
