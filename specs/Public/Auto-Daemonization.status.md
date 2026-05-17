@@ -765,6 +765,13 @@ keyboard shortcut, shows a sub-10 ms-paint InstructionsCard window
 on activation, and forwards submitted tasks to the M1–M11 unified
 daemon (Tier-2) over the M4 control socket.
 
+Product requirements for the remaining native Slint launcher work now live in
+[Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md), with visual review
+criteria in
+[Slint-Tier1-Launcher-Design-Brief.md](Design-System/Slint-Tier1-Launcher-Design-Brief.md).
+This documents the expected two direct entry modes and WebUI-aligned styling;
+it does not mark M12c-M12h complete.
+
 ##### M12a — Tier-1 crate scaffold + global hotkey + minimal show-on-hotkey window
 
 <!-- cspell:words fontconfig freetype -->

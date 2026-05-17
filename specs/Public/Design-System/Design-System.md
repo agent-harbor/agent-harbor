@@ -11,12 +11,13 @@ Visual review sub-agents read this file plus the active theme file to evaluate s
 
 ## Products Using This System
 
-| Product                        | PRD                                                 | Design Brief                                           |
-| ------------------------------ | --------------------------------------------------- | ------------------------------------------------------ |
-| WebUI Dashboard                | [WebUI-PRD.md](../WebUI-PRD.md)                     | [WebUI-Design-Brief.md](WebUI-Design-Brief.md)         |
-| Platform (auth, billing, team) | [Platform-Commercial.md](../Platform-Commercial.md) | [Platform-Design-Brief.md](Platform-Design-Brief.md)   |
-| Terminal UI                    | [TUI-PRD.md](../TUI-PRD.md)                         | [TUI-Design-Brief.md](TUI-Design-Brief.md)             |
-| Documentation Site             | [Docs-Site-PRD.md](../Docs-Site-PRD.md)             | [Docs-Site-Design-Brief.md](Docs-Site-Design-Brief.md) |
+| Product                        | PRD                                                           | Design Brief                                                                 |
+| ------------------------------ | ------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| WebUI Dashboard                | [WebUI-PRD.md](../WebUI-PRD.md)                               | [WebUI-Design-Brief.md](WebUI-Design-Brief.md)                               |
+| Slint Tier-1 Launcher          | [Slint-Tier1-Launcher-PRD.md](../Slint-Tier1-Launcher-PRD.md) | [Slint-Tier1-Launcher-Design-Brief.md](Slint-Tier1-Launcher-Design-Brief.md) |
+| Platform (auth, billing, team) | [Platform-Commercial.md](../Platform-Commercial.md)           | [Platform-Design-Brief.md](Platform-Design-Brief.md)                         |
+| Terminal UI                    | [TUI-PRD.md](../TUI-PRD.md)                                   | [TUI-Design-Brief.md](TUI-Design-Brief.md)                                   |
+| Documentation Site             | [Docs-Site-PRD.md](../Docs-Site-PRD.md)                       | [Docs-Site-Design-Brief.md](Docs-Site-Design-Brief.md)                       |
 
 ### Contributor Guides
 

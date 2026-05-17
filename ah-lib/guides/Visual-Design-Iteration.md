@@ -31,108 +31,15 @@ Delegate screenshot viewing to a disposable sub-agent:
 
 ## Slint Tier-1 Launcher Brief
 
-The Slint launcher must feel like the native, keyboard-first companion to the
-WebUI, not a separate product. Its design source material is:
+Use the dedicated product and visual review docs as the source of truth:
 
-- `specs/Public/WebUI-PRD.md`
+- `specs/Public/Slint-Tier1-Launcher-PRD.md`
+- `specs/Public/Design-System/Slint-Tier1-Launcher-Design-Brief.md`
 - `specs/Public/Design-System/Design-System.md`
 - `specs/Public/Design-System/WebUI-Design-Brief.md`
-- `specs/Public/Auto-Daemonization.md` and M12 in
-  `specs/Public/Auto-Daemonization.status.md`
-- `docs/Ask-Expert-Command.md` and `docs/Extending-Chat-Adapters.md` for web
-  chat service concepts
 
-Until a dedicated Slint PRD exists, M12 is only an implementation tracker. Do
-not treat it as a complete UX/product spec.
-
-### Required Entry Modes
-
-The Slint UI has two shortcut entry modes. They may share one window shell and
-allow mode switching after opening, but each shortcut must land directly on the
-correct starting screen.
-
-- **Coding task launcher**: opens a screen focused on launching an Agent Harbor
-  coding task. The primary action submits a task to the local daemon/Tier-2
-  task-launch flow.
-- **Web chat launcher**: opens a screen focused on starting a browser-backed AI
-  chat prompt. The primary action submits the prompt through the ask-expert /
-  chat-adapter path, with support for querying multiple services.
-
-The concrete default keybindings belong in the Slint PRD and implementation
-config. The design requirement is that both invocations are first-class and
-direct, not one shortcut plus a hidden secondary mode.
-
-### Shared Input Behavior
-
-Both modes use the same core prompt input behavior:
-
-- Multi-line text area with the visual weight and keyboard ergonomics of the
-  WebUI task input.
-- Enter submits only when that matches the surrounding WebUI/TUI task-entry
-  convention; Shift+Enter must reliably insert a newline.
-- Paste, long prompts, empty prompts, validation errors, loading, and disabled
-  submission states must be visually intentional.
-- The input should support mode-specific chips and inline affordances without
-  shifting layout when selectors change state.
-- Esc dismisses the launcher without losing draft text if the process remains
-  resident.
-
-### Coding Task Selectors
-
-The coding task screen needs compact selectors that mirror WebUI task creation:
-
-- Repository selector and branch/base selector.
-- Agent multi-selector with fuzzy filtering and recognizable provider/version
-  labels.
-- Workflow selector for slash workflows once M12e is in scope.
-- File/context attachment affordances for `@` file references once M12e is in
-  scope.
-- Advanced options entry point for execution strategy, limits, sandboxing, and
-  launch-time options once M12f is in scope.
-
-The screen should optimize for fast launch from a developer's current context:
-prompt first, selectors close to the input, no dashboard-style monitoring chrome.
-
-### Web Chat Selectors
-
-The web chat screen reuses the same prompt input but has different selectors:
-
-- Service multi-selector for querying one or more online chat services in the
-  same prompt run. At minimum, reflect the supported ask-expert services
-  documented today: ChatGPT, Claude, Gemini, and Grok. Add DeepSeek, Kimi,
-  Chat.z.ai, or other adapters only when the implementation exposes them.
-- Browser profile/account selector, because authentication state controls which
-  services are available.
-- Deep research toggle, shown as available/unavailable per selected service.
-- Deep think / pro toggle, shown as available/unavailable per selected service.
-- Streaming/timeout controls when those are user-relevant and supported by the
-  underlying command path.
-- Result handling selector if multi-service responses can be viewed
-  side-by-side, merged, or summarized.
-
-The selector layout must make fan-out obvious: users should understand which
-services will be queried simultaneously before they submit.
-
-### WebUI Alignment Rules
-
-Slint screenshots should be reviewed against the WebUI design system, adapted
-for native UI constraints:
-
-- Dark, terminal-inspired, content-first surface.
-- Compact density suitable for a launcher, without oversized hero typography or
-  marketing-page composition.
-- Semantic color mapping: emerald for running/ready, amber for blocked or
-  unavailable, cyan for feedback, red for errors, blue for progress, violet for
-  research, green for file/context edits, and purple for thinking/pro modes.
-- Near-invisible borders and separators. Structure should recede behind prompt
-  text, selectors, and status.
-- Consistent typography hierarchy across both launcher modes.
-- No nested cards. Use panels only where they frame a real tool surface or a
-  repeated item.
-- Stable dimensions for toolbars, selector chips, icon buttons, and status
-  rows so hover, loading, and validation states do not resize the window.
-- No one-note palette. The launcher should inherit the WebUI theme tokens rather
-  than becoming a separate monochrome theme.
+M12 in `specs/Public/Auto-Daemonization.status.md` remains the implementation
+tracker. It must not be treated as the complete UX/product spec.
 
 ## Automated Screenshot Capture
 

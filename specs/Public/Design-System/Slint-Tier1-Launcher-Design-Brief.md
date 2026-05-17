@@ -1,0 +1,93 @@
+# Slint Tier-1 Launcher — Visual Review Brief
+
+**Inherits**: Read [Design-System.md](Design-System.md) first. The Slint
+launcher uses native Slint components, but it must be reviewed against the same
+semantic palette, spacing discipline, and product tone as the WebUI. Also read
+[WebUI-Design-Brief.md](WebUI-Design-Brief.md).
+
+## What You're Reviewing
+
+The Agent Harbor Slint Tier-1 Launcher: a native, keyboard-first shortcut window
+for launching coding tasks and web chat prompts. It should feel like the compact
+native companion to the WebUI, not a separate app or a marketing surface.
+
+## Required Screens
+
+- **Coding task launcher**: shared prompt input plus repo/branch selectors,
+  agent multi-select, workflow/context affordances, and advanced options entry
+  point as implementation milestones expose them.
+- **Web chat launcher**: shared prompt input plus service multi-select, browser
+  profile/account selector, deep research, deep think/pro, capability status,
+  streaming/timeout, and result handling controls where supported.
+
+Review both modes together. They should look like sibling modes of one launcher,
+with shared prompt behavior and clearly different selector surfaces.
+
+## Design Principles
+
+1. **WebUI continuity**: Same dark, terminal-inspired, content-first language as
+   the WebUI. The launcher is smaller and native, but not visually separate.
+2. **Prompt first**: The prompt is the dominant element. Selectors support the
+   prompt and must stay close enough for fast scanning.
+3. **Fanout clarity**: In web chat mode, selected services and their
+   availability/capabilities must be obvious before submission.
+4. **Stable compactness**: Chips, validation states, loading states, hover
+   states, and errors must not resize the window or shift primary controls.
+5. **Honest capability states**: Unsupported, unavailable, unauthenticated, and
+   loading states must look distinct without becoming loud.
+
+## Evaluation Criteria
+
+1. **Mode clarity** - Coding task and web chat modes are immediately
+   distinguishable, and direct-entry screenshots show the correct mode focused.
+2. **WebUI alignment** - Typography, surfaces, borders, and semantic colors feel
+   aligned with the WebUI design brief.
+3. **Input ergonomics** - Prompt text, placeholder, cursor/focus state, long
+   prompt handling, and validation messages look intentional.
+4. **Selector density** - Repo/branch/agent and service/profile/capability
+   selectors are compact, legible, and keyboard-oriented.
+5. **Fanout readability** - Multi-service selection shows exactly which services
+   will be queried and which capabilities are active or unavailable.
+6. **State polish** - Empty, filled, disabled, loading, error, unavailable, and
+   partial-success states are all professional and readable.
+7. **Native polish** - The Slint window looks crisp on high-DPI displays, has
+   stable dimensions, and does not show placeholder-only controls.
+
+## Color Semantics
+
+Use the design system's semantic tokens adapted to Slint:
+
+- Emerald: ready/running/success.
+- Amber: blocked, unavailable, needs attention.
+- Cyan: feedback and active user input affordances.
+- Red: validation and launch failures.
+- Blue: progress/submission.
+- Violet: research/deep research.
+- Green: file/context references.
+- Purple: thinking/pro modes.
+
+Avoid hardcoded one-off colors and one-note monochrome palettes.
+
+## What to Avoid
+
+- Dashboard monitoring chrome inside the launcher.
+- Nested cards or card-heavy landing-page composition.
+- Oversized hero typography.
+- Decorative gradients, blobs, or SVG illustrations.
+- Controls that imply unsupported services, capabilities, streaming, fanout, or
+  result handling.
+- Hidden validation errors, clipped text, invisible focus, or mode switches that
+  lose prompt text.
+
+## How to Report
+
+Under 250 words. Lead with the overall impression, then list concrete issues by
+mode and control location. End with the top 3 fixes and rate 1-10.
+
+## See Also
+
+- [Slint-Tier1-Launcher-PRD.md](../Slint-Tier1-Launcher-PRD.md) - product and
+  interaction requirements.
+- [WebUI-PRD.md](../WebUI-PRD.md) - task creation and WebUI alignment source.
+- [Visual-Design-Iteration.md](../../../ah-lib/guides/Visual-Design-Iteration.md)
+  - screenshot-driven review workflow.
