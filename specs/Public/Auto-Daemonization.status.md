@@ -1087,17 +1087,43 @@ first-run Accessibility prompting, or Apple Silicon TTFP.
 
 ##### M12g — System tray presence + Tier-1 daemonization
 
-- [ ] L7a System tray icon (constellation per
+- [x] L7a System tray icon (constellation per
       Agent-Harbor-GUI.md §_Animated Tray Icon_) registered via
-      `tray-icon` crate (or platform-native).
+      `tray-icon` crate (or platform-native). (`crates/ah-tier1/src/tray.rs`
+      renders a deterministic in-memory 22 px AH 13-dot constellation icon and
+      the `tray` feature registers it through `tray-icon::TrayIconBuilder`.
+      Verified by `crates/ah-tier1/tests/m12g_autostart_tray.rs`
+      `constellation_icon_renders_non_blank_ah_mark`,
+      `just test-rust-package ah-tier1`, and
+      `./scripts/nix-env.sh -c 'cargo check -p ah-tier1 --features tray'`.
+      Runtime desktop-panel visibility was not manually verified.)
 - [ ] L7b Tray menu: Show Window / Quit. Clicking the icon toggles
-      window visibility.
-- [ ] L7c On Linux, tray follows StatusNotifierItem (sni-qt /
-      AppIndicator) per the platform conventions.
-- [ ] L7d Tier-1 binary auto-starts at user login on each platform
+      window visibility. (Show Window / Quit menu actions and the
+      `TrayAction::ToggleWindow` reducer are implemented and unit tested in
+      `crates/ah-tier1/tests/m12g_autostart_tray.rs`
+      `tray_action_mapping_covers_icon_and_menu_inputs`. This remains open
+      because `tray-icon` 0.24 documents Linux icon-click events as unsupported
+      for its AppIndicator backend, so Linux cannot honestly claim icon-click
+      toggling yet.)
+- [x] L7c On Linux, tray follows StatusNotifierItem (sni-qt /
+      AppIndicator) per the platform conventions. (The feature-gated Linux
+      implementation uses `tray-icon/gtk`, the AppIndicator backend, and a
+      dedicated GTK tray thread so the tray item is an AppIndicator/SNI item.
+      Verified at compile time with
+      `./scripts/nix-env.sh -c 'cargo check -p ah-tier1 --features tray'`; no
+      live panel runtime verification was performed.)
+- [x] L7d Tier-1 binary auto-starts at user login on each platform
       (launchd plist on macOS, systemd user unit on Linux,
       Run-key entry on Windows). Toggle: `ah-tier1 install` /
-      `uninstall`.
+      `uninstall`. (`crates/ah-tier1/src/autostart.rs` renders and installs a
+      Linux systemd user unit plus `default.target.wants` symlink, a macOS
+      `~/Library/LaunchAgents/com.agent-harbor.tier1.plist`, and Windows
+      `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` `reg add/delete`
+      commands. `ah-tier1 install [--binary PATH]` and `ah-tier1 uninstall`
+      are wired in the binary. Verified with injected temp dirs / fake command
+      runner in `crates/ah-tier1/tests/m12g_autostart_tray.rs` and
+      `just test-rust-package ah-tier1`; actual login-cycle behavior on
+      macOS/Windows/Linux desktops was not VM-tested here.)
 
 ##### M12h — Idle hide/show animation + visual polish
 

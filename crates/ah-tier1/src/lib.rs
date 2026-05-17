@@ -31,8 +31,23 @@ use global_hotkey::{
 };
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+pub mod autostart;
+pub mod tray;
 mod view_model;
 
+pub use autostart::{
+    AutostartAction, AutostartPaths, AutostartPlatform, AutostartReport, AutostartSpec,
+    AutostartTarget, CommandRunner, CommandSpec, SystemCommandRunner, install_for_current_platform,
+    install_linux, install_macos, install_windows, render_linux_systemd_unit,
+    render_macos_launchd_plist, render_windows_run_value, uninstall_for_current_platform,
+    uninstall_linux, uninstall_macos, uninstall_windows, windows_install_command,
+    windows_uninstall_command,
+};
+pub use tray::{
+    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, TrayAction, TrayIconImage,
+    TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
+    render_constellation_icon,
+};
 pub use view_model::{
     AdvancedDelivery, AdvancedOptions, AdvancedSplitMode, AdvancedWorkspaceMode, AgentDefinition,
     AgentOptionView, AutocompleteKind, AutocompleteOptionView, AutocompleteSnapshot,
@@ -109,6 +124,10 @@ pub enum Tier1Mode {
     /// Repeatedly synthesize the OS hotkey and measure from the runtime
     /// global-hotkey callback to Slint's first rendered frame.
     MeasureTtfp { cycles: usize, timeout: Duration },
+    /// Install per-user login autostart for this Tier-1 binary.
+    Install { binary_path: Option<PathBuf> },
+    /// Remove per-user login autostart for this Tier-1 binary.
+    Uninstall,
 }
 
 type LaunchFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
@@ -229,6 +248,14 @@ impl Tier1Config {
                     Duration::from_millis(1),
                 )?;
                 config.set_measure_ttfp_timeout(timeout)?;
+            } else if arg == "install" {
+                let binary_path = parse_install_args(&mut args)?;
+                config.set_mode(Tier1Mode::Install { binary_path })?;
+                return Ok(config);
+            } else if arg == "uninstall" {
+                ensure_no_command_args("uninstall", &mut args)?;
+                config.set_mode(Tier1Mode::Uninstall)?;
+                return Ok(config);
             } else {
                 return Err(anyhow!("unsupported argument: {arg}"));
             }
@@ -241,7 +268,7 @@ impl Tier1Config {
 
     fn set_mode(&mut self, mode: Tier1Mode) -> anyhow::Result<()> {
         if self.mode != Tier1Mode::Run {
-            return Err(anyhow!("only one diagnostic mode may be selected"));
+            return Err(anyhow!("only one Tier-1 runtime mode may be selected"));
         }
         self.mode = mode;
         Ok(())
@@ -705,7 +732,6 @@ impl LauncherController {
     pub fn hide(&self) -> anyhow::Result<()> {
         self.visible.store(false, Ordering::SeqCst);
         self.ui.hide().context("failed to hide launcher window")?;
-        let _ = slint::quit_event_loop();
         Ok(())
     }
 
@@ -1164,9 +1190,7 @@ fn shared(value: String) -> SharedString {
 }
 
 fn hide_launcher(ui: &LauncherWindow, visible: &AtomicBool) {
-    visible.store(false, Ordering::SeqCst);
-    let _ = ui.hide();
-    let _ = slint::quit_event_loop();
+    hide_launcher_without_quit(ui, visible);
 }
 
 fn hide_launcher_without_quit(ui: &LauncherWindow, visible: &AtomicBool) {
@@ -1191,6 +1215,8 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::VerifyHotkeyX11 { timeout } => verify_hotkey_x11(config, timeout),
         Tier1Mode::MeasureIdleCpu { duration } => measure_idle_cpu(config, duration),
         Tier1Mode::MeasureTtfp { cycles, timeout } => measure_ttfp(config, cycles, timeout),
+        Tier1Mode::Install { binary_path } => install_autostart(binary_path),
+        Tier1Mode::Uninstall => uninstall_autostart(),
     }
 }
 
@@ -1203,13 +1229,113 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         controller.visible_state(),
         hidden_hotkey_tx,
     )?;
+    let _hidden_hotkey_thread = spawn_hidden_hotkey_dispatcher(
+        hidden_hotkey_rx,
+        controller.weak(),
+        controller.visible_state(),
+    );
 
-    loop {
-        hidden_hotkey_rx.recv().context("global hotkey listener stopped")?;
-        controller.show()?;
-        slint::run_event_loop().context("Slint event loop failed")?;
+    let (tray_action_tx, tray_action_rx) = mpsc::channel();
+    let _tray_action_thread = spawn_tray_action_dispatcher(
+        tray_action_rx,
+        controller.weak(),
+        controller.visible_state(),
+    );
 
-        while hidden_hotkey_rx.try_recv().is_ok() {}
+    #[cfg(feature = "tray")]
+    let _system_tray = tray::SystemTray::install(tray_action_tx)?;
+
+    #[cfg(not(feature = "tray"))]
+    let _system_tray = {
+        let _ = tray_action_tx;
+        None::<()>
+    };
+
+    slint::run_event_loop_until_quit().context("Slint event loop failed")
+}
+
+fn install_autostart(binary_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let spec = match binary_path {
+        Some(path) => AutostartSpec::new(path),
+        None => AutostartSpec::current_exe()?,
+    };
+    let report = install_for_current_platform(&spec)?;
+    write_diagnostic(format_args!("ah-tier1 install: {}", report.summary()));
+    Ok(())
+}
+
+fn uninstall_autostart() -> anyhow::Result<()> {
+    let report = uninstall_for_current_platform()?;
+    write_diagnostic(format_args!("ah-tier1 uninstall: {}", report.summary()));
+    Ok(())
+}
+
+fn spawn_hidden_hotkey_dispatcher(
+    rx: mpsc::Receiver<HotkeyActivation>,
+    launcher: slint::Weak<LauncherWindow>,
+    visible: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while rx.recv().is_ok() {
+            queue_launcher_action(
+                TrayAction::ShowWindow,
+                launcher.clone(),
+                Arc::clone(&visible),
+            );
+        }
+    })
+}
+
+fn spawn_tray_action_dispatcher(
+    rx: mpsc::Receiver<TrayAction>,
+    launcher: slint::Weak<LauncherWindow>,
+    visible: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while let Ok(action) = rx.recv() {
+            queue_launcher_action(action, launcher.clone(), Arc::clone(&visible));
+        }
+    })
+}
+
+fn queue_launcher_action(
+    action: TrayAction,
+    launcher: slint::Weak<LauncherWindow>,
+    visible: Arc<AtomicBool>,
+) {
+    if let Err(err) = slint::invoke_from_event_loop(move || {
+        let Some(ui) = launcher.upgrade() else {
+            return;
+        };
+        if let Err(err) = apply_launcher_action(&ui, &visible, action) {
+            write_diagnostic(format_args!("ah-tier1 launcher action failed: {err:#}"));
+        }
+    }) {
+        write_diagnostic(format_args!(
+            "ah-tier1 failed to queue launcher action: {err:#}"
+        ));
+    }
+}
+
+fn apply_launcher_action(
+    ui: &LauncherWindow,
+    visible: &AtomicBool,
+    action: TrayAction,
+) -> anyhow::Result<()> {
+    match action {
+        TrayAction::ShowWindow => show_launcher(ui, visible),
+        TrayAction::ToggleWindow => {
+            if ui.window().is_visible() {
+                hide_launcher(ui, visible);
+                Ok(())
+            } else {
+                show_launcher(ui, visible)
+            }
+        }
+        TrayAction::Quit => {
+            hide_launcher(ui, visible);
+            slint::quit_event_loop().context("failed to quit Slint event loop")
+        }
     }
 }
 
@@ -1922,6 +2048,45 @@ fn validate_hotkey_value(value: &str) -> anyhow::Result<String> {
         .parse::<HotKey>()
         .with_context(|| format!("invalid hotkey '{trimmed}'"))?;
     Ok(trimmed.to_owned())
+}
+
+fn parse_install_args<I>(args: &mut I) -> anyhow::Result<Option<PathBuf>>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut binary_path = None;
+    while let Some(arg) = args.next() {
+        let arg = arg
+            .into_string()
+            .map_err(|_| anyhow!("install arguments must be valid UTF-8"))?;
+        let value = if let Some(value) = arg.strip_prefix("--binary=") {
+            value.to_owned()
+        } else if arg == "--binary" {
+            args.next()
+                .ok_or_else(|| anyhow!("install --binary requires a value"))?
+                .into_string()
+                .map_err(|_| anyhow!("install --binary value must be valid UTF-8"))?
+        } else {
+            return Err(anyhow!("unsupported install argument: {arg}"));
+        };
+
+        if binary_path.replace(PathBuf::from(value)).is_some() {
+            return Err(anyhow!("install --binary may only be provided once"));
+        }
+    }
+
+    Ok(binary_path)
+}
+
+fn ensure_no_command_args<I>(command: &str, args: &mut I) -> anyhow::Result<()>
+where
+    I: Iterator<Item = OsString>,
+{
+    if let Some(arg) = args.next() {
+        let arg = arg.into_string().unwrap_or_else(|_| "<non-utf8>".to_owned());
+        return Err(anyhow!("{command} does not accept arguments: {arg}"));
+    }
+    Ok(())
 }
 
 fn parse_duration_millis(flag: &str, value: &str, minimum: Duration) -> anyhow::Result<Duration> {

@@ -1,0 +1,279 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{fs, io::Write, path::PathBuf, sync::Mutex};
+
+use ah_tier1::{
+    AutostartAction, AutostartPaths, AutostartPlatform, AutostartSpec, CommandRunner, CommandSpec,
+    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, Tier1Config, Tier1Mode,
+    TrayAction, TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
+    install_linux, install_macos, install_windows, render_constellation_icon,
+    render_macos_launchd_plist, render_windows_run_value, uninstall_linux, uninstall_macos,
+    uninstall_windows, windows_install_command,
+};
+
+struct TestLog {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-tier1");
+        fs::create_dir_all(&dir).expect("create test log directory");
+        let path = dir.join(format!("{}-{}.log", name, std::process::id()));
+        let file = fs::File::create(&path).expect("create test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+        self.file.flush().expect("flush test log");
+    }
+
+    fn hint(&self) -> String {
+        let size = fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+        format!("log={} size={}B", self.path.display(), size)
+    }
+}
+
+#[test]
+fn cli_parses_install_and_uninstall_commands() {
+    let mut log = TestLog::new("cli_parses_install_and_uninstall_commands");
+    let binary = "/tmp/Agent Harbor/ah-tier1";
+
+    let install = Tier1Config::from_args_and_env(["ah-tier1", "install", "--binary", binary])
+        .expect("parse install command");
+    log.record(format!("install={install:?}"));
+    assert_eq!(
+        install.mode,
+        Tier1Mode::Install {
+            binary_path: Some(PathBuf::from(binary))
+        },
+        "{}",
+        log.hint()
+    );
+
+    let uninstall =
+        Tier1Config::from_args_and_env(["ah-tier1", "uninstall"]).expect("parse uninstall command");
+    log.record(format!("uninstall={uninstall:?}"));
+    assert_eq!(uninstall.mode, Tier1Mode::Uninstall, "{}", log.hint());
+
+    let err = Tier1Config::from_args_and_env(["ah-tier1", "install", "--unknown"])
+        .expect_err("unknown install flag is rejected");
+    log.record(format!("error={err:#}"));
+    assert!(
+        err.to_string().contains("unsupported install argument"),
+        "{}",
+        log.hint()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_install_writes_unit_and_enable_symlink_then_uninstalls() {
+    let mut log = TestLog::new("linux_install_writes_unit_and_enable_symlink_then_uninstalls");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let binary = temp.path().join("Agent Harbor").join("ah-tier1");
+    fs::create_dir_all(binary.parent().expect("binary parent")).expect("create binary parent");
+    fs::write(&binary, b"#!/bin/sh\n").expect("write fake binary");
+    let paths = AutostartPaths::for_test(
+        temp.path().join("home"),
+        Some(temp.path().join("xdg-config")),
+    );
+
+    let report = install_linux(&AutostartSpec::new(&binary), &paths).expect("install linux");
+    log.record(format!("install_report={report:?}"));
+    assert_eq!(report.platform, AutostartPlatform::Linux, "{}", log.hint());
+    assert_eq!(report.action, AutostartAction::Installed, "{}", log.hint());
+
+    let unit = fs::read_to_string(paths.linux_unit_path()).expect("read unit");
+    log.record(unit.clone());
+    assert!(unit.contains("[Service]"), "{}", log.hint());
+    assert!(
+        unit.contains(&format!("ExecStart=\"{}\"", binary.display())),
+        "{}",
+        log.hint()
+    );
+    assert!(unit.contains("WantedBy=default.target"), "{}", log.hint());
+    assert_eq!(
+        fs::read_link(paths.linux_wants_symlink_path()).expect("read wants symlink"),
+        paths.linux_unit_path(),
+        "{}",
+        log.hint()
+    );
+
+    let uninstall = uninstall_linux(&paths).expect("uninstall linux");
+    log.record(format!("uninstall_report={uninstall:?}"));
+    assert!(!paths.linux_unit_path().exists(), "{}", log.hint());
+    assert!(!paths.linux_wants_symlink_path().exists(), "{}", log.hint());
+}
+
+#[test]
+fn macos_plist_render_and_file_install_are_deterministic() {
+    let mut log = TestLog::new("macos_plist_render_and_file_install_are_deterministic");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let binary = temp.path().join("Agent & Harbor").join("ah-tier1");
+    fs::create_dir_all(binary.parent().expect("binary parent")).expect("create binary parent");
+    fs::write(&binary, b"#!/bin/sh\n").expect("write fake binary");
+    let spec = AutostartSpec::new(&binary);
+
+    let rendered = render_macos_launchd_plist(&spec).expect("render plist");
+    log.record(rendered.clone());
+    assert!(rendered.contains("<key>Label</key>"), "{}", log.hint());
+    assert!(
+        rendered.contains("com.agent-harbor.tier1"),
+        "{}",
+        log.hint()
+    );
+    assert!(rendered.contains("Agent &amp; Harbor"), "{}", log.hint());
+    assert!(rendered.contains("<key>RunAtLoad</key>"), "{}", log.hint());
+
+    let paths = AutostartPaths::for_test(temp.path().join("home"), None);
+    let report = install_macos(&spec, &paths).expect("install macos");
+    log.record(format!("install_report={report:?}"));
+    assert!(paths.macos_plist_path().exists(), "{}", log.hint());
+    uninstall_macos(&paths).expect("uninstall macos");
+    assert!(!paths.macos_plist_path().exists(), "{}", log.hint());
+}
+
+#[test]
+fn windows_run_key_install_and_uninstall_use_injected_runner() {
+    let mut log = TestLog::new("windows_run_key_install_and_uninstall_use_injected_runner");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let binary = temp.path().join("Agent Harbor").join("ah-tier1.exe");
+    fs::create_dir_all(binary.parent().expect("binary parent")).expect("create binary parent");
+    fs::write(&binary, b"fake").expect("write fake binary");
+    let spec = AutostartSpec::new(&binary);
+    let runner = RecordingRunner::default();
+
+    assert_eq!(
+        render_windows_run_value(&spec).expect("render run value"),
+        format!("\"{}\"", binary.display()),
+        "{}",
+        log.hint()
+    );
+    let install_command = windows_install_command(&spec).expect("install command");
+    log.record(format!("install_command={install_command:?}"));
+    assert_eq!(install_command.program, "reg", "{}", log.hint());
+    assert!(
+        install_command.args.contains(&"add".to_owned()),
+        "{}",
+        log.hint()
+    );
+
+    let install_report = install_windows(&spec, &runner).expect("install windows");
+    let uninstall_report = uninstall_windows(&runner).expect("uninstall windows");
+    log.record(format!("install_report={install_report:?}"));
+    log.record(format!("uninstall_report={uninstall_report:?}"));
+    assert_eq!(
+        install_report.action,
+        AutostartAction::Installed,
+        "{}",
+        log.hint()
+    );
+    assert_eq!(
+        uninstall_report.action,
+        AutostartAction::Uninstalled,
+        "{}",
+        log.hint()
+    );
+
+    let commands = runner.commands.lock().expect("commands mutex");
+    assert_eq!(commands.len(), 2, "{}", log.hint());
+    assert_eq!(commands[0].args[0], "add", "{}", log.hint());
+    assert_eq!(commands[1].args[0], "delete", "{}", log.hint());
+}
+
+#[derive(Default)]
+struct RecordingRunner {
+    commands: Mutex<Vec<CommandSpec>>,
+}
+
+impl CommandRunner for RecordingRunner {
+    fn run(&self, command: &CommandSpec) -> anyhow::Result<()> {
+        self.commands.lock().expect("commands mutex").push(command.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn tray_action_mapping_covers_icon_and_menu_inputs() {
+    let mut log = TestLog::new("tray_action_mapping_covers_icon_and_menu_inputs");
+    let left_click = TrayInput::IconClick {
+        button: TrayMouseButton::Left,
+        state: TrayMouseButtonState::Up,
+    };
+    let right_click = TrayInput::IconClick {
+        button: TrayMouseButton::Right,
+        state: TrayMouseButtonState::Up,
+    };
+    let left_press = TrayInput::IconClick {
+        button: TrayMouseButton::Left,
+        state: TrayMouseButtonState::Down,
+    };
+    log.record(format!(
+        "left_click={left_click:?} right_click={right_click:?} left_press={left_press:?}"
+    ));
+
+    assert_eq!(
+        action_for_tray_input(&left_click),
+        Some(TrayAction::ToggleWindow),
+        "{}",
+        log.hint()
+    );
+    assert_eq!(action_for_tray_input(&left_press), None, "{}", log.hint());
+    assert_eq!(action_for_tray_input(&right_click), None, "{}", log.hint());
+    assert_eq!(
+        action_for_tray_input(&TrayInput::MenuItem {
+            id: TRAY_MENU_SHOW_ID.to_owned()
+        }),
+        Some(TrayAction::ShowWindow),
+        "{}",
+        log.hint()
+    );
+    assert_eq!(
+        action_for_tray_input(&TrayInput::MenuItem {
+            id: TRAY_MENU_QUIT_ID.to_owned()
+        }),
+        Some(TrayAction::Quit),
+        "{}",
+        log.hint()
+    );
+}
+
+#[test]
+fn constellation_icon_renders_non_blank_ah_mark() {
+    let mut log = TestLog::new("constellation_icon_renders_non_blank_ah_mark");
+    let image = render_constellation_icon(TRAY_ICON_SIZE, RgbaColor::IDLE_CALM_GRAY);
+    let opaque_pixels = image.rgba.chunks_exact(4).filter(|pixel| pixel[3] > 0).count();
+    log.record(format!(
+        "size={}x{} opaque_pixels={opaque_pixels}",
+        image.width, image.height
+    ));
+
+    assert_eq!(image.width, TRAY_ICON_SIZE, "{}", log.hint());
+    assert_eq!(image.height, TRAY_ICON_SIZE, "{}", log.hint());
+    assert_eq!(
+        image.rgba.len(),
+        (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize,
+        "{}",
+        log.hint()
+    );
+    assert!((80..=220).contains(&opaque_pixels), "{}", log.hint());
+    assert_eq!(
+        alpha_at(&image.rgba, TRAY_ICON_SIZE, 0, 0),
+        0,
+        "{}",
+        log.hint()
+    );
+    assert!(
+        alpha_at(&image.rgba, TRAY_ICON_SIZE, 11, 11) > 0,
+        "{}",
+        log.hint()
+    );
+}
+
+fn alpha_at(rgba: &[u8], width: u32, x: u32, y: u32) -> u8 {
+    rgba[((y * width + x) * 4 + 3) as usize]
+}
