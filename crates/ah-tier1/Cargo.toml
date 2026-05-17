@@ -24,7 +24,11 @@ default = []
 tray = ["dep:tray-icon", "tray-icon/gtk"]
 
 [dependencies]
+ah-core = { workspace = true }
+ah-repo = { workspace = true }
+ah-workflows = { workspace = true }
 anyhow = { workspace = true }
+futures = { workspace = true }
 global-hotkey = { workspace = true }
 slint = { workspace = true, default-features = false, features = [
   "std",
@@ -33,6 +37,7 @@ slint = { workspace = true, default-features = false, features = [
   "raw-window-handle-06",
   "compat-1-2",
 ] }
+tokio = { workspace = true, features = ["rt"] }
 tray-icon = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]

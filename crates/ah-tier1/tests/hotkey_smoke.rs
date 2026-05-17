@@ -8,7 +8,7 @@ use slint::platform::{Key, WindowEvent};
 fn synthetic_hotkey_shows_window_and_dismisses_it() {
     i_slint_backend_testing::init_no_event_loop();
 
-    let controller = LauncherController::new().expect("create launcher");
+    let controller = LauncherController::new_for_test().expect("create launcher");
     assert!(!controller.is_visible());
 
     controller.handle_hotkey_activated().expect("synthetic hotkey shows window");
@@ -38,7 +38,7 @@ fn synthetic_hotkey_shows_window_and_dismisses_it() {
 fn prompt_enter_requests_submit_while_shift_enter_inserts_newline() {
     i_slint_backend_testing::init_no_event_loop();
 
-    let controller = LauncherController::new().expect("create launcher");
+    let controller = LauncherController::new_for_test().expect("create launcher");
     controller.show().expect("show launcher");
 
     controller.set_prompt_text_for_test("fix tests");
@@ -71,10 +71,65 @@ fn prompt_enter_requests_submit_while_shift_enter_inserts_newline() {
 }
 
 #[test]
+fn prompt_enter_accepts_autocomplete_before_submit() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    controller.show().expect("show launcher");
+
+    controller.set_prompt_text_for_test("run /test");
+    controller.invoke_prompt_changed_for_test("run /test");
+    assert!(controller.autocomplete_visible_for_test());
+    assert_eq!(
+        controller.autocomplete_row_replacements_for_test()[0],
+        "/test-rust"
+    );
+
+    controller.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+
+    assert_eq!(controller.submit_count_for_test(), 0);
+    assert_eq!(controller.prompt_text_for_test(), "run /test-rust");
+
+    controller.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+
+    assert_eq!(controller.submit_count_for_test(), 1);
+    assert_eq!(
+        controller.last_submitted_prompt_for_test().as_deref(),
+        Some("run /test-rust")
+    );
+}
+
+#[test]
+fn autocomplete_callback_wires_file_rows_and_ghost_text() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+
+    controller.invoke_prompt_changed_for_test("open @view");
+
+    assert!(controller.autocomplete_visible_for_test());
+    assert_eq!(
+        controller.autocomplete_row_replacements_for_test()[0],
+        "@crates/ah-tier1/src/view_model.rs"
+    );
+    assert_eq!(
+        controller.autocomplete_ghost_text_for_test(),
+        "@crates/ah-tier1/src/view_model.rs"
+    );
+
+    let accepted = controller.invoke_autocomplete_accept_for_test("open @view");
+    assert_eq!(accepted, "open @crates/ah-tier1/src/view_model.rs");
+}
+
+#[test]
 fn selector_callbacks_refresh_slint_models() {
     i_slint_backend_testing::init_no_event_loop();
 
-    let controller = LauncherController::new().expect("create launcher");
+    let controller = LauncherController::new_for_test().expect("create launcher");
 
     controller.invoke_agent_filter_changed_for_test("cld");
     assert_eq!(controller.agent_row_ids_for_test(), vec!["claude-code"]);
@@ -97,8 +152,16 @@ fn selector_callbacks_refresh_slint_models() {
         Some("dotfiles")
     );
     assert_eq!(
+        controller.selected_repo_validation_for_test().as_deref(),
+        Some("checking")
+    );
+    assert_eq!(
         controller.selected_branch_for_test().as_deref(),
         Some("current")
+    );
+    assert_eq!(
+        controller.selected_branch_validation_for_test().as_deref(),
+        Some("checking")
     );
 
     controller.invoke_branch_selected_for_test("nix");

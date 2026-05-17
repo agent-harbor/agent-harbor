@@ -1047,15 +1047,15 @@ first-run Accessibility prompting, or Apple Silicon TTFP.
 
 ##### M12e — Autocomplete (`@` files, `/` workflows) + validation states
 
-- [ ] L5a `@` in the textarea opens a fuzzy-search popup over the
-      repo's files (using the existing `RepositoriesEnumerator`
+- [x] L5a `@` in the textarea opens a fuzzy-search popup over the
+      repo's files (using the existing `WorkspaceFilesEnumerator`
       surface from `ah-core`). Inserts `@<path>` on Enter.
-- [ ] L5b `/` opens a workflow picker (using `WorkflowProcessor`
-      from `ah-core`).
-- [ ] L5c Repo/branch selectors show validation spinner → green
+- [x] L5b `/` opens a workflow picker (using `WorkflowProcessor`
+      from `ah-workflows`).
+- [x] L5c Repo/branch selectors show validation spinner → green
       check / red X (per WebUI-PRD.md §_Repository Selector Details_
       / §_Branch Selector Details_).
-- [ ] L5d Ghost-text inline suggestion ahead of the cursor when the
+- [x] L5d Ghost-text inline suggestion ahead of the cursor when the
       autocomplete popup has a match.
 
 ##### M12f — Advanced options modal + submission flow (Tier-2 RPC)

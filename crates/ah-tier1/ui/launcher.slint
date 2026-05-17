@@ -22,6 +22,15 @@ export struct SelectorOption {
     label: string,
     detail: string,
     selected: bool,
+    validation-state: string,
+}
+
+export struct AutocompleteRow {
+    label: string,
+    detail: string,
+    replacement: string,
+    kind: string,
+    highlighted: bool,
 }
 
 component SectionLabel inherits Text {
@@ -41,6 +50,7 @@ component SelectorRow inherits Rectangle {
     in property <string> label;
     in property <string> detail;
     in property <bool> selected;
+    in property <string> validation-state;
     callback clicked();
 
     height: 34px;
@@ -71,6 +81,16 @@ component SelectorRow inherits Rectangle {
             horizontal-stretch: 1;
             overflow: elide;
         }
+
+        Text {
+            width: 26px;
+            text: root.validation-state == "checking" ? "..." : root.validation-state == "valid" ? "OK" : root.validation-state == "invalid" ? "X" : "";
+            color: root.validation-state == "valid" ? #4ade80 : root.validation-state == "invalid" ? #fb7185 : #38bdf8;
+            font-size: 12px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 
     touch := TouchArea {
@@ -84,6 +104,10 @@ export component LauncherWindow inherits Window {
     callback request-hide();
     callback request-submit(string);
     callback drive-focus-loss-for-test();
+    callback prompt-changed(string);
+    callback autocomplete-navigate(int);
+    callback autocomplete-accept(string) -> string;
+    callback autocomplete-dismiss();
     callback agent-filter-changed(string);
     callback agent-navigate(int);
     callback agent-add-highlighted();
@@ -97,6 +121,9 @@ export component LauncherWindow inherits Window {
     in property <[SelectedAgentBadge]> selected-agent-badges;
     in property <[SelectorOption]> repo-options;
     in property <[SelectorOption]> branch-options;
+    in property <[AutocompleteRow]> autocomplete-rows;
+    in property <bool> autocomplete-visible;
+    in property <string> autocomplete-ghost-text;
 
     title: "Agent Harbor";
     width: 800px;
@@ -161,15 +188,100 @@ export component LauncherWindow inherits Window {
                     font-size: 15px;
                     wrap: word-wrap;
 
+                    edited(text) => {
+                        root.prompt-changed(text);
+                    }
+
                     key-pressed(event) => {
                         if (event.text == Key.Escape) {
+                            root.autocomplete-dismiss();
                             root.request-hide();
                             accept
+                        } else if (root.autocomplete-visible && event.text == Key.UpArrow) {
+                            root.autocomplete-navigate(-1);
+                            accept
+                        } else if (root.autocomplete-visible && event.text == Key.DownArrow) {
+                            root.autocomplete-navigate(1);
+                            accept
                         } else if (event.text == Key.Return && !event.modifiers.shift) {
-                            root.request-submit(root.prompt-text);
+                            if (root.autocomplete-visible) {
+                                root.prompt-text = root.autocomplete-accept(root.prompt-text);
+                            } else {
+                                root.request-submit(root.prompt-text);
+                            }
                             accept
                         } else {
                             reject
+                        }
+                    }
+                }
+
+                Text {
+                    x: 18px;
+                    y: 46px;
+                    width: parent.width - 36px;
+                    height: 20px;
+                    text: root.autocomplete-visible ? root.autocomplete-ghost-text : "";
+                    color: #6ee7b7;
+                    font-size: 13px;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    visible: root.autocomplete-visible;
+                    x: 12px;
+                    y: 72px;
+                    width: parent.width - 24px;
+                    height: 120px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #2f4f5f;
+                    background: #111923;
+
+                    VerticalLayout {
+                        padding: 5px;
+                        spacing: 4px;
+
+                        for row in root.autocomplete-rows: Rectangle {
+                            height: 26px;
+                            border-radius: 5px;
+                            background: row.highlighted ? #203442 : #111923;
+                            border-width: row.highlighted ? 1px : 0px;
+                            border-color: #36d1dc;
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 8px;
+
+                                Text {
+                                    width: 52px;
+                                    text: row.kind == "file" ? "@" : "/";
+                                    color: row.kind == "file" ? #86efac : #c4b5fd;
+                                    font-size: 13px;
+                                    font-weight: 800;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: row.label;
+                                    color: #f4fbff;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: row.detail;
+                                    color: #8c98a8;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
                         }
                     }
                 }
@@ -197,6 +309,7 @@ export component LauncherWindow inherits Window {
                                 label: repo.label;
                                 detail: repo.detail;
                                 selected: repo.selected;
+                                validation-state: repo.validation-state;
                                 clicked => {
                                     root.repo-selected(repo.id);
                                 }
@@ -224,6 +337,7 @@ export component LauncherWindow inherits Window {
                                 label: branch.label;
                                 detail: branch.detail;
                                 selected: branch.selected;
+                                validation-state: branch.validation-state;
                                 clicked => {
                                     root.branch-selected(branch.id);
                                 }

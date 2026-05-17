@@ -33,8 +33,10 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString,
 mod view_model;
 
 pub use view_model::{
-    AgentDefinition, AgentOptionView, BranchDefinition, LauncherViewModel, RepoDefinition,
-    SelectedAgentView, SelectorOptionView,
+    AgentDefinition, AgentOptionView, AutocompleteKind, AutocompleteOptionView,
+    AutocompleteSnapshot, BranchDefinition, FileAutocompleteDefinition, LauncherViewModel,
+    PromptEnterResult, RepoDefinition, SelectedAgentView, SelectorOptionView, ValidationState,
+    WorkflowAutocompleteDefinition,
 };
 
 slint::include_modules!();
@@ -287,8 +289,17 @@ impl LauncherController {
     /// handlers. The window is not shown until [`Self::show`] or
     /// [`Self::toggle`] is called.
     pub fn new() -> anyhow::Result<Self> {
+        Self::with_view_model(LauncherViewModel::current_workspace_fixture())
+    }
+
+    #[doc(hidden)]
+    pub fn new_for_test() -> anyhow::Result<Self> {
+        Self::with_view_model(LauncherViewModel::fixture())
+    }
+
+    fn with_view_model(view_model: LauncherViewModel) -> anyhow::Result<Self> {
         let ui = LauncherWindow::new().context("failed to create Slint launcher window")?;
-        let view_model = Rc::new(RefCell::new(LauncherViewModel::fixture()));
+        let view_model = Rc::new(RefCell::new(view_model));
         sync_view_model_to_ui(&ui, &view_model.borrow());
 
         let visible = Arc::new(AtomicBool::new(false));
@@ -321,6 +332,46 @@ impl LauncherController {
             view_model_for_submit.borrow_mut().request_submit(prompt.as_str());
             if let Some(ui) = weak_for_submit.upgrade() {
                 sync_view_model_to_ui(&ui, &view_model_for_submit.borrow());
+            }
+        });
+
+        let weak_for_prompt = ui.as_weak();
+        let view_model_for_prompt = Rc::clone(&view_model);
+        ui.on_prompt_changed(move |prompt| {
+            view_model_for_prompt.borrow_mut().update_prompt_autocomplete(prompt.as_str());
+            if let Some(ui) = weak_for_prompt.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_prompt.borrow());
+            }
+        });
+
+        let weak_for_autocomplete_nav = ui.as_weak();
+        let view_model_for_autocomplete_nav = Rc::clone(&view_model);
+        ui.on_autocomplete_navigate(move |delta| {
+            view_model_for_autocomplete_nav.borrow_mut().navigate_autocomplete(delta);
+            if let Some(ui) = weak_for_autocomplete_nav.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_autocomplete_nav.borrow());
+            }
+        });
+
+        let weak_for_autocomplete_accept = ui.as_weak();
+        let view_model_for_autocomplete_accept = Rc::clone(&view_model);
+        ui.on_autocomplete_accept(move |prompt| {
+            let next_prompt = view_model_for_autocomplete_accept
+                .borrow_mut()
+                .accept_autocomplete(prompt.as_str())
+                .unwrap_or_else(|| prompt.to_string());
+            if let Some(ui) = weak_for_autocomplete_accept.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_autocomplete_accept.borrow());
+            }
+            shared(next_prompt)
+        });
+
+        let weak_for_autocomplete_dismiss = ui.as_weak();
+        let view_model_for_autocomplete_dismiss = Rc::clone(&view_model);
+        ui.on_autocomplete_dismiss(move || {
+            view_model_for_autocomplete_dismiss.borrow_mut().dismiss_autocomplete();
+            if let Some(ui) = weak_for_autocomplete_dismiss.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_autocomplete_dismiss.borrow());
             }
         });
 
@@ -454,6 +505,39 @@ impl LauncherController {
     }
 
     #[doc(hidden)]
+    pub fn invoke_prompt_changed_for_test(&self, prompt: &str) {
+        self.ui.invoke_prompt_changed(prompt.into());
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_autocomplete_navigate_for_test(&self, delta: i32) {
+        self.ui.invoke_autocomplete_navigate(delta);
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_autocomplete_accept_for_test(&self, prompt: &str) -> String {
+        self.ui.invoke_autocomplete_accept(prompt.into()).to_string()
+    }
+
+    #[doc(hidden)]
+    pub fn autocomplete_row_replacements_for_test(&self) -> Vec<String> {
+        collect_model(self.ui.get_autocomplete_rows())
+            .into_iter()
+            .map(|row| row.replacement.to_string())
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn autocomplete_visible_for_test(&self) -> bool {
+        self.ui.get_autocomplete_visible()
+    }
+
+    #[doc(hidden)]
+    pub fn autocomplete_ghost_text_for_test(&self) -> String {
+        self.ui.get_autocomplete_ghost_text().to_string()
+    }
+
+    #[doc(hidden)]
     pub fn invoke_agent_filter_changed_for_test(&self, filter: &str) {
         self.ui.invoke_agent_filter_changed(filter.into());
     }
@@ -515,6 +599,22 @@ impl LauncherController {
             .map(|branch| branch.id.to_string())
     }
 
+    #[doc(hidden)]
+    pub fn selected_repo_validation_for_test(&self) -> Option<String> {
+        collect_model(self.ui.get_repo_options())
+            .into_iter()
+            .find(|repo| repo.selected)
+            .map(|repo| repo.validation_state.to_string())
+    }
+
+    #[doc(hidden)]
+    pub fn selected_branch_validation_for_test(&self) -> Option<String> {
+        collect_model(self.ui.get_branch_options())
+            .into_iter()
+            .find(|branch| branch.selected)
+            .map(|branch| branch.validation_state.to_string())
+    }
+
     fn weak(&self) -> slint::Weak<LauncherWindow> {
         self.ui.as_weak()
     }
@@ -542,6 +642,13 @@ fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
     ui.set_branch_options(to_model(
         view_model.branch_options().into_iter().map(to_selector_option).collect(),
     ));
+    ui.set_autocomplete_visible(view_model.autocomplete_visible());
+    ui.set_autocomplete_rows(to_model(
+        view_model.autocomplete_options().into_iter().map(to_autocomplete_row).collect(),
+    ));
+    ui.set_autocomplete_ghost_text(
+        view_model.autocomplete_ghost_text(ui.get_prompt_text().as_str()).into(),
+    );
 }
 
 fn to_model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -576,6 +683,17 @@ fn to_selector_option(option: SelectorOptionView) -> SelectorOption {
         label: shared(option.label),
         detail: shared(option.detail),
         selected: option.selected,
+        validation_state: shared(option.validation_state.as_str().to_owned()),
+    }
+}
+
+fn to_autocomplete_row(option: AutocompleteOptionView) -> AutocompleteRow {
+    AutocompleteRow {
+        label: shared(option.label),
+        detail: shared(option.detail),
+        replacement: shared(option.replacement),
+        kind: shared(option.kind.as_str().to_owned()),
+        highlighted: option.highlighted,
     }
 }
 
