@@ -1060,18 +1060,30 @@ first-run Accessibility prompting, or Apple Silicon TTFP.
 
 ##### M12f — Advanced options modal + submission flow (Tier-2 RPC)
 
-- [ ] L6a Advanced Options modal popup (execution strategy, max
+- [x] L6a Advanced Options modal popup (execution strategy, max
       iterations, review mode, timeout, delivery, attachments) per
       WebUI-PRD.md §_Advanced Options Modal_.
 - [ ] L6b Submission: Tier-1 calls `ensure_daemon_running` (M3),
       gets a control-socket stream, sends `LaunchTask` over the M4
       RPC with the captured `TaskLaunchParams`, awaits success,
       closes the window.
-- [ ] L6c Failure path: if Tier-2 launch_task fails, show an error
+- [x] L6c Failure path: if Tier-2 launch_task fails, show an error
       banner inside the InstructionsCard rather than dismissing.
 - [ ] L6d Integration test (using in-process Tier-2 daemon via
       `AH_DAEMON_INPROC=1`) that drives a synthetic submit and
       asserts the daemon received the corresponding RPC.
+
+      M12f update: Tier-1 now has a real Advanced Options overlay,
+      model-backed `TaskLaunchParams` construction/validation, an
+      injectable launch client boundary, and production submission code
+      that calls `ensure_daemon_running`, connects `RpcTaskManager`, and
+      calls `TaskManager::launch_task`. Success and failure are covered
+      with injected-client tests, including an integration-style boundary
+      test that asserts the submitted `TaskLaunchParams`. L6b/L6d remain
+      unchecked because the daemon-side production `launch_task` path is
+      still expected to return the known
+      `launch_task moved to ah-tui-multiplexer's SessionLauncher`
+      failure, so end-to-end production acceptance has not been claimed.
 
 ##### M12g — System tray presence + Tier-1 daemonization
 

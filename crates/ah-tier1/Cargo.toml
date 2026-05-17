@@ -25,6 +25,8 @@ tray = ["dep:tray-icon", "tray-icon/gtk"]
 
 [dependencies]
 ah-core = { workspace = true }
+ah-daemon = { workspace = true }
+ah-domain-types = { workspace = true }
 ah-repo = { workspace = true }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }

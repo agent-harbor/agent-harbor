@@ -1,9 +1,17 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use ah_core::{EmptyWorkspaceFilesEnumerator, RepositoryFile, WorkspaceFilesEnumerator};
+use ah_core::{
+    EmptyWorkspaceFilesEnumerator, RepositoryFile, SplitMode, WorkspaceFilesEnumerator,
+    task_manager::{StartingPoint, TaskLaunchParams},
+};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_repo::VcsRepo;
 use ah_workflows::{
     WorkflowCommand, WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator,
@@ -201,6 +209,202 @@ pub struct SelectorOptionView {
     pub validation_state: ValidationState,
 }
 
+/// Advanced launch options exposed by the Tier-1 launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvancedOptions {
+    pub split_mode: AdvancedSplitMode,
+    pub workspace_mode: AdvancedWorkspaceMode,
+    pub timeout_minutes: i32,
+    pub record_mode: bool,
+    pub delivery: AdvancedDelivery,
+    pub allow_web_search: bool,
+    pub allow_network: bool,
+    pub allow_containers: bool,
+    pub context_summary: String,
+    pub attachments: String,
+}
+
+impl Default for AdvancedOptions {
+    fn default() -> Self {
+        Self {
+            split_mode: AdvancedSplitMode::None,
+            workspace_mode: AdvancedWorkspaceMode::Isolated,
+            timeout_minutes: 60,
+            record_mode: true,
+            delivery: AdvancedDelivery::TaskFiles,
+            allow_web_search: false,
+            allow_network: true,
+            allow_containers: false,
+            context_summary: String::new(),
+            attachments: String::new(),
+        }
+    }
+}
+
+/// Split behavior for new task panes/windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvancedSplitMode {
+    None,
+    Horizontal,
+    Vertical,
+    Auto,
+}
+
+impl AdvancedSplitMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "New window",
+            Self::Horizontal => "Horizontal split",
+            Self::Vertical => "Vertical split",
+            Self::Auto => "Auto split",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::None => Self::Horizontal,
+            Self::Horizontal => Self::Vertical,
+            Self::Vertical => Self::Auto,
+            Self::Auto => Self::None,
+        }
+    }
+}
+
+impl From<AdvancedSplitMode> for SplitMode {
+    fn from(value: AdvancedSplitMode) -> Self {
+        match value {
+            AdvancedSplitMode::None => Self::None,
+            AdvancedSplitMode::Horizontal => Self::Horizontal,
+            AdvancedSplitMode::Vertical => Self::Vertical,
+            AdvancedSplitMode::Auto => Self::Auto,
+        }
+    }
+}
+
+/// Workspace isolation mode for the launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvancedWorkspaceMode {
+    Isolated,
+    CowOverlay,
+    Worktree,
+    InPlace,
+}
+
+impl AdvancedWorkspaceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Isolated => "isolated",
+            Self::CowOverlay => "cow-overlay",
+            Self::Worktree => "worktree",
+            Self::InPlace => "in-place",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Isolated => "Isolated",
+            Self::CowOverlay => "CoW overlay",
+            Self::Worktree => "Worktree",
+            Self::InPlace => "In place",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Isolated => Self::CowOverlay,
+            Self::CowOverlay => Self::Worktree,
+            Self::Worktree => Self::InPlace,
+            Self::InPlace => Self::Isolated,
+        }
+    }
+}
+
+impl From<AdvancedWorkspaceMode> for ah_core::WorkingCopyMode {
+    fn from(value: AdvancedWorkspaceMode) -> Self {
+        match value {
+            AdvancedWorkspaceMode::Isolated => Self::Isolated,
+            AdvancedWorkspaceMode::CowOverlay => Self::CowOverlay,
+            AdvancedWorkspaceMode::Worktree => Self::Worktree,
+            AdvancedWorkspaceMode::InPlace => Self::InPlace,
+        }
+    }
+}
+
+/// Delivery behavior requested for the task result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvancedDelivery {
+    TaskFiles,
+    MetadataCommits,
+    NotifyOnly,
+}
+
+impl AdvancedDelivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskFiles => "task-files",
+            Self::MetadataCommits => "metadata-commits",
+            Self::NotifyOnly => "notify-only",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TaskFiles => "Task files",
+            Self::MetadataCommits => "Metadata commits",
+            Self::NotifyOnly => "Notify only",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::TaskFiles => Self::MetadataCommits,
+            Self::MetadataCommits => Self::NotifyOnly,
+            Self::NotifyOnly => Self::TaskFiles,
+        }
+    }
+}
+
+/// Validation failures from building launch parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchParamsValidationError {
+    EmptyPrompt,
+    MissingRepository,
+    InvalidRepository(String),
+    MissingBranch,
+    InvalidBranch(String),
+    NoAgentsSelected,
+    InvalidAgent(String),
+    InvalidTimeout,
+    Builder(String),
+}
+
+impl std::fmt::Display for LaunchParamsValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyPrompt => write!(f, "Prompt cannot be empty"),
+            Self::MissingRepository => write!(f, "Select a repository"),
+            Self::InvalidRepository(repo) => write!(f, "Selected repository is invalid: {repo}"),
+            Self::MissingBranch => write!(f, "Select a branch"),
+            Self::InvalidBranch(branch) => write!(f, "Selected branch is invalid: {branch}"),
+            Self::NoAgentsSelected => write!(f, "Select at least one agent"),
+            Self::InvalidAgent(agent) => write!(f, "Selected agent is invalid: {agent}"),
+            Self::InvalidTimeout => write!(f, "Timeout must be between 1 and 1440 minutes"),
+            Self::Builder(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchParamsValidationError {}
+
 /// Testable state and behavior for the M12d coding-task selector skeleton.
 #[derive(Debug, Clone)]
 pub struct LauncherViewModel {
@@ -215,6 +419,10 @@ pub struct LauncherViewModel {
     active_autocomplete: Option<ActiveAutocomplete>,
     submit_count: u64,
     last_submitted_prompt: Option<String>,
+    advanced_options: AdvancedOptions,
+    advanced_options_visible: bool,
+    launch_error: Option<String>,
+    submitting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +471,7 @@ impl LauncherViewModel {
     }
 
     fn fixture_with_autocomplete(autocomplete: AutocompleteSnapshot) -> Self {
+        let fixture_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         Self::new_with_autocomplete(
             vec![
                 AgentDefinition {
@@ -294,7 +503,7 @@ impl LauncherViewModel {
                 RepoDefinition {
                     id: "agent-harbor".to_owned(),
                     name: "agent-harbor".to_owned(),
-                    detail: "~/blocksense/agent-harbor".to_owned(),
+                    detail: fixture_repo.display().to_string(),
                     branches: vec![
                         BranchDefinition {
                             id: "current".to_owned(),
@@ -313,7 +522,7 @@ impl LauncherViewModel {
                 RepoDefinition {
                     id: "dotfiles".to_owned(),
                     name: "dotfiles".to_owned(),
-                    detail: "~/dotfiles".to_owned(),
+                    detail: fixture_repo.display().to_string(),
                     branches: vec![
                         BranchDefinition {
                             id: "current".to_owned(),
@@ -391,6 +600,10 @@ impl LauncherViewModel {
             active_autocomplete: None,
             submit_count: 0,
             last_submitted_prompt: None,
+            advanced_options: AdvancedOptions::default(),
+            advanced_options_visible: false,
+            launch_error: None,
+            submitting: false,
         }
     }
 
@@ -504,6 +717,179 @@ impl LauncherViewModel {
 
     pub fn last_submitted_prompt(&self) -> Option<&str> {
         self.last_submitted_prompt.as_deref()
+    }
+
+    pub fn advanced_options(&self) -> &AdvancedOptions {
+        &self.advanced_options
+    }
+
+    pub fn advanced_options_visible(&self) -> bool {
+        self.advanced_options_visible
+    }
+
+    pub fn show_advanced_options(&mut self) {
+        self.advanced_options_visible = true;
+    }
+
+    pub fn hide_advanced_options(&mut self) {
+        self.advanced_options_visible = false;
+    }
+
+    pub fn cycle_split_mode(&mut self) {
+        self.advanced_options.split_mode = self.advanced_options.split_mode.next();
+    }
+
+    pub fn cycle_workspace_mode(&mut self) {
+        self.advanced_options.workspace_mode = self.advanced_options.workspace_mode.next();
+    }
+
+    pub fn adjust_timeout_minutes(&mut self, delta: i32) {
+        self.advanced_options.timeout_minutes =
+            (self.advanced_options.timeout_minutes + delta).clamp(1, 1440);
+    }
+
+    pub fn set_record_mode(&mut self, enabled: bool) {
+        self.advanced_options.record_mode = enabled;
+    }
+
+    pub fn cycle_delivery(&mut self) {
+        self.advanced_options.delivery = self.advanced_options.delivery.next();
+    }
+
+    pub fn set_allow_web_search(&mut self, enabled: bool) {
+        self.advanced_options.allow_web_search = enabled;
+    }
+
+    pub fn set_allow_network(&mut self, enabled: bool) {
+        self.advanced_options.allow_network = enabled;
+    }
+
+    pub fn set_allow_containers(&mut self, enabled: bool) {
+        self.advanced_options.allow_containers = enabled;
+    }
+
+    pub fn set_context_summary(&mut self, value: impl Into<String>) {
+        self.advanced_options.context_summary = value.into();
+    }
+
+    pub fn set_attachments(&mut self, value: impl Into<String>) {
+        self.advanced_options.attachments = value.into();
+    }
+
+    pub fn launch_error(&self) -> Option<&str> {
+        self.launch_error.as_deref()
+    }
+
+    pub fn submitting(&self) -> bool {
+        self.submitting
+    }
+
+    pub fn mark_submission_started(&mut self) {
+        self.submitting = true;
+        self.launch_error = None;
+    }
+
+    pub fn mark_submission_succeeded(&mut self) {
+        self.submitting = false;
+        self.launch_error = None;
+    }
+
+    pub fn mark_submission_failed(&mut self, error: impl Into<String>) {
+        self.submitting = false;
+        self.launch_error = Some(error.into());
+    }
+
+    pub fn build_task_launch_params(
+        &self,
+        prompt: &str,
+    ) -> Result<TaskLaunchParams, LaunchParamsValidationError> {
+        let description = prompt.trim();
+        if description.is_empty() {
+            return Err(LaunchParamsValidationError::EmptyPrompt);
+        }
+
+        let repo = self.selected_repo().ok_or(LaunchParamsValidationError::MissingRepository)?;
+        let repository = resolve_repository_detail(&repo.detail)
+            .ok_or_else(|| LaunchParamsValidationError::InvalidRepository(repo.detail.clone()))?;
+
+        let branch = self.selected_branch().ok_or(LaunchParamsValidationError::MissingBranch)?;
+        if branch.validation_state == ValidationState::Invalid {
+            return Err(LaunchParamsValidationError::InvalidBranch(
+                branch.name.clone(),
+            ));
+        }
+        let branch_name = if branch.id == "current" {
+            "HEAD".to_owned()
+        } else {
+            branch.name.trim().to_owned()
+        };
+        if branch_name.is_empty() {
+            return Err(LaunchParamsValidationError::MissingBranch);
+        }
+
+        let models = self.selected_agent_choices()?;
+        if models.is_empty() {
+            return Err(LaunchParamsValidationError::NoAgentsSelected);
+        }
+        let agent_type = models[0].agent.software;
+        let timeout_minutes = self.advanced_options.timeout_minutes;
+        if !(1..=1440).contains(&timeout_minutes) {
+            return Err(LaunchParamsValidationError::InvalidTimeout);
+        }
+
+        let mut labels = Vec::new();
+        let context_summary = self.advanced_options.context_summary.trim();
+        if !context_summary.is_empty() {
+            labels.push(("context_summary".to_owned(), context_summary.to_owned()));
+        }
+        let attachments = self.advanced_options.attachments.trim();
+        if !attachments.is_empty() {
+            labels.push(("attachments".to_owned(), attachments.to_owned()));
+        }
+
+        let mut builder = TaskLaunchParams::builder()
+            .starting_point(StartingPoint::RepositoryBranch {
+                repository,
+                branch: branch_name,
+            })
+            .working_copy_mode(self.advanced_options.workspace_mode.into())
+            .description(description.to_owned())
+            .agents(models)
+            .agent_type(agent_type)
+            .split_mode(self.advanced_options.split_mode.into())
+            .focus(false)
+            .record(self.advanced_options.record_mode)
+            .record_output(self.advanced_options.record_mode)
+            .timeout(format!("{}m", timeout_minutes))
+            .delivery_method(self.advanced_options.delivery.as_str().to_owned())
+            .allow_egress(self.advanced_options.allow_network)
+            .allow_web_search(self.advanced_options.allow_web_search)
+            .allow_containers(self.advanced_options.allow_containers)
+            .task_id(next_task_id());
+
+        builder = match self.advanced_options.delivery {
+            AdvancedDelivery::TaskFiles => builder
+                .create_task_files(true)
+                .create_metadata_commits(false)
+                .notifications(false),
+            AdvancedDelivery::MetadataCommits => builder
+                .create_task_files(false)
+                .create_metadata_commits(true)
+                .notifications(false),
+            AdvancedDelivery::NotifyOnly => builder
+                .create_task_files(false)
+                .create_metadata_commits(false)
+                .notifications(true),
+        };
+
+        if !labels.is_empty() {
+            builder = builder.labels(labels);
+        }
+        if let Some(title) = task_title(description) {
+            builder = builder.title(title);
+        }
+
+        builder.build().map_err(LaunchParamsValidationError::Builder)
     }
 
     pub fn update_prompt_autocomplete(&mut self, prompt: &str) {
@@ -686,6 +1072,40 @@ impl LauncherViewModel {
         self.repos.iter().find(|repo| repo.id == self.selected_repo_id)
     }
 
+    fn selected_branch(&self) -> Option<&BranchDefinition> {
+        self.selected_repo().and_then(|repo| {
+            repo.branches.iter().find(|branch| branch.id == self.selected_branch_id)
+        })
+    }
+
+    fn selected_agent_choices(&self) -> Result<Vec<AgentChoice>, LaunchParamsValidationError> {
+        self.agents
+            .iter()
+            .filter_map(|agent| {
+                self.selected_agents
+                    .get(&agent.id)
+                    .copied()
+                    .filter(|count| *count > 0)
+                    .map(|count| (agent, count))
+            })
+            .map(|(agent, count)| {
+                let software = agent_software_for_id(&agent.id)
+                    .ok_or_else(|| LaunchParamsValidationError::InvalidAgent(agent.id.clone()))?;
+                Ok(AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software,
+                        version: agent.version.clone(),
+                    },
+                    model: agent.id.clone(),
+                    count: count as usize,
+                    settings: BTreeMap::new().into_iter().collect(),
+                    display_name: Some(agent.name.clone()),
+                    acp_stdio_launch_command: None,
+                })
+            })
+            .collect()
+    }
+
     fn autocomplete_candidates(
         &self,
         kind: AutocompleteKind,
@@ -865,6 +1285,57 @@ fn fuzzy_match_one(query: &str, haystack: &str) -> bool {
     false
 }
 
+fn resolve_repository_detail(detail: &str) -> Option<String> {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        return Some(trimmed.to_owned());
+    }
+
+    let path = expand_home(trimmed);
+    path.canonicalize().ok().map(|path| path.display().to_string())
+}
+
+fn expand_home(value: &str) -> PathBuf {
+    if let Some(rest) = value.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(value)
+}
+
+fn agent_software_for_id(id: &str) -> Option<AgentSoftware> {
+    match id {
+        "codex" => Some(AgentSoftware::Codex),
+        "claude-code" => Some(AgentSoftware::Claude),
+        "opencode" => Some(AgentSoftware::Opencode),
+        "gemini-cli" => Some(AgentSoftware::Gemini),
+        _ => AgentSoftware::from_str_flexible(id),
+    }
+}
+
+fn task_title(description: &str) -> Option<String> {
+    let title = description
+        .lines()
+        .find(|line| !line.trim().is_empty())?
+        .trim()
+        .chars()
+        .take(80)
+        .collect::<String>();
+    (!title.is_empty()).then_some(title)
+}
+
+fn next_task_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    format!("tier1-{millis}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,6 +1409,143 @@ mod tests {
 
         assert_eq!(model.submit_count(), 1);
         assert_eq!(model.last_submitted_prompt(), Some("fix the failing test"));
+    }
+
+    #[test]
+    fn advanced_options_state_changes_are_model_backed() {
+        let mut model = LauncherViewModel::fixture();
+
+        assert!(!model.advanced_options_visible());
+        model.show_advanced_options();
+        assert!(model.advanced_options_visible());
+
+        model.cycle_split_mode();
+        model.cycle_workspace_mode();
+        model.adjust_timeout_minutes(15);
+        model.set_record_mode(false);
+        model.cycle_delivery();
+        model.set_allow_web_search(true);
+        model.set_allow_network(false);
+        model.set_allow_containers(true);
+        model.set_context_summary("focus on tests");
+        model.set_attachments("@crates/ah-tier1/src/lib.rs");
+
+        let options = model.advanced_options();
+        assert_eq!(options.split_mode, AdvancedSplitMode::Horizontal);
+        assert_eq!(options.workspace_mode, AdvancedWorkspaceMode::CowOverlay);
+        assert_eq!(options.timeout_minutes, 75);
+        assert!(!options.record_mode);
+        assert_eq!(options.delivery, AdvancedDelivery::MetadataCommits);
+        assert!(options.allow_web_search);
+        assert!(!options.allow_network);
+        assert!(options.allow_containers);
+        assert_eq!(options.context_summary, "focus on tests");
+        assert_eq!(options.attachments, "@crates/ah-tier1/src/lib.rs");
+    }
+
+    #[test]
+    fn build_task_launch_params_maps_prompt_selectors_and_advanced_options() {
+        let mut model = LauncherViewModel::fixture();
+        model.add_highlighted_agent();
+        assert!(model.select_branch("main"));
+        model.cycle_split_mode();
+        model.cycle_workspace_mode();
+        model.adjust_timeout_minutes(30);
+        model.set_record_mode(false);
+        model.cycle_delivery();
+        model.set_allow_web_search(true);
+        model.set_allow_network(false);
+        model.set_allow_containers(true);
+        model.set_context_summary("summarize repo context");
+        model.set_attachments("@crates/ah-tier1/src/view_model.rs");
+
+        let params = model
+            .build_task_launch_params(" fix the failing launcher test ")
+            .expect("launch params");
+
+        assert_eq!(params.description(), "fix the failing launcher test");
+        assert_eq!(params.branch(), "main");
+        assert_eq!(params.models().len(), 1);
+        assert_eq!(params.models()[0].agent.software, AgentSoftware::Codex);
+        assert_eq!(params.models()[0].model, "codex");
+        assert_eq!(params.models()[0].count, 1);
+        assert_eq!(params.agent_type(), &AgentSoftware::Codex);
+        assert_eq!(params.split_mode(), &SplitMode::Horizontal);
+        assert_eq!(
+            params.working_copy_mode(),
+            &ah_core::WorkingCopyMode::CowOverlay
+        );
+        assert!(!params.record());
+        assert_eq!(params.record_output(), Some(false));
+        assert_eq!(params.timeout(), Some("90m"));
+        assert_eq!(params.delivery_method(), Some("metadata-commits"));
+        assert_eq!(params.allow_web_search(), Some(true));
+        assert_eq!(params.allow_egress(), Some(false));
+        assert_eq!(params.allow_containers(), Some(true));
+        assert_eq!(params.create_task_files(), Some(false));
+        assert_eq!(params.create_metadata_commits(), Some(true));
+        assert_eq!(params.notifications(), Some(false));
+        assert!(params.labels().expect("labels").contains(&(
+            "context_summary".to_owned(),
+            "summarize repo context".to_owned()
+        )));
+        assert!(params.labels().expect("labels").contains(&(
+            "attachments".to_owned(),
+            "@crates/ah-tier1/src/view_model.rs".to_owned()
+        )));
+    }
+
+    #[test]
+    fn build_task_launch_params_reports_validation_failures() {
+        let mut model = LauncherViewModel::fixture();
+        model.add_highlighted_agent();
+        assert_eq!(
+            model.build_task_launch_params("   ").unwrap_err(),
+            LaunchParamsValidationError::EmptyPrompt
+        );
+
+        let no_agents = LauncherViewModel::fixture();
+        assert_eq!(
+            no_agents.build_task_launch_params("do work").unwrap_err(),
+            LaunchParamsValidationError::NoAgentsSelected
+        );
+
+        let mut invalid_repo = LauncherViewModel::new(
+            vec![AgentDefinition {
+                id: "codex".to_owned(),
+                name: "Codex CLI".to_owned(),
+                provider: "OpenAI".to_owned(),
+                version: "local".to_owned(),
+            }],
+            vec![RepoDefinition {
+                id: "missing".to_owned(),
+                name: "missing".to_owned(),
+                detail: "/definitely/not/a/real/agent-harbor/repo".to_owned(),
+                branches: vec![BranchDefinition {
+                    id: "main".to_owned(),
+                    name: "main".to_owned(),
+                    detail: "base".to_owned(),
+                    validation_state: ValidationState::Valid,
+                }],
+            }],
+        );
+        invalid_repo.add_highlighted_agent();
+        assert!(matches!(
+            invalid_repo.build_task_launch_params("do work").unwrap_err(),
+            LaunchParamsValidationError::InvalidRepository(_)
+        ));
+
+        let mut invalid_branch = LauncherViewModel::fixture();
+        invalid_branch.add_highlighted_agent();
+        assert!(invalid_branch.set_branch_validation_state(
+            "agent-harbor",
+            "current",
+            ValidationState::Invalid
+        ));
+        assert!(matches!(
+            invalid_branch.build_task_launch_params("do work").unwrap_err(),
+            LaunchParamsValidationError::InvalidBranch(_)
+        ));
     }
 
     #[test]

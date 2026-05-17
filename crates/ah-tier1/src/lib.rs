@@ -8,21 +8,22 @@
 //! the form, tray, and Tier-2 RPC integration.
 
 use std::{
-    cell::RefCell,
     env,
     ffi::OsString,
+    future::Future,
     io::{BufRead, BufReader},
     path::PathBuf,
+    pin::Pin,
     process::{Child, Command, Stdio},
-    rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
 
+use ah_core::task_manager::{TaskLaunchParams, TaskManager};
 use anyhow::{Context, anyhow};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
@@ -33,8 +34,9 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString,
 mod view_model;
 
 pub use view_model::{
-    AgentDefinition, AgentOptionView, AutocompleteKind, AutocompleteOptionView,
-    AutocompleteSnapshot, BranchDefinition, FileAutocompleteDefinition, LauncherViewModel,
+    AdvancedDelivery, AdvancedOptions, AdvancedSplitMode, AdvancedWorkspaceMode, AgentDefinition,
+    AgentOptionView, AutocompleteKind, AutocompleteOptionView, AutocompleteSnapshot,
+    BranchDefinition, FileAutocompleteDefinition, LaunchParamsValidationError, LauncherViewModel,
     PromptEnterResult, RepoDefinition, SelectedAgentView, SelectorOptionView, ValidationState,
     WorkflowAutocompleteDefinition,
 };
@@ -107,6 +109,31 @@ pub enum Tier1Mode {
     /// Repeatedly synthesize the OS hotkey and measure from the runtime
     /// global-hotkey callback to Slint's first rendered frame.
     MeasureTtfp { cycles: usize, timeout: Duration },
+}
+
+type LaunchFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+/// Injectable launch boundary used by Tier-1 UI tests and production RPC.
+pub trait Tier1LaunchClient: Send + Sync {
+    fn launch_task(&self, params: TaskLaunchParams) -> LaunchFuture;
+}
+
+#[derive(Debug, Default)]
+struct DaemonRpcLaunchClient;
+
+impl Tier1LaunchClient for DaemonRpcLaunchClient {
+    fn launch_task(&self, params: TaskLaunchParams) -> LaunchFuture {
+        Box::pin(async move { submit_task_to_daemon(params).await })
+    }
+}
+
+#[derive(Debug, Default)]
+struct TestNoopLaunchClient;
+
+impl Tier1LaunchClient for TestNoopLaunchClient {
+    fn launch_task(&self, _params: TaskLaunchParams) -> LaunchFuture {
+        Box::pin(async { Err("test launch client not configured".to_owned()) })
+    }
 }
 
 impl Default for Tier1Config {
@@ -280,7 +307,7 @@ impl Tier1Config {
 /// Main-thread controller for the Slint launcher window.
 pub struct LauncherController {
     ui: LauncherWindow,
-    view_model: Rc<RefCell<LauncherViewModel>>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
     visible: Arc<AtomicBool>,
 }
 
@@ -289,18 +316,35 @@ impl LauncherController {
     /// handlers. The window is not shown until [`Self::show`] or
     /// [`Self::toggle`] is called.
     pub fn new() -> anyhow::Result<Self> {
-        Self::with_view_model(LauncherViewModel::current_workspace_fixture())
+        Self::with_view_model_and_client(
+            LauncherViewModel::current_workspace_fixture(),
+            Arc::new(DaemonRpcLaunchClient),
+            false,
+        )
     }
 
     #[doc(hidden)]
     pub fn new_for_test() -> anyhow::Result<Self> {
-        Self::with_view_model(LauncherViewModel::fixture())
+        Self::with_view_model_and_client(
+            LauncherViewModel::fixture(),
+            Arc::new(TestNoopLaunchClient),
+            true,
+        )
     }
 
-    fn with_view_model(view_model: LauncherViewModel) -> anyhow::Result<Self> {
+    #[doc(hidden)]
+    pub fn new_for_test_with_client(client: Arc<dyn Tier1LaunchClient>) -> anyhow::Result<Self> {
+        Self::with_view_model_and_client(LauncherViewModel::fixture(), client, true)
+    }
+
+    fn with_view_model_and_client(
+        view_model: LauncherViewModel,
+        launch_client: Arc<dyn Tier1LaunchClient>,
+        submit_inline: bool,
+    ) -> anyhow::Result<Self> {
         let ui = LauncherWindow::new().context("failed to create Slint launcher window")?;
-        let view_model = Rc::new(RefCell::new(view_model));
-        sync_view_model_to_ui(&ui, &view_model.borrow());
+        let view_model = Arc::new(Mutex::new(view_model));
+        sync_view_model_to_ui(&ui, &lock_view_model(&view_model));
 
         let visible = Arc::new(AtomicBool::new(false));
         let window = ui.window();
@@ -327,105 +371,310 @@ impl LauncherController {
         });
 
         let weak_for_submit = ui.as_weak();
-        let view_model_for_submit = Rc::clone(&view_model);
+        let view_model_for_submit = Arc::clone(&view_model);
+        let launch_client_for_submit = Arc::clone(&launch_client);
+        let visible_for_submit = Arc::clone(&visible);
         ui.on_request_submit(move |prompt| {
-            view_model_for_submit.borrow_mut().request_submit(prompt.as_str());
+            let params = {
+                let mut view_model = lock_view_model(&view_model_for_submit);
+                view_model.request_submit(prompt.as_str());
+                match view_model.build_task_launch_params(prompt.as_str()) {
+                    Ok(params) => {
+                        view_model.mark_submission_started();
+                        Ok(params)
+                    }
+                    Err(err) => {
+                        view_model.mark_submission_failed(err.to_string());
+                        Err(())
+                    }
+                }
+            };
             if let Some(ui) = weak_for_submit.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_submit.borrow());
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_submit));
+            }
+            if let Ok(params) = params {
+                if submit_inline {
+                    complete_submission(
+                        block_on_launch(Arc::clone(&launch_client_for_submit), params),
+                        Arc::clone(&view_model_for_submit),
+                        weak_for_submit.clone(),
+                        Arc::clone(&visible_for_submit),
+                    );
+                } else {
+                    spawn_submission(
+                        params,
+                        Arc::clone(&launch_client_for_submit),
+                        Arc::clone(&view_model_for_submit),
+                        weak_for_submit.clone(),
+                        Arc::clone(&visible_for_submit),
+                    );
+                }
             }
         });
 
         let weak_for_prompt = ui.as_weak();
-        let view_model_for_prompt = Rc::clone(&view_model);
+        let view_model_for_prompt = Arc::clone(&view_model);
         ui.on_prompt_changed(move |prompt| {
-            view_model_for_prompt.borrow_mut().update_prompt_autocomplete(prompt.as_str());
+            view_model_for_prompt
+                .lock()
+                .expect("launcher view model mutex poisoned")
+                .update_prompt_autocomplete(prompt.as_str());
             if let Some(ui) = weak_for_prompt.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_prompt.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_prompt.lock().expect("launcher view model mutex poisoned"),
+                );
             }
         });
 
         let weak_for_autocomplete_nav = ui.as_weak();
-        let view_model_for_autocomplete_nav = Rc::clone(&view_model);
+        let view_model_for_autocomplete_nav = Arc::clone(&view_model);
         ui.on_autocomplete_navigate(move |delta| {
-            view_model_for_autocomplete_nav.borrow_mut().navigate_autocomplete(delta);
+            view_model_for_autocomplete_nav
+                .lock()
+                .expect("launcher view model mutex poisoned")
+                .navigate_autocomplete(delta);
             if let Some(ui) = weak_for_autocomplete_nav.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_autocomplete_nav.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_autocomplete_nav
+                        .lock()
+                        .expect("launcher view model mutex poisoned"),
+                );
             }
         });
 
         let weak_for_autocomplete_accept = ui.as_weak();
-        let view_model_for_autocomplete_accept = Rc::clone(&view_model);
+        let view_model_for_autocomplete_accept = Arc::clone(&view_model);
         ui.on_autocomplete_accept(move |prompt| {
             let next_prompt = view_model_for_autocomplete_accept
-                .borrow_mut()
+                .lock()
+                .expect("launcher view model mutex poisoned")
                 .accept_autocomplete(prompt.as_str())
                 .unwrap_or_else(|| prompt.to_string());
             if let Some(ui) = weak_for_autocomplete_accept.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_autocomplete_accept.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_autocomplete_accept
+                        .lock()
+                        .expect("launcher view model mutex poisoned"),
+                );
             }
             shared(next_prompt)
         });
 
         let weak_for_autocomplete_dismiss = ui.as_weak();
-        let view_model_for_autocomplete_dismiss = Rc::clone(&view_model);
+        let view_model_for_autocomplete_dismiss = Arc::clone(&view_model);
         ui.on_autocomplete_dismiss(move || {
-            view_model_for_autocomplete_dismiss.borrow_mut().dismiss_autocomplete();
+            view_model_for_autocomplete_dismiss
+                .lock()
+                .expect("launcher view model mutex poisoned")
+                .dismiss_autocomplete();
             if let Some(ui) = weak_for_autocomplete_dismiss.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_autocomplete_dismiss.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_autocomplete_dismiss
+                        .lock()
+                        .expect("launcher view model mutex poisoned"),
+                );
             }
         });
 
         let weak_for_filter = ui.as_weak();
-        let view_model_for_filter = Rc::clone(&view_model);
+        let view_model_for_filter = Arc::clone(&view_model);
         ui.on_agent_filter_changed(move |filter| {
-            view_model_for_filter.borrow_mut().set_agent_filter(filter.as_str());
+            view_model_for_filter
+                .lock()
+                .expect("launcher view model mutex poisoned")
+                .set_agent_filter(filter.as_str());
             if let Some(ui) = weak_for_filter.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_filter.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_filter.lock().expect("launcher view model mutex poisoned"),
+                );
             }
         });
 
         let weak_for_nav = ui.as_weak();
-        let view_model_for_nav = Rc::clone(&view_model);
+        let view_model_for_nav = Arc::clone(&view_model);
         ui.on_agent_navigate(move |delta| {
-            view_model_for_nav.borrow_mut().navigate_agent(delta);
+            view_model_for_nav
+                .lock()
+                .expect("launcher view model mutex poisoned")
+                .navigate_agent(delta);
             if let Some(ui) = weak_for_nav.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_nav.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_nav.lock().expect("launcher view model mutex poisoned"),
+                );
             }
         });
 
         let weak_for_add = ui.as_weak();
-        let view_model_for_add = Rc::clone(&view_model);
+        let view_model_for_add = Arc::clone(&view_model);
         ui.on_agent_add_highlighted(move || {
-            view_model_for_add.borrow_mut().add_highlighted_agent();
+            view_model_for_add
+                .lock()
+                .expect("launcher view model mutex poisoned")
+                .add_highlighted_agent();
             if let Some(ui) = weak_for_add.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_add.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_add.lock().expect("launcher view model mutex poisoned"),
+                );
             }
         });
 
         let weak_for_adjust = ui.as_weak();
-        let view_model_for_adjust = Rc::clone(&view_model);
+        let view_model_for_adjust = Arc::clone(&view_model);
         ui.on_agent_adjust_highlighted_count(move |delta| {
-            view_model_for_adjust.borrow_mut().adjust_highlighted_agent_count(delta);
+            view_model_for_adjust
+                .lock()
+                .expect("launcher view model mutex poisoned")
+                .adjust_highlighted_agent_count(delta);
             if let Some(ui) = weak_for_adjust.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_adjust.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_adjust.lock().expect("launcher view model mutex poisoned"),
+                );
             }
         });
 
         let weak_for_repo = ui.as_weak();
-        let view_model_for_repo = Rc::clone(&view_model);
+        let view_model_for_repo = Arc::clone(&view_model);
         ui.on_repo_selected(move |repo_id| {
-            view_model_for_repo.borrow_mut().select_repo(repo_id.as_str());
+            view_model_for_repo
+                .lock()
+                .expect("launcher view model mutex poisoned")
+                .select_repo(repo_id.as_str());
             if let Some(ui) = weak_for_repo.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_repo.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_repo.lock().expect("launcher view model mutex poisoned"),
+                );
             }
         });
 
         let weak_for_branch = ui.as_weak();
-        let view_model_for_branch = Rc::clone(&view_model);
+        let view_model_for_branch = Arc::clone(&view_model);
         ui.on_branch_selected(move |branch_id| {
-            view_model_for_branch.borrow_mut().select_branch(branch_id.as_str());
+            view_model_for_branch
+                .lock()
+                .expect("launcher view model mutex poisoned")
+                .select_branch(branch_id.as_str());
             if let Some(ui) = weak_for_branch.upgrade() {
-                sync_view_model_to_ui(&ui, &view_model_for_branch.borrow());
+                sync_view_model_to_ui(
+                    &ui,
+                    &view_model_for_branch.lock().expect("launcher view model mutex poisoned"),
+                );
+            }
+        });
+
+        let weak_for_advanced_open = ui.as_weak();
+        let view_model_for_advanced_open = Arc::clone(&view_model);
+        ui.on_advanced_open(move || {
+            lock_view_model(&view_model_for_advanced_open).show_advanced_options();
+            if let Some(ui) = weak_for_advanced_open.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_advanced_open));
+            }
+        });
+
+        let weak_for_advanced_close = ui.as_weak();
+        let view_model_for_advanced_close = Arc::clone(&view_model);
+        ui.on_advanced_close(move || {
+            lock_view_model(&view_model_for_advanced_close).hide_advanced_options();
+            if let Some(ui) = weak_for_advanced_close.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_advanced_close));
+            }
+        });
+
+        let weak_for_split = ui.as_weak();
+        let view_model_for_split = Arc::clone(&view_model);
+        ui.on_advanced_cycle_split(move || {
+            lock_view_model(&view_model_for_split).cycle_split_mode();
+            if let Some(ui) = weak_for_split.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_split));
+            }
+        });
+
+        let weak_for_workspace = ui.as_weak();
+        let view_model_for_workspace = Arc::clone(&view_model);
+        ui.on_advanced_cycle_workspace(move || {
+            lock_view_model(&view_model_for_workspace).cycle_workspace_mode();
+            if let Some(ui) = weak_for_workspace.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_workspace));
+            }
+        });
+
+        let weak_for_timeout = ui.as_weak();
+        let view_model_for_timeout = Arc::clone(&view_model);
+        ui.on_advanced_timeout_adjust(move |delta| {
+            lock_view_model(&view_model_for_timeout).adjust_timeout_minutes(delta);
+            if let Some(ui) = weak_for_timeout.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_timeout));
+            }
+        });
+
+        let weak_for_record = ui.as_weak();
+        let view_model_for_record = Arc::clone(&view_model);
+        ui.on_advanced_record_mode_changed(move |enabled| {
+            lock_view_model(&view_model_for_record).set_record_mode(enabled);
+            if let Some(ui) = weak_for_record.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_record));
+            }
+        });
+
+        let weak_for_delivery = ui.as_weak();
+        let view_model_for_delivery = Arc::clone(&view_model);
+        ui.on_advanced_cycle_delivery(move || {
+            lock_view_model(&view_model_for_delivery).cycle_delivery();
+            if let Some(ui) = weak_for_delivery.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_delivery));
+            }
+        });
+
+        let weak_for_web_search = ui.as_weak();
+        let view_model_for_web_search = Arc::clone(&view_model);
+        ui.on_advanced_web_search_changed(move |enabled| {
+            lock_view_model(&view_model_for_web_search).set_allow_web_search(enabled);
+            if let Some(ui) = weak_for_web_search.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_web_search));
+            }
+        });
+
+        let weak_for_network = ui.as_weak();
+        let view_model_for_network = Arc::clone(&view_model);
+        ui.on_advanced_network_changed(move |enabled| {
+            lock_view_model(&view_model_for_network).set_allow_network(enabled);
+            if let Some(ui) = weak_for_network.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_network));
+            }
+        });
+
+        let weak_for_containers = ui.as_weak();
+        let view_model_for_containers = Arc::clone(&view_model);
+        ui.on_advanced_containers_changed(move |enabled| {
+            lock_view_model(&view_model_for_containers).set_allow_containers(enabled);
+            if let Some(ui) = weak_for_containers.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_containers));
+            }
+        });
+
+        let weak_for_context = ui.as_weak();
+        let view_model_for_context = Arc::clone(&view_model);
+        ui.on_advanced_context_summary_changed(move |value| {
+            lock_view_model(&view_model_for_context).set_context_summary(value.as_str());
+            if let Some(ui) = weak_for_context.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_context));
+            }
+        });
+
+        let weak_for_attachments = ui.as_weak();
+        let view_model_for_attachments = Arc::clone(&view_model);
+        ui.on_advanced_attachments_changed(move |value| {
+            lock_view_model(&view_model_for_attachments).set_attachments(value.as_str());
+            if let Some(ui) = weak_for_attachments.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_attachments));
             }
         });
 
@@ -485,13 +734,20 @@ impl LauncherController {
     /// Return how many prompt submit requests the UI has emitted.
     #[doc(hidden)]
     pub fn submit_count_for_test(&self) -> u64 {
-        self.view_model.borrow().submit_count()
+        self.view_model
+            .lock()
+            .expect("launcher view model mutex poisoned")
+            .submit_count()
     }
 
     /// Return the last prompt submitted through the UI skeleton.
     #[doc(hidden)]
     pub fn last_submitted_prompt_for_test(&self) -> Option<String> {
-        self.view_model.borrow().last_submitted_prompt().map(str::to_owned)
+        self.view_model
+            .lock()
+            .expect("launcher view model mutex poisoned")
+            .last_submitted_prompt()
+            .map(str::to_owned)
     }
 
     #[doc(hidden)]
@@ -615,6 +871,95 @@ impl LauncherController {
             .map(|branch| branch.validation_state.to_string())
     }
 
+    #[doc(hidden)]
+    pub fn invoke_request_submit_for_test(&self, prompt: &str) {
+        self.ui.invoke_request_submit(prompt.into());
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_advanced_open_for_test(&self) {
+        self.ui.invoke_advanced_open();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_advanced_cycle_split_for_test(&self) {
+        self.ui.invoke_advanced_cycle_split();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_advanced_cycle_workspace_for_test(&self) {
+        self.ui.invoke_advanced_cycle_workspace();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_advanced_timeout_adjust_for_test(&self, delta: i32) {
+        self.ui.invoke_advanced_timeout_adjust(delta);
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_advanced_record_mode_changed_for_test(&self, enabled: bool) {
+        self.ui.invoke_advanced_record_mode_changed(enabled);
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_advanced_cycle_delivery_for_test(&self) {
+        self.ui.invoke_advanced_cycle_delivery();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_advanced_web_search_changed_for_test(&self, enabled: bool) {
+        self.ui.invoke_advanced_web_search_changed(enabled);
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_advanced_network_changed_for_test(&self, enabled: bool) {
+        self.ui.invoke_advanced_network_changed(enabled);
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_advanced_containers_changed_for_test(&self, enabled: bool) {
+        self.ui.invoke_advanced_containers_changed(enabled);
+    }
+
+    #[doc(hidden)]
+    pub fn set_advanced_context_summary_for_test(&self, value: &str) {
+        self.ui.set_advanced_context_summary(value.into());
+        self.ui.invoke_advanced_context_summary_changed(value.into());
+    }
+
+    #[doc(hidden)]
+    pub fn set_advanced_attachments_for_test(&self, value: &str) {
+        self.ui.set_advanced_attachments(value.into());
+        self.ui.invoke_advanced_attachments_changed(value.into());
+    }
+
+    #[doc(hidden)]
+    pub fn advanced_summary_for_test(
+        &self,
+    ) -> (bool, String, String, i32, bool, String, bool, bool, bool) {
+        (
+            self.ui.get_advanced_visible(),
+            self.ui.get_advanced_split_label().to_string(),
+            self.ui.get_advanced_workspace_label().to_string(),
+            self.ui.get_advanced_timeout_minutes(),
+            self.ui.get_advanced_record_mode(),
+            self.ui.get_advanced_delivery_label().to_string(),
+            self.ui.get_advanced_allow_web_search(),
+            self.ui.get_advanced_allow_network(),
+            self.ui.get_advanced_allow_containers(),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn submission_error_for_test(&self) -> String {
+        self.ui.get_submission_error().to_string()
+    }
+
+    #[doc(hidden)]
+    pub fn submitting_for_test(&self) -> bool {
+        self.ui.get_submitting()
+    }
+
     fn weak(&self) -> slint::Weak<LauncherWindow> {
         self.ui.as_weak()
     }
@@ -649,6 +994,123 @@ fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
     ui.set_autocomplete_ghost_text(
         view_model.autocomplete_ghost_text(ui.get_prompt_text().as_str()).into(),
     );
+    let advanced = view_model.advanced_options();
+    ui.set_advanced_visible(view_model.advanced_options_visible());
+    ui.set_advanced_split_label(advanced.split_mode.label().into());
+    ui.set_advanced_workspace_label(advanced.workspace_mode.label().into());
+    ui.set_advanced_timeout_minutes(advanced.timeout_minutes);
+    ui.set_advanced_record_mode(advanced.record_mode);
+    ui.set_advanced_delivery_label(advanced.delivery.label().into());
+    ui.set_advanced_allow_web_search(advanced.allow_web_search);
+    ui.set_advanced_allow_network(advanced.allow_network);
+    ui.set_advanced_allow_containers(advanced.allow_containers);
+    ui.set_advanced_context_summary(advanced.context_summary.clone().into());
+    ui.set_advanced_attachments(advanced.attachments.clone().into());
+    ui.set_submission_error(view_model.launch_error().unwrap_or_default().into());
+    ui.set_submitting(view_model.submitting());
+}
+
+fn lock_view_model(
+    view_model: &Arc<Mutex<LauncherViewModel>>,
+) -> std::sync::MutexGuard<'_, LauncherViewModel> {
+    view_model.lock().expect("launcher view model mutex poisoned")
+}
+
+fn spawn_submission(
+    params: TaskLaunchParams,
+    launch_client: Arc<dyn Tier1LaunchClient>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
+    weak: slint::Weak<LauncherWindow>,
+    visible: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let result = block_on_launch(launch_client, params);
+        let _ = slint::invoke_from_event_loop(move || {
+            complete_submission(result, view_model, weak, visible);
+        });
+    });
+}
+
+fn complete_submission(
+    result: Result<(), String>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
+    weak: slint::Weak<LauncherWindow>,
+    visible: Arc<AtomicBool>,
+) {
+    if let Some(ui) = weak.upgrade() {
+        {
+            let mut view_model = lock_view_model(&view_model);
+            match &result {
+                Ok(()) => view_model.mark_submission_succeeded(),
+                Err(err) => view_model.mark_submission_failed(err.clone()),
+            }
+            sync_view_model_to_ui(&ui, &view_model);
+        }
+        if result.is_ok() {
+            hide_launcher(&ui, &visible);
+        }
+    }
+}
+
+fn block_on_launch(
+    launch_client: Arc<dyn Tier1LaunchClient>,
+    params: TaskLaunchParams,
+) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to create Tier-1 submission runtime: {err}"))?;
+    runtime.block_on(launch_client.launch_task(params))
+}
+
+#[cfg(unix)]
+async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
+    let pid_file_path = ah_daemon::paths::default_pid_file_path();
+    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+    let ah_bin = env::var_os("AH_TIER1_AH_BIN").unwrap_or_else(|| OsString::from("ah"));
+    let log_file = pid_file_path.with_extension("log");
+    let mut spawn_env: Vec<(OsString, OsString)> = env::vars_os().collect();
+    spawn_env.push((
+        OsString::from("AH_DAEMON_PID_FILE"),
+        pid_file_path.clone().into_os_string(),
+    ));
+    spawn_env.push((
+        OsString::from("AH_DAEMON_CONTROL_SOCK"),
+        control_sock_path.clone().into_os_string(),
+    ));
+
+    let opts = ah_daemon::EnsureDaemonOptions {
+        pid_file_path,
+        control_sock_path,
+        spawn_args: vec![
+            ah_bin,
+            OsString::from("--log-file"),
+            log_file.into_os_string(),
+            OsString::from("daemon"),
+            OsString::from("serve"),
+            OsString::from("--daemon-child"),
+        ],
+        spawn_env,
+        overall_timeout: Duration::from_secs(10),
+    };
+
+    let stream = ah_daemon::ensure_daemon_running(opts)
+        .await
+        .map_err(|err| format!("ensuring unified daemon is running: {err}"))?;
+    let task_manager = ah_daemon::rpc::client::RpcTaskManager::connect(stream)
+        .await
+        .map_err(|err| format!("connecting RpcTaskManager to daemon control socket: {err}"))?;
+    let result = task_manager.launch_task(params).await;
+    if result.is_success() {
+        Ok(())
+    } else {
+        Err(result.error().unwrap_or("Tier-2 launch_task failed").to_owned())
+    }
+}
+
+#[cfg(not(unix))]
+async fn submit_task_to_daemon(_params: TaskLaunchParams) -> Result<(), String> {
+    Err("Tier-1 daemon submission is only supported on Unix platforms".to_owned())
 }
 
 fn to_model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {

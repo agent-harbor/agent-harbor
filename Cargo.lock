@@ -2168,6 +2168,8 @@ name = "ah-tier1"
 version = "0.2.0"
 dependencies = [
  "ah-core",
+ "ah-daemon",
+ "ah-domain-types",
  "ah-repo",
  "ah-workflows",
  "anyhow",

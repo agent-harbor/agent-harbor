@@ -100,6 +100,101 @@ component SelectorRow inherits Rectangle {
     }
 }
 
+component OptionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: touch.has-hover ? #36d1dc : #2b3440;
+    background: touch.has-hover ? #1b2430 : #151922;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        Text {
+            width: 158px;
+            text: root.label;
+            color: #aab5c4;
+            font-size: 12px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.value;
+            color: #f4fbff;
+            font-size: 13px;
+            font-weight: 700;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component ToggleRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    callback changed(bool);
+
+    height: 32px;
+    border-radius: 5px;
+    background: touch.has-hover ? #1b2430 : #151922;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.checked ? #36d1dc : #4b5563;
+            background: root.checked ? #12313b : #101218;
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.checked ? "OK" : "";
+                color: #6ee7b7;
+                font-size: 9px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: #d6dde8;
+            font-size: 13px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.changed(!root.checked);
+        }
+    }
+}
+
 export component LauncherWindow inherits Window {
     callback request-hide();
     callback request-submit(string);
@@ -114,9 +209,23 @@ export component LauncherWindow inherits Window {
     callback agent-adjust-highlighted-count(int);
     callback repo-selected(string);
     callback branch-selected(string);
+    callback advanced-open();
+    callback advanced-close();
+    callback advanced-cycle-split();
+    callback advanced-cycle-workspace();
+    callback advanced-timeout-adjust(int);
+    callback advanced-record-mode-changed(bool);
+    callback advanced-cycle-delivery();
+    callback advanced-web-search-changed(bool);
+    callback advanced-network-changed(bool);
+    callback advanced-containers-changed(bool);
+    callback advanced-context-summary-changed(string);
+    callback advanced-attachments-changed(string);
 
     in-out property <string> prompt-text;
     in-out property <string> agent-filter;
+    in-out property <string> advanced-context-summary;
+    in-out property <string> advanced-attachments;
     in property <[AgentRow]> agent-rows;
     in property <[SelectedAgentBadge]> selected-agent-badges;
     in property <[SelectorOption]> repo-options;
@@ -124,6 +233,17 @@ export component LauncherWindow inherits Window {
     in property <[AutocompleteRow]> autocomplete-rows;
     in property <bool> autocomplete-visible;
     in property <string> autocomplete-ghost-text;
+    in property <bool> advanced-visible;
+    in property <string> advanced-split-label;
+    in property <string> advanced-workspace-label;
+    in property <int> advanced-timeout-minutes;
+    in property <bool> advanced-record-mode;
+    in property <string> advanced-delivery-label;
+    in property <bool> advanced-allow-web-search;
+    in property <bool> advanced-allow-network;
+    in property <bool> advanced-allow-containers;
+    in property <string> submission-error;
+    in property <bool> submitting;
 
     title: "Agent Harbor";
     width: 800px;
@@ -171,6 +291,36 @@ export component LauncherWindow inherits Window {
                     font-size: 12px;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
+                    overflow: elide;
+                }
+
+                OptionButton {
+                    width: 118px;
+                    label: "";
+                    value: "Advanced";
+                    clicked => {
+                        root.advanced-open();
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: root.submission-error != "";
+                height: root.submission-error != "" ? 34px : 0px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: #fb7185;
+                background: #2a141a;
+
+                Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    text: root.submission-error;
+                    color: #fecdd3;
+                    font-size: 12px;
+                    font-weight: 700;
+                    vertical-alignment: center;
                     overflow: elide;
                 }
             }
@@ -463,7 +613,7 @@ export component LauncherWindow inherits Window {
             }
 
             Text {
-                text: "Enter submits. Shift+Enter inserts a newline. Esc hides.";
+                text: root.submitting ? "Submitting to daemon..." : "Enter submits. Shift+Enter inserts a newline. Esc hides.";
                 color: #8c98a8;
                 font-size: 12px;
                 horizontal-alignment: right;
@@ -483,5 +633,163 @@ export component LauncherWindow inherits Window {
     drive-focus-loss-for-test => {
         focus-loss-driver.focus();
         focus-loss-driver.clear-focus();
+    }
+
+    Rectangle {
+        visible: root.advanced-visible;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #05070acc;
+
+        Rectangle {
+            width: min(parent.width - 48px, 640px);
+            height: min(parent.height - 48px, 500px);
+            x: parent.width / 2 - self.width / 2;
+            y: parent.height / 2 - self.height / 2;
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: #2f4f5f;
+            background: #101218;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    height: 28px;
+
+                    Text {
+                        text: "Advanced Options";
+                        color: #f4fbff;
+                        font-size: 16px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    OptionButton {
+                        width: 78px;
+                        label: "";
+                        value: "Done";
+                        clicked => {
+                            root.advanced-close();
+                        }
+                    }
+                }
+
+                OptionButton {
+                    label: "Execution";
+                    value: root.advanced-split-label;
+                    clicked => {
+                        root.advanced-cycle-split();
+                    }
+                }
+
+                OptionButton {
+                    label: "Workspace";
+                    value: root.advanced-workspace-label;
+                    clicked => {
+                        root.advanced-cycle-workspace();
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 34px;
+
+                    OptionButton {
+                        width: 42px;
+                        label: "";
+                        value: "-";
+                        clicked => {
+                            root.advanced-timeout-adjust(-15);
+                        }
+                    }
+
+                    OptionButton {
+                        horizontal-stretch: 1;
+                        label: "Timeout";
+                        value: root.advanced-timeout-minutes + " minutes";
+                        clicked => { }
+                    }
+
+                    OptionButton {
+                        width: 42px;
+                        label: "";
+                        value: "+";
+                        clicked => {
+                            root.advanced-timeout-adjust(15);
+                        }
+                    }
+                }
+
+                ToggleRow {
+                    label: "Review and record mode";
+                    checked: root.advanced-record-mode;
+                    changed(value) => {
+                        root.advanced-record-mode-changed(value);
+                    }
+                }
+
+                OptionButton {
+                    label: "Delivery";
+                    value: root.advanced-delivery-label;
+                    clicked => {
+                        root.advanced-cycle-delivery();
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    ToggleRow {
+                        horizontal-stretch: 1;
+                        label: "Web search";
+                        checked: root.advanced-allow-web-search;
+                        changed(value) => {
+                            root.advanced-web-search-changed(value);
+                        }
+                    }
+
+                    ToggleRow {
+                        horizontal-stretch: 1;
+                        label: "Network";
+                        checked: root.advanced-allow-network;
+                        changed(value) => {
+                            root.advanced-network-changed(value);
+                        }
+                    }
+
+                    ToggleRow {
+                        horizontal-stretch: 1;
+                        label: "Containers";
+                        checked: root.advanced-allow-containers;
+                        changed(value) => {
+                            root.advanced-containers-changed(value);
+                        }
+                    }
+                }
+
+                LineEdit {
+                    height: 32px;
+                    text <=> root.advanced-context-summary;
+                    placeholder-text: "Context summary";
+                    edited(text) => {
+                        root.advanced-context-summary-changed(text);
+                    }
+                }
+
+                LineEdit {
+                    height: 32px;
+                    text <=> root.advanced-attachments;
+                    placeholder-text: "Attachments or context paths";
+                    edited(text) => {
+                        root.advanced-attachments-changed(text);
+                    }
+                }
+            }
+        }
     }
 }
