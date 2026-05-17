@@ -74,6 +74,39 @@ pub const DEFAULT_WINDOW_HEIGHT: u32 = 600;
 /// Environment variable used to configure the launcher global hotkey.
 pub const HOTKEY_ENV_VAR: &str = "AH_TIER1_HOTKEY";
 
+/// Diagnostic label for the global hotkey backend selected by this build.
+///
+/// On macOS this intentionally records the local `global-hotkey` 0.8.0
+/// implementation detail verified in
+/// `platform_impl/macos/{ffi.rs,mod.rs}`: the crate links Carbon.framework and
+/// calls `RegisterEventHotKey`.
+pub fn global_hotkey_backend_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "global-hotkey-carbon-register-event-hotkey"
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        "global-hotkey"
+    }
+}
+
+/// Platform-window backend labels used by diagnostics and cfg-safety tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LauncherPlatformBackend {
+    pub native_window_backend: &'static str,
+    pub hotkey_backend: &'static str,
+}
+
+/// Return the launcher platform backend labels compiled into this binary.
+pub fn launcher_platform_backend() -> LauncherPlatformBackend {
+    LauncherPlatformBackend {
+        native_window_backend: native_window::backend_name(),
+        hotkey_backend: global_hotkey_backend_name(),
+    }
+}
+
 /// Runtime configuration for the Tier-1 launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tier1Config {
@@ -377,6 +410,10 @@ fn hide_launcher_without_quit(ui: &LauncherWindow, visible: &AtomicBool) {
 
 fn show_launcher(ui: &LauncherWindow, visible: &AtomicBool) -> anyhow::Result<()> {
     ui.show().context("failed to show launcher window")?;
+    if let Err(err) = native_window::configure_launcher_window(ui.window()) {
+        let _ = ui.hide();
+        return Err(err);
+    }
     visible.store(true, Ordering::SeqCst);
     Ok(())
 }
@@ -552,6 +589,11 @@ fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow
     write_diagnostic(format_args!(
         "ah-tier1 measure-ttfp: limitation=Slint 1.13.1 exposes Window::set_rendering_notifier AfterRendering, which timestamps after scene rendering but before presentation/swap completion"
     ));
+    if measurement_hotkey.needs_manual_trigger() {
+        write_diagnostic(format_args!(
+            "ah-tier1 measure-ttfp: manual_trigger_required=true limitation=macOS synthetic key events would require Accessibility permission, so this diagnostic waits for real user hotkey presses"
+        ));
+    }
 
     let (result_tx, result_rx) = mpsc::channel();
     std::thread::spawn({
@@ -593,6 +635,11 @@ struct TtfpDriver {
 fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
     let mut samples = Vec::with_capacity(driver.cycles);
     for cycle in 1..=driver.cycles {
+        if driver.measurement_hotkey.needs_manual_trigger() {
+            write_diagnostic(format_args!(
+                "ah-tier1 measure-ttfp: cycle={cycle} waiting_for_manual_hotkey=true"
+            ));
+        }
         driver
             .measurement_hotkey
             .trigger()
@@ -804,7 +851,7 @@ impl MeasurementHotKey {
 
     fn backend_name(&self) -> &'static str {
         match self {
-            Self::GlobalHotKey(_) => "global-hotkey",
+            Self::GlobalHotKey(_) => global_hotkey_backend_name(),
             #[cfg(target_os = "linux")]
             Self::KwinWayland(_) => "kwin-kglobalaccel-dbus-diagnostic",
         }
@@ -818,8 +865,23 @@ impl MeasurementHotKey {
         }
     }
 
+    fn needs_manual_trigger(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self, Self::GlobalHotKey(_))
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     fn trigger(&self) -> anyhow::Result<()> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::GlobalHotKey(_) => Ok(()),
+            #[cfg(not(target_os = "macos"))]
             Self::GlobalHotKey(registration) => platform::trigger_hotkey(registration.hotkey),
             #[cfg(target_os = "linux")]
             Self::KwinWayland(registration) => registration.trigger(),
@@ -1189,6 +1251,90 @@ fn nearest_rank_percentile(sorted: &[u128], percentile: usize) -> u128 {
     sorted[rank.saturating_sub(1)]
 }
 
+#[cfg(target_os = "macos")]
+mod native_window {
+    use anyhow::{Context, anyhow};
+    use objc::{
+        msg_send,
+        runtime::{NO, Object},
+    };
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    type NSInteger = isize;
+    type NSUInteger = usize;
+
+    // https://developer.apple.com/documentation/appkit/nswindow/stylemask/nonactivatingpanel
+    const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: NSUInteger = 1 << 7;
+
+    // https://developer.apple.com/documentation/appkit/nswindow/collectionbehavior
+    const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: NSUInteger = 1 << 0;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_TRANSIENT: NSUInteger = 1 << 3;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE: NSUInteger = 1 << 6;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: NSUInteger = 1 << 8;
+
+    // Matches CoreGraphics' kCGFloatingWindowLevel; winit uses the same value
+    // for WindowLevel::AlwaysOnTop on macOS.
+    // https://developer.apple.com/documentation/coregraphics/cgwindowlevelkey/kcgfloatingwindowlevelkey
+    const NS_FLOATING_WINDOW_LEVEL: NSInteger = 3;
+
+    pub fn backend_name() -> &'static str {
+        "slint-winit-appkit-nonactivating-panel"
+    }
+
+    pub fn configure_launcher_window(window: &slint::Window) -> anyhow::Result<()> {
+        let handle = window
+            .window_handle()
+            .window_handle()
+            .context("failed to read Slint raw window handle")?;
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return Err(anyhow!(
+                "expected AppKit raw window handle for macOS launcher window"
+            ));
+        };
+
+        let ns_view = appkit.ns_view.as_ptr().cast::<Object>();
+        let ns_window: *mut Object = unsafe { msg_send![ns_view, window] };
+        if ns_window.is_null() {
+            return Err(anyhow!("AppKit NSView is not attached to an NSWindow"));
+        }
+
+        unsafe {
+            configure_ns_window(ns_window);
+        }
+        Ok(())
+    }
+
+    unsafe fn configure_ns_window(ns_window: *mut Object) {
+        let style_mask: NSUInteger = msg_send![ns_window, styleMask];
+        let _: () = msg_send![
+            ns_window,
+            setStyleMask: style_mask | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+        ];
+
+        let collection_behavior: NSUInteger = msg_send![ns_window, collectionBehavior];
+        let launcher_collection_behavior = collection_behavior
+            | NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+            | NS_WINDOW_COLLECTION_BEHAVIOR_TRANSIENT
+            | NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE
+            | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY;
+        let _: () = msg_send![ns_window, setCollectionBehavior: launcher_collection_behavior];
+
+        let _: () = msg_send![ns_window, setLevel: NS_FLOATING_WINDOW_LEVEL];
+        let _: () = msg_send![ns_window, setCanHide: NO];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod native_window {
+    pub fn backend_name() -> &'static str {
+        "slint-winit-standard-window"
+    }
+
+    pub fn configure_launcher_window(_window: &slint::Window) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
@@ -1466,6 +1612,29 @@ mod tests {
                 median_us: 45,
                 p95_us: 100,
                 p99_us: 100,
+            }
+        );
+    }
+
+    #[test]
+    fn reports_compiled_platform_backends() {
+        let backend = launcher_platform_backend();
+
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            backend,
+            LauncherPlatformBackend {
+                native_window_backend: "slint-winit-appkit-nonactivating-panel",
+                hotkey_backend: "global-hotkey-carbon-register-event-hotkey",
+            }
+        );
+
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            backend,
+            LauncherPlatformBackend {
+                native_window_backend: "slint-winit-standard-window",
+                hotkey_backend: "global-hotkey",
             }
         );
     }

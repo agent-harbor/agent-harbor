@@ -20,6 +20,6 @@ export default {
     title: 'Sharing',
   },
   videos: {
-    title: 'Tutorial Videos',
+    title: 'Tutorial Storyboards',
   },
 };

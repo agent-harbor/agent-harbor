@@ -2670,7 +2670,7 @@
 
 ** M48: Documentation site updates + tutorial videos
    :PROPERTIES:
-   :status: implemented
+   :status: degraded
    :depends_on: M42 M43 M44 M45
    :END:
 
@@ -2693,10 +2693,10 @@
       =agent-harbor://fs/snapshot/...= URL forms, the separate local
       =agent-harbor://task/...= focus route, rendezvous host resolution,
       scoped capability tokens, and AHR slim/full snapshot-carrying modes.
-    - [X] Three short playable MP4 tutorial videos hosted under
-      =apps/docs.agent-harbor.com/public/videos/editor-support/= and embedded
-      from the docs pages. These are scripted quickstart tutorial assets, not
-      live editor screencast recordings.
+    - [ ] Three short tutorial videos. The docs site now contains editor
+      quickstart storyboards, but binary MP4 assets are intentionally not stored
+      in Git. Finished videos must be published to external docs media storage
+      or CDN before this deliverable can be marked complete.
     - [X] Link out from editor settings/help surfaces to the relevant docs page:
       VS Code command/settings/sidebar, Emacs customize/help/sidebar, and
       Neovim/Vim command/panel/help text.
@@ -2707,7 +2707,6 @@
     - =apps/docs.agent-harbor.com/package.json=
     - =apps/docs.agent-harbor.com/app/_meta.ts=
     - =apps/docs.agent-harbor.com/app/editor-support/**=
-    - =apps/docs.agent-harbor.com/public/videos/editor-support/{vscode,emacs,vim}-quickstart.mp4=
     - =ide-plugins/vscode/package.json=
     - =ide-plugins/vscode/src/extension.ts=
     - =ide-plugins/vscode/src/webview/index.tsx=
@@ -2736,11 +2735,11 @@
       description: Next/Nextra static export builds and Pagefind index is generated with editor-support routes
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace @agent-harbor/docs.agent-harbor.com run build= passed; generated routes include =/editor-support=, every editor installation/quickstart/configuration/troubleshooting page, =/editor-support/sharing=, and =/editor-support/videos=. Pagefind indexed 61 pages.
-    - test_name: tutorial_video_assets_playable
-      file: apps/docs.agent-harbor.com/public/videos/editor-support
-      description: Three hosted tutorial videos are playable H.264 MP4 assets
-      status: passed 2026-05-16
-      evidence: =ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,duration,nb_frames ...= reported =h264,1280,720,8.000000,192= for =vscode-quickstart.mp4=, =emacs-quickstart.mp4=, and =vim-quickstart.mp4=. Midpoint frame inspection showed editor-specific quickstart slide content rather than blank/corrupt placeholders.
+    - test_name: tutorial_video_storyboards
+      file: apps/docs.agent-harbor.com/app/editor-support/videos/page.mdx
+      description: Three editor-specific tutorial storyboards are available without storing binary media in Git
+      status: degraded 2026-05-17
+      evidence: The docs site includes VS Code, Emacs, and Vim/Neovim quickstart storyboards. Finished MP4 assets are intentionally not committed and must be hosted externally before this deliverable can be marked complete.
     - test_name: vscode_typecheck
       file: ide-plugins/vscode
       description: VS Code docs command/settings/sidebar link changes typecheck with the extension and WDIO test project

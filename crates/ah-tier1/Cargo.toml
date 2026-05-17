@@ -30,6 +30,7 @@ slint = { workspace = true, default-features = false, features = [
   "std",
   "backend-winit",
   "renderer-skia",
+  "raw-window-handle-06",
   "compat-1-2",
 ] }
 tray-icon = { workspace = true, default-features = false, optional = true }
@@ -43,3 +44,7 @@ pkg-config = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
 x11rb = { workspace = true, features = ["xtest"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"
+raw-window-handle = { workspace = true }

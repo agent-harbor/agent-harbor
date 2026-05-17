@@ -1002,6 +1002,26 @@ ah-tier1 --all-targets` passes 2/2 tests, including
 
 ##### M12c — macOS NSPanel-equivalent + Carbon RegisterEventHotKey
 
+Progress note (2026-05-17, Linux workspace): implemented the
+macOS-only Slint raw-window-handle path in `ah-tier1` and enabled
+Slint's `raw-window-handle-06` feature. On macOS, after Slint creates
+the AppKit window, the launcher now reads the `AppKit` raw window
+handle, obtains the `NSWindow` from the `NSView`, sets
+`NSWindowStyleMaskNonactivatingPanel`, adds all-spaces/fullscreen
+auxiliary/transient collection behavior, and keeps floating window
+level semantics. The `--measure-ttfp` diagnostic remains available on
+macOS as a manual hotkey-driven run: it labels the macOS
+global-hotkey path as `global-hotkey-carbon-register-event-hotkey` and
+waits for real user hotkey presses instead of synthesizing CGEvents
+that would require Accessibility permission. Local crate source for
+`global-hotkey` 0.8.0 confirms its macOS backend links
+Carbon.framework and calls `RegisterEventHotKey` in
+`platform_impl/macos/ffi.rs` and `platform_impl/macos/mod.rs`.
+Verified on Linux with `just test-rust-package ah-tier1`, including a
+cfg-safe backend-label regression test. M12c remains unchecked because
+this Linux host cannot verify real AppKit focus/menu-bar behavior,
+first-run Accessibility prompting, or Apple Silicon TTFP.
+
 - [ ] L3a macOS-only code path uses
       `NSWindow setStyleMask: NSWindowStyleMaskNonactivatingPanel`
       so the window floats over fullscreen apps and does not steal

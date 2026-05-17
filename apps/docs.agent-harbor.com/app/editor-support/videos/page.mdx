@@ -1,37 +1,33 @@
-# Tutorial Videos
+# Tutorial Storyboards
 
-These short videos are hosted by the docs site. They are intentionally compact
-so they load quickly in local and static-preview builds.
+This page tracks the three editor quickstart video scripts. Finished video files
+are intentionally not stored in Git; publish them to the docs media bucket or
+CDN and update this page with externally hosted embeds when those assets are
+available.
 
 ## VS Code
 
-<video
-  controls
-  src="/videos/editor-support/vscode-quickstart.mp4"
-  style={{ width: '100%', maxWidth: 720 }}
-/>
-
-Steps: install the extension, focus the sidebar, create a task, open the task
-branch, and copy a share URL.
+1. Install the extension from the local VSIX or marketplace channel.
+2. Run `Agent Harbor: Focus Sidebar`.
+3. Confirm the daemon status shows connected.
+4. Create a task from the sidebar.
+5. Open the task branch in a new window.
+6. Copy a 24 hour share URL from the task row.
 
 ## Emacs
 
-<video
-  controls
-  src="/videos/editor-support/emacs-quickstart.mp4"
-  style={{ width: '100%', maxWidth: 720 }}
-/>
-
-Steps: install the package, run `M-x agent-harbor`, create a task, share the task
-branch, and open documentation.
+1. Install the package through MELPA, Doom, Spacemacs, or direct clone.
+2. Run `M-x agent-harbor`.
+3. Confirm the side window shows the daemon as connected.
+4. Create a task with `M-x agent-harbor-task-entry-open`.
+5. Share the selected task with `M-x agent-harbor-share-task`.
+6. Open the docs with `M-x agent-harbor-open-documentation`.
 
 ## Vim / Neovim
 
-<video
-  controls
-  src="/videos/editor-support/vim-quickstart.mp4"
-  style={{ width: '100%', maxWidth: 720 }}
-/>
-
-Steps: install the plugin, run `:AgentHarbor`, create a task, share the task
-branch, and open documentation.
+1. Install the plugin with lazy.nvim, packer.nvim, vim-plug, or native packages.
+2. Run `:AgentHarbor`.
+3. Confirm the panel shows the daemon as connected.
+4. Create a task with `:AgentHarborNew`.
+5. Share the selected task with `:AgentHarborShareTask`.
+6. Open the docs with `:AgentHarborDocs`.
