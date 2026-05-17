@@ -209,6 +209,162 @@ pub struct SelectorOptionView {
     pub validation_state: ValidationState,
 }
 
+/// Top-level Slint launcher mode selected by direct shortcut or the mode tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherMode {
+    CodingTask,
+    WebChat,
+}
+
+impl LauncherMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CodingTask => "coding",
+            Self::WebChat => "chat",
+        }
+    }
+}
+
+impl std::str::FromStr for LauncherMode {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "coding" => Ok(Self::CodingTask),
+            "chat" => Ok(Self::WebChat),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Static web-chat service metadata used by the launcher selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatServiceDefinition {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub availability: ChatServiceAvailability,
+    pub supports_deep_research: bool,
+    pub supports_deep_think: bool,
+    pub supports_streaming: bool,
+}
+
+/// Availability state rendered for browser-backed web chat services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatServiceAvailability {
+    Available,
+    AuthNeeded,
+    Unavailable,
+}
+
+impl ChatServiceAvailability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::AuthNeeded => "sign in",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Per-service result state rendered after a browser-backed fanout attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatServiceRunStatus {
+    Completed,
+    Failed,
+}
+
+impl ChatServiceRunStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn tone(self) -> &'static str {
+        match self {
+            Self::Completed => "success",
+            Self::Failed => "error",
+        }
+    }
+}
+
+/// Render-ready web-chat service selector option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatServiceOptionView {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub selected: bool,
+    pub availability: ChatServiceAvailability,
+    pub capability_detail: String,
+    pub supports_deep_research: bool,
+    pub supports_deep_think: bool,
+    pub supports_streaming: bool,
+    pub launch_wired: bool,
+    pub status_label: String,
+    pub status_tone: String,
+    pub highlighted: bool,
+}
+
+/// Static browser profile metadata for web-chat launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserProfileDefinition {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub validation_state: ValidationState,
+}
+
+/// Web-chat result handling options exposed by the visual launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatResultHandling {
+    OpenTabs,
+    SideBySide,
+    Summarize,
+}
+
+impl ChatResultHandling {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenTabs => "Open tabs",
+            Self::SideBySide => "Side-by-side",
+            Self::Summarize => "Summarize",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::OpenTabs => Self::SideBySide,
+            Self::SideBySide => Self::Summarize,
+            Self::Summarize => Self::OpenTabs,
+        }
+    }
+}
+
+/// Web-chat options kept separate from coding-task launch options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatOptions {
+    pub deep_research: bool,
+    pub deep_think: bool,
+    pub streaming: bool,
+    pub timeout_minutes: i32,
+    pub result_handling: ChatResultHandling,
+}
+
+impl Default for ChatOptions {
+    fn default() -> Self {
+        Self {
+            deep_research: false,
+            deep_think: true,
+            streaming: true,
+            timeout_minutes: 120,
+            result_handling: ChatResultHandling::OpenTabs,
+        }
+    }
+}
+
 /// Advanced launch options exposed by the Tier-1 launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdvancedOptions {
@@ -408,20 +564,31 @@ impl std::error::Error for LaunchParamsValidationError {}
 /// Testable state and behavior for the M12d coding-task selector skeleton.
 #[derive(Debug, Clone)]
 pub struct LauncherViewModel {
+    launcher_mode: LauncherMode,
     agents: Vec<AgentDefinition>,
     repos: Vec<RepoDefinition>,
     autocomplete: AutocompleteSnapshot,
+    chat_services: Vec<ChatServiceDefinition>,
+    browser_profiles: Vec<BrowserProfileDefinition>,
     selected_agents: BTreeMap<String, i32>,
+    selected_chat_services: BTreeMap<String, bool>,
+    chat_service_run_statuses: BTreeMap<String, ChatServiceRunStatus>,
+    chat_launch_wired: bool,
     agent_filter: String,
     highlighted_agent: usize,
+    highlighted_chat_service: usize,
     selected_repo_id: String,
     selected_branch_id: String,
+    selected_browser_profile_id: String,
     active_autocomplete: Option<ActiveAutocomplete>,
     submit_count: u64,
     last_submitted_prompt: Option<String>,
     advanced_options: AdvancedOptions,
+    chat_options: ChatOptions,
     advanced_options_visible: bool,
     launch_error: Option<String>,
+    launch_notice: Option<String>,
+    launch_notice_tone: &'static str,
     submitting: bool,
 }
 
@@ -472,7 +639,7 @@ impl LauncherViewModel {
 
     fn fixture_with_autocomplete(autocomplete: AutocompleteSnapshot) -> Self {
         let fixture_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        Self::new_with_autocomplete(
+        let mut model = Self::new_with_autocomplete(
             vec![
                 AgentDefinition {
                     id: "codex".to_owned(),
@@ -508,7 +675,7 @@ impl LauncherViewModel {
                         BranchDefinition {
                             id: "current".to_owned(),
                             name: "current branch".to_owned(),
-                            detail: "use checked-out branch".to_owned(),
+                            detail: "checked-out branch".to_owned(),
                             validation_state: ValidationState::Checking,
                         },
                         BranchDefinition {
@@ -527,7 +694,7 @@ impl LauncherViewModel {
                         BranchDefinition {
                             id: "current".to_owned(),
                             name: "current branch".to_owned(),
-                            detail: "use checked-out branch".to_owned(),
+                            detail: "checked-out branch".to_owned(),
                             validation_state: ValidationState::Checking,
                         },
                         BranchDefinition {
@@ -540,7 +707,10 @@ impl LauncherViewModel {
                 },
             ],
             autocomplete,
-        )
+        );
+        model.selected_chat_services.insert("chatgpt".to_owned(), true);
+        model.selected_chat_services.insert("claude".to_owned(), true);
+        model
     }
 
     fn fixture_autocomplete_snapshot() -> AutocompleteSnapshot {
@@ -587,24 +757,129 @@ impl LauncherViewModel {
             .and_then(|repo| repo.branches.first())
             .map(|branch| branch.id.clone())
             .unwrap_or_default();
+        let chat_services = default_chat_services();
+        let browser_profiles = default_browser_profiles();
+        let selected_browser_profile_id =
+            browser_profiles.first().map(|profile| profile.id.clone()).unwrap_or_default();
 
         Self {
+            launcher_mode: LauncherMode::CodingTask,
             agents,
             repos,
             autocomplete,
+            chat_services,
+            browser_profiles,
             selected_agents: BTreeMap::new(),
+            selected_chat_services: BTreeMap::new(),
+            chat_service_run_statuses: BTreeMap::new(),
+            chat_launch_wired: false,
             agent_filter: String::new(),
             highlighted_agent: 0,
+            highlighted_chat_service: 0,
             selected_repo_id,
             selected_branch_id,
+            selected_browser_profile_id,
             active_autocomplete: None,
             submit_count: 0,
             last_submitted_prompt: None,
             advanced_options: AdvancedOptions::default(),
+            chat_options: ChatOptions::default(),
             advanced_options_visible: false,
             launch_error: None,
+            launch_notice: None,
+            launch_notice_tone: "success",
             submitting: false,
         }
+    }
+
+    pub fn launcher_mode(&self) -> LauncherMode {
+        self.launcher_mode
+    }
+
+    pub fn set_launcher_mode(&mut self, mode: LauncherMode) {
+        self.launcher_mode = mode;
+        self.active_autocomplete = None;
+        self.launch_error = None;
+        self.launch_notice = None;
+    }
+
+    #[doc(hidden)]
+    pub fn reset_visual_capture_state(&mut self) {
+        self.launcher_mode = LauncherMode::CodingTask;
+        self.chat_services = default_chat_services();
+        self.browser_profiles = default_browser_profiles();
+        self.selected_agents.clear();
+        self.selected_chat_services.clear();
+        self.selected_chat_services.insert("chatgpt".to_owned(), true);
+        self.selected_chat_services.insert("claude".to_owned(), true);
+        self.chat_service_run_statuses.clear();
+        self.chat_launch_wired = false;
+        self.agent_filter.clear();
+        self.highlighted_agent = 0;
+        self.highlighted_chat_service = 0;
+        self.selected_repo_id = self.repos.first().map(|repo| repo.id.clone()).unwrap_or_default();
+        self.selected_branch_id = self
+            .repos
+            .first()
+            .and_then(|repo| repo.branches.first())
+            .map(|branch| branch.id.clone())
+            .unwrap_or_default();
+        self.selected_browser_profile_id = self
+            .browser_profiles
+            .first()
+            .map(|profile| profile.id.clone())
+            .unwrap_or_default();
+        self.advanced_options = AdvancedOptions::default();
+        self.chat_options = ChatOptions::default();
+        self.advanced_options_visible = false;
+        self.active_autocomplete = None;
+        self.launch_error = None;
+        self.launch_notice = None;
+        self.launch_notice_tone = "success";
+        self.submitting = false;
+    }
+
+    #[doc(hidden)]
+    pub fn set_agent_count_for_visual_capture(&mut self, agent_id: &str, count: i32) {
+        if count <= 0 {
+            self.selected_agents.remove(agent_id);
+        } else if self.agents.iter().any(|agent| agent.id == agent_id) {
+            self.selected_agents.insert(agent_id.to_owned(), count);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set_chat_service_availability_for_visual_capture(
+        &mut self,
+        service_id: &str,
+        availability: ChatServiceAvailability,
+    ) {
+        if let Some(service) =
+            self.chat_services.iter_mut().find(|service| service.id == service_id)
+        {
+            service.availability = availability;
+            service.detail = chat_service_detail_for_availability(service_id, availability);
+            if availability != ChatServiceAvailability::Available {
+                self.selected_chat_services.remove(service_id);
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set_chat_service_run_status_for_visual_capture(
+        &mut self,
+        service_id: &str,
+        status: ChatServiceRunStatus,
+    ) {
+        if self.chat_services.iter().any(|service| service.id == service_id) {
+            self.chat_service_run_statuses.insert(service_id.to_owned(), status);
+            self.selected_chat_services.insert(service_id.to_owned(), true);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set_chat_launch_wired_for_visual_capture(&mut self, wired: bool) {
+        self.chat_launch_wired = wired;
     }
 
     pub fn set_agent_filter(&mut self, filter: impl Into<String>) {
@@ -658,6 +933,17 @@ impl LauncherViewModel {
         true
     }
 
+    pub fn navigate_repo(&mut self, delta: i32) {
+        if self.repos.is_empty() {
+            return;
+        }
+        let current =
+            self.repos.iter().position(|repo| repo.id == self.selected_repo_id).unwrap_or(0);
+        let next = offset_index(current, delta, self.repos.len());
+        let repo_id = self.repos[next].id.clone();
+        self.select_repo(&repo_id);
+    }
+
     pub fn set_repo_validation_state(&mut self, repo_id: &str, state: ValidationState) -> bool {
         let Some(repo) = self.repos.iter_mut().find(|repo| repo.id == repo_id) else {
             return false;
@@ -698,12 +984,263 @@ impl LauncherViewModel {
         }
     }
 
+    pub fn navigate_branch(&mut self, delta: i32) {
+        let Some(repo) = self.selected_repo() else {
+            return;
+        };
+        if repo.branches.is_empty() {
+            return;
+        }
+        let current = repo
+            .branches
+            .iter()
+            .position(|branch| branch.id == self.selected_branch_id)
+            .unwrap_or(0);
+        let next = offset_index(current, delta, repo.branches.len());
+        let branch_id = repo.branches[next].id.clone();
+        self.select_branch(&branch_id);
+    }
+
     pub fn selected_repo_id(&self) -> &str {
         &self.selected_repo_id
     }
 
     pub fn selected_branch_id(&self) -> &str {
         &self.selected_branch_id
+    }
+
+    pub fn toggle_chat_service(&mut self, service_id: &str) -> bool {
+        let Some(service) = self.chat_services.iter().find(|service| service.id == service_id)
+        else {
+            return false;
+        };
+        if service.availability != ChatServiceAvailability::Available {
+            return false;
+        }
+
+        let selected = self.selected_chat_services.get(service_id).copied().unwrap_or(false);
+        if selected {
+            self.selected_chat_services.remove(service_id);
+        } else {
+            self.selected_chat_services.insert(service_id.to_owned(), true);
+        }
+        true
+    }
+
+    pub fn navigate_chat_service(&mut self, delta: i32) {
+        if self.chat_services.is_empty() {
+            self.highlighted_chat_service = 0;
+            return;
+        }
+        self.highlighted_chat_service = offset_index(
+            self.highlighted_chat_service,
+            delta,
+            self.chat_services.len(),
+        );
+    }
+
+    pub fn toggle_highlighted_chat_service(&mut self) -> bool {
+        let Some(service) = self.chat_services.get(self.highlighted_chat_service) else {
+            return false;
+        };
+        let service_id = service.id.clone();
+        self.toggle_chat_service(&service_id)
+    }
+
+    pub fn select_browser_profile(&mut self, profile_id: &str) -> bool {
+        if self.browser_profiles.iter().any(|profile| profile.id == profile_id) {
+            self.selected_browser_profile_id = profile_id.to_owned();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn navigate_browser_profile(&mut self, delta: i32) {
+        if self.browser_profiles.is_empty() {
+            return;
+        }
+        let current = self
+            .browser_profiles
+            .iter()
+            .position(|profile| profile.id == self.selected_browser_profile_id)
+            .unwrap_or(0);
+        let next = offset_index(current, delta, self.browser_profiles.len());
+        let profile_id = self.browser_profiles[next].id.clone();
+        self.select_browser_profile(&profile_id);
+    }
+
+    pub fn set_chat_deep_research(&mut self, enabled: bool) {
+        self.chat_options.deep_research = enabled;
+    }
+
+    pub fn set_chat_deep_think(&mut self, enabled: bool) {
+        self.chat_options.deep_think = enabled;
+    }
+
+    pub fn set_chat_streaming(&mut self, enabled: bool) {
+        self.chat_options.streaming = enabled;
+    }
+
+    pub fn adjust_chat_timeout_minutes(&mut self, delta: i32) {
+        self.chat_options.timeout_minutes =
+            (self.chat_options.timeout_minutes + delta).clamp(15, 1440);
+    }
+
+    pub fn cycle_chat_result_handling(&mut self) {
+        self.chat_options.result_handling = self.chat_options.result_handling.next();
+    }
+
+    pub fn chat_options(&self) -> &ChatOptions {
+        &self.chat_options
+    }
+
+    pub fn chat_launch_wired(&self) -> bool {
+        self.chat_launch_wired
+    }
+
+    pub fn chat_deep_research_supported(&self) -> bool {
+        self.selected_available_chat_services()
+            .iter()
+            .any(|service| service.supports_deep_research)
+    }
+
+    pub fn chat_deep_think_supported(&self) -> bool {
+        self.selected_available_chat_services()
+            .iter()
+            .any(|service| service.supports_deep_think)
+    }
+
+    pub fn chat_streaming_supported(&self) -> bool {
+        self.selected_available_chat_services()
+            .iter()
+            .any(|service| service.supports_streaming)
+    }
+
+    pub fn chat_service_options(&self) -> Vec<ChatServiceOptionView> {
+        self.chat_services
+            .iter()
+            .enumerate()
+            .map(|(index, service)| ChatServiceOptionView {
+                status_label: self
+                    .chat_service_run_statuses
+                    .get(&service.id)
+                    .map(|status| status.label().to_owned())
+                    .unwrap_or_else(|| {
+                        chat_service_status_label(
+                            self.chat_launch_wired,
+                            self.selected_chat_services.get(&service.id).copied().unwrap_or(false),
+                            service.availability,
+                        )
+                        .to_owned()
+                    }),
+                status_tone: self
+                    .chat_service_run_statuses
+                    .get(&service.id)
+                    .map(|status| status.tone().to_owned())
+                    .unwrap_or_else(|| {
+                        chat_service_status_tone(self.chat_launch_wired, service.availability)
+                            .to_owned()
+                    }),
+                id: service.id.clone(),
+                name: service.name.clone(),
+                detail: service.detail.clone(),
+                selected: self.selected_chat_services.get(&service.id).copied().unwrap_or(false),
+                availability: service.availability,
+                capability_detail: chat_service_capability_detail(service),
+                supports_deep_research: service.supports_deep_research,
+                supports_deep_think: service.supports_deep_think,
+                supports_streaming: service.supports_streaming,
+                launch_wired: self.chat_launch_wired,
+                highlighted: index == self.highlighted_chat_service,
+            })
+            .collect()
+    }
+
+    pub fn browser_profile_options(&self) -> Vec<SelectorOptionView> {
+        self.browser_profiles
+            .iter()
+            .map(|profile| SelectorOptionView {
+                id: profile.id.clone(),
+                label: profile.name.clone(),
+                detail: profile.detail.clone(),
+                selected: profile.id == self.selected_browser_profile_id,
+                validation_state: profile.validation_state,
+            })
+            .collect()
+    }
+
+    pub fn chat_fanout_summary(&self) -> String {
+        if !self.chat_service_run_statuses.is_empty() {
+            let completed = self
+                .chat_service_run_statuses
+                .values()
+                .filter(|status| **status == ChatServiceRunStatus::Completed)
+                .count();
+            let failed = self
+                .chat_service_run_statuses
+                .values()
+                .filter(|status| **status == ChatServiceRunStatus::Failed)
+                .count();
+            return format!("{completed} done / {failed} failed");
+        }
+
+        let selected_total =
+            self.selected_chat_services.values().filter(|selected| **selected).count();
+        let selected = self.selected_available_chat_services().len();
+        let available = self
+            .chat_services
+            .iter()
+            .filter(|service| service.availability == ChatServiceAvailability::Available)
+            .count();
+        if selected_total == 0 && available > 0 {
+            format!("0 selected / {available} ready")
+        } else if available == 0 {
+            "0 ready / sign in".to_owned()
+        } else if self.chat_launch_wired {
+            match selected {
+                0 => format!("0 selected / {available} ready"),
+                1 => "1 ready / launch".to_owned(),
+                count => format!("{count} ready / launch"),
+            }
+        } else {
+            match selected {
+                0 => format!("0 selected / {available} ready"),
+                1 => "1 selected / draft".to_owned(),
+                count => format!("{count} selected / draft"),
+            }
+        }
+    }
+
+    pub fn chat_capability_summary(&self) -> String {
+        let selected = self.selected_available_chat_services();
+        if selected.is_empty() {
+            return "Select at least one available service before submitting.".to_owned();
+        }
+
+        let prefix = if self.chat_launch_wired {
+            "Launch ready: browser adapter fanout is available."
+        } else {
+            "Draft only: browser adapter fanout is not wired yet."
+        };
+        format!(
+            "{prefix} Research: {}. Think/pro: {}. Streaming: {}.",
+            support_label(
+                self.chat_options.deep_research,
+                self.chat_deep_research_supported(),
+                self.chat_launch_wired
+            ),
+            support_label(
+                self.chat_options.deep_think,
+                self.chat_deep_think_supported(),
+                self.chat_launch_wired
+            ),
+            support_label(
+                self.chat_options.streaming,
+                self.chat_streaming_supported(),
+                self.chat_launch_wired
+            )
+        )
     }
 
     pub fn request_submit(&mut self, prompt: impl Into<String>) {
@@ -780,6 +1317,14 @@ impl LauncherViewModel {
         self.launch_error.as_deref()
     }
 
+    pub fn launch_notice(&self) -> Option<&str> {
+        self.launch_notice.as_deref()
+    }
+
+    pub fn launch_notice_tone(&self) -> &'static str {
+        self.launch_notice_tone
+    }
+
     pub fn submitting(&self) -> bool {
         self.submitting
     }
@@ -787,16 +1332,39 @@ impl LauncherViewModel {
     pub fn mark_submission_started(&mut self) {
         self.submitting = true;
         self.launch_error = None;
+        self.launch_notice = None;
+        self.launch_notice_tone = "success";
     }
 
     pub fn mark_submission_succeeded(&mut self) {
         self.submitting = false;
         self.launch_error = None;
+        self.launch_notice = Some("Task handed to daemon; opening the session".to_owned());
+        self.launch_notice_tone = "success";
     }
 
     pub fn mark_submission_failed(&mut self, error: impl Into<String>) {
         self.submitting = false;
         self.launch_error = Some(error.into());
+        self.launch_notice = None;
+        self.launch_notice_tone = "success";
+    }
+
+    #[doc(hidden)]
+    pub fn set_submission_notice_for_visual_capture(&mut self, notice: impl Into<String>) {
+        self.set_submission_notice_for_visual_capture_with_tone(notice, "success");
+    }
+
+    #[doc(hidden)]
+    pub fn set_submission_notice_for_visual_capture_with_tone(
+        &mut self,
+        notice: impl Into<String>,
+        tone: &'static str,
+    ) {
+        self.submitting = false;
+        self.launch_error = None;
+        self.launch_notice = Some(notice.into());
+        self.launch_notice_tone = tone;
     }
 
     pub fn build_task_launch_params(
@@ -890,6 +1458,16 @@ impl LauncherViewModel {
         }
 
         builder.build().map_err(LaunchParamsValidationError::Builder)
+    }
+
+    pub fn validate_web_chat_submit(&self, prompt: &str) -> Result<(), String> {
+        if prompt.trim().is_empty() {
+            return Err("Prompt cannot be empty".to_owned());
+        }
+        if self.selected_available_chat_services().is_empty() {
+            return Err("Select at least one available web chat service".to_owned());
+        }
+        Ok(())
     }
 
     pub fn update_prompt_autocomplete(&mut self, prompt: &str) {
@@ -1038,13 +1616,23 @@ impl LauncherViewModel {
             .collect()
     }
 
+    pub fn selected_agent_summary(&self) -> String {
+        let selected =
+            self.selected_agents.values().copied().filter(|count| *count > 0).sum::<i32>();
+        match selected {
+            0 => "0 selected".to_owned(),
+            1 => "1 selected".to_owned(),
+            count => format!("{count} selected"),
+        }
+    }
+
     pub fn repo_options(&self) -> Vec<SelectorOptionView> {
         self.repos
             .iter()
             .map(|repo| SelectorOptionView {
                 id: repo.id.clone(),
                 label: repo.name.clone(),
-                detail: repo.detail.clone(),
+                detail: display_repository_detail(&repo.detail),
                 selected: repo.id == self.selected_repo_id,
                 validation_state: repo_validation_state(repo),
             })
@@ -1163,6 +1751,16 @@ impl LauncherViewModel {
             .collect()
     }
 
+    fn selected_available_chat_services(&self) -> Vec<&ChatServiceDefinition> {
+        self.chat_services
+            .iter()
+            .filter(|service| {
+                self.selected_chat_services.get(&service.id).copied().unwrap_or(false)
+                    && service.availability == ChatServiceAvailability::Available
+            })
+            .collect()
+    }
+
     fn clamp_highlight(&mut self) {
         let len = self.filtered_agents().len();
         if len == 0 {
@@ -1188,6 +1786,160 @@ fn repo_validation_state(repo: &RepoDefinition) -> ValidationState {
         ValidationState::Checking
     } else {
         ValidationState::Valid
+    }
+}
+
+fn display_repository_detail(detail: &str) -> String {
+    let path = Path::new(detail);
+    let components = path
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .filter(|component| !component.is_empty() && *component != "/")
+        .collect::<Vec<_>>();
+    if components.len() <= 4 {
+        detail.to_owned()
+    } else {
+        format!(".../{}", components[components.len() - 4..].join("/"))
+    }
+}
+
+fn offset_index(current: usize, delta: i32, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let current = current.min(len - 1) as i32;
+    (current + delta).clamp(0, len as i32 - 1) as usize
+}
+
+fn default_chat_services() -> Vec<ChatServiceDefinition> {
+    vec![
+        ChatServiceDefinition {
+            id: "chatgpt".to_owned(),
+            name: "ChatGPT".to_owned(),
+            detail: "OpenAI session".to_owned(),
+            availability: ChatServiceAvailability::Available,
+            supports_deep_research: true,
+            supports_deep_think: true,
+            supports_streaming: true,
+        },
+        ChatServiceDefinition {
+            id: "claude".to_owned(),
+            name: "Claude".to_owned(),
+            detail: "Anthropic profile".to_owned(),
+            availability: ChatServiceAvailability::Available,
+            supports_deep_research: true,
+            supports_deep_think: true,
+            supports_streaming: true,
+        },
+        ChatServiceDefinition {
+            id: "gemini".to_owned(),
+            name: "Gemini".to_owned(),
+            detail: "Google sign-in needed".to_owned(),
+            availability: ChatServiceAvailability::AuthNeeded,
+            supports_deep_research: true,
+            supports_deep_think: false,
+            supports_streaming: true,
+        },
+        ChatServiceDefinition {
+            id: "grok".to_owned(),
+            name: "Grok".to_owned(),
+            detail: "xAI sign-in needed".to_owned(),
+            availability: ChatServiceAvailability::AuthNeeded,
+            supports_deep_research: false,
+            supports_deep_think: true,
+            supports_streaming: false,
+        },
+    ]
+}
+
+fn chat_service_detail_for_availability(
+    service_id: &str,
+    availability: ChatServiceAvailability,
+) -> String {
+    match (service_id, availability) {
+        ("chatgpt", ChatServiceAvailability::Available) => "OpenAI session".to_owned(),
+        ("claude", ChatServiceAvailability::Available) => "Anthropic profile".to_owned(),
+        ("gemini", ChatServiceAvailability::Available) => "Google profile ready".to_owned(),
+        ("grok", ChatServiceAvailability::Available) => "xAI profile ready".to_owned(),
+        ("chatgpt", ChatServiceAvailability::AuthNeeded) => "OpenAI sign-in needed".to_owned(),
+        ("claude", ChatServiceAvailability::AuthNeeded) => "Anthropic sign-in needed".to_owned(),
+        ("gemini", ChatServiceAvailability::AuthNeeded) => "Google sign-in needed".to_owned(),
+        ("grok", ChatServiceAvailability::AuthNeeded) => "xAI sign-in needed".to_owned(),
+        (_, ChatServiceAvailability::Unavailable) => "Service unavailable".to_owned(),
+        _ => "Browser service".to_owned(),
+    }
+}
+
+fn chat_service_status_label(
+    launch_wired: bool,
+    selected: bool,
+    availability: ChatServiceAvailability,
+) -> &'static str {
+    match (launch_wired, selected, availability) {
+        (false, true, ChatServiceAvailability::Available) => "draft",
+        (_, _, ChatServiceAvailability::Available) => "ready",
+        (_, _, ChatServiceAvailability::AuthNeeded) => "sign in",
+        (_, _, ChatServiceAvailability::Unavailable) => "unavailable",
+    }
+}
+
+fn chat_service_status_tone(
+    launch_wired: bool,
+    availability: ChatServiceAvailability,
+) -> &'static str {
+    if !launch_wired {
+        return "neutral";
+    }
+
+    match availability {
+        ChatServiceAvailability::Available => "success",
+        ChatServiceAvailability::AuthNeeded => "warning",
+        ChatServiceAvailability::Unavailable => "error",
+    }
+}
+
+fn default_browser_profiles() -> Vec<BrowserProfileDefinition> {
+    vec![
+        BrowserProfileDefinition {
+            id: "default".to_owned(),
+            name: "Default browser profile".to_owned(),
+            detail: "shared authenticated profile".to_owned(),
+            validation_state: ValidationState::Checking,
+        },
+        BrowserProfileDefinition {
+            id: "research".to_owned(),
+            name: "Research profile".to_owned(),
+            detail: "separate cookies and accounts".to_owned(),
+            validation_state: ValidationState::Valid,
+        },
+    ]
+}
+
+fn chat_service_capability_detail(service: &ChatServiceDefinition) -> String {
+    let mut capabilities = Vec::new();
+    if service.supports_deep_research {
+        capabilities.push("research");
+    }
+    if service.supports_deep_think {
+        capabilities.push("pro");
+    }
+    if service.supports_streaming {
+        capabilities.push("stream");
+    }
+    if capabilities.is_empty() {
+        "basic prompt".to_owned()
+    } else {
+        capabilities.join(" + ")
+    }
+}
+
+fn support_label(enabled: bool, supported: bool, launch_wired: bool) -> &'static str {
+    match (enabled, supported, launch_wired) {
+        (true, true, true) => "on",
+        (true, true, false) => "requested",
+        (true, false, _) => "unsupported",
+        (false, true, _) => "available",
+        (false, false, _) => "off",
     }
 }
 
@@ -1441,6 +2193,134 @@ mod tests {
         assert!(options.allow_containers);
         assert_eq!(options.context_summary, "focus on tests");
         assert_eq!(options.attachments, "@crates/ah-tier1/src/lib.rs");
+    }
+
+    #[test]
+    fn web_chat_options_are_mode_local_and_capability_backed() {
+        let mut model = LauncherViewModel::fixture();
+
+        assert_eq!(model.launcher_mode(), LauncherMode::CodingTask);
+        model.set_launcher_mode(LauncherMode::WebChat);
+        assert_eq!(model.launcher_mode(), LauncherMode::WebChat);
+        assert_eq!(model.chat_fanout_summary(), "2 selected / draft");
+        assert!(model.chat_service_options().iter().any(|service| {
+            service.id == "chatgpt"
+                && service.selected
+                && service.availability == ChatServiceAvailability::Available
+        }));
+
+        assert!(!model.toggle_chat_service("gemini"));
+        model.set_chat_service_availability_for_visual_capture(
+            "gemini",
+            ChatServiceAvailability::Available,
+        );
+        assert!(model.toggle_chat_service("gemini"));
+        model.set_chat_deep_research(true);
+        model.set_chat_deep_think(true);
+        model.set_chat_streaming(false);
+        model.adjust_chat_timeout_minutes(-30);
+        model.cycle_chat_result_handling();
+        assert_eq!(model.chat_fanout_summary(), "3 selected / draft");
+        assert_eq!(model.chat_options().timeout_minutes, 90);
+        assert_eq!(
+            model.chat_options().result_handling,
+            ChatResultHandling::SideBySide
+        );
+        assert!(model.chat_capability_summary().contains("Research: requested"));
+        assert!(model.validate_web_chat_submit("compare adapters").is_ok());
+
+        model.set_chat_service_availability_for_visual_capture(
+            "chatgpt",
+            ChatServiceAvailability::Unavailable,
+        );
+        model.set_chat_service_availability_for_visual_capture(
+            "claude",
+            ChatServiceAvailability::Unavailable,
+        );
+        model.set_chat_service_availability_for_visual_capture(
+            "gemini",
+            ChatServiceAvailability::Unavailable,
+        );
+        assert_eq!(
+            model.validate_web_chat_submit("compare adapters").unwrap_err(),
+            "Select at least one available web chat service"
+        );
+    }
+
+    #[test]
+    fn web_chat_partial_result_statuses_are_model_backed() {
+        let mut model = LauncherViewModel::fixture();
+        model.set_launcher_mode(LauncherMode::WebChat);
+        model.set_chat_launch_wired_for_visual_capture(true);
+        model.set_chat_service_availability_for_visual_capture(
+            "claude",
+            ChatServiceAvailability::AuthNeeded,
+        );
+        model.set_chat_service_run_status_for_visual_capture(
+            "chatgpt",
+            ChatServiceRunStatus::Completed,
+        );
+        model
+            .set_chat_service_run_status_for_visual_capture("claude", ChatServiceRunStatus::Failed);
+
+        assert_eq!(model.chat_fanout_summary(), "1 done / 1 failed");
+        let services = model.chat_service_options();
+        assert!(services.iter().any(|service| {
+            service.id == "chatgpt"
+                && service.status_label == "done"
+                && service.status_tone == "success"
+        }));
+        assert!(services.iter().any(|service| {
+            service.id == "claude"
+                && service.selected
+                && service.status_label == "failed"
+                && service.status_tone == "error"
+        }));
+    }
+
+    #[test]
+    fn visual_capture_reset_restores_deterministic_launcher_state() {
+        let mut model = LauncherViewModel::fixture();
+        model.set_launcher_mode(LauncherMode::WebChat);
+        model.set_chat_service_availability_for_visual_capture(
+            "gemini",
+            ChatServiceAvailability::Available,
+        );
+        model.toggle_chat_service("gemini");
+        model.set_agent_count_for_visual_capture("codex", 2);
+        model.set_chat_deep_research(true);
+        model.set_chat_launch_wired_for_visual_capture(true);
+        model.set_chat_service_run_status_for_visual_capture(
+            "chatgpt",
+            ChatServiceRunStatus::Completed,
+        );
+        model.set_chat_service_availability_for_visual_capture(
+            "chatgpt",
+            ChatServiceAvailability::Unavailable,
+        );
+        model.set_chat_service_availability_for_visual_capture(
+            "gemini",
+            ChatServiceAvailability::Available,
+        );
+        model.show_advanced_options();
+        model.mark_submission_failed("synthetic failure");
+
+        model.reset_visual_capture_state();
+
+        assert_eq!(model.launcher_mode(), LauncherMode::CodingTask);
+        assert!(model.selected_agent_badges().is_empty());
+        assert_eq!(model.chat_fanout_summary(), "2 selected / draft");
+        assert!(!model.chat_launch_wired());
+        let services = model.chat_service_options();
+        assert!(services.iter().any(|service| {
+            service.id == "chatgpt" && service.availability == ChatServiceAvailability::Available
+        }));
+        assert!(services.iter().any(|service| {
+            service.id == "gemini" && service.availability == ChatServiceAvailability::AuthNeeded
+        }));
+        assert!(!model.chat_options().deep_research);
+        assert!(!model.advanced_options_visible());
+        assert_eq!(model.launch_error(), None);
     }
 
     #[test]

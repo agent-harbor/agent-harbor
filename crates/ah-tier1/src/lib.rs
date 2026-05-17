@@ -8,6 +8,8 @@
 //! the form, tray, and Tier-2 RPC integration.
 
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
     env,
     ffi::OsString,
     future::Future,
@@ -15,6 +17,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     process::{Child, Command, Stdio},
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -57,7 +60,9 @@ pub use tray::{
 pub use view_model::{
     AdvancedDelivery, AdvancedOptions, AdvancedSplitMode, AdvancedWorkspaceMode, AgentDefinition,
     AgentOptionView, AutocompleteKind, AutocompleteOptionView, AutocompleteSnapshot,
-    BranchDefinition, FileAutocompleteDefinition, LaunchParamsValidationError, LauncherViewModel,
+    BranchDefinition, BrowserProfileDefinition, ChatOptions, ChatResultHandling,
+    ChatServiceAvailability, ChatServiceDefinition, ChatServiceOptionView, ChatServiceRunStatus,
+    FileAutocompleteDefinition, LaunchParamsValidationError, LauncherMode, LauncherViewModel,
     PromptEnterResult, RepoDefinition, SelectedAgentView, SelectorOptionView, ValidationState,
     WorkflowAutocompleteDefinition,
 };
@@ -127,8 +132,12 @@ pub fn default_launcher_font_family() -> &'static str {
     }
 }
 
-/// Environment variable used to configure the launcher global hotkey.
+/// Compatibility environment variable used to configure the coding-task hotkey.
 pub const HOTKEY_ENV_VAR: &str = "AH_TIER1_HOTKEY";
+/// Environment variable used to configure the coding-task launcher hotkey.
+pub const CODING_HOTKEY_ENV_VAR: &str = "AH_TIER1_CODING_HOTKEY";
+/// Environment variable used to configure the web-chat launcher hotkey.
+pub const CHAT_HOTKEY_ENV_VAR: &str = "AH_TIER1_CHAT_HOTKEY";
 
 /// Diagnostic label for the global hotkey backend selected by this build.
 ///
@@ -166,9 +175,11 @@ pub fn launcher_platform_backend() -> LauncherPlatformBackend {
 /// Runtime configuration for the Tier-1 launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tier1Config {
-    /// Global hotkey in `global-hotkey` string syntax, for example
+    /// Coding-task global hotkey in `global-hotkey` string syntax, for example
     /// `Super+Shift+Space` or `Cmd+Shift+Space`.
-    pub hotkey: String,
+    pub coding_hotkey: String,
+    /// Web-chat global hotkey in `global-hotkey` string syntax.
+    pub chat_hotkey: String,
     /// Runtime mode. Production uses [`Tier1Mode::Run`]; diagnostic modes are
     /// explicit verification helpers for the M12 acceptance checks.
     pub mode: Tier1Mode,
@@ -187,6 +198,8 @@ pub enum Tier1Mode {
     /// Repeatedly synthesize the OS hotkey and measure from the runtime
     /// global-hotkey callback to Slint's first rendered frame.
     MeasureTtfp { cycles: usize, timeout: Duration },
+    /// Render the deterministic Slint visual review matrix to PNG files.
+    CaptureVisuals { output_dir: PathBuf },
     /// Install per-user login autostart for this Tier-1 binary.
     Install { binary_path: Option<PathBuf> },
     /// Remove per-user login autostart for this Tier-1 binary.
@@ -249,7 +262,8 @@ impl Tier1LaunchClient for TestNoopLaunchClient {
 impl Default for Tier1Config {
     fn default() -> Self {
         Self {
-            hotkey: default_hotkey_string().to_owned(),
+            coding_hotkey: default_coding_hotkey_string().to_owned(),
+            chat_hotkey: default_chat_hotkey_string().to_owned(),
             mode: Tier1Mode::Run,
         }
     }
@@ -264,10 +278,16 @@ impl Tier1Config {
         S: Into<OsString>,
     {
         let mut config = Self {
-            hotkey: env::var(HOTKEY_ENV_VAR)
+            coding_hotkey: env::var(CODING_HOTKEY_ENV_VAR)
                 .ok()
                 .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| default_hotkey_string().to_owned()),
+                .or_else(|| env::var(HOTKEY_ENV_VAR).ok())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| default_coding_hotkey_string().to_owned()),
+            chat_hotkey: env::var(CHAT_HOTKEY_ENV_VAR)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| default_chat_hotkey_string().to_owned()),
             mode: Tier1Mode::Run,
         };
 
@@ -276,14 +296,32 @@ impl Tier1Config {
         while let Some(arg) = args.next() {
             let arg = arg.into_string().map_err(|_| anyhow!("arguments must be valid UTF-8"))?;
             if let Some(value) = arg.strip_prefix("--hotkey=") {
-                config.hotkey = validate_hotkey_value(value)?;
+                config.coding_hotkey = validate_hotkey_value(value)?;
             } else if arg == "--hotkey" {
                 let value = args
                     .next()
                     .ok_or_else(|| anyhow!("--hotkey requires a value"))?
                     .into_string()
                     .map_err(|_| anyhow!("--hotkey value must be valid UTF-8"))?;
-                config.hotkey = validate_hotkey_value(&value)?;
+                config.coding_hotkey = validate_hotkey_value(&value)?;
+            } else if let Some(value) = arg.strip_prefix("--coding-hotkey=") {
+                config.coding_hotkey = validate_hotkey_value(value)?;
+            } else if arg == "--coding-hotkey" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--coding-hotkey requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--coding-hotkey value must be valid UTF-8"))?;
+                config.coding_hotkey = validate_hotkey_value(&value)?;
+            } else if let Some(value) = arg.strip_prefix("--chat-hotkey=") {
+                config.chat_hotkey = validate_hotkey_value(value)?;
+            } else if arg == "--chat-hotkey" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--chat-hotkey requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--chat-hotkey value must be valid UTF-8"))?;
+                config.chat_hotkey = validate_hotkey_value(&value)?;
             } else if arg == "--verify-hotkey-x11" {
                 config.set_mode(Tier1Mode::VerifyHotkeyX11 {
                     timeout: Duration::from_secs(5),
@@ -339,6 +377,19 @@ impl Tier1Config {
                     Duration::from_millis(1),
                 )?;
                 config.set_measure_ttfp_timeout(timeout)?;
+            } else if arg == "--capture-visuals" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--capture-visuals requires an output directory"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--capture-visuals value must be valid UTF-8"))?;
+                config.set_mode(Tier1Mode::CaptureVisuals {
+                    output_dir: PathBuf::from(value),
+                })?;
+            } else if let Some(value) = arg.strip_prefix("--capture-visuals=") {
+                config.set_mode(Tier1Mode::CaptureVisuals {
+                    output_dir: PathBuf::from(value),
+                })?;
             } else if arg == "install" {
                 let binary_path = parse_install_args(&mut args)?;
                 config.set_mode(Tier1Mode::Install { binary_path })?;
@@ -353,7 +404,9 @@ impl Tier1Config {
         }
 
         // Validate the environment-provided default too.
-        config.hotkey = validate_hotkey_value(&config.hotkey)?;
+        config.coding_hotkey = validate_hotkey_value(&config.coding_hotkey)?;
+        config.chat_hotkey = validate_hotkey_value(&config.chat_hotkey)?;
+        ensure_distinct_hotkeys(&config.coding_hotkey, &config.chat_hotkey)?;
         Ok(config)
     }
 
@@ -415,10 +468,16 @@ impl Tier1Config {
         }
     }
 
-    fn hotkey(&self) -> anyhow::Result<HotKey> {
-        self.hotkey
+    fn coding_hotkey(&self) -> anyhow::Result<HotKey> {
+        self.coding_hotkey
             .parse::<HotKey>()
-            .with_context(|| format!("invalid hotkey '{}'", self.hotkey))
+            .with_context(|| format!("invalid coding hotkey '{}'", self.coding_hotkey))
+    }
+
+    fn chat_hotkey(&self) -> anyhow::Result<HotKey> {
+        self.chat_hotkey
+            .parse::<HotKey>()
+            .with_context(|| format!("invalid web chat hotkey '{}'", self.chat_hotkey))
     }
 }
 
@@ -479,6 +538,17 @@ impl LauncherController {
             }
         });
 
+        let weak_for_mode = ui.as_weak();
+        let view_model_for_mode = Arc::clone(&view_model);
+        ui.on_mode_selected(move |mode| {
+            if let Ok(mode) = mode.as_str().parse::<LauncherMode>() {
+                lock_view_model(&view_model_for_mode).set_launcher_mode(mode);
+            }
+            if let Some(ui) = weak_for_mode.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_mode));
+            }
+        });
+
         let weak_for_close = ui.as_weak();
         let visible_for_close = Arc::clone(&visible);
         let animation_for_close = Arc::clone(&animation);
@@ -498,14 +568,24 @@ impl LauncherController {
             let params = {
                 let mut view_model = lock_view_model(&view_model_for_submit);
                 view_model.request_submit(prompt.as_str());
-                match view_model.build_task_launch_params(prompt.as_str()) {
-                    Ok(params) => {
-                        view_model.mark_submission_started();
-                        Ok(params)
-                    }
-                    Err(err) => {
-                        view_model.mark_submission_failed(err.to_string());
-                        Err(())
+                if view_model.launcher_mode() == LauncherMode::WebChat {
+                    let message = match view_model.validate_web_chat_submit(prompt.as_str()) {
+                        Ok(()) => "Web chat launch is waiting for ask-expert adapter fanout wiring"
+                            .to_owned(),
+                        Err(err) => err,
+                    };
+                    view_model.mark_submission_failed(message);
+                    Err(())
+                } else {
+                    match view_model.build_task_launch_params(prompt.as_str()) {
+                        Ok(params) => {
+                            view_model.mark_submission_started();
+                            Ok(params)
+                        }
+                        Err(err) => {
+                            view_model.mark_submission_failed(err.to_string());
+                            Err(())
+                        }
                     }
                 }
             };
@@ -677,6 +757,15 @@ impl LauncherController {
             }
         });
 
+        let weak_for_repo_nav = ui.as_weak();
+        let view_model_for_repo_nav = Arc::clone(&view_model);
+        ui.on_repo_navigate(move |delta| {
+            lock_view_model(&view_model_for_repo_nav).navigate_repo(delta);
+            if let Some(ui) = weak_for_repo_nav.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_repo_nav));
+            }
+        });
+
         let weak_for_branch = ui.as_weak();
         let view_model_for_branch = Arc::clone(&view_model);
         ui.on_branch_selected(move |branch_id| {
@@ -692,12 +781,22 @@ impl LauncherController {
             }
         });
 
+        let weak_for_branch_nav = ui.as_weak();
+        let view_model_for_branch_nav = Arc::clone(&view_model);
+        ui.on_branch_navigate(move |delta| {
+            lock_view_model(&view_model_for_branch_nav).navigate_branch(delta);
+            if let Some(ui) = weak_for_branch_nav.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_branch_nav));
+            }
+        });
+
         let weak_for_advanced_open = ui.as_weak();
         let view_model_for_advanced_open = Arc::clone(&view_model);
         ui.on_advanced_open(move || {
             lock_view_model(&view_model_for_advanced_open).show_advanced_options();
             if let Some(ui) = weak_for_advanced_open.upgrade() {
                 sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_advanced_open));
+                ui.invoke_focus_advanced_context_for_test();
             }
         });
 
@@ -800,6 +899,99 @@ impl LauncherController {
             }
         });
 
+        let weak_for_chat_service = ui.as_weak();
+        let view_model_for_chat_service = Arc::clone(&view_model);
+        ui.on_chat_service_selected(move |service_id| {
+            lock_view_model(&view_model_for_chat_service).toggle_chat_service(service_id.as_str());
+            if let Some(ui) = weak_for_chat_service.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_service));
+            }
+        });
+
+        let weak_for_chat_service_nav = ui.as_weak();
+        let view_model_for_chat_service_nav = Arc::clone(&view_model);
+        ui.on_chat_service_navigate(move |delta| {
+            lock_view_model(&view_model_for_chat_service_nav).navigate_chat_service(delta);
+            if let Some(ui) = weak_for_chat_service_nav.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_service_nav));
+                ui.set_chat_service_focus_visible(true);
+            }
+        });
+
+        let weak_for_chat_service_toggle = ui.as_weak();
+        let view_model_for_chat_service_toggle = Arc::clone(&view_model);
+        ui.on_chat_service_toggle_highlighted(move || {
+            lock_view_model(&view_model_for_chat_service_toggle).toggle_highlighted_chat_service();
+            if let Some(ui) = weak_for_chat_service_toggle.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_service_toggle));
+                ui.set_chat_service_focus_visible(true);
+            }
+        });
+
+        let weak_for_chat_profile = ui.as_weak();
+        let view_model_for_chat_profile = Arc::clone(&view_model);
+        ui.on_chat_profile_selected(move |profile_id| {
+            lock_view_model(&view_model_for_chat_profile)
+                .select_browser_profile(profile_id.as_str());
+            if let Some(ui) = weak_for_chat_profile.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_profile));
+            }
+        });
+
+        let weak_for_chat_profile_nav = ui.as_weak();
+        let view_model_for_chat_profile_nav = Arc::clone(&view_model);
+        ui.on_chat_profile_navigate(move |delta| {
+            lock_view_model(&view_model_for_chat_profile_nav).navigate_browser_profile(delta);
+            if let Some(ui) = weak_for_chat_profile_nav.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_profile_nav));
+            }
+        });
+
+        let weak_for_chat_research = ui.as_weak();
+        let view_model_for_chat_research = Arc::clone(&view_model);
+        ui.on_chat_deep_research_changed(move |enabled| {
+            lock_view_model(&view_model_for_chat_research).set_chat_deep_research(enabled);
+            if let Some(ui) = weak_for_chat_research.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_research));
+            }
+        });
+
+        let weak_for_chat_think = ui.as_weak();
+        let view_model_for_chat_think = Arc::clone(&view_model);
+        ui.on_chat_deep_think_changed(move |enabled| {
+            lock_view_model(&view_model_for_chat_think).set_chat_deep_think(enabled);
+            if let Some(ui) = weak_for_chat_think.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_think));
+            }
+        });
+
+        let weak_for_chat_streaming = ui.as_weak();
+        let view_model_for_chat_streaming = Arc::clone(&view_model);
+        ui.on_chat_streaming_changed(move |enabled| {
+            lock_view_model(&view_model_for_chat_streaming).set_chat_streaming(enabled);
+            if let Some(ui) = weak_for_chat_streaming.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_streaming));
+            }
+        });
+
+        let weak_for_chat_timeout = ui.as_weak();
+        let view_model_for_chat_timeout = Arc::clone(&view_model);
+        ui.on_chat_timeout_adjust(move |delta| {
+            lock_view_model(&view_model_for_chat_timeout).adjust_chat_timeout_minutes(delta);
+            if let Some(ui) = weak_for_chat_timeout.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_timeout));
+            }
+        });
+
+        let weak_for_chat_results = ui.as_weak();
+        let view_model_for_chat_results = Arc::clone(&view_model);
+        ui.on_chat_cycle_result_handling(move || {
+            lock_view_model(&view_model_for_chat_results).cycle_chat_result_handling();
+            if let Some(ui) = weak_for_chat_results.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_results));
+            }
+        });
+
         Ok(Self {
             ui,
             view_model,
@@ -824,6 +1016,12 @@ impl LauncherController {
         show_launcher(&self.ui, &self.visible, &self.animation)
     }
 
+    /// Show the launcher directly in the requested entry mode.
+    pub fn show_entry_mode(&self, mode: LauncherMode) -> anyhow::Result<()> {
+        set_launcher_mode_and_focus_prompt(&self.ui, &self.view_model, mode);
+        show_launcher(&self.ui, &self.visible, &self.animation)
+    }
+
     /// Hide the launcher window.
     pub fn hide(&self) -> anyhow::Result<()> {
         hide_launcher(&self.ui, &self.visible, &self.animation);
@@ -844,7 +1042,19 @@ impl LauncherController {
     /// Synthetic hotkey entry point used by tests and by the global hotkey
     /// event bridge.
     pub fn handle_hotkey_activated(&self) -> anyhow::Result<()> {
-        self.toggle()
+        self.handle_entry_hotkey_activated(LauncherMode::CodingTask)
+    }
+
+    /// Synthetic direct-entry hotkey used by tests for the web-chat shortcut.
+    #[doc(hidden)]
+    pub fn handle_entry_hotkey_activated(&self, mode: LauncherMode) -> anyhow::Result<()> {
+        apply_launcher_hotkey_activation(
+            &self.ui,
+            &self.view_model,
+            &self.visible,
+            &self.animation,
+            mode,
+        )
     }
 
     #[doc(hidden)]
@@ -864,6 +1074,11 @@ impl LauncherController {
     #[doc(hidden)]
     pub fn launcher_font_family_for_test(&self) -> String {
         self.ui.get_launcher_font_family().to_string()
+    }
+
+    #[doc(hidden)]
+    pub fn launcher_mode_for_test(&self) -> LauncherMode {
+        lock_view_model(&self.view_model).launcher_mode()
     }
 
     /// Exercise a Slint `FocusScope.focus-lost` path under the testing backend,
@@ -977,8 +1192,18 @@ impl LauncherController {
     }
 
     #[doc(hidden)]
+    pub fn invoke_repo_navigate_for_test(&self, delta: i32) {
+        self.ui.invoke_repo_navigate(delta);
+    }
+
+    #[doc(hidden)]
     pub fn invoke_branch_selected_for_test(&self, branch_id: &str) {
         self.ui.invoke_branch_selected(branch_id.into());
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_branch_navigate_for_test(&self, delta: i32) {
+        self.ui.invoke_branch_navigate(delta);
     }
 
     #[doc(hidden)]
@@ -1093,6 +1318,51 @@ impl LauncherController {
     }
 
     #[doc(hidden)]
+    pub fn invoke_chat_service_navigate_for_test(&self, delta: i32) {
+        self.ui.invoke_chat_service_navigate(delta);
+    }
+
+    #[doc(hidden)]
+    pub fn focus_chat_service_selector_for_test(&self) {
+        self.ui.invoke_focus_chat_service_selector_for_test();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_chat_service_toggle_highlighted_for_test(&self) {
+        self.ui.invoke_chat_service_toggle_highlighted();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_chat_profile_navigate_for_test(&self, delta: i32) {
+        self.ui.invoke_chat_profile_navigate(delta);
+    }
+
+    #[doc(hidden)]
+    pub fn selected_chat_services_for_test(&self) -> Vec<String> {
+        collect_model(self.ui.get_chat_service_rows())
+            .into_iter()
+            .filter(|service| service.selected)
+            .map(|service| service.id.to_string())
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn highlighted_chat_service_for_test(&self) -> Option<String> {
+        collect_model(self.ui.get_chat_service_rows())
+            .into_iter()
+            .find(|service| service.highlighted)
+            .map(|service| service.id.to_string())
+    }
+
+    #[doc(hidden)]
+    pub fn selected_chat_profile_for_test(&self) -> Option<String> {
+        collect_model(self.ui.get_chat_profile_options())
+            .into_iter()
+            .find(|profile| profile.selected)
+            .map(|profile| profile.id.to_string())
+    }
+
+    #[doc(hidden)]
     pub fn submission_error_for_test(&self) -> String {
         self.ui.get_submission_error().to_string()
     }
@@ -1104,6 +1374,10 @@ impl LauncherController {
 
     fn weak(&self) -> slint::Weak<LauncherWindow> {
         self.ui.as_weak()
+    }
+
+    fn view_model_state(&self) -> Arc<Mutex<LauncherViewModel>> {
+        Arc::clone(&self.view_model)
     }
 
     fn visible_state(&self) -> Arc<AtomicBool> {
@@ -1125,6 +1399,7 @@ fn configure_launcher_visuals(ui: &LauncherWindow) {
 }
 
 fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
+    ui.set_launcher_mode(view_model.launcher_mode().as_str().into());
     ui.set_agent_filter(view_model.agent_filter().into());
     ui.set_agent_rows(to_model(
         view_model.agent_options().into_iter().map(to_agent_row).collect(),
@@ -1136,6 +1411,7 @@ fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
             .map(to_selected_agent_badge)
             .collect(),
     ));
+    ui.set_selected_agent_summary(view_model.selected_agent_summary().into());
     ui.set_repo_options(to_model(
         view_model.repo_options().into_iter().map(to_selector_option).collect(),
     ));
@@ -1161,7 +1437,35 @@ fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
     ui.set_advanced_allow_containers(advanced.allow_containers);
     ui.set_advanced_context_summary(advanced.context_summary.clone().into());
     ui.set_advanced_attachments(advanced.attachments.clone().into());
+    ui.set_chat_service_rows(to_model(
+        view_model.chat_service_options().into_iter().map(to_chat_service_row).collect(),
+    ));
+    ui.set_chat_profile_options(to_model(
+        view_model
+            .browser_profile_options()
+            .into_iter()
+            .map(to_selector_option)
+            .collect(),
+    ));
+    let chat = view_model.chat_options();
+    let research_supported = view_model.chat_deep_research_supported();
+    let think_supported = view_model.chat_deep_think_supported();
+    let streaming_supported = view_model.chat_streaming_supported();
+    ui.set_chat_deep_research(chat.deep_research && research_supported);
+    ui.set_chat_deep_research_supported(research_supported);
+    ui.set_chat_deep_think(chat.deep_think && think_supported);
+    ui.set_chat_deep_think_supported(think_supported);
+    ui.set_chat_streaming(chat.streaming && streaming_supported);
+    ui.set_chat_streaming_supported(streaming_supported);
+    ui.set_chat_launch_wired(view_model.chat_launch_wired());
+    ui.set_chat_service_focus_visible(false);
+    ui.set_chat_timeout_minutes(chat.timeout_minutes);
+    ui.set_chat_result_handling_label(chat.result_handling.label().into());
+    ui.set_chat_capability_summary(view_model.chat_capability_summary().into());
+    ui.set_chat_fanout_summary(view_model.chat_fanout_summary().into());
     ui.set_submission_error(view_model.launch_error().unwrap_or_default().into());
+    ui.set_submission_notice(view_model.launch_notice().unwrap_or_default().into());
+    ui.set_submission_notice_tone(view_model.launch_notice_tone().into());
     ui.set_submitting(view_model.submitting());
 }
 
@@ -1376,6 +1680,24 @@ fn to_autocomplete_row(option: AutocompleteOptionView) -> AutocompleteRow {
     }
 }
 
+fn to_chat_service_row(option: ChatServiceOptionView) -> ChatServiceRow {
+    ChatServiceRow {
+        id: shared(option.id),
+        name: shared(option.name),
+        detail: shared(option.detail),
+        selected: option.selected,
+        availability_state: shared(option.availability.as_str().to_owned()),
+        capability_detail: shared(option.capability_detail),
+        supports_research: option.supports_deep_research,
+        supports_think: option.supports_deep_think,
+        supports_streaming: option.supports_streaming,
+        launch_wired: option.launch_wired,
+        status_label: shared(option.status_label),
+        status_tone: shared(option.status_tone),
+        highlighted: option.highlighted,
+    }
+}
+
 fn shared(value: String) -> SharedString {
     value.into()
 }
@@ -1422,6 +1744,35 @@ fn show_launcher(
 ) -> anyhow::Result<()> {
     let effect = animation.lock().expect("launcher animation mutex poisoned").show();
     apply_launcher_animation_effect(ui, visible, animation, effect)
+}
+
+fn set_launcher_mode_and_focus_prompt(
+    ui: &LauncherWindow,
+    view_model: &Arc<Mutex<LauncherViewModel>>,
+    mode: LauncherMode,
+) {
+    {
+        let mut view_model = lock_view_model(view_model);
+        view_model.set_launcher_mode(mode);
+        sync_view_model_to_ui(ui, &view_model);
+    }
+    ui.invoke_focus_prompt_for_test();
+}
+
+fn apply_launcher_hotkey_activation(
+    ui: &LauncherWindow,
+    view_model: &Arc<Mutex<LauncherViewModel>>,
+    visible: &AtomicBool,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
+    mode: LauncherMode,
+) -> anyhow::Result<()> {
+    if visible.load(Ordering::SeqCst) && lock_view_model(view_model).launcher_mode() == mode {
+        hide_launcher(ui, visible, animation);
+        return Ok(());
+    }
+
+    set_launcher_mode_and_focus_prompt(ui, view_model, mode);
+    show_launcher(ui, visible, animation)
 }
 
 fn apply_launcher_animation_effect(
@@ -1552,6 +1903,7 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::VerifyHotkeyX11 { timeout } => verify_hotkey_x11(config, timeout),
         Tier1Mode::MeasureIdleCpu { duration } => measure_idle_cpu(config, duration),
         Tier1Mode::MeasureTtfp { cycles, timeout } => measure_ttfp(config, cycles, timeout),
+        Tier1Mode::CaptureVisuals { output_dir } => capture_visuals(output_dir),
         Tier1Mode::Install { binary_path } => install_autostart(binary_path),
         Tier1Mode::Uninstall => uninstall_autostart(),
     }
@@ -1559,20 +1911,14 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
 
 fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     let controller = LauncherController::new()?;
-    let (hidden_hotkey_tx, hidden_hotkey_rx) = mpsc::channel();
-    let _hotkey = RegisteredHotKey::new(
-        config.hotkey()?,
+    let _hotkeys = RegisteredLauncherHotKeys::new(
+        config.coding_hotkey()?,
+        config.chat_hotkey()?,
         controller.weak(),
+        controller.view_model_state(),
         controller.visible_state(),
         controller.animation_state(),
-        hidden_hotkey_tx,
     )?;
-    let _hidden_hotkey_thread = spawn_hidden_hotkey_dispatcher(
-        hidden_hotkey_rx,
-        controller.weak(),
-        controller.visible_state(),
-        controller.animation_state(),
-    );
 
     let (tray_action_tx, tray_action_rx) = mpsc::channel();
     let _tray_action_thread = spawn_tray_action_dispatcher(
@@ -1594,6 +1940,477 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     slint::run_event_loop_until_quit().context("Slint event loop failed")
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VisualCaptureScenario {
+    slug: &'static str,
+    kind: VisualCaptureScenarioKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum VisualCaptureScenarioKind {
+    CodingEmpty,
+    CodingFilled,
+    CodingError,
+    CodingLoading,
+    CodingSuccess,
+    CodingDaemonFailure,
+    CodingLongPrompt,
+    CodingAgentFocus,
+    CodingAdvanced,
+    ChatEmpty,
+    ChatFilled,
+    ChatLaunchReady,
+    ChatValidation,
+    ChatLoading,
+    ChatDraftReady,
+    ChatPartialFanout,
+    ChatServiceFocus,
+    ChatModeSwitchDraft,
+    ChatUnsupportedCapability,
+    ChatUnavailable,
+}
+
+fn capture_visuals(output_dir: PathBuf) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&output_dir)
+        .with_context(|| format!("creating visual capture directory {}", output_dir.display()))?;
+
+    let scenarios = visual_capture_scenarios();
+
+    let controller = Rc::new(LauncherController::new_for_test()?);
+    controller.show()?;
+    controller.ui.set_animation_duration(0);
+    controller.ui.set_animation_opacity(1.0);
+    controller.ui.set_animation_scale(1.0);
+    controller.ui.window().request_redraw();
+
+    let backend = visual_capture_backend_label();
+    let scenarios = Rc::new(RefCell::new(scenarios));
+    let captured_paths = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
+    let result = Rc::new(RefCell::new(None::<Result<Vec<PathBuf>, String>>));
+
+    schedule_visual_capture(
+        Rc::clone(&controller),
+        output_dir,
+        backend,
+        Rc::clone(&scenarios),
+        Rc::clone(&captured_paths),
+        Rc::clone(&result),
+    );
+
+    slint::run_event_loop_until_quit().context("Slint event loop failed during visual capture")?;
+
+    let capture_result = result.borrow_mut().take();
+    match capture_result {
+        Some(Ok(paths)) => {
+            write_diagnostic(format_args!(
+                "ah-tier1 capture-visuals: wrote {} screenshots",
+                paths.len()
+            ));
+            for path in paths {
+                write_diagnostic(format_args!("ah-tier1 capture-visuals: {}", path.display()));
+            }
+            Ok(())
+        }
+        Some(Err(err)) => Err(anyhow!(err)),
+        None => Err(anyhow!("visual capture event loop exited without a result")),
+    }
+}
+
+fn visual_capture_scenarios() -> VecDeque<VisualCaptureScenario> {
+    VecDeque::from([
+        VisualCaptureScenario {
+            slug: "coding-empty",
+            kind: VisualCaptureScenarioKind::CodingEmpty,
+        },
+        VisualCaptureScenario {
+            slug: "coding-filled",
+            kind: VisualCaptureScenarioKind::CodingFilled,
+        },
+        VisualCaptureScenario {
+            slug: "coding-error",
+            kind: VisualCaptureScenarioKind::CodingError,
+        },
+        VisualCaptureScenario {
+            slug: "coding-loading",
+            kind: VisualCaptureScenarioKind::CodingLoading,
+        },
+        VisualCaptureScenario {
+            slug: "coding-success",
+            kind: VisualCaptureScenarioKind::CodingSuccess,
+        },
+        VisualCaptureScenario {
+            slug: "coding-daemon-failure",
+            kind: VisualCaptureScenarioKind::CodingDaemonFailure,
+        },
+        VisualCaptureScenario {
+            slug: "coding-long-prompt",
+            kind: VisualCaptureScenarioKind::CodingLongPrompt,
+        },
+        VisualCaptureScenario {
+            slug: "coding-agent-focus",
+            kind: VisualCaptureScenarioKind::CodingAgentFocus,
+        },
+        VisualCaptureScenario {
+            slug: "coding-advanced",
+            kind: VisualCaptureScenarioKind::CodingAdvanced,
+        },
+        VisualCaptureScenario {
+            slug: "chat-empty",
+            kind: VisualCaptureScenarioKind::ChatEmpty,
+        },
+        VisualCaptureScenario {
+            slug: "chat-filled",
+            kind: VisualCaptureScenarioKind::ChatFilled,
+        },
+        VisualCaptureScenario {
+            slug: "chat-launch-ready",
+            kind: VisualCaptureScenarioKind::ChatLaunchReady,
+        },
+        VisualCaptureScenario {
+            slug: "chat-validation",
+            kind: VisualCaptureScenarioKind::ChatValidation,
+        },
+        VisualCaptureScenario {
+            slug: "chat-loading",
+            kind: VisualCaptureScenarioKind::ChatLoading,
+        },
+        VisualCaptureScenario {
+            slug: "chat-draft-ready",
+            kind: VisualCaptureScenarioKind::ChatDraftReady,
+        },
+        VisualCaptureScenario {
+            slug: "chat-partial-fanout",
+            kind: VisualCaptureScenarioKind::ChatPartialFanout,
+        },
+        VisualCaptureScenario {
+            slug: "chat-service-focus",
+            kind: VisualCaptureScenarioKind::ChatServiceFocus,
+        },
+        VisualCaptureScenario {
+            slug: "chat-mode-switch-draft",
+            kind: VisualCaptureScenarioKind::ChatModeSwitchDraft,
+        },
+        VisualCaptureScenario {
+            slug: "chat-unsupported-capability",
+            kind: VisualCaptureScenarioKind::ChatUnsupportedCapability,
+        },
+        VisualCaptureScenario {
+            slug: "chat-unavailable",
+            kind: VisualCaptureScenarioKind::ChatUnavailable,
+        },
+    ])
+}
+
+type VisualCaptureResultCell = Rc<RefCell<Option<Result<Vec<PathBuf>, String>>>>;
+
+fn schedule_visual_capture(
+    controller: Rc<LauncherController>,
+    output_dir: PathBuf,
+    backend: &'static str,
+    scenarios: Rc<RefCell<VecDeque<VisualCaptureScenario>>>,
+    captured_paths: Rc<RefCell<Vec<PathBuf>>>,
+    result: VisualCaptureResultCell,
+) {
+    slint::Timer::single_shot(Duration::from_millis(120), move || {
+        let Some(scenario) = scenarios.borrow_mut().pop_front() else {
+            let paths = captured_paths.borrow().clone();
+            *result.borrow_mut() = Some(Ok(paths));
+            let _ = slint::quit_event_loop();
+            return;
+        };
+
+        if let Err(err) = apply_visual_capture_scenario(&controller, scenario.kind) {
+            *result.borrow_mut() = Some(Err(format!("{err:#}")));
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        controller.ui.window().request_redraw();
+
+        let snapshot_controller = Rc::clone(&controller);
+        let snapshot_output_dir = output_dir.clone();
+        let snapshot_scenarios = Rc::clone(&scenarios);
+        let snapshot_paths = Rc::clone(&captured_paths);
+        let snapshot_result = Rc::clone(&result);
+        slint::Timer::single_shot(Duration::from_millis(160), move || {
+            let file_name = visual_capture_file_name(scenario.slug, backend);
+            let path = snapshot_output_dir.join(file_name);
+            match write_window_snapshot(snapshot_controller.ui.window(), &path) {
+                Ok(()) => snapshot_paths.borrow_mut().push(path),
+                Err(err) => {
+                    *snapshot_result.borrow_mut() = Some(Err(format!("{err:#}")));
+                    let _ = slint::quit_event_loop();
+                    return;
+                }
+            }
+
+            schedule_visual_capture(
+                snapshot_controller,
+                snapshot_output_dir,
+                backend,
+                snapshot_scenarios,
+                snapshot_paths,
+                snapshot_result,
+            );
+        });
+    });
+}
+
+fn visual_capture_file_name(slug: &str, backend: &str) -> String {
+    format!(
+        "slint-{}-{}x{}-{}-dark.png",
+        slug, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, backend
+    )
+}
+
+fn apply_visual_capture_scenario(
+    controller: &LauncherController,
+    kind: VisualCaptureScenarioKind,
+) -> anyhow::Result<()> {
+    let prompt = match kind {
+        VisualCaptureScenarioKind::CodingEmpty
+        | VisualCaptureScenarioKind::CodingError
+        | VisualCaptureScenarioKind::ChatValidation
+        | VisualCaptureScenarioKind::ChatEmpty => "",
+        VisualCaptureScenarioKind::CodingFilled
+        | VisualCaptureScenarioKind::CodingLoading
+        | VisualCaptureScenarioKind::CodingSuccess
+        | VisualCaptureScenarioKind::CodingDaemonFailure
+        | VisualCaptureScenarioKind::CodingAgentFocus
+        | VisualCaptureScenarioKind::CodingAdvanced => {
+            "Refactor the Tier-1 launcher visual capture path, then run /test-rust and update @crates/ah-tier1/src/lib.rs"
+        }
+        VisualCaptureScenarioKind::CodingLongPrompt => {
+            "Refactor the Tier-1 launcher visual capture path with deterministic headless screenshots, capture both shortcuts, preserve keyboard-first behavior, document the review loop, and keep all Rust tests passing before handoff."
+        }
+        VisualCaptureScenarioKind::ChatFilled
+        | VisualCaptureScenarioKind::ChatLaunchReady
+        | VisualCaptureScenarioKind::ChatLoading
+        | VisualCaptureScenarioKind::ChatDraftReady
+        | VisualCaptureScenarioKind::ChatPartialFanout
+        | VisualCaptureScenarioKind::ChatServiceFocus
+        | VisualCaptureScenarioKind::ChatUnsupportedCapability
+        | VisualCaptureScenarioKind::ChatUnavailable => {
+            "Compare the current Rust GUI automation options and identify which approach is safest for native Slint visual review."
+        }
+        VisualCaptureScenarioKind::ChatModeSwitchDraft => {
+            "Preserved chat draft after switching between the coding and web chat shortcuts."
+        }
+    };
+
+    controller.ui.set_prompt_text(prompt.into());
+
+    {
+        let mut view_model = lock_view_model(&controller.view_model);
+        view_model.reset_visual_capture_state();
+        match kind {
+            VisualCaptureScenarioKind::CodingEmpty => {}
+            VisualCaptureScenarioKind::CodingFilled => {
+                view_model.set_agent_count_for_visual_capture("codex", 1);
+                view_model.set_agent_count_for_visual_capture("claude-code", 1);
+                view_model.update_prompt_autocomplete(prompt);
+            }
+            VisualCaptureScenarioKind::CodingError => {
+                view_model.mark_submission_failed("Prompt cannot be empty");
+            }
+            VisualCaptureScenarioKind::CodingLoading => {
+                view_model.set_agent_count_for_visual_capture("codex", 1);
+                view_model.set_agent_count_for_visual_capture("claude-code", 1);
+                view_model.mark_submission_started();
+            }
+            VisualCaptureScenarioKind::CodingSuccess => {
+                view_model.set_agent_count_for_visual_capture("codex", 1);
+                view_model.set_agent_count_for_visual_capture("claude-code", 1);
+                view_model.set_submission_notice_for_visual_capture(
+                    "Task handed to daemon; opening session in the multiplexer",
+                );
+            }
+            VisualCaptureScenarioKind::CodingDaemonFailure => {
+                view_model.set_agent_count_for_visual_capture("codex", 1);
+                view_model.set_agent_count_for_visual_capture("claude-code", 1);
+                view_model.mark_submission_failed(
+                    "Daemon socket unavailable; start the background service and retry",
+                );
+            }
+            VisualCaptureScenarioKind::CodingLongPrompt => {
+                view_model.set_agent_count_for_visual_capture("codex", 1);
+                view_model.set_agent_count_for_visual_capture("claude-code", 1);
+            }
+            VisualCaptureScenarioKind::CodingAgentFocus => {
+                view_model.set_agent_count_for_visual_capture("codex", 1);
+                view_model.set_agent_count_for_visual_capture("claude-code", 1);
+                view_model.set_agent_filter("codex");
+            }
+            VisualCaptureScenarioKind::CodingAdvanced => {
+                view_model.set_agent_count_for_visual_capture("codex", 1);
+                view_model.set_agent_count_for_visual_capture("claude-code", 1);
+                view_model.show_advanced_options();
+                view_model.cycle_split_mode();
+                view_model.set_allow_web_search(true);
+                view_model.set_allow_containers(true);
+                view_model.set_context_summary("Keep public API stable; prefer narrow patches.");
+                view_model.set_attachments("specs/Public/Slint-Tier1-Launcher-PRD.md");
+                view_model.update_prompt_autocomplete(prompt);
+            }
+            VisualCaptureScenarioKind::ChatEmpty => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+            }
+            VisualCaptureScenarioKind::ChatFilled => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.set_chat_deep_research(true);
+                view_model.set_chat_deep_think(true);
+                view_model.select_browser_profile("research");
+            }
+            VisualCaptureScenarioKind::ChatLaunchReady => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.set_chat_launch_wired_for_visual_capture(true);
+                view_model.set_chat_deep_research(true);
+                view_model.set_chat_deep_think(true);
+                view_model.set_chat_streaming(true);
+                view_model.select_browser_profile("research");
+                view_model.set_submission_notice_for_visual_capture(
+                    "Web chat fanout ready for ChatGPT and Claude",
+                );
+            }
+            VisualCaptureScenarioKind::ChatValidation => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.toggle_chat_service("chatgpt");
+                view_model.toggle_chat_service("claude");
+                view_model.mark_submission_failed("Select at least one available web chat service");
+            }
+            VisualCaptureScenarioKind::ChatLoading => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.set_chat_deep_research(true);
+                view_model.set_chat_deep_think(true);
+                view_model.mark_submission_started();
+            }
+            VisualCaptureScenarioKind::ChatDraftReady => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.set_chat_deep_research(true);
+                view_model.set_chat_deep_think(true);
+                view_model.set_submission_notice_for_visual_capture(
+                    "Draft validated; web chat adapter fanout is still not wired",
+                );
+            }
+            VisualCaptureScenarioKind::ChatPartialFanout => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.set_chat_launch_wired_for_visual_capture(true);
+                view_model.set_chat_service_availability_for_visual_capture(
+                    "claude",
+                    ChatServiceAvailability::AuthNeeded,
+                );
+                view_model.set_chat_service_run_status_for_visual_capture(
+                    "chatgpt",
+                    ChatServiceRunStatus::Completed,
+                );
+                view_model.set_chat_service_run_status_for_visual_capture(
+                    "claude",
+                    ChatServiceRunStatus::Failed,
+                );
+                view_model.set_chat_deep_research(true);
+                view_model.set_chat_deep_think(true);
+                view_model.set_chat_streaming(true);
+                view_model.set_submission_notice_for_visual_capture_with_tone(
+                    "Partial fanout result: ChatGPT completed; Claude sign-in failed",
+                    "warning",
+                );
+            }
+            VisualCaptureScenarioKind::ChatServiceFocus => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.set_chat_deep_research(true);
+                view_model.set_chat_deep_think(true);
+            }
+            VisualCaptureScenarioKind::ChatModeSwitchDraft => {
+                view_model.set_launcher_mode(LauncherMode::CodingTask);
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.select_browser_profile("research");
+                view_model.set_chat_deep_research(true);
+                view_model.set_submission_notice_for_visual_capture(
+                    "Draft preserved after switching shortcuts",
+                );
+            }
+            VisualCaptureScenarioKind::ChatUnsupportedCapability => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.toggle_chat_service("chatgpt");
+                view_model.toggle_chat_service("claude");
+                view_model.set_chat_service_availability_for_visual_capture(
+                    "gemini",
+                    ChatServiceAvailability::Available,
+                );
+                view_model.toggle_chat_service("gemini");
+                view_model.set_chat_deep_research(true);
+                view_model.set_chat_deep_think(true);
+                view_model.set_chat_streaming(true);
+            }
+            VisualCaptureScenarioKind::ChatUnavailable => {
+                view_model.set_launcher_mode(LauncherMode::WebChat);
+                view_model.set_chat_service_availability_for_visual_capture(
+                    "chatgpt",
+                    ChatServiceAvailability::AuthNeeded,
+                );
+                view_model.set_chat_service_availability_for_visual_capture(
+                    "claude",
+                    ChatServiceAvailability::AuthNeeded,
+                );
+                view_model.set_chat_service_availability_for_visual_capture(
+                    "gemini",
+                    ChatServiceAvailability::Unavailable,
+                );
+                view_model.set_chat_service_availability_for_visual_capture(
+                    "grok",
+                    ChatServiceAvailability::Unavailable,
+                );
+                view_model.set_chat_deep_research(true);
+                view_model.mark_submission_failed("No ready web chat services for this profile");
+            }
+        }
+        sync_view_model_to_ui(&controller.ui, &view_model);
+    }
+
+    match kind {
+        VisualCaptureScenarioKind::CodingAgentFocus => {
+            controller.ui.invoke_focus_agent_filter_for_test();
+        }
+        VisualCaptureScenarioKind::CodingAdvanced => {
+            controller.ui.invoke_focus_advanced_context_for_test();
+        }
+        VisualCaptureScenarioKind::ChatServiceFocus => {
+            controller.ui.set_chat_service_focus_visible(true);
+            controller.ui.invoke_focus_chat_service_selector_for_test();
+        }
+        _ => {
+            controller.ui.invoke_focus_prompt_for_test();
+        }
+    }
+
+    controller.ui.set_animation_duration(0);
+    controller.ui.set_animation_opacity(1.0);
+    controller.ui.set_animation_scale(1.0);
+    Ok(())
+}
+
+fn write_window_snapshot(window: &slint::Window, path: &PathBuf) -> anyhow::Result<()> {
+    let buffer = window.take_snapshot().context("taking Slint window snapshot")?;
+    image::save_buffer_with_format(
+        path,
+        buffer.as_bytes(),
+        buffer.width(),
+        buffer.height(),
+        image::ExtendedColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .with_context(|| format!("writing Slint visual capture {}", path.display()))
+}
+
+fn visual_capture_backend_label() -> &'static str {
+    if env::var_os("WAYLAND_DISPLAY").is_some() {
+        "wayland"
+    } else if env::var_os("DISPLAY").is_some() {
+        "x11"
+    } else {
+        "headless"
+    }
+}
+
 fn install_autostart(binary_path: Option<PathBuf>) -> anyhow::Result<()> {
     let spec = match binary_path {
         Some(path) => AutostartSpec::new(path),
@@ -1608,24 +2425,6 @@ fn uninstall_autostart() -> anyhow::Result<()> {
     let report = uninstall_for_current_platform()?;
     write_diagnostic(format_args!("ah-tier1 uninstall: {}", report.summary()));
     Ok(())
-}
-
-fn spawn_hidden_hotkey_dispatcher(
-    rx: mpsc::Receiver<HotkeyActivation>,
-    launcher: slint::Weak<LauncherWindow>,
-    visible: Arc<AtomicBool>,
-    animation: Arc<Mutex<LauncherAnimationController>>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        while rx.recv().is_ok() {
-            queue_launcher_action(
-                TrayAction::ShowWindow,
-                launcher.clone(),
-                Arc::clone(&visible),
-                Arc::clone(&animation),
-            );
-        }
-    })
 }
 
 fn spawn_tray_action_dispatcher(
@@ -1685,7 +2484,7 @@ fn apply_launcher_action(
 fn verify_hotkey_x11(config: Tier1Config, timeout: Duration) -> anyhow::Result<()> {
     let controller = LauncherController::new()?;
     ensure_hidden_default_size(&controller)?;
-    let hotkey = config.hotkey()?;
+    let hotkey = config.coding_hotkey()?;
     let (hidden_hotkey_tx, hidden_hotkey_rx) = mpsc::channel();
     let _registered_hotkey = RegisteredHotKey::new(
         hotkey,
@@ -1734,7 +2533,7 @@ fn verify_hotkey_x11(config: Tier1Config, timeout: Duration) -> anyhow::Result<(
 fn measure_idle_cpu(config: Tier1Config, duration: Duration) -> anyhow::Result<()> {
     let controller = LauncherController::new()?;
     ensure_hidden_default_size(&controller)?;
-    let hotkey = config.hotkey()?;
+    let hotkey = config.coding_hotkey()?;
     let (hidden_hotkey_tx, _hidden_hotkey_rx) = mpsc::channel();
     let _registered_hotkey = RegisteredHotKey::new(
         hotkey,
@@ -1776,7 +2575,7 @@ fn measure_idle_cpu(config: Tier1Config, duration: Duration) -> anyhow::Result<(
 fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow::Result<()> {
     let controller = LauncherController::new()?;
     ensure_hidden_default_size(&controller)?;
-    let hotkey = config.hotkey()?;
+    let hotkey = config.coding_hotkey()?;
     let (hidden_hotkey_tx, hidden_hotkey_rx) = mpsc::channel();
     let measurement_hotkey = MeasurementHotKey::new(
         hotkey,
@@ -2023,6 +2822,88 @@ fn write_diagnostic(args: std::fmt::Arguments<'_>) {
     let mut stderr = std::io::stderr();
     let _ = stderr.write_fmt(args);
     let _ = stderr.write_all(b"\n");
+}
+
+struct RegisteredLauncherHotKeys {
+    manager: GlobalHotKeyManager,
+    coding_hotkey: HotKey,
+    chat_hotkey: HotKey,
+}
+
+impl RegisteredLauncherHotKeys {
+    fn new(
+        coding_hotkey: HotKey,
+        chat_hotkey: HotKey,
+        launcher: slint::Weak<LauncherWindow>,
+        view_model: Arc<Mutex<LauncherViewModel>>,
+        visible: Arc<AtomicBool>,
+        animation: Arc<Mutex<LauncherAnimationController>>,
+    ) -> anyhow::Result<Self> {
+        let manager =
+            GlobalHotKeyManager::new().context("failed to create global hotkey manager")?;
+        manager
+            .register(coding_hotkey)
+            .with_context(|| format!("failed to register coding hotkey {coding_hotkey}"))?;
+        manager
+            .register(chat_hotkey)
+            .with_context(|| format!("failed to register web chat hotkey {chat_hotkey}"))?;
+
+        let coding_hotkey_id = coding_hotkey.id();
+        let chat_hotkey_id = chat_hotkey.id();
+        let launcher = Arc::new(launcher);
+        GlobalHotKeyEvent::set_event_handler(Some({
+            let launcher = Arc::clone(&launcher);
+            let view_model = Arc::clone(&view_model);
+            let visible = Arc::clone(&visible);
+            let animation = Arc::clone(&animation);
+            move |event: GlobalHotKeyEvent| {
+                if event.state() != HotKeyState::Pressed {
+                    return;
+                }
+                let mode = if event.id() == coding_hotkey_id {
+                    LauncherMode::CodingTask
+                } else if event.id() == chat_hotkey_id {
+                    LauncherMode::WebChat
+                } else {
+                    return;
+                };
+
+                let launcher = Arc::clone(&launcher);
+                let view_model = Arc::clone(&view_model);
+                let visible = Arc::clone(&visible);
+                let animation = Arc::clone(&animation);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = launcher.upgrade() {
+                        if let Err(err) = apply_launcher_hotkey_activation(
+                            &ui,
+                            &view_model,
+                            &visible,
+                            &animation,
+                            mode,
+                        ) {
+                            write_diagnostic(format_args!(
+                                "ah-tier1 direct hotkey activation failed: {err:#}"
+                            ));
+                        }
+                    }
+                });
+            }
+        }));
+
+        Ok(Self {
+            manager,
+            coding_hotkey,
+            chat_hotkey,
+        })
+    }
+}
+
+impl Drop for RegisteredLauncherHotKeys {
+    fn drop(&mut self) {
+        GlobalHotKeyEvent::set_event_handler::<fn(GlobalHotKeyEvent)>(None);
+        let _ = self.manager.unregister(self.coding_hotkey);
+        let _ = self.manager.unregister(self.chat_hotkey);
+    }
 }
 
 struct RegisteredHotKey {
@@ -2395,7 +3276,7 @@ fn run_qdbus<const N: usize>(args: [&str; N]) -> anyhow::Result<()> {
     ))
 }
 
-fn default_hotkey_string() -> &'static str {
+fn default_coding_hotkey_string() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         "Cmd+Shift+Space"
@@ -2404,6 +3285,18 @@ fn default_hotkey_string() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         "Super+Shift+Space"
+    }
+}
+
+fn default_chat_hotkey_string() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Cmd+Alt+Shift+Space"
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Super+Alt+Shift+Space"
     }
 }
 
@@ -2416,6 +3309,21 @@ fn validate_hotkey_value(value: &str) -> anyhow::Result<String> {
         .parse::<HotKey>()
         .with_context(|| format!("invalid hotkey '{trimmed}'"))?;
     Ok(trimmed.to_owned())
+}
+
+fn ensure_distinct_hotkeys(coding_hotkey: &str, chat_hotkey: &str) -> anyhow::Result<()> {
+    let coding = coding_hotkey
+        .parse::<HotKey>()
+        .with_context(|| format!("invalid coding hotkey '{coding_hotkey}'"))?;
+    let chat = chat_hotkey
+        .parse::<HotKey>()
+        .with_context(|| format!("invalid web chat hotkey '{chat_hotkey}'"))?;
+    if coding.id() == chat.id() {
+        return Err(anyhow!(
+            "coding and web chat hotkeys must be different; both resolve to {coding_hotkey}"
+        ));
+    }
+    Ok(())
 }
 
 fn parse_install_args<I>(args: &mut I) -> anyhow::Result<Option<PathBuf>>
@@ -2871,7 +3779,36 @@ mod tests {
         let config = Tier1Config::from_args_and_env(["ah-tier1", "--hotkey", "Ctrl+Shift+Space"])
             .expect("valid hotkey");
 
-        assert_eq!(config.hotkey, "Ctrl+Shift+Space");
+        assert_eq!(config.coding_hotkey, "Ctrl+Shift+Space");
+        assert_eq!(config.chat_hotkey, default_chat_hotkey_string());
+    }
+
+    #[test]
+    fn parses_direct_entry_hotkey_overrides() {
+        let config = Tier1Config::from_args_and_env([
+            "ah-tier1",
+            "--coding-hotkey",
+            "Ctrl+Shift+Space",
+            "--chat-hotkey=Ctrl+Alt+Shift+Space",
+        ])
+        .expect("valid direct-entry hotkeys");
+
+        assert_eq!(config.coding_hotkey, "Ctrl+Shift+Space");
+        assert_eq!(config.chat_hotkey, "Ctrl+Alt+Shift+Space");
+    }
+
+    #[test]
+    fn rejects_duplicate_direct_entry_hotkeys() {
+        let err = Tier1Config::from_args_and_env([
+            "ah-tier1",
+            "--coding-hotkey",
+            "Ctrl+Shift+Space",
+            "--chat-hotkey",
+            "Ctrl+Shift+Space",
+        ])
+        .expect_err("duplicate direct-entry hotkeys are invalid");
+
+        assert!(err.to_string().contains("coding and web chat hotkeys must be different"));
     }
 
     #[test]
@@ -2891,6 +3828,20 @@ mod tests {
             Tier1Mode::MeasureTtfp {
                 cycles: 7,
                 timeout: Duration::from_millis(250),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_capture_visuals_options() {
+        let config =
+            Tier1Config::from_args_and_env(["ah-tier1", "--capture-visuals", "target/captures"])
+                .expect("valid capture options");
+
+        assert_eq!(
+            config.mode,
+            Tier1Mode::CaptureVisuals {
+                output_dir: PathBuf::from("target/captures"),
             }
         );
     }

@@ -10,8 +10,8 @@ use ah_core::task_manager::TaskLaunchParams;
 use ah_domain_types::AgentSoftware;
 use ah_tier1::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, HIDE_ANIMATION_DURATION, LauncherAnimationPhase,
-    LauncherController, SHOW_ANIMATION_DURATION, Tier1LaunchClient, default_launcher_font_family,
-    launcher_visual_config,
+    LauncherController, LauncherMode, SHOW_ANIMATION_DURATION, Tier1LaunchClient,
+    default_launcher_font_family, launcher_visual_config,
 };
 use slint::platform::{Key, WindowEvent};
 
@@ -99,6 +99,40 @@ fn synthetic_hotkey_shows_window_and_dismisses_it() {
     );
     controller.complete_hide_animation_for_test();
     assert!(!controller.is_visible());
+}
+
+#[test]
+fn direct_entry_hotkeys_land_on_mode_local_screens() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    controller
+        .handle_entry_hotkey_activated(LauncherMode::WebChat)
+        .expect("web chat hotkey shows launcher");
+    assert!(controller.is_visible());
+    assert_eq!(controller.launcher_mode_for_test(), LauncherMode::WebChat);
+
+    controller.set_prompt_text_for_test("compare native gui automation");
+    controller
+        .handle_entry_hotkey_activated(LauncherMode::CodingTask)
+        .expect("coding hotkey switches visible launcher to coding");
+    assert!(controller.is_visible());
+    assert_eq!(
+        controller.launcher_mode_for_test(),
+        LauncherMode::CodingTask
+    );
+    assert_eq!(
+        controller.prompt_text_for_test(),
+        "compare native gui automation"
+    );
+
+    controller
+        .handle_entry_hotkey_activated(LauncherMode::CodingTask)
+        .expect("repeated coding hotkey hides launcher");
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Hiding
+    );
 }
 
 #[test]
@@ -335,6 +369,63 @@ fn selector_callbacks_refresh_slint_models() {
     assert_eq!(
         controller.selected_branch_for_test().as_deref(),
         Some("nix")
+    );
+
+    controller.invoke_repo_navigate_for_test(-1);
+    assert_eq!(
+        controller.selected_repo_for_test().as_deref(),
+        Some("agent-harbor")
+    );
+    controller.invoke_branch_navigate_for_test(1);
+    assert_eq!(
+        controller.selected_branch_for_test().as_deref(),
+        Some("main")
+    );
+}
+
+#[test]
+fn web_chat_selector_keyboard_callbacks_refresh_models() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    controller
+        .show_entry_mode(LauncherMode::WebChat)
+        .expect("show web chat launcher");
+
+    assert_eq!(controller.launcher_mode_for_test(), LauncherMode::WebChat);
+    assert_eq!(
+        controller.selected_chat_services_for_test(),
+        vec!["chatgpt".to_owned(), "claude".to_owned()]
+    );
+    assert_eq!(
+        controller.highlighted_chat_service_for_test().as_deref(),
+        Some("chatgpt")
+    );
+
+    controller.focus_chat_service_selector_for_test();
+    controller.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::DownArrow.into(),
+    });
+    assert_eq!(
+        controller.highlighted_chat_service_for_test().as_deref(),
+        Some("claude")
+    );
+    controller.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    assert_eq!(
+        controller.selected_chat_services_for_test(),
+        vec!["chatgpt".to_owned()]
+    );
+
+    assert_eq!(
+        controller.selected_chat_profile_for_test().as_deref(),
+        Some("default")
+    );
+    controller.invoke_chat_profile_navigate_for_test(1);
+    assert_eq!(
+        controller.selected_chat_profile_for_test().as_deref(),
+        Some("research")
     );
 }
 

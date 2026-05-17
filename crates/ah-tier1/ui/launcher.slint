@@ -1,7 +1,73 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { LineEdit, TextEdit } from "std-widgets.slint";
+export global Tokens {
+    in property<color> transparent: #00000000;
+    in property<color> overlay-scrim: #05070acc;
+    in property<color> canvas: #05070d;
+    in property<color> surface-sunken: #0a101f;
+    in property<color> progress-bg: #0f1c2a;
+    in property<color> success-bg: #0f2a1b;
+    in property<color> modal-bg: #101218;
+    in property<color> input-bg: #11161f;
+    in property<color> neutral-bg: #111827;
+    in property<color> autocomplete-bg: #111923;
+    in property<color> surface-hover-subtle: #111a2e;
+    in property<color> selected-chip-bg: #12242c;
+    in property<color> active-bg: #132434;
+    in property<color> border-muted: #141b26;
+    in property<color> success-control-bg: #143024;
+    in property<color> control-bg: #151922;
+    in property<color> selected-row-bg: #152231;
+    in property<color> field-bg: #161a22;
+    in property<color> focus-row-bg: #172636;
+    in property<color> active-border: #1a2230;
+    in property<color> research-bg: #1b1735;
+    in property<color> hover-bg: #1b2430;
+    in property<color> selected-draft-bg: #1e293b;
+    in property<color> success-border: #1f7a47;
+    in property<color> autocomplete-highlight-bg: #203442;
+    in property<color> border-strong: #253246;
+    in property<color> highlighted-row-bg: #27343f;
+    in property<color> error-bg: #2a1416;
+    in property<color> validation-bg: #2a141a;
+    in property<color> warning-bg: #2a2110;
+    in property<color> hover-border: #2d3a54;
+    in property<color> progress-border: #2f4f5f;
+    in property<color> disabled-border: #334155;
+    in property<color> info-text: #38bdf8;
+    in property<color> success-control-border: #3d7f5a;
+    in property<color> focus-border: #3f526b;
+    in property<color> disabled-action: #475569;
+    in property<color> subdued-blue: #475c85;
+    in property<color> valid-text: #4ade80;
+    in property<color> unchecked-border: #4b5563;
+    in property<color> research-border: #5b4aa8;
+    in property<color> muted-text: #657189;
+    in property<color> selected-text: #6ee7b7;
+    in property<color> warning-border: #785f16;
+    in property<color> success-text: #86efac;
+    in property<color> error-border: #8a2d30;
+    in property<color> secondary-text: #8c98a8;
+    in property<color> accent-text: #8ff5ff;
+    in property<color> neutral-text: #94a3b8;
+    in property<color> label-text: #aab5c4;
+    in property<color> tertiary-text: #abaab1;
+    in property<color> notice-success-text: #bbf7d0;
+    in property<color> progress-text: #bfdbfe;
+    in property<color> research-text: #c4b5fd;
+    in property<color> focus-ring: #c4faff;
+    in property<color> draft-text: #cbd5e1;
+    in property<color> heading-text: #d6dde8;
+    in property<color> chip-text: #e8fbff;
+    in property<color> primary-text: #f4fbff;
+    in property<color> selected-primary-text: #f7f5fd;
+    in property<color> warning-text: #facc15;
+    in property<color> error-text: #fb7185;
+    in property<color> notice-warning-text: #fde68a;
+    in property<color> validation-text: #fecdd3;
+    in property<color> error-soft-text: #ff9f9b;
+}
 
 export struct AgentRow {
     id: string,
@@ -33,17 +99,125 @@ export struct AutocompleteRow {
     highlighted: bool,
 }
 
+export struct ChatServiceRow {
+    id: string,
+    name: string,
+    detail: string,
+    selected: bool,
+    availability-state: string,
+    capability-detail: string,
+    supports-research: bool,
+    supports-think: bool,
+    supports-streaming: bool,
+    launch-wired: bool,
+    status-label: string,
+    status-tone: string,
+    highlighted: bool,
+}
+
 component SectionLabel inherits Text {
     font-size: 13px;
     font-weight: 700;
-    color: #d6dde8;
+    color: Tokens.heading-text;
 }
 
 component FieldChrome inherits Rectangle {
     border-radius: 6px;
     border-width: 1px;
-    border-color: #2b3440;
-    background: #161a22;
+    border-color: Tokens.border-muted;
+    background: Tokens.field-bg;
+}
+
+component DarkTextArea inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    callback edited(string);
+    callback key-pressed(KeyEvent) -> EventResult;
+
+    border-radius: 6px;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Tokens.focus-ring : Tokens.border-muted;
+    background: Tokens.input-bg;
+    forward-focus: input;
+
+    input := TextInput {
+        x: 14px;
+        y: 10px;
+        width: parent.width - 28px;
+        height: parent.height - 20px;
+        text <=> root.text;
+        font-size: 15px;
+        color: Tokens.primary-text;
+        selection-background-color: Tokens.progress-border;
+        selection-foreground-color: Tokens.selected-primary-text;
+        single-line: false;
+        wrap: word-wrap;
+        page-height: self.height;
+        edited => {
+            root.edited(self.text);
+        }
+        key-pressed(event) => {
+            root.key-pressed(event)
+        }
+    }
+
+    Text {
+        visible: root.text == "";
+        x: input.x;
+        y: input.y + 1px;
+        width: input.width;
+        height: 24px;
+        text: root.placeholder-text;
+        color: Tokens.muted-text;
+        font-size: 15px;
+        overflow: elide;
+    }
+}
+
+component DarkLineEdit inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    callback edited(string);
+    callback key-pressed(KeyEvent) -> EventResult;
+
+    height: 30px;
+    border-radius: 5px;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Tokens.focus-ring : Tokens.border-muted;
+    background: Tokens.input-bg;
+    forward-focus: input;
+
+    input := TextInput {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        font-size: 13px;
+        color: Tokens.primary-text;
+        selection-background-color: Tokens.progress-border;
+        selection-foreground-color: Tokens.selected-primary-text;
+        single-line: true;
+        vertical-alignment: center;
+        edited => {
+            root.edited(self.text);
+        }
+        key-pressed(event) => {
+            root.key-pressed(event)
+        }
+    }
+
+    Text {
+        visible: root.text == "";
+        x: input.x;
+        width: input.width;
+        height: parent.height;
+        text: root.placeholder-text;
+        color: Tokens.muted-text;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
 }
 
 component SelectorRow inherits Rectangle {
@@ -53,11 +227,12 @@ component SelectorRow inherits Rectangle {
     in property <string> validation-state;
     callback clicked();
 
-    height: 34px;
+    forward-focus: key-focus;
+    height: 30px;
     border-radius: 5px;
-    background: selected ? #12313b : touch.has-hover ? #1b2430 : #151922;
-    border-width: selected ? 1px : 0px;
-    border-color: #36d1dc;
+    background: selected ? Tokens.selected-row-bg : key-focus.has-focus || touch.has-hover ? Tokens.hover-bg : Tokens.control-bg;
+    border-width: key-focus.has-focus ? 1px : 0px;
+    border-color: key-focus.has-focus ? Tokens.focus-ring : Tokens.border-strong;
 
     HorizontalLayout {
         padding-left: 10px;
@@ -66,7 +241,7 @@ component SelectorRow inherits Rectangle {
 
         Text {
             text: root.label;
-            color: root.selected ? #f4fbff : #d6dde8;
+            color: root.selected ? Tokens.primary-text : Tokens.heading-text;
             font-size: 13px;
             font-weight: root.selected ? 700 : 500;
             vertical-alignment: center;
@@ -75,7 +250,7 @@ component SelectorRow inherits Rectangle {
 
         Text {
             text: root.detail;
-            color: #8c98a8;
+            color: Tokens.secondary-text;
             font-size: 12px;
             vertical-alignment: center;
             horizontal-stretch: 1;
@@ -83,9 +258,9 @@ component SelectorRow inherits Rectangle {
         }
 
         Text {
-            width: 26px;
-            text: root.validation-state == "checking" ? "..." : root.validation-state == "valid" ? "OK" : root.validation-state == "invalid" ? "X" : "";
-            color: root.validation-state == "valid" ? #4ade80 : root.validation-state == "invalid" ? #fb7185 : #38bdf8;
+            width: 38px;
+            text: root.validation-state == "checking" ? "LOCAL" : root.validation-state == "valid" ? "OK" : root.validation-state == "invalid" ? "X" : "";
+            color: root.validation-state == "valid" ? Tokens.valid-text : root.validation-state == "invalid" ? Tokens.error-text : Tokens.info-text;
             font-size: 12px;
             font-weight: 800;
             horizontal-alignment: center;
@@ -98,37 +273,55 @@ component SelectorRow inherits Rectangle {
             root.clicked();
         }
     }
+
+    key-focus := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
 }
-component OptionButton inherits Rectangle {
+
+component ModeTab inherits Rectangle {
     in property <string> label;
-    in property <string> value;
+    in property <string> detail;
+    in property <bool> selected;
     callback clicked();
 
-    height: 34px;
-    border-radius: 5px;
-    border-width: 1px;
-    border-color: touch.has-hover ? #36d1dc : #2b3440;
-    background: touch.has-hover ? #1b2430 : #151922;
+    forward-focus: key-focus;
+    height: 38px;
+    border-radius: 6px;
+    border-width: key-focus.has-focus ? 2px : 1px;
+    border-color: key-focus.has-focus ? Tokens.focus-ring : selected ? Tokens.active-border : touch.has-hover ? Tokens.hover-border : Tokens.surface-hover-subtle;
+    background: selected ? Tokens.active-bg : key-focus.has-focus || touch.has-hover ? Tokens.surface-hover-subtle : Tokens.surface-sunken;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
 
         Text {
-            width: 158px;
             text: root.label;
-            color: #aab5c4;
-            font-size: 12px;
-            font-weight: 700;
+            color: root.selected ? Tokens.selected-primary-text : Tokens.tertiary-text;
+            font-size: 13px;
+            font-weight: root.selected ? 800 : 700;
             vertical-alignment: center;
             overflow: elide;
         }
 
         Text {
-            text: root.value;
-            color: #f4fbff;
-            font-size: 13px;
+            text: root.detail;
+            color: root.selected ? Tokens.accent-text : Tokens.subdued-blue;
+            font-size: 11px;
             font-weight: 700;
             vertical-alignment: center;
             horizontal-stretch: 1;
@@ -141,16 +334,165 @@ component OptionButton inherits Rectangle {
             root.clicked();
         }
     }
+
+    key-focus := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+}
+
+component StatusBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> tone;
+
+    height: 22px;
+    border-radius: 5px;
+    border-width: tone == "neutral" ? 0px : 1px;
+    border-color: tone == "success" ? Tokens.success-border : tone == "warning" ? Tokens.warning-border : tone == "error" ? Tokens.error-border : tone == "research" ? Tokens.research-border : Tokens.border-strong;
+    background: tone == "success" ? Tokens.success-bg : tone == "warning" ? Tokens.warning-bg : tone == "error" ? Tokens.error-bg : tone == "research" ? Tokens.research-bg : Tokens.neutral-bg;
+
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.text;
+        color: tone == "success" ? Tokens.success-text : tone == "warning" ? Tokens.warning-text : tone == "error" ? Tokens.error-soft-text : tone == "research" ? Tokens.research-text : Tokens.neutral-text;
+        font-size: 10px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component CapabilityPill inherits Rectangle {
+    in property <string> text;
+    in property <string> tone;
+
+    height: 15px;
+    border-radius: 4px;
+    border-width: root.tone == "neutral" ? 0px : 1px;
+    border-color: root.tone == "neutral" ? Tokens.disabled-border : root.tone == "research" ? Tokens.research-border : root.tone == "pro" ? Tokens.progress-border : Tokens.success-border;
+    background: root.tone == "neutral" ? Tokens.neutral-bg : root.tone == "research" ? Tokens.research-bg : root.tone == "pro" ? Tokens.surface-hover-subtle : Tokens.success-bg;
+
+    Text {
+        x: 5px;
+        width: parent.width - 10px;
+        height: parent.height;
+        text: root.text;
+        color: root.tone == "neutral" ? Tokens.neutral-text : root.tone == "research" ? Tokens.research-text : root.tone == "pro" ? Tokens.accent-text : Tokens.success-text;
+        font-size: 9px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component OptionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> action: "change";
+    in property <bool> enabled: true;
+    callback clicked();
+
+    forward-focus: key-focus;
+    height: 34px;
+    border-radius: 5px;
+    border-width: key-focus.has-focus ? 2px : 1px;
+    border-color: key-focus.has-focus ? Tokens.focus-ring : root.enabled && touch.has-hover ? Tokens.focus-border : Tokens.border-muted;
+    background: root.enabled && (key-focus.has-focus || touch.has-hover) ? Tokens.hover-bg : Tokens.control-bg;
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        Text {
+            visible: root.label != "";
+            width: root.label == "" ? 0px : 84px;
+            text: root.label;
+            color: root.enabled ? Tokens.label-text : Tokens.muted-text;
+            font-size: 12px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.value;
+            color: root.enabled ? Tokens.primary-text : Tokens.muted-text;
+            font-size: 13px;
+            font-weight: 700;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        Text {
+            visible: root.action != "";
+            width: root.action == "" ? 0px : 62px;
+            text: root.action;
+            color: root.enabled ? Tokens.accent-text : Tokens.disabled-action;
+            font-size: 11px;
+            font-weight: 800;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+
+    key-focus := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
 }
 
 component ToggleRow inherits Rectangle {
     in property <string> label;
     in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <bool> draft-mode: false;
     callback changed(bool);
 
+    forward-focus: key-focus;
     height: 32px;
     border-radius: 5px;
-    background: touch.has-hover ? #1b2430 : #151922;
+    opacity: root.enabled ? 1.0 : 0.55;
+    border-width: key-focus.has-focus ? 1px : 0px;
+    border-color: key-focus.has-focus ? Tokens.focus-ring : Tokens.border-strong;
+    background: root.enabled && (key-focus.has-focus || touch.has-hover) ? Tokens.hover-bg : Tokens.control-bg;
 
     HorizontalLayout {
         padding-left: 10px;
@@ -158,19 +500,19 @@ component ToggleRow inherits Rectangle {
         spacing: 10px;
 
         Rectangle {
-            width: 18px;
+            width: 24px;
             height: 18px;
             border-radius: 4px;
             border-width: 1px;
-            border-color: root.checked ? #36d1dc : #4b5563;
-            background: root.checked ? #12313b : #101218;
+            border-color: !root.enabled ? Tokens.disabled-border : root.checked ? (root.draft-mode ? Tokens.research-border : Tokens.success-control-border) : Tokens.unchecked-border;
+            background: root.enabled && root.checked ? (root.draft-mode ? Tokens.research-bg : Tokens.success-control-bg) : Tokens.modal-bg;
 
             Text {
                 width: parent.width;
                 height: parent.height;
-                text: root.checked ? "OK" : "";
-                color: #6ee7b7;
-                font-size: 9px;
+                text: root.enabled && root.checked ? (root.draft-mode ? "REQ" : "ON") : "";
+                color: root.enabled ? (root.draft-mode ? Tokens.research-text : Tokens.selected-text) : Tokens.muted-text;
+                font-size: root.draft-mode ? 8px : 9px;
                 font-weight: 800;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -179,7 +521,7 @@ component ToggleRow inherits Rectangle {
 
         Text {
             text: root.label;
-            color: #d6dde8;
+            color: Tokens.heading-text;
             font-size: 13px;
             vertical-alignment: center;
             horizontal-stretch: 1;
@@ -189,7 +531,167 @@ component ToggleRow inherits Rectangle {
 
     touch := TouchArea {
         clicked => {
-            root.changed(!root.checked);
+            if (root.enabled) {
+                root.changed(!root.checked);
+            }
+        }
+    }
+
+    key-focus := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.changed(!root.checked);
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+}
+
+component ServiceRow inherits Rectangle {
+    in property <bool> launch-wired;
+    in property <string> name;
+    in property <string> detail;
+    in property <bool> selected;
+    in property <string> availability-state;
+    in property <string> capability-detail;
+    in property <bool> supports-research;
+    in property <bool> supports-think;
+    in property <bool> supports-streaming;
+    in property <bool> focused;
+    in property <bool> highlighted;
+    in property <string> status-label;
+    in property <string> status-tone;
+    callback clicked();
+
+    forward-focus: key-focus;
+    height: 56px;
+    border-radius: 6px;
+    border-width: key-focus.has-focus ? 1px : 0px;
+    border-color: key-focus.has-focus ? Tokens.focus-ring : Tokens.border-strong;
+    background: root.focused || key-focus.has-focus ? Tokens.focus-row-bg : selected ? (root.launch-wired ? Tokens.active-bg : Tokens.neutral-bg) : highlighted || touch.has-hover ? Tokens.surface-hover-subtle : Tokens.surface-sunken;
+    opacity: root.launch-wired ? (root.availability-state == "unavailable" ? 0.58 : root.availability-state == "sign in" ? 0.72 : 1.0) : (root.selected ? 1.0 : 0.62);
+
+    Rectangle {
+        visible: root.focused || key-focus.has-focus;
+        x: 0px;
+        y: 5px;
+        width: 3px;
+        height: parent.height - 10px;
+        border-radius: 2px;
+        background: Tokens.focus-ring;
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        Rectangle {
+            width: 34px;
+            height: 20px;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: !root.launch-wired ? Tokens.disabled-border : root.selected ? Tokens.success-control-border : Tokens.subdued-blue;
+            background: root.selected ? (root.launch-wired ? Tokens.success-control-bg : Tokens.selected-draft-bg) : Tokens.canvas;
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.selected ? (root.launch-wired ? "ON" : "SEL") : "";
+                color: root.launch-wired ? Tokens.success-text : Tokens.draft-text;
+                font-size: 9px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            spacing: 2px;
+            horizontal-stretch: 1;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    width: 72px;
+                    text: root.name;
+                    color: Tokens.selected-primary-text;
+                    font-size: 13px;
+                    font-weight: 800;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                StatusBadge {
+                    width: 78px;
+                    text: root.status-label;
+                    tone: root.status-tone;
+                }
+            }
+
+            Text {
+                text: root.detail;
+                color: Tokens.tertiary-text;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                height: 15px;
+                spacing: 4px;
+
+                CapabilityPill {
+                    visible: root.supports-research;
+                    width: root.supports-research ? 58px : 0px;
+                    text: "research";
+                    tone: root.launch-wired ? "research" : "neutral";
+                }
+
+                CapabilityPill {
+                    visible: root.supports-think;
+                    width: root.supports-think ? 34px : 0px;
+                    text: "pro";
+                    tone: root.launch-wired ? "pro" : "neutral";
+                }
+
+                CapabilityPill {
+                    visible: root.supports-streaming;
+                    width: root.supports-streaming ? 48px : 0px;
+                    text: "stream";
+                    tone: root.launch-wired ? "stream" : "neutral";
+                }
+            }
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    key-focus := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
         }
     }
 }
@@ -198,6 +700,11 @@ export component LauncherWindow inherits Window {
     callback request-hide();
     callback request-submit(string);
     callback drive-focus-loss-for-test();
+    callback focus-prompt-for-test();
+    callback focus-agent-filter-for-test();
+    callback focus-advanced-context-for-test();
+    callback focus-chat-service-selector-for-test();
+    callback mode-selected(string);
     callback prompt-changed(string);
     callback autocomplete-navigate(int);
     callback autocomplete-accept(string) -> string;
@@ -207,7 +714,9 @@ export component LauncherWindow inherits Window {
     callback agent-add-highlighted();
     callback agent-adjust-highlighted-count(int);
     callback repo-selected(string);
+    callback repo-navigate(int);
     callback branch-selected(string);
+    callback branch-navigate(int);
     callback advanced-open();
     callback advanced-close();
     callback advanced-cycle-split();
@@ -220,13 +729,25 @@ export component LauncherWindow inherits Window {
     callback advanced-containers-changed(bool);
     callback advanced-context-summary-changed(string);
     callback advanced-attachments-changed(string);
+    callback chat-service-selected(string);
+    callback chat-service-navigate(int);
+    callback chat-service-toggle-highlighted();
+    callback chat-profile-selected(string);
+    callback chat-profile-navigate(int);
+    callback chat-deep-research-changed(bool);
+    callback chat-deep-think-changed(bool);
+    callback chat-streaming-changed(bool);
+    callback chat-timeout-adjust(int);
+    callback chat-cycle-result-handling();
 
     in-out property <string> prompt-text;
     in-out property <string> agent-filter;
     in-out property <string> advanced-context-summary;
     in-out property <string> advanced-attachments;
+    in property <string> launcher-mode;
     in property <[AgentRow]> agent-rows;
     in property <[SelectedAgentBadge]> selected-agent-badges;
+    in property <string> selected-agent-summary;
     in property <[SelectorOption]> repo-options;
     in property <[SelectorOption]> branch-options;
     in property <[AutocompleteRow]> autocomplete-rows;
@@ -241,9 +762,26 @@ export component LauncherWindow inherits Window {
     in property <bool> advanced-allow-web-search;
     in property <bool> advanced-allow-network;
     in property <bool> advanced-allow-containers;
+    in property <[ChatServiceRow]> chat-service-rows;
+    in property <[SelectorOption]> chat-profile-options;
+    in property <bool> chat-deep-research;
+    in property <bool> chat-deep-research-supported;
+    in property <bool> chat-deep-think;
+    in property <bool> chat-deep-think-supported;
+    in property <bool> chat-streaming;
+    in property <bool> chat-streaming-supported;
+    in property <bool> chat-launch-wired;
+    in property <bool> chat-service-focus-visible;
+    in property <int> chat-timeout-minutes;
+    in property <string> chat-result-handling-label;
+    in property <string> chat-capability-summary;
+    in property <string> chat-fanout-summary;
     in property <string> submission-error;
+    in property <string> submission-notice;
+    in property <string> submission-notice-tone;
     in property <bool> submitting;
     in property <string> launcher-font-family;
+    property <bool> has-status-banner: root.submission-error != "" || root.submission-notice != "" || root.submitting;
     in property <float> animation-opacity: 1.0;
     in property <float> animation-scale: 1.0;
     in property <duration> animation-duration: 0ms;
@@ -251,7 +789,7 @@ export component LauncherWindow inherits Window {
     title: "Agent Harbor";
     width: 800px;
     height: 600px;
-    background: #00000000;
+    background: Tokens.transparent;
     default-font-family: root.launcher-font-family;
     always-on-top: true;
     forward-focus: prompt;
@@ -259,6 +797,22 @@ export component LauncherWindow inherits Window {
     drive-focus-loss-for-test => {
         focus-loss-driver.focus();
         focus-loss-driver.clear-focus();
+    }
+
+    focus-prompt-for-test => {
+        prompt.focus();
+    }
+
+    focus-agent-filter-for-test => {
+        agent_filter_input.focus();
+    }
+
+    focus-advanced-context-for-test => {
+        advanced_context_input.focus();
+    }
+
+    focus-chat-service-selector-for-test => {
+        chat_service_selector_focus.focus();
     }
 
     content-shell := Rectangle {
@@ -275,7 +829,7 @@ export component LauncherWindow inherits Window {
         Rectangle {
             width: parent.width;
             height: parent.height;
-            background: #101218;
+            background: Tokens.canvas;
         }
 
         shell-focus := FocusScope {
@@ -297,33 +851,41 @@ export component LauncherWindow inherits Window {
             }
 
             VerticalLayout {
-                padding: 24px;
-                spacing: 14px;
+                padding: 16px;
+                spacing: 8px;
 
                 HorizontalLayout {
                     spacing: 12px;
 
-                    Text {
-                        text: "Coding task";
-                        color: #f4fbff;
-                        font-size: 18px;
-                        font-weight: 800;
-                        vertical-alignment: center;
+                    ModeTab {
+                        width: 224px;
+                        label: "Coding task";
+                        detail: "agent work";
+                        selected: root.launcher-mode == "coding";
+                        clicked => {
+                            root.mode-selected("coding");
+                        }
                     }
 
-                    Text {
-                        text: "Web chat controls land in a later milestone";
-                        color: #8c98a8;
-                        font-size: 12px;
-                        vertical-alignment: center;
+                    ModeTab {
+                        width: 224px;
+                        label: "Web chat";
+                        detail: "multi-service prompt";
+                        selected: root.launcher-mode == "chat";
+                        clicked => {
+                            root.mode-selected("chat");
+                        }
+                    }
+
+                    HorizontalLayout {
                         horizontal-stretch: 1;
-                        overflow: elide;
                     }
 
                     OptionButton {
                         width: 118px;
                         label: "";
                         value: "Advanced";
+                        action: "";
                         clicked => {
                             root.advanced-open();
                         }
@@ -332,18 +894,18 @@ export component LauncherWindow inherits Window {
 
             Rectangle {
                 visible: root.submission-error != "";
-                height: root.submission-error != "" ? 34px : 0px;
+                height: root.submission-error != "" ? 28px : 0px;
                 border-radius: 5px;
                 border-width: 1px;
-                border-color: #fb7185;
-                background: #2a141a;
+                border-color: Tokens.error-text;
+                background: Tokens.validation-bg;
 
                 Text {
                     x: 10px;
                     width: parent.width - 20px;
                     height: parent.height;
                     text: root.submission-error;
-                    color: #fecdd3;
+                    color: Tokens.validation-text;
                     font-size: 12px;
                     font-weight: 700;
                     vertical-alignment: center;
@@ -351,18 +913,77 @@ export component LauncherWindow inherits Window {
                 }
             }
 
-            FieldChrome {
-                height: min(220px, max(140px, prompt.preferred-height + 28px));
+            Rectangle {
+                visible: root.submission-notice != "";
+                height: root.submission-notice != "" ? 28px : 0px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: root.submission-notice-tone == "warning" ? Tokens.warning-border : Tokens.success-border;
+                background: root.submission-notice-tone == "warning" ? Tokens.warning-bg : Tokens.success-bg;
 
-                prompt := TextEdit {
+                Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    text: root.submission-notice;
+                    color: root.submission-notice-tone == "warning" ? Tokens.notice-warning-text : Tokens.notice-success-text;
+                    font-size: 12px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                visible: root.submitting;
+                height: root.submitting ? 28px : 0px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: Tokens.progress-border;
+                background: Tokens.progress-bg;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 72px;
+                        height: parent.height;
+                        background: Tokens.transparent;
+
+                        Rectangle {
+                            y: parent.height / 2 - 3px;
+                            width: parent.width;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Tokens.accent-text;
+                        }
+                    }
+
+                    Text {
+                        text: root.launcher-mode == "chat" ? "Validating web chat draft and service targets" : "Submitting task to the daemon";
+                        color: Tokens.progress-text;
+                        font-size: 12px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            FieldChrome {
+                height: root.has-status-banner ? 92px : 104px;
+                opacity: root.submitting ? 0.65 : 1.0;
+
+                prompt := DarkTextArea {
                     x: 0px;
                     y: 0px;
                     width: parent.width;
                     height: parent.height;
                     text <=> root.prompt-text;
-                    placeholder-text: "Describe the coding task...";
-                    font-size: 15px;
-                    wrap: word-wrap;
+                    placeholder-text: root.launcher-mode == "chat" ? "Ask one or more web chat services..." : "Describe the coding task...";
 
                     edited(text) => {
                         root.prompt-changed(text);
@@ -398,7 +1019,7 @@ export component LauncherWindow inherits Window {
                     width: parent.width - 36px;
                     height: 20px;
                     text: root.autocomplete-visible ? root.autocomplete-ghost-text : "";
-                    color: #6ee7b7;
+                    color: Tokens.selected-text;
                     font-size: 13px;
                     overflow: elide;
                 }
@@ -408,11 +1029,11 @@ export component LauncherWindow inherits Window {
                     x: 12px;
                     y: 72px;
                     width: parent.width - 24px;
-                    height: 120px;
+                    height: 78px;
                     border-radius: 6px;
                     border-width: 1px;
-                    border-color: #2f4f5f;
-                    background: #111923;
+                    border-color: Tokens.progress-border;
+                    background: Tokens.autocomplete-bg;
 
                     VerticalLayout {
                         padding: 5px;
@@ -421,9 +1042,9 @@ export component LauncherWindow inherits Window {
                         for row in root.autocomplete-rows: Rectangle {
                             height: 26px;
                             border-radius: 5px;
-                            background: row.highlighted ? #203442 : #111923;
+                            background: row.highlighted ? Tokens.autocomplete-highlight-bg : Tokens.autocomplete-bg;
                             border-width: row.highlighted ? 1px : 0px;
-                            border-color: #36d1dc;
+                            border-color: Tokens.focus-border;
 
                             HorizontalLayout {
                                 padding-left: 8px;
@@ -433,7 +1054,7 @@ export component LauncherWindow inherits Window {
                                 Text {
                                     width: 52px;
                                     text: row.kind == "file" ? "@" : "/";
-                                    color: row.kind == "file" ? #86efac : #c4b5fd;
+                                    color: row.kind == "file" ? Tokens.success-text : Tokens.research-text;
                                     font-size: 13px;
                                     font-weight: 800;
                                     horizontal-alignment: center;
@@ -442,7 +1063,7 @@ export component LauncherWindow inherits Window {
 
                                 Text {
                                     text: row.label;
-                                    color: #f4fbff;
+                                    color: Tokens.primary-text;
                                     font-size: 13px;
                                     font-weight: 600;
                                     vertical-alignment: center;
@@ -451,7 +1072,7 @@ export component LauncherWindow inherits Window {
 
                                 Text {
                                     text: row.detail;
-                                    color: #8c98a8;
+                                    color: Tokens.secondary-text;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                     horizontal-stretch: 1;
@@ -464,7 +1085,10 @@ export component LauncherWindow inherits Window {
             }
 
             HorizontalLayout {
+                visible: root.launcher-mode == "coding";
+                height: root.launcher-mode == "coding" ? (root.has-status-banner ? 104px : 112px) : 0px;
                 spacing: 14px;
+                opacity: root.submitting ? 0.65 : 1.0;
 
                 VerticalLayout {
                     spacing: 8px;
@@ -475,19 +1099,40 @@ export component LauncherWindow inherits Window {
                     }
 
                     FieldChrome {
-                        height: 118px;
+                        height: root.has-status-banner ? 82px : 86px;
 
-                        VerticalLayout {
-                            padding: 8px;
-                            spacing: 6px;
+                        repo_selector_focus := FocusScope {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
 
-                            for repo in root.repo-options: SelectorRow {
-                                label: repo.label;
-                                detail: repo.detail;
-                                selected: repo.selected;
-                                validation-state: repo.validation-state;
-                                clicked => {
-                                    root.repo-selected(repo.id);
+                            key-pressed(event) => {
+                                if (event.text == Key.UpArrow) {
+                                    root.repo-navigate(-1);
+                                    accept
+                                } else if (event.text == Key.DownArrow) {
+                                    root.repo-navigate(1);
+                                    accept
+                                } else if (event.text == Key.Return || event.text == Key.Space) {
+                                    accept
+                                } else {
+                                    reject
+                                }
+                            }
+
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+
+                                for repo in root.repo-options: SelectorRow {
+                                    label: repo.label;
+                                    detail: repo.detail;
+                                    selected: repo.selected;
+                                    validation-state: repo.validation-state;
+                                    clicked => {
+                                        root.repo-selected(repo.id);
+                                    }
                                 }
                             }
                         }
@@ -503,19 +1148,40 @@ export component LauncherWindow inherits Window {
                     }
 
                     FieldChrome {
-                        height: 118px;
+                        height: root.has-status-banner ? 82px : 86px;
 
-                        VerticalLayout {
-                            padding: 8px;
-                            spacing: 6px;
+                        branch_selector_focus := FocusScope {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
 
-                            for branch in root.branch-options: SelectorRow {
-                                label: branch.label;
-                                detail: branch.detail;
-                                selected: branch.selected;
-                                validation-state: branch.validation-state;
-                                clicked => {
-                                    root.branch-selected(branch.id);
+                            key-pressed(event) => {
+                                if (event.text == Key.UpArrow) {
+                                    root.branch-navigate(-1);
+                                    accept
+                                } else if (event.text == Key.DownArrow) {
+                                    root.branch-navigate(1);
+                                    accept
+                                } else if (event.text == Key.Return || event.text == Key.Space) {
+                                    accept
+                                } else {
+                                    reject
+                                }
+                            }
+
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+
+                                for branch in root.branch-options: SelectorRow {
+                                    label: branch.label;
+                                    detail: branch.detail;
+                                    selected: branch.selected;
+                                    validation-state: branch.validation-state;
+                                    clicked => {
+                                        root.branch-selected(branch.id);
+                                    }
                                 }
                             }
                         }
@@ -524,20 +1190,37 @@ export component LauncherWindow inherits Window {
             }
 
             VerticalLayout {
+                visible: root.launcher-mode == "coding";
+                height: root.launcher-mode == "coding" ? (root.has-status-banner ? 206px : 216px) : 0px;
                 spacing: 8px;
+                opacity: root.submitting ? 0.65 : 1.0;
 
-                SectionLabel {
-                    text: "Agents";
+                HorizontalLayout {
+                    height: 18px;
+
+                    SectionLabel {
+                        text: "Agents";
+                        horizontal-stretch: 1;
+                    }
+
+                    Text {
+                        text: root.selected-agent-summary;
+                        color: Tokens.accent-text;
+                        font-size: 11px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                 }
 
                 FieldChrome {
-                    height: 192px;
+                    height: root.has-status-banner ? 180px : 190px;
 
                     VerticalLayout {
                         padding: 10px;
                         spacing: 8px;
 
-                        LineEdit {
+                        agent_filter_input := DarkLineEdit {
                             height: 32px;
                             text <=> root.agent-filter;
                             placeholder-text: "Filter agents";
@@ -575,15 +1258,15 @@ export component LauncherWindow inherits Window {
                                 height: 26px;
                                 border-radius: 5px;
                                 border-width: 1px;
-                                border-color: #36d1dc;
-                                background: #12242c;
+                                border-color: Tokens.focus-border;
+                                background: Tokens.selected-chip-bg;
 
                                 Text {
                                     x: 8px;
                                     width: parent.width - 16px;
                                     height: parent.height;
                                     text: badge.count > 1 ? badge.label + " x" + badge.count : badge.label;
-                                    color: #e8fbff;
+                                    color: Tokens.chip-text;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -592,14 +1275,14 @@ export component LauncherWindow inherits Window {
                         }
 
                         VerticalLayout {
-                            spacing: 5px;
+                            spacing: root.has-status-banner ? 4px : 5px;
 
                             for agent in root.agent-rows: Rectangle {
-                                height: 30px;
+                                height: root.has-status-banner ? 18px : 20px;
                                 border-radius: 5px;
-                                background: agent.highlighted ? #27343f : #151922;
+                                background: agent.highlighted ? Tokens.highlighted-row-bg : Tokens.control-bg;
                                 border-width: agent.highlighted ? 1px : 0px;
-                                border-color: #36d1dc;
+                                border-color: Tokens.focus-border;
 
                                 HorizontalLayout {
                                     padding-left: 10px;
@@ -608,7 +1291,7 @@ export component LauncherWindow inherits Window {
 
                                     Text {
                                         text: agent.name;
-                                        color: #f4fbff;
+                                        color: Tokens.primary-text;
                                         font-size: 13px;
                                         font-weight: 600;
                                         vertical-alignment: center;
@@ -617,7 +1300,7 @@ export component LauncherWindow inherits Window {
 
                                     Text {
                                         text: agent.detail;
-                                        color: #8c98a8;
+                                        color: Tokens.secondary-text;
                                         font-size: 12px;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
@@ -625,8 +1308,8 @@ export component LauncherWindow inherits Window {
                                     }
 
                                     Text {
-                                        text: agent.selected-count > 0 ? "x" + agent.selected-count : "";
-                                        color: #36d1dc;
+                                        text: agent.selected-count > 1 ? "x" + agent.selected-count : agent.selected-count == 1 ? "selected" : "";
+                                        color: Tokens.selected-text;
                                         font-size: 12px;
                                         font-weight: 800;
                                         vertical-alignment: center;
@@ -638,11 +1321,266 @@ export component LauncherWindow inherits Window {
                 }
             }
 
+            HorizontalLayout {
+                visible: root.launcher-mode == "chat";
+                height: root.launcher-mode == "chat" ? (root.has-status-banner ? 302px : 330px) : 0px;
+                spacing: 14px;
+                opacity: root.submitting ? 0.65 : 1.0;
+
+                VerticalLayout {
+                    spacing: 8px;
+                    width: 270px;
+                    horizontal-stretch: 0;
+
+                    HorizontalLayout {
+                        height: 18px;
+
+                        SectionLabel {
+                            text: "Services";
+                            horizontal-stretch: 1;
+                        }
+
+                        Text {
+                            text: root.chat-fanout-summary;
+                            color: Tokens.accent-text;
+                            font-size: 11px;
+                            font-weight: 800;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    FieldChrome {
+                        height: root.has-status-banner ? 276px : 304px;
+
+                        chat_service_selector_focus := FocusScope {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+
+                            key-pressed(event) => {
+                                if (event.text == Key.UpArrow) {
+                                    root.chat-service-navigate(-1);
+                                    accept
+                                } else if (event.text == Key.DownArrow) {
+                                    root.chat-service-navigate(1);
+                                    accept
+                                } else if (event.text == Key.Return || event.text == Key.Space) {
+                                    root.chat-service-toggle-highlighted();
+                                    accept
+                                } else {
+                                    reject
+                                }
+                            }
+
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+
+                                for service in root.chat-service-rows: ServiceRow {
+                                    name: service.name;
+                                    detail: service.detail;
+                                    selected: service.selected;
+                                    availability-state: service.availability-state;
+                                    capability-detail: service.capability-detail;
+                                    supports-research: service.supports-research;
+                                    supports-think: service.supports-think;
+                                    supports-streaming: service.supports-streaming;
+                                    launch-wired: service.launch-wired;
+                                    status-label: service.status-label;
+                                    status-tone: service.status-tone;
+                                    focused: service.highlighted && (root.chat-service-focus-visible || chat_service_selector_focus.has-focus);
+                                    highlighted: service.highlighted;
+                                    clicked => {
+                                        root.chat-service-selected(service.id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+
+                    SectionLabel {
+                        text: "Profile and capabilities";
+                    }
+
+                    FieldChrome {
+                        height: root.has-status-banner ? 276px : 304px;
+
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 6px;
+
+                            chat_profile_selector_focus := FocusScope {
+                                height: 68px;
+                                horizontal-stretch: 1;
+
+                                key-pressed(event) => {
+                                    if (event.text == Key.UpArrow) {
+                                        root.chat-profile-navigate(-1);
+                                        accept
+                                    } else if (event.text == Key.DownArrow) {
+                                        root.chat-profile-navigate(1);
+                                        accept
+                                    } else if (event.text == Key.Return || event.text == Key.Space) {
+                                        accept
+                                    } else {
+                                        reject
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 6px;
+
+                                    for profile in root.chat-profile-options: SelectorRow {
+                                        label: profile.label;
+                                        detail: profile.detail;
+                                        selected: profile.selected;
+                                        validation-state: profile.validation-state;
+                                        clicked => {
+                                            root.chat-profile-selected(profile.id);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Tokens.surface-hover-subtle;
+                            }
+
+                            StatusBadge {
+                                height: 22px;
+                                text: root.chat-launch-wired ? "Ready to launch" : "Draft only; launch disabled";
+                                tone: root.chat-launch-wired ? "success" : "warning";
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 32px;
+
+                                ToggleRow {
+                                    horizontal-stretch: 1;
+                                    label: root.chat-deep-research-supported ? "Research request" : "Research unsupported";
+                                    checked: root.chat-deep-research;
+                                    enabled: root.chat-deep-research-supported;
+                                    draft-mode: !root.chat-launch-wired;
+                                    changed(value) => {
+                                        root.chat-deep-research-changed(value);
+                                    }
+                                }
+
+                                ToggleRow {
+                                    horizontal-stretch: 1;
+                                    label: root.chat-deep-think-supported ? "Think/pro request" : "Think/pro unsupported";
+                                    checked: root.chat-deep-think;
+                                    enabled: root.chat-deep-think-supported;
+                                    draft-mode: !root.chat-launch-wired;
+                                    changed(value) => {
+                                        root.chat-deep-think-changed(value);
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 32px;
+
+                                ToggleRow {
+                                    horizontal-stretch: 1;
+                                    label: root.chat-streaming-supported ? "Streaming request" : "Streaming unsupported";
+                                    checked: root.chat-streaming;
+                                    enabled: root.chat-streaming-supported;
+                                    draft-mode: !root.chat-launch-wired;
+                                    changed(value) => {
+                                        root.chat-streaming-changed(value);
+                                    }
+                                }
+
+                                OptionButton {
+                                    horizontal-stretch: 1;
+                                    label: "Timeout";
+                                    value: root.chat-launch-wired ? root.chat-timeout-minutes + " minutes" : root.chat-timeout-minutes + " minute draft";
+                                    enabled: true;
+                                    action: "";
+                                    clicked => {
+                                        root.chat-timeout-adjust(15);
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                visible: !root.chat-launch-wired;
+                                height: !root.chat-launch-wired ? 32px : 0px;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: Tokens.active-border;
+                                background: Tokens.neutral-bg;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        width: 112px;
+                                        text: "Result handling";
+                                        color: Tokens.muted-text;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: "Unavailable until adapter fanout is wired";
+                                        color: Tokens.neutral-text;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            OptionButton {
+                                visible: root.chat-launch-wired;
+                                height: root.chat-launch-wired ? 34px : 0px;
+                                label: "Results";
+                                value: root.chat-result-handling-label;
+                                action: "Change";
+                                enabled: root.chat-launch-wired;
+                                clicked => {
+                                    root.chat-cycle-result-handling();
+                                }
+                            }
+
+                            Text {
+                                text: root.chat-capability-summary;
+                                color: Tokens.tertiary-text;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                                vertical-stretch: 1;
+                            }
+                        }
+                    }
+                }
+            }
+
             Text {
-                text: root.submitting ? "Submitting to daemon..." : "Enter submits. Shift+Enter inserts a newline. Esc hides.";
-                color: #8c98a8;
+                text: root.submitting ? (root.launcher-mode == "chat" ? "Validating web chat draft..." : "Submitting to daemon...") : root.launcher-mode == "chat" ? (root.chat-launch-wired ? "Enter launches web chat fanout. Shift+Enter inserts a newline. Esc hides." : "Enter validates draft. Launch is disabled until adapter fanout is wired. Esc hides.") : "Enter submits. Shift+Enter inserts a newline. Esc hides.";
+                color: Tokens.secondary-text;
                 font-size: 12px;
+                height: 18px;
                 horizontal-alignment: right;
+                vertical-alignment: center;
             }
         }
     focus-loss-driver := FocusScope {
@@ -660,7 +1598,7 @@ export component LauncherWindow inherits Window {
         y: 0px;
         width: root.width;
         height: root.height;
-        background: #05070acc;
+        background: Tokens.overlay-scrim;
 
         Rectangle {
             width: min(parent.width - 48px, 640px);
@@ -669,8 +1607,8 @@ export component LauncherWindow inherits Window {
             y: parent.height / 2 - self.height / 2;
             border-radius: 7px;
             border-width: 1px;
-            border-color: #2f4f5f;
-            background: #101218;
+            border-color: Tokens.border-strong;
+            background: Tokens.modal-bg;
 
             VerticalLayout {
                 padding: 18px;
@@ -681,7 +1619,7 @@ export component LauncherWindow inherits Window {
 
                     Text {
                         text: "Advanced Options";
-                        color: #f4fbff;
+                        color: Tokens.primary-text;
                         font-size: 16px;
                         font-weight: 800;
                         vertical-alignment: center;
@@ -692,6 +1630,7 @@ export component LauncherWindow inherits Window {
                         width: 78px;
                         label: "";
                         value: "Done";
+                        action: "";
                         clicked => {
                             root.advanced-close();
                         }
@@ -701,6 +1640,7 @@ export component LauncherWindow inherits Window {
                 OptionButton {
                     label: "Execution";
                     value: root.advanced-split-label;
+                    action: "Change";
                     clicked => {
                         root.advanced-cycle-split();
                     }
@@ -709,6 +1649,7 @@ export component LauncherWindow inherits Window {
                 OptionButton {
                     label: "Workspace";
                     value: root.advanced-workspace-label;
+                    action: "Change";
                     clicked => {
                         root.advanced-cycle-workspace();
                     }
@@ -722,6 +1663,7 @@ export component LauncherWindow inherits Window {
                         width: 42px;
                         label: "";
                         value: "-";
+                        action: "";
                         clicked => {
                             root.advanced-timeout-adjust(-15);
                         }
@@ -731,6 +1673,7 @@ export component LauncherWindow inherits Window {
                         horizontal-stretch: 1;
                         label: "Timeout";
                         value: root.advanced-timeout-minutes + " minutes";
+                        action: "";
                         clicked => { }
                     }
 
@@ -738,6 +1681,7 @@ export component LauncherWindow inherits Window {
                         width: 42px;
                         label: "";
                         value: "+";
+                        action: "";
                         clicked => {
                             root.advanced-timeout-adjust(15);
                         }
@@ -755,6 +1699,7 @@ export component LauncherWindow inherits Window {
                 OptionButton {
                     label: "Delivery";
                     value: root.advanced-delivery-label;
+                    action: "Change";
                     clicked => {
                         root.advanced-cycle-delivery();
                     }
@@ -791,21 +1736,49 @@ export component LauncherWindow inherits Window {
                     }
                 }
 
-                LineEdit {
+                HorizontalLayout {
                     height: 32px;
-                    text <=> root.advanced-context-summary;
-                    placeholder-text: "Context summary";
-                    edited(text) => {
-                        root.advanced-context-summary-changed(text);
+                    spacing: 10px;
+
+                    Text {
+                        width: 96px;
+                        text: "Context";
+                        color: Tokens.label-text;
+                        font-size: 12px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    advanced_context_input := DarkLineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.advanced-context-summary;
+                        placeholder-text: "Context summary";
+                        edited(text) => {
+                            root.advanced-context-summary-changed(text);
+                        }
                     }
                 }
 
-                LineEdit {
+                HorizontalLayout {
                     height: 32px;
-                    text <=> root.advanced-attachments;
-                    placeholder-text: "Attachments or context paths";
-                    edited(text) => {
-                        root.advanced-attachments-changed(text);
+                    spacing: 10px;
+
+                    Text {
+                        width: 96px;
+                        text: "Attachments";
+                        color: Tokens.label-text;
+                        font-size: 12px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    DarkLineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.advanced-attachments;
+                        placeholder-text: "Attachments or context paths";
+                        edited(text) => {
+                            root.advanced-attachments-changed(text);
+                        }
                     }
                 }
             }

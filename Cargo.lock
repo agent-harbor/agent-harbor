@@ -2182,6 +2182,7 @@ dependencies = [
  "global-hotkey",
  "gtk",
  "i-slint-backend-testing",
+ "image",
  "libc",
  "objc",
  "pkg-config",

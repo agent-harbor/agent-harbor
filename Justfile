@@ -2300,6 +2300,10 @@ webui-storybook: webui-build-libs
 webui-screenshot-stories *args:
     cd webui/app && npx tsx scripts/capture-storybook-screenshots.ts {{args}}
 
+# Capture Slint Tier-1 launcher screenshots for visual design review
+slint-tier1-screenshot-stories output="target/visual-captures/slint-tier1":
+    ./scripts/capture-slint-tier1-visuals.sh "{{output}}"
+
 # Build Storybook as a static site for deployment preview
 # Output: webui/app/storybook-static/
 webui-storybook-build:

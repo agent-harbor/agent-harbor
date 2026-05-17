@@ -54,6 +54,20 @@ Set up screenshot automation early:
 - Capture empty, filled, validation-error, loading, and unavailable-service
   states for both Slint entry modes.
 
+For the Slint Tier-1 launcher, use the checked-in capture target:
+
+```bash
+just slint-tier1-screenshot-stories
+```
+
+The target writes the full coding-task and web-chat screenshot matrix to
+`target/visual-captures/slint-tier1` by default. To capture into a different
+directory, pass it explicitly:
+
+```bash
+just slint-tier1-screenshot-stories target/visual-captures/slint-tier1-review
+```
+
 ## Design System Tokens
 
 Use semantic design tokens so sweeping visual changes require modifying tokens,

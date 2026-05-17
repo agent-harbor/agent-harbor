@@ -36,6 +36,7 @@ anyhow = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }
 global-hotkey = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
 slint = { workspace = true, default-features = false, features = [
   "std",
   "backend-winit",
