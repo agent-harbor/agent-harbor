@@ -1934,20 +1934,27 @@ mosh's whole UDP/SSP transport, because:
 
 What's in scope:
 
-- [ ] N6a **Predictive echo (cooked-mode aware).** When the user
+- [x] N6a **Predictive echo (cooked-mode aware).** When the user
       types a printable character and the local terminal-state
       model is in cooked-input/echo-on mode (typical shell prompt),
       render the character immediately at the predicted cursor
       position in a "predicted" style (dim + underline). Track the
       prediction in a queue with a timestamp.
-      Partially implemented in `ah-cli` as a conservative byte-queue
-      predictor: printable ASCII is predicted only when prediction mode
-      is active and the input is not a control byte, escape sequence, or
-      bracketed paste payload. Predictions are queued with timestamps
-      and rendered as ANSI dim+underline bytes. This does not yet include
-      a follower-side terminal-state model, termios cooked-input/echo-on
-      awareness, or predicted cursor-position tracking.
-- [ ] N6b **Reconciliation.** When the server echoes the character
+      Implemented in `ah-cli` by `PredictiveEcho` using a small
+      follower-side terminal model backed by the existing `vt100` parser.
+      The model tracks server PTY cursor position, line epoch, active
+      escape sequences, alternate/full-screen state, application
+      cursor/keypad, mouse/focus modes, hide-cursor, bracketed-paste
+      mode, and local bracketed-paste payloads. Because the follower still
+      cannot read the remote PTY's termios flags directly, "cooked/echo-on"
+      is represented conservatively as the absence of those raw-ish or
+      ambiguous terminal contexts. Pending printable-ASCII predictions now
+      store byte, predicted cursor position, line epoch, and timestamp.
+      Covered by
+      `predictive_echo::tests::printable_ascii_renders_immediately_and_tracks_timestamp`
+      and
+      `predictive_echo::tests::bracketed_paste_escape_and_rawish_modes_do_not_predict`.
+- [x] N6b **Reconciliation.** When the server echoes the character
       (matched by position + value within a tolerance window),
       promote the prediction to "confirmed" and re-render in the
       normal style. If the server's output diverges (e.g. the agent
@@ -1955,13 +1962,20 @@ What's in scope:
       character was eaten by a paste-bracket), flush all
       predictions for that line and let the server's actual output
       win.
-      Partially implemented for contiguous byte echoes: the follower
-      consumes matching server bytes in FIFO order, emits a deterministic
-      promotion sequence that rewrites the predicted character in normal
-      style, and flushes pending predictions on byte divergence or stale
-      prediction age so server output wins. This does not yet reconcile
-      by terminal cursor position or maintain a local terminal-state
-      model for line-specific divergence.
+      Implemented by reconciling each server echo byte against the head
+      pending prediction's byte, predicted cursor position, line epoch, and
+      age. A same byte at a different modelled cursor position does not
+      confirm; stale predictions, byte mismatches, cursor/line divergence,
+      and server control/escape output flush pending predictions so the
+      server output wins. Matching echoes promote the head prediction in
+      normal style and re-render any remaining predictions without
+      duplicate characters. Covered by
+      `predictive_echo::tests::matching_server_echo_promotes_prediction_without_duplication`,
+      `predictive_echo::tests::same_byte_at_different_cursor_position_does_not_confirm_prediction`,
+      `predictive_echo::tests::divergence_erases_predictions_and_renders_server_bytes`,
+      `predictive_echo::tests::stale_prediction_diverges_even_if_value_matches`,
+      and the delayed transport integration
+      `predictive_echo_renders_before_delayed_server_echo_and_reconciles`.
 - [x] N6c **Line-edit predictions.** Backspace removes the last
       predicted char if any; cursor-arrow predictions are deferred
       (mosh handles them in some line-edit modes; we punt for v1).
