@@ -845,18 +845,153 @@ ah-tier1 --all-targets` passes 2/2 tests, including
 
 ##### M12b — TTFP measurement harness + Linux X11/Wayland validation
 
-- [ ] L2a `ah-tier1 --measure-ttfp` mode that logs
+<!-- cspell:words XTEST xrandr kwin lockscreen dbus kglobalaccel uinput ydotool libei evdev LEFTSHIFT -->
+
+- [x] L2a `ah-tier1 --measure-ttfp` mode that logs
       hotkey-fired → first-frame-painted to stderr in microseconds.
       Uses `slint::Window::on_render_request` (or the new render
-      callback API) for the paint timestamp.
-- [ ] L2b On Linux X11, run 100 hotkey cycles and report
+      callback API) for the paint timestamp. (`--measure-ttfp` now
+      defaults to 100 cycles, accepts explicit
+      `--measure-ttfp-cycles` / `--measure-ttfp-timeout-ms`
+      overrides, and drives the real `global-hotkey` callback plus
+      runtime show path on every cycle. Slint 1.13.1 exposes
+      `Window::set_rendering_notifier(RenderingState::AfterRendering)`,
+      not a public post-presentation callback; the implementation
+      records that exact limitation in code and stderr and measures
+      hotkey callback receipt → scene rendered before presentation /
+      swap completion.)
+- [x] L2b On Linux X11, run 100 hotkey cycles and report
       median / p95 / p99. Median must be ≤ 10 ms on a 60 Hz display.
+      Verified on 2026-05-17 with a nested Xorg dummy server using
+      `xf86-video-dummy` and the explicit `1024x768_60.00`
+      modeline. The display probe reported
+      `DUMMY0 connected primary 1024x768+0+0` with
+      `1024x768_60.00` as `*current +preferred` and
+      `clock 60.00Hz`; unlike the previous Xvfb probe, this run did
+      not report `0.00Hz`. The measurement exercised the runtime
+      `global-hotkey` callback and XTEST trigger path for all 100
+      cycles:
+
+      <!-- cspell:disable -->
+      ```console
+      DUMMY=/nix/store/b0cs5f6ch1mnnaal8xhcsdxr614skwmc-xf86-video-dummy-0.4.1
+      LIBINPUT=/nix/store/xjgpgdq9i9m8pym1k7wf0zjf2ijzi5wl-xf86-input-libinput-1.5.0
+      XORG=/nix/store/a86d34l78hd1cm0dg3fw09c0qqr245dw-xorg-server-21.1.21
+      # Start Xorg with a temp config containing:
+      # Modeline "1024x768_60.00" 64.11 1024 1080 1184 1344 768 769 772 795 -HSync +Vsync
+      Xorg :127 -config "$TMP/xorg-dummy.conf" -noreset -nolisten tcp +extension RANDR +extension XTEST &
+      DISPLAY=:127 xrandr --verbose
+      X11_LIBS=/nix/store/c0z5kfib8j6xcmbkdknwkkqy38nwph4c-libXcursor-1.2.3/lib:/nix/store/frfb398wg8imfw5r0ac18gy389by0vap-libXi-1.8.2/lib:/nix/store/2yvh4kwhfd65dcd3r6y6bgdwclfndvzr-libX11-1.8.12/lib:/nix/store/fxw37cf0j4zp5xagyq0j144536qwc9q4-libXrandr-1.5.4/lib:/nix/store/g7wgcvrsyk0n2fxgmi1ni5lwmq3x23jl-libXinerama-1.1.5/lib:/nix/store/2v2nlnxm34grn5iq1s1n4di9vsn3k4si-libXext-1.3.6/lib:/nix/store/phrzfhkp7814lxdw46kqsxxxfx6h5f4y-libXfixes-6.0.1/lib:/nix/store/x9agy8k80f2d7qcds6rhrqrv68xqcqiz-libXrender-0.9.12/lib:/nix/store/xwd1s74zk3bwilv4p02284ckyy319vhz-libxcb-1.17.0/lib:/nix/store/if6m6nami517vhq99phj9jmy8fzg44ap-libglvnd-1.7.0/lib
+      PKG_CONFIG_PATH_FOR_TARGET="/nix/store/yvww6zg2zm1iiiz1qbgdr1sfps053fi0-fontconfig-2.16.0-dev/lib/pkgconfig:/nix/store/cyd9rll5yn56whfs8i5hvqd5xmwgffcy-freetype-2.13.3-dev/lib/pkgconfig:${PKG_CONFIG_PATH_FOR_TARGET:-}" \
+      DISPLAY=:127 XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 WINIT_UNIX_BACKEND=x11 WAYLAND_DISPLAY= \
+      LD_LIBRARY_PATH="$X11_LIBS:${LD_LIBRARY_PATH:-}" \
+      cargo run -p ah-tier1 -- --measure-ttfp --measure-ttfp-cycles 100 --measure-ttfp-timeout-ms 5000
+      ```
+      <!-- cspell:enable -->
+
+      ```text
+      ah-tier1 measure-ttfp: registered hotkey=shift+super+Space backend=global-hotkey hidden=true cycles=100 timeout_ms=5000 timestamp=global-hotkey-pressed-to-slint-after-rendering
+      ah-tier1 measure-ttfp: cycles=100 median_us=647 p95_us=1179 p99_us=1495
+      ```
+
 - [ ] L2c On Linux Wayland (KWin), same harness, same target. (KWin
       is the most reliable Wayland compositor for layer-shell;
-      Hyprland is bonus, GNOME is best-effort.)
-- [ ] L2d Document any over-target measurements with the failing
+      Hyprland is bonus, GNOME is best-effort.) Not complete. KWin
+      Wayland launches here and `wayland-info` reports `Virtual-0` at
+      `1024x768`, `refresh: 60.000 Hz`, but no verified key-event
+      injection path has made KWin's global-shortcut matcher fire from
+      input events in the nested virtual session. `wtype` is unusable
+      because KWin does not advertise `zwp_virtual_keyboard_manager_v1`
+      (`Compositor does not support the virtual keyboard protocol`).
+      A `ydotool`/uinput smoke test could create key events, but the
+      nested `kwin_wayland --virtual` session did not emit
+      KGlobalAccel's `globalShortcutPressed` signal for
+      `Meta+Shift+Space`. KWin exposes
+      `/org/kde/KWin/EIS/RemoteDesktop.connectToEIS`, and a libei/EIS
+      smoke sender in this environment can obtain the DBus-provided
+      file descriptor, connect as a sender, receive a keyboard-capable
+      seat for capability `1`, bind that seat, receive an EIS keyboard
+      device, and send the evdev `KEY_LEFTMETA` + `KEY_LEFTSHIFT` +
+      `KEY_SPACE` sequence. That still did not make KWin emit
+      KGlobalAccel's `globalShortcutPressed` signal for the registered
+      shortcut, while the same shortcut did emit the signal when driven
+      through `invokeShortcut`. Therefore L2c remains unchecked: no
+      available path has proven that KWin/global-shortcut activation is
+      caused by compositor input-event matching.
+
+      The current KWin measurement backend is retained only as a
+      diagnostic: it registers a temporary KWin shortcut, listens to
+      KGlobalAccel's `globalShortcutPressed` signal, and drives cycles
+      through
+      `org.kde.kglobalaccel.Component.invokeShortcut` on `/component/kwin`.
+      That bypasses physical or virtual key-event matching in the
+      compositor and must not be treated as L2c validation.
+
+      <!-- cspell:disable -->
+      ```console
+      WAYLAND_LIBS=/nix/store/znpca9nxcjxlwhxmfpnrvmd3z3rm704q-wayland-1.23.1/lib:/nix/store/ilh3k434j6a9kx8vw4q75k3d2s71q4vw-libxkbcommon-1.8.1/lib:/nix/store/if6m6nami517vhq99phj9jmy8fzg44ap-libglvnd-1.7.0/lib
+      XDG_RUNTIME_DIR="$TMP" dbus-run-session -- timeout 120s \
+        kwin_wayland --virtual --no-lockscreen --width 1024 --height 768 \
+        --exit-with-session "$SESSION"
+      # $SESSION exports LD_LIBRARY_PATH="$WAYLAND_LIBS:${LD_LIBRARY_PATH:-}",
+      # runs wayland-info, then execs:
+      ./target/debug/ah-tier1 --measure-ttfp --measure-ttfp-cycles 100 --measure-ttfp-timeout-ms 5000
+      ```
+      <!-- cspell:enable -->
+
+      ```text
+      width: 1024 px, height: 768 px, refresh: 60.000 Hz,
+      ah-tier1 measure-ttfp: kwin_wayland_shortcut=ah-tier1-measure-ttfp-143136 activation=org.kde.kglobalaccel.Component.invokeShortcut
+      ah-tier1 measure-ttfp: diagnostic_only=true limitation=KGlobalAccel invokeShortcut bypasses compositor key-event matching and is not an M12b L2c validation
+      ah-tier1 measure-ttfp: registered hotkey=shift+super+Space backend=kwin-kglobalaccel-dbus-diagnostic hidden=true cycles=100 timeout_ms=5000 timestamp=kglobalaccel-invokeShortcut-signal-to-slint-after-rendering
+      ah-tier1 measure-ttfp: cycles=100 median_us=3313 p95_us=4164 p99_us=86323
+      ```
+
+      libei/EIS input-event smoke run, 2026-05-17:
+
+      <!-- cspell:disable -->
+      ```console
+      # Nested KWin Wayland at 1024x768, reported refresh 60.000 Hz.
+      # Register KWin shortcut ah-tier1-eis-smoke = Meta+Shift+Space.
+      PKG_CONFIG_PATH_FOR_TARGET="/nix/store/nnbr5xwq7zh0hvp0cww3ygvkzz6c41in-libei-1.4.1/lib/pkgconfig:${PKG_CONFIG_PATH_FOR_TARGET:-}" \
+        gcc -Wall -Wextra -o /tmp/kwin_eis_key /tmp/kwin_eis_key.c \
+        $(PKG_CONFIG_PATH_FOR_TARGET="/nix/store/nnbr5xwq7zh0hvp0cww3ygvkzz6c41in-libei-1.4.1/lib/pkgconfig:${PKG_CONFIG_PATH_FOR_TARGET:-}" \
+          pkg-config --cflags --libs gio-2.0 libei-1.0)
+      dbus-run-session -- bash /tmp/run_kwin_eis_smoke.sh
+      ```
+      <!-- cspell:enable -->
+
+      ```text
+      width: 1024 px, height: 768 px, refresh: 60.000 Hz,
+      connectToEIS capabilities=1 handle=0 cookie=1 fd=7
+      ei event EI_EVENT_CONNECT (1)
+      ei event EI_EVENT_SEAT_ADDED (3)
+      seat has keyboard; binding keyboard cap
+      ei event EI_EVENT_DEVICE_ADDED (5)
+      keyboard device ah-tier1-eis-smoke eis keyboard added
+      ei event EI_EVENT_DEVICE_RESUMED (8)
+      keyboard device ah-tier1-eis-smoke eis keyboard resumed
+      sent Meta+Shift+Space via EIS keyboard device seq=1
+      dbus-monitor output: no org.kde.kglobalaccel.Component.globalShortcutPressed signal
+      control: org.kde.kglobalaccel.Component.invokeShortcut ah-tier1-eis-smoke emitted globalShortcutPressed for the same registered action
+      ```
+
+- [x] L2d Document any over-target measurements with the failing
       OS / compositor and a single short paragraph describing what
-      we'd try next (different backend, layer-shell, etc.).
+      we'd try next (different backend, layer-shell, etc.). No
+      over-target measurement was observed on verified Linux X11:
+      1024x768 at 60.00 Hz measured 647 us median. KWin Wayland is
+      not verified because the available nested-session paths either
+      bypass compositor key-event matching (`invokeShortcut`) or fail
+      to trigger KGlobalAccel from input events (`wtype` lacks
+      protocol support; `ydotool`/uinput produced no shortcut signal;
+      libei/EIS connected through KWin `connectToEIS` and sent a
+      keyboard chord but produced no `globalShortcutPressed` signal).
+      Next step: debug why KWin 6.3.6 does not route the EIS keyboard
+      chord into KGlobalAccel in this nested virtual session, or rerun
+      on a full KWin Wayland host with a known-working remote-control
+      permission/session path before attempting the 100-cycle L2c
+      measurement.
 
 ##### M12c — macOS NSPanel-equivalent + Carbon RegisterEventHotKey
 

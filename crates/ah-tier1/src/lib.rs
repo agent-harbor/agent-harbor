@@ -3,19 +3,22 @@
 
 //! Tier-1 launcher control logic and Slint shell.
 //!
-//! M12a intentionally stops at the empty launcher window, hotkey plumbing, and
-//! dismissal behavior. Later M12 milestones add the form, tray, and Tier-2 RPC
-//! integration.
+//! M12 intentionally starts with the empty launcher window, hotkey plumbing,
+//! dismissal behavior, and explicit measurement modes. Later M12 milestones add
+//! the form, tray, and Tier-2 RPC integration.
 
 use std::{
     env,
     ffi::OsString,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, anyhow};
@@ -78,7 +81,7 @@ pub struct Tier1Config {
     /// `Super+Shift+Space` or `Cmd+Shift+Space`.
     pub hotkey: String,
     /// Runtime mode. Production uses [`Tier1Mode::Run`]; diagnostic modes are
-    /// explicit verification helpers for the M12a acceptance checks.
+    /// explicit verification helpers for the M12 acceptance checks.
     pub mode: Tier1Mode,
 }
 
@@ -92,6 +95,9 @@ pub enum Tier1Mode {
     VerifyHotkeyX11 { timeout: Duration },
     /// Run the real hidden launcher and measure process CPU usage while idle.
     MeasureIdleCpu { duration: Duration },
+    /// Repeatedly synthesize the OS hotkey and measure from the runtime
+    /// global-hotkey callback to Slint's first rendered frame.
+    MeasureTtfp { cycles: usize, timeout: Duration },
 }
 
 impl Default for Tier1Config {
@@ -162,6 +168,31 @@ impl Tier1Config {
                     Duration::from_secs(1),
                 )?;
                 config.set_mode(Tier1Mode::MeasureIdleCpu { duration })?;
+            } else if arg == "--measure-ttfp" {
+                config.set_mode(Tier1Mode::MeasureTtfp {
+                    cycles: 100,
+                    timeout: Duration::from_secs(5),
+                })?;
+            } else if arg == "--measure-ttfp-cycles" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--measure-ttfp-cycles requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--measure-ttfp-cycles value must be valid UTF-8"))?;
+                let cycles = parse_usize("--measure-ttfp-cycles", &value, 1)?;
+                config.set_measure_ttfp_cycles(cycles)?;
+            } else if arg == "--measure-ttfp-timeout-ms" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--measure-ttfp-timeout-ms requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--measure-ttfp-timeout-ms value must be valid UTF-8"))?;
+                let timeout = parse_duration_millis(
+                    "--measure-ttfp-timeout-ms",
+                    &value,
+                    Duration::from_millis(1),
+                )?;
+                config.set_measure_ttfp_timeout(timeout)?;
             } else {
                 return Err(anyhow!("unsupported argument: {arg}"));
             }
@@ -186,8 +217,46 @@ impl Tier1Config {
                 self.mode = Tier1Mode::VerifyHotkeyX11 { timeout };
                 Ok(())
             }
-            Tier1Mode::MeasureIdleCpu { .. } => Err(anyhow!(
-                "--verify-hotkey-x11-timeout-ms cannot be combined with --measure-idle-cpu-seconds"
+            _ => Err(anyhow!(
+                "--verify-hotkey-x11-timeout-ms cannot be combined with another diagnostic mode"
+            )),
+        }
+    }
+
+    fn set_measure_ttfp_cycles(&mut self, cycles: usize) -> anyhow::Result<()> {
+        match self.mode {
+            Tier1Mode::Run => {
+                self.mode = Tier1Mode::MeasureTtfp {
+                    cycles,
+                    timeout: Duration::from_secs(5),
+                };
+                Ok(())
+            }
+            Tier1Mode::MeasureTtfp { timeout, .. } => {
+                self.mode = Tier1Mode::MeasureTtfp { cycles, timeout };
+                Ok(())
+            }
+            _ => Err(anyhow!(
+                "--measure-ttfp-cycles cannot be combined with another diagnostic mode"
+            )),
+        }
+    }
+
+    fn set_measure_ttfp_timeout(&mut self, timeout: Duration) -> anyhow::Result<()> {
+        match self.mode {
+            Tier1Mode::Run => {
+                self.mode = Tier1Mode::MeasureTtfp {
+                    cycles: 100,
+                    timeout,
+                };
+                Ok(())
+            }
+            Tier1Mode::MeasureTtfp { cycles, .. } => {
+                self.mode = Tier1Mode::MeasureTtfp { cycles, timeout };
+                Ok(())
+            }
+            _ => Err(anyhow!(
+                "--measure-ttfp-timeout-ms cannot be combined with another diagnostic mode"
             )),
         }
     }
@@ -251,9 +320,7 @@ impl LauncherController {
 
     /// Show the launcher window.
     pub fn show(&self) -> anyhow::Result<()> {
-        self.ui.show().context("failed to show launcher window")?;
-        self.visible.store(true, Ordering::SeqCst);
-        Ok(())
+        show_launcher(&self.ui, &self.visible)
     }
 
     /// Hide the launcher window.
@@ -303,12 +370,24 @@ fn hide_launcher(ui: &LauncherWindow, visible: &AtomicBool) {
     let _ = slint::quit_event_loop();
 }
 
+fn hide_launcher_without_quit(ui: &LauncherWindow, visible: &AtomicBool) {
+    visible.store(false, Ordering::SeqCst);
+    let _ = ui.hide();
+}
+
+fn show_launcher(ui: &LauncherWindow, visible: &AtomicBool) -> anyhow::Result<()> {
+    ui.show().context("failed to show launcher window")?;
+    visible.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
 /// Run the Tier-1 launcher until the Slint event loop exits.
 pub fn run(config: Tier1Config) -> anyhow::Result<()> {
     match config.mode.clone() {
         Tier1Mode::Run => run_until_quit(config),
         Tier1Mode::VerifyHotkeyX11 { timeout } => verify_hotkey_x11(config, timeout),
         Tier1Mode::MeasureIdleCpu { duration } => measure_idle_cpu(config, duration),
+        Tier1Mode::MeasureTtfp { cycles, timeout } => measure_ttfp(config, cycles, timeout),
     }
 }
 
@@ -420,6 +499,203 @@ fn measure_idle_cpu(config: Tier1Config, duration: Duration) -> anyhow::Result<(
     Ok(())
 }
 
+fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow::Result<()> {
+    let controller = LauncherController::new()?;
+    ensure_hidden_default_size(&controller)?;
+    let hotkey = config.hotkey()?;
+    let (hidden_hotkey_tx, hidden_hotkey_rx) = mpsc::channel();
+    let measurement_hotkey = MeasurementHotKey::new(
+        hotkey,
+        controller.weak(),
+        controller.visible_state(),
+        hidden_hotkey_tx,
+    )?;
+
+    let pending_hotkey_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let (frame_tx, frame_rx) = mpsc::channel();
+    // Slint 1.13.1 does not expose a public "frame presented" callback.
+    // `AfterRendering` is the closest public signal: the scene is rendered,
+    // but the backend may not have completed buffer presentation/swap yet.
+    controller
+        .window()
+        .set_rendering_notifier({
+            let pending_hotkey_at = Arc::clone(&pending_hotkey_at);
+            move |state, _graphics_api| {
+                if !matches!(state, slint::RenderingState::AfterRendering) {
+                    return;
+                }
+
+                let Some(hotkey_at) =
+                    pending_hotkey_at.lock().expect("TTFP pending timestamp mutex poisoned").take()
+                else {
+                    return;
+                };
+
+                let _ = frame_tx.send(TtfpFrameMeasurement {
+                    hotkey_at,
+                    frame_at: Instant::now(),
+                });
+            }
+        })
+        .map_err(|err| {
+            anyhow!("Slint renderer does not expose a usable rendering notifier for TTFP: {err}")
+        })?;
+
+    write_diagnostic(format_args!(
+        "ah-tier1 measure-ttfp: registered hotkey={} backend={} hidden=true cycles={} timeout_ms={} timestamp={}",
+        hotkey,
+        measurement_hotkey.backend_name(),
+        cycles,
+        timeout.as_millis(),
+        measurement_hotkey.timestamp_label()
+    ));
+    write_diagnostic(format_args!(
+        "ah-tier1 measure-ttfp: limitation=Slint 1.13.1 exposes Window::set_rendering_notifier AfterRendering, which timestamps after scene rendering but before presentation/swap completion"
+    ));
+
+    let (result_tx, result_rx) = mpsc::channel();
+    std::thread::spawn({
+        let launcher = controller.weak();
+        let visible = controller.visible_state();
+        move || {
+            let result = run_ttfp_driver(TtfpDriver {
+                measurement_hotkey,
+                cycles,
+                timeout,
+                hidden_hotkey_rx,
+                pending_hotkey_at,
+                frame_rx,
+                launcher,
+                visible,
+            });
+            let _ = result_tx.send(result);
+            let _ = slint::invoke_from_event_loop(|| {
+                let _ = slint::quit_event_loop();
+            });
+        }
+    });
+
+    slint::run_event_loop_until_quit().context("Slint event loop failed")?;
+    result_rx.recv().context("TTFP driver stopped without reporting a result")?
+}
+
+struct TtfpDriver {
+    measurement_hotkey: MeasurementHotKey,
+    cycles: usize,
+    timeout: Duration,
+    hidden_hotkey_rx: mpsc::Receiver<HotkeyActivation>,
+    pending_hotkey_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    frame_rx: mpsc::Receiver<TtfpFrameMeasurement>,
+    launcher: slint::Weak<LauncherWindow>,
+    visible: Arc<AtomicBool>,
+}
+
+fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
+    let mut samples = Vec::with_capacity(driver.cycles);
+    for cycle in 1..=driver.cycles {
+        driver
+            .measurement_hotkey
+            .trigger()
+            .context("failed to trigger registered global hotkey")?;
+        let activation = driver
+            .hidden_hotkey_rx
+            .recv_timeout(driver.timeout)
+            .with_context(|| {
+                format!(
+                    "hotkey did not reach runtime global-hotkey handler for cycle {cycle} within {} ms",
+                    driver.timeout.as_millis()
+                )
+            })?;
+
+        {
+            let mut pending =
+                driver.pending_hotkey_at.lock().expect("TTFP pending timestamp mutex poisoned");
+            *pending = Some(activation.hotkey_at);
+        }
+
+        invoke_show_for_measurement(&driver.launcher, &driver.visible, driver.timeout)
+            .with_context(|| format!("failed to show launcher for cycle {cycle}"))?;
+        let frame = driver.frame_rx.recv_timeout(driver.timeout).with_context(|| {
+            format!(
+                "first rendered frame was not observed for cycle {cycle} within {} ms",
+                driver.timeout.as_millis()
+            )
+        })?;
+
+        let elapsed = frame.elapsed();
+        write_diagnostic(format_args!(
+            "ah-tier1 measure-ttfp: cycle={cycle} hotkey_to_first_frame_us={}",
+            elapsed.as_micros()
+        ));
+        samples.push(elapsed);
+
+        invoke_hide_for_measurement(&driver.launcher, &driver.visible, driver.timeout)
+            .with_context(|| format!("failed to hide launcher after cycle {cycle}"))?;
+        while driver.hidden_hotkey_rx.try_recv().is_ok() {}
+    }
+
+    let stats = TtfpStats::from_samples(&samples)?;
+    write_diagnostic(format_args!(
+        "ah-tier1 measure-ttfp: cycles={} median_us={} p95_us={} p99_us={}",
+        stats.cycles, stats.median_us, stats.p95_us, stats.p99_us
+    ));
+
+    if stats.median_us > 10_000 {
+        return Err(anyhow!(
+            "TTFP median {} us exceeds M12b L2b/L2c target <= 10000 us",
+            stats.median_us
+        ));
+    }
+
+    Ok(())
+}
+
+fn invoke_show_for_measurement(
+    launcher: &slint::Weak<LauncherWindow>,
+    visible: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    let launcher = launcher.clone();
+    let visible = Arc::clone(visible);
+    slint::invoke_from_event_loop(move || {
+        let result = launcher
+            .upgrade()
+            .ok_or_else(|| "launcher window was dropped".to_owned())
+            .and_then(|ui| {
+                show_launcher(&ui, &visible).map_err(|err| format!("{err:#}"))?;
+                ui.window().request_redraw();
+                Ok(())
+            });
+        let _ = tx.send(result);
+    })
+    .context("failed to queue launcher show on Slint event loop")?;
+    rx.recv_timeout(timeout)
+        .context("timed out waiting for launcher show on Slint event loop")?
+        .map_err(anyhow::Error::msg)
+}
+
+fn invoke_hide_for_measurement(
+    launcher: &slint::Weak<LauncherWindow>,
+    visible: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    let launcher = launcher.clone();
+    let visible = Arc::clone(visible);
+    slint::invoke_from_event_loop(move || {
+        let result = launcher
+            .upgrade()
+            .ok_or_else(|| "launcher window was dropped".to_owned())
+            .map(|ui| hide_launcher_without_quit(&ui, &visible));
+        let _ = tx.send(result);
+    })
+    .context("failed to queue launcher hide on Slint event loop")?;
+    rx.recv_timeout(timeout)
+        .context("timed out waiting for launcher hide on Slint event loop")?
+        .map_err(anyhow::Error::msg)
+}
+
 fn ensure_hidden_default_size(controller: &LauncherController) -> anyhow::Result<()> {
     if controller.is_visible() {
         return Err(anyhow!("launcher window must start hidden"));
@@ -457,7 +733,7 @@ impl RegisteredHotKey {
         hotkey: HotKey,
         launcher: slint::Weak<LauncherWindow>,
         visible: Arc<AtomicBool>,
-        hidden_hotkey_tx: mpsc::Sender<()>,
+        hidden_hotkey_tx: mpsc::Sender<HotkeyActivation>,
     ) -> anyhow::Result<Self> {
         let manager =
             GlobalHotKeyManager::new().context("failed to create global hotkey manager")?;
@@ -484,7 +760,9 @@ impl RegisteredHotKey {
                         }
                     });
                 } else {
-                    let _ = hidden_hotkey_tx.send(());
+                    let _ = hidden_hotkey_tx.send(HotkeyActivation {
+                        hotkey_at: Instant::now(),
+                    });
                 }
             }
         }));
@@ -498,6 +776,301 @@ impl Drop for RegisteredHotKey {
         GlobalHotKeyEvent::set_event_handler::<fn(GlobalHotKeyEvent)>(None);
         let _ = self.manager.unregister(self.hotkey);
     }
+}
+
+enum MeasurementHotKey {
+    GlobalHotKey(RegisteredHotKey),
+    #[cfg(target_os = "linux")]
+    KwinWayland(KwinWaylandMeasurementHotKey),
+}
+
+impl MeasurementHotKey {
+    fn new(
+        hotkey: HotKey,
+        launcher: slint::Weak<LauncherWindow>,
+        visible: Arc<AtomicBool>,
+        hidden_hotkey_tx: mpsc::Sender<HotkeyActivation>,
+    ) -> anyhow::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            if KwinWaylandMeasurementHotKey::is_available() {
+                return KwinWaylandMeasurementHotKey::new(hotkey, hidden_hotkey_tx)
+                    .map(Self::KwinWayland);
+            }
+        }
+
+        RegisteredHotKey::new(hotkey, launcher, visible, hidden_hotkey_tx).map(Self::GlobalHotKey)
+    }
+
+    fn backend_name(&self) -> &'static str {
+        match self {
+            Self::GlobalHotKey(_) => "global-hotkey",
+            #[cfg(target_os = "linux")]
+            Self::KwinWayland(_) => "kwin-kglobalaccel-dbus-diagnostic",
+        }
+    }
+
+    fn timestamp_label(&self) -> &'static str {
+        match self {
+            Self::GlobalHotKey(_) => "global-hotkey-pressed-to-slint-after-rendering",
+            #[cfg(target_os = "linux")]
+            Self::KwinWayland(_) => "kglobalaccel-invokeShortcut-signal-to-slint-after-rendering",
+        }
+    }
+
+    fn trigger(&self) -> anyhow::Result<()> {
+        match self {
+            Self::GlobalHotKey(registration) => platform::trigger_hotkey(registration.hotkey),
+            #[cfg(target_os = "linux")]
+            Self::KwinWayland(registration) => registration.trigger(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct KwinWaylandMeasurementHotKey {
+    action_name: String,
+    plugin_name: String,
+    script_path: PathBuf,
+    monitor: Child,
+}
+
+#[cfg(target_os = "linux")]
+impl KwinWaylandMeasurementHotKey {
+    fn is_available() -> bool {
+        env::var_os("WAYLAND_DISPLAY").is_some()
+            && command_status_ok(Command::new("qdbus").args([
+                "org.kde.KWin",
+                "/Scripting",
+                "org.freedesktop.DBus.Peer.Ping",
+            ]))
+            && command_status_ok(Command::new("qdbus").args([
+                "org.kde.kglobalaccel",
+                "/kglobalaccel",
+                "org.freedesktop.DBus.Peer.Ping",
+            ]))
+    }
+
+    fn new(
+        hotkey: HotKey,
+        hidden_hotkey_tx: mpsc::Sender<HotkeyActivation>,
+    ) -> anyhow::Result<Self> {
+        let process_id = std::process::id();
+        let action_name = format!("ah-tier1-measure-ttfp-{process_id}");
+        let plugin_name = format!("ah-tier1-ttfp-{process_id}");
+        let script_path = env::temp_dir().join(format!("{plugin_name}.js"));
+        std::fs::write(
+            &script_path,
+            format!(
+                "registerShortcut({:?}, {:?}, {:?}, function() {{}});\n",
+                action_name,
+                "Agent Harbor TTFP",
+                kwin_key_sequence(hotkey)?
+            ),
+        )
+        .with_context(|| {
+            format!(
+                "failed to write KWin measurement script {}",
+                script_path.display()
+            )
+        })?;
+
+        run_qdbus([
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting.loadScript",
+            script_path
+                .to_str()
+                .ok_or_else(|| anyhow!("KWin script path is not valid UTF-8"))?,
+            &plugin_name,
+        ])
+        .context("failed to load KWin measurement shortcut script")?;
+        run_qdbus(["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"])
+            .context("failed to start KWin measurement shortcut script")?;
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mut monitor = Command::new("dbus-monitor")
+            .arg("type='signal',interface='org.kde.kglobalaccel.Component',member='globalShortcutPressed'")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to start dbus-monitor for KGlobalAccel shortcut events")?;
+        let stdout = monitor
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("dbus-monitor stdout was not captured"))?;
+        std::thread::spawn({
+            let action_name = action_name.clone();
+            move || {
+                monitor_kglobalaccel_shortcut(stdout, &action_name, hidden_hotkey_tx, ready_tx);
+            }
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("timed out waiting for dbus-monitor to attach to KGlobalAccel")?;
+
+        write_diagnostic(format_args!(
+            "ah-tier1 measure-ttfp: kwin_wayland_shortcut={} activation=org.kde.kglobalaccel.Component.invokeShortcut",
+            action_name
+        ));
+        write_diagnostic(format_args!(
+            "ah-tier1 measure-ttfp: diagnostic_only=true limitation=KGlobalAccel invokeShortcut bypasses compositor key-event matching and is not an M12b L2c validation"
+        ));
+
+        Ok(Self {
+            action_name,
+            plugin_name,
+            script_path,
+            monitor,
+        })
+    }
+
+    fn trigger(&self) -> anyhow::Result<()> {
+        run_qdbus([
+            "org.kde.kglobalaccel",
+            "/component/kwin",
+            "org.kde.kglobalaccel.Component.invokeShortcut",
+            &self.action_name,
+        ])
+        .with_context(|| format!("failed to invoke KWin shortcut {}", self.action_name))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for KwinWaylandMeasurementHotKey {
+    fn drop(&mut self) {
+        let _ = self.monitor.kill();
+        let _ = self.monitor.wait();
+        let _ = run_qdbus([
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting.unloadScript",
+            &self.plugin_name,
+        ]);
+        let _ = std::fs::remove_file(&self.script_path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn monitor_kglobalaccel_shortcut(
+    stdout: impl std::io::Read,
+    action_name: &str,
+    hidden_hotkey_tx: mpsc::Sender<HotkeyActivation>,
+    ready_tx: mpsc::Sender<()>,
+) {
+    let reader = BufReader::new(stdout);
+    let action_marker = format!("string \"{action_name}\"");
+    let mut ready_sent = false;
+    let mut in_shortcut_signal = false;
+    let mut saw_kwin_component = false;
+
+    for line in reader.lines().map_while(Result::ok) {
+        if !ready_sent {
+            let _ = ready_tx.send(());
+            ready_sent = true;
+        }
+
+        if line.contains("member=globalShortcutPressed") {
+            in_shortcut_signal = true;
+            saw_kwin_component = false;
+            continue;
+        }
+
+        if !in_shortcut_signal {
+            continue;
+        }
+
+        if line.contains("string \"kwin\"") {
+            saw_kwin_component = true;
+            continue;
+        }
+
+        if saw_kwin_component && line.contains(&action_marker) {
+            let _ = hidden_hotkey_tx.send(HotkeyActivation {
+                hotkey_at: Instant::now(),
+            });
+            in_shortcut_signal = false;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kwin_key_sequence(hotkey: HotKey) -> anyhow::Result<String> {
+    let mut parts = Vec::new();
+    if hotkey.mods.contains(Modifiers::CONTROL) {
+        parts.push("Ctrl");
+    }
+    if hotkey.mods.contains(Modifiers::ALT) {
+        parts.push("Alt");
+    }
+    if hotkey.mods.contains(Modifiers::SHIFT) {
+        parts.push("Shift");
+    }
+    if hotkey.mods.intersects(Modifiers::SUPER | Modifiers::META) {
+        parts.push("Meta");
+    }
+
+    parts.push(match hotkey.key {
+        Code::Space => "Space",
+        Code::KeyA => "A",
+        Code::KeyB => "B",
+        Code::KeyC => "C",
+        Code::KeyD => "D",
+        Code::KeyE => "E",
+        Code::KeyF => "F",
+        Code::KeyG => "G",
+        Code::KeyH => "H",
+        Code::KeyI => "I",
+        Code::KeyJ => "J",
+        Code::KeyK => "K",
+        Code::KeyL => "L",
+        Code::KeyM => "M",
+        Code::KeyN => "N",
+        Code::KeyO => "O",
+        Code::KeyP => "P",
+        Code::KeyQ => "Q",
+        Code::KeyR => "R",
+        Code::KeyS => "S",
+        Code::KeyT => "T",
+        Code::KeyU => "U",
+        Code::KeyV => "V",
+        Code::KeyW => "W",
+        Code::KeyX => "X",
+        Code::KeyY => "Y",
+        Code::KeyZ => "Z",
+        _ => {
+            return Err(anyhow!(
+                "KWin TTFP measurement does not support registering key {:?}",
+                hotkey.key
+            ));
+        }
+    });
+
+    Ok(parts.join("+"))
+}
+
+#[cfg(target_os = "linux")]
+fn command_status_ok(command: &mut Command) -> bool {
+    command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn run_qdbus<const N: usize>(args: [&str; N]) -> anyhow::Result<()> {
+    let output = Command::new("qdbus").args(args).output().context("failed to execute qdbus")?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    Err(anyhow!(
+        "qdbus exited with status {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
 }
 
 fn default_hotkey_string() -> &'static str {
@@ -546,6 +1119,74 @@ fn parse_duration_seconds(flag: &str, value: &str, minimum: Duration) -> anyhow:
         return Err(anyhow!("{flag} must be at least {} s", minimum.as_secs()));
     }
     Ok(duration)
+}
+
+fn parse_usize(flag: &str, value: &str, minimum: usize) -> anyhow::Result<usize> {
+    let parsed = value.parse::<usize>().with_context(|| format!("{flag} must be an integer"))?;
+    if parsed < minimum {
+        return Err(anyhow!("{flag} must be at least {minimum}"));
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HotkeyActivation {
+    hotkey_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TtfpFrameMeasurement {
+    hotkey_at: Instant,
+    frame_at: Instant,
+}
+
+impl TtfpFrameMeasurement {
+    fn elapsed(self) -> Duration {
+        self.frame_at.saturating_duration_since(self.hotkey_at)
+    }
+}
+
+/// Summary statistics for a TTFP measurement run, expressed in microseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtfpStats {
+    pub cycles: usize,
+    pub median_us: u128,
+    pub p95_us: u128,
+    pub p99_us: u128,
+}
+
+impl TtfpStats {
+    pub fn from_samples(samples: &[Duration]) -> anyhow::Result<Self> {
+        if samples.is_empty() {
+            return Err(anyhow!("TTFP samples must not be empty"));
+        }
+
+        let mut micros = samples.iter().map(Duration::as_micros).collect::<Vec<_>>();
+        micros.sort_unstable();
+        Ok(Self {
+            cycles: micros.len(),
+            median_us: median(&micros),
+            p95_us: nearest_rank_percentile(&micros, 95),
+            p99_us: nearest_rank_percentile(&micros, 99),
+        })
+    }
+}
+
+fn median(sorted: &[u128]) -> u128 {
+    let len = sorted.len();
+    if len % 2 == 1 {
+        sorted[len / 2]
+    } else {
+        let upper = len / 2;
+        (sorted[upper - 1] + sorted[upper]) / 2
+    }
+}
+
+fn nearest_rank_percentile(sorted: &[u128], percentile: usize) -> u128 {
+    debug_assert!(!sorted.is_empty());
+    debug_assert!((1..=100).contains(&percentile));
+    let rank = (percentile * sorted.len()).div_ceil(100);
+    sorted[rank.saturating_sub(1)]
 }
 
 #[cfg(target_os = "linux")]
@@ -786,5 +1427,57 @@ mod tests {
             .expect("valid hotkey");
 
         assert_eq!(config.hotkey, "Ctrl+Shift+Space");
+    }
+
+    #[test]
+    fn parses_measure_ttfp_options() {
+        let config = Tier1Config::from_args_and_env([
+            "ah-tier1",
+            "--measure-ttfp",
+            "--measure-ttfp-cycles",
+            "7",
+            "--measure-ttfp-timeout-ms",
+            "250",
+        ])
+        .expect("valid TTFP options");
+
+        assert_eq!(
+            config.mode,
+            Tier1Mode::MeasureTtfp {
+                cycles: 7,
+                timeout: Duration::from_millis(250),
+            }
+        );
+    }
+
+    #[test]
+    fn computes_ttfp_stats() {
+        let samples = [1, 10, 20, 30, 40, 50, 60, 70, 80, 100]
+            .into_iter()
+            .map(Duration::from_micros)
+            .collect::<Vec<_>>();
+
+        let stats = TtfpStats::from_samples(&samples).expect("stats");
+
+        assert_eq!(
+            stats,
+            TtfpStats {
+                cycles: 10,
+                median_us: 45,
+                p95_us: 100,
+                p99_us: 100,
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn formats_default_hotkey_for_kwin() {
+        let hotkey = "Super+Shift+Space".parse::<HotKey>().expect("hotkey");
+
+        assert_eq!(
+            kwin_key_sequence(hotkey).expect("sequence"),
+            "Shift+Meta+Space"
+        );
     }
 }
