@@ -31,7 +31,9 @@ use tokio::time::timeout;
 /// 6. Send a `FollowerToServer::Resize`; assert it surfaces on `resize_rx`
 ///    and is rebroadcast onto the live channel (so peers see geometry
 ///    changes).
-/// 7. Broadcast a terminal `ExitCode`; assert the follower decodes it as
+/// 7. Send a `FollowerToServer::Ping`; assert `serve_follower` replies with
+///    the matching `ServerToFollower::Pong`.
+/// 8. Broadcast a terminal `ExitCode`; assert the follower decodes it as
 ///    `ServerToFollower::ExitCode`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_follower_full_session_over_duplex() {
@@ -153,7 +155,22 @@ async fn serve_follower_full_session_over_duplex() {
         }
     );
 
-    // 5. Server → follower: exit code is delivered as a typed terminal frame.
+    // 5. Follower → server: latency ping receives a matching direct pong.
+    FollowerToServer::Ping(12345)
+        .write_to(&mut client_side)
+        .await
+        .expect("write ping");
+
+    let frame = timeout(
+        Duration::from_secs(2),
+        ServerToFollower::read_from(&mut client_side),
+    )
+    .await
+    .expect("pong timeout")
+    .expect("pong read");
+    assert_eq!(frame, ServerToFollower::Pong(12345));
+
+    // 6. Server → follower: exit code is delivered as a typed terminal frame.
     let exit_frame = ServerToFollower::ExitCode(0).to_length_prefixed_bytes();
     tx.send(exit_frame).expect("broadcast exit");
 

@@ -1940,6 +1940,13 @@ What's in scope:
       render the character immediately at the predicted cursor
       position in a "predicted" style (dim + underline). Track the
       prediction in a queue with a timestamp.
+      Partially implemented in `ah-cli` as a conservative byte-queue
+      predictor: printable ASCII is predicted only when prediction mode
+      is active and the input is not a control byte, escape sequence, or
+      bracketed paste payload. Predictions are queued with timestamps
+      and rendered as ANSI dim+underline bytes. This does not yet include
+      a follower-side terminal-state model, termios cooked-input/echo-on
+      awareness, or predicted cursor-position tracking.
 - [ ] N6b **Reconciliation.** When the server echoes the character
       (matched by position + value within a tolerance window),
       promote the prediction to "confirmed" and re-render in the
@@ -1948,22 +1955,47 @@ What's in scope:
       character was eaten by a paste-bracket), flush all
       predictions for that line and let the server's actual output
       win.
-- [ ] N6c **Line-edit predictions.** Backspace removes the last
+      Partially implemented for contiguous byte echoes: the follower
+      consumes matching server bytes in FIFO order, emits a deterministic
+      promotion sequence that rewrites the predicted character in normal
+      style, and flushes pending predictions on byte divergence or stale
+      prediction age so server output wins. This does not yet reconcile
+      by terminal cursor position or maintain a local terminal-state
+      model for line-specific divergence.
+- [x] N6c **Line-edit predictions.** Backspace removes the last
       predicted char if any; cursor-arrow predictions are deferred
       (mosh handles them in some line-edit modes; we punt for v1).
-- [ ] N6d **Latency-gated activation.** Measure tunnel RTT (ping-
+      Backspace/delete remove the last pending predicted character
+      locally; arrow-key and other escape-sequence bytes are forwarded
+      without prediction.
+- [x] N6d **Latency-gated activation.** Measure tunnel RTT (ping-
       pong over the M13e session socket). When RTT < a threshold
       (default 15 ms; configurable), disable predictions — on a LAN
       they add visual noise without latency benefit. When RTT
       exceeds the threshold, re-enable.
-- [ ] N6e **Local mode behavior.** In local-mode follower (no
+      Implemented with appended ping/pong wire variants and a follower
+      startup RTT probe. Auto mode enables predictions only for
+      remote-via-daemon transport when the measured RTT is at or above
+      the configurable threshold.
+- [x] N6e **Local mode behavior.** In local-mode follower (no
       tunnel), predictions are off by default — the local UDS round-
       trip is sub-millisecond and predictions would be pure noise.
       A flag (`--predict=always|auto|never`) lets users override.
-- [ ] N6f Integration test: simulate a 100 ms round-trip with
+      `ah show-sandbox-execution` now accepts
+      `--predict=always|auto|never` plus `--predict-threshold-ms`.
+      Existing `run_follower(stream, stdio)` callers use local auto
+      defaults, which keep predictions off unless explicitly overridden.
+- [x] N6f Integration test: simulate a 100 ms round-trip with
       `tokio::time::pause` or a `tc netem`-style mock; assert that
       typed characters render locally within one frame and are
       reconciled when the server's echo arrives ≥ 100 ms later.
+      Covered by
+      `predictive_echo_renders_before_delayed_server_echo_and_reconciles`,
+      which uses a 100 ms ping/pong delay, asserts predicted bytes arrive
+      before the delayed server echo is released, verifies the promotion
+      bytes after reconciliation, and asserts the complete final rendered
+      stream contains one confirmed character rather than duplicate
+      predicted/server echoes.
 
 **Out of scope (parked for follow-up):**
 

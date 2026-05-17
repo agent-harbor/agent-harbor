@@ -317,7 +317,9 @@ impl RecordingAggregator {
             // accepts non-SessionEvent payloads.
             TaskManagerMessage::PtyData(_)
             | TaskManagerMessage::PtyResize(_)
-            | TaskManagerMessage::SessionFileEvent(_) => {
+            | TaskManagerMessage::SessionFileEvent(_)
+            | TaskManagerMessage::PassthroughPing(_)
+            | TaskManagerMessage::PassthroughPong(_) => {
                 debug!(
                     session_id = %session_id,
                     "Ignoring non-event task_manager_sock frame in M7 aggregator (covered in M8/M10)"
@@ -409,6 +411,8 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::SessionFileEvent(_) => "SessionFileEvent",
         TaskManagerMessage::RegisterSession(_) => "RegisterSession",
         TaskManagerMessage::SendPrompt(_) => "SendPrompt",
+        TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
+        TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
     }
 }
 

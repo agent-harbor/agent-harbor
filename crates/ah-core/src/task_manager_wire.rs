@@ -74,6 +74,14 @@ pub enum TaskManagerMessage {
     /// boundary cleanly. Tests and harnesses use this to drive multi-turn
     /// conversations without needing PTY-level access.
     SendPrompt(Vec<u8>),
+    /// Follower → recorder: latency probe for predictive local echo.
+    ///
+    /// Appended to preserve existing SSZ union selectors. Recorders that
+    /// understand the session-socket follower protocol answer with
+    /// [`TaskManagerMessage::PassthroughPong`] carrying the same id.
+    PassthroughPing(u64),
+    /// Recorder → follower: latency probe response for predictive local echo.
+    PassthroughPong(u64),
 }
 
 /// Payload for the M9 idempotent RegisterSession handshake.
@@ -346,6 +354,18 @@ mod tests {
         send_prompt.write_to(&mut a).await.expect("write send_prompt");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read send_prompt");
         assert_eq!(decoded, send_prompt);
+
+        let passthrough_ping = TaskManagerMessage::PassthroughPing(11);
+        let (mut a, mut b) = duplex(1024);
+        passthrough_ping.write_to(&mut a).await.expect("write passthrough ping");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read passthrough ping");
+        assert_eq!(decoded, passthrough_ping);
+
+        let passthrough_pong = TaskManagerMessage::PassthroughPong(11);
+        let (mut a, mut b) = duplex(1024);
+        passthrough_pong.write_to(&mut a).await.expect("write passthrough pong");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read passthrough pong");
+        assert_eq!(decoded, passthrough_pong);
     }
 
     #[cfg(windows)]

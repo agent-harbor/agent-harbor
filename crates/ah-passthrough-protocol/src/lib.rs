@@ -67,6 +67,9 @@ pub enum FollowerToServer {
     /// Notify the recorder that the follower's terminal was resized so the
     /// PTY master should be resized to match.
     Resize { cols: u16, rows: u16 },
+    /// Latency probe used by predictive local echo. The server replies with
+    /// [`ServerToFollower::Pong`] carrying the same id.
+    Ping(u64),
     /// A frame whose `TaskManagerMessage` variant is recognised but is not
     /// part of the documented follower→server set. The recorder ignores
     /// these (matching pre-refactor behavior); they're surfaced typed so
@@ -96,6 +99,8 @@ pub enum ServerToFollower {
     /// `waitpid`-style child exit status. Pre-refactor followers treated
     /// this as a terminal frame.
     ExitStatus(u32),
+    /// Latency probe response used by predictive local echo.
+    Pong(u64),
     /// A frame whose `TaskManagerMessage` variant is recognised but is not
     /// part of the documented server→follower set (e.g. control-plane
     /// frames the follower historically ignored). Surfaced typed so the
@@ -127,6 +132,7 @@ impl FollowerToServer {
             FollowerToServer::Resize { cols, rows } => {
                 TaskManagerMessage::PtyResize((*cols, *rows))
             }
+            FollowerToServer::Ping(id) => TaskManagerMessage::PassthroughPing(*id),
             FollowerToServer::Other(msg) => (**msg).clone(),
         }
     }
@@ -137,6 +143,7 @@ impl FollowerToServer {
         match msg {
             TaskManagerMessage::InjectInput(bytes) => FollowerToServer::Keystrokes(bytes),
             TaskManagerMessage::PtyResize((cols, rows)) => FollowerToServer::Resize { cols, rows },
+            TaskManagerMessage::PassthroughPing(id) => FollowerToServer::Ping(id),
             other => FollowerToServer::Other(Box::new(other)),
         }
     }
@@ -181,6 +188,7 @@ impl ServerToFollower {
                 TaskManagerMessage::CommandChunk(payload.clone())
             }
             ServerToFollower::ExitStatus(code) => TaskManagerMessage::ExitStatus(*code),
+            ServerToFollower::Pong(id) => TaskManagerMessage::PassthroughPong(*id),
             ServerToFollower::Other(msg) => (**msg).clone(),
         }
     }
@@ -194,6 +202,7 @@ impl ServerToFollower {
             TaskManagerMessage::PtyExit(code) => ServerToFollower::ExitCode(code),
             TaskManagerMessage::CommandChunk(payload) => ServerToFollower::CommandChunk(payload),
             TaskManagerMessage::ExitStatus(code) => ServerToFollower::ExitStatus(code),
+            TaskManagerMessage::PassthroughPong(id) => ServerToFollower::Pong(id),
             other => ServerToFollower::Other(Box::new(other)),
         }
     }
@@ -264,6 +273,8 @@ mod tests {
                 cols: u16::MAX,
                 rows: u16::MAX,
             },
+            FollowerToServer::Ping(0),
+            FollowerToServer::Ping(u64::MAX),
         ];
 
         for original in cases {
@@ -301,6 +312,8 @@ mod tests {
             }),
             ServerToFollower::ExitStatus(0),
             ServerToFollower::ExitStatus(42),
+            ServerToFollower::Pong(0),
+            ServerToFollower::Pong(u64::MAX),
         ];
 
         for original in cases {
@@ -435,6 +448,10 @@ mod tests {
             FollowerToServer::Resize { cols: 80, rows: 24 }.to_length_prefixed_bytes(),
             TaskManagerMessage::PtyResize((80, 24)).to_length_prefixed_bytes()
         );
+        assert_eq!(
+            FollowerToServer::Ping(99).to_length_prefixed_bytes(),
+            TaskManagerMessage::PassthroughPing(99).to_length_prefixed_bytes()
+        );
 
         // Server side
         assert_eq!(
@@ -456,6 +473,10 @@ mod tests {
         assert_eq!(
             ServerToFollower::ExitStatus(7).to_length_prefixed_bytes(),
             TaskManagerMessage::ExitStatus(7).to_length_prefixed_bytes()
+        );
+        assert_eq!(
+            ServerToFollower::Pong(99).to_length_prefixed_bytes(),
+            TaskManagerMessage::PassthroughPong(99).to_length_prefixed_bytes()
         );
     }
 

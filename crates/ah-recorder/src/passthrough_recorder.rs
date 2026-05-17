@@ -414,6 +414,30 @@ where
     .await
 }
 
+async fn write_follower_frame<W>(writer: &mut W, frame: &[u8], send_timeout: Duration) -> bool
+where
+    W: AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(send_timeout, writer.write_all(frame)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            debug!("Follower write error: {}", e);
+            return false;
+        }
+        Err(_) => {
+            debug!("Follower send timeout, evicting slow follower");
+            return false;
+        }
+    }
+
+    if let Err(e) = writer.flush().await {
+        debug!("Follower flush failed: {}", e);
+        return false;
+    }
+
+    true
+}
+
 /// Internal entry point used both by [`serve_follower`] (public typed API)
 /// and by the UDS acceptor loop (which already has the individual handles
 /// available, so it skips constructing a [`SessionHub`]).
@@ -446,6 +470,7 @@ async fn serve_follower_inner<S>(
 
     // Subscribe for live frames
     let mut rx = tx.subscribe();
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     debug!("Follower subscribed to broadcast channel");
     let _writer_task = tokio::spawn(async move {
         debug!("Follower writer task started");
@@ -453,33 +478,28 @@ async fn serve_follower_inner<S>(
         // write within the timeout, close the connection.
         let send_timeout = Duration::from_millis(send_timeout_ms);
         loop {
-            match rx.recv().await {
-                Ok(frame) => {
-                    match tokio::time::timeout(send_timeout, writer.write_all(&frame)).await {
-                        Ok(Ok(())) => {
-                            // Frame written successfully
-                        }
-                        Ok(Err(e)) => {
-                            debug!("Follower write error: {}", e);
-                            break;
-                        }
-                        Err(_) => {
-                            debug!("Follower send timeout, evicting slow follower");
-                            break;
-                        }
-                    }
-                    if let Err(e) = writer.flush().await {
-                        debug!("Follower flush failed: {}", e);
+            tokio::select! {
+                Some(frame) = direct_rx.recv() => {
+                    if !write_follower_frame(&mut writer, &frame, send_timeout).await {
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("Follower lagged by {} messages, evicting", n);
-                    break;
-                }
-                Err(_) => {
-                    debug!("Follower broadcast channel closed");
-                    break;
+                result = rx.recv() => {
+                    match result {
+                        Ok(frame) => {
+                            if !write_follower_frame(&mut writer, &frame, send_timeout).await {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!("Follower lagged by {} messages, evicting", n);
+                            break;
+                        }
+                        Err(_) => {
+                            debug!("Follower broadcast channel closed");
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -509,6 +529,11 @@ async fn serve_follower_inner<S>(
                 }
                 let _ = tx.send(frame);
                 let _ = resize_tx.send((cols, rows));
+            }
+            Ok(FollowerToServer::Ping(id)) => {
+                debug!(id, "Received passthrough latency ping from follower");
+                let frame = ServerToFollower::Pong(id).to_length_prefixed_bytes();
+                let _ = direct_tx.send(frame);
             }
             Ok(FollowerToServer::Other(_)) => {
                 // Ignore other message types from follower (matches

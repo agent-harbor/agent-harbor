@@ -39,6 +39,7 @@ pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;
 pub mod plan;
+pub mod predictive_echo;
 pub(crate) mod provider_discovery;
 pub mod record_snapshot_cmd;
 pub mod repo;

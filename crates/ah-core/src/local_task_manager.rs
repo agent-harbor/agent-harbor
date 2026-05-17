@@ -2553,6 +2553,16 @@ impl GenericLocalTaskManager {
                         "Ignoring SessionEventSeq frame on local task manager socket"
                     );
                 }
+                Ok(TaskManagerMessage::PassthroughPing(_))
+                | Ok(TaskManagerMessage::PassthroughPong(_)) => {
+                    // Session-socket follower latency probes are handled by
+                    // ah-recorder::passthrough_recorder::serve_follower, not
+                    // by the task-manager event stream.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring passthrough latency probe on local task manager socket"
+                    );
+                }
                 Err(_) => {
                     match <ah_rest_api_contract::types::SessionEvent as ssz::Decode>::from_ssz_bytes(
                         &buf,

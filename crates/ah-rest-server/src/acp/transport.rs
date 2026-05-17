@@ -1412,14 +1412,7 @@ async fn handle_terminal_follow(
         match controller.subscribe_pty(session_id).await {
             Ok((backlog, mut rx)) => {
                 for msg in backlog {
-                    if matches!(
-                        msg,
-                        TaskManagerMessage::PtyData(_)
-                            | TaskManagerMessage::PtyResize(_)
-                            | TaskManagerMessage::CommandChunk(_)
-                            | TaskManagerMessage::Signal(_)
-                            | TaskManagerMessage::ExitStatus(_)
-                    ) {
+                    if should_fanout_terminal_message(&msg) {
                         let params = terminal_to_params(session_id, &msg);
                         fanout_terminal_update_ws(sender, &notifier, params).await;
                     }
@@ -1429,14 +1422,7 @@ async fn handle_terminal_follow(
                 let session = session_id.to_string();
                 tokio::spawn(async move {
                     while let Ok(msg) = rx.recv().await {
-                        if matches!(
-                            msg,
-                            TaskManagerMessage::PtyData(_)
-                                | TaskManagerMessage::PtyResize(_)
-                                | TaskManagerMessage::CommandChunk(_)
-                                | TaskManagerMessage::Signal(_)
-                                | TaskManagerMessage::ExitStatus(_)
-                        ) {
+                        if should_fanout_terminal_message(&msg) {
                             let params = terminal_to_params(&session, &msg);
                             fanout_terminal_update_ws(&sender_clone, &notifier_clone, params).await;
                         }
@@ -1495,14 +1481,7 @@ async fn handle_terminal_follow_stdio(
         match controller.subscribe_pty(session_id).await {
             Ok((backlog, mut rx)) => {
                 for msg in backlog {
-                    if matches!(
-                        msg,
-                        TaskManagerMessage::PtyData(_)
-                            | TaskManagerMessage::PtyResize(_)
-                            | TaskManagerMessage::CommandChunk(_)
-                            | TaskManagerMessage::Signal(_)
-                            | TaskManagerMessage::ExitStatus(_)
-                    ) {
+                    if should_fanout_terminal_message(&msg) {
                         let params = terminal_to_params(session_id, &msg);
                         fanout_terminal_update_stdio(writer, &notifier, params).await;
                     }
@@ -1512,14 +1491,7 @@ async fn handle_terminal_follow_stdio(
                 let session = session_id.to_string();
                 tokio::spawn(async move {
                     while let Ok(msg) = rx.recv().await {
-                        if matches!(
-                            msg,
-                            TaskManagerMessage::PtyData(_)
-                                | TaskManagerMessage::PtyResize(_)
-                                | TaskManagerMessage::CommandChunk(_)
-                                | TaskManagerMessage::Signal(_)
-                                | TaskManagerMessage::ExitStatus(_)
-                        ) {
+                        if should_fanout_terminal_message(&msg) {
                             let params = terminal_to_params(&session, &msg);
                             fanout_terminal_update_stdio(&writer_clone, &notifier_clone, params)
                                 .await;
@@ -2533,6 +2505,28 @@ fn cache_execution_command(
     }
 }
 
+fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
+    match msg {
+        TaskManagerMessage::PtyData(_)
+        | TaskManagerMessage::PtyResize(_)
+        | TaskManagerMessage::CommandChunk(_)
+        | TaskManagerMessage::Signal(_)
+        | TaskManagerMessage::ExitStatus(_) => true,
+        TaskManagerMessage::PassthroughPing(_) | TaskManagerMessage::PassthroughPong(_) => {
+            // Session-socket latency probes are internal to predictive echo and
+            // are not user-visible ACP terminal events.
+            false
+        }
+        TaskManagerMessage::SessionEvent(_)
+        | TaskManagerMessage::InjectInput(_)
+        | TaskManagerMessage::PtyExit(_)
+        | TaskManagerMessage::SessionFileEvent(_)
+        | TaskManagerMessage::RegisterSession(_)
+        | TaskManagerMessage::SessionEventSeq(_)
+        | TaskManagerMessage::SendPrompt(_) => false,
+    }
+}
+
 fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
     match msg {
         TaskManagerMessage::PtyData(bytes) => json!({
@@ -2565,7 +2559,19 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
                 "timestamp": chrono::Utc::now().timestamp_millis(),
             }
         }),
-        _ => json!({}),
+        TaskManagerMessage::Signal(_) | TaskManagerMessage::ExitStatus(_) => json!({}),
+        TaskManagerMessage::PassthroughPing(_) | TaskManagerMessage::PassthroughPong(_) => {
+            // Predictive-echo latency probes intentionally do not surface as
+            // ACP terminal events.
+            json!({})
+        }
+        TaskManagerMessage::SessionEvent(_)
+        | TaskManagerMessage::InjectInput(_)
+        | TaskManagerMessage::PtyExit(_)
+        | TaskManagerMessage::SessionFileEvent(_)
+        | TaskManagerMessage::RegisterSession(_)
+        | TaskManagerMessage::SessionEventSeq(_)
+        | TaskManagerMessage::SendPrompt(_) => json!({}),
     }
 }
 
@@ -2945,6 +2951,14 @@ mod tests {
             json.pointer("/event/rows").and_then(|v| v.as_u64()),
             Some(33)
         );
+
+        let ping = TaskManagerMessage::PassthroughPing(7);
+        assert!(!should_fanout_terminal_message(&ping));
+        assert_eq!(terminal_to_params("sess", &ping), json!({}));
+
+        let pong = TaskManagerMessage::PassthroughPong(7);
+        assert!(!should_fanout_terminal_message(&pong));
+        assert_eq!(terminal_to_params("sess", &pong), json!({}));
     }
 
     /// Verifies command extraction prefers tool_use args over name.

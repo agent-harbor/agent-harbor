@@ -2655,6 +2655,12 @@ async fn handle_recorder_connection(
                 // so we should never see SendPrompt here. Drop it.
                 debug!(session = %session_id, "Received unexpected SendPrompt on REST executor socket; ignoring");
             }
+            Ok(TaskManagerMessage::PassthroughPing(_))
+            | Ok(TaskManagerMessage::PassthroughPong(_)) => {
+                // Session-socket follower latency probes are handled by the
+                // recorder follower channel, not the REST executor socket.
+                debug!(session = %session_id, "Received passthrough latency probe on REST executor socket; ignoring");
+            }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
                     let _ = session_store.add_session_event(&session_id, event).await;

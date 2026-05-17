@@ -20,14 +20,24 @@
 //! The selection between UDS and tunneled transport happens entirely above
 //! [`run_follower`]; the protocol code never knows the difference.
 
+use crate::predictive_echo::{PredictiveEcho, PredictiveEchoConfig, prediction_enabled_for};
 use ah_core::task_manager_ipc::connect as ipc_connect;
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant as StdInstant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::signal;
+use tokio::sync::Mutex;
+use tokio::time::{Instant as TokioInstant, timeout};
 use tracing::debug;
+
+pub use crate::predictive_echo::{PredictionMode, PredictionTransport};
+
+static NEXT_PASSTHROUGH_PING_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Attach to a running recorder session socket and stream output.
 #[derive(Parser, Debug, Clone)]
@@ -70,6 +80,18 @@ pub struct ShowExecArgs {
     /// or the standard daemon discovery path.
     #[arg(long, value_name = "PATH")]
     pub daemon_socket: Option<PathBuf>,
+
+    /// Predict local printable keystrokes before the recorder echoes them.
+    ///
+    /// `auto` enables prediction only for daemon-mediated tunnels whose
+    /// measured session-socket RTT is at or above `--predict-threshold-ms`.
+    /// Local direct-UDS followers stay unpredicted in `auto`.
+    #[arg(long, value_enum, default_value_t = PredictionMode::Auto)]
+    pub predict: PredictionMode,
+
+    /// RTT threshold for `--predict=auto`.
+    #[arg(long, default_value_t = 15)]
+    pub predict_threshold_ms: u64,
 }
 
 /// Local stdio handles forwarded by [`run_follower`] to and from the
@@ -94,6 +116,30 @@ where
     pub stdout: O,
 }
 
+/// Runtime options for the transport-agnostic follower driver.
+#[derive(Debug, Clone)]
+pub struct FollowerOptions {
+    /// Local echo prediction mode.
+    pub prediction_mode: PredictionMode,
+    /// Transport class used by `PredictionMode::Auto`.
+    pub prediction_transport: PredictionTransport,
+    /// Minimum measured RTT that enables predictions in auto mode.
+    pub prediction_threshold: Duration,
+    /// Maximum time spent waiting for the initial ping/pong RTT probe.
+    pub prediction_rtt_timeout: Duration,
+}
+
+impl Default for FollowerOptions {
+    fn default() -> Self {
+        Self {
+            prediction_mode: PredictionMode::Auto,
+            prediction_transport: PredictionTransport::Local,
+            prediction_threshold: Duration::from_millis(15),
+            prediction_rtt_timeout: Duration::from_millis(500),
+        }
+    }
+}
+
 impl ShowExecArgs {
     /// Resolve the session-socket UDS path, connect, and run the
     /// transport-agnostic [`run_follower`] driver against it. Most of the
@@ -109,6 +155,8 @@ impl ShowExecArgs {
             stdin: tokio::io::stdin(),
             stdout: tokio::io::stdout(),
         };
+        let prediction_mode = self.predict;
+        let prediction_threshold = Duration::from_millis(self.predict_threshold_ms);
 
         if self.remote_via_daemon {
             let session =
@@ -130,7 +178,17 @@ impl ShowExecArgs {
             )
             .await
             .map_err(|e| anyhow::anyhow!("opening session-socket tunnel via daemon: {e}"))?;
-            return run_follower(stream, stdio).await;
+            return run_follower_with_options(
+                stream,
+                stdio,
+                FollowerOptions {
+                    prediction_mode,
+                    prediction_transport: PredictionTransport::RemoteViaDaemon,
+                    prediction_threshold,
+                    ..FollowerOptions::default()
+                },
+            )
+            .await;
         }
 
         let socket_path = if let Some(p) = self.session_socket {
@@ -145,7 +203,17 @@ impl ShowExecArgs {
             .await
             .with_context(|| format!("Failed to connect to {}", socket_path.display()))?;
 
-        run_follower(stream, stdio).await
+        run_follower_with_options(
+            stream,
+            stdio,
+            FollowerOptions {
+                prediction_mode,
+                prediction_transport: PredictionTransport::Local,
+                prediction_threshold,
+                ..FollowerOptions::default()
+            },
+        )
+        .await
     }
 }
 
@@ -173,45 +241,80 @@ where
     I: AsyncRead + Unpin + Send + 'static,
     O: AsyncWrite + Unpin + Send + 'static,
 {
+    run_follower_with_options(stream, stdio, FollowerOptions::default()).await
+}
+
+/// Drive the typed session-socket protocol with explicit follower options.
+///
+/// The default [`run_follower`] path preserves local direct-UDS behavior:
+/// `PredictionMode::Auto` is treated as disabled unless the caller marks the
+/// transport as [`PredictionTransport::RemoteViaDaemon`] and the initial
+/// ping/pong RTT probe exceeds the configured threshold.
+pub async fn run_follower_with_options<S, I, O>(
+    mut stream: S,
+    stdio: FollowerStdio<I, O>,
+    options: FollowerOptions,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    I: AsyncRead + Unpin + Send + 'static,
+    O: AsyncWrite + Unpin + Send + 'static,
+{
+    let (measured_rtt, buffered_frames) = if options.prediction_mode == PredictionMode::Auto
+        && options.prediction_transport == PredictionTransport::RemoteViaDaemon
+    {
+        measure_prediction_rtt(&mut stream, options.prediction_rtt_timeout).await
+    } else {
+        (None, Vec::new())
+    };
+    let prediction_enabled = prediction_enabled_for(
+        options.prediction_mode,
+        options.prediction_transport,
+        measured_rtt,
+        options.prediction_threshold,
+    );
+    debug!(
+        mode = ?options.prediction_mode,
+        transport = ?options.prediction_transport,
+        threshold_ms = options.prediction_threshold.as_millis(),
+        measured_rtt_ms = measured_rtt.map(|rtt| rtt.as_millis()),
+        enabled = prediction_enabled,
+        "predictive local echo gate resolved"
+    );
+
     let (mut reader, mut writer) = tokio::io::split(stream);
     let FollowerStdio {
         stdin: mut local_stdin,
-        stdout: mut local_stdout,
+        stdout: local_stdout,
     } = stdio;
+    let local_stdout = Arc::new(Mutex::new(local_stdout));
+    let predictive_echo = Arc::new(Mutex::new(PredictiveEcho::new(
+        prediction_enabled,
+        PredictiveEchoConfig::default(),
+    )));
+    let clock_origin = StdInstant::now();
 
     // Reader task: decode server-to-follower frames and bridge output to
     // the local stdout.
+    let reader_stdout = local_stdout.clone();
+    let reader_echo = predictive_echo.clone();
     let mut reader_task = tokio::spawn(async move {
-        loop {
-            match ServerToFollower::read_from(&mut reader).await {
-                Ok(ServerToFollower::PtyData(data)) => {
-                    let _ = local_stdout.write_all(&data).await;
-                    let _ = local_stdout.flush().await;
-                }
-                Ok(ServerToFollower::Resize { cols, rows }) => {
-                    debug!(cols, rows, "session socket resize");
-                }
-                Ok(ServerToFollower::CommandChunk(chunk)) => {
-                    let _ = local_stdout.write_all(&chunk.data).await;
-                    let _ = local_stdout.flush().await;
-                }
-                Ok(ServerToFollower::ExitCode(code)) => {
-                    debug!(exit_code = code, "Received PtyExit from recorder");
-                    break;
-                }
-                Ok(ServerToFollower::ExitStatus(_)) => {
-                    break;
-                }
-                Ok(ServerToFollower::Other(_)) => {
-                    // Non-follower-channel frames (e.g. control-plane
-                    // signals) are ignored; matches pre-refactor behavior.
-                }
-                Err(_) => break,
+        for frame in buffered_frames {
+            if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin).await {
+                return;
+            }
+        }
+
+        while let Ok(frame) = ServerToFollower::read_from(&mut reader).await {
+            if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin).await {
+                break;
             }
         }
     });
 
     // Writer task: forward local stdin to the server as keystroke frames.
+    let writer_stdout = local_stdout.clone();
+    let writer_echo = predictive_echo.clone();
     let writer_task = tokio::spawn(async move {
         let mut buf = [0u8; 1024];
         loop {
@@ -220,6 +323,12 @@ where
                 Ok(n) => n,
                 Err(_) => return,
             };
+            let predicted_output = {
+                let mut echo = writer_echo.lock().await;
+                echo.handle_local_input(&buf[..n], clock_origin.elapsed())
+            };
+            write_stdout_bytes(&writer_stdout, &predicted_output).await;
+
             let msg = FollowerToServer::Keystrokes(buf[..n].to_vec());
             if msg.write_to(&mut writer).await.is_err() {
                 break;
@@ -236,4 +345,92 @@ where
     writer_task.abort();
     reader_task.abort();
     Ok(())
+}
+
+async fn measure_prediction_rtt<S>(
+    stream: &mut S,
+    rtt_timeout: Duration,
+) -> (Option<Duration>, Vec<ServerToFollower>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let ping_id = NEXT_PASSTHROUGH_PING_ID.fetch_add(1, Ordering::Relaxed);
+    let started = TokioInstant::now();
+    let mut buffered_frames = Vec::new();
+
+    if FollowerToServer::Ping(ping_id).write_to(stream).await.is_err()
+        || stream.flush().await.is_err()
+    {
+        return (None, buffered_frames);
+    }
+
+    loop {
+        let Some(remaining) = rtt_timeout.checked_sub(started.elapsed()) else {
+            return (None, buffered_frames);
+        };
+
+        match timeout(remaining, ServerToFollower::read_from(stream)).await {
+            Ok(Ok(ServerToFollower::Pong(id))) if id == ping_id => {
+                return (Some(started.elapsed()), buffered_frames);
+            }
+            Ok(Ok(ServerToFollower::Pong(_))) => {}
+            Ok(Ok(frame)) => buffered_frames.push(frame),
+            Ok(Err(_)) | Err(_) => return (None, buffered_frames),
+        }
+    }
+}
+
+async fn handle_server_frame<O>(
+    frame: ServerToFollower,
+    predictive_echo: &Arc<Mutex<PredictiveEcho>>,
+    stdout: &Arc<Mutex<O>>,
+    clock_origin: StdInstant,
+) -> bool
+where
+    O: AsyncWrite + Unpin + Send + 'static,
+{
+    match frame {
+        ServerToFollower::PtyData(data) => {
+            let output = {
+                let mut echo = predictive_echo.lock().await;
+                echo.reconcile_server_bytes(&data, clock_origin.elapsed())
+            };
+            write_stdout_bytes(stdout, &output).await;
+            false
+        }
+        ServerToFollower::Resize { cols, rows } => {
+            debug!(cols, rows, "session socket resize");
+            false
+        }
+        ServerToFollower::CommandChunk(chunk) => {
+            let output = {
+                let mut echo = predictive_echo.lock().await;
+                echo.reconcile_server_bytes(&chunk.data, clock_origin.elapsed())
+            };
+            write_stdout_bytes(stdout, &output).await;
+            false
+        }
+        ServerToFollower::ExitCode(code) => {
+            debug!(exit_code = code, "Received PtyExit from recorder");
+            true
+        }
+        ServerToFollower::ExitStatus(_) => true,
+        ServerToFollower::Pong(_) | ServerToFollower::Other(_) => {
+            // Non-output frames are ignored after the startup RTT probe.
+            false
+        }
+    }
+}
+
+async fn write_stdout_bytes<O>(stdout: &Arc<Mutex<O>>, bytes: &[u8])
+where
+    O: AsyncWrite + Unpin + Send + 'static,
+{
+    if bytes.is_empty() {
+        return;
+    }
+
+    let mut stdout = stdout.lock().await;
+    let _ = stdout.write_all(bytes).await;
+    let _ = stdout.flush().await;
 }

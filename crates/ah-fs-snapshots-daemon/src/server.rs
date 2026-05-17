@@ -1760,7 +1760,26 @@ impl DaemonState {
                                         Ok(TaskManagerMessage::ExitStatus(_)) => {
                                             // ignore; daemon owns exit reporting
                                         }
-                                        Ok(_) => {}
+                                        Ok(
+                                            TaskManagerMessage::PassthroughPing(_)
+                                            | TaskManagerMessage::PassthroughPong(_),
+                                        ) => {
+                                            // Session-socket follower latency probes are
+                                            // meaningful only to passthrough recorder clients.
+                                        }
+                                        Ok(
+                                            TaskManagerMessage::SessionEvent(_)
+                                            | TaskManagerMessage::PtyData(_)
+                                            | TaskManagerMessage::CommandChunk(_)
+                                            | TaskManagerMessage::PtyExit(_)
+                                            | TaskManagerMessage::SessionFileEvent(_)
+                                            | TaskManagerMessage::RegisterSession(_)
+                                            | TaskManagerMessage::SessionEventSeq(_)
+                                            | TaskManagerMessage::SendPrompt(_),
+                                        ) => {
+                                            // These recorder-originated or ACP-only messages are
+                                            // not controls for this child process.
+                                        }
                                         Err(_) => break,
                                     }
                                 }
