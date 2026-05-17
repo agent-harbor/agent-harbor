@@ -86,18 +86,44 @@ fn initialize_shim() {
     let state = core::initialize_shim_state();
     let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
 
-    if let ShimState::Ready { .. } = &state {
-        debug("initialize_shim: state=Ready, enabling hooks");
+    // Decision-making is shared with Linux and macOS. The Windows-specific
+    // connect(2) redirection backend (e.g. via Detours hooks on
+    // `WSAConnect`/`connect`) is not yet implemented, so
+    // `connect_redirect_hooks` currently lights up only the trace path.
+    // When Windows TLS MITM support lands, that backend should observe
+    // `decisions.connect_redirect_hooks` and enable its own hooks even
+    // when no recorder socket is configured.
+    let decisions = core::compute_init_decisions(&state);
+
+    if decisions.auto_propagation {
+        debug("initialize_shim: auto_propagation=true");
         enable_auto_propagation();
+    } else {
+        debug("initialize_shim: auto_propagation=false");
+        disable_auto_propagation();
+    }
+
+    if decisions.trace_hooks {
+        debug("initialize_shim: enabling trace hooks");
         stackable_hooks::enable_hooks();
         debug("initialize_shim: calling initialize_client");
         let _ = initialize_client();
         debug("initialize_shim: initialize_client returned");
+    } else if decisions.connect_redirect_hooks {
+        // TODO(windows): wire Detours-based connect redirection when the
+        // Windows MITM backend lands. For now we keep the propagation path
+        // active but do not enable trace hooks, matching the macOS/Linux
+        // "connect-only" mode.
+        debug("initialize_shim: connect-redirect-only mode (not yet implemented on windows)");
+        stackable_hooks::disable_hooks();
     } else {
-        debug("initialize_shim: state!=Ready, disabling hooks");
-        disable_auto_propagation();
+        debug("initialize_shim: propagation-only mode");
         stackable_hooks::disable_hooks();
     }
+
+    // TODO(windows): mirror the macOS/Linux hide_preload_env logic once the
+    // Detours injection harness supports running across a bounded wrapper
+    // chain. The Windows agent launch path does not currently rely on this.
     debug("initialize_shim: end");
 }
 

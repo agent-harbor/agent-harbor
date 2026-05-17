@@ -59,6 +59,20 @@ pub mod core {
     /// Environment variable names for configuration
     pub const ENV_SOCKET: &str = "AH_CMDTRACE_SOCKET";
     pub const ENV_LOG: &str = "AH_CMDTRACE_LOG";
+    /// When set, the shim will not opt into stackable-hooks auto-propagation
+    /// for indirect descendants. Combined with `HIDE_PRELOAD_SKIP_COUNT` this
+    /// supports macOS scenarios where the shim must propagate through a
+    /// bounded wrapper chain (Nix-installed agents are typically bash
+    /// wrappers around the real agent) and then disappear before reaching
+    /// system binaries (e.g. /bin/sh) that dyld cannot load the shim into.
+    pub const ENV_DISABLE_AUTO_PROPAGATION: &str = "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION";
+    /// When set, the shim removes the platform preload variable
+    /// (DYLD_INSERT_LIBRARIES / LD_PRELOAD) from its own process environment
+    /// after initialization. Combined with `HIDE_PRELOAD_SKIP_COUNT` to
+    /// defer the hide for N wrapper hops.
+    pub const ENV_HIDE_PRELOAD: &str = "AH_CMDTRACE_HIDE_PRELOAD_ENV";
+    /// Remaining wrapper hops before `ENV_HIDE_PRELOAD` takes effect.
+    pub const ENV_HIDE_PRELOAD_SKIP_COUNT: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 
     /// Stream type for captured output
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +159,69 @@ pub mod core {
         } = state
         {
             info!(message, "shim log message");
+        }
+    }
+
+    /// Result of computing per-process init decisions. Used by every
+    /// platform's `initialize_shim` ctor so the enable/propagate logic stays
+    /// consistent across Linux, macOS, and Windows.
+    #[derive(Debug, Clone, Copy)]
+    pub struct InitDecisions {
+        /// Opt the shim into stackable-hooks auto-propagation for indirect
+        /// descendants. When false, the shim still loads in the current
+        /// process via the platform preload variable but does not re-inject
+        /// itself into grandchildren via the exec/spawn hooks.
+        pub auto_propagation: bool,
+        /// Activate the full trace hooks (CommandStart/Chunk events). This
+        /// requires a configured recorder socket, signalled by `state` being
+        /// `Ready`.
+        pub trace_hooks: bool,
+        /// Activate connect(2) redirection hooks. True whenever the shim has
+        /// trace hooks active OR `AH_CMDTRACE_CONNECT_REDIRECTS` is set, so
+        /// the shim can participate in transparent MITM capture even without
+        /// a recorder.
+        pub connect_redirect_hooks: bool,
+        /// Remove the platform preload variable from this process's
+        /// environment after init. Computed from `ENV_HIDE_PRELOAD` and
+        /// `ENV_HIDE_PRELOAD_SKIP_COUNT`.
+        pub hide_preload: bool,
+        /// Remaining wrapper hops before `hide_preload` would take effect.
+        /// When > 0, the shim should decrement and write back the env var
+        /// rather than removing the preload variable.
+        pub hide_preload_skip_count: usize,
+    }
+
+    fn preload_hide_skip_count() -> usize {
+        std::env::var(ENV_HIDE_PRELOAD_SKIP_COUNT)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+
+    fn connect_redirect_configured() -> bool {
+        std::env::var("AH_CMDTRACE_CONNECT_REDIRECTS")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Compute init decisions for the current process. The macOS-specific
+    /// hide-preload skip-count semantics are honored here too so a single
+    /// rule covers every platform: the shim opts into propagation unless it
+    /// is the final hop in a bounded wrapper chain that explicitly disables
+    /// it.
+    pub fn compute_init_decisions(state: &ShimState) -> InitDecisions {
+        let disable_flag_present = std::env::var_os(ENV_DISABLE_AUTO_PROPAGATION).is_some();
+        let skip_count = preload_hide_skip_count();
+        let auto_propagation = !disable_flag_present || skip_count > 0;
+        let trace_hooks = matches!(state, ShimState::Ready { .. });
+        let connect_redirect_hooks = trace_hooks || connect_redirect_configured();
+        let hide_preload = std::env::var_os(ENV_HIDE_PRELOAD).is_some() && skip_count == 0;
+        InitDecisions {
+            auto_propagation,
+            trace_hooks,
+            connect_redirect_hooks,
+            hide_preload,
+            hide_preload_skip_count: skip_count,
         }
     }
 }

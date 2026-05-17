@@ -7,30 +7,66 @@ use crate::core::{self, SHIM_STATE, ShimState};
 use crate::posix;
 use ctor::ctor;
 use stackable_hooks::{disable_auto_propagation, enable_auto_propagation};
+use tracing::info;
 
-/// Initialize the shim on library load
+/// Initialize the shim on library load.
+///
+/// Mirrors the macOS init flow so the three modes (full tracing, connect
+/// redirection only, propagation only) behave identically on every platform.
+/// See `core::compute_init_decisions` for the decision rules.
 #[ctor]
 fn initialize_shim() {
     let state = core::initialize_shim_state();
-
-    // Store the state globally
     let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
 
-    if let ShimState::Ready { .. } = &state {
-        // Keep the shim present in indirectly spawned descendants so their exec
-        // paths continue to emit CommandStart/Chunk events.
+    let decisions = core::compute_init_decisions(&state);
+
+    if decisions.auto_propagation {
         enable_auto_propagation();
+    } else {
+        disable_auto_propagation();
+    }
+
+    if decisions.trace_hooks {
         // Force glibc's posix_spawn to fall back to fork() to keep shim logic
         // vfork-safe. The shim performs allocations and logging that violate
-        // vfork constraints, so using fork avoids corrupting the suspended parent.
+        // vfork constraints, so using fork avoids corrupting the suspended
+        // parent.
         std::env::set_var("POSIX_SPAWN_USEVFORK", "0");
-        // Try to initialize client for handshake, but don't fail if connection fails
-        // This allows the smoke test to verify that the shim can connect
+        // Try to initialize client for handshake, but don't fail if
+        // connection fails. This allows the smoke test to verify that the
+        // shim can connect.
         let _ = posix::initialize_client();
-        // eprintln!("[ah-command-trace-shim] Shim initialization complete");
+        info!("Shim initialized with hooks (self-reported)");
+    } else if decisions.connect_redirect_hooks {
+        info!("Shim initialized with connect redirection only");
     } else {
-        // Avoid leaking propagation when the shim is disabled/misconfigured.
-        disable_auto_propagation();
+        info!("Shim in propagation-only mode (no socket configured)");
+    }
+
+    hide_preload_env_if_requested(decisions);
+}
+
+/// Remove `LD_PRELOAD` from this process's environment when the wrapper-chain
+/// skip count has reached zero. Matches the macOS `DYLD_INSERT_LIBRARIES`
+/// hide path so transparent capture launches behave consistently. The shim
+/// remains mapped in this process (the env removal only affects how the
+/// kernel propagates the variable to descendants spawned via execve from
+/// here forward).
+fn hide_preload_env_if_requested(decisions: core::InitDecisions) {
+    if std::env::var_os(core::ENV_HIDE_PRELOAD).is_none() {
+        return;
+    }
+    if decisions.hide_preload_skip_count > 0 {
+        std::env::set_var(
+            core::ENV_HIDE_PRELOAD_SKIP_COUNT,
+            (decisions.hide_preload_skip_count - 1).to_string(),
+        );
+        return;
+    }
+    if decisions.hide_preload {
+        std::env::remove_var("LD_PRELOAD");
+        std::env::remove_var(core::ENV_HIDE_PRELOAD_SKIP_COUNT);
     }
 }
 

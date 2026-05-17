@@ -4069,12 +4069,17 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
         return config;
     };
 
-    config = config
-        .env("AH_CMDTRACE_CONNECT_REDIRECTS", redirects)
-        .env("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1")
-        .env("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1");
-    if let Ok(skip_count) = std::env::var(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV) {
-        config = config.env(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, skip_count);
+    config = config.env("AH_CMDTRACE_CONNECT_REDIRECTS", redirects);
+    // macOS needs to restrict propagation to avoid loading the Rust-built
+    // arm64 shim into system arm64e binaries; Linux/Windows want the shim
+    // in every descendant so AHR event fusion can attribute their syscalls.
+    if cfg!(target_os = "macos") {
+        config = config
+            .env("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1")
+            .env("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1");
+        if let Ok(skip_count) = std::env::var(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV) {
+            config = config.env(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, skip_count);
+        }
     }
 
     if let Some(shim_path) = raw_connect_redirect_shim_path() {

@@ -3,7 +3,10 @@
 
 //! macOS implementation using DYLD interposition with stackable-hooks
 
-use crate::core::{self, SHIM_STATE, ShimState};
+use crate::core::{
+    self, ENV_DISABLE_AUTO_PROPAGATION, ENV_HIDE_PRELOAD, ENV_HIDE_PRELOAD_SKIP_COUNT, SHIM_STATE,
+    ShimState,
+};
 
 use ctor::ctor;
 use stackable_hooks::enable_auto_propagation;
@@ -11,9 +14,11 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use tracing::info;
 
-const DISABLE_AUTO_PROPAGATION_ENV: &str = "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION";
-const HIDE_PRELOAD_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_ENV";
-const HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
+// Kept for the historical macOS tests that probe the decision rules
+// directly. New callers should use `core::compute_init_decisions`.
+const DISABLE_AUTO_PROPAGATION_ENV: &str = ENV_DISABLE_AUTO_PROPAGATION;
+const HIDE_PRELOAD_ENV: &str = ENV_HIDE_PRELOAD;
+const HIDE_PRELOAD_SKIP_COUNT_ENV: &str = ENV_HIDE_PRELOAD_SKIP_COUNT;
 
 fn preload_hide_skip_count() -> usize {
     std::env::var(HIDE_PRELOAD_SKIP_COUNT_ENV)
@@ -105,27 +110,24 @@ fn initialize_shim() {
     // Store the state globally
     let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
 
-    // Enable auto-propagation for command tracing so SIP path rewriting can
-    // keep child tools traceable. Raw TLS request capture uses this library
-    // only for connect(2) redirection inside the agent process; propagating the
-    // Rust-built arm64 dylib into macOS system arm64e tools such as /bin/sh
-    // makes dyld reject those child commands. The raw MITM launcher therefore
-    // sets AH_CMDTRACE_DISABLE_AUTO_PROPAGATION and AH_CMDTRACE_HIDE_PRELOAD_ENV
-    // for connect-only sessions. Some Nix-installed agents are binary wrappers
-    // that exec the real agent; while AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT is
-    // still positive, keep propagation enabled just long enough to carry the
-    // shim through that bounded wrapper chain. The real agent sees skip count
-    // zero, hides DYLD_INSERT_LIBRARIES, and does not propagate the shim further.
-    let preload_hide_skip_count = preload_hide_skip_count();
-    if should_enable_auto_propagation(
-        std::env::var_os(DISABLE_AUTO_PROPAGATION_ENV).is_some(),
-        preload_hide_skip_count,
-    ) {
+    // Decision-making is shared with Linux and Windows. Raw TLS request
+    // capture uses this library only for connect(2) redirection inside the
+    // agent process; propagating the Rust-built arm64 dylib into macOS
+    // system arm64e tools such as /bin/sh makes dyld reject those child
+    // commands. The raw MITM launcher therefore sets
+    // AH_CMDTRACE_DISABLE_AUTO_PROPAGATION and AH_CMDTRACE_HIDE_PRELOAD_ENV
+    // for connect-only sessions. Some Nix-installed agents are binary
+    // wrappers that exec the real agent; while
+    // AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT is still positive, propagation
+    // stays enabled just long enough to carry the shim through that bounded
+    // wrapper chain. The real agent sees skip count zero, hides
+    // DYLD_INSERT_LIBRARIES, and does not propagate the shim further.
+    let decisions = core::compute_init_decisions(&state);
+    if decisions.auto_propagation {
         enable_auto_propagation();
     }
 
-    if let ShimState::Ready { .. } = &state {
-        // Enable hooks for command tracing when a socket is configured
+    if decisions.trace_hooks {
         stackable_hooks::enable_hooks();
         // Eagerly connect and self-report this process, matching the Linux
         // behaviour. Without this, short-lived commands like `echo` would exit
@@ -133,14 +135,10 @@ fn initialize_shim() {
         // receive a CommandStart for the initial process.
         let _ = crate::posix::initialize_client();
         info!("[ah-command-trace-shim] Shim initialized with hooks (self-reported)");
-    } else if crate::net_redirect::is_configured() {
-        // No recorder socket is required for TCP connect redirection. Keep this
-        // path opt-in through AH_CMDTRACE_CONNECT_REDIRECTS so injection without
-        // monitoring config remains fail-open.
+    } else if decisions.connect_redirect_hooks {
         stackable_hooks::enable_hooks();
         info!("[ah-command-trace-shim] Shim initialized with connect redirection only");
     } else {
-        // No socket configured - skip hooks but auto-propagation is still active
         info!("[ah-command-trace-shim] Shim in propagation-only mode (no socket configured)");
     }
 

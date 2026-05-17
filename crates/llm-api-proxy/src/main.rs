@@ -934,9 +934,12 @@ async fn run_raw_tls_mitm_launch(
         .stdout(stdout)
         .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
-        .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir)
-        .env_remove("AH_CMDTRACE_SOCKET")
-        .env_remove("AH_CMDTRACE_LOG");
+        .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir);
+    // AH_CMDTRACE_SOCKET / AH_CMDTRACE_LOG are propagated from the recorder
+    // through this wrapper so the agent's shim can report CommandStart/Chunk
+    // events back to the AHR event fusion layer. Stripping them here was a
+    // historical artifact of the "connect-redirect-only" framing that
+    // predates AHR snapshot indicators.
 
     if inject_node_extra_ca {
         child.env("NODE_EXTRA_CA_CERTS", &ca_cert_path);
@@ -1011,7 +1014,10 @@ impl Redirector {
                     child.env(key, value);
                 }
                 child.env("AH_CMDTRACE_CONNECT_REDIRECT_SHIM", shim_path);
-                child.env_remove("AH_CMDTRACE_SOCKET").env_remove("AH_CMDTRACE_LOG");
+                // AH_CMDTRACE_SOCKET / AH_CMDTRACE_LOG propagate from the
+                // recorder. Stripping them blocked the agent's shim from
+                // reporting CommandStart/Chunk events back to the AHR event
+                // fusion layer (see specs/Public/AHR-Event-Fusion.md).
                 inject_command_trace_shim(child, shim_path);
             }
             Redirector::Node {
@@ -1027,22 +1033,23 @@ impl Redirector {
 }
 
 fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String)> {
-    vec![
-        ("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string()),
-        // The raw MITM launcher uses the native shim only for connect(2)
-        // redirection in the agent process. Automatic propagation is disabled
-        // so agent-spawned tool processes do not inherit DYLD/LD_PRELOAD: on
-        // macOS, system binaries are often arm64e while the Rust shim is arm64,
-        // and dyld rejects that mix before the child command can run. Agent
-        // wrapper commands can still perform bounded reinjection into the real
-        // agent using AH_CMDTRACE_CONNECT_REDIRECT_SHIM and
-        // AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT.
-        ("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1".to_string()),
-        // Remove the preload variable from the agent's process environment
-        // after the shim has initialized so ordinary env inheritance cannot
-        // leak it to subprocesses even when stackable propagation is disabled.
-        ("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1".to_string()),
-    ]
+    // On macOS the launcher must restrict propagation: propagating the
+    // Rust-built arm64 dylib into system arm64e tools (e.g. /bin/sh) makes
+    // dyld reject those child commands, breaking agent wrappers that exec
+    // through `/bin/sh`. The launcher therefore disables auto-propagation and
+    // sets HIDE_PRELOAD so the preload variable disappears once the bounded
+    // wrapper chain reaches the real agent.
+    //
+    // On Linux/Windows there is no equivalent system-binary mix and we
+    // *want* the shim to propagate into every subprocess the agent spawns,
+    // so AHR event fusion (specs/Public/AHR-Event-Fusion.md) can correlate
+    // file writes and tool executions with LLM requests.
+    let mut env = vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())];
+    if cfg!(target_os = "macos") {
+        env.push(("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1".to_string()));
+        env.push(("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1".to_string()));
+    }
+    env
 }
 
 fn write_augmented_ca_bundle(ca_cert_path: &FsPath, out_dir: &FsPath) -> std::io::Result<PathBuf> {
