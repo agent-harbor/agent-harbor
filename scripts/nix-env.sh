@@ -7,17 +7,24 @@ set -euo pipefail
 # If direnv or an existing dev-shell already exported the marker, skip re-entering.
 # Ensure AH_DEV_MODE is set for worktree-isolated daemon paths (may not be set if
 # the direnv cache predates the shellHook that exports it).
-if [[ -n "${IN_NIX_SHELL:-}" ]]; then
-  export AH_DEV_MODE=1
-  exec bash -euo pipefail "$@"
-fi
-
 # Flags you want to keep in one place
 flags=(
   --accept-flake-config
 )
 
 [[ "${NIX_IMPURE:-}" == 1 ]] && flags+=(--impure)
+
+if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+  export AH_DEV_MODE=1
+  if [[ "${AH_NIX_ENV_REENTERED:-}" != 1 ]] &&
+    [[ "$(uname -s)" == "Linux" ]] &&
+    ! pkg-config --exists fontconfig freetype2 2>/dev/null; then
+    exec env AH_NIX_ENV_REENTERED=1 IN_NIX_SHELL= \
+      nix --extra-experimental-features 'nix-command flakes' develop . "${flags[@]}" \
+      --command bash -euo pipefail "$@"
+  fi
+  exec bash -euo pipefail "$@"
+fi
 
 # Jump into the flake’s dev-shell, then run the script handed over by `just`
 exec nix --extra-experimental-features 'nix-command flakes' develop . "${flags[@]}" --command bash -euo pipefail "$@"

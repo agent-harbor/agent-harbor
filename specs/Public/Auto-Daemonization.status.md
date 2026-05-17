@@ -1035,14 +1035,14 @@ first-run Accessibility prompting, or Apple Silicon TTFP.
 
 ##### M12d — Rich textarea + agent selector skeleton
 
-- [ ] L4a Slint `.slint` component for the multi-line `TextEdit`
+- [x] L4a Slint `.slint` component for the multi-line `TextEdit`
       with placeholder, growing height, and Shift+Enter inserts a
       newline (Enter submits, per WebUI-PRD.md §_Task Entry Card_
       keyboard contract).
-- [ ] L4b Agent multi-selector component: dropdown with fuzzy filter,
+- [x] L4b Agent multi-selector component: dropdown with fuzzy filter,
       arrow navigation, Enter to add, Left/Right to adjust instance
       count, badge rendering for selected agents.
-- [ ] L4c Repo selector and branch selector dropdowns. No live
+- [x] L4c Repo selector and branch selector dropdowns. No live
       validation states yet — those come in M12e.
 
 ##### M12e — Autocomplete (`@` files, `/` workflows) + validation states

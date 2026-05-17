@@ -1,0 +1,373 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import { LineEdit, TextEdit } from "std-widgets.slint";
+
+export struct AgentRow {
+    id: string,
+    name: string,
+    detail: string,
+    selected-count: int,
+    highlighted: bool,
+}
+
+export struct SelectedAgentBadge {
+    id: string,
+    label: string,
+    count: int,
+}
+
+export struct SelectorOption {
+    id: string,
+    label: string,
+    detail: string,
+    selected: bool,
+}
+
+component SectionLabel inherits Text {
+    font-size: 13px;
+    font-weight: 700;
+    color: #d6dde8;
+}
+
+component FieldChrome inherits Rectangle {
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: #2b3440;
+    background: #161a22;
+}
+
+component SelectorRow inherits Rectangle {
+    in property <string> label;
+    in property <string> detail;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 5px;
+    background: selected ? #12313b : touch.has-hover ? #1b2430 : #151922;
+    border-width: selected ? 1px : 0px;
+    border-color: #36d1dc;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            text: root.label;
+            color: root.selected ? #f4fbff : #d6dde8;
+            font-size: 13px;
+            font-weight: root.selected ? 700 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.detail;
+            color: #8c98a8;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component LauncherWindow inherits Window {
+    callback request-hide();
+    callback request-submit(string);
+    callback drive-focus-loss-for-test();
+    callback agent-filter-changed(string);
+    callback agent-navigate(int);
+    callback agent-add-highlighted();
+    callback agent-adjust-highlighted-count(int);
+    callback repo-selected(string);
+    callback branch-selected(string);
+
+    in-out property <string> prompt-text;
+    in-out property <string> agent-filter;
+    in property <[AgentRow]> agent-rows;
+    in property <[SelectedAgentBadge]> selected-agent-badges;
+    in property <[SelectorOption]> repo-options;
+    in property <[SelectorOption]> branch-options;
+
+    title: "Agent Harbor";
+    width: 800px;
+    height: 600px;
+    background: #101218;
+    always-on-top: true;
+    forward-focus: prompt;
+
+    shell-focus := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        forward-focus: prompt;
+
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.request-hide();
+                accept
+            } else {
+                reject
+            }
+        }
+
+        focus-lost(reason) => {
+            root.request-hide();
+        }
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 14px;
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                Text {
+                    text: "Coding task";
+                    color: #f4fbff;
+                    font-size: 18px;
+                    font-weight: 800;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "Web chat controls land in a later milestone";
+                    color: #8c98a8;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+
+            FieldChrome {
+                height: min(220px, max(140px, prompt.preferred-height + 28px));
+
+                prompt := TextEdit {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text <=> root.prompt-text;
+                    placeholder-text: "Describe the coding task...";
+                    font-size: 15px;
+                    wrap: word-wrap;
+
+                    key-pressed(event) => {
+                        if (event.text == Key.Escape) {
+                            root.request-hide();
+                            accept
+                        } else if (event.text == Key.Return && !event.modifiers.shift) {
+                            root.request-submit(root.prompt-text);
+                            accept
+                        } else {
+                            reject
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 14px;
+
+                VerticalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+
+                    SectionLabel {
+                        text: "Repository";
+                    }
+
+                    FieldChrome {
+                        height: 118px;
+
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 6px;
+
+                            for repo in root.repo-options: SelectorRow {
+                                label: repo.label;
+                                detail: repo.detail;
+                                selected: repo.selected;
+                                clicked => {
+                                    root.repo-selected(repo.id);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+
+                    SectionLabel {
+                        text: "Branch";
+                    }
+
+                    FieldChrome {
+                        height: 118px;
+
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 6px;
+
+                            for branch in root.branch-options: SelectorRow {
+                                label: branch.label;
+                                detail: branch.detail;
+                                selected: branch.selected;
+                                clicked => {
+                                    root.branch-selected(branch.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 8px;
+
+                SectionLabel {
+                    text: "Agents";
+                }
+
+                FieldChrome {
+                    height: 192px;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        LineEdit {
+                            height: 32px;
+                            text <=> root.agent-filter;
+                            placeholder-text: "Filter agents";
+                            edited(text) => {
+                                root.agent-filter-changed(text);
+                            }
+                            key-pressed(event) => {
+                                if (event.text == Key.UpArrow) {
+                                    root.agent-navigate(-1);
+                                    accept
+                                } else if (event.text == Key.DownArrow) {
+                                    root.agent-navigate(1);
+                                    accept
+                                } else if (event.text == Key.Return) {
+                                    root.agent-add-highlighted();
+                                    accept
+                                } else if (event.text == Key.LeftArrow) {
+                                    root.agent-adjust-highlighted-count(-1);
+                                    accept
+                                } else if (event.text == Key.RightArrow) {
+                                    root.agent-adjust-highlighted-count(1);
+                                    accept
+                                } else {
+                                    reject
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            height: 28px;
+
+                            for badge in root.selected-agent-badges: Rectangle {
+                                width: 132px;
+                                height: 26px;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: #36d1dc;
+                                background: #12242c;
+
+                                Text {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    height: parent.height;
+                                    text: badge.count > 1 ? badge.label + " x" + badge.count : badge.label;
+                                    color: #e8fbff;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 5px;
+
+                            for agent in root.agent-rows: Rectangle {
+                                height: 30px;
+                                border-radius: 5px;
+                                background: agent.highlighted ? #27343f : #151922;
+                                border-width: agent.highlighted ? 1px : 0px;
+                                border-color: #36d1dc;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: agent.name;
+                                        color: #f4fbff;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: agent.detail;
+                                        color: #8c98a8;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: agent.selected-count > 0 ? "x" + agent.selected-count : "";
+                                        color: #36d1dc;
+                                        font-size: 12px;
+                                        font-weight: 800;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: "Enter submits. Shift+Enter inserts a newline. Esc hides.";
+                color: #8c98a8;
+                font-size: 12px;
+                horizontal-alignment: right;
+            }
+        }
+    }
+
+    focus-loss-driver := FocusScope {
+        width: 0px;
+        height: 0px;
+
+        focus-lost(reason) => {
+            root.request-hide();
+        }
+    }
+
+    drive-focus-loss-for-test => {
+        focus-loss-driver.focus();
+        focus-loss-driver.clear-focus();
+    }
+}

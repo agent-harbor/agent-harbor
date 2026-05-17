@@ -8,11 +8,13 @@
 //! the form, tray, and Tier-2 RPC integration.
 
 use std::{
+    cell::RefCell,
     env,
     ffi::OsString,
     io::{BufRead, BufReader},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,44 +28,16 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
 };
-use slint::{CloseRequestResponse, ComponentHandle};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-slint::slint! {
-    export component LauncherWindow inherits Window {
-        callback request-hide();
-        callback drive-focus-loss-for-test();
+mod view_model;
 
-        title: "Agent Harbor";
-        width: 800px;
-        height: 600px;
-        background: #111318;
-        always-on-top: true;
-        forward-focus: key-handler;
+pub use view_model::{
+    AgentDefinition, AgentOptionView, BranchDefinition, LauncherViewModel, RepoDefinition,
+    SelectedAgentView, SelectorOptionView,
+};
 
-        key-handler := FocusScope {
-            width: parent.width;
-            height: parent.height;
-
-            key-pressed(event) => {
-                if (event.text == Key.Escape) {
-                    root.request-hide();
-                    accept
-                } else {
-                    reject
-                }
-            }
-
-            focus-lost(reason) => {
-                root.request-hide();
-            }
-        }
-
-        drive-focus-loss-for-test => {
-            key-handler.focus();
-            key-handler.clear-focus();
-        }
-    }
-}
+slint::include_modules!();
 
 /// Default window width required by M12a.
 pub const DEFAULT_WINDOW_WIDTH: u32 = 800;
@@ -304,6 +278,7 @@ impl Tier1Config {
 /// Main-thread controller for the Slint launcher window.
 pub struct LauncherController {
     ui: LauncherWindow,
+    view_model: Rc<RefCell<LauncherViewModel>>,
     visible: Arc<AtomicBool>,
 }
 
@@ -313,6 +288,9 @@ impl LauncherController {
     /// [`Self::toggle`] is called.
     pub fn new() -> anyhow::Result<Self> {
         let ui = LauncherWindow::new().context("failed to create Slint launcher window")?;
+        let view_model = Rc::new(RefCell::new(LauncherViewModel::fixture()));
+        sync_view_model_to_ui(&ui, &view_model.borrow());
+
         let visible = Arc::new(AtomicBool::new(false));
         let window = ui.window();
         window.set_size(slint::PhysicalSize::new(
@@ -337,7 +315,74 @@ impl LauncherController {
             CloseRequestResponse::KeepWindowShown
         });
 
-        Ok(Self { ui, visible })
+        let weak_for_submit = ui.as_weak();
+        let view_model_for_submit = Rc::clone(&view_model);
+        ui.on_request_submit(move |prompt| {
+            view_model_for_submit.borrow_mut().request_submit(prompt.as_str());
+            if let Some(ui) = weak_for_submit.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_submit.borrow());
+            }
+        });
+
+        let weak_for_filter = ui.as_weak();
+        let view_model_for_filter = Rc::clone(&view_model);
+        ui.on_agent_filter_changed(move |filter| {
+            view_model_for_filter.borrow_mut().set_agent_filter(filter.as_str());
+            if let Some(ui) = weak_for_filter.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_filter.borrow());
+            }
+        });
+
+        let weak_for_nav = ui.as_weak();
+        let view_model_for_nav = Rc::clone(&view_model);
+        ui.on_agent_navigate(move |delta| {
+            view_model_for_nav.borrow_mut().navigate_agent(delta);
+            if let Some(ui) = weak_for_nav.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_nav.borrow());
+            }
+        });
+
+        let weak_for_add = ui.as_weak();
+        let view_model_for_add = Rc::clone(&view_model);
+        ui.on_agent_add_highlighted(move || {
+            view_model_for_add.borrow_mut().add_highlighted_agent();
+            if let Some(ui) = weak_for_add.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_add.borrow());
+            }
+        });
+
+        let weak_for_adjust = ui.as_weak();
+        let view_model_for_adjust = Rc::clone(&view_model);
+        ui.on_agent_adjust_highlighted_count(move |delta| {
+            view_model_for_adjust.borrow_mut().adjust_highlighted_agent_count(delta);
+            if let Some(ui) = weak_for_adjust.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_adjust.borrow());
+            }
+        });
+
+        let weak_for_repo = ui.as_weak();
+        let view_model_for_repo = Rc::clone(&view_model);
+        ui.on_repo_selected(move |repo_id| {
+            view_model_for_repo.borrow_mut().select_repo(repo_id.as_str());
+            if let Some(ui) = weak_for_repo.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_repo.borrow());
+            }
+        });
+
+        let weak_for_branch = ui.as_weak();
+        let view_model_for_branch = Rc::clone(&view_model);
+        ui.on_branch_selected(move |branch_id| {
+            view_model_for_branch.borrow_mut().select_branch(branch_id.as_str());
+            if let Some(ui) = weak_for_branch.upgrade() {
+                sync_view_model_to_ui(&ui, &view_model_for_branch.borrow());
+            }
+        });
+
+        Ok(Self {
+            ui,
+            view_model,
+            visible,
+        })
     }
 
     /// Return true when the underlying Slint window is visible.
@@ -379,13 +424,95 @@ impl LauncherController {
         self.toggle()
     }
 
-    /// Exercise Slint's actual `FocusScope.focus-lost` path under the testing
-    /// backend, which does not provide a desktop compositor to take focus away.
-    /// If the Slint `focus-lost` callback stops requesting hide, this hook will
-    /// stop hiding the window too.
+    /// Exercise a Slint `FocusScope.focus-lost` path under the testing backend,
+    /// which does not provide a desktop compositor to take focus away.
     #[doc(hidden)]
     pub fn drive_focus_loss_for_test(&self) {
         self.ui.invoke_drive_focus_loss_for_test();
+    }
+
+    /// Return how many prompt submit requests the UI has emitted.
+    #[doc(hidden)]
+    pub fn submit_count_for_test(&self) -> u64 {
+        self.view_model.borrow().submit_count()
+    }
+
+    /// Return the last prompt submitted through the UI skeleton.
+    #[doc(hidden)]
+    pub fn last_submitted_prompt_for_test(&self) -> Option<String> {
+        self.view_model.borrow().last_submitted_prompt().map(str::to_owned)
+    }
+
+    #[doc(hidden)]
+    pub fn set_prompt_text_for_test(&self, prompt: &str) {
+        self.ui.set_prompt_text(prompt.into());
+    }
+
+    #[doc(hidden)]
+    pub fn prompt_text_for_test(&self) -> String {
+        self.ui.get_prompt_text().to_string()
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_agent_filter_changed_for_test(&self, filter: &str) {
+        self.ui.invoke_agent_filter_changed(filter.into());
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_agent_navigate_for_test(&self, delta: i32) {
+        self.ui.invoke_agent_navigate(delta);
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_agent_add_highlighted_for_test(&self) {
+        self.ui.invoke_agent_add_highlighted();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_agent_adjust_highlighted_count_for_test(&self, delta: i32) {
+        self.ui.invoke_agent_adjust_highlighted_count(delta);
+    }
+
+    #[doc(hidden)]
+    pub fn agent_row_ids_for_test(&self) -> Vec<String> {
+        collect_model(self.ui.get_agent_rows())
+            .into_iter()
+            .map(|agent| agent.id.to_string())
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn selected_agent_badges_for_test(&self) -> Vec<(String, i32)> {
+        collect_model(self.ui.get_selected_agent_badges())
+            .into_iter()
+            .map(|agent| (agent.id.to_string(), agent.count))
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_repo_selected_for_test(&self, repo_id: &str) {
+        self.ui.invoke_repo_selected(repo_id.into());
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_branch_selected_for_test(&self, branch_id: &str) {
+        self.ui.invoke_branch_selected(branch_id.into());
+    }
+
+    #[doc(hidden)]
+    pub fn selected_repo_for_test(&self) -> Option<String> {
+        collect_model(self.ui.get_repo_options())
+            .into_iter()
+            .find(|repo| repo.selected)
+            .map(|repo| repo.id.to_string())
+    }
+
+    #[doc(hidden)]
+    pub fn selected_branch_for_test(&self) -> Option<String> {
+        collect_model(self.ui.get_branch_options())
+            .into_iter()
+            .find(|branch| branch.selected)
+            .map(|branch| branch.id.to_string())
     }
 
     fn weak(&self) -> slint::Weak<LauncherWindow> {
@@ -395,6 +522,65 @@ impl LauncherController {
     fn visible_state(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.visible)
     }
+}
+
+fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
+    ui.set_agent_filter(view_model.agent_filter().into());
+    ui.set_agent_rows(to_model(
+        view_model.agent_options().into_iter().map(to_agent_row).collect(),
+    ));
+    ui.set_selected_agent_badges(to_model(
+        view_model
+            .selected_agent_badges()
+            .into_iter()
+            .map(to_selected_agent_badge)
+            .collect(),
+    ));
+    ui.set_repo_options(to_model(
+        view_model.repo_options().into_iter().map(to_selector_option).collect(),
+    ));
+    ui.set_branch_options(to_model(
+        view_model.branch_options().into_iter().map(to_selector_option).collect(),
+    ));
+}
+
+fn to_model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items))
+}
+
+fn collect_model<T: Clone + 'static>(model: ModelRc<T>) -> Vec<T> {
+    (0..model.row_count()).filter_map(|index| model.row_data(index)).collect()
+}
+
+fn to_agent_row(agent: AgentOptionView) -> AgentRow {
+    AgentRow {
+        id: shared(agent.id),
+        name: shared(agent.name),
+        detail: shared(agent.detail),
+        selected_count: agent.selected_count,
+        highlighted: agent.highlighted,
+    }
+}
+
+fn to_selected_agent_badge(agent: SelectedAgentView) -> SelectedAgentBadge {
+    SelectedAgentBadge {
+        id: shared(agent.id),
+        label: shared(agent.label),
+        count: agent.count,
+    }
+}
+
+fn to_selector_option(option: SelectorOptionView) -> SelectorOption {
+    SelectorOption {
+        id: shared(option.id),
+        label: shared(option.label),
+        detail: shared(option.detail),
+        selected: option.selected,
+    }
+}
+
+fn shared(value: String) -> SharedString {
+    value.into()
 }
 
 fn hide_launcher(ui: &LauncherWindow, visible: &AtomicBool) {

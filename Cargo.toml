@@ -414,6 +414,7 @@ serde_yaml = "0.9"
 serial_test = { version = "3.2", features = ["file_locks"] }
 sha2 = "0.10"
 slint = { version = "1.13.1", default-features = false }
+slint-build = "1.13.1"
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 tar = "0.4"
 tempfile = "3.0"

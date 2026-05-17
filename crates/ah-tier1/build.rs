@@ -3,6 +3,8 @@
 
 fn main() {
     emit_cargo_directive("cargo:rerun-if-changed=build.rs");
+    emit_cargo_directive("cargo:rerun-if-changed=ui/launcher.slint");
+    slint_build::compile("ui/launcher.slint").expect("failed to compile Tier-1 launcher UI");
 
     #[cfg(target_os = "linux")]
     {
