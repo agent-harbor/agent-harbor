@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ah_core::task_manager::{TaskLaunchParams, TaskManager};
+use ah_core::task_manager::{TaskLaunchParams, TaskLaunchResult, TaskManager};
 use anyhow::{Context, anyhow};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
@@ -194,10 +194,38 @@ pub enum Tier1Mode {
 }
 
 type LaunchFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+pub type SessionLaunchFuture<'a> = Pin<Box<dyn Future<Output = TaskLaunchResult> + Send + 'a>>;
 
 /// Injectable launch boundary used by Tier-1 UI tests and production RPC.
 pub trait Tier1LaunchClient: Send + Sync {
     fn launch_task(&self, params: TaskLaunchParams) -> LaunchFuture;
+}
+
+/// Injectable M13c session-launcher boundary used after Tier-1 has connected
+/// a task manager to the daemon.
+#[doc(hidden)]
+pub trait Tier1SessionLauncher: Send + Sync {
+    fn launch_via_task_manager<'a>(
+        &'a self,
+        task_manager: &'a dyn TaskManager,
+        params: TaskLaunchParams,
+    ) -> SessionLaunchFuture<'a>;
+}
+
+impl<M> Tier1SessionLauncher for ah_tui_multiplexer::SessionLauncher<M>
+where
+    M: ah_mux_core::Multiplexer + Send + Sync + 'static,
+{
+    fn launch_via_task_manager<'a>(
+        &'a self,
+        task_manager: &'a dyn TaskManager,
+        params: TaskLaunchParams,
+    ) -> SessionLaunchFuture<'a> {
+        Box::pin(async move {
+            ah_tui_multiplexer::SessionLauncher::launch_via_task_manager(self, task_manager, params)
+                .await
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1192,10 +1220,32 @@ fn block_on_launch(
     runtime.block_on(launch_client.launch_task(params))
 }
 
+#[doc(hidden)]
+pub async fn submit_task_via_session_launcher(
+    task_manager: &dyn TaskManager,
+    session_launcher: &dyn Tier1SessionLauncher,
+    params: TaskLaunchParams,
+) -> Result<(), String> {
+    let result = session_launcher.launch_via_task_manager(task_manager, params).await;
+    session_launch_result_to_submission_result(result)
+}
+
+fn session_launch_result_to_submission_result(result: TaskLaunchResult) -> Result<(), String> {
+    match result {
+        TaskLaunchResult::Success { session_ids, .. } if session_ids.is_empty() => {
+            Err("Tier-2 session launcher succeeded without reporting a session id".to_owned())
+        }
+        TaskLaunchResult::Success { .. } => Ok(()),
+        TaskLaunchResult::Failure { error } => {
+            Err(format!("Tier-2 session launch failed: {error}"))
+        }
+    }
+}
+
 #[cfg(unix)]
 async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
-    let pid_file_path = ah_daemon::paths::default_pid_file_path();
-    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+    let pid_file_path = tier1_daemon_pid_file_path();
+    let control_sock_path = tier1_daemon_control_socket_path();
     let ah_bin = env::var_os("AH_TIER1_AH_BIN").unwrap_or_else(|| OsString::from("ah"));
     let log_file = pid_file_path.with_extension("log");
     let mut spawn_env: Vec<(OsString, OsString)> = env::vars_os().collect();
@@ -1229,12 +1279,50 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
     let task_manager = ah_daemon::rpc::client::RpcTaskManager::connect(stream)
         .await
         .map_err(|err| format!("connecting RpcTaskManager to daemon control socket: {err}"))?;
-    let result = task_manager.launch_task(params).await;
-    if result.is_success() {
-        Ok(())
-    } else {
-        Err(result.error().unwrap_or("Tier-2 launch_task failed").to_owned())
+    let session_launcher = build_tier1_session_launcher()?;
+    submit_task_via_session_launcher(&*task_manager, session_launcher.as_ref(), params).await
+}
+
+#[cfg(unix)]
+fn build_tier1_session_launcher() -> Result<Box<dyn Tier1SessionLauncher>, String> {
+    let terminal_envs = ah_mux::detection::detect_terminal_environments();
+    let multiplexer_preference =
+        match ah_tui_multiplexer::determine_multiplexer_choice(&terminal_envs) {
+            ah_tui_multiplexer::MultiplexerChoice::InSupportedMultiplexer(mux) => mux,
+            ah_tui_multiplexer::MultiplexerChoice::InSupportedTerminal
+            | ah_tui_multiplexer::MultiplexerChoice::UnsupportedEnvironment => {
+                ah_domain_types::MultiplexerType::Tmux
+            }
+        };
+    let multiplexer_label = format!("{multiplexer_preference:?}");
+    let mux = ah_tui_multiplexer::build_multiplexer(multiplexer_preference).map_err(|err| {
+        format!("building Tier-1 session launcher multiplexer {multiplexer_label}: {err}")
+    })?;
+    if !mux.is_available() {
+        return Err(format!(
+            "Tier-1 session launcher multiplexer '{}' is not available",
+            mux.id()
+        ));
     }
+    Ok(Box::new(ah_tui_multiplexer::SessionLauncher::new(
+        mux, None,
+    )))
+}
+
+#[cfg(unix)]
+fn tier1_daemon_pid_file_path() -> PathBuf {
+    env::var_os("AH_DAEMON_PID_FILE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_daemon::paths::default_pid_file_path)
+}
+
+#[cfg(unix)]
+fn tier1_daemon_control_socket_path() -> PathBuf {
+    env::var_os("AH_DAEMON_CONTROL_SOCK")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_daemon::paths::default_control_socket_path)
 }
 
 #[cfg(not(unix))]

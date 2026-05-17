@@ -27,7 +27,10 @@ tray = ["dep:gtk", "dep:tray-icon", "tray-icon/gtk"]
 ah-core = { workspace = true }
 ah-daemon = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-mux = { workspace = true, features = ["tmux"] }
+ah-mux-core = { workspace = true }
 ah-repo = { workspace = true }
+ah-tui-multiplexer = { workspace = true, features = ["tmux"] }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }
 dirs = { workspace = true }
@@ -44,8 +47,16 @@ tokio = { workspace = true, features = ["rt"] }
 tray-icon = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 i-slint-backend-testing = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
 
 [build-dependencies]
 pkg-config = { workspace = true }

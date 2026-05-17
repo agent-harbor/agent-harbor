@@ -1063,27 +1063,36 @@ first-run Accessibility prompting, or Apple Silicon TTFP.
 - [x] L6a Advanced Options modal popup (execution strategy, max
       iterations, review mode, timeout, delivery, attachments) per
       WebUI-PRD.md §_Advanced Options Modal_.
-- [ ] L6b Submission: Tier-1 calls `ensure_daemon_running` (M3),
-      gets a control-socket stream, sends `LaunchTask` over the M4
-      RPC with the captured `TaskLaunchParams`, awaits success,
-      closes the window.
+- [x] L6b Submission: Tier-1 calls `ensure_daemon_running` (M3),
+      gets a control-socket stream, connects `RpcTaskManager` (M4),
+      and uses the M13c launcher path instead of the deprecated
+      `LaunchTask` RPC: `SessionLauncher::launch_via_task_manager`
+      drives `PrepareSession` + local multiplexer spawn +
+      `RegisterExternalSession` with the captured `TaskLaunchParams`,
+      awaits success, then follows the existing success path that closes
+      the window.
 - [x] L6c Failure path: if Tier-2 launch_task fails, show an error
       banner inside the InstructionsCard rather than dismissing.
-- [ ] L6d Integration test (using in-process Tier-2 daemon via
-      `AH_DAEMON_INPROC=1`) that drives a synthetic submit and
-      asserts the daemon received the corresponding RPC.
+- [x] L6d Integration test using an in-process daemon control-socket
+      harness drives a synthetic Tier-1 submit through `Tier1LaunchClient`
+      and asserts the daemon received `PrepareSession` and
+      `RegisterExternalSession`, with zero deprecated `LaunchTask` RPCs.
 
       M12f update: Tier-1 now has a real Advanced Options overlay,
       model-backed `TaskLaunchParams` construction/validation, an
       injectable launch client boundary, and production submission code
-      that calls `ensure_daemon_running`, connects `RpcTaskManager`, and
-      calls `TaskManager::launch_task`. Success and failure are covered
-      with injected-client tests, including an integration-style boundary
-      test that asserts the submitted `TaskLaunchParams`. L6b/L6d remain
-      unchecked because the daemon-side production `launch_task` path is
-      still expected to return the known
-      `launch_task moved to ah-tui-multiplexer's SessionLauncher`
-      failure, so end-to-end production acceptance has not been claimed.
+      that calls `ensure_daemon_running`, connects `RpcTaskManager`,
+      builds an `ah-tui-multiplexer` `SessionLauncher`, and calls
+      `submit_task_via_session_launcher` rather than
+      `TaskManager::launch_task`. Success and failure UI behavior remain
+      covered with injected-client tests. The L6d regression test is
+      `crates/ah-tier1/tests/m12f_submission_rpc.rs`; its
+      `tier1_submit_uses_prepare_and_register_rpc_not_launch_task` case
+      uses a mock multiplexer and in-process control-socket server to
+      verify the daemon-side RPCs are `PrepareSession` and
+      `RegisterExternalSession`, and that `LaunchTask` is not sent. This
+      is automated RPC/launcher-boundary coverage, not a claim of manual
+      GUI launch validation.
 
 ##### M12g — System tray presence + Tier-1 daemonization
 
