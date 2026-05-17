@@ -2246,9 +2246,20 @@ fn tool_result_ids_from_request(request: &serde_json::Value, path: &str) -> Vec<
         if let Some(input) = request.get("input").and_then(|input| input.as_array()) {
             for item in input {
                 let item_type = item.get("type").and_then(|value| value.as_str());
+                // `function_call_output` and `custom_tool_call_output` are the
+                // standard OpenAI Responses API output types. Codex 0.118+
+                // additionally uses `local_shell_call_output` for its
+                // built-in shell tool (exec_command) — without this branch
+                // the proxy would miss every shell tool boundary and AHR
+                // event fusion would emit fewer snapshots than the scenario
+                // expects.
                 if !matches!(
                     item_type,
-                    Some("function_call_output" | "custom_tool_call_output")
+                    Some(
+                        "function_call_output"
+                            | "custom_tool_call_output"
+                            | "local_shell_call_output"
+                    )
                 ) {
                     continue;
                 }

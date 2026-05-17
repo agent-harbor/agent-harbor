@@ -1693,10 +1693,12 @@ impl ScenarioSession {
                 .rev()
                 .find(|item| {
                     let t = item.get("type").and_then(|t| t.as_str());
-                    t == Some("function_call_output") || t == Some("custom_tool_call_output")
+                    t == Some("function_call_output")
+                        || t == Some("custom_tool_call_output")
+                        || t == Some("local_shell_call_output")
                 })
                 .ok_or_else(|| Error::Scenario {
-                    message: "No function_call_output/custom_tool_call_output found in input"
+                    message: "No function_call_output/custom_tool_call_output/local_shell_call_output found in input"
                         .to_string(),
                 })?;
 
@@ -1815,20 +1817,23 @@ impl ScenarioSession {
             message: "Empty messages array".to_string(),
         })?;
 
-        // Handle Responses API format where tool results come as "function_call_output"
-        // or "custom_tool_call_output" items (Codex uses custom_tool_call for freeform tools
-        // like apply_patch).
+        // Handle Responses API format where tool results come as
+        // "function_call_output", "custom_tool_call_output" (Codex's freeform
+        // tools like apply_patch), or "local_shell_call_output" (Codex's
+        // built-in exec_command shell tool).
         if request.client_format == crate::converters::ApiFormat::OpenAIResponses {
-            // For Responses API, find the last function_call_output or custom_tool_call_output
+            // For Responses API, find the last *_output item
             let tool_item = messages
                 .iter()
                 .rev()
                 .find(|item| {
                     let t = item.get("type").and_then(|t| t.as_str());
-                    t == Some("function_call_output") || t == Some("custom_tool_call_output")
+                    t == Some("function_call_output")
+                        || t == Some("custom_tool_call_output")
+                        || t == Some("local_shell_call_output")
                 })
                 .ok_or_else(|| Error::Scenario {
-                    message: "No function_call_output/custom_tool_call_output found in input"
+                    message: "No function_call_output/custom_tool_call_output/local_shell_call_output found in input"
                         .to_string(),
                 })?;
 
@@ -2192,11 +2197,13 @@ impl ScenarioSession {
             }
 
             match item_type {
-                Some("function_call_output") | Some("custom_tool_call_output") => {
+                Some("function_call_output")
+                | Some("custom_tool_call_output")
+                | Some("local_shell_call_output") => {
                     // Tool result - agent expects next response
                     Ok(AgentExpectation::NextResponse)
                 }
-                Some("function_call") | Some("custom_tool_call") => {
+                Some("function_call") | Some("custom_tool_call") | Some("local_shell_call") => {
                     // Function call item - agent expects tool results
                     Ok(AgentExpectation::ToolResults)
                 }
