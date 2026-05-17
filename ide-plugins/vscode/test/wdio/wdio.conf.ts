@@ -6,6 +6,7 @@
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fsSync, { type Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -14,10 +15,32 @@ import type { Options } from '@wdio/types';
 import { readWebuiPid, startRealDaemon, stopDaemonPid } from './helpers/daemon';
 
 const extensionRoot = path.resolve(__dirname, '..', '..');
-const tmpRoot = path.join(extensionRoot, '.tmp', 'wdio');
-const vscodeCachePath = path.join(tmpRoot, 'vscode-cache');
+const requireFromConfig = createRequire(__filename);
+const repoRoot = path.resolve(extensionRoot, '..', '..');
+const repoWdioRoot = path.join(repoRoot, '.tmp', 'wd');
+const defaultTmpRoot =
+  process.platform === 'win32'
+    ? path.join(os.tmpdir(), 'ah-wdio-vscode')
+    : isNixOS()
+      ? path.join(repoWdioRoot, 'r')
+      : '/tmp/ah-wdio-vscode';
+const tmpRoot = path.resolve(process.env['AH_VSCODE_E2E_TMPDIR'] ?? defaultTmpRoot);
+const vscodeCachePath = path.resolve(
+  process.env['AH_VSCODE_E2E_CACHE_DIR'] ??
+    (isNixOS() ? path.join(repoWdioRoot, 'c') : path.join(tmpRoot, 'vscode-cache')),
+);
+const steamRunWrapperRoot = isNixOS() ? path.join(repoWdioRoot, 'w') : tmpRoot;
+const vscodeStoragePath = path.join(
+  tmpRoot,
+  `storage-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
 fsSync.mkdirSync(tmpRoot, { recursive: true });
 fsSync.mkdirSync(vscodeCachePath, { recursive: true });
+fsSync.mkdirSync(steamRunWrapperRoot, { recursive: true });
+fsSync.mkdirSync(vscodeStoragePath, { recursive: true });
+process.env['TMPDIR'] = tmpRoot;
+process.env['TEMP'] = tmpRoot;
+process.env['TMP'] = tmpRoot;
 
 let harnessChild: ChildProcessWithoutNullStreams | undefined;
 let harnessRoot: string | undefined;
@@ -87,6 +110,69 @@ function compareVersionParts(
     }
   }
   return 0;
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function isNixOS(): boolean {
+  return process.platform === 'linux' && fsSync.existsSync('/etc/NIXOS');
+}
+
+function needsSteamRun(binary: string): boolean {
+  if (!isNixOS()) {
+    return false;
+  }
+
+  const resolved = (() => {
+    try {
+      return fsSync.realpathSync(binary);
+    } catch {
+      return binary;
+    }
+  })();
+  return !resolved.startsWith('/nix/store/');
+}
+
+function visibleInsideSteamRun(binary: string): boolean {
+  const resolved = (() => {
+    try {
+      return fsSync.realpathSync(binary);
+    } catch {
+      return binary;
+    }
+  })();
+  return resolved !== '/tmp' && !resolved.startsWith('/tmp/');
+}
+
+function steamRunWrapperFor(binary: string, label: string): string {
+  if (!needsSteamRun(binary)) {
+    return binary;
+  }
+
+  if (!visibleInsideSteamRun(binary)) {
+    throw new Error(
+      `Cannot run ${binary} through steam-run because steam-run replaces /tmp; set AH_VSCODE_E2E_CACHE_DIR to a non-/tmp path or use a Nix-provided VS Code binary.`,
+    );
+  }
+
+  const steamRun = executableOnPath('steam-run');
+  if (steamRun === undefined) {
+    return binary;
+  }
+
+  const safeLabel = label.replace(/[^A-Za-z0-9_.-]/g, '-');
+  const wrapperPath = path.join(steamRunWrapperRoot, `${safeLabel}-steam-run.sh`);
+  fsSync.writeFileSync(
+    wrapperPath,
+    `#!/usr/bin/env bash
+exec ${shellSingleQuote(steamRun)} ${shellSingleQuote(binary)} "$@"
+`,
+    { mode: 0o755 },
+  );
+  fsSync.chmodSync(wrapperPath, 0o755);
+  return wrapperPath;
 }
 
 function extensionMinimumVSCodeVersion(): [number, number, number] | undefined {
@@ -191,7 +277,7 @@ function cachedVSCodeRuntime(): VSCodeRuntime | undefined {
     }
 
     candidates.push({
-      binary,
+      binary: steamRunWrapperFor(binary, `cached-${entry.name}`),
       version: insiders ? 'insiders' : concreteVersion,
       sortVersion: parseVersionParts(concreteVersion) ?? [0, 0, 0],
     });
@@ -218,6 +304,49 @@ function executableOnPath(name: string): string | undefined {
   }
   return undefined;
 }
+
+function executableFile(candidate: string | undefined): string | undefined {
+  if (candidate === undefined || candidate.length === 0) {
+    return undefined;
+  }
+
+  try {
+    fsSync.accessSync(candidate, fsSync.constants.X_OK);
+    return candidate;
+  } catch {
+    return undefined;
+  }
+}
+
+function npmChromedriverBinary(): string | undefined {
+  try {
+    const chromedriver = requireFromConfig('chromedriver') as { path?: unknown };
+    return executableFile(typeof chromedriver.path === 'string' ? chromedriver.path : undefined);
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveChromedriverBinary(): string | undefined {
+  const envBinary =
+    executableFile(process.env['CHROMEDRIVER_PATH']) ??
+    executableFile(process.env['CHROMEDRIVER_FILEPATH']);
+  if (envBinary !== undefined) {
+    return envBinary;
+  }
+
+  const pathBinary = executableOnPath('chromedriver');
+  if (pathBinary !== undefined) {
+    return pathBinary;
+  }
+
+  const repoSteamRunWrapper = executableFile(
+    path.resolve(repoRoot, '.tmp', 't', 'chromedriver-142-steam-run.sh'),
+  );
+  return repoSteamRunWrapper ?? npmChromedriverBinary();
+}
+
+const chromedriverBinary = resolveChromedriverBinary();
 
 function inferBinaryVersion(binary: string): InferredBinaryVersion | undefined {
   const result = spawnSync(binary, ['--version'], {
@@ -265,7 +394,7 @@ function resolveVSCodeRuntime(): VSCodeRuntime {
   const requestedBinary = process.env['AH_VSCODE_E2E_BINARY'];
   if (requestedBinary) {
     return {
-      binary: requestedBinary,
+      binary: steamRunWrapperFor(requestedBinary, 'requested-vscode'),
       version:
         requestedVersion ?? inferBinaryVersion(requestedBinary)?.serviceVersion ?? 'insiders',
     };
@@ -289,10 +418,42 @@ function surfaceForSpecs(specs: string[]): 'webview' | 'both' {
   return specs.some(spec => spec.includes('chat-sessions.e2e.ts')) ? 'both' : 'webview';
 }
 
+function specPathIncludes(spec: string, suffix: string): boolean {
+  return spec.split(path.sep).join('/').includes(suffix);
+}
+
+function workspaceModeForSpecs(
+  specs: string[],
+): 'window-per-task' | 'multi-root-worktrees' | 'single-window-live-retarget' {
+  if (specs.some(spec => specPathIncludes(spec, 'workspace/window-per-task.e2e.ts'))) {
+    return 'window-per-task';
+  }
+  if (specs.some(spec => specPathIncludes(spec, 'workspace/live-retarget.e2e.ts'))) {
+    return 'single-window-live-retarget';
+  }
+  return 'multi-root-worktrees';
+}
+
 function proposedApiArgsForSpecs(specs: string[]): Record<string, string> | undefined {
   return specs.some(spec => spec.includes('chat-sessions.e2e.ts'))
     ? { 'enable-proposed-api': 'agent-harbor.agent-harbor-vscode-extension' }
     : undefined;
+}
+
+function verboseVSCodeLogging(): boolean {
+  return process.env['AH_VSCODE_E2E_VERBOSE_LOGGING'] === '1';
+}
+
+function vscodeArgsForSpecs(specs: string[]): Record<string, string | boolean> {
+  return {
+    'disable-telemetry': true,
+    'disable-extensions': false,
+    'no-zygote': true,
+    'disable-gpu': true,
+    'disable-gpu-compositing': true,
+    'disable-dev-shm-usage': true,
+    ...(proposedApiArgsForSpecs(specs) ?? {}),
+  };
 }
 
 function requestedSpecsFromArgv(argv: string[]): string[] {
@@ -377,7 +538,7 @@ function prepareHarnessPaths(mode: 'activation' | 'auto-start'): HarnessPaths {
     return existingPaths;
   }
 
-  const root = fsSync.mkdtempSync(path.join(os.tmpdir(), `ah-vscode-${mode}-`));
+  const root = fsSync.mkdtempSync(path.join(tmpRoot, `harness-${mode}-`));
   const artifactDir = path.join(extensionRoot, 'test-results', 'wdio', path.basename(root));
   const daemonPidFilePath = path.join(root, 'daemon.pid');
   const daemonControlSockPath = path.join(root, 'daemon.sock');
@@ -419,7 +580,8 @@ function prepareHarnessPaths(mode: 'activation' | 'auto-start'): HarnessPaths {
   };
 }
 
-const harnessPaths = prepareHarnessPaths(modeForSpecs(requestedSpecsFromArgv(process.argv)));
+const requestedSpecs = requestedSpecsFromArgv(process.argv);
+const harnessPaths = prepareHarnessPaths(modeForSpecs(requestedSpecs));
 harnessRoot = harnessPaths.root;
 const originalLoopDriverScript = process.env['AH_LOOP_DRIVER_SCRIPT'];
 
@@ -448,7 +610,9 @@ export const config: Options.Testrunner = {
   runner: 'local',
   specs: ['./specs/smoke/**/*.e2e.ts'],
   maxInstances: 1,
-  logLevel: 'info',
+  logLevel: (process.env['AH_VSCODE_E2E_WDIO_LOG_LEVEL'] ?? 'warn') as NonNullable<
+    Options.Testrunner['logLevel']
+  >,
   framework: 'mocha',
   reporters: ['spec'],
   mochaOpts: {
@@ -460,20 +624,26 @@ export const config: Options.Testrunner = {
       browserName: 'vscode',
       browserVersion: vscodeRuntime.version,
       'wdio:enforceWebDriverClassic': true,
+      ...(chromedriverBinary ? { 'wdio:chromedriverOptions': { binary: chromedriverBinary } } : {}),
       'wdio:vscodeOptions': {
         version: vscodeRuntime.version,
         extensionPath: extensionRoot,
-        storagePath: path.join(tmpRoot, 'storage'),
+        workspacePath: harnessPaths.root,
+        storagePath: vscodeStoragePath,
         ...(vscodeRuntime.binary ? { binary: vscodeRuntime.binary } : {}),
-        ...(proposedApiArgsForSpecs(requestedSpecsFromArgv(process.argv))
-          ? { vscodeArgs: proposedApiArgsForSpecs(requestedSpecsFromArgv(process.argv)) }
-          : {}),
+        vscodeProxyOptions: {
+          connectionTimeout: 60_000,
+          commandTimeout: 60_000,
+        },
+        verboseLogging: verboseVSCodeLogging(),
+        vscodeArgs: vscodeArgsForSpecs(requestedSpecs),
         userSettings: {
           'agentHarbor.autoStartDaemon': harnessPaths.mode === 'auto-start',
           'agentHarbor.ahPath': harnessPaths.wrapper ?? process.env['AH_VSCODE_E2E_AH_BIN'] ?? 'ah',
           'agentHarbor.pidFilePath': harnessPaths.webuiPidFilePath,
           'agentHarbor.probeIntervalMs': 250,
-          'agentHarbor.sidebar.surface': surfaceForSpecs(requestedSpecsFromArgv(process.argv)),
+          'agentHarbor.sidebar.surface': surfaceForSpecs(requestedSpecs),
+          'agentHarbor.workspaceMode': workspaceModeForSpecs(requestedSpecs),
         },
       },
     } as unknown as WebdriverIO.Capabilities,
@@ -490,7 +660,7 @@ export const config: Options.Testrunner = {
 
     const vscodeOptions = (capabilities as Record<string, unknown>)['wdio:vscodeOptions'] as {
       userSettings: Record<string, unknown>;
-      vscodeArgs?: Record<string, string>;
+      vscodeArgs?: Record<string, string | boolean>;
       binary?: string;
     };
 
@@ -498,12 +668,8 @@ export const config: Options.Testrunner = {
       vscodeOptions.binary = vscodeRuntime.binary;
     }
     vscodeOptions.userSettings['agentHarbor.sidebar.surface'] = surfaceForSpecs(specs);
-    const proposedApiArgs = proposedApiArgsForSpecs(specs);
-    if (proposedApiArgs === undefined) {
-      delete vscodeOptions.vscodeArgs;
-    } else {
-      vscodeOptions.vscodeArgs = proposedApiArgs;
-    }
+    vscodeOptions.userSettings['agentHarbor.workspaceMode'] = workspaceModeForSpecs(specs);
+    vscodeOptions.vscodeArgs = vscodeArgsForSpecs(specs);
 
     if (mode === 'activation') {
       resolveLoopDriverScript();

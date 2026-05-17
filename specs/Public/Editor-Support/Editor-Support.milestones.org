@@ -2173,6 +2173,9 @@
     Open VSX publisher account registration plus CI secret creation
     (=VSCE_PAT=, =OVSX_PAT=) are external account operations and were not
     verifiable from this workspace. No live marketplace publish was attempted.
+    The previous local VS Code WDIO launch blocker is resolved: the smoke suite
+    now runs real VS Code under Nix by keeping downloaded editor/runtime assets
+    outside =/tmp= and wrapping generic Linux binaries with =steam-run=.
 
 *** Changed files
 
@@ -2198,7 +2201,7 @@
       file: tests/ide-e2e/harness/tests/cli_install.rs
       description: ah editor install vscode downloads the published .vsix, installs it via code --install-extension, launches VS Code, discovers a real daemon, and passes the activation smoke scenario
       status: passed 2026-05-16 with hermetic marketplace/VS Code double
-      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ah_editor_install_vscode= passed after verifying =ah editor install vscode --vsix-url file://... --code-binary <fixture> --download-dir ... --extension-version 0.1.0 --force= copies the real packaged VSIX, verifies the downloaded artifact is a ZIP-format VSIX, invokes =code --install-extension <downloaded.vsix> --force=, and launches =code --reuse-window=. Real VS Code/daemon activation is covered by the WDIO smoke contract, which was not executable in this local Nix environment because the cached generic Chromedriver could not start.
+      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ah_editor_install_vscode= passed after verifying =ah editor install vscode --vsix-url file://... --code-binary <fixture> --download-dir ... --extension-version 0.1.0 --force= copies the real packaged VSIX, verifies the downloaded artifact is a ZIP-format VSIX, invokes =code --install-extension <downloaded.vsix> --force=, and launches =code --reuse-window=. Real VS Code/daemon activation is covered by the WDIO smoke contract, which now passes locally under Nix with the explicit Chromedriver and repo-local =steam-run= wrapper setup.
     - test_name: editor_install
       file: crates/ah-cli/tests/editor_install.rs
       description: CLI parser and install-plan unit coverage for fixture URLs and Open VSX URL construction
@@ -2212,8 +2215,8 @@
     - test_name: e2e_vscode_activation_smoke
       file: ide-plugins/vscode/test/wdio/specs/smoke/activation.e2e.ts
       description: Real VS Code activation smoke against a real Agent Harbor daemon
-      status: degraded-blocked 2026-05-16
-      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension run test:wdio:activation= failed before extension execution because the cached generic Chromedriver could not start under Nix (=ECONNREFUSED 127.0.0.1:<port>= after dynamic-linker warning). No extension assertion failed.
+      status: passed 2026-05-17
+      evidence: =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh yarn workspace agent-harbor-vscode-extension test:wdio:activation= passed against real VS Code after the WDIO config moved Nix runtime/cache/wrapper paths under =$PWD/.tmp/wd=, wrapped downloaded VS Code with =steam-run=, and selected an executable Chromedriver explicitly.
     - test_name: lint-rust
       file: Justfile
       description: Workspace Rust lint
@@ -2511,14 +2514,15 @@
       flow surfaced in the editor.
     - [X] Per-editor scenario tests covering all eight original + three new
       scenarios for real Emacs and real Neovim surfaces. VS Code has all-11
-      webview/state contract coverage and typecheck coverage, but remains
-      degraded for WDIO runtime saturation on this runner.
+      webview/state contract coverage, typecheck coverage, and a passing real
+      WDIO runtime proof for the canonical single-task scenario, but remains
+      degraded until an all-11 WDIO runtime adapter exists.
 
     Saturation scope is now explicit and auditable:
 
     | scenario                                  | lineage     | Emacs | Neovim | VS Code |
     |-------------------------------------------+-------------+-------+--------+---------|
-    | single-task-impl-then-review              | original M2 | real  | real   | contract |
+    | single-task-impl-then-review              | original M2 | real  | real   | real     |
     | feedback-request-immediate-response       | original M2 | real  | real   | contract |
     | feedback-request-delayed-response         | original M2 | real  | real   | contract |
     | presence-change-mid-task                  | original M2 | real  | real   | contract |
@@ -2537,7 +2541,11 @@
     and heartbeat rows now include selected-stream UI evidence matched to
     daemon session text; they are no longer YAML/schema-only for Emacs/Neovim.
     M46 remains =degraded= only because the VS Code all-11 runtime WDIO surface
-    is unavailable here.
+    is not implemented yet. The previous Nix runtime-launch blocker is fixed:
+    the WDIO harness now uses repo-local runtime/cache/wrapper directories
+    visible inside =steam-run=, an explicit Chromedriver binary, isolated VS
+    Code storage, and =multi-root-worktrees= for scenario specs so selecting a
+    task does not replace the WDIO-controlled window.
 
 *** Verification
     - test_name: scenario_all_editors_presence_change
@@ -2564,10 +2572,10 @@
       file: ide-plugins/vscode
       description: Typechecks VS Code extension and WDIO test project after the webview contract addition.
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension typecheck=.
-    - test_name: vscode_wdio_single_task_runtime_attempt
+    - test_name: vscode_wdio_single_task_runtime
       file: ide-plugins/vscode/test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts
-      description: Strongest available VS Code runtime attempt from existing package scripts; no all-11 WDIO saturation adapter exists in this repo patch.
-      status: blocked 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension test:wdio:single-task-impl-then-review=; Xvfb started, WDIO selected cached Chromedriver v142 from =$PWD/.tmp/t=, then printed =Could not start dynamically linked executable= with the NixOS generic-linux executable warning and failed session creation with =connect ECONNREFUSED 127.0.0.1:33981=. This is the remaining M46 degraded scope.
+      description: Strongest available VS Code runtime scenario from existing package scripts; no all-11 WDIO saturation adapter exists in this repo patch.
+      status: passed 2026-05-17 with =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh yarn workspace agent-harbor-vscode-extension test:wdio:single-task-impl-then-review=. The runtime proof drives real VS Code, a real daemon/scenario harness, SSE updates, sidebar webview DOM state, modified files, and the selected session history. The assertion now compares the sidebar's selected stream to =GET /api/v1/sessions/<selectedSessionId>/history= instead of over-counting sibling sub-agent histories.
     - test_name: test_scenario_yaml_lint_all
       file: tests/ide-e2e/harness/tests/m2_scenarios.rs
       description: Scenario YAML/schema lint for the full scenario library.

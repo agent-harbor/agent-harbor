@@ -16,6 +16,7 @@ import * as vscode from 'vscode';
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
 import type { AgentHarborExtensionDiagnostics, AgentHarborExtensionApi } from './extension.js';
 import type { GracefulRefreshVM } from './graceful-refresh.js';
+import { sidebarFocusCommandSequence } from './sidebar-focus.js';
 import type { EditorWindowBroker, FocusOrOpenTaskBranchRequest } from './window-broker.js';
 import type { WorkspaceFoldersVM } from './workspace-folders.js';
 
@@ -168,8 +169,9 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
   }
 
   async focusTask(taskId: string): Promise<void> {
-    await vscode.commands.executeCommand('workbench.view.extension.agentHarbor');
-    await vscode.commands.executeCommand(`${AgentHarborSidebarProvider.viewType}.focus`);
+    for (const command of sidebarFocusCommandSequence()) {
+      await vscode.commands.executeCommand(command);
+    }
     await this.post({ type: 'agentHarbor.selectTask', taskId });
   }
 

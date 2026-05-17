@@ -19,6 +19,10 @@ import {
 } from './chat-sessions.js';
 import { GracefulRefreshVM } from './graceful-refresh.js';
 import { AgentHarborScmController } from './scm.js';
+import {
+  AGENT_HARBOR_SIDEBAR_FOCUS_COMMAND,
+  sidebarFocusCommandSequence,
+} from './sidebar-focus.js';
 import { AgentHarborUriHandler } from './uri-handler.js';
 import { AgentHarborSidebarProvider } from './webview-host.js';
 import { EditorWindowBroker, type FocusOrOpenTaskBranchRequest } from './window-broker.js';
@@ -294,9 +298,11 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     vscode.commands.registerCommand('agentHarbor.openDocumentation', async () => {
       await vscode.env.openExternal(vscode.Uri.parse(documentationUrl()));
     }),
-    vscode.commands.registerCommand('agentHarbor.sidebar.focus', async () => {
+    vscode.commands.registerCommand(AGENT_HARBOR_SIDEBAR_FOCUS_COMMAND, async () => {
       try {
-        await vscode.commands.executeCommand(`${AgentHarborSidebarProvider.viewType}.focus`);
+        for (const command of sidebarFocusCommandSequence()) {
+          await vscode.commands.executeCommand(command);
+        }
       } catch (error) {
         output.appendLine(`Agent Harbor sidebar focus command was cancelled: ${String(error)}`);
       }

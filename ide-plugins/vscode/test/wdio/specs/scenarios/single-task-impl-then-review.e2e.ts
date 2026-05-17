@@ -8,6 +8,7 @@ import { expect } from '@wdio/globals';
 import { writeEvidence } from '../../helpers/artifacts';
 import {
   allSidebarTaskHistory,
+  getSessionHistory,
   postSingleTaskScenario,
   singleTaskScenario,
   waitFor,
@@ -42,37 +43,42 @@ describe('Agent Harbor sidebar single-task scenario', () => {
     const matched = await waitFor<{
       ui: SidebarSnapshot;
       daemon: Awaited<ReturnType<typeof allSidebarTaskHistory>>;
+      selectedHistory: Awaited<ReturnType<typeof getSessionHistory>>;
     }>(
       async () => {
         const state = await sidebar.state();
         const daemonState = await allSidebarTaskHistory(singleTaskScenario.taskAssertionId);
         const daemonSessionIds = new Set(daemonState.sessions.map(session => session.id));
-        const daemonHistoryJson = JSON.stringify(daemonState.histories);
+        if (!state.selectedSessionId || !daemonSessionIds.has(state.selectedSessionId)) {
+          return undefined;
+        }
+        const selectedHistory = await getSessionHistory(state.selectedSessionId);
+        const selectedHistoryJson = JSON.stringify(selectedHistory);
         const timelineText = state.timelineCards.map(card => card.text).join('\n');
         const hasExpectedFile = state.modifiedFiles.includes(singleTaskScenario.expectedFile);
-        const hasDaemonEvents = state.timelineEventCount === daemonState.totalEvents;
+        const hasDaemonEvents = state.timelineEventCount === selectedHistory.total_count;
         const hasTimelineCards = state.timelineCards.length > 0;
-        const cardsBelongToDaemonSessions = state.timelineCards.every(card =>
-          daemonSessionIds.has(card.sessionId),
+        const cardsBelongToSelectedSession = state.timelineCards.every(
+          card => card.sessionId === state.selectedSessionId,
         );
         const snippetsAgree = singleTaskScenario.expectedSnippets.every(
-          snippet => timelineText.includes(snippet) && daemonHistoryJson.includes(snippet),
+          snippet => timelineText.includes(snippet) && selectedHistoryJson.includes(snippet),
         );
         return hasExpectedFile &&
           hasDaemonEvents &&
           hasTimelineCards &&
-          cardsBelongToDaemonSessions &&
+          cardsBelongToSelectedSession &&
           snippetsAgree
-          ? { ui: state, daemon: daemonState }
+          ? { ui: state, daemon: daemonState, selectedHistory }
           : undefined;
       },
       15_000,
-      'sidebar state to exactly match daemon REST/SSE/history',
+      'sidebar state to exactly match selected daemon REST/SSE/history',
     );
 
-    const { ui, daemon: latestDaemonState } = matched;
+    const { ui, daemon: latestDaemonState, selectedHistory } = matched;
     const daemonSessionIds = new Set(latestDaemonState.sessions.map(session => session.id));
-    const daemonHistoryJson = JSON.stringify(latestDaemonState.histories);
+    const selectedHistoryJson = JSON.stringify(selectedHistory);
     const timelineText = ui.timelineCards.map(card => card.text).join('\n');
     const timelineIds = ui.timelineCards.map(card => card.id);
 
@@ -83,17 +89,17 @@ describe('Agent Harbor sidebar single-task scenario', () => {
     expect(ui.focusedTitle).toContain(singleTaskScenario.title);
     expect(ui.focusedStatus).toBe('completed');
     expect(ui.modifiedFiles).toContain(singleTaskScenario.expectedFile);
-    expect(ui.timelineEventCount).toBe(latestDaemonState.totalEvents);
+    expect(ui.timelineEventCount).toBe(selectedHistory.total_count);
     expect(ui.sseEventCount).toBeGreaterThan(0);
-    expect(ui.timelineCards.every(card => daemonSessionIds.has(card.sessionId))).toBe(true);
+    expect(ui.timelineCards.every(card => card.sessionId === ui.selectedSessionId)).toBe(true);
     expect(ui.timelineCards.map(card => card.type)).toEqual(
       expect.arrayContaining(['edited', 'thought', 'tool_use', 'tool_result']),
     );
     expect(timelineText).toContain(singleTaskScenario.expectedFile);
-    expect(daemonHistoryJson).toContain(singleTaskScenario.expectedFile);
+    expect(selectedHistoryJson).toContain(singleTaskScenario.expectedFile);
     for (const snippet of singleTaskScenario.expectedSnippets) {
       expect(timelineText).toContain(snippet);
-      expect(daemonHistoryJson).toContain(snippet);
+      expect(selectedHistoryJson).toContain(snippet);
     }
     expect(new Set(timelineIds).size).toBe(timelineIds.length);
 
@@ -103,6 +109,7 @@ describe('Agent Harbor sidebar single-task scenario', () => {
       workspacePath: task.workspacePath,
       llmMockRequestLogPath: task.llmMock.requestLogPath,
       daemon: latestDaemonState,
+      selectedHistory,
       sidebar: ui,
     });
   });
