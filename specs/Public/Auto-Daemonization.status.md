@@ -1127,15 +1127,64 @@ first-run Accessibility prompting, or Apple Silicon TTFP.
 
 ##### M12h — Idle hide/show animation + visual polish
 
-- [ ] L8a Show animation: instant for first paint (no fade-in
+<!-- cspell:words Segoe Noto -->
+
+- [x] L8a Show animation: instant for first paint (no fade-in
       that delays interactivity); subtle scale/opacity for visual
       polish ≤ 80 ms total. Animation NEVER blocks input.
-- [ ] L8b Hide animation: 80–120 ms fade-out; can be skipped by
+      `crates/ah-tier1/src/animation.rs` adds a testable
+      `LauncherAnimationController` with an 80 ms show deadline,
+      immediate `window_visible=true` / `input_accepts_events=true`
+      show effects. The Slint launcher applies the show effect by
+      showing/configuring the window first,
+      then animating content opacity/scale targets. Regression coverage:
+      reducer tests for nonblocking show and stale timers plus
+      `show_animation_is_nonblocking_and_uses_short_polish_targets`,
+      which submits input immediately while the phase is `Showing`.
+- [x] L8b Hide animation: 80–120 ms fade-out; can be skipped by
       pressing the hotkey again or Esc-while-hiding.
+      Implemented: the same reducer models a 100 ms hide fade, marks
+      hiding windows logically hidden so the next hotkey re-shows
+      immediately, and treats a repeated hide/Esc while already hiding as
+      an immediate complete-hide skip. The Slint bridge now applies the
+      final shown opacity/scale/duration reset only for an explicit
+      completed-show effect; stale show timers return no-op effects and
+      leave an active hide fade untouched. Regression coverage:
+      `hide_fade_uses_m12h_duration_band_and_keeps_escape_available`,
+      `matching_show_timer_finishes_show_without_hiding_window`,
+      `hotkey_toggle_while_hiding_cancels_hide_and_re_shows`,
+      `escape_while_hiding_skips_fade_immediately`,
+      `hiding_hotkey_cancels_fade_and_re_shows_window`,
+      `stale_show_timer_does_not_reset_active_hide_fade`, and the updated
+      synthetic hotkey/Esc/focus-loss smoke path.
 - [ ] L8c High-DPI rendering on each platform; native-feeling
-      typography (system font fallback).
+      typography (system font fallback). Partially implemented: the
+      launcher now applies an explicit logical 800×600 Slint size instead
+      of forcing physical pixels, so platform scale factors choose the
+      physical backing size, and sets a platform font family
+      (`SF Pro Text` on macOS, `Segoe UI` on Windows, `Noto Sans`
+      elsewhere) while retaining Slint/fontconfig fallback behavior.
+      Regression coverage:
+      `visual_config_uses_logical_size_and_system_font_family` asserts
+      logical sizing, 2× physical projection, invalid-scale fallback,
+      and the Slint property wired into the launcher. Cross-platform
+      runtime validation on macOS, Windows, and Linux desktops was not
+      performed in this pass, so the platform rendering checklist item
+      remains open.
 - [ ] L8d Final TTFP regression check at the end of M12: the
       animation work in M12h must not have regressed L2b/L2c/L3c.
+      Not completed in this M12h pass: this workspace currently has no
+      live compositor/display (`DISPLAY` and `WAYLAND_DISPLAY` empty,
+      `XDG_SESSION_TYPE=tty`), L2c remains blocked on a verified KWin
+      input-event path, and L3c requires macOS Apple Silicon. No final
+      runtime TTFP claim is made here. Final reviewer verification for
+      this change: `just test-rust-package ah-tier1` passed, with
+      `just test-results` reporting 43 total, 43 passed, 0 failed,
+      `./scripts/nix-env.sh -c 'cargo clippy -p ah-tier1 --all-targets -- -D warnings'`
+      (passed),
+      `./scripts/nix-env.sh -c 'cargo check -p ah-tier1 --all-targets'`
+      (passed), and staged `./scripts/nix-env.sh -c 'prek run'`
+      (passed).
 
 #### M13 — Migrate consumers to the daemon-mediated flow
 

@@ -1,12 +1,17 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use ah_core::task_manager::TaskLaunchParams;
 use ah_domain_types::AgentSoftware;
 use ah_tier1::{
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, LauncherController, Tier1LaunchClient,
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, HIDE_ANIMATION_DURATION, LauncherAnimationPhase,
+    LauncherController, SHOW_ANIMATION_DURATION, Tier1LaunchClient, default_launcher_font_family,
+    launcher_visual_config,
 };
 use slint::platform::{Key, WindowEvent};
 
@@ -64,10 +69,23 @@ fn synthetic_hotkey_shows_window_and_dismisses_it() {
 
     controller
         .handle_hotkey_activated()
-        .expect("second synthetic hotkey hides window");
+        .expect("second synthetic hotkey starts hiding window");
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Hiding
+    );
+    assert!(controller.is_visible());
+    controller.complete_hide_animation_for_test();
     assert!(!controller.is_visible());
 
     controller.show().expect("show before Esc dismissal");
+    controller.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Hiding
+    );
     controller.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Escape.into(),
     });
@@ -75,7 +93,106 @@ fn synthetic_hotkey_shows_window_and_dismisses_it() {
 
     controller.show().expect("show before focus-loss dismissal");
     controller.drive_focus_loss_for_test();
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Hiding
+    );
+    controller.complete_hide_animation_for_test();
     assert!(!controller.is_visible());
+}
+
+#[test]
+fn show_animation_is_nonblocking_and_uses_short_polish_targets() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    controller.show().expect("show launcher");
+
+    assert!(controller.is_visible());
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Showing
+    );
+    let (opacity, scale, duration_ms) = controller.animation_values_for_test();
+    assert_eq!(duration_ms, SHOW_ANIMATION_DURATION.as_millis() as i64);
+    assert_eq!(opacity, 1.0);
+    assert_eq!(scale, 1.0);
+
+    controller.set_prompt_text_for_test("input stays live during show");
+    controller.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    assert_eq!(controller.submit_count_for_test(), 1);
+}
+
+#[test]
+fn hiding_hotkey_cancels_fade_and_re_shows_window() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    controller.show().expect("show launcher");
+    controller.hide().expect("start hide animation");
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Hiding
+    );
+    assert!(controller.is_visible());
+
+    controller.handle_hotkey_activated().expect("hotkey re-shows while hiding");
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Showing
+    );
+    assert!(controller.is_visible());
+
+    i_slint_backend_testing::mock_elapsed_time(HIDE_ANIMATION_DURATION + Duration::from_millis(1));
+    assert!(controller.is_visible());
+}
+
+#[test]
+fn stale_show_timer_does_not_reset_active_hide_fade() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    controller.show().expect("show launcher");
+    controller.hide().expect("start hide animation");
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Hiding
+    );
+
+    let hide_values = controller.animation_values_for_test();
+    assert_eq!(hide_values.2, HIDE_ANIMATION_DURATION.as_millis() as i64);
+    assert_eq!(hide_values.0, 0.0);
+    assert!(hide_values.1 < 1.0);
+
+    i_slint_backend_testing::mock_elapsed_time(SHOW_ANIMATION_DURATION + Duration::from_millis(1));
+
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Hiding
+    );
+    assert_eq!(controller.animation_values_for_test(), hide_values);
+    assert!(controller.is_visible());
+}
+
+#[test]
+fn visual_config_uses_logical_size_and_system_font_family() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let visual = launcher_visual_config();
+    assert_eq!(visual.logical_width, DEFAULT_WINDOW_WIDTH);
+    assert_eq!(visual.logical_height, DEFAULT_WINDOW_HEIGHT);
+    assert_eq!(visual.physical_size_for_scale_factor(1.0), (800, 600));
+    assert_eq!(visual.physical_size_for_scale_factor(2.0), (1600, 1200));
+    assert_eq!(visual.physical_size_for_scale_factor(0.0), (800, 600));
+    assert_eq!(visual.font_family, default_launcher_font_family());
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    assert_eq!(
+        controller.launcher_font_family_for_test(),
+        default_launcher_font_family()
+    );
 }
 
 #[test]
@@ -267,6 +384,11 @@ fn submit_success_hides_launcher_and_sends_expected_params() {
 
     controller.invoke_request_submit_for_test("wire the launcher submit path");
 
+    assert_eq!(
+        controller.animation_phase_for_test(),
+        LauncherAnimationPhase::Hiding
+    );
+    controller.complete_hide_animation_for_test();
     assert!(!controller.is_visible());
     assert_eq!(controller.submission_error_for_test(), "");
     assert_eq!(controller.submit_count_for_test(), 1);

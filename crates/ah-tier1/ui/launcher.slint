@@ -99,7 +99,6 @@ component SelectorRow inherits Rectangle {
         }
     }
 }
-
 component OptionButton inherits Rectangle {
     in property <string> label;
     in property <string> value;
@@ -244,65 +243,92 @@ export component LauncherWindow inherits Window {
     in property <bool> advanced-allow-containers;
     in property <string> submission-error;
     in property <bool> submitting;
+    in property <string> launcher-font-family;
+    in property <float> animation-opacity: 1.0;
+    in property <float> animation-scale: 1.0;
+    in property <duration> animation-duration: 0ms;
 
     title: "Agent Harbor";
     width: 800px;
     height: 600px;
-    background: #101218;
+    background: #00000000;
+    default-font-family: root.launcher-font-family;
     always-on-top: true;
     forward-focus: prompt;
 
-    shell-focus := FocusScope {
-        width: parent.width;
-        height: parent.height;
-        forward-focus: prompt;
+    drive-focus-loss-for-test => {
+        focus-loss-driver.focus();
+        focus-loss-driver.clear-focus();
+    }
 
-        key-pressed(event) => {
-            if (event.text == Key.Escape) {
-                root.request-hide();
-                accept
-            } else {
-                reject
+    content-shell := Rectangle {
+        opacity: root.animation-opacity;
+        x: root.width * (1.0 - root.animation-scale) / 2;
+        y: root.height * (1.0 - root.animation-scale) / 2;
+        width: root.width * root.animation-scale;
+        height: root.height * root.animation-scale;
+        animate opacity, x, y, width, height {
+            duration: root.animation-duration;
+            easing: ease-out;
+        }
+
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: #101218;
+        }
+
+        shell-focus := FocusScope {
+            width: parent.width;
+            height: parent.height;
+            forward-focus: prompt;
+
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.request-hide();
+                    accept
+                } else {
+                    reject
+                }
             }
-        }
 
-        focus-lost(reason) => {
-            root.request-hide();
-        }
+            focus-lost(reason) => {
+                root.request-hide();
+            }
 
-        VerticalLayout {
-            padding: 24px;
-            spacing: 14px;
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
 
-            HorizontalLayout {
-                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
 
-                Text {
-                    text: "Coding task";
-                    color: #f4fbff;
-                    font-size: 18px;
-                    font-weight: 800;
-                    vertical-alignment: center;
-                }
+                    Text {
+                        text: "Coding task";
+                        color: #f4fbff;
+                        font-size: 18px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                    }
 
-                Text {
-                    text: "Web chat controls land in a later milestone";
-                    color: #8c98a8;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    overflow: elide;
-                }
+                    Text {
+                        text: "Web chat controls land in a later milestone";
+                        color: #8c98a8;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
 
-                OptionButton {
-                    width: 118px;
-                    label: "";
-                    value: "Advanced";
-                    clicked => {
-                        root.advanced-open();
+                    OptionButton {
+                        width: 118px;
+                        label: "";
+                        value: "Advanced";
+                        clicked => {
+                            root.advanced-open();
+                        }
                     }
                 }
-            }
 
             Rectangle {
                 visible: root.submission-error != "";
@@ -619,8 +645,6 @@ export component LauncherWindow inherits Window {
                 horizontal-alignment: right;
             }
         }
-    }
-
     focus-loss-driver := FocusScope {
         width: 0px;
         height: 0px;
@@ -628,11 +652,6 @@ export component LauncherWindow inherits Window {
         focus-lost(reason) => {
             root.request-hide();
         }
-    }
-
-    drive-focus-loss-for-test => {
-        focus-loss-driver.focus();
-        focus-loss-driver.clear-focus();
     }
 
     Rectangle {
@@ -792,4 +811,6 @@ export component LauncherWindow inherits Window {
             }
         }
     }
+}
+}
 }

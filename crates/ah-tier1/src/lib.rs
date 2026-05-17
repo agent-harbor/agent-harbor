@@ -31,10 +31,16 @@ use global_hotkey::{
 };
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+mod animation;
 pub mod autostart;
 pub mod tray;
 mod view_model;
 
+pub use animation::{
+    HIDE_ANIMATION_DURATION, LauncherAnimationController, LauncherAnimationEffect,
+    LauncherAnimationEffectKind, LauncherAnimationPhase, MAX_HIDE_ANIMATION_DURATION,
+    MIN_HIDE_ANIMATION_DURATION, SHOW_ANIMATION_DURATION,
+};
 pub use autostart::{
     AutostartAction, AutostartPaths, AutostartPlatform, AutostartReport, AutostartSpec,
     AutostartTarget, CommandRunner, CommandSpec, SystemCommandRunner, install_for_current_platform,
@@ -63,6 +69,63 @@ pub const DEFAULT_WINDOW_WIDTH: u32 = 800;
 
 /// Default window height required by M12a.
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 600;
+
+/// Visual configuration applied to the Slint launcher window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherVisualConfig {
+    /// Width in logical screen pixels; the backend maps this through the
+    /// platform scale factor for high-DPI displays.
+    pub logical_width: u32,
+    /// Height in logical screen pixels; the backend maps this through the
+    /// platform scale factor for high-DPI displays.
+    pub logical_height: u32,
+    /// Platform-native font family preferred by the launcher. Slint and the
+    /// renderer retain their normal fallback chain when the family is absent.
+    pub font_family: &'static str,
+}
+
+impl LauncherVisualConfig {
+    /// Expected physical backing size for a scale factor. This mirrors Slint's
+    /// logical-to-physical sizing contract and is kept as testable policy.
+    pub fn physical_size_for_scale_factor(&self, scale_factor: f32) -> (u32, u32) {
+        let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        (
+            (self.logical_width as f32 * scale_factor).round().max(1.0) as u32,
+            (self.logical_height as f32 * scale_factor).round().max(1.0) as u32,
+        )
+    }
+}
+
+/// Default visual configuration for the launcher window.
+pub fn launcher_visual_config() -> LauncherVisualConfig {
+    LauncherVisualConfig {
+        logical_width: DEFAULT_WINDOW_WIDTH,
+        logical_height: DEFAULT_WINDOW_HEIGHT,
+        font_family: default_launcher_font_family(),
+    }
+}
+
+/// Platform-native font family used by the Slint launcher.
+pub fn default_launcher_font_family() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "SF Pro Text"
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        "Segoe UI"
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        "Noto Sans"
+    }
+}
 
 /// Environment variable used to configure the launcher global hotkey.
 pub const HOTKEY_ENV_VAR: &str = "AH_TIER1_HOTKEY";
@@ -335,6 +398,7 @@ impl Tier1Config {
 pub struct LauncherController {
     ui: LauncherWindow,
     view_model: Arc<Mutex<LauncherViewModel>>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
     visible: Arc<AtomicBool>,
 }
 
@@ -371,28 +435,28 @@ impl LauncherController {
     ) -> anyhow::Result<Self> {
         let ui = LauncherWindow::new().context("failed to create Slint launcher window")?;
         let view_model = Arc::new(Mutex::new(view_model));
+        configure_launcher_visuals(&ui);
         sync_view_model_to_ui(&ui, &lock_view_model(&view_model));
 
         let visible = Arc::new(AtomicBool::new(false));
+        let animation = Arc::new(Mutex::new(LauncherAnimationController::new()));
         let window = ui.window();
-        window.set_size(slint::PhysicalSize::new(
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
-        ));
 
         let weak_for_hide = ui.as_weak();
         let visible_for_hide = Arc::clone(&visible);
+        let animation_for_hide = Arc::clone(&animation);
         ui.on_request_hide(move || {
             if let Some(ui) = weak_for_hide.upgrade() {
-                hide_launcher(&ui, &visible_for_hide);
+                hide_launcher(&ui, &visible_for_hide, &animation_for_hide);
             }
         });
 
         let weak_for_close = ui.as_weak();
         let visible_for_close = Arc::clone(&visible);
+        let animation_for_close = Arc::clone(&animation);
         window.on_close_requested(move || {
             if let Some(ui) = weak_for_close.upgrade() {
-                hide_launcher(&ui, &visible_for_close);
+                hide_launcher(&ui, &visible_for_close, &animation_for_close);
             }
             CloseRequestResponse::KeepWindowShown
         });
@@ -401,6 +465,7 @@ impl LauncherController {
         let view_model_for_submit = Arc::clone(&view_model);
         let launch_client_for_submit = Arc::clone(&launch_client);
         let visible_for_submit = Arc::clone(&visible);
+        let animation_for_submit = Arc::clone(&animation);
         ui.on_request_submit(move |prompt| {
             let params = {
                 let mut view_model = lock_view_model(&view_model_for_submit);
@@ -426,6 +491,7 @@ impl LauncherController {
                         Arc::clone(&view_model_for_submit),
                         weak_for_submit.clone(),
                         Arc::clone(&visible_for_submit),
+                        Arc::clone(&animation_for_submit),
                     );
                 } else {
                     spawn_submission(
@@ -434,6 +500,7 @@ impl LauncherController {
                         Arc::clone(&view_model_for_submit),
                         weak_for_submit.clone(),
                         Arc::clone(&visible_for_submit),
+                        Arc::clone(&animation_for_submit),
                     );
                 }
             }
@@ -708,6 +775,7 @@ impl LauncherController {
         Ok(Self {
             ui,
             view_model,
+            animation,
             visible,
         })
     }
@@ -725,29 +793,49 @@ impl LauncherController {
 
     /// Show the launcher window.
     pub fn show(&self) -> anyhow::Result<()> {
-        show_launcher(&self.ui, &self.visible)
+        show_launcher(&self.ui, &self.visible, &self.animation)
     }
 
     /// Hide the launcher window.
     pub fn hide(&self) -> anyhow::Result<()> {
-        self.visible.store(false, Ordering::SeqCst);
-        self.ui.hide().context("failed to hide launcher window")?;
+        hide_launcher(&self.ui, &self.visible, &self.animation);
         Ok(())
+    }
+
+    /// Finish any in-progress hide animation immediately.
+    #[doc(hidden)]
+    pub fn complete_hide_animation_for_test(&self) {
+        hide_launcher_immediately(&self.ui, &self.visible, &self.animation);
     }
 
     /// Toggle visibility. This is the action bound to the global hotkey.
     pub fn toggle(&self) -> anyhow::Result<()> {
-        if self.is_visible() {
-            self.hide()
-        } else {
-            self.show()
-        }
+        toggle_launcher(&self.ui, &self.visible, &self.animation)
     }
 
     /// Synthetic hotkey entry point used by tests and by the global hotkey
     /// event bridge.
     pub fn handle_hotkey_activated(&self) -> anyhow::Result<()> {
         self.toggle()
+    }
+
+    #[doc(hidden)]
+    pub fn animation_phase_for_test(&self) -> LauncherAnimationPhase {
+        self.animation.lock().expect("launcher animation mutex poisoned").phase()
+    }
+
+    #[doc(hidden)]
+    pub fn animation_values_for_test(&self) -> (f32, f32, i64) {
+        (
+            self.ui.get_animation_opacity(),
+            self.ui.get_animation_scale(),
+            self.ui.get_animation_duration(),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn launcher_font_family_for_test(&self) -> String {
+        self.ui.get_launcher_font_family().to_string()
     }
 
     /// Exercise a Slint `FocusScope.focus-lost` path under the testing backend,
@@ -993,6 +1081,19 @@ impl LauncherController {
     fn visible_state(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.visible)
     }
+
+    fn animation_state(&self) -> Arc<Mutex<LauncherAnimationController>> {
+        Arc::clone(&self.animation)
+    }
+}
+
+fn configure_launcher_visuals(ui: &LauncherWindow) {
+    let visual_config = launcher_visual_config();
+    ui.set_launcher_font_family(visual_config.font_family.into());
+    ui.window().set_size(slint::LogicalSize::new(
+        visual_config.logical_width as f32,
+        visual_config.logical_height as f32,
+    ));
 }
 
 fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
@@ -1048,11 +1149,12 @@ fn spawn_submission(
     view_model: Arc<Mutex<LauncherViewModel>>,
     weak: slint::Weak<LauncherWindow>,
     visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
 ) {
     std::thread::spawn(move || {
         let result = block_on_launch(launch_client, params);
         let _ = slint::invoke_from_event_loop(move || {
-            complete_submission(result, view_model, weak, visible);
+            complete_submission(result, view_model, weak, visible, animation);
         });
     });
 }
@@ -1062,6 +1164,7 @@ fn complete_submission(
     view_model: Arc<Mutex<LauncherViewModel>>,
     weak: slint::Weak<LauncherWindow>,
     visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
 ) {
     if let Some(ui) = weak.upgrade() {
         {
@@ -1073,7 +1176,7 @@ fn complete_submission(
             sync_view_model_to_ui(&ui, &view_model);
         }
         if result.is_ok() {
-            hide_launcher(&ui, &visible);
+            hide_launcher(&ui, &visible, &animation);
         }
     }
 }
@@ -1189,23 +1292,169 @@ fn shared(value: String) -> SharedString {
     value.into()
 }
 
-fn hide_launcher(ui: &LauncherWindow, visible: &AtomicBool) {
-    hide_launcher_without_quit(ui, visible);
-}
-
-fn hide_launcher_without_quit(ui: &LauncherWindow, visible: &AtomicBool) {
-    visible.store(false, Ordering::SeqCst);
-    let _ = ui.hide();
-}
-
-fn show_launcher(ui: &LauncherWindow, visible: &AtomicBool) -> anyhow::Result<()> {
-    ui.show().context("failed to show launcher window")?;
-    if let Err(err) = native_window::configure_launcher_window(ui.window()) {
-        let _ = ui.hide();
-        return Err(err);
+fn hide_launcher(
+    ui: &LauncherWindow,
+    visible: &AtomicBool,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
+) {
+    let effect = animation.lock().expect("launcher animation mutex poisoned").hide();
+    if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, effect) {
+        write_diagnostic(format_args!(
+            "ah-tier1 failed to hide launcher window: {err:#}"
+        ));
     }
-    visible.store(true, Ordering::SeqCst);
+}
+
+fn hide_launcher_immediately(
+    ui: &LauncherWindow,
+    visible: &AtomicBool,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
+) {
+    let effect = animation.lock().expect("launcher animation mutex poisoned").complete_hide_now();
+    if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, effect) {
+        write_diagnostic(format_args!(
+            "ah-tier1 failed to hide launcher window: {err:#}"
+        ));
+    }
+}
+
+fn toggle_launcher(
+    ui: &LauncherWindow,
+    visible: &AtomicBool,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
+) -> anyhow::Result<()> {
+    let effect = animation.lock().expect("launcher animation mutex poisoned").toggle();
+    apply_launcher_animation_effect(ui, visible, animation, effect)
+}
+
+fn show_launcher(
+    ui: &LauncherWindow,
+    visible: &AtomicBool,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
+) -> anyhow::Result<()> {
+    let effect = animation.lock().expect("launcher animation mutex poisoned").show();
+    apply_launcher_animation_effect(ui, visible, animation, effect)
+}
+
+fn apply_launcher_animation_effect(
+    ui: &LauncherWindow,
+    visible: &AtomicBool,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
+    effect: LauncherAnimationEffect,
+) -> anyhow::Result<()> {
+    visible.store(effect.logical_visible, Ordering::SeqCst);
+    match effect.kind {
+        LauncherAnimationEffectKind::None => {}
+        LauncherAnimationEffectKind::CompleteShow => {}
+        LauncherAnimationEffectKind::ShowWindow => {
+            ui.set_animation_duration(0);
+            ui.set_animation_opacity(effect.start_opacity);
+            ui.set_animation_scale(effect.start_scale);
+            if let Err(err) = ui.show() {
+                recover_hidden_after_animation_error(ui, visible, animation);
+                return Err(err).context("failed to show launcher window");
+            }
+            configure_launcher_visuals(ui);
+            if let Err(err) = native_window::configure_launcher_window(ui.window()) {
+                recover_hidden_after_animation_error(ui, visible, animation);
+                return Err(err);
+            }
+            ui.window().request_redraw();
+            ui.set_animation_duration(duration_to_slint_ms(effect.duration));
+            ui.set_animation_opacity(effect.target_opacity);
+            ui.set_animation_scale(effect.target_scale);
+            if let Some(deadline) = effect.deadline_after {
+                schedule_show_animation_completion(
+                    ui.as_weak(),
+                    Arc::clone(animation),
+                    deadline,
+                    effect.transition_id,
+                );
+            }
+        }
+        LauncherAnimationEffectKind::StartHide => {
+            ui.set_animation_duration(duration_to_slint_ms(effect.duration));
+            ui.set_animation_opacity(effect.target_opacity);
+            ui.set_animation_scale(effect.target_scale);
+            if let Some(deadline) = effect.deadline_after {
+                schedule_hide_animation_completion(
+                    ui.as_weak(),
+                    Arc::clone(animation),
+                    deadline,
+                    effect.transition_id,
+                );
+            }
+        }
+        LauncherAnimationEffectKind::CompleteHide => {
+            ui.set_animation_duration(0);
+            ui.set_animation_opacity(effect.target_opacity);
+            ui.set_animation_scale(effect.target_scale);
+            ui.hide().context("failed to hide launcher window")?;
+        }
+    }
     Ok(())
+}
+
+fn recover_hidden_after_animation_error(
+    ui: &LauncherWindow,
+    visible: &AtomicBool,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
+) {
+    let recovery = animation.lock().expect("launcher animation mutex poisoned").complete_hide_now();
+    if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, recovery) {
+        write_diagnostic(format_args!(
+            "ah-tier1 failed to recover hidden launcher state: {err:#}"
+        ));
+    }
+}
+
+fn duration_to_slint_ms(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn schedule_show_animation_completion(
+    ui: slint::Weak<LauncherWindow>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
+    deadline: Duration,
+    transition_id: u64,
+) {
+    slint::Timer::single_shot(deadline, move || {
+        let Some(ui) = ui.upgrade() else {
+            return;
+        };
+        let effect = animation
+            .lock()
+            .expect("launcher animation mutex poisoned")
+            .finish_show(transition_id);
+        if effect.kind == LauncherAnimationEffectKind::CompleteShow {
+            ui.set_animation_duration(0);
+            ui.set_animation_opacity(effect.target_opacity);
+            ui.set_animation_scale(effect.target_scale);
+        }
+    });
+}
+
+fn schedule_hide_animation_completion(
+    ui: slint::Weak<LauncherWindow>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
+    deadline: Duration,
+    transition_id: u64,
+) {
+    slint::Timer::single_shot(deadline, move || {
+        let Some(ui) = ui.upgrade() else {
+            return;
+        };
+        let effect = animation
+            .lock()
+            .expect("launcher animation mutex poisoned")
+            .finish_hide(transition_id);
+        if effect.kind == LauncherAnimationEffectKind::CompleteHide {
+            ui.set_animation_duration(0);
+            ui.set_animation_opacity(effect.target_opacity);
+            ui.set_animation_scale(effect.target_scale);
+            let _ = ui.hide();
+        }
+    });
 }
 
 /// Run the Tier-1 launcher until the Slint event loop exits.
@@ -1227,12 +1476,14 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         config.hotkey()?,
         controller.weak(),
         controller.visible_state(),
+        controller.animation_state(),
         hidden_hotkey_tx,
     )?;
     let _hidden_hotkey_thread = spawn_hidden_hotkey_dispatcher(
         hidden_hotkey_rx,
         controller.weak(),
         controller.visible_state(),
+        controller.animation_state(),
     );
 
     let (tray_action_tx, tray_action_rx) = mpsc::channel();
@@ -1240,6 +1491,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         tray_action_rx,
         controller.weak(),
         controller.visible_state(),
+        controller.animation_state(),
     );
 
     #[cfg(feature = "tray")]
@@ -1274,6 +1526,7 @@ fn spawn_hidden_hotkey_dispatcher(
     rx: mpsc::Receiver<HotkeyActivation>,
     launcher: slint::Weak<LauncherWindow>,
     visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         while rx.recv().is_ok() {
@@ -1281,6 +1534,7 @@ fn spawn_hidden_hotkey_dispatcher(
                 TrayAction::ShowWindow,
                 launcher.clone(),
                 Arc::clone(&visible),
+                Arc::clone(&animation),
             );
         }
     })
@@ -1290,10 +1544,16 @@ fn spawn_tray_action_dispatcher(
     rx: mpsc::Receiver<TrayAction>,
     launcher: slint::Weak<LauncherWindow>,
     visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         while let Ok(action) = rx.recv() {
-            queue_launcher_action(action, launcher.clone(), Arc::clone(&visible));
+            queue_launcher_action(
+                action,
+                launcher.clone(),
+                Arc::clone(&visible),
+                Arc::clone(&animation),
+            );
         }
     })
 }
@@ -1302,12 +1562,13 @@ fn queue_launcher_action(
     action: TrayAction,
     launcher: slint::Weak<LauncherWindow>,
     visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
 ) {
     if let Err(err) = slint::invoke_from_event_loop(move || {
         let Some(ui) = launcher.upgrade() else {
             return;
         };
-        if let Err(err) = apply_launcher_action(&ui, &visible, action) {
+        if let Err(err) = apply_launcher_action(&ui, &visible, &animation, action) {
             write_diagnostic(format_args!("ah-tier1 launcher action failed: {err:#}"));
         }
     }) {
@@ -1320,20 +1581,14 @@ fn queue_launcher_action(
 fn apply_launcher_action(
     ui: &LauncherWindow,
     visible: &AtomicBool,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
     action: TrayAction,
 ) -> anyhow::Result<()> {
     match action {
-        TrayAction::ShowWindow => show_launcher(ui, visible),
-        TrayAction::ToggleWindow => {
-            if ui.window().is_visible() {
-                hide_launcher(ui, visible);
-                Ok(())
-            } else {
-                show_launcher(ui, visible)
-            }
-        }
+        TrayAction::ShowWindow => show_launcher(ui, visible, animation),
+        TrayAction::ToggleWindow => toggle_launcher(ui, visible, animation),
         TrayAction::Quit => {
-            hide_launcher(ui, visible);
+            hide_launcher_immediately(ui, visible, animation);
             slint::quit_event_loop().context("failed to quit Slint event loop")
         }
     }
@@ -1348,6 +1603,7 @@ fn verify_hotkey_x11(config: Tier1Config, timeout: Duration) -> anyhow::Result<(
         hotkey,
         controller.weak(),
         controller.visible_state(),
+        controller.animation_state(),
         hidden_hotkey_tx,
     )?;
 
@@ -1396,6 +1652,7 @@ fn measure_idle_cpu(config: Tier1Config, duration: Duration) -> anyhow::Result<(
         hotkey,
         controller.weak(),
         controller.visible_state(),
+        controller.animation_state(),
         hidden_hotkey_tx,
     )?;
     let start = platform::CpuSample::read().context("failed to read initial CPU sample")?;
@@ -1437,6 +1694,7 @@ fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow
         hotkey,
         controller.weak(),
         controller.visible_state(),
+        controller.animation_state(),
         hidden_hotkey_tx,
     )?;
 
@@ -1491,6 +1749,7 @@ fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow
     std::thread::spawn({
         let launcher = controller.weak();
         let visible = controller.visible_state();
+        let animation = controller.animation_state();
         move || {
             let result = run_ttfp_driver(TtfpDriver {
                 measurement_hotkey,
@@ -1501,6 +1760,7 @@ fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow
                 frame_rx,
                 launcher,
                 visible,
+                animation,
             });
             let _ = result_tx.send(result);
             let _ = slint::invoke_from_event_loop(|| {
@@ -1522,6 +1782,7 @@ struct TtfpDriver {
     frame_rx: mpsc::Receiver<TtfpFrameMeasurement>,
     launcher: slint::Weak<LauncherWindow>,
     visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
 }
 
 fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
@@ -1552,8 +1813,13 @@ fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
             *pending = Some(activation.hotkey_at);
         }
 
-        invoke_show_for_measurement(&driver.launcher, &driver.visible, driver.timeout)
-            .with_context(|| format!("failed to show launcher for cycle {cycle}"))?;
+        invoke_show_for_measurement(
+            &driver.launcher,
+            &driver.visible,
+            &driver.animation,
+            driver.timeout,
+        )
+        .with_context(|| format!("failed to show launcher for cycle {cycle}"))?;
         let frame = driver.frame_rx.recv_timeout(driver.timeout).with_context(|| {
             format!(
                 "first rendered frame was not observed for cycle {cycle} within {} ms",
@@ -1568,8 +1834,13 @@ fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
         ));
         samples.push(elapsed);
 
-        invoke_hide_for_measurement(&driver.launcher, &driver.visible, driver.timeout)
-            .with_context(|| format!("failed to hide launcher after cycle {cycle}"))?;
+        invoke_hide_for_measurement(
+            &driver.launcher,
+            &driver.visible,
+            &driver.animation,
+            driver.timeout,
+        )
+        .with_context(|| format!("failed to hide launcher after cycle {cycle}"))?;
         while driver.hidden_hotkey_rx.try_recv().is_ok() {}
     }
 
@@ -1592,17 +1863,19 @@ fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
 fn invoke_show_for_measurement(
     launcher: &slint::Weak<LauncherWindow>,
     visible: &Arc<AtomicBool>,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
     timeout: Duration,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel();
     let launcher = launcher.clone();
     let visible = Arc::clone(visible);
+    let animation = Arc::clone(animation);
     slint::invoke_from_event_loop(move || {
         let result = launcher
             .upgrade()
             .ok_or_else(|| "launcher window was dropped".to_owned())
             .and_then(|ui| {
-                show_launcher(&ui, &visible).map_err(|err| format!("{err:#}"))?;
+                show_launcher(&ui, &visible, &animation).map_err(|err| format!("{err:#}"))?;
                 ui.window().request_redraw();
                 Ok(())
             });
@@ -1617,16 +1890,18 @@ fn invoke_show_for_measurement(
 fn invoke_hide_for_measurement(
     launcher: &slint::Weak<LauncherWindow>,
     visible: &Arc<AtomicBool>,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
     timeout: Duration,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel();
     let launcher = launcher.clone();
     let visible = Arc::clone(visible);
+    let animation = Arc::clone(animation);
     slint::invoke_from_event_loop(move || {
         let result = launcher
             .upgrade()
             .ok_or_else(|| "launcher window was dropped".to_owned())
-            .map(|ui| hide_launcher_without_quit(&ui, &visible));
+            .map(|ui| hide_launcher_immediately(&ui, &visible, &animation));
         let _ = tx.send(result);
     })
     .context("failed to queue launcher hide on Slint event loop")?;
@@ -1672,6 +1947,7 @@ impl RegisteredHotKey {
         hotkey: HotKey,
         launcher: slint::Weak<LauncherWindow>,
         visible: Arc<AtomicBool>,
+        animation: Arc<Mutex<LauncherAnimationController>>,
         hidden_hotkey_tx: mpsc::Sender<HotkeyActivation>,
     ) -> anyhow::Result<Self> {
         let manager =
@@ -1685,6 +1961,7 @@ impl RegisteredHotKey {
         GlobalHotKeyEvent::set_event_handler(Some({
             let launcher = Arc::clone(&launcher);
             let visible = Arc::clone(&visible);
+            let animation = Arc::clone(&animation);
             move |event: GlobalHotKeyEvent| {
                 if event.id() != hotkey_id || event.state() != HotKeyState::Pressed {
                     return;
@@ -1693,9 +1970,10 @@ impl RegisteredHotKey {
                 if visible.load(Ordering::SeqCst) {
                     let launcher = Arc::clone(&launcher);
                     let visible = Arc::clone(&visible);
+                    let animation = Arc::clone(&animation);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = launcher.upgrade() {
-                            hide_launcher(&ui, &visible);
+                            hide_launcher(&ui, &visible, &animation);
                         }
                     });
                 } else {
@@ -1728,6 +2006,7 @@ impl MeasurementHotKey {
         hotkey: HotKey,
         launcher: slint::Weak<LauncherWindow>,
         visible: Arc<AtomicBool>,
+        animation: Arc<Mutex<LauncherAnimationController>>,
         hidden_hotkey_tx: mpsc::Sender<HotkeyActivation>,
     ) -> anyhow::Result<Self> {
         #[cfg(target_os = "linux")]
@@ -1738,7 +2017,8 @@ impl MeasurementHotKey {
             }
         }
 
-        RegisteredHotKey::new(hotkey, launcher, visible, hidden_hotkey_tx).map(Self::GlobalHotKey)
+        RegisteredHotKey::new(hotkey, launcher, visible, animation, hidden_hotkey_tx)
+            .map(Self::GlobalHotKey)
     }
 
     fn backend_name(&self) -> &'static str {
