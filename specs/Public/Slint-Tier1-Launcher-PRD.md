@@ -41,6 +41,9 @@ separate transcription or routing implementation.
 - **Linux audio/shortcut research**:
   [Linux-Desktop-Audio-Entry.md](../Research/Linux-Desktop-Audio-Entry.md) -
   X11, Wayland portal, CPAL, and memory measurement findings.
+- **macOS/Windows audio backlog**:
+  [Desktop-Audio-Platform-Backlog.md](../Research/Desktop-Audio-Platform-Backlog.md) -
+  remaining non-Linux shortcut, microphone, tray, and footprint work for M12i.
 - **Tier-1/Tier-2 architecture**:
   [Auto-Daemonization.md](Auto-Daemonization.md) and
   [Auto-Daemonization.status.md](Auto-Daemonization.status.md) - daemon and M12

@@ -177,6 +177,8 @@ Linux implementation details and measurements are tracked in
 [Linux-Desktop-Audio-Entry.md](../Research/Linux-Desktop-Audio-Entry.md). In
 short: X11 uses the existing global-hotkey path, Wayland uses the XDG
 GlobalShortcuts portal when available, and microphone capture stays on CPAL.
+Outstanding macOS and Windows work is tracked in
+[Desktop-Audio-Platform-Backlog.md](../Research/Desktop-Audio-Platform-Backlog.md).
 
 Default leader phrase:
 

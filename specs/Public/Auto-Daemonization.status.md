@@ -1211,6 +1211,14 @@ regressing the baseline memory budget or forking the audio pipeline:
   transition during capture/processing/transmission; the same overlay style is
   used after leader-keyword detection until transmission completion.
 
+Platform follow-up:
+
+- Linux implementation details and current measurements are tracked in
+  [Linux-Desktop-Audio-Entry.md](../Research/Linux-Desktop-Audio-Entry.md).
+- Remaining macOS and Windows shortcut, microphone permission, tray-state,
+  always-on, and footprint work is tracked in
+  [Desktop-Audio-Platform-Backlog.md](../Research/Desktop-Audio-Platform-Backlog.md).
+
 Acceptance checklist (M12i):
 
 - [ ] L9a Config supports a distinct hold-to-talk global shortcut, an
