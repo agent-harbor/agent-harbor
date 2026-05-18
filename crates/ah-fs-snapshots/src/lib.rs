@@ -19,8 +19,10 @@ mod zfs;
 #[cfg(all(feature = "zfs", not(unix)))]
 mod zfs_stub;
 
-#[cfg(feature = "btrfs")]
+#[cfg(all(feature = "btrfs", unix))]
 mod btrfs;
+#[cfg(all(feature = "btrfs", not(unix)))]
+mod btrfs_stub;
 
 mod git;
 
@@ -31,8 +33,10 @@ pub use zfs::ZfsProvider;
 #[cfg(all(feature = "zfs", not(unix)))]
 pub use zfs_stub::ZfsProvider;
 
-#[cfg(feature = "btrfs")]
+#[cfg(all(feature = "btrfs", unix))]
 pub use btrfs::BtrfsProvider;
+#[cfg(all(feature = "btrfs", not(unix)))]
+pub use btrfs_stub::BtrfsProvider;
 
 pub use git::GitProvider;
 
