@@ -110,8 +110,6 @@ Verification commands run:
     hook environment. The SPDX hook also refused to finalize against unstaged
     edits. `git diff --check` passed afterward.
 
-No L3 or later milestone work is marked complete.
-
 ## L2 Completion Notes
 
 Completed on 2026-05-18.
