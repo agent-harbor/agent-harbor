@@ -131,12 +131,21 @@ source ./scripts/windows-devenv/env.sh
     emulation on Windows-on-ARM)
   Each tool is pinned in
   `scripts/windows-devenv/toolchain-versions.env` and verified by SHA256
-  on every download. The `-local` and `-acp` aliases are `.cmd` shims
-  under `$WINDOWS_DIY_INSTALL_ROOT\bin` so the test harness's
-  `which::which(...)` lookups in
+  on every download. Native-binary agents (`opencode`, `codex`,
+  `codex-acp`, `claude`, `goose`) and their `-local`/`-code` aliases are
+  installed as real `.exe` files under `$WINDOWS_DIY_INSTALL_ROOT\bin` so
+  the test harness's `which::which(...)` lookups in
   `tests/e2e-tests/acp-client-runs-scenario` and
-  `tests/e2e-tests/launcher-commands` resolve identically to the Nix
-  dev-shell.
+  `tests/e2e-tests/launcher-commands` resolve to a process the test can
+  spawn as a direct child — never through `cmd.exe`. Only the
+  `claude-code-acp` / `claude-agent-acp` wrappers stay as `.cmd` shims
+  because they have to invoke `node.exe` with the package's
+  `dist/index.js` path. Routing the native agents through `cmd.exe`
+  used to leave orphan grandchildren holding the test's stdio pipe
+  write ends when `child.kill()` ran during cleanup, which hung the
+  tokio runtime shutdown on a blocking stderr read and showed up as
+  "test has been running for over 60 seconds" budget timeouts in the
+  matrix / real-agent / session-format / agent-resume suites.
 - Default install root is shared across worktrees:
   `%LOCALAPPDATA%\agent-harbor\windows-diy`.
 - To use a non-default install root in PowerShell, set

@@ -828,22 +828,71 @@ if ($syncMsvcOk) {
 #   1) Download the upstream Windows release asset (zip).
 #   2) Verify SHA256 against the pinned hash in toolchain-versions.env.
 #   3) Extract under $InstallRoot/<tool>/<version>/.
-#   4) Materialize one or more `.cmd` shims under $InstallRoot/bin so the
-#      test harness's `which::which(...)` calls resolve. The shim names match
-#      what acp-client-runs-scenario/src/agent_types.rs::binary_names() and
-#      launcher-commands tests look up.
+#   4) Publish the canonical and alias names directly under $InstallRoot/bin
+#      so PATH lookups resolve to a *real* PE executable, never a cmd.exe
+#      shim. The names match what acp-client-runs-scenario/src/agent_types.rs
+#      ::binary_names() and launcher-commands tests look up.
 #
-# Why .cmd shims and not just direct exes:
-# - Nix uses writeShellScriptBin to provide compatibility aliases (e.g.
-#   `opencode-local` is a wrapper around `opencode`). Windows has no exec()
-#   so we mimic the same indirection via tiny `.cmd` shims that `call` the
-#   underlying .exe. This is the same pattern used elsewhere in this script
-#   for yarn.cmd (line ~386).
+# Why .exe instead of .cmd shims:
+# - When Rust's `Command::new("foo.cmd")` spawns a child, the OS launches
+#   `cmd.exe /c foo.cmd …` as the direct child. The real agent exe (or
+#   node.exe) is then started by `cmd.exe`. On `child.kill()` Tokio sends
+#   TerminateProcess to the *direct* child (cmd.exe) but leaves the
+#   grandchild — which inherited the stdin/stdout/stderr write ends —
+#   running. The Rust-side stderr reader task never sees EOF (the orphan
+#   still holds the pipe open), so the tokio runtime hangs in test
+#   shutdown waiting for the blocking stderr read to complete. We observed
+#   this as the family of "test has been running for over 60 seconds"
+#   warnings followed by per-test budget timeouts in e2e_m6_codex_…,
+#   matrix_*, session_format_*, and agent_resume_integration on Windows.
+# - Installing the agents as plain `.exe` files under bin/ makes them the
+#   direct child of the test process. `child.kill()` then terminates the
+#   exact process that owns the stdio pipe write ends, the read end sees
+#   EOF immediately, and the test process exits in milliseconds.
+# - Aliases (e.g. `opencode-local`, `goose-local`, `claude-code`) are
+#   exposed by copying the same `.exe` to multiple names. NTFS hard links
+#   would be cheaper but require admin rights on some setups; plain copies
+#   stay portable and idempotent. PATHEXT puts `.EXE` ahead of `.CMD`, so
+#   even if an old `.cmd` lingers from a previous sync the `.exe` wins.
 # ─────────────────────────────────────────────────────────────────────────
 
+# Copy $TargetExe to $customToolsBinDir/<ShimName>.exe so PATH lookups
+# resolve directly to the real binary (no cmd.exe interposition).
+# Idempotent: skips the copy if the destination already matches by size.
+function Install-ExeShim {
+  param(
+    [string]$ShimName,
+    [string]$TargetExe
+  )
+  if (-not (Test-Path $TargetExe)) {
+    throw "Cannot install $ShimName.exe: target executable does not exist: $TargetExe"
+  }
+  $shimPath = Join-Path $customToolsBinDir ($ShimName + ".exe")
+  $needsCopy = $true
+  if (Test-Path $shimPath) {
+    $existing = (Get-Item $shimPath).Length
+    $target = (Get-Item $TargetExe).Length
+    if ($existing -eq $target) {
+      $needsCopy = $false
+    }
+  }
+  if ($needsCopy) {
+    Copy-Item -LiteralPath $TargetExe -Destination $shimPath -Force
+  }
+  # Remove any stale `.cmd` shim from a previous sync. PATHEXT would prefer
+  # the `.exe` anyway, but stale `.cmd` files confuse `where.exe`/which
+  # diagnostics and waste disk space.
+  $staleCmd = Join-Path $customToolsBinDir ($ShimName + ".cmd")
+  if (Test-Path $staleCmd) {
+    Remove-Item -LiteralPath $staleCmd -Force
+  }
+}
+
 # Write a `<name>.cmd` shim into $customToolsBinDir that forwards all args to
-# $TargetExe. The shim uses CRLF line endings and ASCII encoding so cmd.exe
-# parses it predictably regardless of the user's locale.
+# $TargetExe. Used only for cases where the underlying binary cannot be a
+# plain `.exe` on PATH — currently just the Node-based claude-code-acp
+# wrapper, which has to invoke node.exe with the index.js path. For native
+# Windows binaries always prefer Install-ExeShim.
 function Write-CmdShim {
   param(
     [string]$ShimName,
@@ -901,8 +950,8 @@ if ($opencodeDir) {
   if (-not (Test-Path $opencodeExe)) {
     throw "opencode.exe not found at $opencodeExe after opencode sync."
   }
-  Write-CmdShim -ShimName "opencode" -TargetExe $opencodeExe
-  Write-CmdShim -ShimName "opencode-local" -TargetExe $opencodeExe
+  Install-ExeShim -ShimName "opencode" -TargetExe $opencodeExe
+  Install-ExeShim -ShimName "opencode-local" -TargetExe $opencodeExe
 }
 
 # ── codex (openai/codex) ────────────────────────────────────────────────
@@ -923,7 +972,7 @@ if ($codexDir) {
   # Tests look up `codex` (launcher-commands::launcher_basic) and `codex-acp`
   # is provided separately by the codex-acp package below. The launcher_basic
   # test only requires `codex`.
-  Write-CmdShim -ShimName "codex" -TargetExe $codexMainExe
+  Install-ExeShim -ShimName "codex" -TargetExe $codexMainExe
 }
 
 # ── codex-acp (zed-industries/codex-acp) ────────────────────────────────
@@ -940,7 +989,7 @@ if ($codexAcpDir) {
   if (-not (Test-Path $codexAcpExe)) {
     throw "codex-acp.exe not found at $codexAcpExe after codex-acp sync."
   }
-  Write-CmdShim -ShimName "codex-acp" -TargetExe $codexAcpExe
+  Install-ExeShim -ShimName "codex-acp" -TargetExe $codexAcpExe
 }
 
 # ── claude-code (anthropics/claude-code) ────────────────────────────────
@@ -957,8 +1006,8 @@ if ($claudeCodeDir) {
   if (-not (Test-Path $claudeCodeExe)) {
     throw "claude.exe not found at $claudeCodeExe after claude-code sync."
   }
-  Write-CmdShim -ShimName "claude" -TargetExe $claudeCodeExe
-  Write-CmdShim -ShimName "claude-code" -TargetExe $claudeCodeExe
+  Install-ExeShim -ShimName "claude" -TargetExe $claudeCodeExe
+  Install-ExeShim -ShimName "claude-code" -TargetExe $claudeCodeExe
 }
 
 # ── claude-code-acp (@zed-industries/claude-code-acp on npm) ────────────
@@ -1009,8 +1058,8 @@ if ($gooseDir) {
   if (-not (Test-Path $gooseExe)) {
     throw "goose.exe not found at $gooseExe after goose sync."
   }
-  Write-CmdShim -ShimName "goose" -TargetExe $gooseExe
-  Write-CmdShim -ShimName "goose-local" -TargetExe $gooseExe
+  Install-ExeShim -ShimName "goose" -TargetExe $gooseExe
+  Install-ExeShim -ShimName "goose-local" -TargetExe $gooseExe
 }
 
 Write-Host "DIY toolchain synced under: $InstallRoot"
