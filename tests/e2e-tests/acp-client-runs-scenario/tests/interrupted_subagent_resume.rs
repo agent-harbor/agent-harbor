@@ -1185,7 +1185,10 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
         }
     }
 
-    let mut cmd = tokio::process::Command::new("claude");
+    // Resolve `claude` to a full path so `Command::new` finds the Windows
+    // `.cmd` shim (std doesn't traverse `PATHEXT`).
+    let claude_path = which::which("claude").context("claude binary not on PATH")?;
+    let mut cmd = tokio::process::Command::new(claude_path);
     cmd.arg("--resume")
         .arg(&resume_session_id)
         .arg("--print")

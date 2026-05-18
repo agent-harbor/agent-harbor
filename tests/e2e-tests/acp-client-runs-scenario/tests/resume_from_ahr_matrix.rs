@@ -1322,7 +1322,9 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
 
     let base_url = format!("http://localhost:{}", proxy.port());
 
-    let mut cmd = tokio::process::Command::new("claude");
+    // Resolve via `which::which` so the Windows `.cmd` shim is found.
+    let claude_path = which::which("claude").context("claude binary not on PATH")?;
+    let mut cmd = tokio::process::Command::new(claude_path);
     cmd.arg("--resume")
         .arg(&resume_session_id)
         .arg("--print")
@@ -1524,7 +1526,9 @@ async fn resume_from_ahr_codex() -> Result<()> {
     // Codex's top-level `resume` command is interactive and requires a TTY.
     // `codex exec resume` is the non-interactive resume path that still loads
     // the native rollout file and sends a continuation prompt to the model.
-    let mut cmd = tokio::process::Command::new("codex");
+    // Resolve via `which::which` so the Windows `.cmd` shim is found.
+    let codex_path = which::which("codex").context("codex binary not on PATH")?;
+    let mut cmd = tokio::process::Command::new(codex_path);
     cmd.arg("-c")
         .arg(format!("openai_base_url=\"{}\"", base_url))
         .arg("-c")

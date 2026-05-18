@@ -25,7 +25,7 @@ use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::session_watchers::{
     IncrementalJsonlParser, OpenCodeSessionWatcher, SessionEntryType, SessionFileEvent,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
@@ -594,8 +594,10 @@ async fn session_completeness_claude_code() -> Result<()> {
         proxy.pid()
     );
 
-    // Spawn claude directly as a native CLI process
-    let mut cmd = tokio::process::Command::new("claude");
+    // Spawn claude directly as a native CLI process. Resolve via
+    // `which::which` so the Windows `.cmd` shim is found.
+    let claude_path = which::which("claude").context("claude binary not on PATH")?;
+    let mut cmd = tokio::process::Command::new(claude_path);
     cmd.arg("--print")
         .arg("--dangerously-skip-permissions")
         .arg("Create a file named test.txt with content hello")
@@ -753,8 +755,10 @@ async fn session_completeness_codex() -> Result<()> {
         proxy.pid()
     );
 
-    // Spawn codex directly as a native CLI process
-    let mut cmd = tokio::process::Command::new("codex");
+    // Spawn codex directly as a native CLI process. Resolve via
+    // `which::which` so the Windows `.cmd` shim is found.
+    let codex_path = which::which("codex").context("codex binary not on PATH")?;
+    let mut cmd = tokio::process::Command::new(codex_path);
     cmd.arg("--full-auto")
         .arg("Create a file named test.txt with content hello")
         .env("OPENAI_BASE_URL", format!("http://localhost:{}", port))
@@ -893,8 +897,10 @@ async fn session_completeness_opencode() -> Result<()> {
         proxy.pid()
     );
 
-    // Spawn opencode directly as a native CLI process
-    let mut cmd = tokio::process::Command::new("opencode");
+    // Spawn opencode directly as a native CLI process. Resolve via
+    // `which::which` so the Windows `.cmd` shim is found.
+    let opencode_path = which::which("opencode").context("opencode binary not on PATH")?;
+    let mut cmd = tokio::process::Command::new(opencode_path);
     cmd.arg("--print")
         .arg("Create a file named test.txt with content hello")
         .env("OPENAI_BASE_URL", format!("http://localhost:{}", port))

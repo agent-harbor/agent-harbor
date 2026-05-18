@@ -91,9 +91,14 @@ impl IsolatedOpenCode {
         // the process. Without this prewarm, under heavy parallel-test load
         // the migration races the access-point's bounded model probe and the
         // merged model list ends up empty.
+        //
+        // Resolve via `which::which` so `Command::new` finds the Windows
+        // `.cmd` shim (std doesn't traverse `PATHEXT`).
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let mut cmd = Command::new("opencode-local");
+        let opencode_path = which::which("opencode-local")
+            .map_err(|e| anyhow::anyhow!("opencode-local not on PATH: {e}"))?;
+        let mut cmd = Command::new(opencode_path);
         cmd.arg("acp")
             .arg("--print-logs")
             .arg("--cwd")
