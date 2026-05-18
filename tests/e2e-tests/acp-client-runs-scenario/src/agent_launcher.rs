@@ -320,7 +320,32 @@ impl AgentLauncher {
         }
 
         // Set environment variables
-        cmd.env("ANTHROPIC_BASE_URL", &base_url).env("ANTHROPIC_API_KEY", &api_key);
+        cmd.env("ANTHROPIC_BASE_URL", &base_url)
+            .env("ANTHROPIC_API_KEY", &api_key)
+            // claude-code's startup makes a slow blocking call to the
+            // statsig/telemetry endpoint (api.anthropic.com is not reachable
+            // through our test proxy). Without this kill switch, every matrix
+            // run waits ~120s for that request to time out before responding
+            // to the first prompt. The other long-form ACP tests in this
+            // package already set it.
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+
+        // Defensive override for the Nix dev-shell's claude-agent-acp wrapper.
+        // nixpkgs's wrapper tries to inject CLAUDE_CODE_EXECUTABLE via
+        // `wrapProgram --prefix VAR VALUE`, but the two-arg `--prefix` form
+        // silently drops the value, leaving the env var unset. The Node SDK
+        // then falls back to the package-bundled native `claude` binary whose
+        // `.interp` points at the generic-Linux `/lib64/ld-linux-x86-64.so.2`
+        // — on NixOS that's a stub-ld which refuses to run dynamically-linked
+        // executables, so claude exits 127 the moment it's spawned and
+        // claude-agent-acp explodes with EPIPE during the first ProcessTransport
+        // write. Point at the properly-patched `claude` from `pkgs.claude-code`
+        // (resolved through PATH) whenever the caller has not already set it.
+        if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+            if let Ok(claude_path) = which::which("claude") {
+                cmd.env("CLAUDE_CODE_EXECUTABLE", claude_path);
+            }
+        }
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

@@ -32,7 +32,37 @@
       # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
       # revisions remain evaluable while newer revisions pick up the renamed
       # package.
-      claude-code-acp-package = pkgs.claude-code-acp or pkgs.claude-agent-acp;
+      claude-code-acp-upstream = pkgs.claude-code-acp or pkgs.claude-agent-acp;
+
+      # nixpkgs's claude-agent-acp wrapper has a bug: it tries to inject
+      # CLAUDE_CODE_EXECUTABLE via `wrapProgram --prefix VAR VALUE`, but
+      # `--prefix` requires three args (VAR SEP VALUE). With only two, the
+      # value is silently dropped and the wrapper sets no env var. The Node
+      # SDK then falls back to the package-bundled native `claude` binary,
+      # whose `.interp` is the generic-Linux `/lib64/ld-linux-x86-64.so.2`.
+      # On NixOS that path is the stub-ld which refuses to run dynamically
+      # linked executables, so claude exits 127 immediately and every Linux
+      # matrix test sees @anthropic-ai/claude-agent-sdk
+      # ProcessTransport.write crash with EPIPE during session/new.
+      #
+      # Re-wrap explicitly with `--set` so the SDK always finds the patched
+      # `claude` from `pkgs.claude-code` (whose `.interp` points into the
+      # Nix store).
+      claude-code-acp-package = pkgs.symlinkJoin {
+        name = "claude-agent-acp-fixed";
+        paths = [ claude-code-acp-upstream ];
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        postBuild = ''
+          for prog in claude-agent-acp claude-code-acp; do
+            if [ -L "$out/bin/$prog" ]; then
+              real=$(readlink -f "$out/bin/$prog")
+              rm "$out/bin/$prog"
+              makeWrapper "$real" "$out/bin/$prog" \
+                --set CLAUDE_CODE_EXECUTABLE ${pkgs.claude-code}/bin/claude
+            fi
+          done
+        '';
+      };
 
       # Claude Code with Playwright MCP pre-configured for browser automation
       # This wrapper sets up the Playwright MCP with nix-provided chromium browser

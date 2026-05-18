@@ -741,7 +741,34 @@
       # the official binary cache instead of compiling pinned upstream agent
       # flakes locally.
       # ==========================================================================
-      claude-code-acp-bin = claude-code-acp-package;
+      # nixpkgs's claude-agent-acp wrapper has a bug — it tries to inject
+      # CLAUDE_CODE_EXECUTABLE via `wrapProgram --prefix`, but `--prefix`
+      # expects a 3-arg form (VAR SEP VALUE); the 2-arg form silently drops
+      # the value, leaving the wrapper without any env override. As a result
+      # the Node SDK falls back to the package's bundled native `claude`
+      # binary, which is linked against `/lib64/ld-linux-x86-64.so.2`. On
+      # NixOS that path is the stub-ld that refuses to run dynamically linked
+      # executables, so claude exits 127 the moment claude-agent-acp tries to
+      # spawn it — observed as the matrix-test EPIPE crash inside
+      # @anthropic-ai/claude-agent-sdk/sdk.mjs ProcessTransport.write.
+      #
+      # Re-wrap explicitly with `--set` so the SDK always finds the
+      # properly-patched `claude` from `pkgs.claude-code`.
+      claude-code-acp-bin = pkgs.symlinkJoin {
+        name = "claude-agent-acp-fixed";
+        paths = [ claude-code-acp-package ];
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        postBuild = ''
+          for prog in claude-agent-acp claude-code-acp; do
+            if [ -L "$out/bin/$prog" ]; then
+              real=$(readlink -f "$out/bin/$prog")
+              rm "$out/bin/$prog"
+              makeWrapper "$real" "$out/bin/$prog" \
+                --set CLAUDE_CODE_EXECUTABLE ${pkgs.claude-code}/bin/claude
+            fi
+          done
+        '';
+      };
       claude-code-acp-alias = pkgs.runCommand "claude-code-acp-bin-alias" { } ''
         mkdir -p "$out/bin"
         if [ -x "${claude-code-acp-bin}/bin/claude-code-acp" ]; then
