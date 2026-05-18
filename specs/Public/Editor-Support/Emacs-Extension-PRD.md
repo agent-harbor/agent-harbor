@@ -1,16 +1,16 @@
 ---
 title: Emacs Extension — Product Requirements and UI Specification
 status: proposed
-last_updated: 2026-05-11
+last_updated: 2026-05-18
 ---
 
 # Emacs Extension PRD
 
 ## Summary
 
-An Emacs package (`agent-harbor.el`) that surfaces Agent Harbor's task management and live agent-activity views inside Emacs, in a dedicated side window that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [WebUI Task Details page](../WebUI-PRD.md). Selecting an active task in the side window flips the rest of Emacs (Dired, `project.el`, Magit, `compilation-mode`, etc.) onto that task's AgentFS branch.
+An Emacs package (`agent-harbor.el`) that surfaces Agent Harbor's task management and live agent-activity views inside Emacs, in a dedicated side window that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [WebUI Task Details page](../WebUI-PRD.md). Selecting an active task in the side window re-roots the current Emacs frame (Dired, `project.el`, Magit, `compilation-mode`, etc.) onto that task's AgentFS branch, while non-focused branches can be inspected through read-only daemon-backed virtual buffers.
 
-Unlike the VS Code variant — which has to work around Chromium-sandbox and extension-host lifecycle constraints — Emacs has full process and filesystem access. The hard parts of the VS Code spec (webview boundary, live workspace switching, custom FileSystemProvider) collapse to ordinary Elisp.
+Unlike the VS Code variant — which has to work around Chromium-sandbox and extension-host lifecycle constraints — Emacs has full process and filesystem access for branch-rooted work. The webview boundary disappears, task switching is ordinary Elisp frame re-rooting, and cross-branch preview uses Emacs file-name handlers / read-only buffers rather than a VS Code `FileSystemProvider`.
 
 ## Goals
 
@@ -238,7 +238,7 @@ Unlike the VS Code case, Emacs in this spec is assumed to be **the user's own Em
 
 Re-rooting a frame to a different branch is therefore an Emacs-level operation only: update `default-directory`, refresh `project.el`, reload buffers under the old branch path, refresh Magit/vc. It is straightforward but still has to be done _carefully_ to avoid losing user state.
 
-If a deployment chooses to launch Emacs _inside_ the agent-harbor sandbox (a power-user mode), the OS-level retarget path documented in the [VS Code spec's _Task-to-Workspace Coupling_ section](VS-Code-Extension-PRD.md#task-to-workspace-coupling) applies on Linux and Windows only. The characterization reports are [AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md) and [AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md). macOS does not support Model B or live in-window retarget at all; see [Editor-Support.md](Editor-Support.md) and the shared M36 decision record in [Editor-Support.milestones.org](Editor-Support.milestones.org). The sandboxed-Emacs power-user mode is therefore Linux/Windows-only. The same daemon `sandbox-retarget` endpoint is used; the change-manifest response (see [retarget protocol](Editor-Support.md#the-retarget-protocol)) drives the same surgical refresh described below. Emacs's `file-notify` infrastructure (which uses inotify / kqueue underneath on the supported platforms) has the same blind spots across mount swaps that VS Code's parcel-watcher does, so the daemon manifest is the load-bearing refresh signal in both the sandboxed and unsandboxed deployments.
+If a deployment chooses to launch Emacs _inside_ an AH retarget-capable sandbox (a power-user mode), the OS-level retarget path documented in the [VS Code spec's _Task-to-Workspace Coupling_ section](VS-Code-Extension-PRD.md#task-to-workspace-coupling) applies on Linux and Windows only. This is not a mechanism for retargeting an arbitrary already-running user Emacs; it only applies when AH launched the process with the required namespace/device-map preconditions. The characterization reports are [AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md) and [AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md). macOS does not support Model B or live in-window retarget at all; see [Editor-Support.md](Editor-Support.md) and the shared M36 decision record in [Editor-Support.milestones.org](Editor-Support.milestones.org). The sandboxed-Emacs power-user mode is therefore Linux/Windows-only. The same daemon `sandbox-retarget` endpoint is used; the change-manifest response (see [retarget protocol](Editor-Support.md#the-retarget-protocol)) drives the same surgical refresh described below. Emacs's `file-notify` infrastructure (which uses inotify / kqueue underneath on the supported platforms) has the same blind spots across mount swaps that VS Code's parcel-watcher does, so the daemon manifest is the load-bearing refresh signal in both the sandboxed and unsandboxed deployments.
 
 ### What "re-root the frame" means [status:proposed]
 
@@ -274,11 +274,11 @@ When the user focuses a different task in the side window, `agent-harbor-workspa
 
 When the user clicks a card from a task that is _not_ the current frame's focus:
 
-- Default behaviour (`agent-harbor-cross-task-files: 'preview`): open the file in a _read-only_ buffer with `default-directory` set to the foreign task's branch path and a header-line warning _"Read-only preview from task <id>. M-x agent-harbor-switch-to-task to focus."_
+- Default behaviour (`agent-harbor-cross-task-files: 'preview`): open the file in a _read-only_ buffer. For local branch paths this can be a normal `find-file-read-only` buffer; for snapshots, remote branches, or Emacs instances that are not rooted in the branch, it uses an `agent-harbor://branch/<bid>/<path>` or `agent-harbor://snapshot/<sid>/<path>` virtual filename backed by daemon reads. The buffer has a header-line warning _"Read-only preview from task <id>. M-x agent-harbor-switch-to-task to focus."_
 - With `agent-harbor-cross-task-files: 'switch`: re-root the frame to the foreign task and then open the file normally.
 - With `agent-harbor-cross-task-files: 'new-frame`: open a new Emacs frame, re-root it to the foreign task, and open the file there.
 
-The "preview" mode does not need any special FUSE / VFS support — the AgentFS branch is already a real filesystem path; Emacs just opens it from there with `find-file-read-only`.
+The virtual preview path is implemented with Emacs's file-name handler machinery (`file-name-handler-alist`), in the same spirit as TRAMP but scoped to read-only Agent Harbor content. The handler asks the daemon for file bytes and metadata, maps to the real branch path when that path is local and safe to expose, and otherwise keeps the buffer daemon-backed. Preview buffers are intentionally not primary project roots: shells, Magit, Eglot/LSP, and many file-local workflows should use the real branch path by switching focus or opening a new frame.
 
 ## Magit / vc Integration [status:proposed]
 

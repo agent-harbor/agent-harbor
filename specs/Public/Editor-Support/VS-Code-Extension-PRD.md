@@ -1,14 +1,14 @@
 ---
 title: VS Code Extension — Product Requirements and UI Specification
 status: proposed
-last_updated: 2026-05-11
+last_updated: 2026-05-18
 ---
 
 # VS Code Extension PRD
 
 ## Summary
 
-A VS Code extension that surfaces Agent Harbor's task management and live agent-activity views inside the editor, packaged so the **same SolidJS components and ViewModels that render those views in the [WebUI](../WebUI-PRD.md) are reused inside a docked sidebar**. The sidebar looks and behaves like the GitHub Copilot Chat sidebar but is wired to the local `ah webui` daemon. Selecting an active task in the sidebar brings the rest of the editor (file explorer, open buffers, git, terminal, search) onto that task's AgentFS branch.
+A VS Code extension that surfaces Agent Harbor's task management and live agent-activity views inside the editor, packaged so the **same SolidJS components and ViewModels that render those views in the [WebUI](../WebUI-PRD.md) are reused inside a docked sidebar**. The sidebar looks and behaves like the GitHub Copilot Chat sidebar but is wired to the local `ah webui` daemon. Selecting an active task opens, focuses, or adds that task's AgentFS branch as a normal VS Code workspace; non-focused branches are available through read-only virtual previews.
 
 The extension targets stock VS Code, VSCodium, Cursor, and Windsurf — anything that loads VS Code extensions and ships a recent enough API. The build artifact is a single `.vsix`.
 
@@ -17,7 +17,7 @@ The extension targets stock VS Code, VSCodium, Cursor, and Windsurf — anything
 - Engineers monitoring or steering agent work never have to leave VS Code to do the routine operations they would otherwise do in the WebUI. [status:proposed]
 - A single source of truth for the activity-timeline UI: the SolidJS components live in `webui/app/src/components/task-details/`, and both the WebUI and the extension consume them. [status:proposed]
 - A single source of truth for the data model: both clients consume `@agent-harbor/rest-client` and `@agent-harbor/sse-client` from [`js-libs/`](../../../js-libs/). [status:proposed]
-- Switching the focused task transparently flips the rest of the editor onto that task's filesystem branch, including git/SCM state. [status:proposed]
+- Switching the focused task gives the user a coherent branch-rooted editor surface for that task, including file explorer, git/SCM state, terminal CWD, and search scope. [status:proposed]
 - Works against a locally running `ah webui` daemon on macOS, Linux, and Windows. [status:proposed]
 
 ## Non-Goals
@@ -104,7 +104,7 @@ The accordion mirrors the WebUI dashboard's session list:
   - Status indicator: `●` running (cyan), `◐` waiting on input (amber), `✓` completed, `✗` failed, `·` queued/paused. Mapped from the same semantic enums the WebUI ViewModels expose.
   - Task title (one line, truncated with ellipsis).
   - Optional inline badge: `needs input!`, `merged`, `N comments`.
-  - **Row actions** on hover (and via keyboard menu): _Focus this task_ (default on click; switches the current window per `workspaceMode`), _Open in new window_ (`vscode.openFolder(branchUri, { forceNewWindow: true })` — always available regardless of `workspaceMode`), _Open in WebUI_, _Stop / pause_. The "Open in new window" action is the recommended way to keep a side-by-side view of two tasks even when Model B (live retarget) is enabled.
+  - **Row actions** on hover (and via keyboard menu): _Focus this task_ (default on click; opens/focuses a branch window, focuses/adds a workspace folder, or retargets only when the current window is AH-launched and retarget-capable), _Open in new window_ (`vscode.openFolder(branchUri, { forceNewWindow: true })` — always available regardless of `workspaceMode`), _Open in WebUI_, _Stop / pause_. The "Open in new window" action is the recommended way to keep a side-by-side view of two tasks even when a retarget-capable sandbox window is enabled.
 - **Filter button** (top-right of the accordion header). Opens a small popover with the WebUI's standard filter set: by status, by repository, by agent.
 - **Drag-to-resize**: vertical resize handle at the bottom of the accordion controls how many task rows are shown before scrolling. State persisted per workspace via VS Code's `Memento` storage.
 - **Order**: blocked-on-input first, then running, then queued, then completed (matching the WebUI Input-Required ordering rules).
@@ -242,7 +242,7 @@ The mapping from agent-harbor concepts to the API:
 
 What the chat-sessions API **does not** give us (and what we therefore keep in the bespoke webview):
 
-- A first-class link between a `ChatSessionItem` and a workspace folder / worktree. Triggering Model D (multi-root) is via a context-menu command on the session, not a capability flag on the API. Same for Model A's "open in new window" and Model B's "live retarget."
+- A first-class link between a `ChatSessionItem` and a workspace folder / worktree. Triggering Model D (multi-root) is via a context-menu command on the session, not a capability flag on the API. Same for Model A's "open in new window" and Model B's retarget-capable sandbox command.
 - A way to render the rich diff / hero-card / code-edit-inline-view that the WebUI Task Details page does. Those richer cards remain in the bespoke webview; the chat-session content is a flattened textual log.
 - Customization of the right-hand Changes panel — limited to listing files via `ChatSessionChangedFile`. The bespoke webview retains the WebUI's richer diff/review surface.
 
@@ -262,82 +262,107 @@ A status-bar item shows daemon health (`AH ● connected` / `AH ◐ starting` / 
 
 ## Task-to-Workspace Coupling
 
-This is the load-bearing design question. It splits into two independent sub-questions: (1) at the **OS level**, can the path the editor process sees at `/workspace` be transparently retargeted to a different AgentFS branch without restarting the editor? (2) at the **editor level**, what does VS Code (open buffers, file watchers, language servers, source control) do in response? The first has clean per-platform answers; the second is the same shape of work on every platform.
+This is the load-bearing design question. The product requirement is that the
+user can launch VS Code however they normally do, while Agent Harbor still
+gives them a coherent view of the branch a task is using. For ordinary
+user-launched VS Code windows, "focus task" must therefore be implemented with
+normal VS Code workspace primitives: open/focus the branch window (Model A),
+add/focus the branch as a multi-root workspace folder (Model D), or show an
+individual file through the read-only `agentfs:` provider (Model C). It must
+not depend on moving the already-running VS Code process into a different
+filesystem namespace.
+
+Live OS-level retarget remains useful, but only for a VS Code process Agent
+Harbor deliberately launches in a retarget-capable sandbox. That mode is a
+power-user path, not the baseline user-launched workflow.
 
 ### OS-level retargeting feasibility [status:proposed]
 
-Agent Harbor exposes each task's filesystem branch at a distinct real path under the AgentFS mount (`/mnt/agentfs/branches/<id>/` on Linux, `/Volumes/AgentFS/branches/<id>/` on macOS, `\Device\AgentFS-<id>\branches\<id>\` under Windows). The editor process is launched inside the agent-harbor sandbox with a single path — call it `/workspace` — that bind-mounts (or symlinks) to one of those branch directories. The question is whether the daemon can swap that bind/symlink under a running editor without killing it.
+Agent Harbor exposes each task's filesystem branch at a distinct real path
+under the AgentFS mount (`/mnt/agentfs/branches/<id>/` on Linux,
+`/Volumes/AgentFS/branches/<id>/` on macOS,
+`\Device\AgentFS-<id>\branches\<id>\` under Windows). In the normal VS Code
+workflow, those paths are opened directly as `file://` workspace folders. The
+retarget question only applies to an AH-launched sandbox window where the
+editor sees a stable path such as `/workspace` or `W:\workspace` and the daemon
+tries to swap that path to another branch.
 
-#### Linux — feasible, no sandbox-launcher changes required
+#### Linux — AH-launched retargetable sandbox only
 
-The existing Linux sandbox launcher ([Sandboxing/Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md) §16) already does `unshare(CLONE_NEWNS)` and `mount --make-private /` before any bind mounts, which is the only precondition the kernel requires for safe external manipulation. From outside the editor's namespace, the agent-harbor daemon (holding `CAP_SYS_ADMIN` in the target user namespace) retargets `/workspace` via the modern Linux mount API:
+The research conclusion for arbitrary already-running IDEs is negative. Linux
+has `setns(2)` and `unshare(2)`, but both operate on the calling
+thread/process. There is no API that lets a privileged daemon put another
+already-running VS Code/Electron process into a new user namespace and then
+perform bind mounts "on its behalf." Code injection would merely run those
+syscalls inside the target process and therefore inherits the same practical
+blockers: user-namespace transitions require the right credentials and a
+suitable thread/process state, and Electron is multi-process and
+multi-threaded. Agent Harbor must not rely on this for user-launched VS Code.
 
-1. `int detached = open_tree(AT_FDCWD, "/mnt/agentfs/branches/<new-id>", OPEN_TREE_CLONE)` — produces a detached clone of the new branch mount, in the daemon's own namespace.
-2. `setns(pidfd_of_editor, CLONE_NEWUSER | CLONE_NEWNS)` — briefly attach the calling thread to the editor's namespace.
-3. `move_mount(detached, "", AT_FDCWD, "/workspace", MOVE_MOUNT_F_EMPTY_PATH)` — stack the new mount over `/workspace`.
-4. `umount2("/workspace", MNT_DETACH)` _once_ — peel off the old mount, leaving the new one on top.
+The supported Linux retarget design is therefore a controlled launch: AH starts
+VS Code in an AH-managed user + mount namespace, makes `/` private, bind-mounts
+the initial branch at `/workspace`, records the editor PID as retarget-capable,
+and keeps the daemon/helper with the required capabilities in that user
+namespace. Only then can the daemon attempt:
 
-The Linux characterization report for this path lives at [AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md); M34 is currently blocked on runners that lack `CAP_SYS_ADMIN` or user/mount namespace support.
+1. `open_tree(AT_FDCWD, "/mnt/agentfs/branches/<new-id>", OPEN_TREE_CLONE)` to produce a detached clone of the new branch mount.
+2. A helper thread/process joins the already-created editor namespace with `setns(pidfd_of_editor, CLONE_NEWUSER | CLONE_NEWNS)`.
+3. `move_mount(detached, "", AT_FDCWD, "/workspace", MOVE_MOUNT_F_EMPTY_PATH)` stacks the new mount over `/workspace`.
+4. `umount2("/workspace", MNT_DETACH)` peels off the old mount when safe.
 
-The legacy `nsenter -t <pid> -U -m -- mount --bind ...` works on older kernels but the new API is preferred (runc/crun use it). See [setns(2)](https://man7.org/linux/man-pages/man2/setns.2.html), [mount_namespaces(7)](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html), and Christian Brauner’s [Mounting into mount namespaces](https://people.kernel.org/brauner/mounting-into-mount-namespaces).
+The Linux characterization report for this controlled path lives at
+[AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md);
+M34 is blocked until a privileged runner can exercise the success path. See
+[setns(2)](https://man7.org/linux/man-pages/man2/setns.2.html),
+[unshare(2)](https://man7.org/linux/man-pages/man2/unshare.2.html), and
+[mount_namespaces(7)](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html).
 
-Caveats — these are editor-level, not kernel-level (covered in the _Editor-level coordination_ section below):
+#### Windows — AH-managed device-map launch only
 
-- Open FDs the editor holds against files inside the old branch keep referencing the old inodes — `read()`/`write()` on those FDs continue to hit the old branch. Most importantly, **dirty buffers flushed _after_ the swap save to the old branch's files unless the editor closes the FDs first.**
-- `inotify` watches are inode-keyed; they keep firing for old-branch events and never fire for the new branch until re-armed.
-- Dentry cache is mount-relative — no stale-cache hazard for _new_ opens, which resolve correctly through the new mount.
+The existing Windows sandbox approach uses `subst` for drive-letter mapping,
+which is per-logon-session, not per-process. Windows has a better primitive for
+controlled launches: the per-process **device map**, set via the Native API
+`NtSetInformationProcess(hProcess, ProcessDeviceMap, &info, sizeof(info))`
+where `info.DirectoryHandle` is an NT object-manager directory containing the
+editor's view of drive letters and DOS device names (the `\??\` namespace).
 
-#### macOS — Model B not supported; Model A (window-per-task) only
+This is still not a promise to mutate an arbitrary user-launched VS Code
+window. The editor must have been opened through an AH-managed path such as
+`W:\workspace`, the launcher must own the per-sandbox NT directory, and child
+process propagation must be characterized. The retarget-capable recipe is:
 
-macOS has no mount namespaces, no per-process device map, no usable `mount --bind` (XNU's `mount_nullfs` is gated behind an Apple-private entitlement), and `chroot(2)` is per-process and captured at fork-exec — a parent's later `chroot()` does not propagate to children that have already forked, and no `chroot_pid()` syscall lets a privileged process retroactively chroot an existing one. `sandbox_init` profiles are monotonic and cannot be replaced from outside. Endpoint Security is observe-and-authorize, not redirect-capable.
-
-The previous draft of this spec sketched a chroot-wrapper + FSKit-mount-swap design: AH would launch the editor pre-chrooted at a wrapper directory, and the daemon would either (2a) ask the FSKit extension to rebind its current-branch view via XPC, or (2b) unmount and remount per-branch FSKit volumes. Both options worked, but **both required AH to control the editor's startup** (the chroot is set at fork-exec). We've decided not to require that — users on macOS launch their editor however they want (Dock, `open -a`, Finder), and a user-launched editor cannot be retargeted on macOS because the chroot-wrapper precondition isn't met.
-
-The fallback is **Model A (window-per-task)**: when the user wants to view a different task in their editor, AH opens a _new_ editor window pointed at the target task's branch directory. AH controls that new window's startup, so it can place it correctly; the user's existing windows remain unchanged. This is the MVP behavior on every OS — macOS just doesn't graduate to the opt-in Model B that Linux and Windows offer.
-
-Practical implications for the macOS user:
-
-- Each task the user touches opens its own VS Code window (or surfaces the existing one for that task).
-- The Quick Launcher and the `ah ide open <task>` style invocations control which task each new window targets.
-- There is no in-window "switch task" gesture on macOS. The corresponding command palette entry on macOS simply opens the chosen task in a new window (and surfaces the existing window if one exists).
-- The DYLD interpose shim previously discussed for cached-path translation is no longer needed.
-
-This [M36 decision record](Editor-Support.milestones.org) means macOS does not support Model B or live in-window retarget for user-launched editors. It drops the chroot-wrapper sandbox launcher from the macOS critical path, the FSKit "current-branch" XPC ask from the AgentFS FSKit adapter, and the multi-`FSResource` adapter mode. The AgentFS FSKit adapter retains its current responsibilities (mount per-task branch directories under `/Volumes/AgentFS/branches/<bid>/` for the Branch-Directory architecture) but does not need to grow daemon-controlled current-branch semantics.
-
-References (kept for historical context — the constraints they document are what ruled out user-launched Model B on macOS): [unmount(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/unmount.2.html), [chroot(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/chroot.2.html), [FSKit framework](https://developer.apple.com/documentation/FSKit).
-
-#### Windows — feasible, small sandbox-launcher change required
-
-The existing Windows sandbox approach uses `subst` for drive-letter mapping, which is per-logon-session, not per-process — wrong granularity for retarget. Windows does have the right primitive: the per-process **device map**, set via the Native API `NtSetInformationProcess(hProcess, ProcessDeviceMap, &info, sizeof(info))` where `info.DirectoryHandle` is an NT object-manager directory containing the editor's view of drive letters and DOS device names (the `\??\` namespace). The map can be replaced on a running PID from outside given a process handle with `PROCESS_SET_INFORMATION`. Documented (insofar as Microsoft documents Native APIs) in `winternl.h`; in production use by Windows Server containers and silos.
-
-The retarget recipe:
-
-1. At sandbox launch, the agent-harbor sandboxer creates a per-sandbox NT directory `\??\<sandbox-id>` containing a symlink `W:` → `\Device\AgentFS-<branch-id>\branches\<initial-id>`.
+1. At sandbox launch, the agent-harbor sandboxer creates a per-sandbox NT directory `\??\<sandbox-id>` containing a symlink `W:` -> `\Device\AgentFS-<branch-id>\branches\<initial-id>`.
 2. It applies that directory as the editor's `ProcessDeviceMap` and launches the editor with `W:\workspace` as its workspace path.
-3. When the daemon retargets, it opens the same `\??\<sandbox-id>` directory, replaces the `W:` symlink to point at the new branch's `\Device\` path, and re-applies the map (or just modifies the symlink target — symlinks in the NT object namespace can be deleted and recreated under a lock).
+3. When the daemon retargets, it opens the same `\??\<sandbox-id>` directory, replaces the `W:` symlink to point at the new branch's `\Device\` path, and re-applies the map or atomically recreates the symlink under a lock.
 
-This requires the [Windows sandbox launcher](../Sandboxing/Local-Sandboxing-on-Windows.md) to switch from `subst` (or `DefineDosDevice` with `DDD_LUID_BROADCAST_DRIVE`) to `NtSetInformationProcess(ProcessDeviceMap)` for any editor that opts into live retargeting. Both APIs can coexist for backwards compatibility, but live retarget specifically requires the per-process device map.
+The Windows characterization report for this path lives at
+[AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md);
+M35 is blocked until a Windows runner exercises daemon-driven device-map
+retarget.
 
-The Windows characterization report for this path lives at [AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md); M35 is currently blocked in this Linux environment because no Windows daemon-driven device-map retarget was exercised.
+#### macOS — no live retarget
 
-Caveats — again editor-level, not OS-level:
+macOS has no mount namespaces, no per-process device map, no accepted
+`mount --bind` equivalent for this use case, and `chroot(2)` is captured at
+fork-exec. The previous chroot-wrapper + FSKit-mount-swap sketch required AH
+to launch the editor in a special way and has been rejected as a user
+requirement. This [M36 decision record](Editor-Support.milestones.org) means
+macOS uses branch windows, multi-root workspaces where supported, and virtual
+previews; it does not support live in-window retarget.
 
-- Existing `HANDLE`s the editor holds against files inside the old branch survive and continue to refer to the old branch's file objects. **Writes through those handles go to the old branch.**
-- `ReadDirectoryChangesW` is handle-bound; existing watch handles keep firing for old-branch events. Must be re-armed.
-- Windows cache manager is per-file-object (below the device-map layer) and is unaffected by the swap — no stale-cache hazard.
-- Children of the editor process do **not** inherit the parent's device map by default — each spawned child needs an explicit `NtSetInformationProcess` call from the launcher, or initial-launch silo isolation.
+References kept for historical context: [unmount(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/unmount.2.html), [chroot(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/chroot.2.html), [FSKit framework](https://developer.apple.com/documentation/FSKit).
 
 #### Summary table
 
-| OS      | OS-level primitive                                               | Required sandbox / adapter change                                                                                                                                                                 | Existing-FD writes after swap                               |
-| ------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| Linux   | `open_tree(2)` + `move_mount(2)` (or `nsenter` + `mount --bind`) | None — current launcher already does `CLONE_NEWNS` + `--make-private /`                                                                                                                           | Pinned to old branch unless FDs closed first                |
-| Windows | `NtSetInformationProcess(ProcessDeviceMap)` on running PID       | Switch the Windows sandbox launcher from `subst` to per-process device map for opt-in retargetable launches                                                                                       | Pinned to old branch unless handles closed first            |
-| macOS   | **Not supported** — Model A (window-per-task) only               | None for Model A. Model B was previously sketched with a chroot-wrapper + FSKit mount-swap design but was dropped because it required AH-controlled IDE startup, which we don't require on macOS. | N/A — no in-window retarget; new tasks open in new windows. |
+| OS      | User-launched VS Code                                                      | AH-launched retarget-capable VS Code                                                                                                      | Existing-FD writes after retarget            |
+| ------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| Linux   | Model A / D / C only; no post-hoc namespace move.                          | Probe-gated `open_tree(2)` + `move_mount(2)` in an AH-created user + mount namespace with required capabilities.                          | Pinned to old branch unless FDs closed first |
+| Windows | Model A / D / C only; no product promise to mutate arbitrary running IDEs. | Per-process `ProcessDeviceMap` once the launcher opens VS Code through an AH-owned `W:\workspace` and child propagation is characterized. | Pinned to old branch unless handles closed   |
+| macOS   | Model A / D / C only.                                                      | Not supported.                                                                                                                            | N/A                                          |
 
 ### Editor-level coordination [status:proposed]
 
-OS-level retargeting gets the kernel's _next_ path resolution onto the new branch; it does not by itself give the editor a coherent view of the new branch's state. Crucially, **OS file-watcher events across the swap are inadequate** — VS Code uses `@parcel/watcher` on top of inotify / ReadDirectoryChangesW / FSEvents, all of which have well-documented blind spots across bind-mount / device-map / volume-swap boundaries (see [Why an out-of-band manifest](Editor-Support.md#why-an-out-of-band-manifest) in the shared overview). The extension therefore relies on the daemon's **change manifest** (the response payload of `sandbox-retarget` — see [The retarget protocol](Editor-Support.md#the-retarget-protocol)) to drive a surgical, deterministic refresh rather than a "rescan everything" pass.
+OS-level retargeting gets the kernel's _next_ path resolution onto the new branch; it does not by itself give the editor a coherent view of the new branch's state. Crucially, **OS file-watcher events across the swap are inadequate** — VS Code uses `@parcel/watcher` on top of inotify / ReadDirectoryChangesW / FSEvents, all of which have well-documented blind spots across bind-mount / device-map / volume-swap boundaries (see [Why an out-of-band manifest](Editor-Support.md#why-an-out-of-band-manifest) in the shared overview). The extension therefore relies on the daemon's **change manifest** (the response payload of `sandbox-retarget` for retarget-capable windows or `sandbox-diff` for ordinary branch switches — see [The retarget protocol](Editor-Support.md#the-retarget-protocol)) to drive a surgical, deterministic refresh rather than a "rescan everything" pass.
 
 The full **graceful refresh** sequence:
 
@@ -348,7 +373,7 @@ The full **graceful refresh** sequence:
    - **Discard**: drops the dirty content with a confirmation.
      Default: prompt the user with the choice.
 3. **Close all editor tabs and terminals** that hold FDs under `/workspace`, since their handles are pinned to the old branch. Tabs are tracked via `vscode.window.tabGroups`; terminals via `vscode.window.terminals` (matched by CWD).
-4. **Trigger the OS-level retarget** by calling `POST /api/v1/sessions/<new-task>/sandbox-retarget` on supported Model B platforms. The daemon performs the platform-appropriate retarget (Linux `open_tree`+`move_mount`, Windows `NtSetInformationProcess(ProcessDeviceMap)`), then **returns the change manifest** (added/modified/deleted/tree-replaced per path) computed from the AgentFS branch diff. macOS does not support Model B; the macOS task-focus command does not call daemon live retarget and instead opens or focuses the task's Model A window.
+4. **Trigger the OS-level retarget only for a registered retarget-capable window** by calling `POST /api/v1/sessions/<new-task>/sandbox-retarget`. The daemon performs the platform-appropriate retarget when all preconditions pass (Linux AH-created namespace + `open_tree`/`move_mount`, Windows AH-owned `ProcessDeviceMap`), then **returns the change manifest** (added/modified/deleted/tree-replaced per path) computed from the AgentFS branch diff. If the current window is not registered as retarget-capable, the extension does not call this endpoint; it uses Model A / D / C behavior instead.
 5. **Drive the file explorer and watchers off the manifest, not the OS notifications:**
    - For each `modified` path in the manifest, if a file watcher is registered, dispose and recreate it via `vscode.workspace.createFileSystemWatcher`. For each `deleted` path, dispose the watcher.
    - Refresh the file explorer with `vscode.commands.executeCommand('workbench.files.action.refreshFilesExplorer')`.
@@ -358,15 +383,15 @@ The full **graceful refresh** sequence:
 9. **Reopen editor tabs and terminals** at corresponding paths on the new branch. Terminal CWD is set to `/workspace` (the new branch).
 10. **Resume input** — close the modal.
 
-This is the same Model B refresh sequence on Linux and Windows; the only platform-specific work is at step 4 (which OS primitive the daemon uses). macOS stays on Model A (window-per-task) per the shared M36 decision record. The extension still flows through a single task-focus API, but the macOS branch opens or focuses another window instead of calling daemon live retarget. The change manifest is the single signal that drives steps 5–8; OS file-watcher events are ignored during the refresh window.
+This is the same Model B refresh sequence on Linux and Windows when VS Code was launched through an AH retarget-capable path; the only platform-specific work is at step 4 (which OS primitive the daemon uses). Ordinary user-launched windows do not run this sequence to change their workspace. They open/focus branch windows, update multi-root folders, or show virtual previews. The change manifest is the single signal that drives steps 5–8; OS file-watcher events are ignored during the refresh window.
 
 ### Models [status:proposed]
 
-Two production models, with one complementary read-only mechanism.
+Three production workspace models, with one read-only virtual-preview mechanism that is enabled in all of them.
 
-#### Model A — Window-per-task (recommended for MVP)
+#### Model A — Window-per-task / branch (recommended default)
 
-One VS Code window per active task, rooted at the task's branch path. Switching tasks = focusing (or opening) the window for the destination task. Same as v1 of this spec.
+One VS Code window per active task or branch, rooted at the task's branch path. Switching tasks = focusing (or opening) the window for the destination task. This is the default model for users who launch VS Code normally.
 
 Why this is the MVP recommendation:
 
@@ -374,25 +399,29 @@ Why this is the MVP recommendation:
 - **Editor-level coordination cost is much lower.** Each window owns its own LSP / watchers / terminal CWD from the start; there is no graceful-refresh sequence to maintain, no edge case where a misbehaving extension keeps a stale FD.
 - **The cost** — N tasks ≈ N extension hosts — is real but bounded; users with ≥ 10 simultaneous tasks rarely focus more than 2–3 at a time, and idle windows can be closed without losing daemon state.
 
-This is the recommended default for the MVP. Model B below adds the same-window experience on top, opt-in, and is delivered after Model A.
+This is the recommended default for the MVP and remains the simplest durable model after the MVP.
 
-#### Model B — Single-window live retarget (opt-in, Linux and Windows only)
+#### Model B — Retargetable AH-launched sandbox window (opt-in)
 
-The user runs **one** VS Code window. Selecting a different task in the sidebar performs the OS-level retarget + graceful refresh described above. Enabled by `agentHarbor.workspaceMode: "single-window-live-retarget"`. Default remains `"window-per-task"`.
+Agent Harbor launches **one** VS Code window in a retarget-capable sandbox. Selecting a different task in the sidebar performs the OS-level retarget + graceful refresh described above. Enabled by `agentHarbor.workspaceMode: "single-window-live-retarget"` only when the current window advertises `retarget_capable=true` in its daemon registration. Default remains `"window-per-task"`.
 
 Phased delivery (the _UX_ is identical on Linux and Windows once shipped; the engineering work is per-platform):
 
-- **Phase 1** (Linux): the daemon adds the `POST /api/v1/sessions/<id>/sandbox-retarget` endpoint; the daemon implementation uses `open_tree`+`move_mount`; the extension adds the graceful-refresh sequence behind a flag.
-- **Phase 2** (Windows): the Windows sandboxer switches from `subst` to `NtSetInformationProcess(ProcessDeviceMap)` for opted-in editors; the daemon's `sandbox-retarget` endpoint gains a Windows implementation.
-- **macOS**: no Model B phase. macOS users stay on Model A (window-per-task). See the macOS section above for the rationale.
+- **Phase 1** (Linux): the daemon keeps `POST /api/v1/sessions/<id>/sandbox-retarget`; the launcher starts VS Code in an AH-managed user + mount namespace; the daemon/helper uses `open_tree` + `move_mount` only for registered retarget-capable windows; the extension adds the graceful-refresh sequence behind a flag.
+- **Phase 2** (Windows): the Windows sandboxer switches retarget-capable editor launches from `subst` to an AH-owned `ProcessDeviceMap`; the daemon's `sandbox-retarget` endpoint gains a Windows success path.
+- **macOS**: no Model B phase. macOS users stay on Model A / D / C. See the macOS section above for the rationale.
 
-The MVP ships Model A first because Model A works on every OS today with no changes to the AgentFS adapter or sandbox launcher. Model B is a power-user feature on Linux and Windows: (a) materially more complex than Model A, (b) more failure modes (a misbehaving extension holding stale FDs can write to the old branch), (c) requires a small change to the sandbox launcher on Windows. macOS does not graduate to Model B because every viable in-place retarget primitive on macOS requires AH-controlled IDE startup, which we don't require. Done well on Linux and Windows, Model B lets a user with 20 active tasks keep a single VS Code window open and never window-switch.
+Model B is a power-user feature for users willing to launch VS Code through Agent Harbor. It is materially more complex than Model A/D, has more failure modes (a misbehaving extension holding stale FDs can write to the old branch), and must remain probe-gated until M34/M35 have positive platform results. It is not the answer for arbitrary already-running VS Code windows.
 
-#### Model C — Virtual filesystem provider for read-only preview
+#### Model C — Virtual branch provider for read-only preview
 
-Complementary to either A or B. The extension registers a `FileSystemProvider` for `agentfs:` URIs so the user can preview files on tasks they are not currently focused on, without switching. The provider asks the daemon for file content via `GET /api/v1/branches/<bid>/files/<path>` for local branches, and for foreign branches the daemon transparently lazy-fetches blobs over the content-addressed sync path defined in [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md). From the extension's perspective there is no difference between a local and a foreign branch — the daemon hides the locality.
+Enabled in every workspace mode. The extension registers a `FileSystemProvider` for `agentfs:` URIs so the user can preview files on tasks they are not currently focused on, without switching or mutating the current workspace. This is the primary mechanism for a VS Code instance that was not launched inside a branch to display useful information from another branch, snapshot, or imported remote branch.
 
-When the user opens an `agent-harbor://fs/branch/<bid>?host=<host>` OS-level URL, the extension's [URI handler](#uri-handler) asks the daemon to import the branch, receives a local mount path in return, and opens it as a regular `file://` workspace (Model A behaviour). This is the same code path as Model A; the URL handler is the entry point that triggers a remote import first.
+The provider asks the daemon for file content via `GET /api/v1/branches/<bid>/files/<path>` for local branches, and for foreign branches the daemon transparently lazy-fetches blobs over the content-addressed sync path defined in [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md). From the extension's perspective there is no difference between a local and a foreign branch — the daemon hides the locality.
+
+The provider is read-only by default and should be used for timeline cards, quick diffs, snapshot inspection, and remote-branch triage. It is not a primary workspace root: VS Code virtual workspaces disable or degrade terminals, debug, tasks, file watching, and many `Uri.fsPath`-dependent extensions.
+
+When the user opens an `agent-harbor://fs/branch/<bid>?host=<host>` OS-level URL, the extension's [URI handler](#uri-handler) asks the daemon to import the branch. If the user chooses full editing, the handler opens the resulting local mount path as a regular `file://` workspace (Model A / D behaviour). If the current instance is not branch-rooted and the user only needs to inspect a file, the handler can open the requested path as an `agentfs:` preview.
 
 #### Model D — Multi-root worktree workspace (opt-in)
 
@@ -423,15 +452,15 @@ Cons:
 - **Source Control panel clutter** at 5+ active tasks. The built-in Git extension renders each folder as a separate repository; long-standing issue [microsoft/vscode#251392](https://github.com/microsoft/vscode/issues/251392) requests a flat-mode SCM view for exactly this case. We can ship a small custom view that groups by task in our own SCM provider while the built-in provider stays as a fallback.
 - **`vscode.scm` does not let one extension nest multiple `SourceControl` instances under a parent header** — the worktree-as-child rendering in the built-in Git extension is internal. The extension's own per-task SCM groups will sit at top level, ordered by registration. Acceptable; visually distinct from Git's groups.
 
-This is offered as the opt-in `agentHarbor.workspaceMode: "multi-root-worktrees"` — _not_ the MVP default, but the recommended path for users who actively juggle 3–8 simultaneous tasks. It composes cleanly with Model C (read-only preview of tasks not currently in the workspace) and with Model A (right-click a task → "Open in new window" still available).
+This is offered as the opt-in `agentHarbor.workspaceMode: "multi-root-worktrees"` — _not_ the MVP default, but the recommended single-window path for ordinary user-launched VS Code when users actively juggle 3–8 simultaneous tasks. It composes cleanly with Model C (read-only preview of tasks not currently in the workspace) and with Model A (right-click a task -> "Open in new window" still available).
 
 #### Model selection: how to choose
 
-| Workspace mode                          | Best for                                                                                        | Cost                                                                                              | Defaults to     |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | --------------- |
-| `window-per-task` (Model A)             | 1–3 active tasks, isolation, simplicity                                                         | N extension hosts; window-switch ceremony                                                         | MVP default     |
-| `multi-root-worktrees` (Model D)        | 3–8 active tasks, side-by-side comparison, native VS Code worktree feel                         | LSP quirks (rust-analyzer in particular); SCM panel clutter at scale                              | Phase 2 opt-in  |
-| `single-window-live-retarget` (Model B) | ≥10 active tasks, monolithic-window preference, willingness to accept graceful-refresh ceremony | Most complex code path; failure modes for misbehaving extensions; per-OS sandbox-launcher changes | Phase 3+ opt-in |
+| Workspace mode                          | Best for                                                                                                 | Cost                                                                                            | Defaults to     |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | --------------- |
+| `window-per-task` (Model A)             | 1–3 active tasks, isolation, simplicity                                                                  | N extension hosts; window-switch ceremony                                                       | MVP default     |
+| `multi-root-worktrees` (Model D)        | 3–8 active tasks, side-by-side comparison, native VS Code worktree feel                                  | LSP quirks (rust-analyzer in particular); SCM panel clutter at scale                            | Phase 2 opt-in  |
+| `single-window-live-retarget` (Model B) | Retarget-capable AH-launched VS Code, >=10 active tasks, willingness to accept graceful-refresh ceremony | Most complex code path; failure modes for misbehaving extensions; AH-controlled launch required | Phase 3+ opt-in |
 
 Model C (the read-only `agentfs://` preview provider) is enabled in all three modes.
 
@@ -441,12 +470,15 @@ When the user is focused on Task A and clicks an `edited` card from Task B in th
 
 1. Default (`agentHarbor.openCrossTaskFiles: "preview"`): open the file as `agentfs://<task-B-branch>/<path>` in a read-only editor with a banner _"Read-only preview from Task B."_ (Model C.)
 2. With `"switch"`: depends on `agentHarbor.workspaceMode`:
-   - Under `"window-per-task"` (default): open a new window at Task B's branch (Model A).
-   - Under `"single-window-live-retarget"`: retarget the current window to Task B (Model B) and reveal the file there.
+   - Under `"window-per-task"` (default): open or focus a window at Task B's branch (Model A).
+   - Under `"multi-root-worktrees"`: add/focus Task B's branch folder in the current workspace (Model D) and reveal the file there.
+   - Under `"single-window-live-retarget"` with `retarget_capable=true`: retarget the current AH-launched sandbox window to Task B (Model B) and reveal the file there.
+   - Under `"single-window-live-retarget"` without `retarget_capable=true`: fall back to opening or focusing Task B's branch window; do not attempt post-hoc process retarget.
 
 ### What is explicitly out of scope [status:proposed]
 
-- **AgentFS-internal per-process FS view swap.** The [AgentFS Branch-Directory architecture](../AgentFS/Branch-Directory-Architecture.md) deliberately rejects that approach because of VFS-cache pollution. All Model B retargeting in this spec happens _above_ AgentFS — at the OS-mount layer on Linux or at the NT device-map layer on Windows. macOS does not support Model B.
+- **AgentFS-internal per-process FS view swap.** The [AgentFS Branch-Directory architecture](../AgentFS/Branch-Directory-Architecture.md) deliberately rejects that approach because of VFS-cache pollution. Branches stay distinct real paths; Model C is a read-only virtual preview layer, not a hidden AgentFS path-remapping mechanism.
+- **Retroactive retarget of arbitrary running IDEs.** The extension does not inject code into a user-launched VS Code process, move it into a new namespace, or rewrite the meaning of its existing workspace path. Model B only applies to AH-launched retarget-capable windows.
 - **External chroot retarget.** No Unix shipping today exposes a `chroot_pid()` syscall, and `chroot(2)` is not retroactively inherited by children that have already forked. The rejected macOS chroot-wrapper + FSKit mount-swap design required AH-controlled IDE startup; it is documented only as historical rationale for the M36 decision record.
 - **Transparent migration of open file descriptors.** On every platform, FDs the editor has already opened keep pointing at the old branch's files (or become dead-fs errors under `MNT_FORCE`). The extension closes them as part of the graceful-refresh sequence; this is not negotiable.
 - **A custom-scheme primary workspace** (`agentfs://...` as the only workspace folder). VS Code's [Virtual Workspaces guide](https://code.visualstudio.com/api/extension-guides/virtual-workspaces) is explicit that terminals, debug, tasks, and any `URI.fsPath`-dependent extension are disabled or broken when the workspace root is on a non-`file://` scheme. The extension wants those to work.
@@ -480,18 +512,18 @@ SOURCE CONTROL
 
 Contributed under the `agentHarbor.*` namespace, surfaced in VS Code's Settings UI:
 
-| Key                                       | Scope   | Default           | Description                                                                                                                                                                                                                                                    |
-| ----------------------------------------- | ------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agentHarbor.daemonUrl`                   | machine | (auto)            | Override the auto-discovered daemon URL.                                                                                                                                                                                                                       |
-| `agentHarbor.autoStartDaemon`             | machine | `true`            | Launch `ah webui --background` if not running.                                                                                                                                                                                                                 |
-| `agentHarbor.workspaceMode`               | window  | `window-per-task` | One of `window-per-task` (Model A) \| `multi-root-worktrees` (Model D) \| `single-window-live-retarget` (Model B). See [Task-to-Workspace Coupling](#task-to-workspace-coupling) for the tradeoffs; Model B requires the daemon's `sandbox-retarget` endpoint. |
-| `agentHarbor.sidebar.surface`             | machine | `both`            | One of `webview` \| `chat-sessions` \| `both`. `webview` uses only the bespoke sidebar; `chat-sessions` integrates only into Agent HQ via the proposed `chatSessionsProvider` API (Insiders / when stable); `both` ships them in parallel.                     |
-| `agentHarbor.openCrossTaskFiles`          | window  | `preview`         | `preview` \| `switch`. Controls cross-task file-open behaviour.                                                                                                                                                                                                |
-| `agentHarbor.sidebar.defaultExpanded`     | window  | `true`            | Whether the Active Tasks accordion starts expanded.                                                                                                                                                                                                            |
-| `agentHarbor.sidebar.activityCardDensity` | window  | `comfortable`     | `compact` \| `comfortable`. Matches the WebUI's density toggle.                                                                                                                                                                                                |
-| `agentHarbor.voiceInput.mode`             | window  | `disabled`        | `disabled` \| `click-to-talk` \| `hold-to-talk` \| `always-on`.                                                                                                                                                                                                |
-| `agentHarbor.theme`                       | window  | `follow-editor`   | `follow-editor` \| `light` \| `dark`. Maps to the WebUI's theme tokens.                                                                                                                                                                                        |
-| `agentHarbor.notifications.inputRequired` | machine | `notification`    | `silent` \| `notification` \| `modal`.                                                                                                                                                                                                                         |
+| Key                                       | Scope   | Default           | Description                                                                                                                                                                                                                                                                                               |
+| ----------------------------------------- | ------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agentHarbor.daemonUrl`                   | machine | (auto)            | Override the auto-discovered daemon URL.                                                                                                                                                                                                                                                                  |
+| `agentHarbor.autoStartDaemon`             | machine | `true`            | Launch `ah webui --background` if not running.                                                                                                                                                                                                                                                            |
+| `agentHarbor.workspaceMode`               | window  | `window-per-task` | One of `window-per-task` (Model A) \| `multi-root-worktrees` (Model D) \| `single-window-live-retarget` (Model B). See [Task-to-Workspace Coupling](#task-to-workspace-coupling) for the tradeoffs; Model B requires an AH-launched retarget-capable window and the daemon's `sandbox-retarget` endpoint. |
+| `agentHarbor.sidebar.surface`             | machine | `both`            | One of `webview` \| `chat-sessions` \| `both`. `webview` uses only the bespoke sidebar; `chat-sessions` integrates only into Agent HQ via the proposed `chatSessionsProvider` API (Insiders / when stable); `both` ships them in parallel.                                                                |
+| `agentHarbor.openCrossTaskFiles`          | window  | `preview`         | `preview` \| `switch`. Controls cross-task file-open behaviour.                                                                                                                                                                                                                                           |
+| `agentHarbor.sidebar.defaultExpanded`     | window  | `true`            | Whether the Active Tasks accordion starts expanded.                                                                                                                                                                                                                                                       |
+| `agentHarbor.sidebar.activityCardDensity` | window  | `comfortable`     | `compact` \| `comfortable`. Matches the WebUI's density toggle.                                                                                                                                                                                                                                           |
+| `agentHarbor.voiceInput.mode`             | window  | `disabled`        | `disabled` \| `click-to-talk` \| `hold-to-talk` \| `always-on`.                                                                                                                                                                                                                                           |
+| `agentHarbor.theme`                       | window  | `follow-editor`   | `follow-editor` \| `light` \| `dark`. Maps to the WebUI's theme tokens.                                                                                                                                                                                                                                   |
+| `agentHarbor.notifications.inputRequired` | machine | `notification`    | `silent` \| `notification` \| `modal`.                                                                                                                                                                                                                                                                    |
 
 [status:proposed] All settings persist via VS Code's standard configuration store. Per-task overrides are stored in workspace state.
 
@@ -516,15 +548,15 @@ Contributed commands (default keybindings; all rebindable):
 The extension registers a `vscode://` URI handler for the path `agent-harbor.agent-harbor/open`. The `agent-harbor://` OS-level handler ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)) translates `agent-harbor://task/<id>` and `agent-harbor://fs/branch/<bid>` URLs to `vscode://agent-harbor.agent-harbor/open?...`. The extension handles:
 
 - `?task=<id>` — focus or open a window for the task.
-- `?branch=<bid>[&host=<host>][&token=<t>]` — ask the daemon to import the branch (per [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md)), then open a window at the resulting local mount path.
-- `?snapshot=<sid>[&host=<host>][&token=<t>]` — same, for a snapshot. Opens in read-only mode (snapshots are immutable).
+- `?branch=<bid>[&host=<host>][&token=<t>]` — ask the daemon to import the branch (per [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md)), then either open a window at the resulting local mount path or open the requested file as an `agentfs:` preview.
+- `?snapshot=<sid>[&host=<host>][&token=<t>]` — same, for a snapshot. Snapshots open through read-only preview by default; the user may also open the materialized local mount as read-only workspace content when supported.
 - `?path=<path>` (combined with any of the above) — reveal/open that specific path within the branch/snapshot.
 
 On receipt, the extension:
 
 1. Ensures the daemon is reachable.
 2. For `task=`, looks up the task and finds its branch path. For `branch=` / `snapshot=`, asks the daemon to import the identifier (locally-known or cross-machine, per the URL's `host`/`token`) and waits for a local mount path. The webview shows a _Fetching branch…_ placeholder during the import.
-3. Focuses (or opens) a window rooted at that path, optionally revealing the requested `path=`.
+3. Focuses (or opens) a branch-rooted window/workspace folder when the user wants full editing, or opens `path=` through the `agentfs:` provider when the current instance is only previewing the branch/snapshot.
 
 ## Performance and Reliability
 
@@ -785,33 +817,33 @@ The REST and SSE contract is verified by the existing `js-libs/rest-client/` and
 | 9   | URI handler for `ah://task/...` and `agent-harbor://fs/...`.                                | Round-tripped with the OS-level `agent-harbor://` handler.                                                                                                                                                                                                  |
 | 10  | Multi-root worktree workspace (Model D).                                                    | Uses `vscode.workspace.updateWorkspaceFolders`; integrates with the built-in Git extension's worktree commands; contributes a "Scope to Focused Task" search action and `terminal.integrated.cwd` per folder to suppress the CWD picker in the common case. |
 | 11  | `chatSessionsProvider` integration.                                                         | Publishes tasks as chat sessions in Agent HQ; renders activity timeline as chat-session content; surfaces changed files in the Changes panel. Available on Insiders first; stable when the API graduates.                                                   |
-| 12  | Live-retarget — Linux (Model B, Phase 1).                                                   | Adds `POST /api/v1/sessions/<id>/sandbox-retarget` to the daemon; daemon uses `open_tree`+`move_mount`. Extension implements graceful refresh.                                                                                                              |
-| 13  | Live-retarget — Windows (Model B, Phase 2).                                                 | Windows sandboxer switches to `NtSetInformationProcess(ProcessDeviceMap)` for opted-in editors; daemon's `sandbox-retarget` gains a Windows implementation.                                                                                                 |
+| 12  | Retargetable AH-launched VS Code — Linux (Model B, Phase 1).                                | Launcher starts VS Code in an AH-managed user + mount namespace; daemon uses probe-gated `open_tree` + `move_mount`; extension implements graceful refresh.                                                                                                 |
+| 13  | Retargetable AH-launched VS Code — Windows (Model B, Phase 2).                              | Windows sandboxer switches retarget-capable launches to an AH-owned `ProcessDeviceMap`; daemon's `sandbox-retarget` gains a Windows implementation.                                                                                                         |
 | 14  | Marketplace + Open VSX publishing.                                                          | Phase 2.                                                                                                                                                                                                                                                    |
 
 Detailed sequencing belongs in a separate `.status.md` file once this PRD is approved.
 
 ## Risks
 
-| Risk                                                                                                        | Likelihood           | Impact           | Mitigation                                                                                                                                                                                                                                               |
-| ----------------------------------------------------------------------------------------------------------- | -------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Extracting `webui/shared/` is harder than expected because of SolidStart-only modules in shared components. | Medium               | High (blocks #3) | Audit early; carve out a SolidStart-free sub-tree before starting the extension.                                                                                                                                                                         |
-| Webview bundle size grows past the 250 KB budget.                                                           | Medium               | Medium           | Code-split per route within the webview; lazy-load the task-entry form.                                                                                                                                                                                  |
-| Window-per-task UX feels heavyweight to users running ≥3 simultaneous tasks.                                | Medium               | Medium           | Ship Model D (multi-root worktrees) as the first opt-in escape hatch — it requires no sandbox or AgentFS changes and reuses VS Code's worktree infrastructure. Model B (live retarget) is the deeper escape hatch for ≥10 active tasks.                  |
-| Model D's per-folder LSP behaviour degrades for rust-analyzer users with cross-toolchain tasks.             | Confirmed gap        | Medium           | Document the limitation; recommend Model A or Model B for cross-toolchain workflows; track [rust-analyzer#1104](https://github.com/rust-lang/rust-analyzer/issues/1104) for upstream fixes.                                                              |
-| The `chatSessionsProvider` API is proposed-only at extension time; ships on Insiders before stable.         | Medium               | Low              | Default `agentHarbor.sidebar.surface = "webview"` until the API graduates; `both` becomes the default once stable. The bespoke webview is always available as a fallback.                                                                                |
-| A misbehaving extension keeps stale FDs across a live retarget and writes to the previous branch.           | Medium under Model B | High             | Default to Model A; require explicit `agentHarbor.workspaceMode` opt-in for Model B; document the known set of LSPs / extensions verified safe; offer a "safe-extensions only" toggle.                                                                   |
-| macOS users feel under-served because they only get Model A.                                                | Medium               | Low              | Model A (window-per-task) is the MVP and works well in practice. The previously-planned macOS Model B (chroot-wrapper + FSKit mount-swap) required AH-controlled IDE startup which we don't require; risk accepted. Linux and Windows still get Model B. |
-| `vscode.git` extension API breaks across Cursor/Windsurf forks.                                             | Low                  | Medium           | Feature-detect; fall back to shelling out to `git`.                                                                                                                                                                                                      |
-| Daemon does not yet expose `GET /branches/<id>/files/<path>` — required for cross-task preview.             | Confirmed gap        | Medium           | Add the endpoint as part of milestone #7.                                                                                                                                                                                                                |
-| Some third-party language servers behave badly under multi-root mode.                                       | Medium               | Low              | Document; default to window-per-task.                                                                                                                                                                                                                    |
+| Risk                                                                                                        | Likelihood           | Impact           | Mitigation                                                                                                                                                                                                                                              |
+| ----------------------------------------------------------------------------------------------------------- | -------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Extracting `webui/shared/` is harder than expected because of SolidStart-only modules in shared components. | Medium               | High (blocks #3) | Audit early; carve out a SolidStart-free sub-tree before starting the extension.                                                                                                                                                                        |
+| Webview bundle size grows past the 250 KB budget.                                                           | Medium               | Medium           | Code-split per route within the webview; lazy-load the task-entry form.                                                                                                                                                                                 |
+| Window-per-task UX feels heavyweight to users running ≥3 simultaneous tasks.                                | Medium               | Medium           | Ship Model D (multi-root worktrees) as the first opt-in escape hatch — it requires no sandbox or AgentFS changes and reuses VS Code's worktree infrastructure. Model B is reserved for users willing to launch a retarget-capable sandbox window.       |
+| Model D's per-folder LSP behaviour degrades for rust-analyzer users with cross-toolchain tasks.             | Confirmed gap        | Medium           | Document the limitation; recommend Model A for full per-branch LSP isolation, or Model B only when the user explicitly uses an AH-launched retarget-capable window; track [rust-analyzer#1104](https://github.com/rust-lang/rust-analyzer/issues/1104). |
+| The `chatSessionsProvider` API is proposed-only at extension time; ships on Insiders before stable.         | Medium               | Low              | Default `agentHarbor.sidebar.surface = "webview"` until the API graduates; `both` becomes the default once stable. The bespoke webview is always available as a fallback.                                                                               |
+| A misbehaving extension keeps stale FDs across a live retarget and writes to the previous branch.           | Medium under Model B | High             | Default to Model A; make Model D the ordinary single-window escape hatch; require AH-launched retarget-capable registration for Model B; document the known set of LSPs / extensions verified safe.                                                     |
+| macOS users feel under-served because they do not get Model B.                                              | Medium               | Low              | Model A, Model D, and Model C work on macOS. The rejected macOS Model B path required AH-controlled IDE startup, which we do not require.                                                                                                               |
+| `vscode.git` extension API breaks across Cursor/Windsurf forks.                                             | Low                  | Medium           | Feature-detect; fall back to shelling out to `git`.                                                                                                                                                                                                     |
+| Daemon does not yet expose `GET /branches/<id>/files/<path>` — required for cross-task preview.             | Confirmed gap        | Medium           | Add the endpoint as part of milestone #7.                                                                                                                                                                                                               |
+| Some third-party language servers behave badly under multi-root mode.                                       | Medium               | Low              | Document; default to window-per-task.                                                                                                                                                                                                                   |
 
 ## Open Questions
 
 1. [status:open] Should `webui/shared/` extraction land before, alongside, or after the extension MVP? Landing it before is cleanest but slows time-to-first-demo.
 2. [status:open] Where does the `GET /api/v1/branches/<id>/files/<path>` endpoint live in the REST spec? It is not currently part of [REST API](../REST-Service/API.md). Proposed to add under the existing `/branches` resource; needs spec sign-off.
 3. [status:open] Remote-cluster support: should the extension's daemon discovery support a remote `ah webui` over HTTPS, or do we ship a separate "remote" mode? Probably the latter, paired with the existing [Remote-Mode](../Remote-Mode.md) spec.
-4. [status:open] The Windows sandbox launcher currently uses `subst` (per [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md)). Model B Phase 2 requires switching to `NtSetInformationProcess(ProcessDeviceMap)`. Should this become the default Windows sandbox approach unconditionally (so that retarget is always available), or stay opt-in to avoid disturbing the existing tested-good `subst` path? The Native API call is undocumented but stable since Windows 2000; Windows Server containers rely on it in production.
+4. [status:open] The Windows sandbox launcher currently uses `subst` (per [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md)). Model B Phase 2 requires AH-launched retarget-capable editors to use `NtSetInformationProcess(ProcessDeviceMap)`. Should that become the default Windows sandbox approach for AH-launched editors, or stay opt-in to avoid disturbing the existing tested-good `subst` path? The Native API call is undocumented but stable since Windows 2000; Windows Server containers rely on it in production.
 5. [status:open] LSP restart on retarget is currently per-language: should the extension carry a maintained list of known-good "tell LSP X to reload" commands, or rely on each LSP extension to react to `onDidChangeWorkspaceFolders`? The Explore research found most LSPs ignore that event in practice; a maintained list is probably necessary.
 6. [status:open] In Model A (window-per-task), how does cross-window focus work on Linux/Wayland where window activation is restricted? Likely needs a daemon-side notification ("user wants focus") plus an in-extension toast in the target window with a _Focus_ button as a fallback.
 7. [status:open] Should the extension auto-pin the focused task to the user's OS taskbar / Dock badge (via VS Code's badge API or a fallback) when input is required? Or only via VS Code notifications?

@@ -1,14 +1,14 @@
 ---
 title: Vim / Neovim Extension — Product Requirements and UI Specification
 status: proposed
-last_updated: 2026-05-11
+last_updated: 2026-05-18
 ---
 
 # Vim / Neovim Extension PRD
 
 ## Summary
 
-A plugin (`agent-harbor.nvim`, with a `vim/` compatibility shim) that surfaces Agent Harbor's task management and live agent-activity views inside (Neo)Vim, in a side panel that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [Emacs extension](Emacs-Extension-PRD.md). Selecting an active task in the panel flips the rest of the editor (`:cd`, file explorer, `:Gstatus`, terminals, search) onto that task's AgentFS branch.
+A plugin (`agent-harbor.nvim`, with a `vim/` compatibility shim) that surfaces Agent Harbor's task management and live agent-activity views inside (Neo)Vim, in a side panel that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [Emacs extension](Emacs-Extension-PRD.md). Selecting an active task in the panel re-roots the current tab/window (`:cd`, file explorer, `:Gstatus`, terminals, search) onto that task's AgentFS branch, while non-focused branches can be inspected through read-only daemon-backed scratch buffers.
 
 Neovim is the primary target — the implementation language is Lua, the UI uses floating windows and extmarks, and async I/O uses Neovim's native `vim.loop` (libuv) and `vim.system`. Vim 9 is supported best-effort with a smaller feature set; details in [Vim 9 Compatibility](#vim-9-compatibility).
 
@@ -240,7 +240,7 @@ A persistent statusline integration shows daemon health (`AH ●` / `AH ◐` / `
 
 This spec assumes Neovim/Vim is **the user's own editor**, run directly by the user — not a process the agent-harbor daemon launched into a sandbox. That keeps the design simple: switching tasks is an editor-level `:tcd` + buffer reload, and never needs an OS-level mount/device-map retarget because every AgentFS branch is already a real path on the user's filesystem. There is no Chromium-sandbox or extension-host constraint to fight.
 
-If a deployment chooses to launch Neovim _inside_ the agent-harbor sandbox (a power-user mode), the OS-level retarget path documented in the [VS Code spec's _Task-to-Workspace Coupling_ section](VS-Code-Extension-PRD.md#task-to-workspace-coupling) applies on Linux and Windows only. The characterization reports are [AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md) and [AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md). macOS does not support Model B or live in-window retarget at all; see [Editor-Support.md](Editor-Support.md) and the shared M36 decision record in [Editor-Support.milestones.org](Editor-Support.milestones.org). The sandboxed-Neovim power-user mode is therefore Linux/Windows-only. The same daemon `sandbox-retarget` endpoint is used; the change-manifest response (see [retarget protocol](Editor-Support.md#the-retarget-protocol)) drives the same surgical refresh described below.
+If a deployment chooses to launch Neovim _inside_ an AH retarget-capable sandbox (a power-user mode), the OS-level retarget path documented in the [VS Code spec's _Task-to-Workspace Coupling_ section](VS-Code-Extension-PRD.md#task-to-workspace-coupling) applies on Linux and Windows only. This is not a mechanism for retargeting an arbitrary already-running user Neovim; it only applies when AH launched the process with the required namespace/device-map preconditions. The characterization reports are [AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md) and [AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md). macOS does not support Model B or live in-window retarget at all; see [Editor-Support.md](Editor-Support.md) and the shared M36 decision record in [Editor-Support.milestones.org](Editor-Support.milestones.org). The sandboxed-Neovim power-user mode is therefore Linux/Windows-only. The same daemon `sandbox-retarget` endpoint is used; the change-manifest response (see [retarget protocol](Editor-Support.md#the-retarget-protocol)) drives the same surgical refresh described below.
 
 Whether or not Neovim is sandboxed, the plugin **does not rely on `:checktime` / `autoread` / `vim.uv.fs_event` to detect the branch change** — none of these reliably fire across an AgentFS-side branch swap, which is the same blind spot that affects VS Code's parcel-watcher and Emacs's `file-notify`. The change manifest is the canonical refresh signal.
 
@@ -281,11 +281,11 @@ Same exclusions as the Emacs spec: no live in-process remapping of a fixed path;
 
 When the user activates an `edited`/`read` card from a non-focused task:
 
-- Default behaviour (`config.cross_task_files = 'preview'`): open the file as read-only in a floating window with a banner extmark `Read-only preview from task <id>`.
+- Default behaviour (`config.cross_task_files = 'preview'`): open the file as read-only in a floating window with a banner extmark `Read-only preview from task <id>`. For local branch paths this can read the real file directly; for snapshots, remote branches, or instances not rooted in the branch, the plugin uses an `agent-harbor://branch/<bid>/<path>` or `agent-harbor://snapshot/<sid>/<path>` scratch buffer populated from daemon reads.
 - `'switch'`: re-root the tab to the foreign task, then open the file.
 - `'new-tab'`: create a new tab page, `:tcd` to the foreign task's branch, then open the file there.
 
-No virtual filesystem is needed — the AgentFS branch is already at a real path on disk; the plugin just opens the file from there.
+Preview buffers are not primary workspaces. In Neovim they are read-only buffers with stable `agent-harbor://...` names, `buftype=nofile` unless the daemon maps them to a safe local branch path, and buffer-local metadata that records branch/snapshot identity for diff actions. Vim 9 uses the same read-only scratch-buffer model with fewer UI affordances. Full editing, terminals, LSP roots, and git plugins use the real branch path by switching focus or opening a new tab/window.
 
 ## Git Plugin Integration [status:proposed]
 

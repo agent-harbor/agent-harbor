@@ -44,29 +44,33 @@
   black-box editor scenario before a user-visible milestone is marked complete.
 
   *Dependency graph (high level).* M0–M3 are foundation; every editor depends on
-  them. *Live-retarget prototyping (M34/M35) runs in parallel with the editor
-  MVPs from day one* — these milestones are the highest-uncertainty work in the
-  plan, and their results (observed FD survival, watcher behavior, cache
-  invalidation semantics) directly inform the per-editor Model B integration
-  milestones (M37/M38). They are deliberately frontloaded so the editor MVPs
-  can be designed against empirically-characterized OS primitives rather than
-  spec-derived guesses. *macOS does not get a Model B probe or integration*:
-  Model B on macOS would require launching the IDE under an AH-controlled
-  chroot wrapper, which we do not require of end users. macOS gets Model A
-  (window-per-task) only. M36 is retained as a decision-record milestone
-  documenting why. Cross-machine sharing (M28–M33, M39–M40) is an independent
-  long-running track. The three editor MVPs (M4–M8 VS Code, M9–M12 Emacs,
-  M13–M16 Vim) develop in parallel once foundation lands.
+  them. *Retarget-capable sandbox prototyping (M34/M35) runs in parallel with
+  the editor MVPs from day one* — these milestones are the highest-uncertainty
+  work in the plan, and their results (observed FD survival, watcher behavior,
+  cache invalidation semantics) directly inform the optional per-editor Model B
+  integration milestones (M37/M38). They are deliberately frontloaded so the
+  sandboxed power-user path can be designed against empirically-characterized
+  OS primitives rather than spec-derived guesses. They are not prerequisites for
+  the ordinary user-launched editor model: Model A branch windows, Model D
+  multi-root branch folders, and Model C virtual previews carry the main UX.
+  *macOS does not get a Model B probe or integration*: Model B on macOS would
+  require launching the IDE under an AH-controlled chroot wrapper, which we do
+  not require of end users. macOS gets branch windows, multi-root workspaces
+  where the editor supports them, and virtual previews. M36 is retained as a
+  decision-record milestone documenting why live retarget is absent.
+  Cross-machine sharing (M28–M33, M39–M40) is an independent long-running track.
+  The three editor MVPs (M4–M8 VS Code, M9–M12 Emacs, M13–M16 Vim) develop in
+  parallel once foundation lands.
 
   #+begin_example
   Foundation (M0-M3)
         │
         ├──── (PARALLEL TRACK, START EARLY) Live-retarget prototypes
-        │       ├──── Linux open_tree+move_mount + probe binary (M34)
-        │       ├──── Windows ProcessDeviceMap + probe binary (M35)
-        │       ├──── macOS: Model B not supported — Model A only (M36 = decision record)
-        │       └──── Per-editor Model B integration (M37 VS Code Linux/Windows,
-        │            M38 Emacs/Vim sandboxed mode Linux/Windows)
+        │       ├──── Linux AH-launched open_tree+move_mount + probe binary (M34)
+        │       ├──── Windows AH-launched ProcessDeviceMap + probe binary (M35)
+        │       ├──── macOS: Model B not supported (M36 = decision record)
+        │       └──── Optional per-editor Model B integration (M37 VS Code Linux/Windows,
+        │            M38 Emacs/Vim retarget-capable sandbox mode Linux/Windows)
         │       FEEDBACK: the probe binaries' characterization reports feed
         │                back into editor PRDs and constrain Model B's design
         │
@@ -156,9 +160,9 @@
     | Chunked-blob threshold    | 1 MiB                               | Reasonable for partial fetch + dedup                   |
     | Manifest serialization    | JSON (Cap'n Proto later)            | Phase 1 simplicity; binary later if size demands       |
     | Sync transport            | HTTP/1.1 over existing daemon       | Reuse ah webui's REST surface; no new transport        |
-    | Linux retarget primitive  | open_tree(2) + move_mount(2)        | Modern API; no namespace-attach gymnastics             |
-    | Windows retarget primitive| NtSetInformationProcess(ProcessDeviceMap) | Per-process; matches Windows Server silos pattern |
-    | macOS retarget primitive  | _Not supported_ (Model A only)                | Model B requires AH-controlled IDE launch (chroot-at-wrapper); rejected as a user-experience requirement |
+    | Linux retarget primitive  | AH-launched open_tree(2) + move_mount(2) | Requires a retarget-capable user + mount namespace created before editor launch |
+    | Windows retarget primitive| AH-launched NtSetInformationProcess(ProcessDeviceMap) | Requires an AH-owned device map and child propagation characterization |
+    | macOS retarget primitive  | _Not supported_                    | Model B requires AH-controlled IDE launch (chroot-at-wrapper); rejected as a user-experience requirement |
 
 * Milestones
 
@@ -1116,23 +1120,37 @@
 
 ** M23: Emacs + Vim cross-task preview (read-only buffer / float)
    :PROPERTIES:
-   :status: completed
+   :status: needs-update
    :depends_on: M3 M10 M14
    :END:
 
-   Same UX as M22 but for Emacs and Vim. No FileSystemProvider needed — the
-   AgentFS branch path is already real; the editor just opens with
-   =find-file-read-only= / =:edit ++readonly= and a banner.
+   Same UX as M22 but for Emacs and Vim. The existing completed path covers
+   local branch previews from real AgentFS paths. The updated requirement adds
+   editor-native virtual preview buffers for snapshots, remote branches, and
+   instances that are not rooted in the branch: Emacs file-name handlers /
+   daemon-backed read-only buffers and Vim/Neovim read-only scratch buffers
+   named with stable =agent-harbor://= URIs.
 
 *** Goal
 
-    - =cross-task-preview.yaml= passes in Emacs and Vim.
+    - =cross-task-preview.yaml= passes in Emacs and Vim for local branch paths.
+    - Additional virtual-preview scenarios prove daemon-backed reads for
+      branch/snapshot URIs without changing the focused editor root.
 
 *** Deliverables
-    - [X] Emacs: clicking an =edited= card from a non-focused task opens the
-      file in a read-only buffer with =default-directory= set to the foreign
-      branch and a header-line warning.
-    - [X] Neovim: floating window with extmark banner.
+    - [X] Emacs local branch preview: clicking an =edited= card from a
+      non-focused local task opens the file in a read-only buffer with a
+      header-line warning.
+    - [X] Neovim local branch preview: floating read-only view with an
+      extmark/banner for local task branch files.
+    - [ ] Emacs virtual preview: =agent-harbor://branch/<bid>/<path>= and
+      =agent-harbor://snapshot/<sid>/<path>= file-name handler backed by daemon
+      reads, read-only enforcement, and metadata linking the buffer to the
+      source branch/snapshot.
+    - [ ] Neovim/Vim virtual preview: read-only scratch buffer named
+      =agent-harbor://branch/<bid>/<path>= or
+      =agent-harbor://snapshot/<sid>/<path>=, populated from daemon reads, with
+      branch/snapshot metadata available to diff/checkpoint actions.
     - [X] Config knobs (=agent-harbor-cross-task-files= / =config.cross_task_files=)
       implement the PRD-declared modes: Emacs =preview= / =switch= /
       =new-frame=; Neovim =preview= / =switch= / =new-tab=, with unsupported
@@ -1147,6 +1165,14 @@
       file: tests/ide-e2e/vim/tests/scenario_cross_task_preview.rs
       description: Drives cross-task-preview.yaml in Neovim; non-focused task file opens are verified for preview, switch, and new-tab modes with branch-rooted file bytes matching daemon branch-file content
       status: passed 2026-05-15 with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-vim --test scenario_cross_task_preview=; real daemon + headless Neovim drove =cross-task-preview.yaml= for =config.cross_task_files= =preview= / =switch= / =new-tab=. Preview opened a read-only floating window with an extmark/banner and preserved focused task selection; switch and new-tab now first open that preview in the same Neovim process, then reopen the same buffer normally and assert stale preview vars/extmarks/read-only state are cleared and =modifiable= is true. The same test rejects unsupported =new-frame=. All modes matched SHA-256 bytes from =GET /api/v1/branches/{id}/files/config.txt= rather than the conflicting focused workspace file.
+    - test_name: scenario_emacs_virtual_branch_preview
+      file: tests/ide-e2e/emacs/tests/scenario_virtual_preview.rs
+      description: Open =agent-harbor://branch/<bid>/<path>= and =agent-harbor://snapshot/<sid>/<path>= from an Emacs instance rooted elsewhere; assert daemon-backed bytes, read-only enforcement, source metadata, and unchanged focused frame root
+      status: pending; required before M23 can return to completed.
+    - test_name: scenario_neovim_virtual_branch_preview
+      file: tests/ide-e2e/vim/tests/scenario_virtual_preview.rs
+      description: Open daemon-backed =agent-harbor://branch/<bid>/<path>= and =agent-harbor://snapshot/<sid>/<path>= scratch buffers from a Neovim instance rooted elsewhere; assert bytes, read-only/modifiable flags, extmark banner, metadata, and unchanged cwd/tab focus
+      status: pending; required before M23 can return to completed.
 
 ** M24: URI handlers — =agent-harbor://task/...= and =agent-harbor://fs/...=
    :PROPERTIES:
@@ -1587,20 +1613,28 @@
       description: CLI export/import dispatcher compiles with =full= mode and workspace clippy is clean.
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ah-cli --lib= and =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust=.
 
-** M34: Live-retarget prototype + characterization — Linux
+** M34: Retarget-capable sandbox prototype + characterization — Linux
    :PROPERTIES:
    :status: blocked
    :depends_on: M3
    :END:
 
-   *Frontloaded with the editor MVPs.* Implements the daemon-side Linux
-   retarget (=open_tree= + =setns= + =move_mount= against an editor's existing
-   mount namespace, followed by =umount2(MNT_DETACH)= of the old mount), and
-   delivers a controlled **probe binary** (=tests/ide-e2e/retarget-probe/=)
-   that we use to characterize *exactly* what happens during a swap before any
-   editor commits design decisions to it. The existing sandbox launcher
-   already does =unshare(CLONE_NEWNS) + mount --make-private /= so no launcher
-   changes are required.
+   *Frontloaded with the editor MVPs.* Implements and characterizes only the
+   AH-launched Linux retarget path: the editor must already be running in an
+   AH-created user + mount namespace with a stable =/workspace= bind mount and
+   the daemon/helper must hold the capabilities required in that namespace. The
+   daemon-side sequence is =open_tree= + =setns= + =move_mount= against that
+   existing AH-managed mount namespace, followed by =umount2(MNT_DETACH)= of
+   the old mount. The milestone also delivers a controlled **probe binary**
+   (=tests/ide-e2e/retarget-probe/=) that characterizes *exactly* what happens
+   during a swap before any editor commits design decisions to it.
+
+   This milestone explicitly does *not* attempt to retarget an arbitrary
+   already-running user-launched IDE. Linux =setns(2)= joins namespaces for the
+   calling thread and =unshare(2)= creates namespaces for the calling
+   process; neither API moves another process into a new namespace. Code
+   injection would still execute those calls inside the target process and is
+   not considered a reliable product path for multi-threaded Electron editors.
 
    This is a privileged feasibility milestone. It may be marked =blocked=
    until the daemon packaging and CI runner can provide the required namespace
@@ -1609,7 +1643,7 @@
 
 *** Why this is frontloaded
 
-    The whole Model B story rests on assumptions about what happens to open
+    The optional retarget-capable Model B story rests on assumptions about what happens to open
     FDs, inotify watches, mmap'd regions, mid-flight =open()= syscalls, and
     the kernel page cache during a swap. The spec captures these from
     documentation, but the *editor extensions cannot be safely designed*
@@ -1622,19 +1656,28 @@
 *** Goal
 
     - Calling =POST /sessions/<new-task>/sandbox-retarget= against the Linux
-      probe binary running in the AH sandbox swaps =/workspace= to the new
-      branch's directory; the probe records *every* observable side effect
-      and emits a structured report.
+      probe binary running in an AH-launched retarget-capable sandbox swaps
+      =/workspace= to the new branch's directory; the probe records *every*
+      observable side effect and emits a structured report.
     - The report becomes =specs/Public/AgentFS/Retarget-Behavior-Linux.md=
       and is referenced by the editor PRDs.
+    - The editor specs record the negative product decision for arbitrary
+      user-launched Linux IDEs: they use branch windows, multi-root folders,
+      and virtual previews rather than post-hoc namespace retarget.
 
 *** Deliverables
-    - [X] Daemon code path that opens the editor's =/proc/<pid>/ns/mnt= +
-      =ns/user= via =pidfd_open=, performs =setns=, executes =open_tree= +
-      =move_mount= sequence in a forked helper so the daemon thread is not
-      permanently moved. The path is gated by =AH_ENABLE_LINUX_SANDBOX_RETARGET=1=.
-      In this environment the real move cannot be executed because the runner
-      lacks =CAP_SYS_ADMIN= and mount namespace creation.
+    - [X] Daemon code path that opens the registered retarget-capable editor's
+      =/proc/<pid>/ns/mnt= + =ns/user= via =pidfd_open=, performs =setns=,
+      executes the =open_tree= + =move_mount= sequence in a forked helper so the
+      daemon thread is not permanently moved, and refuses unregistered or
+      non-retarget-capable PIDs. The path is gated by
+      =AH_ENABLE_LINUX_SANDBOX_RETARGET=1=. In this environment the real move
+      cannot be executed because the runner lacks =CAP_SYS_ADMIN= and mount
+      namespace creation.
+    - [X] Spec decision recorded: arbitrary already-running user-launched IDEs
+      are not valid Linux retarget targets. The product model for them is
+      branch-window/multi-root/virtual-preview, not code-injection namespace
+      manipulation.
     - [X] CAP_SYS_ADMIN handling: daemon must hold the right capabilities in
       the editor's user namespace; documented as a packaging requirement in
       =specs/Public/AgentFS/Retarget-Behavior-Linux.md= and surfaced as
@@ -1696,18 +1739,20 @@
       description: The characterization report at specs/Public/AgentFS/Retarget-Behavior-Linux.md exists, lints clean, and is cited by VS-Code-Extension-PRD.md / Emacs-Extension-PRD.md / Vim-Extension-PRD.md
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-retarget-probe=; the doc exists, records the blocked preflight evidence, and is cited by the VS Code, Emacs, and Vim PRDs.
 
-** M35: Live-retarget prototype + characterization — Windows
+** M35: Retarget-capable sandbox prototype + characterization — Windows
    :PROPERTIES:
    :status: blocked
    :depends_on: M3
    :END:
 
-   *Frontloaded with the editor MVPs.* Implements =NtSetInformationProcess(ProcessDeviceMap)=
-   retarget for Windows and runs the same probe-binary matrix as M34 to
-   characterize behavior under the per-process device-map swap. The Windows
-   sandbox launcher's =subst= mode is per-session and unsuitable for retarget;
-   this milestone adds a per-process device-map mode the launcher opts into
-   for retargetable editors.
+   *Frontloaded with the editor MVPs.* Implements
+   =NtSetInformationProcess(ProcessDeviceMap)= retarget for AH-launched
+   retarget-capable Windows editors and runs the same probe-binary matrix as
+   M34 to characterize behavior under the per-process device-map swap. The
+   Windows sandbox launcher's =subst= mode is per-session and unsuitable for
+   retarget; this milestone adds a per-process device-map mode the launcher
+   opts into for retargetable editors. It is not a product commitment to
+   mutate arbitrary user-launched VS Code windows.
 
    This is a privileged feasibility milestone. It can proceed only on Windows
    runners that allow the needed process-handle and device-map operations. Its
@@ -1716,8 +1761,9 @@
 
 *** Goal
 
-    - The same sandbox-retarget API works on Windows; a per-process =W:= drive
-      letter swaps to a different =\Device\AgentFS-<id>= mount.
+    - The same sandbox-retarget API works on Windows for an AH-launched
+      retarget-capable editor; a per-process =W:= drive letter swaps to a
+      different =\Device\AgentFS-<id>= mount.
     - The probe binary's Windows variant produces a characterization report
       mirroring the Linux one (=specs/Public/AgentFS/Retarget-Behavior-Windows.md=).
 
@@ -1794,9 +1840,10 @@
    path required launching the user's editor under an AH-controlled chroot
    wrapper (so the FSKit "current branch" mount could be swapped beneath it),
    and we have decided we will not ask end users to launch their IDE in a
-   special way. macOS therefore supports *Model A (window-per-task) only* —
-   AH opens a new IDE window per task with controlled start-up parameters,
-   and there is no in-window task switch.
+   special way. macOS therefore supports branch-window, multi-root workspace
+   where the editor supports it, and virtual-preview models, but no live
+   in-window retarget. AH opens or focuses a branch-rooted IDE window when the
+   user wants full editing, and virtual providers cover read-only inspection.
 
    This milestone exists so future contributors can find the rationale
    in-tree without having to reconstruct it from history. The corresponding
@@ -1813,7 +1860,8 @@
 
 *** Deliverables
     - [X] =specs/Public/Editor-Support/Editor-Support.md= platform table
-      records macOS as "not supported — Model A only" for Model B.
+      records macOS as "not supported" for Model B while still allowing
+      branch windows, multi-root workspaces, and virtual previews.
     - [X] =VS-Code-Extension-PRD.md=, =Emacs-Extension-PRD.md=, and
       =Vim-Extension-PRD.md= all reference this decision in their
       Task-to-Workspace Coupling sections.
@@ -1823,9 +1871,9 @@
 *** Verification
     - test_name: verify_macos_model_b_decision_recorded
       description: Editor-Support.md, the three editor PRDs, and Cross-Machine-Branch-Sharing.md all consistently state that macOS does not support Model B
-      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-retarget-probe verify_macos_model_b_decision_recorded=; the test verifies the overview platform table says macOS is Model A/window-per-task only, the VS Code/Emacs/Vim PRDs cite the shared M36 decision record, Cross-Machine-Branch-Sharing.md resolves the macOS FSKit current-branch/volume-teardown path, no relevant doc claims macOS daemon =sandbox-retarget= or chroot-sub-path mount swap performs live in-window retarget, and no =Retarget-Behavior-macOS.md= report exists.
+      status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-retarget-probe verify_macos_model_b_decision_recorded=; the test verifies the overview platform table says macOS has no live retarget, the VS Code/Emacs/Vim PRDs cite the shared M36 decision record, Cross-Machine-Branch-Sharing.md resolves the macOS FSKit current-branch/volume-teardown path, no relevant doc claims macOS daemon =sandbox-retarget= or chroot-sub-path mount swap performs live in-window retarget, and no =Retarget-Behavior-macOS.md= report exists.
 
-** M37: VS Code Model B — graceful refresh integration (Linux + Windows)
+** M37: VS Code Model B — retarget-capable graceful refresh (Linux + Windows)
    :PROPERTIES:
    :status: degraded
    :depends_on: M34 M35 M5
@@ -1834,8 +1882,11 @@
    Wire VS Code's =GracefulRefreshVM= and graceful-refresh sequence to call
    =sandbox-retarget= and apply the returned manifest (close FDs, revert
    dirty buffers per policy, re-arm watchers, synthesize LSP
-   =workspace/didChangeWatchedFiles=, restart known LSPs). *Linux and Windows
-   only*; macOS does not support Model B (see M36).
+   =workspace/didChangeWatchedFiles=, restart known LSPs) only when the current
+   VS Code window is registered as AH-launched and =retarget_capable=true=.
+   *Linux and Windows only*; macOS does not support Model B (see M36). Ordinary
+   user-launched VS Code windows use Model A branch windows, Model D multi-root
+   branch folders, and Model C virtual previews instead.
 
    *Design constraint*: this milestone is implemented *after* the
    characterization reports from M34 and M35 land. Those reports' findings
@@ -1846,10 +1897,13 @@
 
 *** Goal
 
-    - With =workspaceMode = single-window-live-retarget=, switching focused
-      task in the sidebar performs the OS-level swap + editor-level refresh
-      transparently; open editors for files modified between branches reload
-      automatically.
+    - With =workspaceMode = single-window-live-retarget= in an AH-launched
+      retarget-capable window, switching focused task in the sidebar performs
+      the OS-level swap + editor-level refresh transparently; open editors for
+      files modified between branches reload automatically.
+    - With the same setting in an ordinary user-launched window, the extension
+      refuses post-hoc retarget and falls back to opening/focusing the branch
+      window or using a virtual preview.
 
 *** Deliverables
     - [X] Setting =workspaceMode = single-window-live-retarget= surfaced.
@@ -1862,26 +1916,27 @@
     Implementation is present in VS Code with a host-side
     =GracefulRefreshVM=. Linux/Windows Model B is still degraded in this
     runner: M34/M35 recorded truthful =blocked= primitive feasibility, so the
-    VS Code integration records =osRetargetProven=false= and uses an explicit
-    manifest-driven editor-level reroot fallback when the daemon does not
-    return =retargeted=true=. The implementation does not claim OS-level
-    mount/device-map retarget proof unless the daemon response reports
-    =retargeted=true=.
+    VS Code integration records =osRetargetProven=false= for the test harness
+    retarget route. The implementation must not treat this route as supported
+    for arbitrary user-launched windows; it only becomes a real Model B success
+    when daemon registration and response both prove =retarget_capable=true=
+    and =retargeted=true=.
 
     Focused WDIO verification passes against the extension-host live-retarget
-    route. The tests prove the manifest-only fallback path, no window reload,
+    route. The tests prove the manifest-only fallback path for the registered
+    route, no window reload,
     daemon =sandbox-retarget= call accounting, exact dirty text-buffer stash
     bytes, manifest-driven workspace reroot, open-editor refresh, synthetic
     watcher evidence, best-effort LSP restart, git refresh, and files explorer
     refresh. The milestone remains degraded rather than complete because this
     runner still cannot prove the lower-level OS retarget primitive from
     M34/M35; it only proves the VS Code graceful-refresh behavior when the
-    daemon returns =manifest-only= or =blocked=.
+    daemon returns =manifest-only= or =blocked= for a retarget-capable route.
 
 *** Verification
     - test_name: e2e_vscode_model_b_live_retarget
       file: ide-plugins/vscode/test/wdio/specs/workspace/live-retarget.e2e.ts
-      description: With workspaceMode=single-window-live-retarget, focusing a different task calls sandbox-retarget, workspace bytes/hash change to the new branch, the open editor refreshes, manifest-equivalent watcher/LSP/git/explorer refresh evidence is recorded, and the window is not reloaded
+      description: With workspaceMode=single-window-live-retarget in a registered retarget-capable window, focusing a different task calls sandbox-retarget, workspace bytes/hash change to the new branch when retarget succeeds or via the explicit registered fallback in degraded test mode, the open editor refreshes, manifest-equivalent watcher/LSP/git/explorer refresh evidence is recorded, and the window is not reloaded
       status: passed
       evidence: 2026-05-16 local WDIO run passed with TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh; fallback path recorded retargetStatus=manifest-only and osRetargetProven=false
     - test_name: e2e_vscode_model_b_dirty_buffer_stash
@@ -1890,16 +1945,19 @@
       status: passed
       evidence: 2026-05-16 local WDIO run passed with TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh; stash was read back from the previous task and target branch text remained clean
 
-** M38: Emacs + Vim sandboxed-mode operation under Model B (Linux + Windows)
+** M38: Emacs + Vim retarget-capable sandbox mode under Model B (Linux + Windows)
    :PROPERTIES:
    :status: degraded-blocked
    :depends_on: M12 M16 M34 M35
    :END:
 
-   Optional power-user mode where Emacs or Neovim is launched inside the AH
-   sandbox and the daemon retargets the mount under it. *Linux and Windows
-   only*; macOS does not support Model B (see M36), so this milestone does
-   not add a macOS sandboxed-editor pathway. The editor-side graceful-refresh
+   Optional power-user mode where Emacs or Neovim is launched inside an AH
+   retarget-capable sandbox and the daemon retargets the mount under it.
+   *Linux and Windows only*; macOS does not support Model B (see M36), so this
+   milestone does not add a macOS sandboxed-editor pathway. This is not a
+   mechanism for retargeting an arbitrary already-running Emacs or Neovim
+   instance; ordinary user-launched instances re-root to real branch paths and
+   use virtual read-only buffers for previews. The editor-side graceful-refresh
    sequence (M12 / M16) is already implemented; this milestone adds the
    launcher pathway and the sandboxed-mode UX (e.g. a "running sandboxed"
    indicator on the header line / statusline).
