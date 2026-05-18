@@ -4,7 +4,7 @@ status: In Progress
 last_updated: 2026-05-18
 ---
 
-<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS WER CER -->
+<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS WER CER ggml -->
 
 # Voice Local Backends Status
 
@@ -15,7 +15,7 @@ Tracks implementation progress for
 
 - [x] L1 - Backend Contracts And Registry
 - [x] L2 - Synthetic Audio Fixtures And Metrics
-- [ ] L3 - Hardened Whisper Local ASR
+- [x] L3 - Hardened Whisper Local ASR
 - [ ] L4 - Local TTS Baseline
 - [ ] L5 - VAD And End-Of-Utterance
 - [ ] L6 - Streaming ASR Candidate
@@ -194,12 +194,118 @@ Independent review verification on 2026-05-18:
     gates, AgentFS provider support, PTY resource catalog coverage, editor
     retarget documentation/e2e tests, and ACP model merge coverage.
 
+## L3 Completion Notes
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Made `whisper-local` a registry-backed ASR provider by implementing
+  `AsrBackend` for `WhisperLocalProvider` while preserving the legacy
+  `TranscriptionProvider` compatibility path.
+- Added registry/config parsing for Whisper model selection, explicit cache
+  directories, language, prompt, and context hints.
+- Added deterministic missing-model errors that include the expected cache path,
+  model filename, source URL, and pinned SHA-256 checksum.
+- Added a pinned Whisper model manifest for `tiny`, `base`, and opt-in `small`;
+  `tiny` and `base` are the developer-friendly defaults.
+- Added real Whisper segment and timing extraction through `whisper-rs` when the
+  `local-whisper` feature is enabled, including configured language/prompt
+  propagation.
+- Added `ah voice transcribe --backend whisper-local --file ...` with model,
+  cache, language, and prompt options while keeping positional-file
+  compatibility.
+- Preserved `ah task --voice-prompt-file` compatibility and added mock task
+  manager coverage proving the transcribed prompt becomes launched task content.
+- Kept default coverage free of microphone, network, downloads, and real local
+  model requirements; the real Whisper slow lane is explicit opt-in through
+  `AH_VOICE_L3_REAL_WHISPER_MODEL`.
+
+Changed files for L3:
+
+- `Cargo.lock`
+- `crates/ah-voice/Cargo.toml`
+- `crates/ah-voice/src/config.rs`
+- `crates/ah-voice/src/lib.rs`
+- `crates/ah-voice/src/model_manager.rs`
+- `crates/ah-voice/src/registry.rs`
+- `crates/ah-voice/src/whisper_local.rs`
+- `crates/ah-voice/tests/local_backend_l3.rs`
+- `crates/ah-cli/src/voice.rs`
+- `crates/ah-cli/src/task.rs`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run:
+
+- `cargo fmt --package ah-voice --package ah-cli`
+  - Result: passed.
+- `cargo check -p ah-voice --features local-whisper`
+  - Result: passed.
+- `cargo check -p ah-voice`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 51 tests passed, 0 skipped.
+- `scripts/run-test-suite.sh cargo nextest run -p ah-cli --profile single -E 'test(/parses_voice_transcribe_backend_and_file_flags|rejects_duplicate_transcribe_file_sources|voice_transcribe_whisper_local_file_reports_missing_model_deterministically|voice_prompt_file_uses_transcription_provider_compatibility_path|voice_prompt_file_transcript_is_launched_task_content_with_mock_manager/)'`
+  - Result: 5 targeted tests passed. Nextest reported 1216 skipped because the
+    command intentionally filtered to L3 CLI/task voice tests.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run`
+  - Result: passed but not meaningful for L3 validation because `prek` stashed
+    all unstaged changes and then found no files to check.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md crates/ah-voice/tests/local_backend_l3.rs`
+  - Result: failed outside L3 logic. The `clippy` hook failed building
+    `ah-tier1` because `fontconfig.pc` was not found by pkg-config in this
+    hook environment. Other scoped hooks passed: Windows lock verification,
+    large-file check, merge-conflict check, `cspell`, Markdown lint, Prettier,
+    `cargo fmt`, SPDX headers, and Taplo.
+
+Independent review verification on 2026-05-18:
+
+- Inspected L3 diff and confirmed no ignored L3 tests and no default dependency
+  on microphone, network, downloads, or real local Whisper models.
+- Verified pinned Hugging Face LFS metadata for `ggml-tiny.bin`,
+  `ggml-base.bin`, and `ggml-small.bin` against the manifest SHA-256 values and
+  sizes.
+- `cargo fmt --package ah-voice --package ah-cli --check`
+  - Result: passed.
+- `cargo check -p ah-voice --features local-whisper`
+  - Result: passed.
+- `cargo check -p ah-voice`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 51 tests passed, 0 skipped.
+- `scripts/run-test-suite.sh cargo nextest run -p ah-cli --profile single -E 'test(/parses_voice_transcribe_backend_and_file_flags|rejects_duplicate_transcribe_file_sources|voice_transcribe_whisper_local_file_reports_missing_model_deterministically|voice_prompt_file_uses_transcription_provider_compatibility_path|voice_prompt_file_transcript_is_launched_task_content_with_mock_manager/)'`
+  - Result: 5 targeted tests passed. Nextest reported 1216 skipped because the
+    command intentionally filtered to L3 CLI/task voice tests.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md crates/ah-voice/tests/local_backend_l3.rs`
+  - Result: failed outside L3 logic. The `clippy` hook failed building
+    `ah-tier1` because `fontconfig.pc` was not found by pkg-config in this hook
+    environment. Other scoped hooks passed.
+- `prek run`
+  - Result: passed but not meaningful for L3 validation because it stashed all
+    unstaged changes and then found no files to check.
+- `just test-rust`
+  - Result: failed outside L3 logic after running 12994 tests: 12976 passed, 14
+    failed, 4 timed out, 67 skipped, 3 slow, and 18 leaky. The failures and
+    timeouts were outside `ah-voice` and the L3 CLI/task voice tests: REST/API
+    parity and OpenAPI contract coverage, AgentFS provider availability, PTY
+    resource catalog coverage, editor retarget documentation gates, unified
+    REST coverage gates, Neovim/Emacs editor e2e scenarios, `ah-mux` wezterm
+    GUI setup, and ACP model merge coverage.
+
 ## Open Follow-Ups
 
 - Track the unrelated full-suite failures and the `prek --files` fontconfig hook
-  environment issue separately; neither failure is caused by L1/L2 voice
+  environment issue separately; neither failure is caused by L1/L2/L3 voice
   backend code.
 - Expand from deterministic clean fixture audio to a real-spoken corpus during
   production hardening; this is not an MVP blocker.
-- L3 should wrap the existing Whisper provider as a registry-backed
-  `AsrBackend` with model manifest and missing-model error coverage.

@@ -8,11 +8,13 @@
 //! URL, then fetch the file with curl or the CLI download command.
 
 use crate::{Result, VoiceError};
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 use tracing::debug;
 
 /// Available Whisper model sizes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhisperModel {
     /// Tiny model (~75MB, fastest, lowest accuracy)
     Tiny,
@@ -23,34 +25,110 @@ pub enum WhisperModel {
 }
 
 impl WhisperModel {
+    /// Stable model id used by config and CLI options.
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Tiny => "tiny",
+            Self::Base => "base",
+            Self::Small => "small",
+        }
+    }
+
     /// Get the filename for this model.
     pub fn filename(&self) -> &'static str {
-        match self {
-            Self::Tiny => "ggml-tiny.bin",
-            Self::Base => "ggml-base.bin",
-            Self::Small => "ggml-small.bin",
-        }
+        self.metadata().filename
     }
 
     /// Get the download URL from Hugging Face.
     pub fn download_url(&self) -> &'static str {
-        match self {
-            Self::Tiny => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
-            Self::Base => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-            Self::Small => {
-                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"
-            }
-        }
+        self.metadata().source_url
     }
 
     /// Approximate download size in bytes.
     pub fn size_bytes(&self) -> u64 {
-        match self {
-            Self::Tiny => 75_000_000,
-            Self::Base => 142_000_000,
-            Self::Small => 466_000_000,
+        self.metadata().size_bytes
+    }
+
+    /// Pinned manifest metadata for this model.
+    pub fn metadata(&self) -> &'static WhisperModelMetadata {
+        model_metadata(*self).expect("all WhisperModel variants have manifest metadata")
+    }
+
+    /// Developer-friendly default models. Larger models remain opt-in.
+    pub fn developer_defaults() -> &'static [Self] {
+        &[Self::Tiny, Self::Base]
+    }
+}
+
+impl fmt::Display for WhisperModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+impl FromStr for WhisperModel {
+    type Err = VoiceError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "tiny" | "ggml-tiny.bin" => Ok(Self::Tiny),
+            "base" | "ggml-base.bin" => Ok(Self::Base),
+            "small" | "ggml-small.bin" => Ok(Self::Small),
+            other => Err(VoiceError::Config(format!(
+                "Unsupported Whisper model '{other}'. Supported models: tiny, base, small"
+            ))),
         }
     }
+}
+
+/// Pinned model metadata for cache lookup and integrity checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WhisperModelMetadata {
+    pub id: &'static str,
+    pub filename: &'static str,
+    pub source_url: &'static str,
+    /// SHA-256 digest published through Hugging Face Git LFS metadata.
+    pub sha256: &'static str,
+    pub size_bytes: u64,
+    /// True for tiny/base defaults; false for larger opt-in models.
+    pub developer_default: bool,
+}
+
+const WHISPER_MODEL_MANIFEST: &[WhisperModelMetadata] = &[
+    WhisperModelMetadata {
+        id: "tiny",
+        filename: "ggml-tiny.bin",
+        source_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
+        sha256: "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+        size_bytes: 77_691_713,
+        developer_default: true,
+    },
+    WhisperModelMetadata {
+        id: "base",
+        filename: "ggml-base.bin",
+        source_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+        sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+        size_bytes: 147_951_465,
+        developer_default: true,
+    },
+    WhisperModelMetadata {
+        id: "small",
+        filename: "ggml-small.bin",
+        source_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+        sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+        size_bytes: 487_601_967,
+        developer_default: false,
+    },
+];
+
+/// Return the pinned Whisper model manifest.
+pub fn model_manifest() -> &'static [WhisperModelMetadata] {
+    WHISPER_MODEL_MANIFEST
+}
+
+/// Return manifest metadata for a model.
+pub fn model_metadata(model: WhisperModel) -> Option<&'static WhisperModelMetadata> {
+    WHISPER_MODEL_MANIFEST.iter().find(|metadata| metadata.id == model.id())
 }
 
 /// Get the default cache directory for Whisper models.
@@ -67,7 +145,12 @@ pub fn model_cache_dir() -> PathBuf {
 
 /// Get the path to a cached model, or None if not cached.
 pub fn cached_model_path(model: WhisperModel) -> Option<PathBuf> {
-    let path = model_cache_dir().join(model.filename());
+    cached_model_path_in(model, model_cache_dir())
+}
+
+/// Get the path to a cached model in an explicit cache directory.
+pub fn cached_model_path_in(model: WhisperModel, cache_dir: impl Into<PathBuf>) -> Option<PathBuf> {
+    let path = cache_dir.into().join(model.filename());
     if path.exists() { Some(path) } else { None }
 }
 
@@ -75,22 +158,29 @@ pub fn cached_model_path(model: WhisperModel) -> Option<PathBuf> {
 /// if needed.  Returns `Ok(path)` if the model file already exists, or an
 /// error with download instructions if it does not.
 pub fn ensure_model(model: WhisperModel) -> Result<PathBuf> {
-    if let Some(path) = cached_model_path(model) {
+    ensure_model_in(model, model_cache_dir())
+}
+
+/// Resolve a model in an explicit cache directory.
+pub fn ensure_model_in(model: WhisperModel, cache_dir: impl Into<PathBuf>) -> Result<PathBuf> {
+    let cache_dir = cache_dir.into();
+    if let Some(path) = cached_model_path_in(model, &cache_dir) {
         debug!(model = ?model, path = %path.display(), "Using cached model");
         return Ok(path);
     }
 
-    let cache_dir = model_cache_dir();
     std::fs::create_dir_all(&cache_dir)?;
 
     let dest = cache_dir.join(model.filename());
 
     Err(VoiceError::Model(format!(
-        "Whisper model {:?} not found at {}.\n\
+        "Whisper model '{}' not found at {}.\n\
+         Expected SHA-256: {}\n\
          Download it with:\n  \
          curl -L -o {} {}",
-        model,
+        model.id(),
         dest.display(),
+        model.metadata().sha256,
         dest.display(),
         model.download_url(),
     )))
@@ -99,7 +189,12 @@ pub fn ensure_model(model: WhisperModel) -> Result<PathBuf> {
 /// Return the expected local path for a model (without checking existence).
 /// Useful for callers that will download the model themselves.
 pub fn model_path(model: WhisperModel) -> PathBuf {
-    model_cache_dir().join(model.filename())
+    model_path_in(model, model_cache_dir())
+}
+
+/// Return the expected local path for a model in an explicit cache directory.
+pub fn model_path_in(model: WhisperModel, cache_dir: impl Into<PathBuf>) -> PathBuf {
+    cache_dir.into().join(model.filename())
 }
 
 #[cfg(test)]

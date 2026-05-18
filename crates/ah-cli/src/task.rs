@@ -2329,6 +2329,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn voice_prompt_file_uses_transcription_provider_compatibility_path() {
         let temp_dir = TempDir::new().unwrap();
         let audio_path = temp_dir.path().join("voice-prompt.wav");
@@ -2366,6 +2367,85 @@ mod tests {
             content,
             Some("run the compatibility regression".to_string()),
             "unexpected voice prompt content, log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn voice_prompt_file_transcript_is_launched_task_content_with_mock_manager() {
+        let temp_dir = TempDir::new().unwrap();
+        let audio_path = temp_dir.path().join("voice-prompt-launch.wav");
+        let wav_data = ah_voice::AudioRecorder::encode_wav(&[0.0; 1_600], 16_000)
+            .expect("encode launch integration test WAV");
+        fs::write(&audio_path, wav_data).expect("write launch integration test WAV");
+
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir).expect("create task test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "voice_prompt_file_transcript_is_launched_task_content_with_mock_manager-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        fs::write(&log_path, format!("audio_path={}\n", audio_path.display()))
+            .expect("write task test log");
+
+        let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
+            std::sync::Arc::new(ah_voice::FixtureAsrBackend::with_default_text(
+                "Harbor, please launch the transcribed task",
+            )),
+        );
+        let mut args = base_task_args();
+        args.voice_prompt_file = Some(audio_path);
+        args.voice_required_leader = Some("Harbor, please".to_string());
+
+        let prompt_content = args
+            .get_prompt_content()
+            .await
+            .expect("voice prompt file should transcribe through compatibility provider")
+            .expect("voice prompt content is present");
+        let processed_prompt = TaskCreateArgs::process_prompt(&prompt_content, "#");
+        assert_eq!(processed_prompt, "launch the transcribed task");
+
+        let manager = MockRestClient::with_delay(0);
+        let params = TaskLaunchParams::builder()
+            .starting_point(StartingPoint::RepositoryBranch {
+                repository: temp_dir.path().to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description(processed_prompt.clone())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "default".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }])
+            .agent_type(AgentSoftware::Codex)
+            .task_id("voice-prompt-launch-test".to_string())
+            .build()
+            .expect("build mock launch params from transcribed voice prompt");
+        let result = manager.launch_task(params).await;
+        assert!(
+            matches!(result, TaskLaunchResult::Success { .. }),
+            "mock manager should accept transcribed prompt launch, log={}",
+            log_path.display()
+        );
+
+        let launched = manager.get_launched_tasks().await;
+        assert_eq!(launched.len(), 1, "log={}", log_path.display());
+        assert_eq!(
+            launched[0].title,
+            processed_prompt,
+            "log={}",
             log_path.display()
         );
     }

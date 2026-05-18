@@ -4,7 +4,9 @@
 //! Voice backend configuration parsing and validation.
 
 use crate::fixtures::{FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID};
+use crate::whisper_local::WHISPER_LOCAL_BACKEND_ID;
 use serde::Deserialize;
+use std::path::PathBuf;
 
 /// Backend role in a voice pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,12 @@ pub enum VoiceConfigError {
         role: &'static str,
         backend_id: String,
     },
+    #[error("failed to initialize {role} backend id '{backend_id}': {message}")]
+    BackendInitialization {
+        role: &'static str,
+        backend_id: String,
+        message: String,
+    },
 }
 
 /// Parsed voice backend config.
@@ -75,6 +83,11 @@ pub struct VoiceBackendDefinition {
     pub id: String,
     pub kind: Option<String>,
     pub model: Option<String>,
+    pub cache_dir: Option<PathBuf>,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub context_hints: Vec<String>,
     pub runtime: Option<String>,
     pub voice: Option<String>,
     pub service: Option<String>,
@@ -183,7 +196,7 @@ fn validate_backend(
 
 /// Return whether an ASR backend id is available in the default build.
 pub fn is_supported_asr_backend_id(backend_id: &str) -> bool {
-    backend_id == FIXTURE_ASR_ID
+    matches!(backend_id, FIXTURE_ASR_ID | WHISPER_LOCAL_BACKEND_ID)
 }
 
 /// Return whether a TTS backend id is available in the default build.

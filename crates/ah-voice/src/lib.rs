@@ -20,7 +20,6 @@ pub mod registry;
 pub mod synthetic;
 pub mod transcript;
 pub mod transcription;
-#[cfg(feature = "local-whisper")]
 pub mod whisper_local;
 
 pub use backend::{

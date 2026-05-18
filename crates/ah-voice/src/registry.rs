@@ -9,6 +9,7 @@ use crate::fixtures::{
     FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID, FixtureAsrBackend, FixtureTtsBackend,
     FixtureVadBackend,
 };
+use crate::whisper_local::{WHISPER_LOCAL_BACKEND_ID, WhisperLocalProvider};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -42,6 +43,17 @@ impl VoiceBackendRegistry {
         for backend in &config.backends.asr {
             match backend.id.as_str() {
                 FIXTURE_ASR_ID => registry.register_asr(FixtureAsrBackend::default()),
+                WHISPER_LOCAL_BACKEND_ID => {
+                    let provider =
+                        WhisperLocalProvider::from_backend_definition(backend).map_err(|err| {
+                            VoiceConfigError::BackendInitialization {
+                                role: "asr",
+                                backend_id: backend.id.clone(),
+                                message: err.to_string(),
+                            }
+                        })?;
+                    registry.register_asr(provider);
+                }
                 id => {
                     return Err(VoiceConfigError::UnsupportedBackendId {
                         role: "asr",
