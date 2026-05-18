@@ -414,12 +414,18 @@ mod windows_cache_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        // The helper should fail because the path is blacklisted
+        // The helper should fail because the path is blacklisted. Require
+        // evidence the shim actually denied the CreateFileW (not a process
+        // crash that happens to also return non-zero).
         assert!(
-            !output.status.success()
-                || stderr.contains("Access is denied")
-                || stderr.contains("ERROR"),
+            !output.status.success(),
             "helper should fail with blacklisted path. exit={:?}, stdout={stdout}, stderr={stderr}",
+            output.status.code()
+        );
+        assert!(
+            stderr.contains("CreateFileW failed")
+                || stderr.contains("Access is denied"),
+            "helper must report CreateFileW denial. exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
         );
 
