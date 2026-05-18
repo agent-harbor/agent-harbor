@@ -353,16 +353,20 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
 
             // Under heavy parallel-test load, `opencode-local` takes noticeably
             // longer to finish its own initialize handshake than the
-            // access-point + mock-agent pair. opencode-local wraps a
-            // Node/tsx-based binary whose cold startup under CPU contention
-            // routinely runs past 60s. If we call `new_session` before
-            // opencode is fully advertising its models, the merged list only
-            // contains mock entries. Poll a few sessions until both upstreams
-            // are present, with a generous overall budget (60 × 2s = 120s).
-            // The final assertions still fail loudly if opencode never
-            // registers within the polling window.
+            // access-point itself. opencode-local wraps a Node/tsx-based binary
+            // whose cold startup under CPU contention routinely runs past 60s.
+            // If we call `new_session` before opencode is fully advertising its
+            // models, the merged list is short or empty. Poll a few sessions
+            // until both opencode upstreams have registered, with a generous
+            // overall budget (60 × 2s = 120s). The final assertions still fail
+            // loudly if opencode never registers within the polling window.
+            //
+            // NOTE: This test was originally written against a mock-agent +
+            // opencode-local pair; the break condition used to also require
+            // `has_mock`. After 324bbcc69 switched both upstreams to real
+            // opencode-local instances, the `has_mock` guard kept the loop
+            // running for the full 120s every time. Drop it.
             let mut models = Vec::new();
-            let mut has_mock = false;
             let mut opencode_count = 0usize;
             for attempt in 0..60 {
                 let session = client
@@ -378,18 +382,16 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
                     .map(|m| &m.available_models)
                     .cloned()
                     .unwrap_or_default();
-                has_mock = models.iter().any(|m| m.model_id.0.starts_with("mock-"));
                 opencode_count = models
                     .iter()
                     .filter(|m| m.model_id.0.to_lowercase().starts_with("opencode/"))
                     .count();
-                if has_mock && opencode_count >= 2 {
+                if opencode_count >= 2 {
                     break;
                 }
                 let _ = attempt;
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            let _ = has_mock;
             let _ = opencode_count;
 
             let model_ids = models
