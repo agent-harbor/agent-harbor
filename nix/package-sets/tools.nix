@@ -48,8 +48,19 @@
       # Re-wrap explicitly with `--set` so the SDK always finds the patched
       # `claude` from `pkgs.claude-code` (whose `.interp` points into the
       # Nix store).
+      # Keep the upstream version in the package name so callers that parse
+      # the binary path for a version string (e.g. the matrix harness's
+      # `detect_agent_version`, which expects `<name>-<version>` in the Nix
+      # store path) still see the real version. Without this the wrapped
+      # binary would resolve to `claude-agent-acp-fixed/bin/...`, the version
+      # detector would read "fixed" as the agent version, and the LLM API
+      # proxy's scenario engine would never match a real (version-aware)
+      # response set — every matrix-test prompt would block on the proxy's
+      # default 120s fallback timeout.
       claude-code-acp-package = pkgs.symlinkJoin {
-        name = "claude-agent-acp-fixed";
+        name = "${claude-code-acp-upstream.pname or "claude-agent-acp"}-${
+          claude-code-acp-upstream.version or "0"
+        }";
         paths = [ claude-code-acp-upstream ];
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postBuild = ''

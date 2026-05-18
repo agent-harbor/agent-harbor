@@ -754,8 +754,14 @@
       #
       # Re-wrap explicitly with `--set` so the SDK always finds the
       # properly-patched `claude` from `pkgs.claude-code`.
+      # Keep the upstream version in the package name so callers that parse
+      # the binary path for a version string (e.g. the matrix harness's
+      # `detect_agent_version`, which expects `<name>-<version>` in the Nix
+      # store path) still see the real version.
       claude-code-acp-bin = pkgs.symlinkJoin {
-        name = "claude-agent-acp-fixed";
+        name = "${claude-code-acp-package.pname or "claude-agent-acp"}-${
+          claude-code-acp-package.version or "0"
+        }";
         paths = [ claude-code-acp-package ];
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postBuild = ''

@@ -269,15 +269,30 @@ impl AgentType {
     pub fn detect_agent_version(&self) -> Option<String> {
         let binary = self.resolve_binary()?;
         let path_str = binary.to_str()?;
-        // Extract version from nix store path: .../name-VERSION/bin/...
-        // The binary name component in the nix path is "{pname}-{version}"
-        for bin_name in self.version_path_markers() {
-            let needle = format!("{}-", bin_name);
-            if let Some(after) = path_str.split(&needle).nth(1) {
-                let version = after.split('/').next()?;
-                if !version.is_empty() {
-                    return Some(format!("v{}-acp", version));
-                }
+        if let Some(version) = parse_nix_store_version(path_str, self.version_path_markers()) {
+            return Some(format!("v{}-acp", version));
+        }
+        // Fall back to peeking into wrapped bash scripts. Our nix overlay
+        // re-wraps `claude-agent-acp` with an explicit
+        // `CLAUDE_CODE_EXECUTABLE=...` exec line, and earlier iterations
+        // produced wrappers whose store path looked like
+        // `claude-agent-acp-fixed/bin/claude-agent-acp`. The naive nix-store
+        // parser then read "fixed" as the version, and the LLM API proxy's
+        // scenario engine couldn't match a real response set — every
+        // matrix-test claude prompt would block for 120s. Read the wrapper
+        // and recover the underlying `<pname>-<version>` store path so
+        // version detection survives any re-wrap.
+        //
+        // Search the full file with each marker in turn (not line-by-line
+        // with the full marker list): a Claude wrapper holds both
+        // `claude-code-2.1.137` (the CLAUDE_CODE_EXECUTABLE env line) and
+        // `claude-agent-acp-0.32.0` (the exec line). We want the ACP
+        // wrapper's version, which sits later under a longer marker, so the
+        // marker order in `version_path_markers` becomes the priority.
+        let contents = std::fs::read_to_string(&binary).ok()?;
+        for marker in self.version_path_markers() {
+            if let Some(version) = parse_nix_store_version(&contents, &[marker]) {
+                return Some(format!("v{}-acp", version));
             }
         }
         None
@@ -285,11 +300,38 @@ impl AgentType {
 
     fn version_path_markers(&self) -> &'static [&'static str] {
         match self {
-            AgentType::ClaudeCode => &["claude-code-acp", "claude-agent-acp", "claude-code"],
+            // Order matters when falling back to scanning wrapper-script
+            // contents: ACP-wrapper markers come first so we pick up the
+            // claude-agent-acp version instead of the wrapped claude-code
+            // executable's version.
+            AgentType::ClaudeCode => &["claude-agent-acp", "claude-code-acp", "claude-code"],
             _ => self.binary_names(),
         }
     }
+}
 
+/// Extract a `<name>-<version>` Nix store version from a path or text line.
+///
+/// Used by `detect_agent_version` to recover the upstream version from both
+/// the direct binary path and (as a fallback) from wrapper scripts that exec
+/// the real binary via a `/nix/store/<hash>-<name>-<version>/bin/<name>` path.
+fn parse_nix_store_version(path: &str, markers: &[&str]) -> Option<String> {
+    for marker in markers {
+        let needle = format!("{}-", marker);
+        for after in path.split(&needle).skip(1) {
+            let candidate = after.split(|c: char| c == '/' || c.is_whitespace()).next()?;
+            // Only accept candidates that begin with a digit — otherwise we
+            // pick up `claude-agent-acp-fixed`'s "fixed" or similar suffixes
+            // that aren't real versions.
+            if candidate.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+impl AgentType {
     /// Get the agent type identifier for the LLM API Proxy
     ///
     /// The proxy uses this to understand which agent it's serving and adjust
