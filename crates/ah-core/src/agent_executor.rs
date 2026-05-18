@@ -1239,9 +1239,11 @@ mod tests {
 
         let separator = args.iter().position(|arg| arg == "--").expect("record command separator");
         let inner = &args[separator + 1..];
+        // File stem matches "ah" on both unix (file_name = "ah") and Windows
+        // (file_name = "ah.exe").
         assert!(
             inner.len() >= 4
-                && Path::new(&inner[0]).ends_with("ah")
+                && Path::new(&inner[0]).file_stem().and_then(|s| s.to_str()) == Some("ah")
                 && inner[1] == "codex"
                 && inner[2] == "--no-record"
                 && inner[3] == "--no-sandbox",
