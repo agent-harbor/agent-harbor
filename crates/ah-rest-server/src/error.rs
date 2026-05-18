@@ -47,8 +47,19 @@ pub enum ServerError {
     #[error("Not found: {0}")]
     NotFound(String),
 
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
     #[error("Precondition failed: {0}")]
     PreconditionFailed(String),
+
+    #[error("Precondition failed: {detail}")]
+    PreconditionFailedWithDetails {
+        detail: String,
+        current_head: String,
+        current_head_content: String,
+        expected_head: String,
+    },
 
     #[error("Unsupported media type: {0}")]
     UnsupportedMediaType(String),
@@ -143,12 +154,38 @@ impl ServerError {
                 detail: msg.clone(),
                 errors: Default::default(),
             },
+            ServerError::Conflict(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/conflict".to_string(),
+                title: "Conflict".to_string(),
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
             ServerError::PreconditionFailed(msg) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/precondition-failed".to_string(),
                 title: "Precondition Failed".to_string(),
                 status: Some(StatusCode::PRECONDITION_FAILED.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),
+            },
+            ServerError::PreconditionFailedWithDetails {
+                detail,
+                current_head,
+                current_head_content,
+                expected_head,
+            } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/precondition-failed".to_string(),
+                title: "Precondition Failed".to_string(),
+                status: Some(StatusCode::PRECONDITION_FAILED.as_u16()),
+                detail: detail.clone(),
+                errors: std::collections::HashMap::from([
+                    ("currentHead".to_string(), vec![current_head.clone()]),
+                    (
+                        "currentHeadContentId".to_string(),
+                        vec![current_head_content.clone()],
+                    ),
+                    ("expectedHead".to_string(), vec![expected_head.clone()]),
+                ]),
             },
             ServerError::UnsupportedMediaType(msg) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/unsupported-media-type".to_string(),

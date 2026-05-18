@@ -8,7 +8,7 @@ use reqwest::{
     Client as HttpClient, Method, Response, StatusCode,
     header::{
         ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-        HeaderMap, RANGE,
+        HeaderMap, IF_MATCH, RANGE,
     },
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -764,6 +764,105 @@ impl RestClient {
             snapshot_id: header_to_string(&headers, "X-AH-Snapshot-Id"),
             path: header_to_string(&headers, "X-AH-File-Path"),
         })
+    }
+
+    /// Create or replace bytes in a task-management AgentFS branch head.
+    pub async fn write_agentfs_branch_file(
+        &self,
+        id: &str,
+        path: &str,
+        bytes: Vec<u8>,
+        expected_head: Option<&str>,
+    ) -> RestClientResult<BranchFsMutationResponse> {
+        let encoded_path = encode_file_path(path);
+        let url = self.base_url.join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?;
+        let mut request = self
+            .http_client
+            .request(Method::PUT, url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(bytes);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+        if let Some(expected_head) = expected_head {
+            request = request.header(IF_MATCH, format!("\"{expected_head}\""));
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(response.json::<BranchFsMutationResponse>().await?)
+    }
+
+    /// Create a directory in a task-management AgentFS branch head.
+    pub async fn create_agentfs_branch_directory(
+        &self,
+        id: &str,
+        path: &str,
+        expected_head: Option<&str>,
+    ) -> RestClientResult<BranchFsMutationResponse> {
+        let encoded_path = encode_file_path(path);
+        let url = self.base_url.join(&format!(
+            "/api/v1/branches/{}/directories/{}",
+            id, encoded_path
+        ))?;
+        let mut request = self.http_client.request(Method::POST, url);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+        if let Some(expected_head) = expected_head {
+            request = request.header(IF_MATCH, format!("\"{expected_head}\""));
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(response.json::<BranchFsMutationResponse>().await?)
+    }
+
+    /// Delete a file or empty directory from a task-management AgentFS branch head.
+    pub async fn delete_agentfs_branch_path(
+        &self,
+        id: &str,
+        path: &str,
+        expected_head: Option<&str>,
+    ) -> RestClientResult<BranchFsMutationResponse> {
+        let encoded_path = encode_file_path(path);
+        let url = self.base_url.join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?;
+        let mut request = self.http_client.request(Method::DELETE, url);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+        if let Some(expected_head) = expected_head {
+            request = request.header(IF_MATCH, format!("\"{expected_head}\""));
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(response.json::<BranchFsMutationResponse>().await?)
+    }
+
+    /// Move or rename a file or directory in a task-management AgentFS branch head.
+    pub async fn move_agentfs_branch_path(
+        &self,
+        id: &str,
+        request_body: &BranchFsMoveRequest,
+        expected_head: Option<&str>,
+    ) -> RestClientResult<BranchFsMutationResponse> {
+        let url = self.base_url.join(&format!("/api/v1/branches/{}/moves", id))?;
+        let mut request = self
+            .http_client
+            .request(Method::POST, url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(request_body)?);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+        if let Some(expected_head) = expected_head {
+            request = request.header(IF_MATCH, format!("\"{expected_head}\""));
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(response.json::<BranchFsMutationResponse>().await?)
     }
 
     /// Read raw bytes from a session's selected/head snapshot.

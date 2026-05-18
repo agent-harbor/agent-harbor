@@ -40,6 +40,8 @@ import type {
   AgentFsBranchFileDocument,
   AgentFsBranchInfo,
   AgentFsBranchStatusResponse,
+  BranchFsMoveRequest,
+  BranchFsMutationResponse,
   AuthMessageResponse,
   BillingPeriodSummary,
   ChangeRoleRequest,
@@ -258,6 +260,15 @@ function encodeBranchFilePath(path: string): string {
     .split('/')
     .map(segment => encodeURIComponent(segment))
     .join('/');
+}
+
+function toBranchFsBodyInit(bytes: Blob | ArrayBuffer | Uint8Array | string): BodyInit {
+  if (bytes instanceof Uint8Array) {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return copy.buffer;
+  }
+  return bytes;
 }
 
 function appendSessionFileQuery(params: URLSearchParams, query?: SessionFileQuery): void {
@@ -2431,6 +2442,84 @@ export class ApiClient {
     const filePath = response.headers.get('x-ah-file-path');
     if (filePath) document.path = filePath;
     return document;
+  }
+
+  /**
+   * Creates or replaces bytes in a task-management AgentFS branch head.
+   */
+  async writeAgentFsBranchFile(
+    id: string,
+    path: string,
+    bytes: Blob | ArrayBuffer | Uint8Array | string,
+    expectedHead?: string,
+  ): Promise<BranchFsMutationResponse> {
+    const headers: Record<string, string> = {
+      ...this.headers,
+      'Content-Type': 'application/octet-stream',
+    };
+    if (expectedHead) {
+      headers['If-Match'] = `"${expectedHead}"`;
+    }
+    return this.request(`/branches/${encodeURIComponent(id)}/files/${encodeBranchFilePath(path)}`, {
+      method: 'PUT',
+      headers,
+      body: toBranchFsBodyInit(bytes),
+    });
+  }
+
+  /**
+   * Creates a directory in a task-management AgentFS branch head.
+   */
+  async createAgentFsBranchDirectory(
+    id: string,
+    path: string,
+    expectedHead?: string,
+  ): Promise<BranchFsMutationResponse> {
+    const headers: Record<string, string> = { ...this.headers };
+    if (expectedHead) {
+      headers['If-Match'] = `"${expectedHead}"`;
+    }
+    return this.request(
+      `/branches/${encodeURIComponent(id)}/directories/${encodeBranchFilePath(path)}`,
+      { method: 'POST', headers },
+    );
+  }
+
+  /**
+   * Deletes a file or empty directory from a task-management AgentFS branch head.
+   */
+  async deleteAgentFsBranchPath(
+    id: string,
+    path: string,
+    expectedHead?: string,
+  ): Promise<BranchFsMutationResponse> {
+    const headers: Record<string, string> = { ...this.headers };
+    if (expectedHead) {
+      headers['If-Match'] = `"${expectedHead}"`;
+    }
+    return this.request(`/branches/${encodeURIComponent(id)}/files/${encodeBranchFilePath(path)}`, {
+      method: 'DELETE',
+      headers,
+    });
+  }
+
+  /**
+   * Moves or renames a file or directory in a task-management AgentFS branch head.
+   */
+  async moveAgentFsBranchPath(
+    id: string,
+    request: BranchFsMoveRequest,
+    expectedHead?: string,
+  ): Promise<BranchFsMutationResponse> {
+    const headers: Record<string, string> = { ...this.headers };
+    if (expectedHead) {
+      headers['If-Match'] = `"${expectedHead}"`;
+    }
+    return this.request(`/branches/${encodeURIComponent(id)}/moves`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(request),
+    });
   }
 
   /**

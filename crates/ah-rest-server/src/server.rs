@@ -347,13 +347,33 @@ impl Server {
                 "/snapshots/:id",
                 delete(handlers::snapshots::delete_snapshot),
             )
+            .route(
+                "/snapshots/:id/files/*path",
+                put(handlers::snapshots::reject_snapshot_mutation)
+                    .delete(handlers::snapshots::reject_snapshot_mutation),
+            )
+            .route(
+                "/snapshots/:id/directories/*path",
+                post(handlers::snapshots::reject_snapshot_mutation),
+            )
             // AgentFS task-management branches
             .route("/branches", get(handlers::branches::list_branches))
             .route("/branches", post(handlers::branches::create_branch))
             .route("/branches/:id/diff", get(handlers::branches::diff_branch))
             .route(
                 "/branches/:id/files/*path",
-                get(handlers::branches::read_branch_file),
+                get(handlers::branches::read_branch_file)
+                    .put(handlers::branches::write_branch_file)
+                    .delete(handlers::branches::delete_branch_path)
+                    .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            )
+            .route(
+                "/branches/:id/directories/*path",
+                post(handlers::branches::create_branch_directory),
+            )
+            .route(
+                "/branches/:id/moves",
+                post(handlers::branches::move_branch_path),
             )
             .route("/branches/:id", get(handlers::branches::get_branch))
             .route("/branches/:id", delete(handlers::branches::delete_branch))

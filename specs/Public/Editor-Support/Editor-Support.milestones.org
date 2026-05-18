@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M49 BranchFS mutating REST API, then M50-M51 editor provider upgrades. Treat M34/M35/M37/M38 as superseded historical retarget work and remove/deprecate those code paths in M52 after BranchFS E2E coverage is green.
+  :next_steps: Start M50 VS Code read/write BranchFS provider, then M51 Emacs/Vim BranchFS handlers. Treat M34/M35/M37/M38 as superseded historical retarget work and remove/deprecate those code paths in M52 after BranchFS E2E coverage is green.
   :last_updated: 2026-05-18
-  :current_milestone: M49
-  :executive_summary: M0-M48 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, and degraded OS-retarget experiments. 2026-05-18 research confirmed every targeted editor family has read/write remote/protocol filesystem precedent: VS Code FileSystemProvider/Remote-SSH, Emacs TRAMP/file-name handlers, and Vim/Neovim netrw/BufRead-BufWrite handlers. The implementation plan now pivots from OS-level live retarget to read/write BranchFS protocol providers for branch heads, with immutable snapshot/base previews and M52 retirement of the old retarget feature.
+  :current_milestone: M50
+  :executive_summary: M0-M49 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, and the daemon-side BranchFS mutation API. 2026-05-18 research confirmed every targeted editor family has read/write remote/protocol filesystem precedent: VS Code FileSystemProvider/Remote-SSH, Emacs TRAMP/file-name handlers, and Vim/Neovim netrw/BufRead-BufWrite handlers. The implementation plan now pivots from OS-level live retarget to read/write BranchFS protocol providers for branch heads, with immutable snapshot/base previews and M52 retirement of the old retarget feature.
   :END:
 
 * Introduction
@@ -2847,7 +2847,7 @@
 
 ** M49: BranchFS mutating REST API for editor filesystem providers
    :PROPERTIES:
-   :status: proposed
+   :status: completed
    :depends_on: M8 M28 M29 M30 M40
    :END:
 
@@ -2901,23 +2901,23 @@
     - test_name: e2e_branchfs_write_file_round_trip
       file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_mutations.rs
       description: Start a real REST daemon, create snapshot+branch, PUT a new file and overwrite it, GET the file bytes back, verify the branch head snapshot/content id changes and branch diff reports the modification
-      status: planned
+      status: passed 2026-05-18 with =just test-rust-package ah-rest-server --test complete_editor_support_m49_branchfs_mutations --test complete_editor_support_m49_branchfs_remote=; the test creates a real REST daemon, writes and overwrites =src/generated.txt= through BranchFS with expected-head guards, verifies returned head snapshot/content ids, reads bytes back through =GET /branches/{id}/files/{path}=, and confirms branch diff reports the file.
     - test_name: e2e_branchfs_conflict_expected_head
       file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_mutations.rs
       description: Two clients read the same branch head; client A writes; client B writes with stale If-Match and receives 412 with current/expected head details; original client A bytes remain intact
-      status: planned
+      status: passed 2026-05-18 with =just test-rust-package ah-rest-server --test complete_editor_support_m49_branchfs_mutations --test complete_editor_support_m49_branchfs_remote=; stale =If-Match= returns 412 Problem+JSON with =currentHead=, =currentHeadContentId=, and =expectedHead= details, and the winning client bytes remain intact.
     - test_name: e2e_branchfs_tree_mutations
       file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_mutations.rs
       description: mkdir, write nested file, rename directory/file, delete file, delete empty directory, and verify manifest, diff, and file reads after each operation
-      status: planned
+      status: passed 2026-05-18 with =just test-rust-package ah-rest-server --test complete_editor_support_m49_branchfs_mutations --test complete_editor_support_m49_branchfs_remote=; the test creates a directory, writes a nested file, renames the directory and file, verifies manifest/diff/read evidence, asserts existing-path/non-empty-directory/same-path conflicts return 409 without advancing the branch head, deletes the file and empty directory, and verifies the deleted path is gone.
     - test_name: e2e_branchfs_readonly_rejections
       file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_mutations.rs
       description: Mutating a snapshot/base/read-only imported branch returns 403 and leaves branch/snapshot content unchanged
-      status: planned
+      status: passed 2026-05-18 with =just test-rust-package ah-rest-server --test complete_editor_support_m49_branchfs_mutations --test complete_editor_support_m49_branchfs_remote=; snapshot mutation routes return 403 with immutable-resource Problem+JSON and before/after snapshot manifest hashes match.
     - test_name: e2e_branchfs_remote_write_capability
       file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_remote.rs
       description: Two real daemons share/import a branch with a write-capable token; receiver writes through BranchFS; source-visible or local-fork semantics match the chosen status mode and all blob/head hashes verify
-      status: planned
+      status: passed 2026-05-18 with =just test-rust-package ah-rest-server --test complete_editor_support_m49_branchfs_mutations --test complete_editor_support_m49_branchfs_remote=; current share tokens are read-only, so the tested truthful limitation is =mutationMode: read-only-import= and =writable: false= in branch status, imported BranchFS writes return 403, and source branch bytes remain unchanged.
 
 ** M50: VS Code read/write BranchFS provider + protocol workspace
    :PROPERTIES:

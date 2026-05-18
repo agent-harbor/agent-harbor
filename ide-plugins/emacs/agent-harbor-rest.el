@@ -81,8 +81,8 @@
    pairs
    "&"))
 
-(defun agent-harbor-rest--curl-json (method url &optional body)
-  "Fetch URL as JSON through curl using METHOD and optional JSON BODY."
+(defun agent-harbor-rest--curl-json (method url &optional body extra-headers)
+  "Fetch URL as JSON through curl using METHOD, optional JSON BODY, and EXTRA-HEADERS."
   (let* ((buffer (generate-new-buffer " *agent-harbor-curl*"))
          (args `("--noproxy" "*" "--fail-with-body" "--silent" "--show-error" "--location"
                  "--max-time" ,(number-to-string agent-harbor-rest-timeout)
@@ -92,6 +92,8 @@
               (setq args (append args
                                  `("--header" "Content-Type: application/json"
                                    "--data-binary" ,(agent-harbor-rest--encode-json body))))))
+         (_ (dolist (header extra-headers)
+              (setq args (append args `("--header" ,(format "%s: %s" (car header) (cdr header)))))))
          (status (unwind-protect
                      (apply #'call-process "curl" nil buffer nil
                             (append args (list url)))
@@ -108,12 +110,13 @@
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
-(defun agent-harbor-rest--url-json (method url &optional body)
-  "Fetch URL as JSON through url.el using METHOD and optional JSON BODY."
+(defun agent-harbor-rest--url-json (method url &optional body extra-headers)
+  "Fetch URL as JSON through url.el using METHOD, optional JSON BODY, and EXTRA-HEADERS."
   (let ((url-request-method method)
         (url-request-extra-headers
          (append '(("Accept" . "application/json"))
-                 (when body '(("Content-Type" . "application/json")))))
+                 (when body '(("Content-Type" . "application/json")))
+                 extra-headers))
         (url-request-data (and body (agent-harbor-rest--encode-json body)))
         (url-proxy-services nil))
     (let ((buffer (url-retrieve-synchronously url t nil agent-harbor-rest-timeout)))
@@ -128,8 +131,8 @@
             (agent-harbor-rest--json-from-current-buffer))
         (kill-buffer buffer)))))
 
-(defun agent-harbor-rest--plz-json (method url &optional body)
-  "Fetch URL as JSON through plz.el using METHOD and optional JSON BODY."
+(defun agent-harbor-rest--plz-json (method url &optional body extra-headers)
+  "Fetch URL as JSON through plz.el using METHOD, optional JSON BODY, and EXTRA-HEADERS."
   (unless (require 'plz nil t)
     (signal 'agent-harbor-rest-error '("plz is unavailable")))
   (plz (intern (downcase method)) url
@@ -137,25 +140,26 @@
           (json-parse-buffer :object-type 'alist :array-type 'list
                              :null-object nil :false-object :false))
     :headers (append '(("Accept" . "application/json"))
-                     (when body '(("Content-Type" . "application/json"))))
+                     (when body '(("Content-Type" . "application/json")))
+                     extra-headers)
     :body (and body (agent-harbor-rest--encode-json body))
     :timeout agent-harbor-rest-timeout))
 
-(defun agent-harbor-rest--json-once (method url &optional body)
-  "Fetch URL once using METHOD and optional BODY with the best backend."
+(defun agent-harbor-rest--json-once (method url &optional body extra-headers)
+  "Fetch URL once using METHOD, optional BODY, and EXTRA-HEADERS with the best backend."
   (cond
-   ((require 'plz nil t) (agent-harbor-rest--plz-json method url body))
-   ((executable-find "curl") (agent-harbor-rest--curl-json method url body))
-   (t (agent-harbor-rest--url-json method url body))))
+   ((require 'plz nil t) (agent-harbor-rest--plz-json method url body extra-headers))
+   ((executable-find "curl") (agent-harbor-rest--curl-json method url body extra-headers))
+   (t (agent-harbor-rest--url-json method url body extra-headers))))
 
-(defun agent-harbor-rest-json-request (method url &optional body retry-delays)
-  "Request URL as JSON with METHOD, optional BODY, and RETRY-DELAYS."
+(defun agent-harbor-rest-json-request (method url &optional body retry-delays extra-headers)
+  "Request URL as JSON with METHOD, optional BODY, RETRY-DELAYS, and EXTRA-HEADERS."
   (let ((delays (or retry-delays agent-harbor-rest-retry-delays))
         last-error)
     (catch 'done
       (while t
         (condition-case err
-            (throw 'done (agent-harbor-rest--json-once method url body))
+            (throw 'done (agent-harbor-rest--json-once method url body extra-headers))
           (error (setq last-error err)))
         (if delays
             (progn
@@ -174,12 +178,13 @@
     (signal 'agent-harbor-rest-error '("HTTP response did not contain headers")))
   (encode-coding-string (buffer-substring-no-properties (point) (point-max)) 'binary))
 
-(defun agent-harbor-rest--url-bytes (method url &optional body content-type)
-  "Fetch URL as raw bytes through url.el using METHOD, BODY, and CONTENT-TYPE."
+(defun agent-harbor-rest--url-bytes (method url &optional body content-type extra-headers)
+  "Fetch URL as raw bytes through url.el using METHOD, BODY, CONTENT-TYPE, and EXTRA-HEADERS."
   (let ((url-request-method method)
         (url-request-extra-headers
          (append '(("Accept" . "application/octet-stream"))
-                 (when content-type `(("Content-Type" . ,content-type)))))
+                 (when content-type `(("Content-Type" . ,content-type)))
+                 extra-headers))
         (url-request-data (and body (encode-coding-string body 'binary)))
         (url-proxy-services nil))
     (let ((buffer (url-retrieve-synchronously url t nil agent-harbor-rest-timeout)))
@@ -194,9 +199,9 @@
             (agent-harbor-rest--response-body-string))
         (kill-buffer buffer)))))
 
-(defun agent-harbor-rest-bytes-request (method url &optional body content-type)
-  "Request URL as raw bytes with METHOD, optional BODY, and CONTENT-TYPE."
-  (agent-harbor-rest--url-bytes method url body content-type))
+(defun agent-harbor-rest-bytes-request (method url &optional body content-type extra-headers)
+  "Request URL as raw bytes with METHOD, optional BODY, CONTENT-TYPE, and EXTRA-HEADERS."
+  (agent-harbor-rest--url-bytes method url body content-type extra-headers))
 
 (defun agent-harbor-rest--base-url (base-url)
   "Resolve BASE-URL or the discovered daemon endpoint."
@@ -340,6 +345,51 @@
                      "/branches/" (url-hexify-string branch-id)
                      "/files/" (url-hexify-string path))))
     (agent-harbor-rest-bytes-request "GET" url)))
+
+(defun agent-harbor-rest-write-branch-file (branch-id path bytes &optional expected-head base-url)
+  "Write BYTES to BRANCH-ID PATH, guarded by optional EXPECTED-HEAD."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/branches/" (url-hexify-string branch-id)
+                     "/files/" (url-hexify-string path)))
+        (headers (when expected-head `(("If-Match" . ,(format "\"%s\"" expected-head))))))
+    (agent-harbor-rest--decode-json-string
+     (decode-coding-string
+      (agent-harbor-rest-bytes-request
+       "PUT" url (encode-coding-string bytes 'binary) "application/octet-stream" headers)
+      'utf-8))))
+
+(defun agent-harbor-rest-create-branch-directory (branch-id path &optional expected-head base-url)
+  "Create directory PATH in BRANCH-ID, guarded by optional EXPECTED-HEAD."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/branches/" (url-hexify-string branch-id)
+                     "/directories/" (url-hexify-string path))))
+    (agent-harbor-rest-json-request
+     "POST" url nil nil
+     (when expected-head `(("If-Match" . ,(format "\"%s\"" expected-head)))))))
+
+(defun agent-harbor-rest-delete-branch-path (branch-id path &optional expected-head base-url)
+  "Delete PATH in BRANCH-ID, guarded by optional EXPECTED-HEAD."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/branches/" (url-hexify-string branch-id)
+                     "/files/" (url-hexify-string path)))
+        (headers (when expected-head `(("If-Match" . ,(format "\"%s\"" expected-head))))))
+    (agent-harbor-rest--decode-json-string
+     (decode-coding-string
+      (agent-harbor-rest-bytes-request "DELETE" url nil nil headers)
+      'utf-8))))
+
+(defun agent-harbor-rest-move-branch-path
+    (branch-id from to &optional overwrite expected-head base-url)
+  "Move FROM to TO in BRANCH-ID with OVERWRITE, guarded by optional EXPECTED-HEAD."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/branches/" (url-hexify-string branch-id) "/moves")))
+    (agent-harbor-rest-json-request
+     "POST" url `((from . ,from) (to . ,to) (overwrite . ,(if overwrite t :false))) nil
+     (when expected-head `(("If-Match" . ,(format "\"%s\"" expected-head)))))))
 
 (defun agent-harbor-rest-checkpoint-session (session-id message &optional base-url)
   "Create a checkpoint for SESSION-ID with MESSAGE from BASE-URL."

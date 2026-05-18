@@ -3794,6 +3794,28 @@ export interface AgentFsBranchFileDocument {
     path?: string;
     headers: Headers;
 }
+export interface BranchFsMoveRequest {
+    from: string;
+    to: string;
+    overwrite?: boolean;
+}
+export interface BranchFsHeadMetadata {
+    previousHeadSnapshotId: string;
+    headSnapshotId: string;
+    headContentId: string;
+}
+export interface BranchFsMutationResponse extends BranchFsHeadMetadata {
+    branchId: string;
+    operation: string;
+    path: string;
+    destinationPath?: string;
+}
+export interface BranchFsConflictMetadata {
+    branchId: string;
+    currentHeadSnapshotId: string;
+    currentHeadContentId: string;
+    expectedHead: string;
+}
 export interface AgentFsMaterializationStatus {
     state: string;
     filesTotal: number;
@@ -3834,6 +3856,9 @@ export interface AgentFsBranchStatusResponse {
     branchId: string;
     headSnapshotId: string;
     source: string;
+    writable: boolean;
+    mutationMode: string;
+    forkedFrom?: string;
     materialization: AgentFsMaterializationStatus;
     fetch: AgentFsFetchStatus;
     import?: AgentFsImportEvidence;

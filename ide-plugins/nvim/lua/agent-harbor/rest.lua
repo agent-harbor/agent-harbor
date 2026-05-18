@@ -61,7 +61,7 @@ local function path_escape(value)
   end))
 end
 
-local function plenary_request(method, url, body, timeout_ms)
+local function plenary_request(method, url, body, timeout_ms, expected_head)
   local ok, curl = pcall(require, "plenary.curl")
   if not ok then
     return nil, "plenary.curl is unavailable"
@@ -76,6 +76,9 @@ local function plenary_request(method, url, body, timeout_ms)
   if body ~= nil then
     opts.body = encode_json(body)
     opts.headers["Content-Type"] = "application/json"
+  end
+  if expected_head then
+    opts.headers["If-Match"] = '"' .. tostring(expected_head) .. '"'
   end
 
   local response
@@ -96,7 +99,7 @@ local function plenary_request(method, url, body, timeout_ms)
   return decode_json(response.body or "")
 end
 
-local function system_request(method, url, body, timeout_ms)
+local function system_request(method, url, body, timeout_ms, expected_head)
   if type(vim.system) ~= "function" then
     error("vim.system is required when plenary.curl is unavailable")
   end
@@ -124,6 +127,9 @@ local function system_request(method, url, body, timeout_ms)
       encode_json(body),
     })
   end
+  if expected_head then
+    vim.list_extend(args, { "--header", 'If-Match: "' .. tostring(expected_head) .. '"' })
+  end
   table.insert(args, url)
 
   local result = vim.system(args, { text = true }):wait(timeout_ms + 500)
@@ -142,7 +148,7 @@ local function system_request(method, url, body, timeout_ms)
   return decode_json(result.stdout or "")
 end
 
-local function system_bytes_request(method, url, body, timeout_ms, content_type)
+local function system_bytes_request(method, url, body, timeout_ms, content_type, expected_head)
   if type(vim.system) ~= "function" then
     error("vim.system is required for daemon byte requests")
   end
@@ -168,6 +174,9 @@ local function system_bytes_request(method, url, body, timeout_ms, content_type)
       "@-",
     })
   end
+  if expected_head then
+    vim.list_extend(args, { "--header", 'If-Match: "' .. tostring(expected_head) .. '"' })
+  end
   table.insert(args, url)
 
   local result = vim.system(args, { stdin = body, text = false }):wait(timeout_ms + 500)
@@ -189,16 +198,16 @@ end
 function M.json_request(method, url, body, opts)
   opts = opts or {}
   local timeout_ms = opts.timeout_ms or M.default_timeout_ms
-  local ok, result = pcall(plenary_request, method, url, body, timeout_ms)
+  local ok, result = pcall(plenary_request, method, url, body, timeout_ms, opts.expected_head)
   if ok and result ~= nil then
     return result
   end
-  return system_request(method, url, body, timeout_ms)
+  return system_request(method, url, body, timeout_ms, opts.expected_head)
 end
 
 function M.bytes_request(method, url, body, opts)
   opts = opts or {}
-  return system_bytes_request(method, url, body, opts.timeout_ms or M.default_timeout_ms, opts.content_type)
+  return system_bytes_request(method, url, body, opts.timeout_ms or M.default_timeout_ms, opts.content_type, opts.expected_head)
 end
 
 function M.get_json(url, opts)
@@ -298,6 +307,40 @@ function M.branch_file_content(base_url, branch_id, path, opts)
     "GET",
     M.api_base_url(base_url) .. "/branches/" .. path_escape(branch_id) .. "/files/" .. path_escape(path),
     nil,
+    opts
+  )
+end
+
+function M.write_branch_file(base_url, branch_id, path, bytes, opts)
+  return decode_json(M.bytes_request(
+    "PUT",
+    M.api_base_url(base_url) .. "/branches/" .. path_escape(branch_id) .. "/files/" .. path_escape(path),
+    bytes,
+    vim.tbl_extend("force", opts or {}, { content_type = "application/octet-stream" })
+  ))
+end
+
+function M.create_branch_directory(base_url, branch_id, path, opts)
+  return M.post_json(
+    M.api_base_url(base_url) .. "/branches/" .. path_escape(branch_id) .. "/directories/" .. path_escape(path),
+    nil,
+    opts
+  )
+end
+
+function M.delete_branch_path(base_url, branch_id, path, opts)
+  return decode_json(M.bytes_request(
+    "DELETE",
+    M.api_base_url(base_url) .. "/branches/" .. path_escape(branch_id) .. "/files/" .. path_escape(path),
+    nil,
+    opts
+  ))
+end
+
+function M.move_branch_path(base_url, branch_id, from, to, overwrite, opts)
+  return M.post_json(
+    M.api_base_url(base_url) .. "/branches/" .. path_escape(branch_id) .. "/moves",
+    { from = from, to = to, overwrite = overwrite == true },
     opts
   )
 end

@@ -11,15 +11,19 @@ use crate::{
     state::AppState,
 };
 use ah_rest_api_contract::{
-    AgentFsBranchDiffResponse, AgentFsBranchInfo, CreateAgentFsBranchRequest,
-    DeleteAgentFsBranchResponse, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse,
+    AgentFsBranchDiffResponse, AgentFsBranchInfo, BranchFsMoveRequest, BranchFsMutationResponse,
+    CreateAgentFsBranchRequest, DeleteAgentFsBranchResponse, ListAgentFsBranchesQuery,
+    ListAgentFsBranchesResponse,
 };
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::Response,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header::IF_MATCH},
+    response::{IntoResponse, Response},
 };
+
+const EXPECTED_HEAD_HEADER: &str = "x-ah-expected-head";
 
 pub async fn list_branches(
     State(state): State<AppState>,
@@ -85,4 +89,98 @@ pub async fn read_branch_file(
             ("x-ah-file-path", file.path),
         ],
     )
+}
+
+pub async fn write_branch_file(
+    State(state): State<AppState>,
+    Path((id, path)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ServerResult<Response> {
+    mutation_response(state.agentfs_snapshots.write_branch_file(
+        &id,
+        &path,
+        body.to_vec(),
+        expected_head_from_headers(&headers)?.as_deref(),
+    )?)
+}
+
+pub async fn create_branch_directory(
+    State(state): State<AppState>,
+    Path((id, path)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    mutation_response(state.agentfs_snapshots.create_branch_directory(
+        &id,
+        &path,
+        expected_head_from_headers(&headers)?.as_deref(),
+    )?)
+}
+
+pub async fn delete_branch_path(
+    State(state): State<AppState>,
+    Path((id, path)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    mutation_response(state.agentfs_snapshots.delete_branch_path(
+        &id,
+        &path,
+        expected_head_from_headers(&headers)?.as_deref(),
+    )?)
+}
+
+pub async fn move_branch_path(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<BranchFsMoveRequest>,
+) -> ServerResult<Response> {
+    mutation_response(state.agentfs_snapshots.move_branch_path(
+        &id,
+        &request.from,
+        &request.to,
+        request.overwrite,
+        expected_head_from_headers(&headers)?.as_deref(),
+    )?)
+}
+
+fn mutation_response(mutation: BranchFsMutationResponse) -> ServerResult<Response> {
+    let mut response = Json(&mutation).into_response();
+    response.headers_mut().insert(
+        HeaderName::from_static("x-ah-branch-id"),
+        HeaderValue::from_str(&mutation.branch_id)
+            .map_err(|err| ServerError::Internal(format!("invalid branch id header: {err}")))?,
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("x-ah-snapshot-id"),
+        HeaderValue::from_str(&mutation.head.head_snapshot_id)
+            .map_err(|err| ServerError::Internal(format!("invalid snapshot id header: {err}")))?,
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("etag"),
+        HeaderValue::from_str(&format!("\"{}\"", mutation.head.head_snapshot_id))
+            .map_err(|err| ServerError::Internal(format!("invalid ETag header: {err}")))?,
+    );
+    Ok(response)
+}
+
+fn expected_head_from_headers(headers: &HeaderMap) -> ServerResult<Option<String>> {
+    let explicit = headers.get(EXPECTED_HEAD_HEADER).map(header_to_string).transpose()?;
+    let if_match = headers.get(IF_MATCH).map(header_to_string).transpose()?;
+    match (explicit, if_match) {
+        (Some(expected), Some(if_match)) if expected != if_match => Err(ServerError::BadRequest(
+            "X-AH-Expected-Head and If-Match must name the same branch head".to_string(),
+        )),
+        (Some(expected), _) => Ok(Some(expected)),
+        (_, Some(expected)) => Ok(Some(expected)),
+        _ => Ok(None),
+    }
+}
+
+fn header_to_string(value: &HeaderValue) -> ServerResult<String> {
+    value
+        .to_str()
+        .map(str::trim)
+        .map(|value| value.trim_matches('"').to_string())
+        .map_err(|_| ServerError::BadRequest("expected head header is not valid UTF-8".to_string()))
 }

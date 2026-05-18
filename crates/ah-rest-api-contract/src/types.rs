@@ -4927,6 +4927,58 @@ pub struct AgentFsBranchDiffResponse {
     pub files: Vec<SnapshotDiffFileStat>,
 }
 
+/// Request body for `POST /api/v1/branches/{id}/moves`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BranchFsMoveRequest {
+    /// Existing relative POSIX path in the branch head.
+    pub from: String,
+    /// Destination relative POSIX path in the branch head.
+    pub to: String,
+    /// Replace an existing destination file or empty directory.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Head metadata returned after a BranchFS mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BranchFsHeadMetadata {
+    /// Previous branch head snapshot id.
+    pub previous_head_snapshot_id: String,
+    /// New branch head snapshot id.
+    pub head_snapshot_id: String,
+    /// New branch head content-addressed id.
+    pub head_content_id: String,
+}
+
+/// Response body for BranchFS mutation endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BranchFsMutationResponse {
+    pub branch_id: String,
+    pub operation: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_path: Option<String>,
+    #[serde(flatten)]
+    pub head: BranchFsHeadMetadata,
+}
+
+/// Current-vs-expected metadata used in stale BranchFS write failures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BranchFsConflictMetadata {
+    pub branch_id: String,
+    pub current_head_snapshot_id: String,
+    pub current_head_content_id: String,
+    pub expected_head: String,
+}
+
 /// Query parameters for AgentFS manifest endpoints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -5043,6 +5095,13 @@ pub struct AgentFsBranchStatusResponse {
     pub branch_id: String,
     pub head_snapshot_id: String,
     pub source: String,
+    /// True when BranchFS mutation endpoints can advance this branch head.
+    pub writable: bool,
+    /// User-visible mutation mode, e.g. `local-head` or `read-only-import`.
+    pub mutation_mode: String,
+    /// Source branch URL/id when this status represents a forked writable import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
     pub materialization: AgentFsMaterializationStatus,
     pub fetch: AgentFsFetchStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -71,6 +71,15 @@ pub async fn diff_snapshots(
     ))
 }
 
+pub async fn reject_snapshot_mutation(
+    Path((id, path)): Path<(String, String)>,
+) -> ServerResult<()> {
+    Err(ServerError::Forbidden(format!(
+        "snapshot '{}' path '{}' is immutable; mutate a branch head instead",
+        id, path
+    )))
+}
+
 async fn resolve_snapshot_workspace(
     state: &AppState,
     request: &CreateSnapshotRequest,

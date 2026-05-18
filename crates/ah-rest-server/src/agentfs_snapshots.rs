@@ -19,12 +19,13 @@ use ah_rest_api_contract::{
     AgentFsBranchStatusResponse, AgentFsFetchStatus, AgentFsImportErrorEvidence,
     AgentFsImportEvidence, AgentFsManifestEntry, AgentFsManifestEntryKind, AgentFsManifestQuery,
     AgentFsManifestResponse, AgentFsMaterializationStatus, AgentFsPrefetchRequest,
-    AgentFsPrefetchResponse, AgentFsVerifiedBlobEvidence, CreateAgentFsImportRequest,
-    CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse,
-    DeleteAgentFsBranchResponse, DeleteAgentFsImportResponse, DeleteAgentFsShareResponse,
-    DeleteSnapshotResponse, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse,
-    ListSnapshotsQuery, ListSnapshotsResponse, SnapshotDiffFileStat, SnapshotDiffResponse,
-    SnapshotMetadata, SnapshotReference,
+    AgentFsPrefetchResponse, AgentFsVerifiedBlobEvidence, BranchFsHeadMetadata,
+    BranchFsMutationResponse, CreateAgentFsImportRequest, CreateAgentFsImportResponse,
+    CreateAgentFsShareRequest, CreateAgentFsShareResponse, DeleteAgentFsBranchResponse,
+    DeleteAgentFsImportResponse, DeleteAgentFsShareResponse, DeleteSnapshotResponse,
+    ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSnapshotsQuery,
+    ListSnapshotsResponse, SnapshotDiffFileStat, SnapshotDiffResponse, SnapshotMetadata,
+    SnapshotReference,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{TimeZone, Utc};
@@ -97,6 +98,33 @@ pub trait AgentFsSnapshotManager: Send + Sync {
     fn delete_branch(&self, id: &str) -> ServerResult<DeleteAgentFsBranchResponse>;
     fn diff_branch(&self, id: &str) -> ServerResult<AgentFsBranchDiffResponse>;
     fn read_branch_file(&self, id: &str, path: &str) -> ServerResult<AgentFsFileContent>;
+    fn write_branch_file(
+        &self,
+        id: &str,
+        path: &str,
+        bytes: Vec<u8>,
+        expected_head: Option<&str>,
+    ) -> ServerResult<BranchFsMutationResponse>;
+    fn create_branch_directory(
+        &self,
+        id: &str,
+        path: &str,
+        expected_head: Option<&str>,
+    ) -> ServerResult<BranchFsMutationResponse>;
+    fn delete_branch_path(
+        &self,
+        id: &str,
+        path: &str,
+        expected_head: Option<&str>,
+    ) -> ServerResult<BranchFsMutationResponse>;
+    fn move_branch_path(
+        &self,
+        id: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        expected_head: Option<&str>,
+    ) -> ServerResult<BranchFsMutationResponse>;
     fn read_blob(&self, algorithm: &str, hash: &str) -> ServerResult<AgentFsBlobContent>;
     fn branch_manifest(
         &self,
@@ -229,6 +257,51 @@ struct PersistedSnapshotHash {
     algorithm: String,
     root_hash: String,
     size_bytes: u64,
+}
+
+enum BranchMutation {
+    WriteFile {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    CreateDirectory {
+        path: PathBuf,
+    },
+    Delete {
+        path: PathBuf,
+    },
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+        overwrite: bool,
+    },
+}
+
+impl BranchMutation {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::WriteFile { .. } => "writeFile",
+            Self::CreateDirectory { .. } => "createDirectory",
+            Self::Delete { .. } => "delete",
+            Self::Move { .. } => "move",
+        }
+    }
+
+    fn path(&self) -> String {
+        match self {
+            Self::WriteFile { path, .. }
+            | Self::CreateDirectory { path }
+            | Self::Delete { path } => display_posix_path(path),
+            Self::Move { from, .. } => display_posix_path(from),
+        }
+    }
+
+    fn destination_path(&self) -> Option<String> {
+        match self {
+            Self::Move { to, .. } => Some(display_posix_path(to)),
+            _ => None,
+        }
+    }
 }
 
 struct ImportedBranch {
@@ -743,6 +816,123 @@ impl AgentFsSnapshotService {
             return Ok(None);
         };
         Ok(state.imports.get(import_id).map(|imported| imported.runtime.clone()))
+    }
+
+    fn mutate_local_branch_head(
+        &self,
+        branch_id: &str,
+        expected_head: Option<&str>,
+        mutation: BranchMutation,
+    ) -> ServerResult<BranchFsMutationResponse> {
+        let tmp_dir = self.storage_root.join("tmp");
+        fs::create_dir_all(&tmp_dir).map_err(|err| {
+            ServerError::Internal(format!("failed to create snapshot temp directory: {err}"))
+        })?;
+
+        let staging_dir = tempfile::Builder::new()
+            .prefix("branchfs-mutation-")
+            .tempdir_in(&tmp_dir)
+            .map_err(|err| {
+                ServerError::Internal(format!("failed to stage BranchFS mutation: {err}"))
+            })?;
+        let staging_root = staging_dir.path().join("root");
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        if state.imports_by_branch.contains_key(branch_id) {
+            return Err(ServerError::Forbidden(format!(
+                "BranchFS mutations are disabled for read-only imported branch '{branch_id}'"
+            )));
+        }
+        let branch = state
+            .branches
+            .get(branch_id)
+            .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", branch_id)))?
+            .clone();
+        let head = state.records.get(&branch.head_snapshot_id).ok_or_else(|| {
+            ServerError::NotFound(format!(
+                "branch '{}' head snapshot '{}' not found",
+                branch.local_id, branch.head_snapshot_id
+            ))
+        })?;
+
+        if let Some(expected) = expected_head {
+            let normalized = normalize_expected_head(expected)?;
+            if normalized != head.local_id && normalized != head.content_id {
+                return Err(ServerError::PreconditionFailedWithDetails {
+                    detail: format!(
+                        "branch '{}' head changed; currentHead={} currentHeadContentId={} expectedHead={}",
+                        branch.local_id, head.local_id, head.content_id, normalized
+                    ),
+                    current_head: head.local_id.clone(),
+                    current_head_content: head.content_id.clone(),
+                    expected_head: normalized,
+                });
+            }
+        }
+
+        let source_root = self.content_path(&head.local_id);
+        ensure_snapshot_content_exists(&source_root, &head.local_id)?;
+        copy_dir_all(&source_root, &staging_root)?;
+        apply_branch_mutation(&staging_root, &mutation)?;
+
+        let snapshot_id = SnapshotId::new().to_string();
+        let target = self.content_path(&snapshot_id);
+        remove_dir_all_if_exists(&target)?;
+        fs::rename(&staging_root, &target).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to install BranchFS snapshot content '{}': {err}",
+                target.display()
+            ))
+        })?;
+        index_snapshot_content_to_cas(&self.cas, &target)?;
+        let persisted = rehash_persisted_snapshot_content(&target, &snapshot_id)?;
+        let now = Self::now_unix_ms();
+        let record = SnapshotRecord {
+            local_id: snapshot_id.clone(),
+            content_id: persisted.content_id,
+            algorithm: persisted.algorithm,
+            root_hash: persisted.root_hash,
+            size_bytes: persisted.size_bytes,
+            workspace_key: branch.workspace_key.clone(),
+            workspace_path: branch.workspace_path.clone(),
+            session_id: branch.session_id.clone(),
+            branch_id: Some(branch.local_id.clone()),
+            name: Some(format!("{} BranchFS mutation", mutation.operation())),
+            created_at_unix_ms: now,
+        };
+        self.persist_record(&record)?;
+
+        state
+            .content_index
+            .entry(record.content_id.clone())
+            .or_default()
+            .push(record.local_id.clone());
+        state.records.insert(record.local_id.clone(), record.clone());
+
+        let branch_record = state
+            .branches
+            .get_mut(branch_id)
+            .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", branch_id)))?;
+        let previous_head_snapshot_id = branch_record.head_snapshot_id.clone();
+        branch_record.head_snapshot_id = record.local_id.clone();
+        branch_record.updated_at_unix_ms = now;
+        let persisted_branch = branch_record.clone();
+        self.persist_branch_record(&persisted_branch)?;
+
+        Ok(BranchFsMutationResponse {
+            branch_id: branch.local_id,
+            operation: mutation.operation().to_string(),
+            path: mutation.path(),
+            destination_path: mutation.destination_path(),
+            head: BranchFsHeadMetadata {
+                previous_head_snapshot_id,
+                head_snapshot_id: record.local_id,
+                head_content_id: record.content_id,
+            },
+        })
     }
 
     fn valid_share_record(&self, token: &str) -> ServerResult<ShareTokenRecord> {
@@ -1290,6 +1480,72 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         self.read_snapshot_file(&branch.head_snapshot_id, path)
     }
 
+    fn write_branch_file(
+        &self,
+        id: &str,
+        path: &str,
+        bytes: Vec<u8>,
+        expected_head: Option<&str>,
+    ) -> ServerResult<BranchFsMutationResponse> {
+        self.mutate_local_branch_head(
+            id,
+            expected_head,
+            BranchMutation::WriteFile {
+                path: safe_agentfs_snapshot_relative_path(path)?,
+                bytes,
+            },
+        )
+    }
+
+    fn create_branch_directory(
+        &self,
+        id: &str,
+        path: &str,
+        expected_head: Option<&str>,
+    ) -> ServerResult<BranchFsMutationResponse> {
+        self.mutate_local_branch_head(
+            id,
+            expected_head,
+            BranchMutation::CreateDirectory {
+                path: safe_agentfs_snapshot_relative_path(path)?,
+            },
+        )
+    }
+
+    fn delete_branch_path(
+        &self,
+        id: &str,
+        path: &str,
+        expected_head: Option<&str>,
+    ) -> ServerResult<BranchFsMutationResponse> {
+        self.mutate_local_branch_head(
+            id,
+            expected_head,
+            BranchMutation::Delete {
+                path: safe_agentfs_snapshot_relative_path(path)?,
+            },
+        )
+    }
+
+    fn move_branch_path(
+        &self,
+        id: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        expected_head: Option<&str>,
+    ) -> ServerResult<BranchFsMutationResponse> {
+        self.mutate_local_branch_head(
+            id,
+            expected_head,
+            BranchMutation::Move {
+                from: safe_agentfs_snapshot_relative_path(from)?,
+                to: safe_agentfs_snapshot_relative_path(to)?,
+                overwrite,
+            },
+        )
+    }
+
     fn read_blob(&self, algorithm: &str, hash: &str) -> ServerResult<AgentFsBlobContent> {
         if algorithm != "b3" {
             return Err(ServerError::BadRequest(format!(
@@ -1382,6 +1638,9 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             branch_id: branch.local_id,
             head_snapshot_id: branch.head_snapshot_id,
             source: "local".to_string(),
+            writable: true,
+            mutation_mode: "local-head".to_string(),
+            forked_from: None,
             materialization: AgentFsMaterializationStatus {
                 state: "complete".to_string(),
                 files_total: files,
@@ -2306,6 +2565,9 @@ impl ImportedBranchRuntime {
             branch_id: self.branch_id.clone(),
             head_snapshot_id: self.manifest.snapshot_id.clone(),
             source: "import".to_string(),
+            writable: false,
+            mutation_mode: "read-only-import".to_string(),
+            forked_from: None,
             materialization: AgentFsMaterializationStatus {
                 state: if blobs_fetched == file_entries.len() {
                     "complete"
@@ -3854,6 +4116,256 @@ pub(crate) fn safe_agentfs_snapshot_relative_path(path: &str) -> ServerResult<Pa
     }
 
     Ok(normalized)
+}
+
+fn normalize_expected_head(value: &str) -> ServerResult<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::BadRequest(
+            "expected branch head must not be empty".to_string(),
+        ));
+    }
+    Ok(trimmed.trim_matches('"').to_string())
+}
+
+fn display_posix_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn apply_branch_mutation(root: &Path, mutation: &BranchMutation) -> ServerResult<()> {
+    match mutation {
+        BranchMutation::WriteFile { path, bytes } => {
+            let target = safe_branch_mutation_target(root, path)?;
+            ensure_existing_parent_dir(root, path)?;
+            if let Ok(metadata) = fs::symlink_metadata(&target) {
+                if metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(ServerError::Conflict(format!(
+                        "BranchFS write target '{}' is not a regular file",
+                        display_posix_path(path)
+                    )));
+                }
+            }
+            fs::write(&target, bytes).map_err(|err| {
+                ServerError::Internal(format!(
+                    "failed to write BranchFS file '{}': {err}",
+                    target.display()
+                ))
+            })
+        }
+        BranchMutation::CreateDirectory { path } => {
+            let target = safe_branch_mutation_target(root, path)?;
+            ensure_existing_parent_dir(root, path)?;
+            if target.exists() {
+                return Err(ServerError::Conflict(format!(
+                    "BranchFS directory '{}' already exists",
+                    display_posix_path(path)
+                )));
+            }
+            fs::create_dir(&target).map_err(|err| {
+                ServerError::Internal(format!(
+                    "failed to create BranchFS directory '{}': {err}",
+                    target.display()
+                ))
+            })
+        }
+        BranchMutation::Delete { path } => {
+            let target = safe_branch_mutation_target(root, path)?;
+            let metadata = fs::symlink_metadata(&target).map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    ServerError::NotFound(format!(
+                        "BranchFS path '{}' not found",
+                        display_posix_path(path)
+                    ))
+                } else {
+                    ServerError::Internal(format!(
+                        "failed to inspect BranchFS path '{}': {err}",
+                        target.display()
+                    ))
+                }
+            })?;
+            if metadata.file_type().is_symlink() {
+                return Err(ServerError::Conflict(format!(
+                    "BranchFS path '{}' is a symlink and cannot be mutated through this API",
+                    display_posix_path(path)
+                )));
+            }
+            if metadata.is_dir() {
+                fs::remove_dir(&target).map_err(|err| {
+                    if err.kind() == io::ErrorKind::DirectoryNotEmpty {
+                        ServerError::Conflict(format!(
+                            "BranchFS directory '{}' is not empty",
+                            display_posix_path(path)
+                        ))
+                    } else {
+                        ServerError::Internal(format!(
+                            "failed to delete BranchFS directory '{}': {err}",
+                            target.display()
+                        ))
+                    }
+                })
+            } else {
+                fs::remove_file(&target).map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to delete BranchFS file '{}': {err}",
+                        target.display()
+                    ))
+                })
+            }
+        }
+        BranchMutation::Move {
+            from,
+            to,
+            overwrite,
+        } => {
+            let source = safe_branch_mutation_target(root, from)?;
+            let target = safe_branch_mutation_target(root, to)?;
+            ensure_existing_parent_dir(root, to)?;
+            let source_metadata = fs::symlink_metadata(&source).map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    ServerError::NotFound(format!(
+                        "BranchFS source path '{}' not found",
+                        display_posix_path(from)
+                    ))
+                } else {
+                    ServerError::Internal(format!(
+                        "failed to inspect BranchFS source '{}': {err}",
+                        source.display()
+                    ))
+                }
+            })?;
+            if source_metadata.file_type().is_symlink() {
+                return Err(ServerError::Conflict(format!(
+                    "BranchFS source path '{}' is a symlink and cannot be moved through this API",
+                    display_posix_path(from)
+                )));
+            }
+            if from == to {
+                return Err(ServerError::Conflict(format!(
+                    "BranchFS source path '{}' and destination path '{}' are the same",
+                    display_posix_path(from),
+                    display_posix_path(to)
+                )));
+            }
+            if source_metadata.is_dir() && to.starts_with(from) {
+                return Err(ServerError::Conflict(format!(
+                    "BranchFS directory '{}' cannot be moved into itself",
+                    display_posix_path(from)
+                )));
+            }
+            if target.exists() {
+                if !overwrite {
+                    return Err(ServerError::Conflict(format!(
+                        "BranchFS destination '{}' already exists",
+                        display_posix_path(to)
+                    )));
+                }
+                remove_empty_branchfs_target(&target, to)?;
+            }
+            fs::rename(&source, &target).map_err(|err| {
+                ServerError::Internal(format!(
+                    "failed to move BranchFS path '{}' to '{}': {err}",
+                    source.display(),
+                    target.display()
+                ))
+            })
+        }
+    }
+}
+
+fn safe_branch_mutation_target(root: &Path, relative_path: &Path) -> ServerResult<PathBuf> {
+    let mut current = root.to_path_buf();
+    let components = relative_path.components().collect::<Vec<_>>();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component.as_os_str());
+        if index + 1 == components.len() {
+            break;
+        }
+        let metadata = fs::symlink_metadata(&current).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                ServerError::Conflict(format!(
+                    "BranchFS parent path '{}' does not exist",
+                    current.display()
+                ))
+            } else {
+                ServerError::Internal(format!(
+                    "failed to inspect BranchFS parent '{}': {err}",
+                    current.display()
+                ))
+            }
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(ServerError::Conflict(format!(
+                "BranchFS parent path '{}' is not a directory",
+                current.display()
+            )));
+        }
+    }
+    Ok(current)
+}
+
+fn ensure_existing_parent_dir(root: &Path, relative_path: &Path) -> ServerResult<()> {
+    let parent = relative_path.parent().filter(|path| !path.as_os_str().is_empty());
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    let parent_path = safe_branch_mutation_target(root, parent)?;
+    let metadata = fs::symlink_metadata(&parent_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            ServerError::Conflict(format!(
+                "BranchFS parent directory '{}' does not exist",
+                display_posix_path(parent)
+            ))
+        } else {
+            ServerError::Internal(format!(
+                "failed to inspect BranchFS parent directory '{}': {err}",
+                parent_path.display()
+            ))
+        }
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(ServerError::Conflict(format!(
+            "BranchFS parent path '{}' is not a directory",
+            display_posix_path(parent)
+        )));
+    }
+    Ok(())
+}
+
+fn remove_empty_branchfs_target(target: &Path, relative_path: &Path) -> ServerResult<()> {
+    let metadata = fs::symlink_metadata(target).map_err(|err| {
+        ServerError::Internal(format!(
+            "failed to inspect BranchFS destination '{}': {err}",
+            target.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(ServerError::Conflict(format!(
+            "BranchFS destination '{}' is a symlink and cannot be overwritten",
+            display_posix_path(relative_path)
+        )));
+    }
+    if metadata.is_dir() {
+        fs::remove_dir(target).map_err(|err| {
+            if err.kind() == io::ErrorKind::DirectoryNotEmpty {
+                ServerError::Conflict(format!(
+                    "BranchFS destination directory '{}' is not empty",
+                    display_posix_path(relative_path)
+                ))
+            } else {
+                ServerError::Internal(format!(
+                    "failed to remove BranchFS destination directory '{}': {err}",
+                    target.display()
+                ))
+            }
+        })
+    } else {
+        fs::remove_file(target).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to remove BranchFS destination '{}': {err}",
+                target.display()
+            ))
+        })
+    }
 }
 
 fn safe_snapshot_file_metadata(root: &Path, relative_path: &Path) -> ServerResult<fs::Metadata> {
