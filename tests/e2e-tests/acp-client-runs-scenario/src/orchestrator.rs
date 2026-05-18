@@ -431,10 +431,18 @@ impl TestOrchestrator {
             api_style
         );
 
-        // Build the command
+        // Build the command. Resolve `opencode-local` to a full path because
+        // `Command::new("opencode-local")` does not traverse PATHEXT on
+        // Windows, so a `.cmd` shim (how the DIY toolchain ships it) would
+        // not be found. `AgentType::OpenCode.resolve_binary()` uses
+        // `which::which`, which honors PATHEXT on Windows and POSIX lookup
+        // on unix.
         // OpenCode ACP mode uses OPENCODE_CONFIG env var to specify custom config location
         // See vendor/opencode/packages/opencode/src/flag/flag.ts
-        let mut cmd = Command::new("opencode-local");
+        let opencode_path = crate::agent_types::AgentType::OpenCode
+            .resolve_binary()
+            .ok_or_else(|| anyhow::anyhow!("opencode-local not on PATH"))?;
+        let mut cmd = Command::new(opencode_path);
         cmd.arg("acp")
             .arg("--print-logs")
             .current_dir(&self.working_dir)

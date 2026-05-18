@@ -1527,8 +1527,12 @@ async fn run_scenario_harness(
         anyhow::bail!("Only MockAgent is currently supported for sandboxed matrix tests");
     }
 
-    // Spawn mock-agent with scenario
-    let mut child = Command::new(agent.binary_name())
+    // Spawn mock-agent with scenario. Resolve via `which::which` so PATHEXT
+    // is honored on Windows (`Command::new` does not traverse PATHEXT).
+    let agent_path = agent
+        .resolve_binary()
+        .with_context(|| format!("agent binary not on PATH: {:?}", agent.binary_names()))?;
+    let mut child = Command::new(agent_path)
         .arg("--scenario")
         .arg(scenario_path)
         .current_dir(workspace_path)
