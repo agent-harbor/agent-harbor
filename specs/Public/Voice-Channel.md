@@ -173,6 +173,11 @@ normalization, ASR, domain correction, intent parsing, and Manager Agent routing
 Tier-1 may capture audio and show state, but it must not carry a divergent ASR
 implementation or a separate intent parser.
 
+Linux implementation details and measurements are tracked in
+[Linux-Desktop-Audio-Entry.md](../Research/Linux-Desktop-Audio-Entry.md). In
+short: X11 uses the existing global-hotkey path, Wayland uses the XDG
+GlobalShortcuts portal when available, and microphone capture stays on CPAL.
+
 Default leader phrase:
 
 ```text

@@ -320,6 +320,11 @@ pub struct TaskCreateArgs {
     #[arg(long = "voice-prompt-file", value_name = "FILE")]
     pub voice_prompt_file: Option<PathBuf>,
 
+    /// Require a transcribed voice prompt to start with this leader phrase,
+    /// strip it, and use the remainder as the task prompt.
+    #[arg(long = "voice-required-leader", value_name = "TEXT")]
+    pub voice_required_leader: Option<String>,
+
     /// Record the dev shell name in the commit
     #[arg(
         short = 's',
@@ -1376,13 +1381,38 @@ impl TaskCreateArgs {
             Ok(Some(content))
         } else if self.voice_input {
             let transcript = Self::voice_record_and_transcribe(5.0)?;
+            let transcript = self.apply_required_voice_leader(transcript)?;
             Ok(Some(transcript))
         } else if let Some(audio_path) = &self.voice_prompt_file {
             let transcript = Self::voice_transcribe_file(audio_path)?;
+            let transcript = self.apply_required_voice_leader(transcript)?;
             Ok(Some(transcript))
         } else {
             Ok(None)
         }
+    }
+
+    fn apply_required_voice_leader(&self, transcript: String) -> Result<String> {
+        let Some(required_leader) = &self.voice_required_leader else {
+            return Ok(transcript);
+        };
+        let normalized = transcript.trim_start();
+        let leader = required_leader.trim();
+        if leader.is_empty() {
+            anyhow::bail!("--voice-required-leader must not be empty");
+        }
+        let normalized_lower = normalized.to_ascii_lowercase();
+        let leader_lower = leader.to_ascii_lowercase();
+        if !normalized_lower.starts_with(&leader_lower) {
+            anyhow::bail!(
+                "Voice prompt did not start with required leader phrase '{}'",
+                leader
+            );
+        }
+        Ok(normalized[leader_lower.len()..]
+            .trim_start_matches(|c: char| c == ',' || c == ':' || c == '-' || c.is_whitespace())
+            .trim()
+            .to_owned())
     }
 
     /// Record audio from the microphone, transcribe, and apply domain correction.
@@ -2186,6 +2216,7 @@ mod tests {
             prompt_file: None,
             voice_input: false,
             voice_prompt_file: None,
+            voice_required_leader: None,
             devshell: None,
             push_to_remote: None,
             non_interactive: false,
@@ -2222,6 +2253,24 @@ mod tests {
             allow_desktop_sharing: false,
             dry_run: false,
         }
+    }
+
+    #[test]
+    fn voice_required_leader_strips_activation_phrase() {
+        let mut args = base_task_args();
+        args.voice_required_leader = Some("Harbor, please".to_owned());
+
+        assert_eq!(
+            args.apply_required_voice_leader("Harbor, please run tests".to_owned())
+                .expect("leader stripped"),
+            "run tests"
+        );
+        assert!(
+            args.apply_required_voice_leader("Computer, run tests".to_owned())
+                .expect_err("missing leader rejected")
+                .to_string()
+                .contains("required leader phrase")
+        );
     }
 
     /// Tests CLI parses extended task flags like --agent, --model, --delivery.
@@ -3001,6 +3050,7 @@ Ensure MFA is enforced
             allow_desktop_sharing: false,
             voice_input: false,
             voice_prompt_file: None,
+            voice_required_leader: None,
             dry_run: false,
         };
 
@@ -3145,6 +3195,7 @@ Ensure MFA is enforced
             allow_desktop_sharing: false,
             voice_input: false,
             voice_prompt_file: None,
+            voice_required_leader: None,
             dry_run: false,
         };
 

@@ -6,6 +6,7 @@
 use crate::{Result, VoiceError};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 /// Records audio from the default microphone.
@@ -21,7 +22,49 @@ impl AudioRecorder {
 
     /// Record audio for the specified duration and return WAV data.
     pub fn record_duration(&self, duration_secs: f32) -> Result<Vec<u8>> {
+        if !duration_secs.is_finite() || duration_secs < 0.0 {
+            return Err(VoiceError::Recording(format!(
+                "Recording duration must be non-negative and finite, got {duration_secs}"
+            )));
+        }
+        let max_duration = Duration::from_secs_f32(duration_secs);
+        self.record_until_stopped(max_duration, || false)
+    }
+
+    /// Record audio until `stop_requested` returns true or `max_duration` is
+    /// reached, then return 16 kHz mono WAV data.
+    ///
+    /// This is the library boundary used by desktop hold-to-talk capture:
+    /// microphone access is opened only for the active key-down interval, while
+    /// transcription and task routing stay outside the resident desktop process.
+    pub fn record_until_stopped<F>(
+        &self,
+        max_duration: Duration,
+        stop_requested: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: Fn() -> bool,
+    {
+        if max_duration.is_zero() {
+            return Self::encode_wav(&[], self.sample_rate);
+        }
+
+        let (samples, input_sample_rate) =
+            self.record_raw_until_stopped(max_duration, stop_requested)?;
+        let samples = resample_linear_mono(&samples, input_sample_rate, self.sample_rate);
+        Self::encode_wav(&samples, self.sample_rate)
+    }
+
+    fn record_raw_until_stopped<F>(
+        &self,
+        max_duration: Duration,
+        stop_requested: F,
+    ) -> Result<(Vec<f32>, u32)>
+    where
+        F: Fn() -> bool,
+    {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        use cpal::{FromSample, Sample, SizedSample};
 
         let host = cpal::default_host();
         let device = host
@@ -30,47 +73,113 @@ impl AudioRecorder {
 
         debug!(device = ?device.description(), "Using input device");
 
-        let config = cpal::StreamConfig {
-            channels: 1,
-            sample_rate: self.sample_rate,
-            buffer_size: cpal::BufferSize::Default,
-        };
+        let supported_config = device.default_input_config().map_err(|e| {
+            VoiceError::Recording(format!("Failed to read default input config: {e}"))
+        })?;
+        let sample_format = supported_config.sample_format();
+        let input_sample_rate = supported_config.sample_rate();
+        let channels = usize::from(supported_config.channels()).max(1);
+        let config = supported_config.config();
 
         let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
         let samples_clone = samples.clone();
-        let total_samples = (duration_secs * self.sample_rate as f32) as usize;
+        let total_samples = duration_samples(max_duration, input_sample_rate);
 
-        let stream = device
-            .build_input_stream(
-                &config,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let mut buf = samples_clone.lock().unwrap();
-                    if buf.len() < total_samples {
-                        let remaining = total_samples - buf.len();
-                        let to_copy = data.len().min(remaining);
-                        buf.extend_from_slice(&data[..to_copy]);
-                    }
-                },
-                |err| {
-                    tracing::error!("Audio stream error: {err}");
-                },
-                None,
-            )
-            .map_err(|e| VoiceError::Recording(format!("Failed to build input stream: {e}")))?;
+        fn build_stream<T>(
+            device: &cpal::Device,
+            config: &cpal::StreamConfig,
+            channels: usize,
+            samples: Arc<Mutex<Vec<f32>>>,
+            total_samples: usize,
+        ) -> Result<cpal::Stream>
+        where
+            T: Sample + SizedSample + Send + 'static,
+            f32: FromSample<T>,
+        {
+            use cpal::traits::DeviceTrait;
+
+            device
+                .build_input_stream(
+                    config,
+                    move |data: &[T], _: &cpal::InputCallbackInfo| {
+                        append_downmixed_samples(data, channels, total_samples, &samples);
+                    },
+                    |err| {
+                        tracing::error!("Audio stream error: {err}");
+                    },
+                    None,
+                )
+                .map_err(|e| VoiceError::Recording(format!("Failed to build input stream: {e}")))
+        }
+
+        let stream = match sample_format {
+            cpal::SampleFormat::I8 => {
+                build_stream::<i8>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::I16 => {
+                build_stream::<i16>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::I24 => {
+                build_stream::<cpal::I24>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::I32 => {
+                build_stream::<i32>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::I64 => {
+                build_stream::<i64>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::U8 => {
+                build_stream::<u8>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::U16 => {
+                build_stream::<u16>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::U24 => {
+                build_stream::<cpal::U24>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::U32 => {
+                build_stream::<u32>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::U64 => {
+                build_stream::<u64>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::F32 => {
+                build_stream::<f32>(&device, &config, channels, samples_clone, total_samples)
+            }
+            cpal::SampleFormat::F64 => {
+                build_stream::<f64>(&device, &config, channels, samples_clone, total_samples)
+            }
+            format if format.is_dsd() => Err(VoiceError::Recording(format!(
+                "Unsupported DSD input sample format: {format}"
+            ))),
+            format => Err(VoiceError::Recording(format!(
+                "Unsupported input sample format: {format}"
+            ))),
+        }?;
 
         stream
             .play()
             .map_err(|e| VoiceError::Recording(format!("Failed to start stream: {e}")))?;
 
-        // Wait for recording to complete
-        std::thread::sleep(std::time::Duration::from_secs_f32(duration_secs + 0.1));
+        let started_at = Instant::now();
+        while started_at.elapsed() < max_duration && !stop_requested() {
+            if samples.lock().unwrap().len() >= total_samples {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         drop(stream);
 
-        let samples = samples.lock().unwrap();
-        debug!(samples = samples.len(), "Recording complete");
+        let samples = samples.lock().unwrap().clone();
+        debug!(
+            samples = samples.len(),
+            input_sample_rate,
+            target_sample_rate = self.sample_rate,
+            "Recording complete"
+        );
 
-        Self::encode_wav(&samples, self.sample_rate)
+        Ok((samples, input_sample_rate))
     }
 
     /// Encode f32 samples as WAV data in memory.
@@ -125,6 +234,59 @@ impl AudioRecorder {
 
         Ok((samples, spec.sample_rate))
     }
+}
+
+fn duration_samples(duration: Duration, sample_rate: u32) -> usize {
+    (duration.as_secs_f64() * f64::from(sample_rate)).ceil().max(0.0) as usize
+}
+
+fn append_downmixed_samples<T>(
+    input: &[T],
+    channels: usize,
+    total_samples: usize,
+    samples: &Arc<Mutex<Vec<f32>>>,
+) where
+    T: cpal::Sample + Copy,
+    f32: cpal::FromSample<T>,
+{
+    let mut buf = samples.lock().unwrap();
+    if buf.len() >= total_samples {
+        return;
+    }
+
+    for frame in input.chunks(channels.max(1)) {
+        if buf.len() >= total_samples {
+            break;
+        }
+        let mono = frame.iter().copied().map(<f32 as cpal::Sample>::from_sample).sum::<f32>()
+            / frame.len().max(1) as f32;
+        buf.push(mono.clamp(-1.0, 1.0));
+    }
+}
+
+pub(crate) fn resample_linear_mono(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if input.is_empty() || from_rate == 0 || to_rate == 0 {
+        return Vec::new();
+    }
+    if from_rate == to_rate {
+        return input.to_vec();
+    }
+
+    let output_len =
+        ((input.len() as u128 * u128::from(to_rate)) / u128::from(from_rate)).max(1) as usize;
+    let ratio = f64::from(from_rate) / f64::from(to_rate);
+    let mut output = Vec::with_capacity(output_len);
+
+    for index in 0..output_len {
+        let source = index as f64 * ratio;
+        let left = source.floor() as usize;
+        let right = (left + 1).min(input.len().saturating_sub(1));
+        let fraction = (source - left as f64) as f32;
+        let value = input[left] * (1.0 - fraction) + input[right] * fraction;
+        output.push(value.clamp(-1.0, 1.0));
+    }
+
+    output
 }
 
 impl Default for AudioRecorder {
@@ -184,5 +346,34 @@ mod tests {
         for s in &decoded {
             assert_eq!(*s, 0.0);
         }
+    }
+
+    #[test]
+    fn test_linear_resampler_preserves_duration_for_linux_default_rates() {
+        let input = vec![0.25f32; 48_000];
+        let output = resample_linear_mono(&input, 48_000, 16_000);
+
+        assert_eq!(output.len(), 16_000);
+        assert!(output.iter().all(|sample| (*sample - 0.25).abs() < 0.001));
+    }
+
+    #[test]
+    fn test_linear_resampler_handles_empty_and_matching_rate() {
+        assert!(resample_linear_mono(&[], 48_000, 16_000).is_empty());
+
+        let input = vec![-0.5f32, 0.0, 0.5];
+        assert_eq!(resample_linear_mono(&input, 16_000, 16_000), input);
+    }
+
+    #[test]
+    fn test_duration_samples_uses_ceil_for_hold_to_talk_bounds() {
+        assert_eq!(
+            duration_samples(std::time::Duration::from_millis(125), 16_000),
+            2_000
+        );
+        assert_eq!(
+            duration_samples(std::time::Duration::from_millis(1), 44_100),
+            45
+        );
     }
 }

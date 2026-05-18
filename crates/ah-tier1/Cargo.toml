@@ -31,8 +31,13 @@ ah-mux = { workspace = true, features = ["tmux"] }
 ah-mux-core = { workspace = true }
 ah-repo = { workspace = true }
 ah-tui-multiplexer = { workspace = true, features = ["tmux"] }
+ah-voice = { workspace = true }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }
+ashpd = { version = "0.13", default-features = false, features = [
+  "tokio",
+  "global_shortcuts",
+] }
 dirs = { workspace = true }
 futures = { workspace = true }
 global-hotkey = { workspace = true }

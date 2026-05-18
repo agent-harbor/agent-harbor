@@ -28,6 +28,8 @@ use std::{
 
 use ah_core::task_manager::{TaskLaunchParams, TaskLaunchResult, TaskManager};
 use anyhow::{Context, anyhow};
+#[cfg(target_os = "linux")]
+use futures::StreamExt;
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
@@ -35,6 +37,7 @@ use global_hotkey::{
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 mod animation;
+mod audio;
 pub mod autostart;
 pub mod tray;
 mod view_model;
@@ -43,6 +46,14 @@ pub use animation::{
     HIDE_ANIMATION_DURATION, LauncherAnimationController, LauncherAnimationEffect,
     LauncherAnimationEffectKind, LauncherAnimationPhase, MAX_HIDE_ANIMATION_DURATION,
     MIN_HIDE_ANIMATION_DURATION, SHOW_ANIMATION_DURATION,
+};
+pub use audio::{
+    ALWAYS_ON_AUDIO_ENV_VAR, AhCliAudioCommandRunner, AudioCommandRunner, AudioEntryCommand,
+    AudioEntryController, AudioEntryEvent, HOLD_TO_TALK_HOTKEY_ENV_VAR, VOICE_LEADER_ENV_VAR,
+    VOICE_LEADER_SUFFIX_ENV_VAR, VOICE_MAX_CAPTURE_SECONDS_ENV_VAR, VOICE_SAVE_AUDIO_ENV_VAR,
+    VOICE_SILENCE_TIMEOUT_MS_ENV_VAR, VoiceDesktopConfig, always_on_memory_reservation_bytes,
+    default_hold_to_talk_hotkey_string, strip_leader_phrase,
+    wav_data_is_effectively_empty_or_silent,
 };
 pub use autostart::{
     AutostartAction, AutostartPaths, AutostartPlatform, AutostartReport, AutostartSpec,
@@ -53,9 +64,9 @@ pub use autostart::{
     windows_uninstall_command,
 };
 pub use tray::{
-    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, TrayAction, TrayIconImage,
-    TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
-    render_constellation_icon,
+    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, TrayAction, TrayAudioState,
+    TrayIconImage, TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
+    render_constellation_icon, render_tray_icon,
 };
 pub use view_model::{
     AdvancedDelivery, AdvancedOptions, AdvancedSplitMode, AdvancedWorkspaceMode, AgentDefinition,
@@ -180,6 +191,8 @@ pub struct Tier1Config {
     pub coding_hotkey: String,
     /// Web-chat global hotkey in `global-hotkey` string syntax.
     pub chat_hotkey: String,
+    /// Desktop voice-entry configuration.
+    pub voice: VoiceDesktopConfig,
     /// Runtime mode. Production uses [`Tier1Mode::Run`]; diagnostic modes are
     /// explicit verification helpers for the M12 acceptance checks.
     pub mode: Tier1Mode,
@@ -195,6 +208,9 @@ pub enum Tier1Mode {
     VerifyHotkeyX11 { timeout: Duration },
     /// Run the real hidden launcher and measure process CPU usage while idle.
     MeasureIdleCpu { duration: Duration },
+    /// Measure resident memory and CPU impact for idle hold-to-talk wiring and
+    /// opt-in always-on audio bookkeeping.
+    MeasureAudioFootprint { duration: Duration },
     /// Repeatedly synthesize the OS hotkey and measure from the runtime
     /// global-hotkey callback to Slint's first rendered frame.
     MeasureTtfp { cycles: usize, timeout: Duration },
@@ -264,6 +280,7 @@ impl Default for Tier1Config {
         Self {
             coding_hotkey: default_coding_hotkey_string().to_owned(),
             chat_hotkey: default_chat_hotkey_string().to_owned(),
+            voice: VoiceDesktopConfig::default(),
             mode: Tier1Mode::Run,
         }
     }
@@ -288,6 +305,7 @@ impl Tier1Config {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| default_chat_hotkey_string().to_owned()),
+            voice: VoiceDesktopConfig::from_env()?,
             mode: Tier1Mode::Run,
         };
 
@@ -322,6 +340,67 @@ impl Tier1Config {
                     .into_string()
                     .map_err(|_| anyhow!("--chat-hotkey value must be valid UTF-8"))?;
                 config.chat_hotkey = validate_hotkey_value(&value)?;
+            } else if let Some(value) = arg.strip_prefix("--hold-to-talk-hotkey=") {
+                config.voice.hold_to_talk_hotkey = validate_hotkey_value(value)?;
+            } else if arg == "--hold-to-talk-hotkey" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--hold-to-talk-hotkey requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--hold-to-talk-hotkey value must be valid UTF-8"))?;
+                config.voice.hold_to_talk_hotkey = validate_hotkey_value(&value)?;
+            } else if let Some(value) = arg.strip_prefix("--always-on-audio=") {
+                config.voice.always_on_enabled = audio::parse_bool("--always-on-audio", value)?;
+            } else if arg == "--always-on-audio" {
+                config.voice.always_on_enabled = true;
+            } else if let Some(value) = arg.strip_prefix("--voice-leader=") {
+                config.voice.set_leader(value)?;
+            } else if arg == "--voice-leader" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--voice-leader requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--voice-leader value must be valid UTF-8"))?;
+                config.voice.set_leader(&value)?;
+            } else if let Some(value) = arg.strip_prefix("--voice-leader-suffix=") {
+                config.voice.set_leader_suffix(value)?;
+            } else if arg == "--voice-leader-suffix" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--voice-leader-suffix requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--voice-leader-suffix value must be valid UTF-8"))?;
+                config.voice.set_leader_suffix(&value)?;
+            } else if let Some(value) = arg.strip_prefix("--voice-silence-timeout-ms=") {
+                config.voice.silence_timeout =
+                    audio::parse_millis("--voice-silence-timeout-ms", value)?;
+            } else if arg == "--voice-silence-timeout-ms" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--voice-silence-timeout-ms requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--voice-silence-timeout-ms value must be valid UTF-8"))?;
+                config.voice.silence_timeout =
+                    audio::parse_millis("--voice-silence-timeout-ms", &value)?;
+            } else if let Some(value) = arg.strip_prefix("--voice-max-capture-seconds=") {
+                config.voice.max_capture_duration =
+                    audio::parse_seconds("--voice-max-capture-seconds", value)?;
+            } else if arg == "--voice-max-capture-seconds" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--voice-max-capture-seconds requires a value"))?
+                    .into_string()
+                    .map_err(|_| {
+                        anyhow!("--voice-max-capture-seconds value must be valid UTF-8")
+                    })?;
+                config.voice.max_capture_duration =
+                    audio::parse_seconds("--voice-max-capture-seconds", &value)?;
+            } else if let Some(value) = arg.strip_prefix("--voice-save-audio=") {
+                config.voice.save_audio = audio::parse_bool("--voice-save-audio", value)?;
+            } else if arg == "--voice-save-audio" {
+                config.voice.save_audio = true;
+            } else if arg == "--no-voice-save-audio" {
+                config.voice.save_audio = false;
             } else if arg == "--verify-hotkey-x11" {
                 config.set_mode(Tier1Mode::VerifyHotkeyX11 {
                     timeout: Duration::from_secs(5),
@@ -352,6 +431,20 @@ impl Tier1Config {
                     Duration::from_secs(1),
                 )?;
                 config.set_mode(Tier1Mode::MeasureIdleCpu { duration })?;
+            } else if arg == "--measure-audio-footprint-seconds" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--measure-audio-footprint-seconds requires a value"))?
+                    .into_string()
+                    .map_err(|_| {
+                        anyhow!("--measure-audio-footprint-seconds value must be valid UTF-8")
+                    })?;
+                let duration = parse_duration_seconds(
+                    "--measure-audio-footprint-seconds",
+                    &value,
+                    Duration::from_secs(1),
+                )?;
+                config.set_mode(Tier1Mode::MeasureAudioFootprint { duration })?;
             } else if arg == "--measure-ttfp" {
                 config.set_mode(Tier1Mode::MeasureTtfp {
                     cycles: 100,
@@ -406,7 +499,13 @@ impl Tier1Config {
         // Validate the environment-provided default too.
         config.coding_hotkey = validate_hotkey_value(&config.coding_hotkey)?;
         config.chat_hotkey = validate_hotkey_value(&config.chat_hotkey)?;
-        ensure_distinct_hotkeys(&config.coding_hotkey, &config.chat_hotkey)?;
+        config.voice.hold_to_talk_hotkey =
+            validate_hotkey_value(&config.voice.hold_to_talk_hotkey)?;
+        ensure_distinct_hotkeys(
+            &config.coding_hotkey,
+            &config.chat_hotkey,
+            &config.voice.hold_to_talk_hotkey,
+        )?;
         Ok(config)
     }
 
@@ -478,6 +577,15 @@ impl Tier1Config {
         self.chat_hotkey
             .parse::<HotKey>()
             .with_context(|| format!("invalid web chat hotkey '{}'", self.chat_hotkey))
+    }
+
+    fn hold_to_talk_hotkey(&self) -> anyhow::Result<HotKey> {
+        self.voice.hold_to_talk_hotkey.parse::<HotKey>().with_context(|| {
+            format!(
+                "invalid hold-to-talk hotkey '{}'",
+                self.voice.hold_to_talk_hotkey
+            )
+        })
     }
 }
 
@@ -1902,6 +2010,7 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::Run => run_until_quit(config),
         Tier1Mode::VerifyHotkeyX11 { timeout } => verify_hotkey_x11(config, timeout),
         Tier1Mode::MeasureIdleCpu { duration } => measure_idle_cpu(config, duration),
+        Tier1Mode::MeasureAudioFootprint { duration } => measure_audio_footprint(config, duration),
         Tier1Mode::MeasureTtfp { cycles, timeout } => measure_ttfp(config, cycles, timeout),
         Tier1Mode::CaptureVisuals { output_dir } => capture_visuals(output_dir),
         Tier1Mode::Install { binary_path } => install_autostart(binary_path),
@@ -1911,13 +2020,26 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
 
 fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     let controller = LauncherController::new()?;
-    let _hotkeys = RegisteredLauncherHotKeys::new(
+    let (audio_event_tx, audio_event_rx) = mpsc::channel();
+    let (audio_state_tx, audio_state_rx) = mpsc::channel();
+    let audio_controller = AudioEntryController::spawn(
+        config.voice.clone(),
+        audio_event_tx,
+        Arc::new(AhCliAudioCommandRunner::from_env()),
+    );
+    let _audio_event_thread = spawn_audio_event_dispatcher(audio_event_rx, audio_state_tx.clone());
+
+    let _hotkeys = RegisteredLauncherShortcuts::new(
         config.coding_hotkey()?,
         config.chat_hotkey()?,
-        controller.weak(),
-        controller.view_model_state(),
-        controller.visible_state(),
-        controller.animation_state(),
+        config.hold_to_talk_hotkey()?,
+        LauncherShortcutContext {
+            launcher: controller.weak(),
+            view_model: controller.view_model_state(),
+            visible: controller.visible_state(),
+            animation: controller.animation_state(),
+            audio_controller,
+        },
     )?;
 
     let (tray_action_tx, tray_action_rx) = mpsc::channel();
@@ -1929,11 +2051,13 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     );
 
     #[cfg(feature = "tray")]
-    let _system_tray = tray::SystemTray::install(tray_action_tx)?;
+    let _system_tray =
+        tray::SystemTray::install_with_audio_state(tray_action_tx, Some(audio_state_rx))?;
 
     #[cfg(not(feature = "tray"))]
     let _system_tray = {
         let _ = tray_action_tx;
+        let _ = audio_state_rx;
         None::<()>
     };
 
@@ -2445,6 +2569,34 @@ fn spawn_tray_action_dispatcher(
     })
 }
 
+fn spawn_audio_event_dispatcher(
+    rx: mpsc::Receiver<AudioEntryEvent>,
+    tray_state_tx: mpsc::Sender<TrayAudioState>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("ah-tier1-audio-events".to_owned())
+        .spawn(move || {
+            while let Ok(event) = rx.recv() {
+                match event {
+                    AudioEntryEvent::State(state) => {
+                        let _ = tray_state_tx.send(state);
+                        write_diagnostic(format_args!("ah-tier1 audio: state={}", state.label()));
+                    }
+                    AudioEntryEvent::Error(error) => {
+                        write_diagnostic(format_args!("ah-tier1 audio: error={error}"));
+                    }
+                    AudioEntryEvent::Sent { wav_path } => {
+                        write_diagnostic(format_args!(
+                            "ah-tier1 audio: sent wav={}",
+                            wav_path.display()
+                        ));
+                    }
+                }
+            }
+        })
+        .expect("spawn Tier-1 audio event dispatcher")
+}
+
 fn queue_launcher_action(
     action: TrayAction,
     launcher: slint::Weak<LauncherWindow>,
@@ -2570,6 +2722,167 @@ fn measure_idle_cpu(config: Tier1Config, duration: Duration) -> anyhow::Result<(
     }
 
     Ok(())
+}
+
+fn measure_audio_footprint(config: Tier1Config, duration: Duration) -> anyhow::Result<()> {
+    let baseline = AudioFootprintSample::read().context("failed to read baseline footprint")?;
+    let baseline_cpu = platform::CpuSample::read().context("failed to read baseline CPU sample")?;
+
+    let (hold_event_tx, hold_event_rx) = mpsc::channel();
+    let hold_controller = AudioEntryController::spawn(
+        VoiceDesktopConfig {
+            always_on_enabled: false,
+            ..config.voice.clone()
+        },
+        hold_event_tx,
+        Arc::new(FootprintAudioRunner),
+    );
+    let _ = hold_event_rx;
+    std::thread::sleep(duration);
+    let hold_sample =
+        AudioFootprintSample::read().context("failed to read hold-to-talk idle footprint")?;
+    let hold_cpu = baseline_cpu
+        .measure(
+            platform::CpuSample::read().context("failed to read hold-to-talk CPU sample")?,
+            duration,
+        )
+        .cpu_percent;
+
+    let mut always_on_config = config.voice.clone();
+    always_on_config.always_on_enabled = true;
+    let reservation_bytes = always_on_memory_reservation_bytes(&always_on_config);
+    let always_on_reservation = vec![0_u8; reservation_bytes];
+    std::hint::black_box(&always_on_reservation);
+
+    let always_on_cpu_start =
+        platform::CpuSample::read().context("failed to read always-on CPU sample")?;
+    let (always_event_tx, always_event_rx) = mpsc::channel();
+    let always_controller = AudioEntryController::spawn(
+        always_on_config,
+        always_event_tx,
+        Arc::new(FootprintAudioRunner),
+    );
+    let _ = always_event_rx;
+    std::thread::sleep(duration);
+    let always_sample =
+        AudioFootprintSample::read().context("failed to read always-on footprint")?;
+    let always_cpu = always_on_cpu_start
+        .measure(
+            platform::CpuSample::read().context("failed to read always-on final CPU sample")?,
+            duration,
+        )
+        .cpu_percent;
+
+    write_diagnostic(format_args!(
+        "ah-tier1 measure-audio-footprint: duration_s={:.3} hold_to_talk_hotkey={} always_on_leader={:?}",
+        duration.as_secs_f64(),
+        config.voice.hold_to_talk_hotkey,
+        config.voice.leader_phrase()
+    ));
+    write_diagnostic(format_args!(
+        "ah-tier1 measure-audio-footprint: baseline rss_bytes={} threads={} fds={}",
+        baseline.rss_bytes, baseline.threads, baseline.fds
+    ));
+    write_diagnostic(format_args!(
+        "ah-tier1 measure-audio-footprint: hold_to_talk_idle rss_bytes={} delta_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
+        hold_sample.rss_bytes,
+        hold_sample.rss_delta_from(baseline),
+        hold_sample.threads,
+        hold_sample.thread_delta_from(baseline),
+        hold_sample.fds,
+        hold_sample.fd_delta_from(baseline),
+        hold_cpu
+    ));
+    write_diagnostic(format_args!(
+        "ah-tier1 measure-audio-footprint: always_on_enabled rss_bytes={} delta_bytes={} reserved_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
+        always_sample.rss_bytes,
+        always_sample.rss_delta_from(baseline),
+        reservation_bytes,
+        always_sample.threads,
+        always_sample.thread_delta_from(baseline),
+        always_sample.fds,
+        always_sample.fd_delta_from(baseline),
+        always_cpu
+    ));
+
+    drop(hold_controller);
+    drop(always_controller);
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AudioFootprintSample {
+    rss_bytes: u64,
+    threads: u64,
+    fds: u64,
+}
+
+impl AudioFootprintSample {
+    fn read() -> anyhow::Result<Self> {
+        Ok(Self {
+            rss_bytes: read_linux_proc_status_kib("VmRSS")?.saturating_mul(1024),
+            threads: read_linux_proc_status_count("Threads")?,
+            fds: std::fs::read_dir("/proc/self/fd")
+                .context("failed to read /proc/self/fd")?
+                .count() as u64,
+        })
+    }
+
+    fn rss_delta_from(self, baseline: Self) -> i128 {
+        i128::from(self.rss_bytes) - i128::from(baseline.rss_bytes)
+    }
+
+    fn thread_delta_from(self, baseline: Self) -> i128 {
+        i128::from(self.threads) - i128::from(baseline.threads)
+    }
+
+    fn fd_delta_from(self, baseline: Self) -> i128 {
+        i128::from(self.fds) - i128::from(baseline.fds)
+    }
+}
+
+#[derive(Debug)]
+struct FootprintAudioRunner;
+
+impl AudioCommandRunner for FootprintAudioRunner {
+    fn run_voice_prompt_file(
+        &self,
+        _wav_path: &std::path::Path,
+    ) -> anyhow::Result<std::process::ExitStatus> {
+        Command::new("true")
+            .status()
+            .context("failed to run footprint no-op audio command")
+    }
+}
+
+fn read_linux_proc_status_kib(field: &str) -> anyhow::Result<u64> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").context("failed to read /proc/self/status")?;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix(field).and_then(|line| line.strip_prefix(':')) {
+            let value = value.split_whitespace().next().ok_or_else(|| {
+                anyhow!("malformed /proc/self/status field {field}: missing value")
+            })?;
+            return value
+                .parse::<u64>()
+                .with_context(|| format!("failed to parse /proc/self/status {field}"));
+        }
+    }
+    Err(anyhow!("missing /proc/self/status field {field}"))
+}
+
+fn read_linux_proc_status_count(field: &str) -> anyhow::Result<u64> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").context("failed to read /proc/self/status")?;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix(field).and_then(|line| line.strip_prefix(':')) {
+            return value
+                .trim()
+                .parse::<u64>()
+                .with_context(|| format!("failed to parse /proc/self/status {field}"));
+        }
+    }
+    Err(anyhow!("missing /proc/self/status field {field}"))
 }
 
 fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow::Result<()> {
@@ -2824,20 +3137,64 @@ fn write_diagnostic(args: std::fmt::Arguments<'_>) {
     let _ = stderr.write_all(b"\n");
 }
 
+#[allow(dead_code)]
+enum RegisteredLauncherShortcuts {
+    Global(RegisteredLauncherHotKeys),
+    #[cfg(target_os = "linux")]
+    Portal(LinuxPortalLauncherHotKeys),
+}
+
+#[derive(Clone)]
+struct LauncherShortcutContext {
+    launcher: slint::Weak<LauncherWindow>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
+    visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
+    audio_controller: AudioEntryController,
+}
+
+impl RegisteredLauncherShortcuts {
+    fn new(
+        coding_hotkey: HotKey,
+        chat_hotkey: HotKey,
+        hold_to_talk_hotkey: HotKey,
+        context: LauncherShortcutContext,
+    ) -> anyhow::Result<Self> {
+        #[cfg(target_os = "linux")]
+        if env::var_os("WAYLAND_DISPLAY").is_some() {
+            match LinuxPortalLauncherHotKeys::new(
+                coding_hotkey,
+                chat_hotkey,
+                hold_to_talk_hotkey,
+                context.clone(),
+            ) {
+                Ok(portal) => return Ok(Self::Portal(portal)),
+                Err(err) => {
+                    write_diagnostic(format_args!(
+                        "ah-tier1 wayland global shortcuts portal unavailable: {err:#}; falling back to global-hotkey"
+                    ));
+                }
+            }
+        }
+
+        RegisteredLauncherHotKeys::new(coding_hotkey, chat_hotkey, hold_to_talk_hotkey, context)
+            .map(Self::Global)
+    }
+}
+
 struct RegisteredLauncherHotKeys {
     manager: GlobalHotKeyManager,
     coding_hotkey: HotKey,
     chat_hotkey: HotKey,
+    hold_to_talk_hotkey: HotKey,
 }
 
 impl RegisteredLauncherHotKeys {
     fn new(
         coding_hotkey: HotKey,
         chat_hotkey: HotKey,
-        launcher: slint::Weak<LauncherWindow>,
-        view_model: Arc<Mutex<LauncherViewModel>>,
-        visible: Arc<AtomicBool>,
-        animation: Arc<Mutex<LauncherAnimationController>>,
+        hold_to_talk_hotkey: HotKey,
+        context: LauncherShortcutContext,
     ) -> anyhow::Result<Self> {
         let manager =
             GlobalHotKeyManager::new().context("failed to create global hotkey manager")?;
@@ -2847,19 +3204,39 @@ impl RegisteredLauncherHotKeys {
         manager
             .register(chat_hotkey)
             .with_context(|| format!("failed to register web chat hotkey {chat_hotkey}"))?;
+        manager.register(hold_to_talk_hotkey).with_context(|| {
+            format!("failed to register hold-to-talk hotkey {hold_to_talk_hotkey}")
+        })?;
 
         let coding_hotkey_id = coding_hotkey.id();
         let chat_hotkey_id = chat_hotkey.id();
-        let launcher = Arc::new(launcher);
+        let hold_to_talk_hotkey_id = hold_to_talk_hotkey.id();
+        let launcher = Arc::new(context.launcher);
+        let view_model = context.view_model;
+        let visible = context.visible;
+        let animation = context.animation;
+        let audio_controller = context.audio_controller;
         GlobalHotKeyEvent::set_event_handler(Some({
             let launcher = Arc::clone(&launcher);
             let view_model = Arc::clone(&view_model);
             let visible = Arc::clone(&visible);
             let animation = Arc::clone(&animation);
             move |event: GlobalHotKeyEvent| {
+                if event.id() == hold_to_talk_hotkey_id {
+                    match event.state() {
+                        HotKeyState::Pressed => {
+                            audio_controller.send(AudioEntryCommand::HoldToTalkPressed);
+                        }
+                        HotKeyState::Released => {
+                            audio_controller.send(AudioEntryCommand::HoldToTalkReleased);
+                        }
+                    }
+                    return;
+                }
                 if event.state() != HotKeyState::Pressed {
                     return;
                 }
+
                 let mode = if event.id() == coding_hotkey_id {
                     LauncherMode::CodingTask
                 } else if event.id() == chat_hotkey_id {
@@ -2894,6 +3271,7 @@ impl RegisteredLauncherHotKeys {
             manager,
             coding_hotkey,
             chat_hotkey,
+            hold_to_talk_hotkey,
         })
     }
 }
@@ -2903,7 +3281,251 @@ impl Drop for RegisteredLauncherHotKeys {
         GlobalHotKeyEvent::set_event_handler::<fn(GlobalHotKeyEvent)>(None);
         let _ = self.manager.unregister(self.coding_hotkey);
         let _ = self.manager.unregister(self.chat_hotkey);
+        let _ = self.manager.unregister(self.hold_to_talk_hotkey);
     }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxPortalLauncherHotKeys {
+    _thread: std::thread::JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxPortalLauncherHotKeys {
+    fn new(
+        coding_hotkey: HotKey,
+        chat_hotkey: HotKey,
+        hold_to_talk_hotkey: HotKey,
+        context: LauncherShortcutContext,
+    ) -> anyhow::Result<Self> {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("ah-tier1-wayland-global-shortcuts".to_owned())
+            .spawn(move || {
+                let runtime =
+                    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        Ok(runtime) => runtime,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(anyhow!(
+                                "failed to create Wayland shortcuts runtime: {err}"
+                            )));
+                            return;
+                        }
+                    };
+
+                let result = runtime.block_on(run_linux_global_shortcuts_portal(
+                    coding_hotkey,
+                    chat_hotkey,
+                    hold_to_talk_hotkey,
+                    context,
+                    ready_tx,
+                ));
+                if let Err(err) = result {
+                    write_diagnostic(format_args!(
+                        "ah-tier1 wayland global shortcuts portal stopped: {err:#}"
+                    ));
+                }
+            })
+            .context("failed to spawn Wayland global shortcuts portal thread")?;
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(8))
+            .context("timed out waiting for Wayland global shortcuts portal registration")??;
+        Ok(Self { _thread: thread })
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_linux_global_shortcuts_portal(
+    coding_hotkey: HotKey,
+    chat_hotkey: HotKey,
+    hold_to_talk_hotkey: HotKey,
+    context: LauncherShortcutContext,
+    ready_tx: mpsc::Sender<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    use ashpd::desktop::{
+        CreateSessionOptions,
+        global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut},
+    };
+
+    let proxy = GlobalShortcuts::new()
+        .await
+        .context("creating org.freedesktop.portal.GlobalShortcuts proxy")?;
+    let session = proxy
+        .create_session(CreateSessionOptions::default())
+        .await
+        .context("creating XDG global shortcuts session")?;
+    let shortcuts = [
+        NewShortcut::new("coding", "Open Agent Harbor coding task launcher").preferred_trigger(
+            Some(xdg_shortcut_trigger_for_hotkey(coding_hotkey)?.as_str()),
+        ),
+        NewShortcut::new("chat", "Open Agent Harbor web chat launcher")
+            .preferred_trigger(Some(xdg_shortcut_trigger_for_hotkey(chat_hotkey)?.as_str())),
+        NewShortcut::new("hold-to-talk", "Hold to send Agent Harbor voice message")
+            .preferred_trigger(Some(
+                xdg_shortcut_trigger_for_hotkey(hold_to_talk_hotkey)?.as_str(),
+            )),
+    ];
+    let request = proxy
+        .bind_shortcuts(&session, &shortcuts, None, BindShortcutsOptions::default())
+        .await
+        .context("binding XDG global shortcuts")?;
+    let response = request.response().context("XDG global shortcuts bind response")?;
+    write_diagnostic(format_args!(
+        "ah-tier1 wayland global shortcuts portal: version={} shortcuts={}",
+        proxy.version(),
+        response.shortcuts().len()
+    ));
+
+    let mut activated = Box::pin(
+        proxy
+            .receive_activated()
+            .await
+            .context("subscribing to XDG global shortcut activations")?,
+    );
+    let mut deactivated = Box::pin(
+        proxy
+            .receive_deactivated()
+            .await
+            .context("subscribing to XDG global shortcut deactivations")?,
+    );
+    let _ = ready_tx.send(Ok(()));
+
+    loop {
+        tokio::select! {
+            event = activated.next() => {
+                let Some(event) = event else {
+                    return Err(anyhow!("XDG global shortcut activation stream ended"));
+                };
+                handle_portal_shortcut(
+                    event.shortcut_id(),
+                    true,
+                    &context,
+                );
+            }
+            event = deactivated.next() => {
+                let Some(event) = event else {
+                    return Err(anyhow!("XDG global shortcut deactivation stream ended"));
+                };
+                handle_portal_shortcut(
+                    event.shortcut_id(),
+                    false,
+                    &context,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_portal_shortcut(shortcut_id: &str, activated: bool, context: &LauncherShortcutContext) {
+    match (shortcut_id, activated) {
+        ("coding", true) => queue_direct_entry_activation(
+            context.launcher.clone(),
+            Arc::clone(&context.view_model),
+            Arc::clone(&context.visible),
+            Arc::clone(&context.animation),
+            LauncherMode::CodingTask,
+        ),
+        ("chat", true) => queue_direct_entry_activation(
+            context.launcher.clone(),
+            Arc::clone(&context.view_model),
+            Arc::clone(&context.visible),
+            Arc::clone(&context.animation),
+            LauncherMode::WebChat,
+        ),
+        ("hold-to-talk", true) => {
+            context.audio_controller.send(AudioEntryCommand::HoldToTalkPressed);
+        }
+        ("hold-to-talk", false) => {
+            context.audio_controller.send(AudioEntryCommand::HoldToTalkReleased);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn queue_direct_entry_activation(
+    launcher: slint::Weak<LauncherWindow>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
+    visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
+    mode: LauncherMode,
+) {
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = launcher.upgrade() {
+            if let Err(err) =
+                apply_launcher_hotkey_activation(&ui, &view_model, &visible, &animation, mode)
+            {
+                write_diagnostic(format_args!(
+                    "ah-tier1 portal hotkey activation failed: {err:#}"
+                ));
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_shortcut_trigger_for_hotkey(hotkey: HotKey) -> anyhow::Result<String> {
+    let mut parts = Vec::new();
+    if hotkey.mods.contains(Modifiers::CONTROL) {
+        parts.push("CTRL".to_owned());
+    }
+    if hotkey.mods.contains(Modifiers::ALT) {
+        parts.push("ALT".to_owned());
+    }
+    if hotkey.mods.contains(Modifiers::SHIFT) {
+        parts.push("SHIFT".to_owned());
+    }
+    if hotkey.mods.intersects(Modifiers::SUPER | Modifiers::META) {
+        parts.push("LOGO".to_owned());
+    }
+
+    parts.push(xdg_key_identifier_for_code(hotkey.key)?.to_owned());
+    Ok(parts.join("+"))
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_key_identifier_for_code(code: Code) -> anyhow::Result<&'static str> {
+    let key = match code {
+        Code::Space => "space",
+        Code::Enter => "Return",
+        Code::Tab => "Tab",
+        Code::Escape => "Escape",
+        Code::KeyA => "a",
+        Code::KeyB => "b",
+        Code::KeyC => "c",
+        Code::KeyD => "d",
+        Code::KeyE => "e",
+        Code::KeyF => "f",
+        Code::KeyG => "g",
+        Code::KeyH => "h",
+        Code::KeyI => "i",
+        Code::KeyJ => "j",
+        Code::KeyK => "k",
+        Code::KeyL => "l",
+        Code::KeyM => "m",
+        Code::KeyN => "n",
+        Code::KeyO => "o",
+        Code::KeyP => "p",
+        Code::KeyQ => "q",
+        Code::KeyR => "r",
+        Code::KeyS => "s",
+        Code::KeyT => "t",
+        Code::KeyU => "u",
+        Code::KeyV => "v",
+        Code::KeyW => "w",
+        Code::KeyX => "x",
+        Code::KeyY => "y",
+        Code::KeyZ => "z",
+        _ => {
+            return Err(anyhow!(
+                "XDG global shortcuts portal does not support registering key {:?}",
+                code
+            ));
+        }
+    };
+    Ok(key)
 }
 
 struct RegisteredHotKey {
@@ -3311,16 +3933,33 @@ fn validate_hotkey_value(value: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn ensure_distinct_hotkeys(coding_hotkey: &str, chat_hotkey: &str) -> anyhow::Result<()> {
+fn ensure_distinct_hotkeys(
+    coding_hotkey: &str,
+    chat_hotkey: &str,
+    hold_to_talk_hotkey: &str,
+) -> anyhow::Result<()> {
     let coding = coding_hotkey
         .parse::<HotKey>()
         .with_context(|| format!("invalid coding hotkey '{coding_hotkey}'"))?;
     let chat = chat_hotkey
         .parse::<HotKey>()
         .with_context(|| format!("invalid web chat hotkey '{chat_hotkey}'"))?;
+    let hold_to_talk = hold_to_talk_hotkey
+        .parse::<HotKey>()
+        .with_context(|| format!("invalid hold-to-talk hotkey '{hold_to_talk_hotkey}'"))?;
     if coding.id() == chat.id() {
         return Err(anyhow!(
             "coding and web chat hotkeys must be different; both resolve to {coding_hotkey}"
+        ));
+    }
+    if coding.id() == hold_to_talk.id() {
+        return Err(anyhow!(
+            "coding and hold-to-talk hotkeys must be different; both resolve to {coding_hotkey}"
+        ));
+    }
+    if chat.id() == hold_to_talk.id() {
+        return Err(anyhow!(
+            "web chat and hold-to-talk hotkeys must be different; both resolve to {chat_hotkey}"
         ));
     }
     Ok(())
@@ -3790,11 +4429,13 @@ mod tests {
             "--coding-hotkey",
             "Ctrl+Shift+Space",
             "--chat-hotkey=Ctrl+Alt+Shift+Space",
+            "--hold-to-talk-hotkey=Ctrl+Alt+Space",
         ])
         .expect("valid direct-entry hotkeys");
 
         assert_eq!(config.coding_hotkey, "Ctrl+Shift+Space");
         assert_eq!(config.chat_hotkey, "Ctrl+Alt+Shift+Space");
+        assert_eq!(config.voice.hold_to_talk_hotkey, "Ctrl+Alt+Space");
     }
 
     #[test]
@@ -3809,6 +4450,44 @@ mod tests {
         .expect_err("duplicate direct-entry hotkeys are invalid");
 
         assert!(err.to_string().contains("coding and web chat hotkeys must be different"));
+    }
+
+    #[test]
+    fn rejects_duplicate_hold_to_talk_hotkey() {
+        let err = Tier1Config::from_args_and_env([
+            "ah-tier1",
+            "--coding-hotkey",
+            "Ctrl+Shift+Space",
+            "--chat-hotkey",
+            "Ctrl+Alt+Shift+Space",
+            "--hold-to-talk-hotkey",
+            "Ctrl+Shift+Space",
+        ])
+        .expect_err("duplicate hold-to-talk hotkey is invalid");
+
+        assert!(err.to_string().contains("coding and hold-to-talk hotkeys must be different"));
+    }
+
+    #[test]
+    fn parses_audio_options() {
+        let config = Tier1Config::from_args_and_env([
+            "ah-tier1",
+            "--always-on-audio",
+            "--voice-leader",
+            "Jarvis",
+            "--voice-leader-suffix=please",
+            "--voice-silence-timeout-ms",
+            "2500",
+            "--voice-max-capture-seconds=30",
+            "--no-voice-save-audio",
+        ])
+        .expect("valid audio options");
+
+        assert!(config.voice.always_on_enabled);
+        assert_eq!(config.voice.leader_phrase(), "Jarvis, please");
+        assert_eq!(config.voice.silence_timeout, Duration::from_millis(2500));
+        assert_eq!(config.voice.max_capture_duration, Duration::from_secs(30));
+        assert!(!config.voice.save_audio);
     }
 
     #[test]
@@ -3828,6 +4507,20 @@ mod tests {
             Tier1Mode::MeasureTtfp {
                 cycles: 7,
                 timeout: Duration::from_millis(250),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_measure_audio_footprint_options() {
+        let config =
+            Tier1Config::from_args_and_env(["ah-tier1", "--measure-audio-footprint-seconds", "3"])
+                .expect("valid audio footprint options");
+
+        assert_eq!(
+            config.mode,
+            Tier1Mode::MeasureAudioFootprint {
+                duration: Duration::from_secs(3),
             }
         );
     }
@@ -3897,6 +4590,22 @@ mod tests {
         assert_eq!(
             kwin_key_sequence(hotkey).expect("sequence"),
             "Shift+Meta+Space"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn formats_default_hotkeys_for_xdg_global_shortcuts_portal() {
+        let coding = "Super+Shift+Space".parse::<HotKey>().expect("coding hotkey");
+        let hold = "Super+Alt+Space".parse::<HotKey>().expect("hold hotkey");
+
+        assert_eq!(
+            xdg_shortcut_trigger_for_hotkey(coding).expect("coding shortcut"),
+            "SHIFT+LOGO+space"
+        );
+        assert_eq!(
+            xdg_shortcut_trigger_for_hotkey(hold).expect("hold shortcut"),
+            "ALT+LOGO+space"
         );
     }
 }

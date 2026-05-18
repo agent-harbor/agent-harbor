@@ -53,6 +53,69 @@ impl RgbaColor {
         b: 0xaf,
         a: 0xff,
     };
+
+    pub const AUDIO_TEAL: Self = Self {
+        r: 0x22,
+        g: 0xd3,
+        b: 0xee,
+        a: 0xee,
+    };
+
+    pub const AUDIO_BLUE: Self = Self {
+        r: 0x60,
+        g: 0xa5,
+        b: 0xfa,
+        a: 0xee,
+    };
+
+    pub const AUDIO_AMBER: Self = Self {
+        r: 0xf5,
+        g: 0xb8,
+        b: 0x42,
+        a: 0xee,
+    };
+
+    pub const AUDIO_GREEN: Self = Self {
+        r: 0x34,
+        g: 0xd3,
+        b: 0x99,
+        a: 0xee,
+    };
+
+    pub const AUDIO_RED: Self = Self {
+        r: 0xfb,
+        g: 0x71,
+        b: 0x85,
+        a: 0xee,
+    };
+}
+
+/// Model-backed audio state rendered as an additive tray overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAudioState {
+    Idle,
+    ListeningEnabled,
+    Capturing,
+    Processing,
+    Transmitting,
+    Sent,
+    Cancelled,
+    Failed,
+}
+
+impl TrayAudioState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::ListeningEnabled => "listening enabled",
+            Self::Capturing => "capturing audio",
+            Self::Processing => "processing audio",
+            Self::Transmitting => "transmitting audio",
+            Self::Sent => "audio sent",
+            Self::Cancelled => "audio cancelled",
+            Self::Failed => "audio failed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +166,11 @@ pub fn action_for_tray_input(input: &TrayInput) -> Option<TrayAction> {
 /// Render the static AH constellation tray icon described by
 /// `specs/Public/Agent-Harbor-GUI.md`, section "Icon shape: the AH constellation".
 pub fn render_constellation_icon(size: u32, color: RgbaColor) -> TrayIconImage {
+    render_tray_icon(size, color, TrayAudioState::Idle)
+}
+
+/// Render the AH constellation with an optional additive audio overlay.
+pub fn render_tray_icon(size: u32, color: RgbaColor, audio_state: TrayAudioState) -> TrayIconImage {
     let mut rgba = vec![0; (size * size * 4) as usize];
     if size == 0 {
         return TrayIconImage {
@@ -142,11 +210,224 @@ pub fn render_constellation_icon(size: u32, color: RgbaColor) -> TrayIconImage {
         }
     }
 
+    render_audio_overlay(&mut rgba, size, audio_state);
+
     TrayIconImage {
         rgba,
         width: size,
         height: size,
     }
+}
+
+fn render_audio_overlay(rgba: &mut [u8], size: u32, audio_state: TrayAudioState) {
+    match audio_state {
+        TrayAudioState::Idle => {}
+        TrayAudioState::ListeningEnabled => {
+            draw_ring(rgba, size, 0.72, 0.72, 0.20, RgbaColor::AUDIO_BLUE, 0.55);
+        }
+        TrayAudioState::Capturing => {
+            draw_ring(rgba, size, 0.72, 0.72, 0.25, RgbaColor::AUDIO_TEAL, 0.70);
+            draw_vertical_bar(rgba, size, 0.68, 0.48, 0.83, RgbaColor::AUDIO_TEAL);
+            draw_vertical_bar(rgba, size, 0.78, 0.42, 0.83, RgbaColor::AUDIO_TEAL);
+        }
+        TrayAudioState::Processing => {
+            draw_ring(rgba, size, 0.72, 0.72, 0.25, RgbaColor::AUDIO_AMBER, 0.75);
+            draw_dot(rgba, size, 0.72, 0.72, 0.07, RgbaColor::AUDIO_AMBER);
+        }
+        TrayAudioState::Transmitting => {
+            draw_ring(rgba, size, 0.72, 0.72, 0.24, RgbaColor::AUDIO_BLUE, 0.65);
+            draw_diagonal(rgba, size, 0.56, 0.82, 0.86, 0.52, RgbaColor::AUDIO_BLUE);
+        }
+        TrayAudioState::Sent => {
+            draw_dot(rgba, size, 0.74, 0.74, 0.18, RgbaColor::AUDIO_GREEN);
+            draw_diagonal(
+                rgba,
+                size,
+                0.66,
+                0.74,
+                0.72,
+                0.81,
+                RgbaColor::IDLE_CALM_GRAY,
+            );
+            draw_diagonal(
+                rgba,
+                size,
+                0.72,
+                0.81,
+                0.86,
+                0.62,
+                RgbaColor::IDLE_CALM_GRAY,
+            );
+        }
+        TrayAudioState::Cancelled => {
+            draw_dot(rgba, size, 0.74, 0.74, 0.18, RgbaColor::AUDIO_AMBER);
+            draw_diagonal(
+                rgba,
+                size,
+                0.64,
+                0.64,
+                0.84,
+                0.84,
+                RgbaColor::IDLE_CALM_GRAY,
+            );
+            draw_diagonal(
+                rgba,
+                size,
+                0.84,
+                0.64,
+                0.64,
+                0.84,
+                RgbaColor::IDLE_CALM_GRAY,
+            );
+        }
+        TrayAudioState::Failed => {
+            draw_dot(rgba, size, 0.74, 0.74, 0.18, RgbaColor::AUDIO_RED);
+            draw_diagonal(
+                rgba,
+                size,
+                0.64,
+                0.64,
+                0.84,
+                0.84,
+                RgbaColor::IDLE_CALM_GRAY,
+            );
+            draw_diagonal(
+                rgba,
+                size,
+                0.84,
+                0.64,
+                0.64,
+                0.84,
+                RgbaColor::IDLE_CALM_GRAY,
+            );
+        }
+    }
+}
+
+fn draw_dot(rgba: &mut [u8], size: u32, cx: f64, cy: f64, radius: f64, color: RgbaColor) {
+    let center_x = cx * f64::from(size);
+    let center_y = cy * f64::from(size);
+    let radius = radius * f64::from(size);
+    for y in 0..size {
+        for x in 0..size {
+            let distance =
+                ((x as f64 + 0.5 - center_x).powi(2) + (y as f64 + 0.5 - center_y).powi(2)).sqrt();
+            let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                blend_pixel(rgba, size, x, y, color, coverage);
+            }
+        }
+    }
+}
+
+fn draw_ring(
+    rgba: &mut [u8],
+    size: u32,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    color: RgbaColor,
+    opacity: f64,
+) {
+    let center_x = cx * f64::from(size);
+    let center_y = cy * f64::from(size);
+    let radius = radius * f64::from(size);
+    let stroke = (f64::from(size) * 0.07).max(1.0);
+    for y in 0..size {
+        for x in 0..size {
+            let distance =
+                ((x as f64 + 0.5 - center_x).powi(2) + (y as f64 + 0.5 - center_y).powi(2)).sqrt();
+            let edge_distance = (distance - radius).abs();
+            let coverage = (stroke + 0.5 - edge_distance).clamp(0.0, 1.0) * opacity;
+            if coverage > 0.0 {
+                blend_pixel(rgba, size, x, y, color, coverage);
+            }
+        }
+    }
+}
+
+fn draw_vertical_bar(
+    rgba: &mut [u8],
+    size: u32,
+    x_ratio: f64,
+    y1_ratio: f64,
+    y2_ratio: f64,
+    color: RgbaColor,
+) {
+    let x = x_ratio * f64::from(size);
+    let y1 = y1_ratio * f64::from(size);
+    let y2 = y2_ratio * f64::from(size);
+    for y in 0..size {
+        for px in 0..size {
+            let dx = (px as f64 + 0.5 - x).abs();
+            let inside_y = y as f64 + 0.5 >= y1 && y as f64 + 0.5 <= y2;
+            if inside_y && dx <= 1.0 {
+                blend_pixel(rgba, size, px, y, color, 0.95);
+            }
+        }
+    }
+}
+
+fn draw_diagonal(
+    rgba: &mut [u8],
+    size: u32,
+    x1_ratio: f64,
+    y1_ratio: f64,
+    x2_ratio: f64,
+    y2_ratio: f64,
+    color: RgbaColor,
+) {
+    let x1 = x1_ratio * f64::from(size);
+    let y1 = y1_ratio * f64::from(size);
+    let x2 = x2_ratio * f64::from(size);
+    let y2 = y2_ratio * f64::from(size);
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= f64::EPSILON {
+        return;
+    }
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let t = (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0);
+            let closest_x = x1 + t * dx;
+            let closest_y = y1 + t * dy;
+            let distance = ((px - closest_x).powi(2) + (py - closest_y).powi(2)).sqrt();
+            let coverage = (1.25 - distance).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                blend_pixel(rgba, size, x, y, color, coverage);
+            }
+        }
+    }
+}
+
+fn blend_pixel(rgba: &mut [u8], size: u32, x: u32, y: u32, color: RgbaColor, coverage: f64) {
+    let offset = ((y * size + x) * 4) as usize;
+    let src_alpha = (f64::from(color.a) / 255.0 * coverage).clamp(0.0, 1.0);
+    if src_alpha <= 0.0 {
+        return;
+    }
+    let dst_alpha = f64::from(rgba[offset + 3]) / 255.0;
+    let out_alpha = src_alpha + dst_alpha * (1.0 - src_alpha);
+    if out_alpha <= 0.0 {
+        return;
+    }
+
+    for channel in 0..3 {
+        let src = match channel {
+            0 => color.r,
+            1 => color.g,
+            _ => color.b,
+        } as f64
+            / 255.0;
+        let dst = f64::from(rgba[offset + channel]) / 255.0;
+        let out = (src * src_alpha + dst * dst_alpha * (1.0 - src_alpha)) / out_alpha;
+        rgba[offset + channel] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    rgba[offset + 3] = (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
 #[cfg(all(feature = "tray", target_os = "linux"))]
@@ -170,6 +451,13 @@ struct TrayComponents {
 #[cfg(all(feature = "tray", target_os = "linux"))]
 impl SystemTray {
     pub fn install(action_tx: mpsc::Sender<TrayAction>) -> anyhow::Result<Self> {
+        Self::install_with_audio_state(action_tx, None)
+    }
+
+    pub fn install_with_audio_state(
+        action_tx: mpsc::Sender<TrayAction>,
+        audio_state_rx: Option<mpsc::Receiver<TrayAudioState>>,
+    ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("ah-tier1-tray-gtk".to_owned())
@@ -180,7 +468,7 @@ impl SystemTray {
                     return;
                 }
 
-                let components = match build_tray_components(action_tx) {
+                let components = match build_tray_components(action_tx, audio_state_rx) {
                     Ok(components) => components,
                     Err(err) => {
                         let _ = ready_tx.send(Err(err));
@@ -204,14 +492,25 @@ impl SystemTray {
 #[cfg(all(feature = "tray", not(target_os = "linux")))]
 impl SystemTray {
     pub fn install(action_tx: mpsc::Sender<TrayAction>) -> anyhow::Result<Self> {
+        Self::install_with_audio_state(action_tx, None)
+    }
+
+    pub fn install_with_audio_state(
+        action_tx: mpsc::Sender<TrayAction>,
+        audio_state_rx: Option<mpsc::Receiver<TrayAudioState>>,
+    ) -> anyhow::Result<Self> {
+        let _ = audio_state_rx;
         Ok(Self {
-            _components: build_tray_components(action_tx)?,
+            _components: build_tray_components(action_tx, None)?,
         })
     }
 }
 
 #[cfg(feature = "tray")]
-fn build_tray_components(action_tx: mpsc::Sender<TrayAction>) -> anyhow::Result<TrayComponents> {
+fn build_tray_components(
+    action_tx: mpsc::Sender<TrayAction>,
+    audio_state_rx: Option<mpsc::Receiver<TrayAudioState>>,
+) -> anyhow::Result<TrayComponents> {
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
         menu::{Menu, MenuEvent, MenuItem},
@@ -221,7 +520,11 @@ fn build_tray_components(action_tx: mpsc::Sender<TrayAction>) -> anyhow::Result<
     let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, "Quit", true, None);
     let menu = Menu::with_items(&[&show_item, &quit_item])
         .context("failed to build ah-tier1 tray menu")?;
-    let image = render_constellation_icon(TRAY_ICON_SIZE, RgbaColor::IDLE_CALM_GRAY);
+    let image = render_tray_icon(
+        TRAY_ICON_SIZE,
+        RgbaColor::IDLE_CALM_GRAY,
+        TrayAudioState::Idle,
+    );
     let icon = Icon::from_rgba(image.rgba, image.width, image.height)
         .context("failed to create AH constellation tray icon")?;
 
@@ -233,6 +536,26 @@ fn build_tray_components(action_tx: mpsc::Sender<TrayAction>) -> anyhow::Result<
         .with_icon(icon);
     let tray_id = builder.id().clone();
     let tray_icon = builder.build().context("failed to register ah-tier1 tray icon")?;
+
+    #[cfg(target_os = "linux")]
+    if let Some(audio_state_rx) = audio_state_rx {
+        let tray_icon_for_audio = tray_icon.clone();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+            while let Ok(state) = audio_state_rx.try_recv() {
+                let image = render_tray_icon(TRAY_ICON_SIZE, RgbaColor::IDLE_CALM_GRAY, state);
+                match Icon::from_rgba(image.rgba, image.width, image.height) {
+                    Ok(icon) => {
+                        let _ = tray_icon_for_audio.set_icon(Some(icon));
+                    }
+                    Err(_err) => {}
+                }
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = audio_state_rx;
 
     let tray_action_tx = action_tx.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {

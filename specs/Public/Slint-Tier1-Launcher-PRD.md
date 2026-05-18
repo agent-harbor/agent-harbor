@@ -38,6 +38,9 @@ separate transcription or routing implementation.
 - **Visual design iteration**:
   [Visual-Design-Iteration.md](../../ah-lib/guides/Visual-Design-Iteration.md) -
   screenshot-driven review loop.
+- **Linux audio/shortcut research**:
+  [Linux-Desktop-Audio-Entry.md](../Research/Linux-Desktop-Audio-Entry.md) -
+  X11, Wayland portal, CPAL, and memory measurement findings.
 - **Tier-1/Tier-2 architecture**:
   [Auto-Daemonization.md](Auto-Daemonization.md) and
   [Auto-Daemonization.status.md](Auto-Daemonization.status.md) - daemon and M12

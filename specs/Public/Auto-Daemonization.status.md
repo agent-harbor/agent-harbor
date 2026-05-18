@@ -1216,17 +1216,31 @@ Acceptance checklist (M12i):
 - [ ] L9a Config supports a distinct hold-to-talk global shortcut, an
       always-on enable flag, configurable leader token, leader suffix, silence
       timeout, max capture duration, microphone device selection, and audio-save
-      policy. The default always-on state is disabled.
+      policy. The default always-on state is disabled. **Linux progress
+      2026-05-18:** all listed fields except microphone device selection are
+      implemented in `ah-tier1` CLI/env config.
 - [ ] L9b Hold-to-talk registers independently of the coding/web-chat shortcuts,
       starts capture on key-down, stops on key-up, rejects duplicate/conflicting
       shortcuts, and has automated tests for key-down/key-up/cancel/error paths.
-- [ ] L9c The send path reuses a shared `ah task --voice-input` /
+      **Linux progress 2026-05-18:** X11 uses `global-hotkey`; Wayland uses the
+      <!-- cspell:disable-next-line -->
+      XDG GlobalShortcuts portal through `ashpd`; duplicate shortcut rejection
+      is implemented and unit-tested. Key-down/key-up/cancel/error path tests
+      still need a no-device capture harness before this can be checked off.
+- [x] L9c The send path reuses a shared `ah task --voice-input` /
       `--voice-prompt-file` implementation boundary. Review must reject any
       duplicated transcription, correction, or intent parser inside Tier-1.
+      **Linux 2026-05-18:** Tier-1 records WAV only and invokes
+      `ah task --voice-prompt-file`; always-on uses the new
+      `--voice-required-leader` CLI guard instead of Tier-1 ASR or intent
+      parsing.
 - [ ] L9d Always-on mode detects `<leader>, please ...`, strips the activation
       phrase from the submitted content, bounds capture by silence/max duration,
       and is privacy-visible in tray/menu state while enabled and while active.
-- [ ] L9e Tray rendering has model-backed states for idle, listening-enabled,
+      **Linux progress 2026-05-18:** leader stripping/rejection is implemented
+      in the `ah task` voice path and always-on is opt-in, but the Linux loop is
+      still fixed-window rather than VAD-backed silence/end-of-transmission.
+- [x] L9e Tray rendering has model-backed states for idle, listening-enabled,
       capturing, processing, transmitting, sent, cancelled, and failed. Automated
       rendering tests prove the audio overlay is non-empty, distinguishable from
       the normal icon, and visually additive rather than a replacement.
@@ -1235,7 +1249,13 @@ Acceptance checklist (M12i):
       sub-120 MiB Windows resident budget; enabling always-on reports additional
       RSS, idle CPU, thread, and open-device deltas separately. Tier-1 must not
       keep ASR/TTS models, semantic-index data, or large rolling audio buffers
-      resident in the baseline hidden state.
+      resident in the baseline hidden state. **Linux progress 2026-05-18:**
+      `ah-tier1 --measure-audio-footprint-seconds` now reports RSS, CPU,
+      threads, and FDs. In a Linux TTY/no-desktop/no-mic measurement, idle
+      hold-to-talk wiring measured +3,035,136 bytes RSS, +1 thread, +0 FDs, and
+      0.0000% CPU; always-on measured +9,134,080 bytes RSS, +7 threads,
+      +26 FDs, and 3.0000% CPU. See
+      [Linux-Desktop-Audio-Entry.md](../Research/Linux-Desktop-Audio-Entry.md).
 - [ ] L9g Regression coverage includes the manager-routing success path, empty
       or silent capture, microphone-denied failure, transcription failure,
       daemon startup/routing failure, and retry/discard behavior without ignored

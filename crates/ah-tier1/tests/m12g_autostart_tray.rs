@@ -6,10 +6,11 @@ use std::{fs, io::Write, path::PathBuf, sync::Mutex};
 use ah_tier1::{
     AutostartAction, AutostartPaths, AutostartPlatform, AutostartSpec, CommandRunner, CommandSpec,
     RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, Tier1Config, Tier1Mode,
-    TrayAction, TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
-    install_linux, install_macos, install_windows, render_constellation_icon,
-    render_macos_launchd_plist, render_windows_run_value, uninstall_linux, uninstall_macos,
-    uninstall_windows, windows_install_command,
+    TrayAction, TrayAudioState, TrayInput, TrayMouseButton, TrayMouseButtonState,
+    action_for_tray_input, install_linux, install_macos, install_windows,
+    render_constellation_icon, render_macos_launchd_plist, render_tray_icon,
+    render_windows_run_value, uninstall_linux, uninstall_macos, uninstall_windows,
+    windows_install_command,
 };
 
 struct TestLog {
@@ -274,6 +275,52 @@ fn constellation_icon_renders_non_blank_ah_mark() {
     );
 }
 
+#[test]
+fn audio_tray_overlay_is_additive_and_state_distinct() {
+    let mut log = TestLog::new("audio_tray_overlay_is_additive_and_state_distinct");
+    let idle = render_tray_icon(
+        TRAY_ICON_SIZE,
+        RgbaColor::IDLE_CALM_GRAY,
+        TrayAudioState::Idle,
+    );
+    let capturing = render_tray_icon(
+        TRAY_ICON_SIZE,
+        RgbaColor::IDLE_CALM_GRAY,
+        TrayAudioState::Capturing,
+    );
+    let processing = render_tray_icon(
+        TRAY_ICON_SIZE,
+        RgbaColor::IDLE_CALM_GRAY,
+        TrayAudioState::Processing,
+    );
+    let failed = render_tray_icon(
+        TRAY_ICON_SIZE,
+        RgbaColor::IDLE_CALM_GRAY,
+        TrayAudioState::Failed,
+    );
+
+    let idle_opaque = opaque_pixel_count(&idle);
+    let capturing_opaque = opaque_pixel_count(&capturing);
+    log.record(format!(
+        "idle_opaque={idle_opaque} capturing_opaque={capturing_opaque}"
+    ));
+
+    assert!(capturing_opaque > idle_opaque, "{}", log.hint());
+    assert_ne!(idle.rgba, capturing.rgba, "{}", log.hint());
+    assert_ne!(capturing.rgba, processing.rgba, "{}", log.hint());
+    assert_ne!(processing.rgba, failed.rgba, "{}", log.hint());
+    assert_eq!(
+        alpha_at(&capturing.rgba, TRAY_ICON_SIZE, 11, 11),
+        alpha_at(&idle.rgba, TRAY_ICON_SIZE, 11, 11),
+        "{}",
+        log.hint()
+    );
+}
+
 fn alpha_at(rgba: &[u8], width: u32, x: u32, y: u32) -> u8 {
     rgba[((y * width + x) * 4 + 3) as usize]
+}
+
+fn opaque_pixel_count(image: &ah_tier1::TrayIconImage) -> usize {
+    image.rgba.chunks_exact(4).filter(|pixel| pixel[3] > 0).count()
 }
