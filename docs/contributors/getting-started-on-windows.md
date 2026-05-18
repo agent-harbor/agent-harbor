@@ -120,6 +120,23 @@ source ./scripts/windows-devenv/env.sh
   prepends it to `PATH` (`CC`/`CXX` default to `clang-cl`).
 - DIY installs the WinFsp driver (required for AgentFS filesystem
   hosting). The MSI installation triggers a UAC elevation prompt.
+- DIY bundles the AI coding-agent CLIs that the Nix dev-shell provides via
+  `aiCodingAgents` so the same e2e tests run on Windows:
+  - `opencode` / `opencode-local` (sst/opencode)
+  - `codex` (openai/codex) plus `codex-acp` (zed-industries/codex-acp)
+  - `claude` / `claude-code` (anthropics/claude-code) plus
+    `claude-code-acp` / `claude-agent-acp`
+    (@zed-industries/claude-code-acp via npm)
+  - `goose` / `goose-local` (block/goose; x86_64 build, runs under x64
+    emulation on Windows-on-ARM)
+  Each tool is pinned in
+  `scripts/windows-devenv/toolchain-versions.env` and verified by SHA256
+  on every download. The `-local` and `-acp` aliases are `.cmd` shims
+  under `$WINDOWS_DIY_INSTALL_ROOT\bin` so the test harness's
+  `which::which(...)` lookups in
+  `tests/e2e-tests/acp-client-runs-scenario` and
+  `tests/e2e-tests/launcher-commands` resolve identically to the Nix
+  dev-shell.
 - Default install root is shared across worktrees:
   `%LOCALAPPDATA%\agent-harbor\windows-diy`.
 - To use a non-default install root in PowerShell, set
