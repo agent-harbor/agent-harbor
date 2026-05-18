@@ -29,6 +29,11 @@
 //! `event::read()`. Multiple test functions in the same binary (even with nextest
 //! process-per-test) would fight over stdin and the singleton. A single function
 //! with sequential sub-cases avoids this entirely.
+//!
+//! Windows is gated out because the test exercises POSIX-only primitives
+//! (`openpty`, `nix::pty`, `STDIN_FILENO`, `dup2`, `std::os::fd::*`).
+
+#![cfg(unix)]
 
 mod common;
 

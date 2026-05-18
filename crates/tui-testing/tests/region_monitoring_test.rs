@@ -7,6 +7,13 @@
 //! These tests spawn the `mock-session-viewer` binary inside a PTY and use the
 //! region monitoring API to detect snapshot counter changes and verify that `▶`
 //! indicators appear at the expected gutter positions.
+//!
+//! Windows is gated out because the PTY-based runner is unix-only
+//! (`runner_stub.rs` bails on non-unix until ConPTY support lands). The
+//! same convention is used for `tui-testing/src/integration_tests` and
+//! mirrors the platform-skipped tests counted in the Windows test status.
+
+#![cfg(unix)]
 
 use std::ffi::OsString;
 use std::fs::File;
