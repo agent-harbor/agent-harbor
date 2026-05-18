@@ -5172,8 +5172,17 @@ mod tests {
             by_key["AH_CMDTRACE_CONNECT_REDIRECTS"],
             "93.184.216.34:443=127.0.0.1:5555"
         );
-        assert_eq!(by_key["AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"], "1");
-        assert_eq!(by_key["AH_CMDTRACE_HIDE_PRELOAD_ENV"], "1");
+        // macOS restricts the shim to the immediate child (see
+        // native_connect_redirect_env for the arm64/arm64e rationale); Linux
+        // and Windows want full propagation so AHR event fusion can attribute
+        // every descendant syscall.
+        if cfg!(target_os = "macos") {
+            assert_eq!(by_key["AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"], "1");
+            assert_eq!(by_key["AH_CMDTRACE_HIDE_PRELOAD_ENV"], "1");
+        } else {
+            assert!(!by_key.contains_key("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"));
+            assert!(!by_key.contains_key("AH_CMDTRACE_HIDE_PRELOAD_ENV"));
+        }
     }
 
     #[test]
