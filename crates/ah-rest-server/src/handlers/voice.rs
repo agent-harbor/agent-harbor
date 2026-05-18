@@ -3,7 +3,11 @@
 
 //! Voice transcription endpoints for editor integrations.
 
-use ah_voice::{AudioRecorder, DomainErrorCorrector, TranscriptionProvider, VoiceError};
+use ah_voice::{
+    AudioRecorder, DomainErrorCorrector, ThresholdVadBackend, TranscriptionProvider, VadBackend,
+    VoiceError,
+    backend::{VadOptions, VadStreamChunk},
+};
 use axum::{
     Json,
     body::Bytes,
@@ -19,7 +23,6 @@ use crate::state::{AppState, VoiceAlwaysOnOptions, VoiceAlwaysOnSession};
 
 const FIXTURE_TRANSCRIPT_ENV: &str = "AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT";
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
-const MAX_STREAM_SEGMENT_SAMPLES: usize = 16_000 * 60;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +36,10 @@ pub struct TranscriptionJsonRequest {
 pub struct AlwaysOnStartRequest {
     pub threshold: Option<f32>,
     pub silence_ms: Option<u32>,
+    pub pre_roll_ms: Option<u32>,
+    pub post_roll_ms: Option<u32>,
+    pub min_speech_ms: Option<u32>,
+    pub max_segment_ms: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +69,9 @@ pub struct AlwaysOnStartResponse {
     pub stream_id: String,
     pub threshold: f32,
     pub silence_ms: u32,
+    pub pre_roll_ms: u32,
+    pub post_roll_ms: u32,
+    pub max_segment_ms: u32,
     pub next_sequence: u64,
 }
 
@@ -106,6 +116,9 @@ pub struct VadStatus {
     pub implemented: bool,
     pub threshold: f32,
     pub silence_ms: Option<u32>,
+    pub pre_roll_ms: Option<u32>,
+    pub post_roll_ms: Option<u32>,
+    pub max_segment_ms: Option<u32>,
 }
 
 struct EnvFixtureProvider;
@@ -162,11 +175,19 @@ pub async fn start_always_on(
         ));
     }
     let silence_ms = request.silence_ms.unwrap_or(250).clamp(1, 10_000);
+    let pre_roll_ms = request.pre_roll_ms.unwrap_or(0).min(10_000);
+    let post_roll_ms = request.post_roll_ms.unwrap_or(0).min(10_000);
+    let min_speech_ms = request.min_speech_ms.unwrap_or(0).min(10_000);
+    let max_segment_ms = request.max_segment_ms.unwrap_or(60_000).clamp(1, 600_000);
     let snapshot = state
         .voice_always_on
         .insert(VoiceAlwaysOnOptions {
             threshold,
             silence_ms,
+            pre_roll_ms,
+            post_roll_ms,
+            min_speech_ms,
+            max_segment_ms,
         })
         .await
         .map_err(ServerError::BadRequest)?;
@@ -174,6 +195,9 @@ pub async fn start_always_on(
         stream_id: snapshot.stream_id,
         threshold: snapshot.threshold,
         silence_ms: snapshot.silence_ms,
+        pre_roll_ms,
+        post_roll_ms,
+        max_segment_ms,
         next_sequence: snapshot.next_sequence,
     }))
 }
@@ -239,7 +263,7 @@ pub async fn finalize_always_on(
     Ok(Json(AlwaysOnFinalizeResponse {
         stream_id: session.stream_id,
         closed_segments: session.closed_segments,
-        open_segment: session.in_voice,
+        open_segment: session.open_segment,
         next_sequence: session.next_sequence,
     }))
 }
@@ -254,7 +278,7 @@ fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse
         .map_err(|err| ServerError::NotImplemented(err.to_string()))?;
     let corrector = default_corrector();
     let corrected_transcript = corrector.correct(&transcript);
-    let segments = deterministic_segments(&samples);
+    let segments = deterministic_segments(&samples, sample_rate)?;
 
     Ok(TranscriptionResponse {
         transcript,
@@ -264,10 +288,13 @@ fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse
         audio_blake3: blake3::hash(wav_data).to_hex().to_string(),
         segments,
         vad: VadStatus {
-            mode: "always-on-server-segmentation-diagnostic".to_string(),
+            mode: ah_voice::THRESHOLD_VAD_ID.to_string(),
             implemented: true,
             threshold: 0.02,
             silence_ms: None,
+            pre_roll_ms: None,
+            post_roll_ms: None,
+            max_segment_ms: None,
         },
     })
 }
@@ -354,10 +381,13 @@ async fn process_always_on_chunk(
         segments: result.closed_segments.into_iter().map(|closed| closed.segment).collect(),
         transcriptions,
         vad: VadStatus {
-            mode: "always-on-server-segmentation".to_string(),
+            mode: ah_voice::THRESHOLD_VAD_ID.to_string(),
             implemented: true,
             threshold: result.threshold,
             silence_ms: Some(result.silence_ms),
+            pre_roll_ms: Some(result.pre_roll_ms),
+            post_roll_ms: Some(result.post_roll_ms),
+            max_segment_ms: Some(result.max_segment_ms),
         },
     })
 }
@@ -367,6 +397,9 @@ struct AppliedVadChunk {
     next_sequence: u64,
     threshold: f32,
     silence_ms: u32,
+    pre_roll_ms: u32,
+    post_roll_ms: u32,
+    max_segment_ms: u32,
     open_segment: bool,
     closed_segments: Vec<ClosedVoiceSegment>,
 }
@@ -391,96 +424,69 @@ fn apply_vad_chunk(
         }
     } else {
         session.sample_rate = Some(sample_rate);
+        let backend = ThresholdVadBackend::default();
+        session.vad_stream = Some(
+            backend
+                .start_stream(
+                    sample_rate,
+                    VadOptions {
+                        threshold: session.options.threshold,
+                        min_speech_ms: u64::from(session.options.min_speech_ms),
+                        pre_roll_ms: u64::from(session.options.pre_roll_ms),
+                        post_roll_ms: u64::from(session.options.post_roll_ms),
+                        silence_timeout_ms: u64::from(session.options.silence_ms),
+                        max_segment_ms: u64::from(session.options.max_segment_ms),
+                    },
+                )
+                .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+        );
     }
     let expected_sequence = session.next_sequence;
-    if let Some(actual_sequence) = sequence {
-        if actual_sequence != expected_sequence {
-            return Err(ServerError::BadRequest(format!(
-                "expected voice chunk sequence {expected_sequence}, got {actual_sequence}"
-            )));
-        }
-    }
-
-    let silence_samples =
-        ((sample_rate as u64 * session.options.silence_ms as u64) / 1000).max(1) as usize;
-    let mut closed_segments = Vec::new();
-    for sample in samples {
-        let amplitude = sample.abs();
-        let absolute_sample = session.next_sample;
-        session.next_sample += 1;
-        if amplitude >= session.options.threshold {
-            if !session.in_voice {
-                session.in_voice = true;
-                session.segment_start_sample = absolute_sample;
-                session.segment_peak_amplitude = 0.0;
-                session.segment_samples.clear();
-            }
-            push_segment_sample(session, *sample)?;
-            session.trailing_silence_samples = 0;
-            session.segment_peak_amplitude = session.segment_peak_amplitude.max(amplitude);
-        } else if session.in_voice {
-            push_segment_sample(session, *sample)?;
-            session.trailing_silence_samples += 1;
-            if session.trailing_silence_samples >= silence_samples {
-                let end_sample =
-                    session.next_sample.saturating_sub(session.trailing_silence_samples);
-                closed_segments.push(close_segment(session, sample_rate, end_sample)?);
-                session.closed_segments += 1;
-                session.in_voice = false;
-                session.trailing_silence_samples = 0;
-                session.segment_peak_amplitude = 0.0;
-                session.segment_samples.clear();
-            }
-        }
-    }
-
-    if last && session.in_voice {
-        let end_sample = session.next_sample.saturating_sub(session.trailing_silence_samples);
-        closed_segments.push(close_segment(session, sample_rate, end_sample)?);
-        session.closed_segments += 1;
-        session.in_voice = false;
-        session.trailing_silence_samples = 0;
-        session.segment_peak_amplitude = 0.0;
-        session.segment_samples.clear();
-    }
-
-    session.next_sequence += 1;
+    let actual_sequence = sequence.unwrap_or(expected_sequence);
+    let stream = session.vad_stream.as_mut().ok_or_else(|| {
+        ServerError::BadRequest("voice VAD stream is not initialized".to_string())
+    })?;
+    let output = stream
+        .push_chunk(VadStreamChunk {
+            samples: samples.to_vec(),
+            sample_rate_hz: sample_rate,
+            sequence: actual_sequence,
+            end_of_input: last,
+        })
+        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+    let closed_segments = output
+        .closed_segments
+        .into_iter()
+        .map(|segment| close_segment(sample_rate, segment))
+        .collect::<ServerResult<Vec<_>>>()?;
+    session.closed_segments += closed_segments.len();
+    session.open_segment = output.open_segment;
+    session.next_sequence = output.next_sequence;
     Ok(AppliedVadChunk {
         sequence: expected_sequence,
         next_sequence: session.next_sequence,
         threshold: session.options.threshold,
         silence_ms: session.options.silence_ms,
-        open_segment: session.in_voice,
+        pre_roll_ms: session.options.pre_roll_ms,
+        post_roll_ms: session.options.post_roll_ms,
+        max_segment_ms: session.options.max_segment_ms,
+        open_segment: session.open_segment,
         closed_segments,
     })
 }
 
-fn push_segment_sample(session: &mut VoiceAlwaysOnSession, sample: f32) -> ServerResult<()> {
-    if session.segment_samples.len() >= MAX_STREAM_SEGMENT_SAMPLES {
-        return Err(ServerError::PayloadTooLarge(format!(
-            "voice stream segment exceeded {MAX_STREAM_SEGMENT_SAMPLES} samples without closing"
-        )));
-    }
-    session.segment_samples.push(sample);
-    Ok(())
-}
-
 fn close_segment(
-    session: &mut VoiceAlwaysOnSession,
     sample_rate: u32,
-    end_sample: usize,
+    segment: ah_voice::VadClosedSegment,
 ) -> ServerResult<ClosedVoiceSegment> {
-    let voice_samples =
-        session.segment_samples.len().saturating_sub(session.trailing_silence_samples);
-    let wav_audio =
-        AudioRecorder::encode_wav(&session.segment_samples[..voice_samples], sample_rate).map_err(
-            |err| ServerError::BadRequest(format!("failed to encode VAD segment WAV: {err}")),
-        )?;
+    let wav_audio = AudioRecorder::encode_wav(&segment.samples, sample_rate).map_err(|err| {
+        ServerError::BadRequest(format!("failed to encode VAD segment WAV: {err}"))
+    })?;
     Ok(ClosedVoiceSegment {
         segment: VoiceSegment {
-            start_sample: session.segment_start_sample,
-            end_sample,
-            peak_amplitude: session.segment_peak_amplitude,
+            start_sample: segment.speech_start_sample,
+            end_sample: segment.speech_end_sample,
+            peak_amplitude: segment.peak_amplitude,
         },
         wav_audio,
     })
@@ -499,38 +505,38 @@ fn default_corrector() -> DomainErrorCorrector {
     corrector
 }
 
-fn deterministic_segments(samples: &[f32]) -> Vec<VoiceSegment> {
-    let threshold = 0.02_f32;
-    let mut segments = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut peak = 0.0_f32;
-
-    for (index, sample) in samples.iter().enumerate() {
-        let amplitude = sample.abs();
-        if amplitude >= threshold {
-            if start.is_none() {
-                start = Some(index);
-                peak = 0.0;
-            }
-            peak = peak.max(amplitude);
-        } else if let Some(start_sample) = start.take() {
-            segments.push(VoiceSegment {
-                start_sample,
-                end_sample: index,
-                peak_amplitude: peak,
-            });
-        }
-    }
-
-    if let Some(start_sample) = start {
-        segments.push(VoiceSegment {
-            start_sample,
-            end_sample: samples.len(),
-            peak_amplitude: peak,
-        });
-    }
-
-    segments
+fn deterministic_segments(samples: &[f32], sample_rate: u32) -> ServerResult<Vec<VoiceSegment>> {
+    let backend = ThresholdVadBackend::default();
+    let mut stream = backend
+        .start_stream(
+            sample_rate,
+            VadOptions {
+                threshold: 0.02,
+                min_speech_ms: 0,
+                pre_roll_ms: 0,
+                post_roll_ms: 0,
+                silence_timeout_ms: 1,
+                max_segment_ms: 60_000,
+            },
+        )
+        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+    let output = stream
+        .push_chunk(VadStreamChunk {
+            samples: samples.to_vec(),
+            sample_rate_hz: sample_rate,
+            sequence: 0,
+            end_of_input: true,
+        })
+        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+    Ok(output
+        .closed_segments
+        .into_iter()
+        .map(|segment| VoiceSegment {
+            start_sample: segment.speech_start_sample,
+            end_sample: segment.speech_end_sample,
+            peak_amplitude: segment.peak_amplitude,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -540,7 +546,7 @@ mod tests {
     #[test]
     fn deterministic_segments_split_on_silence() {
         let samples = [0.0, 0.04, 0.08, 0.0, 0.0, -0.03, 0.0];
-        let segments = deterministic_segments(&samples);
+        let segments = deterministic_segments(&samples, 1_000).expect("segments");
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[0].start_sample, 1);
         assert_eq!(segments[0].end_sample, 3);
@@ -555,16 +561,16 @@ mod tests {
             options: VoiceAlwaysOnOptions {
                 threshold: 0.02,
                 silence_ms: 1,
+                pre_roll_ms: 0,
+                post_roll_ms: 0,
+                min_speech_ms: 0,
+                max_segment_ms: 60_000,
             },
             sample_rate: None,
-            next_sample: 0,
             next_sequence: 0,
-            in_voice: false,
-            segment_start_sample: 0,
-            segment_peak_amplitude: 0.0,
-            trailing_silence_samples: 0,
+            open_segment: false,
             closed_segments: 0,
-            segment_samples: Vec::new(),
+            vad_stream: None,
         };
         let result = apply_vad_chunk(
             &mut session,

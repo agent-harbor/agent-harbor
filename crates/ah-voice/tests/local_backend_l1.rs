@@ -284,6 +284,7 @@ async fn assert_vad_contract(backend: &dyn VadBackend, log: &mut TestLog) {
             VadOptions {
                 threshold: 0.05,
                 min_speech_ms: 10,
+                ..VadOptions::default()
             },
         )
         .await

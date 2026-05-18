@@ -120,7 +120,7 @@ async fn voice_always_on_stream_segments_and_transcribes_real_wav_chunks() -> an
     assert_eq!(second["audioBytes"], silence.len());
     assert_eq!(second["audioBlake3"], silence_hash);
     assert_eq!(second["openSegment"], false);
-    assert_eq!(second["vad"]["mode"], "always-on-server-segmentation");
+    assert_eq!(second["vad"]["mode"], "threshold-vad");
     assert_eq!(
         second["transcriptions"][0]["correctedTranscript"],
         RESPONSE_TEXT

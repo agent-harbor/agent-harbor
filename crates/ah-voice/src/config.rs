@@ -5,6 +5,7 @@
 
 use crate::fixtures::{FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID};
 use crate::tts::{PIPER_TTS_ID, SYSTEM_TTS_ID};
+use crate::vad::{ONNX_VAD_ID, THRESHOLD_VAD_ID};
 use crate::whisper_local::WHISPER_LOCAL_BACKEND_ID;
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -207,7 +208,7 @@ pub fn is_supported_tts_backend_id(backend_id: &str) -> bool {
 
 /// Return whether a VAD backend id is available in the default build.
 pub fn is_supported_vad_backend_id(backend_id: &str) -> bool {
-    backend_id == FIXTURE_VAD_ID
+    matches!(backend_id, FIXTURE_VAD_ID | THRESHOLD_VAD_ID | ONNX_VAD_ID)
 }
 
 #[derive(Debug, Deserialize)]

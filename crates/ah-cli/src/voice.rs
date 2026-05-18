@@ -100,6 +100,36 @@ pub enum VoiceCommands {
         #[arg(long)]
         prompt: Option<String>,
     },
+    /// Run VAD diagnostics on a WAV file
+    Vad {
+        /// Audio file path (WAV format)
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
+
+        /// Threshold VAD backend id
+        #[arg(long, default_value = "threshold-vad")]
+        backend: String,
+
+        /// Absolute amplitude threshold
+        #[arg(long, default_value = "0.02")]
+        threshold: f32,
+
+        /// End-of-utterance silence timeout in milliseconds
+        #[arg(long, default_value = "250")]
+        silence_ms: u64,
+
+        /// Audio retained before speech onset in milliseconds
+        #[arg(long, default_value = "0")]
+        pre_roll_ms: u64,
+
+        /// Audio retained after speech end in milliseconds
+        #[arg(long, default_value = "0")]
+        post_roll_ms: u64,
+
+        /// Maximum speech segment duration in milliseconds
+        #[arg(long, default_value = "60000")]
+        max_segment_ms: u64,
+    },
     /// Test domain error correction on text input
     Correct {
         /// Text to correct
@@ -164,6 +194,27 @@ pub async fn run(args: &VoiceArgs, repo_root: &std::path::Path) -> anyhow::Resul
                 repo_root,
             })
             .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        VoiceCommands::Vad {
+            file,
+            backend,
+            threshold,
+            silence_ms,
+            pre_roll_ms,
+            post_roll_ms,
+            max_segment_ms,
+        } => {
+            let report = run_vad(VadRequest {
+                backend,
+                file,
+                threshold: *threshold,
+                silence_ms: *silence_ms,
+                pre_roll_ms: *pre_roll_ms,
+                post_roll_ms: *post_roll_ms,
+                max_segment_ms: *max_segment_ms,
+            })?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
@@ -271,6 +322,82 @@ struct SynthesizeReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct VoicesReport {
     voices: Vec<ah_voice::TtsVoiceInfo>,
+}
+
+struct VadRequest<'a> {
+    backend: &'a str,
+    file: &'a Path,
+    threshold: f32,
+    silence_ms: u64,
+    pre_roll_ms: u64,
+    post_roll_ms: u64,
+    max_segment_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct VadReport {
+    backend_id: String,
+    sample_rate_hz: u32,
+    audio_samples: usize,
+    segments: Vec<VadReportSegment>,
+    discarded_segments: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VadReportSegment {
+    speech_start_sample: usize,
+    speech_end_sample: usize,
+    audio_start_sample: usize,
+    audio_end_sample: usize,
+    peak_amplitude: f32,
+    reason: ah_voice::VadSegmentEndReason,
+}
+
+fn run_vad(request: VadRequest<'_>) -> anyhow::Result<VadReport> {
+    if request.backend != ah_voice::THRESHOLD_VAD_ID {
+        anyhow::bail!("Unsupported VAD backend '{}'", request.backend);
+    }
+    let wav = std::fs::read(request.file)?;
+    let (samples, sample_rate_hz) = ah_voice::AudioRecorder::decode_wav(&wav)?;
+    let backend = ah_voice::ThresholdVadBackend::default();
+    let mut stream = ah_voice::VadBackend::start_stream(
+        &backend,
+        sample_rate_hz,
+        ah_voice::VadOptions {
+            threshold: request.threshold,
+            min_speech_ms: 0,
+            pre_roll_ms: request.pre_roll_ms,
+            post_roll_ms: request.post_roll_ms,
+            silence_timeout_ms: request.silence_ms,
+            max_segment_ms: request.max_segment_ms,
+        },
+    )?;
+    let output = stream.push_chunk(ah_voice::VadStreamChunk {
+        samples: samples.clone(),
+        sample_rate_hz,
+        sequence: 0,
+        end_of_input: true,
+    })?;
+
+    Ok(VadReport {
+        backend_id: output.backend_id,
+        sample_rate_hz,
+        audio_samples: samples.len(),
+        discarded_segments: output.discarded_segments.len(),
+        segments: output
+            .closed_segments
+            .into_iter()
+            .map(|segment| VadReportSegment {
+                speech_start_sample: segment.speech_start_sample,
+                speech_end_sample: segment.speech_end_sample,
+                audio_start_sample: segment.audio_start_sample,
+                audio_end_sample: segment.audio_end_sample,
+                peak_amplitude: segment.peak_amplitude,
+                reason: segment.reason,
+            })
+            .collect(),
+    })
 }
 
 async fn run_synthesize(request: SynthesizeRequest<'_>) -> anyhow::Result<SynthesizeReport> {
@@ -549,6 +676,36 @@ mod tests {
         assert_eq!(output.as_deref(), Some(Path::new("reply.wav")));
         assert_eq!(voice.as_deref(), Some("fixture-voice"));
         assert_eq!(text, ["Run", "AgentFS", "tests"]);
+    }
+
+    #[test]
+    fn voice_vad_uses_threshold_backend_for_file_diagnostics() {
+        let mut log = TestLog::new("voice_vad_uses_threshold_backend_for_file_diagnostics");
+        let temp_dir = tempfile::tempdir().expect("create VAD temp dir");
+        let audio_path = temp_dir.path().join("vad.wav");
+        let samples = [0.0, 0.0, 0.25, 0.25, 0.0, 0.0, 0.0];
+        let wav =
+            ah_voice::AudioRecorder::encode_wav(&samples, 1_000).expect("encode diagnostic WAV");
+        std::fs::write(&audio_path, wav).expect("write diagnostic WAV");
+
+        let report = run_vad(VadRequest {
+            backend: ah_voice::THRESHOLD_VAD_ID,
+            file: &audio_path,
+            threshold: 0.02,
+            silence_ms: 2,
+            pre_roll_ms: 1,
+            post_roll_ms: 1,
+            max_segment_ms: 60_000,
+        })
+        .expect("run VAD diagnostics");
+        log.record(format!("report={report:?}"));
+
+        assert_eq!(report.backend_id, ah_voice::THRESHOLD_VAD_ID);
+        assert_eq!(report.segments.len(), 1, "log={}", log.path.display());
+        assert_eq!(report.segments[0].speech_start_sample, 2);
+        assert_eq!(report.segments[0].speech_end_sample, 4);
+        assert_eq!(report.segments[0].audio_start_sample, 1);
+        assert_eq!(report.segments[0].audio_end_sample, 5);
     }
 
     #[test]

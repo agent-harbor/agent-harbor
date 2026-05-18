@@ -166,6 +166,10 @@ pub struct TtsOptions {
 pub struct VadOptions {
     pub threshold: f32,
     pub min_speech_ms: u64,
+    pub pre_roll_ms: u64,
+    pub post_roll_ms: u64,
+    pub silence_timeout_ms: u64,
+    pub max_segment_ms: u64,
 }
 
 impl Default for VadOptions {
@@ -173,6 +177,10 @@ impl Default for VadOptions {
         Self {
             threshold: 0.01,
             min_speech_ms: 0,
+            pre_roll_ms: 0,
+            post_roll_ms: 0,
+            silence_timeout_ms: 250,
+            max_segment_ms: 60_000,
         }
     }
 }
@@ -192,6 +200,73 @@ pub struct VadResult {
     pub speech_detected: bool,
     pub segments: Vec<VadSegment>,
     pub audio_duration_ms: u64,
+}
+
+/// One decoded audio chunk passed to a streaming VAD session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VadStreamChunk {
+    pub samples: Vec<f32>,
+    pub sample_rate_hz: u32,
+    pub sequence: u64,
+    pub end_of_input: bool,
+}
+
+/// Why a streaming VAD segment was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VadSegmentEndReason {
+    SilenceTimeout,
+    MaxDuration,
+    EndOfInput,
+}
+
+/// Evidence emitted with each streaming VAD segment decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VadSegmentEvidence {
+    pub threshold: String,
+    pub speech_samples: usize,
+    pub pre_roll_samples: usize,
+    pub post_roll_samples: usize,
+    pub trailing_silence_samples: usize,
+    pub min_speech_samples: usize,
+    pub silence_timeout_samples: usize,
+    pub max_segment_samples: usize,
+}
+
+/// A speech segment closed by a streaming VAD session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VadClosedSegment {
+    pub segment: VadSegment,
+    pub samples: Vec<f32>,
+    pub sample_rate_hz: u32,
+    pub audio_start_sample: usize,
+    pub audio_end_sample: usize,
+    pub speech_start_sample: usize,
+    pub speech_end_sample: usize,
+    pub peak_amplitude: f32,
+    pub reason: VadSegmentEndReason,
+    pub evidence: VadSegmentEvidence,
+}
+
+/// A rejected candidate segment, usually a short false start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VadDiscardedSegment {
+    pub speech_start_sample: usize,
+    pub speech_end_sample: usize,
+    pub speech_samples: usize,
+    pub reason: String,
+    pub evidence: VadSegmentEvidence,
+}
+
+/// Streaming VAD output for one pushed chunk.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VadStreamOutput {
+    pub backend_id: String,
+    pub sequence: u64,
+    pub next_sequence: u64,
+    pub open_segment: bool,
+    pub closed_segments: Vec<VadClosedSegment>,
+    pub discarded_segments: Vec<VadDiscardedSegment>,
 }
 
 /// Streaming ASR event.
@@ -295,6 +370,18 @@ pub trait VadBackend: Send + Sync {
 
     /// Detect speech segments in a complete audio input.
     async fn detect(&self, input: AudioInput, options: VadOptions) -> Result<VadResult>;
+
+    /// Start a streaming VAD session for decoded audio chunks.
+    fn start_stream(&self, sample_rate_hz: u32, options: VadOptions) -> Result<Box<dyn VadStream>>;
+}
+
+/// A streaming VAD session.
+pub trait VadStream: Send + Sync {
+    /// Push one decoded audio chunk and return any segment decisions.
+    fn push_chunk(&mut self, chunk: VadStreamChunk) -> Result<VadStreamOutput>;
+
+    /// Finish the stream and close any open segment.
+    fn finish(&mut self) -> Result<VadStreamOutput>;
 }
 
 /// Composed voice pipeline contract.

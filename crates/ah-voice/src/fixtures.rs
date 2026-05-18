@@ -3,17 +3,17 @@
 
 //! Deterministic fixture voice backends for tests and local contract checks.
 
+use crate::Result;
 use crate::backend::{
     AsrBackend, AsrCapabilities, AsrOptions, AsrStream, AsrStreamEvent, AsrStreamOptions,
     AudioFormat, AudioInput, AudioOutput, StreamingAsrBackend, TtsBackend, TtsCapabilities,
-    TtsOptions, VadBackend, VadCapabilities, VadOptions, VadResult, VadSegment,
+    TtsOptions, VadBackend, VadCapabilities, VadOptions, VadResult, VadStream,
 };
 use crate::recorder::AudioRecorder;
 use crate::transcript::{Transcript, TranscriptSegment, TranscriptTiming};
-use crate::{Result, VoiceError};
+use crate::vad::ThresholdVadBackend;
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::time::Instant;
 
 pub const FIXTURE_ASR_ID: &str = "fixture-asr";
 pub const FIXTURE_TTS_ID: &str = "fixture-tts";
@@ -235,7 +235,7 @@ impl VadBackend for FixtureVadBackend {
     fn capabilities(&self) -> VadCapabilities {
         VadCapabilities {
             backend_id: self.id.clone(),
-            streaming: false,
+            streaming: true,
             segment_timestamps: true,
             confidence: true,
             requires_model: false,
@@ -244,26 +244,11 @@ impl VadBackend for FixtureVadBackend {
     }
 
     async fn detect(&self, input: AudioInput, options: VadOptions) -> Result<VadResult> {
-        if input.format != AudioFormat::Wav {
-            return Err(VoiceError::Recording(
-                "fixture-vad requires WAV audio input".to_string(),
-            ));
-        }
-        let (samples, sample_rate_hz) = AudioRecorder::decode_wav(&input.data)?;
-        let audio_duration_ms = samples_to_duration_ms(samples.len(), sample_rate_hz);
-        let min_speech_samples = duration_ms_to_samples(options.min_speech_ms, sample_rate_hz);
-        let segments = detect_threshold_segments(
-            &samples,
-            sample_rate_hz,
-            options.threshold,
-            min_speech_samples,
-        );
-        Ok(VadResult {
-            backend_id: self.id.clone(),
-            speech_detected: !segments.is_empty(),
-            segments,
-            audio_duration_ms,
-        })
+        ThresholdVadBackend::with_id(self.id.clone()).detect(input, options).await
+    }
+
+    fn start_stream(&self, sample_rate_hz: u32, options: VadOptions) -> Result<Box<dyn VadStream>> {
+        ThresholdVadBackend::with_id(self.id.clone()).start_stream(sample_rate_hz, options)
     }
 }
 
@@ -317,76 +302,9 @@ fn fixture_samples_for_text(text: &str, sample_rate_hz: u32) -> Vec<f32> {
     samples
 }
 
-fn detect_threshold_segments(
-    samples: &[f32],
-    sample_rate_hz: u32,
-    threshold: f32,
-    min_speech_samples: usize,
-) -> Vec<VadSegment> {
-    let mut segments = Vec::new();
-    let mut active_start: Option<usize> = None;
-    let started_at = Instant::now();
-
-    for (index, sample) in samples.iter().enumerate() {
-        let is_speech = sample.abs() >= threshold;
-        match (active_start, is_speech) {
-            (None, true) => active_start = Some(index),
-            (Some(start), false) => {
-                push_segment_if_long_enough(
-                    &mut segments,
-                    start,
-                    index,
-                    sample_rate_hz,
-                    min_speech_samples,
-                );
-                active_start = None;
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(start) = active_start {
-        push_segment_if_long_enough(
-            &mut segments,
-            start,
-            samples.len(),
-            sample_rate_hz,
-            min_speech_samples,
-        );
-    }
-
-    tracing::trace!(
-        elapsed_ms = started_at.elapsed().as_millis(),
-        segment_count = segments.len(),
-        "fixture VAD complete"
-    );
-    segments
-}
-
-fn push_segment_if_long_enough(
-    segments: &mut Vec<VadSegment>,
-    start_sample: usize,
-    end_sample: usize,
-    sample_rate_hz: u32,
-    min_speech_samples: usize,
-) {
-    if end_sample.saturating_sub(start_sample) < min_speech_samples {
-        return;
-    }
-    segments.push(VadSegment {
-        start_ms: samples_to_duration_ms(start_sample, sample_rate_hz),
-        end_ms: samples_to_duration_ms(end_sample, sample_rate_hz),
-        confidence: Some(1.0),
-    });
-}
-
 fn samples_to_duration_ms(samples: usize, sample_rate_hz: u32) -> u64 {
     if sample_rate_hz == 0 {
         return 0;
     }
     ((samples as u128 * 1_000) / u128::from(sample_rate_hz)) as u64
-}
-
-fn duration_ms_to_samples(duration_ms: u64, sample_rate_hz: u32) -> usize {
-    ((u128::from(duration_ms) * u128::from(sample_rate_hz)) / 1_000) as usize
 }

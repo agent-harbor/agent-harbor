@@ -248,6 +248,10 @@ impl VoiceAlwaysOnStore {
 pub struct VoiceAlwaysOnOptions {
     pub threshold: f32,
     pub silence_ms: u32,
+    pub pre_roll_ms: u32,
+    pub post_roll_ms: u32,
+    pub min_speech_ms: u32,
+    pub max_segment_ms: u32,
 }
 
 impl Default for VoiceAlwaysOnOptions {
@@ -255,24 +259,23 @@ impl Default for VoiceAlwaysOnOptions {
         Self {
             threshold: 0.02,
             silence_ms: 250,
+            pre_roll_ms: 0,
+            post_roll_ms: 0,
+            min_speech_ms: 0,
+            max_segment_ms: 60_000,
         }
     }
 }
 
 /// Mutable per-stream VAD state.
-#[derive(Clone, Debug)]
 pub struct VoiceAlwaysOnSession {
     pub stream_id: String,
     pub options: VoiceAlwaysOnOptions,
     pub sample_rate: Option<u32>,
-    pub next_sample: usize,
     pub next_sequence: u64,
-    pub in_voice: bool,
-    pub segment_start_sample: usize,
-    pub segment_peak_amplitude: f32,
-    pub trailing_silence_samples: usize,
+    pub open_segment: bool,
     pub closed_segments: usize,
-    pub segment_samples: Vec<f32>,
+    pub vad_stream: Option<Box<dyn ah_voice::VadStream>>,
 }
 
 impl VoiceAlwaysOnSession {
@@ -281,14 +284,10 @@ impl VoiceAlwaysOnSession {
             stream_id,
             options,
             sample_rate: None,
-            next_sample: 0,
             next_sequence: 0,
-            in_voice: false,
-            segment_start_sample: 0,
-            segment_peak_amplitude: 0.0,
-            trailing_silence_samples: 0,
+            open_segment: false,
             closed_segments: 0,
-            segment_samples: Vec::new(),
+            vad_stream: None,
         }
     }
 
@@ -299,7 +298,7 @@ impl VoiceAlwaysOnSession {
             silence_ms: self.options.silence_ms,
             next_sequence: self.next_sequence,
             sample_rate: self.sample_rate,
-            in_voice: self.in_voice,
+            in_voice: self.open_segment,
             closed_segments: self.closed_segments,
         }
     }

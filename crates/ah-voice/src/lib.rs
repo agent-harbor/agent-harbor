@@ -22,12 +22,14 @@ pub mod synthetic;
 pub mod transcript;
 pub mod transcription;
 pub mod tts;
+pub mod vad;
 pub mod whisper_local;
 
 pub use backend::{
     AsrBackend, AsrCapabilities, AudioFormat, AudioInput, AudioOutput, BackendAvailability,
     StreamingAsrBackend, TtsBackend, TtsCapabilities, TtsVoiceInfo, VadBackend, VadCapabilities,
-    VoicePipeline,
+    VadClosedSegment, VadDiscardedSegment, VadOptions, VadSegment, VadSegmentEndReason,
+    VadSegmentEvidence, VadStream, VadStreamChunk, VadStreamOutput, VoicePipeline,
 };
 pub use config::VoiceConfig;
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
@@ -53,6 +55,7 @@ pub use tts::{
     PIPER_TTS_ID, PiperTtsBackend, SYSTEM_TTS_ID, SynthesisArtifact, SystemTtsBackend,
     default_synthesis_artifact_path, persist_synthesis_artifact,
 };
+pub use vad::{ONNX_VAD_ID, OnnxVadBackend, THRESHOLD_VAD_ID, ThresholdVadBackend};
 
 /// Errors from the voice processing pipeline.
 #[derive(Debug, thiserror::Error)]

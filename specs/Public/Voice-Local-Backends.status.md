@@ -4,7 +4,7 @@ status: In Progress
 last_updated: 2026-05-18
 ---
 
-<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS WER CER ggml Piper piper espeak pico2wave -->
+<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave -->
 
 # Voice Local Backends Status
 
@@ -17,7 +17,7 @@ Tracks implementation progress for
 - [x] L2 - Synthetic Audio Fixtures And Metrics
 - [x] L3 - Hardened Whisper Local ASR
 - [x] L4 - Local TTS Baseline
-- [ ] L5 - VAD And End-Of-Utterance
+- [x] L5 - VAD And End-Of-Utterance
 - [ ] L6 - Streaming ASR Candidate
 - [ ] L7 - End-To-End Local Voice Pipeline
 - [ ] L8 - Benchmark Harness
@@ -374,10 +374,135 @@ Verification commands run:
     merge, and unified e2e recording/replay paths; no `ah-voice` or L4 voice
     CLI tests failed.
 
+## L5 Completion Notes
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Extended the existing L1 `VadBackend` contract with reusable streaming chunk
+  APIs and segment decision metadata.
+- Added deterministic `threshold-vad` with pre-roll, post-roll, silence
+  timeout, false-start rejection, max-duration closure, and bounded segment
+  evidence.
+- Kept `fixture-vad` working by delegating it to the shared threshold VAD
+  implementation.
+- Added an optional `onnx-vad` neural candidate behind `neural-vad-onnx`
+  feature/config support. Default builds parse it and return deterministic
+  structured unavailable errors without loading ONNX, runtime files, network,
+  downloads, microphone, or model artifacts.
+- Wired REST transcription diagnostics and always-on segmentation through the
+  same `ah-voice` threshold VAD implementation.
+- Added `ah voice vad --file ...` as a hold-to-talk/file diagnostic seam using
+  the same VAD backend.
+- Kept benchmark-facing behavior in the reusable `ah-voice` streaming API; no
+  dedicated benchmark harness exists before L8.
+
+Changed files for L5:
+
+- `Cargo.lock`
+- `crates/ah-cli/src/voice.rs`
+- `crates/ah-rest-server/src/handlers/voice.rs`
+- `crates/ah-rest-server/src/state.rs`
+- `crates/ah-rest-server/tests/voice.rs`
+- `crates/ah-voice/Cargo.toml`
+- `crates/ah-voice/src/backend.rs`
+- `crates/ah-voice/src/config.rs`
+- `crates/ah-voice/src/fixtures.rs`
+- `crates/ah-voice/src/lib.rs`
+- `crates/ah-voice/src/registry.rs`
+- `crates/ah-voice/src/vad.rs`
+- `crates/ah-voice/tests/local_backend_l1.rs`
+- `crates/ah-voice/tests/local_backend_l5.rs`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run:
+
+- `cargo fmt --package ah-voice --package ah-rest-server --package ah-cli`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 66 tests passed, 0 skipped.
+- `just test-rust-package ah-rest-server voice`
+  - Result: 5 targeted tests passed, including the always-on REST regression
+    that closes exactly one spoken segment and transcribes that segment rather
+    than trailing silence. Nextest reported 468 skipped because the command
+    intentionally filtered to REST voice tests.
+- `just test-rust-package ah-cli voice_vad_uses_threshold_backend_for_file_diagnostics`
+  - Result: 1 targeted CLI diagnostic test passed. Nextest reported 1224
+    skipped because the command intentionally filtered to the L5 CLI VAD test.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed.
+
+Notes:
+
+- Default L5 tests remain fixture-backed and do not require microphone input,
+  live audio hardware, network, downloads, or neural VAD model files.
+- Existing unrelated dirty `request.json` files were left untouched by the L5
+  implementation.
+
+Independent review verification on 2026-05-18:
+
+- Inspected the L5 diff, milestone scope, status claims, tests, and default
+  execution paths. Confirmed the L5 tests are not ignored and do not require
+  microphone input, audio hardware, network, downloads, or real neural VAD model
+  files.
+- `cargo fmt --package ah-voice --package ah-rest-server --package ah-cli --check`
+  - Result: passed.
+- `cargo check -p ah-voice --features neural-vad-onnx`
+  - Result: passed; the optional ONNX feature compiles without requiring a model
+    file at build or test time.
+- `just test-rust-package ah-voice`
+  - Result: 66 tests passed, 0 skipped.
+- `just test-rust-package ah-rest-server voice`
+  - Result: 5 targeted tests passed, including the always-on REST regression.
+    Nextest reported 468 skipped because the command intentionally filtered to
+    REST voice tests.
+- `just test-rust-package ah-cli voice_vad_uses_threshold_backend_for_file_diagnostics`
+  - Result: 1 targeted test passed. Nextest reported 1224 skipped because the
+    command intentionally filtered to the L5 CLI VAD test.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed.
+- `prek run --files Cargo.lock crates/ah-cli/src/voice.rs crates/ah-rest-server/src/handlers/voice.rs crates/ah-rest-server/src/state.rs crates/ah-rest-server/tests/voice.rs crates/ah-voice/Cargo.toml crates/ah-voice/src/backend.rs crates/ah-voice/src/config.rs crates/ah-voice/src/fixtures.rs crates/ah-voice/src/lib.rs crates/ah-voice/src/registry.rs crates/ah-voice/src/vad.rs crates/ah-voice/tests/local_backend_l1.rs crates/ah-voice/tests/local_backend_l5.rs specs/Public/Voice-Local-Backends.status.md`
+  - Result: failed outside L5 logic. `cargo-sort` first rewrote
+    `crates/ah-voice/Cargo.toml`; after accepting that mechanical ordering
+    change, `cargo-sort`, Markdown lint, Prettier, cargo fmt, Taplo, cspell,
+    and large-file/conflict checks passed. The scoped clippy hook failed while
+    building unrelated `ah-tier1` because `fontconfig.pc` was not available in
+    the hook environment. The SPDX hook also refused to finalize against
+    unstaged L5 edits; the L5 files already contain SPDX headers.
+- `just test-rust`
+  - Result: failed outside L5 voice logic after 13013 tests: 12996 passed, 13
+    failed, 4 timed out, and 67 were skipped. Failing/time-out tests were in
+    CLI/API parity, AgentFS provider support, OpenAPI contract freshness, PTY
+    resource catalog coverage, editor retarget docs, Complete REST coverage,
+    editor e2e scenarios, and unified recording/replay paths:
+    `ah-cli::complete_rest_m18_cli::verify_cli_rest_parity`,
+    `ah-fs-snapshots::provider_core_behavior_agentfs::provider_core_behavior_agentfs`,
+    `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`,
+    `cargo-test-catalog::nextest_resource_config_tests::detected_pty_test_sources_are_accounted_for_by_resource_group`,
+    `ide-e2e-retarget-probe::{linux::verify_retarget_behavior_linux_doc,macos_decision::verify_macos_model_b_decision_recorded,windows::verify_retarget_behavior_windows_doc}`,
+    `unified-e2e::complete_rest_harness::{verify_complete_rest_coverage_matrix,verify_complete_rest_coverage_matrix_green}`,
+    `ide-e2e-harness::scenarios_saturation_matrix::scenario_all_editors_saturation_matrix`,
+    `ide-e2e-harness::scenarios_presence_change::scenario_all_editors_presence_change`,
+    `ide-e2e-emacs::magit_integration::{scenario_emacs_checkpoint,scenario_emacs_magit_section}`,
+    `ide-e2e-emacs::multiplexer_dispatch::scenario_emacs_open_new_instance_tmux`,
+    `ide-e2e-vim::multiplexer_dispatch::scenario_neovim_open_new_instance_zellij`,
+    and `unified-e2e::recording_replay_e2e::{test_extended_pipeline_recording,test_recording_replay_pipeline}`.
+
 ## Open Follow-Ups
 
 - Track the unrelated full-suite failures and the `prek --files` fontconfig hook
-  environment issue separately; neither failure is caused by L1/L2/L3/L4 voice
+  environment issue separately; neither failure is caused by L1/L2/L3/L4/L5 voice
   backend code.
 - Expand from deterministic clean fixture audio to a real-spoken corpus during
   production hardening; this is not an MVP blocker.

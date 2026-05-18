@@ -10,6 +10,7 @@ use crate::fixtures::{
     FixtureVadBackend,
 };
 use crate::tts::{PIPER_TTS_ID, PiperTtsBackend, SYSTEM_TTS_ID, SystemTtsBackend};
+use crate::vad::{ONNX_VAD_ID, OnnxVadBackend, THRESHOLD_VAD_ID, ThresholdVadBackend};
 use crate::whisper_local::{WHISPER_LOCAL_BACKEND_ID, WhisperLocalProvider};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -69,6 +70,9 @@ impl VoiceBackendRegistry {
         for backend in &config.backends.vad {
             match backend.id.as_str() {
                 FIXTURE_VAD_ID => registry.register_vad(FixtureVadBackend::default()),
+                THRESHOLD_VAD_ID => registry.register_vad(ThresholdVadBackend::default()),
+                ONNX_VAD_ID => registry
+                    .register_vad(OnnxVadBackend::new(backend.model.clone().map(Into::into))),
                 id => {
                     return Err(VoiceConfigError::UnsupportedBackendId {
                         role: "vad",

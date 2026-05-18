@@ -2340,6 +2340,7 @@ dependencies = [
  "cpal",
  "dirs 5.0.1",
  "hound",
+ "ort",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
