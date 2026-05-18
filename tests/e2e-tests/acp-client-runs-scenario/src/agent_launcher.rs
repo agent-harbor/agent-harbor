@@ -339,10 +339,15 @@ impl AgentLauncher {
         // — on NixOS that's a stub-ld which refuses to run dynamically-linked
         // executables, so claude exits 127 the moment it's spawned and
         // claude-agent-acp explodes with EPIPE during the first ProcessTransport
-        // write. Point at the properly-patched `claude` from `pkgs.claude-code`
-        // (resolved through PATH) whenever the caller has not already set it.
+        // write. Also, the SDK inside claude-agent-acp 0.26.0+ waits for a
+        // `system/session_state_changed: idle` event after each prompt response.
+        // That event was added to the claude CLI in version 2.1.119; older
+        // binaries never emit it, so the prompt RPC hangs until the 120s test
+        // watchdog kills the run. Pick a recent enough claude here so the
+        // matrix tests don't depend on whatever happens to be earliest on
+        // `which claude`'s PATH in a stale dev shell.
         if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
-            if let Ok(claude_path) = which::which("claude") {
+            if let Some(claude_path) = find_compatible_claude_binary() {
                 cmd.env("CLAUDE_CODE_EXECUTABLE", claude_path);
             }
         }
@@ -655,6 +660,76 @@ impl AgentLauncher {
         // Spawn the agent
         AgentHandle::spawn(cmd, config_path).await
     }
+}
+
+/// Minimum claude CLI version that emits the
+/// `system/session_state_changed: idle` event required by
+/// claude-agent-acp 0.26.0+'s prompt loop to return.
+const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 119);
+
+fn parse_claude_version(output: &str) -> Option<(u32, u32, u32)> {
+    let first = output.split_whitespace().next()?;
+    let mut parts = first.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn claude_version_at_least(path: &Path, min: (u32, u32, u32)) -> bool {
+    let Ok(output) = std::process::Command::new(path).arg("--version").output() else {
+        return false;
+    };
+    let Ok(s) = std::str::from_utf8(&output.stdout) else {
+        return false;
+    };
+    parse_claude_version(s).is_some_and(|v| v >= min)
+}
+
+/// Locate a `claude` binary recent enough for claude-agent-acp 0.26.0+'s
+/// prompt loop to terminate. Prefers `which::which("claude")` if that
+/// resolves to a compatible version, then scans `/nix/store` for any
+/// newer `claude-code-*` derivation. Returns `None` if nothing
+/// suitable is found — the caller should let claude-agent-acp's own
+/// wrapper resolve the binary, even though that path is known to be
+/// unreliable on NixOS (see the broken `wrapProgram --prefix` upstream).
+fn find_compatible_claude_binary() -> Option<PathBuf> {
+    if let Ok(path) = which::which("claude") {
+        if claude_version_at_least(&path, MIN_CLAUDE_VERSION) {
+            return Some(path);
+        }
+    }
+
+    // Scan the Nix store for the newest claude-code-X.Y.Z derivation that
+    // ships a working binary. The store layout is stable on NixOS and the
+    // CI dev shell, so this is a reliable last-resort lookup even when
+    // PATH is stale.
+    let mut best: Option<((u32, u32, u32), PathBuf)> = None;
+    let Ok(entries) = std::fs::read_dir("/nix/store") else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(version_str) = name.split("-claude-code-").nth(1) else {
+            continue;
+        };
+        let Some(version) = parse_claude_version(version_str) else {
+            continue;
+        };
+        if version < MIN_CLAUDE_VERSION {
+            continue;
+        }
+        let path = entry.path().join("bin/claude");
+        if !path.is_file() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(v, _)| version > *v) {
+            best = Some((version, path));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 #[cfg(test)]
