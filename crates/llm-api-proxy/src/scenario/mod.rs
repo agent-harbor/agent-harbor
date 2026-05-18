@@ -1534,6 +1534,22 @@ impl ScenarioSession {
                         &mut response_parts,
                     );
 
+                    // For protocols that interpret a text-only assistant turn
+                    // as end-of-conversation (notably OpenAI Responses, which
+                    // is what `codex exec` uses in non-interactive mode), keep
+                    // scanning forward if the response we'd emit has no tool
+                    // calls but the timeline still has more scripted tool
+                    // calls for this role. This bundles the intervening
+                    // `llmResponse` text together with the next `agentToolUse`
+                    // so the agent keeps executing the scenario instead of
+                    // terminating early.
+                    let look_ahead_idx = self.maybe_bundle_to_next_tool_use(
+                        scenario,
+                        look_ahead_idx,
+                        &mut response_parts,
+                        client_format,
+                    );
+
                     // Advance the session cursor past all consumed events so
                     // subsequent requests don't replay the same content.
                     // Only advance forward — backward matches (replays of earlier
@@ -1572,6 +1588,109 @@ impl ScenarioSession {
         Err(Error::Scenario {
             message: "Found matching event but no following model response".to_string(),
         })
+    }
+
+    /// When the response built so far contains only text/thinking parts (no
+    /// tool calls), continue scanning forward to bundle additional
+    /// `llmResponse` content and the next visible `agentToolUse` /
+    /// `agentEdits` event into the same response.
+    ///
+    /// This is required for OpenAI Responses clients in non-interactive mode
+    /// (e.g. `codex exec`): such clients exit immediately when an assistant
+    /// turn arrives without any `function_call` items, so a scenario that
+    /// scripts `llmResponse` (text) entries between consecutive `agentToolUse`
+    /// entries would otherwise terminate mid-playback. The Anthropic and
+    /// Chat Completions formats do not require this bundling (their agents
+    /// continue after text-only assistant turns), but applying it uniformly
+    /// to all formats is safe: it only fires when no tool call has been
+    /// collected yet AND another visible tool use still exists ahead of the
+    /// cursor, and the merged response is always a strict superset of the
+    /// content the agent would have received anyway across two turns.
+    fn maybe_bundle_to_next_tool_use(
+        &self,
+        scenario: &Scenario,
+        mut idx: usize,
+        response_parts: &mut Vec<ResponsePart>,
+        _client_format: crate::converters::ApiFormat,
+    ) -> usize {
+        // Only bundle when no tool call has been collected yet.
+        let has_tool_call = response_parts
+            .iter()
+            .any(|p| matches!(p, ResponsePart::ToolUse(_) | ResponsePart::FileEdit(_)));
+        if has_tool_call {
+            return idx;
+        }
+
+        // Pre-scan: confirm a future visible AgentToolUse / AgentEdits exists
+        // for the active role before consuming any extra LlmResponse content.
+        // If the timeline genuinely ends with text content for this role, we
+        // must leave it as a terminal text-only response so the agent stops.
+        let mut has_future_tool = false;
+        for tagged in scenario.timeline.iter().skip(idx) {
+            if !self.event_visible(tagged) {
+                continue;
+            }
+            match &tagged.event {
+                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. } => {
+                    has_future_tool = true;
+                    break;
+                }
+                TimelineEvent::UserInputs { .. } | TimelineEvent::SessionStart { .. } => {
+                    // Hit a synchronization boundary before any tool use —
+                    // do not bundle past it.
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !has_future_tool {
+            return idx;
+        }
+
+        // Walk forward, merging LlmResponse text and stopping after the first
+        // AgentToolUse / AgentEdits. We delegate to
+        // `collect_following_agent_actions` once we land on a tool action so
+        // subsequent adjacent tool actions are bundled identically to the
+        // normal path.
+        while idx < scenario.timeline.len() {
+            let tagged = &scenario.timeline[idx];
+            if !self.event_visible(tagged) {
+                idx += 1;
+                continue;
+            }
+            match &tagged.event {
+                TimelineEvent::LlmResponse { llm_response, .. } => {
+                    for element in llm_response {
+                        if matches!(element, ResponseElement::Error { .. }) {
+                            // Do not bundle past error elements; preserve the
+                            // existing error-handling semantics for the caller
+                            // by stopping here.
+                            return idx;
+                        }
+                        if let Ok(part) = self.response_element_to_response_part(element) {
+                            response_parts.push(part);
+                        }
+                    }
+                    idx += 1;
+                }
+                TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                    response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
+                    idx += 1;
+                    return self.collect_following_agent_actions(scenario, idx, response_parts);
+                }
+                TimelineEvent::AgentEdits { agent_edits, .. } => {
+                    response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
+                    idx += 1;
+                    return self.collect_following_agent_actions(scenario, idx, response_parts);
+                }
+                TimelineEvent::UserInputs { .. } | TimelineEvent::SessionStart { .. } => break,
+                _ => {
+                    // Unknown / unrelated event — stop bundling here.
+                    break;
+                }
+            }
+        }
+        idx
     }
 
     /// Find the llmResponse that follows a matching tool execution event
@@ -2028,6 +2147,17 @@ impl ScenarioSession {
         }
 
         let lower = text.to_ascii_lowercase();
+
+        // Respect explicit success markers in shell-style output. Codex's
+        // exec_command wrapper always prefixes results with structured metadata
+        // including a "Process exited with code N" line, so when that line says
+        // 0 we should treat the underlying command as successful regardless of
+        // any incidental "failed to" / "no such file" substrings in tool output
+        // (e.g. cargo's benign "warning: failed to save last-use data").
+        if Self::text_indicates_explicit_success(&lower) {
+            return false;
+        }
+
         lower.starts_with("error:")
             || lower.starts_with("error ")
             || lower.starts_with("failed:")
@@ -2041,6 +2171,25 @@ impl ScenarioSession {
             || lower.contains("failed to ")
             || (lower.contains("is not absolute")
                 && lower.contains("please provide an absolute path"))
+    }
+
+    /// Returns true if the lowercased output explicitly signals the underlying
+    /// command exited successfully. This recognises codex's
+    /// `Process exited with code 0` metadata line (and a few common variants)
+    /// emitted by other shell tools.
+    fn text_indicates_explicit_success(lower: &str) -> bool {
+        for line in lower.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("process exited with code 0")
+                || trimmed.starts_with("exit code: 0")
+                || trimmed.starts_with("exit code 0")
+                || trimmed.starts_with("exit status: 0")
+                || trimmed.starts_with("exit status 0")
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Check new typed user input entries
@@ -2123,10 +2272,16 @@ impl ScenarioSession {
                             }
                         }
                     }
-                    self.current_event_index = self.collect_following_agent_actions(
+                    let look_ahead_idx = self.collect_following_agent_actions(
                         scenario,
                         self.current_event_index + 1,
                         &mut response_parts,
+                    );
+                    self.current_event_index = self.maybe_bundle_to_next_tool_use(
+                        scenario,
+                        look_ahead_idx,
+                        &mut response_parts,
+                        client_format,
                     );
 
                     let aggregated = self.process_response_parts(response_parts)?;
@@ -4775,6 +4930,210 @@ timeline:
                 "{value}"
             );
         }
+    }
+
+    /// Codex's `exec_command` tool wraps the underlying command output with
+    /// structured metadata that always includes a "Process exited with code N"
+    /// line. When N == 0 the command succeeded — even if its captured output
+    /// contains incidental substrings the failure heuristic would otherwise
+    /// flag, such as cargo's benign `warning: failed to save last-use data`
+    /// or transient `error: ...` lines on stderr. Without this carve-out the
+    /// scenario engine refuses to advance playback after an exec_command
+    /// completion and the agent (which has no scripted error path) exits
+    /// mid-scenario.
+    #[test]
+    fn explicit_process_exit_code_zero_overrides_failure_heuristics() {
+        let cases = [
+            // Codex's exec_command output prefix for a successful clippy run
+            // that emitted a "warning: failed to ..." line on stdout.
+            "Command: /run/current-system/sw/bin/zsh -lc 'cargo clippy -- -D warnings'\nChunk ID: eaf8ca\nWall time: 0.28 seconds\nProcess exited with code 0\nOriginal token count: 1155\nOutput:\n    Updating crates.io index\nwarning: failed to save last-use data\n    Compiling data-pipeline v0.2.0\n    Finished `dev` profile [unoptimized + debuginfo]",
+            // Other common wrappers that explicitly tag success.
+            "Output of `pytest`:\n...\nexit code: 0\n",
+            "exit status 0\nbuild succeeded",
+        ];
+        for value in cases {
+            let json = serde_json::Value::String(value.to_string());
+            assert!(
+                !ScenarioSession::tool_result_indicates_failed_execution(&json),
+                "false-positive failure detection on success output: {value:?}"
+            );
+        }
+
+        // Non-zero exit codes must NOT match the success carve-out — the
+        // heuristic should still get a chance to flag a real failure. The
+        // strings below combine a non-zero exit line with a substring that
+        // the existing heuristic detects (e.g. `permission denied`).
+        for value in [
+            "Process exited with code 2\nError: permission denied while writing target",
+            "exit code: 1\nfatal: tool execution failed: build aborted",
+        ] {
+            let json = serde_json::Value::String(value.to_string());
+            assert!(
+                ScenarioSession::tool_result_indicates_failed_execution(&json),
+                "missed real failure: {value:?}"
+            );
+        }
+    }
+
+    /// When the scenario interleaves `llmResponse` (text) entries between
+    /// consecutive `agentToolUse` entries, the engine must bundle the text
+    /// with the next tool call into a single response. OpenAI Responses
+    /// clients in non-interactive mode (notably `codex exec`) terminate the
+    /// conversation as soon as they see an assistant turn without any
+    /// `function_call` items, so the previous behaviour — emitting the
+    /// intervening text on its own — caused the agent to stop mid-playback.
+    /// See `find_response_for_tool_result` /
+    /// `next_model_response_after_index` / `maybe_bundle_to_next_tool_use`.
+    #[test]
+    fn tool_result_response_bundles_text_with_following_tool_use() {
+        let scenario = parse_scenario(
+            r#"
+name: tool_result_bundling
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Walk the data pipeline"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Reading the config first."
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: codex-read-config
+      args:
+        path: "Cargo.toml"
+      result: "[package]\nname = \"data-pipeline\""
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Now I will write the validation module."
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-validate
+      args:
+        path: "src/validate.rs"
+        text: "pub fn validate() {}"
+      result: "File written: src/validate.rs"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "All done."
+"#,
+        );
+
+        let mut session = make_session(None);
+        session.agent_type = tool_profiles::AgentSoftware::Codex;
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "codex-read-config",
+                    "output": "[package]\nname = \"data-pipeline\""
+                }]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-bundle-tool-result".to_string(),
+            streaming: false,
+        };
+
+        // Pretend the first tool call has already been emitted so the cursor
+        // sits at the LlmResponse following codex-read-config.
+        session.scenario_started = true;
+        session.current_event_index = 3;
+
+        let response = session
+            .find_response_for_tool_result(
+                &scenario,
+                &request,
+                crate::converters::ApiFormat::OpenAIResponses,
+                false,
+            )
+            .expect("tool result should produce a bundled response");
+        let serialized = serde_json::to_string(&response.payload).expect("serialize");
+        assert!(
+            serialized.contains("codex-write-validate"),
+            "bundled response should include the next agentToolUse (codex-write-validate): {serialized}"
+        );
+        assert!(
+            serialized.contains("Now I will write the validation module."),
+            "bundled response should include the intervening llmResponse text: {serialized}"
+        );
+    }
+
+    /// The bundling helper must NOT fire when the timeline genuinely ends
+    /// with text content for the active role — that final llmResponse is the
+    /// agent's terminal turn and we want the agent to stop. Equivalent to
+    /// the macOS-observed behaviour where the conversation ends cleanly.
+    #[test]
+    fn final_text_only_response_is_not_bundled() {
+        let scenario = parse_scenario(
+            r#"
+name: terminal_text_only
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Read the config"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Reading the config."
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: codex-read-config
+      args:
+        path: "Cargo.toml"
+      result: "[package]\nname = \"data-pipeline\""
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "All done."
+"#,
+        );
+
+        let mut session = make_session(None);
+        session.agent_type = tool_profiles::AgentSoftware::Codex;
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "codex-read-config",
+                    "output": "[package]\nname = \"data-pipeline\""
+                }]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-terminal-text".to_string(),
+            streaming: false,
+        };
+
+        session.scenario_started = true;
+        session.current_event_index = 3;
+
+        let response = session
+            .find_response_for_tool_result(
+                &scenario,
+                &request,
+                crate::converters::ApiFormat::OpenAIResponses,
+                false,
+            )
+            .expect("terminal text-only response should still be emitted");
+        let serialized = serde_json::to_string(&response.payload).expect("serialize");
+        assert!(
+            serialized.contains("All done."),
+            "terminal response must carry the scripted text: {serialized}"
+        );
+        // No more tool calls exist after this point — the response must NOT
+        // synthesise one.
+        assert!(
+            !serialized.contains("function_call"),
+            "terminal text response must not include any function_call items: {serialized}"
+        );
     }
 
     fn make_player() -> ScenarioPlayer {

@@ -158,16 +158,6 @@ pub fn disable_auto_propagation() {
     }
 }
 
-/// C-ABI export so a host process that has the shim loaded via LD_PRELOAD /
-/// DYLD_INSERT_LIBRARIES can disable this library's auto-propagation at
-/// runtime via `dlsym`. This is the runtime equivalent of setting
-/// `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1` before the shim's ctor runs,
-/// but works after the fact.
-#[no_mangle]
-pub extern "C" fn stackable_hooks_disable_auto_propagation() {
-    disable_auto_propagation();
-}
-
 /// Get the list of libraries to propagate to child processes.
 ///
 /// This traverses the registry and collects all libraries that have enabled

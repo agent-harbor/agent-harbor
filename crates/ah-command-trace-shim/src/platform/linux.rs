@@ -9,25 +9,92 @@ use ctor::ctor;
 use stackable_hooks::{disable_auto_propagation, enable_auto_propagation};
 use tracing::info;
 
+/// Detect whether the current process is a Node.js runtime. Identified by
+/// reading `/proc/self/exe` and looking for a basename of `node` or
+/// `nodejs` (and their `-versioned` Nix store variants). We deliberately
+/// do not key off `argv[0]` because Node wrappers commonly rewrite it
+/// (e.g. `npm` rewrites argv[0] to its own name even though the running
+/// binary is `node`).
+///
+/// Why this matters: every observed shim/Node IPC pathology on Linux
+/// (gemini-cli's `relaunchAppInChildProcess` dying with `write EPIPE`,
+/// cursor-cli's analogous relaunch) has the same root cause — the shim
+/// is loaded into a Node process whose libuv IPC fd handover races with
+/// the shim's hook chain. The shim does not need its trace hooks active
+/// inside Node at all: AHR event fusion observes Node's LLM traffic via
+/// the TLS MITM observation path (see `AHR-Event-Fusion.md`'s
+/// "Monitoring Modes and Capabilities"), and every subprocess the Node
+/// agent spawns is a non-Node process (shell, jq, ripgrep, …) whose
+/// shim load is harmless and traced normally. Suppressing trace hooks
+/// in Node processes — while keeping auto-propagation on so the shim
+/// continues to flow into grandchildren via `LD_PRELOAD` — preserves
+/// every subprocess trace AHR fusion expects and removes the Node IPC
+/// race entirely.
+fn current_executable_is_node() -> bool {
+    let exe = match std::fs::read_link("/proc/self/exe") {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    let name = match exe.file_name().and_then(|n| n.to_str()) {
+        Some(name) => name,
+        None => return false,
+    };
+    // Match `node`, `nodejs`, and basenames that begin with `node-` (e.g.
+    // some Nix store names; conservative.)
+    matches!(name, "node" | "nodejs") || name.starts_with("node-") || name.starts_with("nodejs-")
+}
+
 /// Initialize the shim on library load.
 ///
 /// Mirrors the macOS init flow so the three modes (full tracing, connect
 /// redirection only, propagation only) behave identically on every platform.
 /// See `core::compute_init_decisions` for the decision rules.
+///
+/// Node processes are handled specially: we still register the propagation
+/// node (so the shim continues to flow through `LD_PRELOAD` to every
+/// non-Node grandchild and AHR command-trace coverage is preserved) and
+/// still enable stackable-hooks auto-propagation, but we keep the shim's
+/// own state in `Disabled` so the trace hooks short-circuit before touching
+/// recorder I/O. This avoids the early-init race between the shim's
+/// AF_UNIX client connect and Node's IPC channel handshake that causes
+/// gemini-cli's `relaunchAppInChildProcess` to die with `write EPIPE`.
 #[ctor]
 fn initialize_shim() {
-    let state = core::initialize_shim_state();
+    let is_node = current_executable_is_node();
+    let state = if is_node {
+        // The shim deliberately stays inert (state = Disabled) inside Node
+        // processes: trace hooks remain installed but every callback
+        // short-circuits before touching recorder I/O. See
+        // `current_executable_is_node` for the rationale (IPC race
+        // avoidance + AHR coverage via TLS MITM).
+        ShimState::Disabled
+    } else {
+        core::initialize_shim_state()
+    };
     let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
 
+    // Always honour auto-propagation, including inside Node processes:
+    // every subprocess Node spawns is a non-Node tool (shell, jq, …)
+    // whose shim load is safe and which AHR command-trace fusion expects
+    // to see. This is the load-bearing difference vs. the previous
+    // `stackable_hooks_disable_auto_propagation` call in llm-api-proxy,
+    // which stripped the shim from the entire subtree.
     let decisions = core::compute_init_decisions(&state);
-
     if decisions.auto_propagation {
         enable_auto_propagation();
     } else {
         disable_auto_propagation();
     }
 
-    if decisions.trace_hooks {
+    if is_node {
+        // Trace hooks are installed but inert because state is `Disabled`.
+        // Do not call `initialize_client`: opening the AF_UNIX socket to
+        // the recorder during ctor is one of the operations that races
+        // with Node's IPC channel setup on Linux.
+        info!(
+            "Shim suppressed inside Node runtime (LLM traffic captured via TLS MITM); propagation kept on"
+        );
+    } else if decisions.trace_hooks {
         // Force glibc's posix_spawn to fall back to fork() to keep shim logic
         // vfork-safe. The shim performs allocations and logging that violate
         // vfork constraints, so using fork avoids corrupting the suspended

@@ -817,30 +817,20 @@ async fn run_raw_tls_mitm_launch(
     })?;
     // Node-redirector agents (gemini-cli, cursor-cli) handle connect(2)
     // redirection in JS via `ah_node_connect_redirect.cjs`. The native
-    // LD_PRELOAD shim is hostile to these agents' Node-internal IPC: when
-    // the agent calls `child_process.fork`, the spawned child loads the
-    // shim and the shim's posix_spawn / write hooks race with Node's IPC
-    // channel setup; the parent's `target.send(...)` then fails with
-    // `EPIPE` (gemini-cli's `relaunchAppInChildProcess` is the canonical
-    // failure on Linux).
+    // LD_PRELOAD shim still propagates into the agent process and every
+    // subprocess it spawns so AHR command-trace coverage is preserved
+    // (specs/Public/AHR-Event-Fusion.md "Monitoring Modes and
+    // Capabilities" requires every subprocess to be traced).
     //
-    // Trade-off: for these specific agents we disable native-shim
-    // auto-propagation at the proxy boundary. The proxy is loaded with
-    // the shim via inherited preload, and the shim's
-    // `modify_envp_with_injection` strips LD_PRELOAD from every child's
-    // envp when propagation is disabled. Result: the Node-redirector
-    // agent and its subprocess tree run without the native shim. We lose
-    // command-trace coverage for the agent's grandchildren in this mode,
-    // but AHR event fusion still receives `LlmRequest` events via the
-    // TLS MITM observation path (the documented source for these agents
-    // in AHR-Event-Fusion.md "Monitoring Modes and Capabilities"), and
-    // snapshot indicators still fire via the LLM proxy's
-    // `ShimTraceValidation::ToolResult` mechanism. Native-redirector
-    // agents (claude, codex, opencode) are unaffected and keep full
-    // shim propagation.
-    if node_connect_shim.is_some() {
-        disable_native_shim_auto_propagation_for_node_redirector();
-    }
+    // The hostile interaction with Node's `child_process.fork` IPC
+    // channel — gemini-cli's `relaunchAppInChildProcess` dying with
+    // `write EPIPE` because the shim's ctor races with the child's
+    // libuv IPC handshake — is now scoped at the shim layer: the
+    // Linux shim ctor reads `/proc/self/exe`, and inside Node it skips
+    // the recorder-socket handshake and leaves its own state in
+    // `Disabled` (trace hooks short-circuit). Auto-propagation stays
+    // on so the shim continues to flow into every grandchild Node
+    // spawns. See `crates/ah-command-trace-shim/src/platform/linux.rs`.
     if shim.is_some() && node_connect_shim.is_some() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1449,38 +1439,6 @@ fn find_shim_in_dir(dir: &std::path::Path) -> Result<Option<PathBuf>, std::io::E
     candidates.sort();
     Ok(candidates.into_iter().find(|path| path.is_file()))
 }
-
-/// Flip the loaded native shim's auto-propagation atomic via `dlsym`.
-///
-/// `stackable-hooks` exports `stackable_hooks_disable_auto_propagation` as
-/// a `#[no_mangle] extern "C"` symbol from the loaded shim dylib. We
-/// resolve it via `dlsym(RTLD_DEFAULT, ...)` and call it to disable
-/// propagation. If the shim is not loaded into this process (no preload),
-/// the dlsym returns null and this is a no-op.
-///
-/// Used in the Node-redirector path; see the comment at the call site.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn disable_native_shim_auto_propagation_for_node_redirector() {
-    use std::ffi::CString;
-    let symbol = match CString::new("stackable_hooks_disable_auto_propagation") {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    // SAFETY: RTLD_DEFAULT is the standard pseudo-handle for the current
-    // process's loaded symbol table; dlsym is async-signal-unsafe but we
-    // are on the proxy's normal Tokio runtime, not a signal handler.
-    let fn_ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };
-    if fn_ptr.is_null() {
-        return;
-    }
-    // SAFETY: the symbol is exported by stackable-hooks as
-    // `pub extern "C" fn() -> ()`.
-    let f: extern "C" fn() = unsafe { std::mem::transmute(fn_ptr) };
-    f();
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn disable_native_shim_auto_propagation_for_node_redirector() {}
 
 fn inject_command_trace_shim(command: &mut tokio::process::Command, shim_path: &std::path::Path) {
     #[cfg(target_os = "linux")]
