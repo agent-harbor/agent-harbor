@@ -39,9 +39,71 @@ fn current_executable_is_node() -> bool {
         Some(name) => name,
         None => return false,
     };
-    // Match `node`, `nodejs`, and basenames that begin with `node-` (e.g.
-    // some Nix store names; conservative.)
-    matches!(name, "node" | "nodejs") || name.starts_with("node-") || name.starts_with("nodejs-")
+    is_node_basename(name)
+}
+
+/// Decide whether a process-image basename names a Node.js runtime.
+///
+/// Matches plain `node` / `nodejs`, dashed variants used by some
+/// distributions and Nix derivations (`node-22`, `nodejs-22.22.1`),
+/// and version-suffixed forms with no separator (`node22`,
+/// `nodejs22.13.0`). The trailing tail after the prefix is required to
+/// start with a digit, a dot, a dash, or be empty -- this rejects
+/// false positives like `nodemon`, `node_modules`, `nodely`, etc.
+fn is_node_basename(name: &str) -> bool {
+    let suffix = if let Some(rest) = name.strip_prefix("nodejs") {
+        rest
+    } else if let Some(rest) = name.strip_prefix("node") {
+        rest
+    } else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    let first = suffix.as_bytes()[0];
+    first.is_ascii_digit() || first == b'.' || first == b'-'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_node_basename;
+
+    #[test]
+    fn recognises_node_runtimes() {
+        for name in [
+            "node",
+            "nodejs",
+            "node-22",
+            "node-22.13.0",
+            "nodejs-22.22.1",
+            "node22",
+            "nodejs22",
+            "node24.0.0",
+            "node.exe",
+        ] {
+            assert!(is_node_basename(name), "{name} should be detected as Node");
+        }
+    }
+
+    #[test]
+    fn rejects_non_node_basenames() {
+        for name in [
+            "nodemon",
+            "nodelyzer",
+            "node_modules",
+            "claude",
+            "codex",
+            "bash",
+            "python",
+            "",
+        ] {
+            assert!(
+                !is_node_basename(name),
+                "{name} must not be detected as Node"
+            );
+        }
+    }
 }
 
 /// Initialize the shim on library load.
