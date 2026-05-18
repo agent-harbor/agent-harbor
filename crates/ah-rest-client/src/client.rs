@@ -448,10 +448,10 @@ impl RestClient {
         self.post(url.as_ref(), &()).await
     }
 
-    /// Compute an editor retarget manifest.
+    /// Call the retired OS-level editor retarget endpoint.
     ///
-    /// Current M3 servers return `retargeted=false` with a manifest-only status
-    /// until live OS-level retarget support is probe-gated on.
+    /// Current servers return `410 Gone`. Editor integrations should use
+    /// `sandbox_diff` plus BranchFS provider operations.
     pub async fn sandbox_retarget(
         &self,
         id: &str,

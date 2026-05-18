@@ -2227,8 +2227,10 @@ export class ApiClient {
   }
 
   /**
-   * Computes an editor retarget manifest. M3 servers return manifest-only
-   * responses until live OS-level retarget support is enabled.
+   * Calls the retired OS-level editor retarget endpoint.
+   *
+   * Current servers return 410 Gone. Editor integrations should use
+   * sandboxDiff plus BranchFS provider operations.
    */
   async sandboxRetarget(
     id: string,

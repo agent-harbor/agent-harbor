@@ -5353,7 +5353,10 @@ pub struct EditorChangeManifestEntry {
     pub kind: EditorChangeKind,
 }
 
-/// Request body for `POST /api/v1/sessions/{taskId}/sandbox-retarget`.
+/// Request body for the retired `POST /api/v1/sessions/{taskId}/sandbox-retarget` endpoint.
+///
+/// Current servers return `410 Gone`; editor integrations should use
+/// `sandbox-diff` plus BranchFS provider mutation APIs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SandboxRetargetRequest {
@@ -5373,7 +5376,10 @@ pub enum SandboxRetargetStatus {
     Retargeted,
 }
 
-/// Response body for sandbox retarget/diff editor-support endpoints.
+/// Response body for the `sandbox-diff` editor-support endpoint.
+///
+/// Historical `sandbox-retarget` clients no longer receive this shape from
+/// current servers because that endpoint returns `410 Gone`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SandboxRetargetResponse {

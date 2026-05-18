@@ -116,9 +116,10 @@ async fn e2e_emacs_sandboxed_retarget() -> Result<()> {
         state["workspace"]["sandboxed"], true,
         "workspace state should expose AH_SANDBOXED=1: {state}"
     );
-    assert!(
-        state["workspace"]["retargetCallCount"].as_u64().unwrap_or_default() >= 1,
-        "sandboxed switch must call sandbox-retarget: {state}"
+    assert_eq!(
+        state["workspace"]["retargetCallCount"].as_u64().unwrap_or_default(),
+        0,
+        "sandboxed switch must use sandbox-diff without retired retarget calls: {state}"
     );
     assert!(
         state["workspace"]["watchCycleCount"].as_u64().unwrap_or_default() >= 1,
@@ -147,37 +148,43 @@ fn assert_retarget_truthful(state: &Value, setup: &BranchPair) -> Result<()> {
         Some(setup.branch_b.id.as_str()),
         "retarget diagnostics should identify branch B: {state}"
     );
-    if retarget["retargeted"].as_bool().unwrap_or(false) {
-        assert_eq!(retarget["status"].as_str(), Some("retargeted"));
-        assert_eq!(
-            state["workspace"]["root"].as_str(),
-            retarget["effectiveRoot"].as_str(),
-            "real OS retarget keeps the effective editor root from daemon diagnostics: {state}"
-        );
-    } else {
-        let status = retarget["status"].as_str().unwrap_or_default();
-        assert!(
-            matches!(status, "manifest-only" | "blocked"),
-            "degraded retarget status must be manifest-only or blocked, got {status}: {state}"
-        );
-        assert_eq!(
-            retarget["fallback"], true,
-            "degraded path must mark fallback: {state}"
-        );
-        assert!(
-            retarget["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("fallback/editor-level reroot"),
-            "degraded diagnostics should say editor-level reroot: {state}"
-        );
-        assert_eq!(
-            state["themeFile"].as_str(),
-            Some(setup.branch_b.root.join(THEME_PATH).to_string_lossy().as_ref()),
-            "degraded fallback should retarget buffer path to branch B: {state}"
-        );
-    }
+    assert_eq!(retarget["status"].as_str(), Some("not-requested"));
+    assert_emacs_false(&retarget["retargeted"], "retargeted", state)?;
+    assert_emacs_false(&retarget["fallback"], "fallback", state)?;
+    assert_eq!(retarget["action"].as_str(), Some("sandbox-diff"));
+    assert_same_path(
+        state["workspace"]["root"].as_str(),
+        retarget["effectiveRoot"].as_str(),
+        state,
+    )?;
+    assert_eq!(
+        state["themeFile"].as_str(),
+        Some(setup.branch_b.root.join(THEME_PATH).to_string_lossy().as_ref()),
+        "sandbox-diff should refresh buffer path to branch B: {state}"
+    );
     Ok(())
+}
+
+fn assert_emacs_false(value: &Value, field: &str, state: &Value) -> Result<()> {
+    if value.as_bool() == Some(false) || value.as_str() == Some("false") {
+        return Ok(());
+    }
+    bail!("{field} should be false in Emacs workspace diagnostics: {state}")
+}
+
+fn assert_same_path(left: Option<&str>, right: Option<&str>, state: &Value) -> Result<()> {
+    match (left, right) {
+        (Some(left), Some(right)) if normalize_emacs_path(left) == normalize_emacs_path(right) => {
+            Ok(())
+        }
+        _ => {
+            bail!("sandbox-diff focus keeps effective root explicit in editor diagnostics: {state}")
+        }
+    }
+}
+
+fn normalize_emacs_path(value: &str) -> &str {
+    value.trim_end_matches('/')
 }
 
 #[derive(Debug)]

@@ -50,6 +50,9 @@ pub enum ServerError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Gone: {0}")]
+    Gone(String),
+
     #[error("Precondition failed: {0}")]
     PreconditionFailed(String),
 
@@ -158,6 +161,13 @@ impl ServerError {
                 problem_type: "https://docs.example.com/errors/conflict".to_string(),
                 title: "Conflict".to_string(),
                 status: Some(StatusCode::CONFLICT.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::Gone(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/gone".to_string(),
+                title: "Gone".to_string(),
+                status: Some(StatusCode::GONE.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),
             },

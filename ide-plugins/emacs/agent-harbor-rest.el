@@ -498,17 +498,6 @@ Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
                         ("to" . ,to-branch-id))))))
     (agent-harbor-rest-json-request "POST" url '())))
 
-(defun agent-harbor-rest-sandbox-retarget (task-id current-branch-id &optional base-url)
-  "Return daemon retarget manifest for TASK-ID from CURRENT-BRANCH-ID."
-  (let ((url (concat (agent-harbor-rest-api-base-url
-                      (agent-harbor-rest--base-url base-url))
-                     "/sessions/" (url-hexify-string task-id) "/sandbox-retarget")))
-    (agent-harbor-rest-json-request
-     "POST"
-     url
-     `((editor_pid . ,(emacs-pid))
-       (current_branch_id . ,current-branch-id)))))
-
 (defun agent-harbor-rest-stash-buffer (task-id path bytes &optional base-url)
   "Store dirty buffer BYTES for TASK-ID and PATH in the daemon stash."
   (let ((url (concat (agent-harbor-rest-api-base-url

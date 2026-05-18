@@ -329,8 +329,9 @@
    coordination flows described across the PRDs. Crucially the
    =sandbox-diff= endpoint computes and returns the branch-diff manifest — the
    canonical signal the editors use to drive surgical refresh on task switch.
-   The implemented =sandbox-retarget= endpoint is now a legacy compatibility
-   route that returns the same manifest shape for historical retarget tests.
+   M52 later retired the historical =sandbox-retarget= route: current servers
+   return =410 Gone= with migration guidance, and editor integrations consume
+   =sandbox-diff= plus BranchFS providers instead.
 
 *** Goal
 
@@ -339,9 +340,9 @@
       =BranchFocusVM= consumes (=added=, =modified=, =deleted=, =tree-replaced=).
 
 *** Deliverables
-    - [X] =POST /api/v1/sessions/<task-id>/sandbox-retarget= — request:
-      ={ editor_pid, current_branch_id }=; response: the change manifest plus
-      bookkeeping (=from_branch=, =to_branch=, =retargeted=).
+    - [X] =POST /api/v1/sessions/<task-id>/sandbox-retarget= — historical
+      request ={ editor_pid, current_branch_id }=; superseded by M52, where
+      current servers return =410 Gone= instead of a manifest success path.
     - [X] =POST /api/v1/sessions/<task-id>/sandbox-diff= (=?from=<id>&to=<id>=) —
       returns the same manifest without performing a retarget; used by branch
       focus and BranchFS refresh flows.
@@ -3078,7 +3079,7 @@
 
 ** M52: Retire OS-level editor retarget feature
    :PROPERTIES:
-   :status: proposed
+   :status: implemented
    :depends_on: M50 M51
    :END:
 
@@ -3118,16 +3119,16 @@
     - test_name: verify_no_editor_sandbox_retarget_calls
       file: tests/ide-e2e/harness/tests/no_retarget_calls.rs
       description: Static and runtime checks prove VS Code, Emacs, and Neovim normal focus/switch/write scenarios record zero sandbox-retarget calls; only legacy-gated tests may mention the endpoint
-      status: planned
+      status: passed 2026-05-18 with =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-harness --test no_retarget_calls=; the static guard verifies VS Code no longer activates the live-retarget VM/test commands, the live-retarget WDIO success-path spec is removed, and Emacs/Neovim workspace focus code no longer calls the retired retarget REST helpers. Runtime zero-call coverage also passed in =ide-e2e-emacs --test sandboxed_retarget= and =ide-e2e-vim --test sandboxed_retarget=, where both sandboxed editor flows assert =retargetCallCount=0= while still refreshing branch-B buffers through =sandbox-diff=.
     - test_name: e2e_vscode_emacs_neovim_branchfs_switch_matrix
       file: tests/ide-e2e/scenarios/branchfs-switch-matrix.yaml
       description: The three real editors switch among local branch path, remote BranchFS branch, and immutable snapshot; writes succeed only on mutable branch heads and all SCM/timeline state follows the selected branch
-      status: planned
+      status: partially covered 2026-05-18 by existing focused editor suites: VS Code =protocol-branch-workspace.e2e.ts= passed and asserted the deprecated =single-window-live-retarget= setting aliases to =agentfs://branches/<id>/= with zero retarget evidence; =ide-e2e-emacs --test scenario_branchfs_write= passed 3/3 for mutable BranchFS writes/tree operations plus read-only remote/import behavior; =ide-e2e-vim --test scenario_branchfs_write= passed 2/2; =ide-e2e-vim --test scenario_branchfs_vim_fallback= passed 1/1. A single consolidated YAML matrix file was not created in this change.
     - test_name: rest_sandbox_retarget_deprecated
       file: crates/ah-rest-server/tests/editor_retarget_deprecation.rs
       description: sandbox-retarget returns the chosen deprecation response by default and cannot be accidentally used as a success path; legacy gate behavior, if retained, is explicit
-      status: planned
+      status: passed 2026-05-18 with =TMPDIR=$PWD/.tmp/t just test-rust-package ah-rest-server --test editor_retarget_deprecation=; the endpoint returns =410 Gone= with =sandbox-diff=/BranchFS migration guidance by default, and legacy retarget env vars do not re-enable a success path.
     - test_name: full_regression_suite
       file: workspace
       description: =just test-rust=, =just lint-rust=, editor WDIO/PTY suites touched by M50-M52, and =prek run= pass with no ignored/weakened BranchFS tests
-      status: planned
+      status: partially passed 2026-05-18. Passed: =cargo fmt -p ah-rest-api-contract -p ah-rest-server -p ide-e2e-harness -p ide-e2e-emacs -p ide-e2e-vim -p ah-rest-client -p ah-cli=, =yarn --cwd ide-plugins/vscode run typecheck=, =AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/protocol-branch-workspace.e2e.ts=, =TMPDIR=$PWD/.tmp/t just test-rust-package ah-rest-server --test editor_retarget_deprecation=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-harness --test no_retarget_calls=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-harness --test rest_api e2e_rest_sandbox_diff_two_branches=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-emacs --test sandboxed_retarget=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-vim --test sandboxed_retarget=, =TMPDIR=$PWD/.tmp/t just lint-rust=, =git diff --check=, and =git diff --cached --check=. =git config= setup printed a recurring non-fatal lock warning for =/home/zahary/blocksense/agent-harbor/main/.git/config= during =just= invocations. =prek run --files $(git diff --cached --name-only)= ran after staging; eslint, cspell, markdownlint, cargo fmt, SPDX, milestone lint, and related non-Rust hooks passed, but the =clippy= hook failed on the existing GTK pkg-config environment gap: missing =gdk-pixbuf-2.0.pc=, =cairo.pc=, =gdk-3.0.pc=, and =pango.pc=.

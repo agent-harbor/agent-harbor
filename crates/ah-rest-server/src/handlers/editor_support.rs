@@ -3,21 +3,15 @@
 
 //! Editor-support REST extensions for branch change manifests and dirty-buffer stash.
 
-use crate::editor_retarget::{
-    LinuxRetargetPlan, RetargetAttempt, attempt_linux_retarget, attempt_windows_retarget,
-    derive_branch_source_path, derive_windows_retarget_plan, linux_retarget_enabled,
-    target_mount_path, windows_retarget_enabled,
-};
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::file_content::raw_file_response;
 use crate::state::AppState;
 use ah_local_db::{SessionStore as DbSessionStore, TaskId, TaskStore, TenantContext};
 use ah_rest_api_contract::{
-    AgentFsBranchInfo, EditorChangeKind, EditorChangeManifestEntry, EditorStashQuery,
-    EditorStashResponse, EditorWindowFocusResponse, EditorWindowListResponse, FilterQuery,
-    ListAgentFsBranchesQuery, RegisterEditorWindowRequest, SandboxDiffQuery,
-    SandboxRetargetRequest, SandboxRetargetResponse, SandboxRetargetStatus, Session,
-    SnapshotDiffFileStat,
+    EditorChangeKind, EditorChangeManifestEntry, EditorStashQuery, EditorStashResponse,
+    EditorWindowFocusResponse, EditorWindowListResponse, FilterQuery, RegisterEditorWindowRequest,
+    SandboxDiffQuery, SandboxRetargetRequest, SandboxRetargetResponse, SandboxRetargetStatus,
+    Session, SnapshotDiffFileStat,
 };
 use axum::{
     Extension, Json,
@@ -29,7 +23,7 @@ use axum::{
 };
 use futures::{Stream, StreamExt};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     convert::Infallible,
     fs::{self, OpenOptions},
     io::Write,
@@ -40,7 +34,7 @@ use std::{
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
-const MANIFEST_ONLY_MESSAGE: &str = "Change manifest computed; OS-level editor retarget is not implemented in this build and remains probe-gated.";
+const SANDBOX_RETARGET_GONE_MESSAGE: &str = "POST /api/v1/sessions/{id}/sandbox-retarget is retired. Use POST /api/v1/sessions/{id}/sandbox-diff for branch focus manifests and BranchFS provider mutation APIs for writable editor workflows.";
 
 type EditorWindowSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
@@ -131,8 +125,6 @@ pub async fn stream_editor_window_events(
 struct EditorScope {
     task_id: String,
     workspace_path: Option<PathBuf>,
-    session_ids: Vec<String>,
-    branch_ids: Vec<String>,
 }
 
 /// Compute the editor change manifest between two AgentFS branches without retargeting.
@@ -154,84 +146,14 @@ pub async fn sandbox_diff(
     )?))
 }
 
-/// Compute the editor change manifest from the caller's branch to the latest task/session branch.
-///
-/// By default this remains M3-compatible manifest-only behavior. Linux live
-/// retarget is explicitly gated by `AH_ENABLE_LINUX_SANDBOX_RETARGET=1` and
-/// reports a blocked status instead of pretending success when preflight fails.
+/// Return the retirement response for the historical OS-level editor retarget endpoint.
 pub async fn sandbox_retarget(
-    Extension(tenant_ctx): Extension<TenantContext>,
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Json(request): Json<SandboxRetargetRequest>,
+    Extension(_tenant_ctx): Extension<TenantContext>,
+    State(_state): State<AppState>,
+    AxumPath(_id): AxumPath<String>,
+    Json(_request): Json<SandboxRetargetRequest>,
 ) -> ServerResult<Json<SandboxRetargetResponse>> {
-    if request.editor_pid == 0 {
-        return Err(ServerError::BadRequest(
-            "editor_pid must be a positive OS process identifier".to_string(),
-        ));
-    }
-
-    let scope = resolve_editor_scope(&tenant_ctx, &state, &id).await?;
-    let target = latest_branch_for_scope(&state, &scope)?;
-    let (retargeted, retarget_status, retarget_message) = if windows_retarget_enabled() {
-        match derive_windows_retarget_plan(request.editor_pid, &target.id) {
-            Ok(plan) => match attempt_windows_retarget(&plan) {
-                RetargetAttempt::Retargeted(message) => {
-                    (true, SandboxRetargetStatus::Retargeted, Some(message))
-                }
-                RetargetAttempt::Blocked(message) => {
-                    (false, SandboxRetargetStatus::Blocked, Some(message))
-                }
-            },
-            Err(message) => (false, SandboxRetargetStatus::Blocked, Some(message)),
-        }
-    } else if linux_retarget_enabled() {
-        let source_path = derive_branch_source_path(
-            scope.workspace_path.as_deref(),
-            &request.current_branch_id,
-            &target.id,
-        );
-        let target_path = target_mount_path(scope.workspace_path.as_deref());
-        match (source_path, target_path) {
-            (Some(source_path), Some(target_path)) => {
-                match attempt_linux_retarget(&LinuxRetargetPlan {
-                    editor_pid: request.editor_pid,
-                    source_path,
-                    target_path,
-                }) {
-                    RetargetAttempt::Retargeted(message) => {
-                        (true, SandboxRetargetStatus::Retargeted, Some(message))
-                    }
-                    RetargetAttempt::Blocked(message) => {
-                        (false, SandboxRetargetStatus::Blocked, Some(message))
-                    }
-                }
-            }
-            _ => (
-                false,
-                SandboxRetargetStatus::Blocked,
-                Some(format!(
-                    "blocked: could not derive Linux retarget source/target paths for task/session '{}' from workspace {:?}, current branch '{}', and target branch '{}'; set AH_LINUX_SANDBOX_RETARGET_SOURCE_PATH and AH_LINUX_SANDBOX_RETARGET_TARGET_PATH for the privileged prototype",
-                    scope.task_id, scope.workspace_path, request.current_branch_id, target.id
-                )),
-            ),
-        }
-    } else {
-        (
-            false,
-            SandboxRetargetStatus::ManifestOnly,
-            Some(MANIFEST_ONLY_MESSAGE.to_string()),
-        )
-    };
-
-    Ok(Json(branch_change_manifest(
-        &state,
-        &request.current_branch_id,
-        &target.id,
-        retargeted,
-        retarget_status,
-        retarget_message,
-    )?))
+    Err(ServerError::Gone(SANDBOX_RETARGET_GONE_MESSAGE.to_string()))
 }
 
 /// Store raw dirty-buffer bytes in the task-scoped editor stash.
@@ -368,16 +290,10 @@ async fn resolve_editor_scope(
             .filter(|path| !path.trim().is_empty())
             .map(PathBuf::from)
             .or_else(|| first_session_workspace(&sessions));
-        let branch_ids = sessions
-            .iter()
-            .filter_map(|session| session.agentfs_branch_id.clone())
-            .collect();
 
         return Ok(EditorScope {
             task_id: id.to_string(),
             workspace_path,
-            session_ids: sessions.into_iter().map(|session| session.id).collect(),
-            branch_ids,
         });
     }
 
@@ -400,8 +316,6 @@ async fn resolve_editor_scope(
         return Ok(EditorScope {
             task_id,
             workspace_path,
-            session_ids: vec![id.to_string()],
-            branch_ids: internal_session.session.agentfs_branch_id.into_iter().collect(),
         });
     }
 
@@ -412,8 +326,6 @@ async fn resolve_editor_scope(
                 .workspace_path
                 .filter(|path| !path.trim().is_empty())
                 .map(PathBuf::from),
-            session_ids: vec![record.id],
-            branch_ids: record.agentfs_branch_id.into_iter().collect(),
         });
     }
 
@@ -430,50 +342,6 @@ fn first_session_workspace(sessions: &[Session]) -> Option<PathBuf> {
 fn session_workspace(session: &Session) -> Option<PathBuf> {
     (!session.workspace.mount_path.trim().is_empty())
         .then(|| PathBuf::from(&session.workspace.mount_path))
-}
-
-fn latest_branch_for_scope(
-    state: &AppState,
-    scope: &EditorScope,
-) -> ServerResult<AgentFsBranchInfo> {
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
-
-    for branch_id in &scope.branch_ids {
-        if seen.insert(branch_id.clone()) {
-            candidates.push(state.agentfs_snapshots.get_branch(branch_id)?);
-        }
-    }
-
-    for session_id in &scope.session_ids {
-        let branches = state
-            .agentfs_snapshots
-            .list_branches(&ListAgentFsBranchesQuery {
-                workspace_path: None,
-                session_id: Some(session_id.clone()),
-            })?
-            .branches;
-        for branch in branches {
-            if seen.insert(branch.id.clone()) {
-                candidates.push(branch);
-            }
-        }
-    }
-
-    candidates
-        .into_iter()
-        .max_by(|left, right| {
-            left.updated_at
-                .cmp(&right.updated_at)
-                .then_with(|| left.created_at.cmp(&right.created_at))
-                .then_with(|| left.id.cmp(&right.id))
-        })
-        .ok_or_else(|| {
-            ServerError::NotFound(format!(
-                "task/session '{}' has no AgentFS branch to retarget to",
-                scope.task_id
-            ))
-        })
 }
 
 fn branch_change_manifest(

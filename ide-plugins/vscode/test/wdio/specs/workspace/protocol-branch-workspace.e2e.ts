@@ -51,11 +51,6 @@ interface WorkspaceDiagnostics {
   lastFocus?: WorkspaceFocusResult;
 }
 
-interface LiveRetargetDiagnostics {
-  retargetCallCount: number;
-  lastDecision?: unknown;
-}
-
 interface ExtensionEvidence {
   kind?: string;
   timestamp?: string;
@@ -199,12 +194,6 @@ async function assertFileWorkspaceFolder(): Promise<void> {
   });
 }
 
-async function resetLiveRetargetState(): Promise<void> {
-  await browser.executeWorkbench(async vscode => {
-    await vscode.commands.executeCommand('agentHarbor.test.liveRetarget.reset');
-  });
-}
-
 async function clickSidebarTaskAllowingReload(
   sidebar: AgentHarborSidebar,
   taskId: string,
@@ -269,14 +258,6 @@ async function workspaceDiagnostics(): Promise<WorkspaceDiagnostics> {
     return (await vscode.commands.executeCommand(
       'agentHarbor.test.workspaceFolders.state',
     )) as WorkspaceDiagnostics;
-  });
-}
-
-async function liveRetargetDiagnostics(): Promise<LiveRetargetDiagnostics> {
-  return browser.executeWorkbench(async vscode => {
-    return (await vscode.commands.executeCommand(
-      'agentHarbor.test.liveRetarget.state',
-    )) as LiveRetargetDiagnostics;
   });
 }
 
@@ -361,7 +342,6 @@ describe('Agent Harbor BranchFS protocol workspace mode', () => {
     this.timeout(60_000);
     await assertFileWorkspaceFolder();
     await clearExtensionEvidence();
-    await resetLiveRetargetState();
     tasks = [];
   });
 
@@ -399,9 +379,7 @@ describe('Agent Harbor BranchFS protocol workspace mode', () => {
     expect(protocolBeforeSwitch.mode).toBe('protocol-branch-workspace');
     await setWorkspaceMode('single-window-live-retarget');
     const aliasBeforeSwitch = await workspaceDiagnostics();
-    const liveRetargetBeforeSwitch = await liveRetargetDiagnostics();
     expect(aliasBeforeSwitch.mode).toBe('protocol-branch-workspace');
-    expect(liveRetargetBeforeSwitch.retargetCallCount).toBe(0);
 
     const sidebar = await AgentHarborSidebar.open();
     await sidebar.waitForTask('m50-protocol-a', 30_000);
@@ -446,7 +424,6 @@ describe('Agent Harbor BranchFS protocol workspace mode', () => {
       secondBranchId,
       aliasBeforeSwitch,
       protocolBeforeSwitch,
-      liveRetargetBeforeSwitch,
       aliasWarningEvidence,
       updateEvidence,
       focusEvidence,

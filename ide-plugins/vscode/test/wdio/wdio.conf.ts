@@ -424,16 +424,9 @@ function specPathIncludes(spec: string, suffix: string): boolean {
 
 function workspaceModeForSpecs(
   specs: string[],
-):
-  | 'window-per-task'
-  | 'multi-root-worktrees'
-  | 'protocol-branch-workspace'
-  | 'single-window-live-retarget' {
+): 'window-per-task' | 'multi-root-worktrees' | 'protocol-branch-workspace' {
   if (specs.some(spec => specPathIncludes(spec, 'workspace/window-per-task.e2e.ts'))) {
     return 'window-per-task';
-  }
-  if (specs.some(spec => specPathIncludes(spec, 'workspace/live-retarget.e2e.ts'))) {
-    return 'single-window-live-retarget';
   }
   if (specs.some(spec => specPathIncludes(spec, 'workspace/protocol-branch-workspace.e2e.ts'))) {
     return 'protocol-branch-workspace';

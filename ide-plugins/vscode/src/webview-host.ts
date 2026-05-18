@@ -16,7 +16,6 @@ import * as vscode from 'vscode';
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
 import { writeE2eEvidenceSync } from './e2e-evidence.js';
 import type { AgentHarborExtensionDiagnostics, AgentHarborExtensionApi } from './extension.js';
-import type { GracefulRefreshVM } from './graceful-refresh.js';
 import { sidebarFocusCommandSequence } from './sidebar-focus.js';
 import type { EditorWindowBroker, FocusOrOpenTaskBranchRequest } from './window-broker.js';
 import type { WorkspaceFoldersVM } from './workspace-folders.js';
@@ -169,10 +168,6 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
     private readonly workspaceFolders: Pick<
       WorkspaceFoldersVM,
       'focusTaskBranch' | 'focusProtocolTaskBranch' | 'mode'
-    >,
-    private readonly gracefulRefresh: Pick<
-      GracefulRefreshVM,
-      'focusTaskBranch' | 'recordMacModelAFallback'
     >,
     private readonly agentfs: AgentFsPreviewOpener,
   ) {}

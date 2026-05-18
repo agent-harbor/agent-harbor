@@ -179,9 +179,10 @@ vim.cmd("quitall!")
         state["workspace"]["sandboxed"], true,
         "workspace state should expose AH_SANDBOXED=1: {state}"
     );
-    assert!(
-        state["workspace"]["retargetCallCount"].as_u64().unwrap_or_default() >= 1,
-        "sandboxed switch must call sandbox-retarget: {state}"
+    assert_eq!(
+        state["workspace"]["retargetCallCount"].as_u64().unwrap_or_default(),
+        0,
+        "sandboxed switch must use sandbox-diff without retired retarget calls: {state}"
     );
     assert_eq!(
         state["watchHandleCreated"], true,
@@ -235,31 +236,15 @@ fn assert_retarget_truthful(state: &Value, setup: &BranchPair) -> Result<()> {
         Some(setup.branch_b.id.as_str()),
         "retarget diagnostics should identify branch B: {state}"
     );
-    if retarget["retargeted"].as_bool().unwrap_or(false) {
-        assert_eq!(retarget["status"].as_str(), Some("retargeted"));
-    } else {
-        let status = retarget["status"].as_str().unwrap_or_default();
-        assert!(
-            matches!(status, "manifest-only" | "blocked"),
-            "degraded retarget status must be manifest-only or blocked, got {status}: {state}"
-        );
-        assert_eq!(
-            retarget["fallback"], true,
-            "degraded path must mark fallback: {state}"
-        );
-        assert!(
-            retarget["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("fallback/editor-level reroot"),
-            "degraded diagnostics should say editor-level reroot: {state}"
-        );
-        assert_eq!(
-            state["themeFile"].as_str(),
-            Some(setup.branch_b.root.join(THEME_PATH).to_string_lossy().as_ref()),
-            "degraded fallback should retarget buffer path to branch B: {state}"
-        );
-    }
+    assert_eq!(retarget["status"].as_str(), Some("not-requested"));
+    assert_eq!(retarget["retargeted"], false);
+    assert_eq!(retarget["fallback"], false);
+    assert_eq!(retarget["action"].as_str(), Some("sandbox-diff"));
+    assert_eq!(
+        state["themeFile"].as_str(),
+        Some(setup.branch_b.root.join(THEME_PATH).to_string_lossy().as_ref()),
+        "sandbox-diff should refresh buffer path to branch B: {state}"
+    );
     Ok(())
 }
 

@@ -4,8 +4,8 @@
 //! Editor launch helpers for Agent Harbor editor integrations.
 //!
 //! `ah editor launch` intentionally proves only command construction and
-//! process environment setup.  Model-B OS retarget proof remains exclusively
-//! tied to the daemon `sandbox-retarget` response returning `retargeted=true`.
+//! process environment setup.  OS-level editor retarget is retired as a
+//! supported workflow; BranchFS and real branch paths handle editor focus.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1360,7 +1360,7 @@ fn dry_run_evidence(plan: &EditorLaunchPlan) -> EditorLaunchDryRun<'_> {
                 "not-requested"
             },
             message: if plan.sandboxed {
-                "AH_SANDBOXED=1 will make editor integrations call daemon sandbox-retarget; this launcher does not claim OS isolation without a daemon retargeted=true response"
+                "AH_SANDBOXED=1 marks the editor launch environment only; supported editor integrations use BranchFS or sandbox-diff rather than OS-level retarget"
             } else {
                 "sandboxed mode was not requested"
             },

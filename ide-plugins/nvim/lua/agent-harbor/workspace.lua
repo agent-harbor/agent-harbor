@@ -547,28 +547,19 @@ local function initial_focus(task_id, target_branch_id, target_root)
 end
 
 local function request_manifest(task_id, current_branch_id, target_branch_id, old_root, target_root)
-  local response
-  if sandboxed() then
-    state.retarget_call_count = state.retarget_call_count + 1
-    response = rest.sandbox_retarget(daemon.endpoint, task_id, current_branch_id, { timeout_ms = 3000 })
-  else
-    response = rest.sandbox_diff(daemon.endpoint, task_id, current_branch_id, target_branch_id, { timeout_ms = 3000 })
-  end
+  local response =
+    rest.sandbox_diff(daemon.endpoint, task_id, current_branch_id, target_branch_id, { timeout_ms = 3000 })
 
   local retargeted = get(response, "retargeted") == true
   local status = get(response, "retarget_status") or get(response, "retargetStatus") or "not-requested"
   local message = get(response, "retarget_message") or get(response, "retargetMessage") or "sandbox-diff manifest only"
   local effective_root = retargeted and old_root or target_root
-  local fallback = sandboxed() and not retargeted
-  if fallback then
-    message = tostring(message) .. "; fallback/editor-level reroot to " .. tostring(target_root)
-  end
   state.last_retarget = {
     status = tostring(status),
     message = tostring(message),
     retargeted = retargeted,
-    fallback = fallback,
-    action = retargeted and "retargeted" or (fallback and "fallback/editor-level-reroot" or "sandbox-diff"),
+    fallback = false,
+    action = retargeted and "retargeted" or "sandbox-diff",
     fromBranchId = current_branch_id,
     toBranchId = target_branch_id,
     oldRoot = old_root,

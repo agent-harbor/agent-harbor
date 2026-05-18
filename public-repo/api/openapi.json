@@ -4129,7 +4129,7 @@
       },
       "SandboxRetargetRequest": {
         "type": "object",
-        "description": "Request body for `POST /api/v1/sessions/{taskId}/sandbox-retarget`.",
+        "description": "Request body for the retired `POST /api/v1/sessions/{taskId}/sandbox-retarget` endpoint.\n\nCurrent servers return `410 Gone`; editor integrations should use `sandbox-diff` plus BranchFS provider mutation APIs.",
         "required": [
           "editor_pid",
           "current_branch_id"
@@ -4147,7 +4147,7 @@
       },
       "SandboxRetargetResponse": {
         "type": "object",
-        "description": "Response body for sandbox retarget/diff editor-support endpoints.",
+        "description": "Response body for the `sandbox-diff` editor-support endpoint.\n\nHistorical `sandbox-retarget` clients no longer receive this shape from current servers because that endpoint returns `410 Gone`.",
         "required": [
           "from_branch",
           "to_branch",

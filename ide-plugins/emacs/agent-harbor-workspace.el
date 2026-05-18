@@ -407,42 +407,27 @@ old branch bytes cannot remain visible after manifest-driven re-rooting."
 
 (defun agent-harbor-workspace--request-manifest
     (new-task-id current-branch-id target-branch-id old-root target-root)
-  "Return retarget/diff manifest response for NEW-TASK-ID.
-When `AH_SANDBOXED=1', call the daemon sandbox-retarget endpoint.  Otherwise
-keep the existing sandbox-diff behavior.  The returned alist contains the
-change manifest plus local diagnostics used by tests and user-visible state."
-  (let* ((sandboxed (agent-harbor-workspace-sandboxed-p))
-         (response (if sandboxed
-                       (progn
-                         (setq agent-harbor-workspace--retarget-call-count
-                               (1+ agent-harbor-workspace--retarget-call-count))
-                         (agent-harbor-rest-sandbox-retarget
-                          new-task-id current-branch-id))
-                     (agent-harbor-rest-sandbox-diff
-                      new-task-id current-branch-id target-branch-id)))
+  "Return the sandbox-diff manifest response for NEW-TASK-ID.
+The retired OS-level sandbox-retarget endpoint is not part of supported editor
+focus flows, including sandbox-launched editor sessions."
+  (let* ((response (agent-harbor-rest-sandbox-diff
+                    new-task-id current-branch-id target-branch-id))
          (status (format "%s"
                          (or (agent-harbor-workspace--get "retarget_status" response)
                              (agent-harbor-workspace--get "retargetStatus" response)
                              "not-requested")))
          (message (or (agent-harbor-workspace--get "retarget_message" response)
                       (agent-harbor-workspace--get "retargetMessage" response)
-                      (if sandboxed
-                          "sandbox-retarget returned no diagnostic message"
-                        "sandbox-diff manifest only")))
+                      "sandbox-diff manifest only"))
          (retargeted (eq (agent-harbor-workspace--get "retargeted" response) t))
-         (effective-root (if retargeted old-root target-root))
-         (fallback (and sandboxed (not retargeted))))
+         (effective-root (if retargeted old-root target-root)))
     (setq agent-harbor-workspace--last-retarget
           `((status . ,status)
-            (message . ,(if fallback
-                            (format "%s; fallback/editor-level reroot to %s"
-                                    message target-root)
-                          message))
+            (message . ,message)
             (retargeted . ,(if retargeted t :false))
-            (fallback . ,(if fallback t :false))
+            (fallback . :false)
             (action . ,(cond
                         (retargeted "retargeted")
-                        (fallback "fallback/editor-level-reroot")
                         (t "sandbox-diff")))
             (fromBranchId . ,current-branch-id)
             (toBranchId . ,target-branch-id)

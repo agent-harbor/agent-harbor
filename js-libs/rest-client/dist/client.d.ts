@@ -993,8 +993,10 @@ export declare class ApiClient {
      */
     sandboxDiff(id: string, from: string, to: string): Promise<SandboxRetargetResponse>;
     /**
-     * Computes an editor retarget manifest. M3 servers return manifest-only
-     * responses until live OS-level retarget support is enabled.
+     * Calls the retired OS-level editor retarget endpoint.
+     *
+     * Current servers return 410 Gone. Editor integrations should use
+     * sandboxDiff plus BranchFS provider operations.
      */
     sandboxRetarget(id: string, request: SandboxRetargetRequest): Promise<SandboxRetargetResponse>;
     /**

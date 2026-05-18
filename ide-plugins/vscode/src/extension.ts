@@ -17,7 +17,6 @@ import {
   AgentHarborChatSessionsController,
   shouldRegisterWebviewSurface,
 } from './chat-sessions.js';
-import { GracefulRefreshVM } from './graceful-refresh.js';
 import { AgentHarborScmController } from './scm.js';
 import {
   AGENT_HARBOR_SIDEBAR_FOCUS_COMMAND,
@@ -244,10 +243,6 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
   });
   const workspaceFolders = new WorkspaceFoldersVM(output);
-  const gracefulRefresh = new GracefulRefreshVM(output, {
-    getDiagnostics: () => controller.getDiagnostics(),
-    refreshDaemonStatus: () => controller.refreshDaemonStatus(),
-  });
   const scm = new AgentHarborScmController(output, {
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
@@ -265,7 +260,6 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     },
     windowBroker,
     workspaceFolders,
-    gracefulRefresh,
     {
       openPreview: uri => agentfs.openPreview(uri),
     },
@@ -286,7 +280,6 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     controller,
     windowBroker,
     workspaceFolders,
-    gracefulRefresh,
     agentfs,
     scm,
     chatSessions,
@@ -327,7 +320,6 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
   controller.start();
   windowBroker.start();
   workspaceFolders.start();
-  gracefulRefresh.start();
   agentfs.start();
   scm.start();
   chatSessions.start();

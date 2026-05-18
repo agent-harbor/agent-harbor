@@ -47,7 +47,7 @@ Every editor extension implements, at minimum, the following surface — derived
 - **Daemon discovery**. Extensions discover the running `ah webui` process via the PID file documented in [Agent-Harbor-GUI.md](../Agent-Harbor-GUI.md#pid-file-and-port-discovery), and auto-launch the daemon when absent. The same mechanism that the Electron app uses.
 - **AgentFS branches as real paths**. Each task's filesystem branch is exposed at a real path under the AgentFS mount (e.g. `/mnt/agentfs/branches/<branch-id>/` on Linux, `/Volumes/AgentFS/branches/<branch-id>/` on macOS, `X:\branches\<branch-id>\` on Windows). This is the established Branch-Directory architecture described in [AgentFS-Per-process-FS-mounts.md](../AgentFS/AgentFS-Per-process-FS-mounts.md) and [Branch-Directory-Architecture.md](../AgentFS/Branch-Directory-Architecture.md). Opening an editor window, frame, tab, or workspace folder at one of these real paths remains the highest-fidelity local model because terminals, debuggers, file watchers, and language tools see an ordinary filesystem.
 - **Protocol-backed BranchFS views**. Editors also expose branches through host-native virtual-file mechanisms: VS Code `FileSystemProvider` URIs, Emacs file-name handlers / TRAMP-style virtual names, and Vim/Neovim `BufReadCmd` / `BufWriteCmd` handlers plus a daemon-backed directory browser. The BranchFS provider is read/write for mutable branch heads and read-only for immutable snapshots/base revisions or branches opened with read-only tokens. This is the primary way for an editor instance that is not launched inside a branch to inspect and, when permitted, edit local or imported remote Agent Harbor branches.
-- **Daemon-emitted change manifest**. The daemon's `sandbox-diff` endpoint returns a per-file diff between branch heads and remains the canonical refresh signal. The legacy `sandbox-retarget` endpoint returns the same manifest for old degraded retarget experiments, but new editor work must use BranchFS provider events and `sandbox-diff` instead of OS-level process retargeting. The manifest is _not_ derived from OS-level FS notifications, which are inadequate for this purpose (see [Why an out-of-band manifest](#why-an-out-of-band-manifest)).
+- **Daemon-emitted change manifest**. The daemon's `sandbox-diff` endpoint returns a per-file diff between branch heads and remains the canonical refresh signal. The retired `sandbox-retarget` endpoint now returns `410 Gone`; editor work must use BranchFS provider events and `sandbox-diff` instead of OS-level process retargeting. The manifest is _not_ derived from OS-level FS notifications, which are inadequate for this purpose (see [Why an out-of-band manifest](#why-an-out-of-band-manifest)).
 - **Terminal-multiplexer adapter**. For editors that live inside a terminal (Vim, Emacs in `-nw` mode, terminal Neovim), the "open this task in a new editor instance" gesture is routed through the existing [Mux trait + AH adapter](../Terminal-Multiplexers/TUI-Multiplexers-Overview.md). The extension does not spawn terminals itself; it asks the AH multiplexer layer to create a window/tab/pane at the new branch path and launch the editor there.
 - **Cross-machine URLs**. `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs identify branches and snapshots with content-verifiable identifiers that work across machines. Local imports, lazy blob fetch, and the optional AHR-carrying modes (slim VCS-delta and full snapshot) are defined in the [Cross-Machine Branch Sharing spec](../AgentFS/Cross-Machine-Branch-Sharing.md). Each editor extension registers `agent-harbor://fs/...` as a handler; the daemon resolves the URL either to a local branch path when the branch is mounted or to a BranchFS protocol URI when the branch is remote, lazily imported, or intentionally virtual.
 
@@ -69,32 +69,20 @@ to move an arbitrary editor process into a new namespace after launch.
 
 ## Branch diff manifest and legacy retarget endpoint
 
-`POST /api/v1/sessions/<task-id>/sandbox-retarget` — request `{ editor_pid: number, current_branch_id: string }`. Response shape: [status:implemented, deprecated]
+`POST /api/v1/sessions/<task-id>/sandbox-retarget` — request `{ editor_pid: number, current_branch_id: string }`. Response: [status:retired]
 
 ```jsonc
 {
-  "from_branch": "<old-id>",
-  "to_branch": "<new-id>",
-  "retargeted": false,
-  "retarget_status": "manifest-only",
-  "retarget_message": "Change manifest computed; OS-level editor retarget is deprecated. Use BranchFS provider operations plus sandbox-diff.",
-  "changes": [
-    { "path": "src/lex/tokenizer.rs", "kind": "modified" },
-    { "path": "src/lex/peekable.rs", "kind": "added" },
-    { "path": "src/lex/old.rs", "kind": "deleted" },
-    { "path": "tests/fixtures/", "kind": "tree-replaced" }, // optional shorthand for whole subtree
-  ],
+  "type": "https://docs.example.com/errors/gone",
+  "title": "Gone",
+  "status": 410,
+  "detail": "POST /api/v1/sessions/{id}/sandbox-retarget is retired. Use POST /api/v1/sessions/{id}/sandbox-diff for branch focus manifests and BranchFS provider mutation APIs for writable editor workflows.",
 }
 ```
 
-M3 implements manifest computation. `sandbox-retarget` is now a legacy
-manifest-compatible endpoint kept for existing degraded experiments and tests;
-it is no longer a product feature or a dependency for editor workspace
-switching. New editor work must not depend on a live OS-level retarget success
-path. Current servers truthfully return `retargeted: false` with
-`retarget_status: "manifest-only"` unless all historical retarget preconditions
-pass, and the implementation-removal track will retire this endpoint or narrow
-it to an internal compatibility shim. The separate
+M52 retires `sandbox-retarget` as a supported editor endpoint. Historical
+research remains in the milestone notes, but normal editor workspace switching
+must not call it. The separate
 `POST /api/v1/sessions/<task-id>/sandbox-diff?from=<branch-a>&to=<branch-b>`
 endpoint exposes the same manifest without attempting any retarget and returns
 `retarget_status: "not-requested"`.

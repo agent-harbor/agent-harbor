@@ -538,17 +538,6 @@ function M.sandbox_diff(base_url, task_id, from_branch_id, to_branch_id, opts)
   )
 end
 
-function M.sandbox_retarget(base_url, task_id, current_branch_id, opts)
-  return M.post_json(
-    M.api_base_url(base_url) .. "/sessions/" .. path_escape(task_id) .. "/sandbox-retarget",
-    {
-      editor_pid = vim.uv and vim.uv.os_getpid() or vim.loop.os_getpid(),
-      current_branch_id = current_branch_id,
-    },
-    opts
-  )
-end
-
 function M.stash_buffer(base_url, task_id, path, bytes, opts)
   local pid = vim.uv and vim.uv.os_getpid() or vim.loop.os_getpid()
   local body = M.bytes_request(

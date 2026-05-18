@@ -3766,14 +3766,9 @@ capability surface and the knobs it auto-fills.
 are daemon REST/SSE clients with their own dedicated endpoints — most
 notably:
 
-- `POST /api/v1/sessions/{taskId}/sandbox-retarget` — legacy compatibility
-  endpoint that computes the editor-refresh branch change manifest from the
-  caller's current branch to the task/session's current AgentFS branch. This is
-  deprecated as a product feature; new editor clients use BranchFS provider
-  operations plus `sandbox-diff`. Current implementations return
-  `retargeted=false` with `retarget_status: "manifest-only"` unless all historical
-  retarget preconditions pass; removal/narrowing is tracked by the Editor
-  Support retirement milestone.
+- `POST /api/v1/sessions/{taskId}/sandbox-retarget` — retired OS-level editor
+  retarget endpoint. Current servers return `410 Gone` with migration guidance;
+  editor clients use BranchFS provider operations plus `sandbox-diff`.
 - `POST /api/v1/sessions/{taskId}/sandbox-diff?from=<branchId>&to=<branchId>` —
   branch-diff manifest for branch focus changes and provider refresh without a
   retarget attempt.
@@ -3804,15 +3799,26 @@ Sandbox-retarget request:
 { "editor_pid": 4242, "current_branch_id": "ah1b-current" }
 ```
 
-Sandbox-retarget and sandbox-diff response shape:
+Retired sandbox-retarget response:
+
+```json
+{
+  "type": "https://docs.example.com/errors/gone",
+  "title": "Gone",
+  "status": 410,
+  "detail": "POST /api/v1/sessions/{id}/sandbox-retarget is retired. Use POST /api/v1/sessions/{id}/sandbox-diff for branch focus manifests and BranchFS provider mutation APIs for writable editor workflows."
+}
+```
+
+Sandbox-diff response shape:
 
 ```json
 {
   "from_branch": "ah1b-current",
   "to_branch": "ah1b-next",
   "retargeted": false,
-  "retarget_status": "manifest-only",
-  "retarget_message": "Change manifest computed; OS-level editor retarget is deprecated. Use BranchFS provider operations plus sandbox-diff.",
+  "retarget_status": "not-requested",
+  "retarget_message": null,
   "changes": [
     { "path": "src/lex/tokenizer.rs", "kind": "modified" },
     { "path": "src/lex/peekable.rs", "kind": "added" },
@@ -3822,8 +3828,8 @@ Sandbox-retarget and sandbox-diff response shape:
 }
 ```
 
-`sandbox-diff` uses the same response shape and always reports
-`retargeted: false` with `retarget_status: "not-requested"`. Manifest entry
+`sandbox-diff` always reports `retargeted: false` with
+`retarget_status: "not-requested"`. Manifest entry
 `kind` values are exactly `added`, `modified`, `deleted`, and
 `tree-replaced`. Retarget status values are `not-requested`, `manifest-only`,
 `blocked`, and `retargeted`.

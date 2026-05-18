@@ -51,28 +51,6 @@ impl Drop for TestLog {
     }
 }
 
-struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<String>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-        let previous = std::env::var(key).ok();
-        std::env::set_var(key, value);
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match self.previous.as_deref() {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
-
 struct RunningServer {
     base_url: String,
     handle: JoinHandle<()>,
@@ -288,100 +266,18 @@ async fn e2e_rest_sandbox_diff_two_branches() -> anyhow::Result<()> {
         })
     );
 
-    let retarget = client
-        .sandbox_retarget(
-            &task.task_id,
-            &SandboxRetargetRequest {
-                editor_pid: 4242,
-                current_branch_id: branch_a.id.clone(),
-            },
-        )
-        .await?;
-    assert_eq!(retarget.from_branch, branch_a.id);
-    assert_eq!(retarget.to_branch, branch_b.id);
-    assert!(!retarget.retargeted);
-    assert_eq!(
-        retarget.retarget_status,
-        SandboxRetargetStatus::ManifestOnly
-    );
-    assert!(
-        retarget
-            .retarget_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("OS-level editor retarget is not implemented")
-    );
-    assert_eq!(retarget.changes, diff.changes);
-
-    let _enabled = EnvVarGuard::set("AH_ENABLE_LINUX_SANDBOX_RETARGET", "1");
-    let _source = EnvVarGuard::set(
-        "AH_LINUX_SANDBOX_RETARGET_SOURCE_PATH",
-        workspace.as_os_str(),
-    );
-    let _target = EnvVarGuard::set(
-        "AH_LINUX_SANDBOX_RETARGET_TARGET_PATH",
-        workspace.as_os_str(),
-    );
-    let gated_retarget = client
-        .sandbox_retarget(
-            &task.task_id,
-            &SandboxRetargetRequest {
-                editor_pid: std::process::id(),
-                current_branch_id: branch_a.id.clone(),
-            },
-        )
-        .await?;
-    assert_eq!(gated_retarget.from_branch, branch_a.id);
-    assert_eq!(gated_retarget.to_branch, branch_b.id);
-    assert!(!gated_retarget.retargeted);
-    assert_eq!(
-        gated_retarget.retarget_status,
-        SandboxRetargetStatus::Blocked
-    );
-    assert!(
-        gated_retarget
-            .retarget_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("blocked:")
-    );
-    assert_eq!(gated_retarget.changes, diff.changes);
-
-    if !cfg!(windows) {
-        let _windows_enabled = EnvVarGuard::set("AH_ENABLE_WINDOWS_SANDBOX_RETARGET", "1");
-        let _windows_dir = EnvVarGuard::set(
-            "AH_WINDOWS_SANDBOX_RETARGET_DEVICE_MAP_DIR",
-            r"\??\ah-sandbox-test",
-        );
-        let _windows_target = EnvVarGuard::set(
-            "AH_WINDOWS_SANDBOX_RETARGET_TARGET",
-            r"\Device\AgentFS-test\branches\branch-b",
-        );
-        let windows_gated_retarget = client
+    assert_server_status(
+        client
             .sandbox_retarget(
                 &task.task_id,
                 &SandboxRetargetRequest {
-                    editor_pid: std::process::id(),
+                    editor_pid: 4242,
                     current_branch_id: branch_a.id.clone(),
                 },
             )
-            .await?;
-        assert_eq!(windows_gated_retarget.from_branch, branch_a.id);
-        assert_eq!(windows_gated_retarget.to_branch, branch_b.id);
-        assert!(!windows_gated_retarget.retargeted);
-        assert_eq!(
-            windows_gated_retarget.retarget_status,
-            SandboxRetargetStatus::Blocked
-        );
-        assert!(
-            windows_gated_retarget
-                .retarget_message
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Windows per-process device-map retarget is unsupported")
-        );
-        assert_eq!(windows_gated_retarget.changes, diff.changes);
-    }
+            .await,
+        StatusCode::GONE,
+    );
 
     assert_server_status(
         client.sandbox_diff(&task.task_id, &branch_a.id, "missing-branch").await,
