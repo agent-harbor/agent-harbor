@@ -15,6 +15,7 @@
 ;;; Code:
 
 (require 'agent-harbor-daemon)
+(require 'agent-harbor-branchfs)
 (require 'agent-harbor-events)
 (require 'agent-harbor-faces)
 (require 'agent-harbor-models)

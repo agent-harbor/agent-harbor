@@ -81,6 +81,28 @@
    pairs
    "&"))
 
+(defun agent-harbor-rest--http-body-from-current-buffer ()
+  "Return the current url.el response body as a UTF-8 string."
+  (goto-char (point-min))
+  (unless (re-search-forward "\r?\n\r?\n" nil t)
+    (signal 'agent-harbor-rest-error '("HTTP response did not contain headers")))
+  (decode-coding-string (buffer-substring-no-properties (point) (point-max)) 'utf-8))
+
+(defun agent-harbor-rest--problem-detail (body)
+  "Return compact Problem+JSON detail text from BODY when possible."
+  (condition-case nil
+      (let* ((json (agent-harbor-rest--decode-json-string body))
+             (detail (or (alist-get 'detail json)
+                         (alist-get "detail" json nil nil #'equal)))
+             (errors (or (alist-get 'errors json)
+                         (alist-get "errors" json nil nil #'equal))))
+        (string-join
+         (delq nil
+               (list detail
+                     (when errors (format "%S" errors))))
+         " "))
+    (error body)))
+
 (defun agent-harbor-rest--curl-json (method url &optional body extra-headers)
   "Fetch URL as JSON through curl using METHOD, optional JSON BODY, and EXTRA-HEADERS."
   (let* ((buffer (generate-new-buffer " *agent-harbor-curl*"))
@@ -127,7 +149,10 @@
             (let ((status (bound-and-true-p url-http-response-status)))
               (unless (and (integerp status) (<= 200 status 299))
                 (signal 'agent-harbor-rest-error
-                        (list (format "request failed for %s with HTTP %s" url status)))))
+                        (list (format "request failed for %s with HTTP %s: %s"
+                                      url status
+                                      (agent-harbor-rest--problem-detail
+                                       (agent-harbor-rest--http-body-from-current-buffer)))))))
             (agent-harbor-rest--json-from-current-buffer))
         (kill-buffer buffer)))))
 
@@ -195,7 +220,10 @@
             (let ((status (bound-and-true-p url-http-response-status)))
               (unless (and (integerp status) (<= 200 status 299))
                 (signal 'agent-harbor-rest-error
-                        (list (format "request failed for %s with HTTP %s" url status)))))
+                        (list (format "request failed for %s with HTTP %s: %s"
+                                      url status
+                                      (agent-harbor-rest--problem-detail
+                                       (agent-harbor-rest--http-body-from-current-buffer)))))))
             (agent-harbor-rest--response-body-string))
         (kill-buffer buffer)))))
 
@@ -345,6 +373,68 @@
                      "/branches/" (url-hexify-string branch-id)
                      "/files/" (url-hexify-string path))))
     (agent-harbor-rest-bytes-request "GET" url)))
+
+(defun agent-harbor-rest-agentfs-branch-manifest
+    (branch-id &optional prefix cursor limit token base-url)
+  "Return AgentFS manifest JSON for BRANCH-ID.
+Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
+  (let* ((pairs (delq nil
+                      (list (and prefix `("prefix" . ,prefix))
+                            (and cursor `("cursor" . ,cursor))
+                            (and limit `("limit" . ,(number-to-string limit)))
+                            (and token `("token" . ,token)))))
+         (url (concat (agent-harbor-rest-api-base-url
+                       (agent-harbor-rest--base-url base-url))
+                      "/agentfs/branches/" (url-hexify-string branch-id) "/manifest"
+                      (if pairs
+                          (concat "?" (agent-harbor-rest--query-string pairs))
+                        ""))))
+    (agent-harbor-rest-get-json url)))
+
+(defun agent-harbor-rest-agentfs-snapshot-manifest
+    (snapshot-id &optional prefix cursor limit token base-url)
+  "Return AgentFS manifest JSON for SNAPSHOT-ID.
+Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
+  (let* ((pairs (delq nil
+                      (list (and prefix `("prefix" . ,prefix))
+                            (and cursor `("cursor" . ,cursor))
+                            (and limit `("limit" . ,(number-to-string limit)))
+                            (and token `("token" . ,token)))))
+         (url (concat (agent-harbor-rest-api-base-url
+                       (agent-harbor-rest--base-url base-url))
+                      "/agentfs/snapshots/" (url-hexify-string snapshot-id) "/manifest"
+                      (if pairs
+                          (concat "?" (agent-harbor-rest--query-string pairs))
+                        ""))))
+    (agent-harbor-rest-get-json url)))
+
+(defun agent-harbor-rest-agentfs-blob (algorithm hash &optional token base-url)
+  "Return raw AgentFS blob bytes for ALGORITHM and HASH."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/agentfs/blobs/" (url-hexify-string algorithm)
+                     "/" (url-hexify-string hash)
+                     (if token
+                         (concat "?"
+                                 (agent-harbor-rest--query-string
+                                  `(("token" . ,token))))
+                       ""))))
+    (agent-harbor-rest-bytes-request "GET" url)))
+
+(defun agent-harbor-rest-agentfs-branch-prefetch
+    (branch-id &optional prefixes globs limit base-url)
+  "Prefetch imported AgentFS blobs for BRANCH-ID."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/agentfs/branches/" (url-hexify-string branch-id) "/prefetch"))
+        (body nil))
+    (when prefixes
+      (setq body (append body `((prefixes . ,(vconcat prefixes))))))
+    (when globs
+      (setq body (append body `((globs . ,(vconcat globs))))))
+    (when limit
+      (setq body (append body `((limit . ,limit)))))
+    (agent-harbor-rest-json-request "POST" url body)))
 
 (defun agent-harbor-rest-write-branch-file (branch-id path bytes &optional expected-head base-url)
   "Write BYTES to BRANCH-ID PATH, guarded by optional EXPECTED-HEAD."

@@ -116,6 +116,9 @@ function! s:Request(method, path, body, ...) abort
     call extend(l:cmd, ['--header', 'Content-Type: application/json', '--data-binary', '@-'])
     let l:stdin = json_encode(a:body)
   endif
+  if a:0 && has_key(a:1, 'expected_head') && a:1.expected_head isnot v:null
+    call extend(l:cmd, ['--header', 'If-Match: "' .. string(a:1.expected_head)[1:-2] .. '"'])
+  endif
   call add(l:cmd, s:ApiBase() .. a:path)
   let l:out = systemlist(join(map(copy(l:cmd), 'shellescape(v:val)'), ' '), l:stdin)
   if v:shell_error != 0
@@ -123,6 +126,52 @@ function! s:Request(method, path, body, ...) abort
   endif
   let l:text = join(l:out, "\n")
   return l:text ==# '' ? {} : json_decode(l:text)
+endfunction
+
+function! s:RequestRaw(method, path, body, ...) abort
+  if s:state.daemon.endpoint is v:null
+    throw 'Agent Harbor daemon is not connected'
+  endif
+  let l:opts = a:0 ? a:1 : {}
+  let l:timeout = has_key(l:opts, 'timeout_ms') ? l:opts.timeout_ms : 2000
+  let l:cmd = [
+        \ 'curl',
+        \ '--noproxy', '*',
+        \ '--fail-with-body',
+        \ '--silent',
+        \ '--show-error',
+        \ '--location',
+        \ '--max-time', printf('%.3f', l:timeout / 1000.0),
+        \ '--request', a:method,
+        \ ]
+  let l:stdin = ''
+  if a:body isnot v:null
+    call extend(l:cmd, ['--header', 'Content-Type: application/octet-stream', '--data-binary', '@-'])
+    let l:stdin = a:body
+  endif
+  if has_key(l:opts, 'expected_head') && l:opts.expected_head isnot v:null
+    call extend(l:cmd, ['--header', 'If-Match: "' .. string(l:opts.expected_head)[1:-2] .. '"'])
+  endif
+  call add(l:cmd, s:ApiBase() .. a:path)
+  let l:out = systemlist(join(map(copy(l:cmd), 'shellescape(v:val)'), ' '), l:stdin)
+  if v:shell_error != 0
+    throw printf('daemon raw request failed for %s %s: %s', a:method, a:path, join(l:out, "\n"))
+  endif
+  return join(l:out, "\n")
+endfunction
+
+function! s:BranchFsParse(uri) abort
+  let l:body = substitute(a:uri, '^agent-harbor://', '', '')
+  let l:body = substitute(l:body, '?.*$', '', '')
+  let l:parts = split(l:body, '/')
+  if len(l:parts) < 3 || index(['branch', 'branches'], l:parts[0]) < 0
+    throw 'Vim fallback supports writable agent-harbor://branch/<id>/<path> buffers only'
+  endif
+  return {'kind': 'branch', 'id': l:parts[1], 'path': join(l:parts[2:], '/')}
+endfunction
+
+function! s:BranchFsStatus(branch_id) abort
+  return s:Request('GET', '/agentfs/branches/' .. s:PathEscape(a:branch_id) .. '/status', v:null, {'timeout_ms': 1500})
 endfunction
 
 function! s:ResolvePidFile() abort
@@ -1085,6 +1134,72 @@ endfunction
 
 function! agent_harbor#workspace_state() abort
   return {'workspace': deepcopy(s:state.workspace), 'prompt': deepcopy(s:state.prompt)}
+endfunction
+
+function! agent_harbor#branchfs_read(uri) abort
+  if s:state.daemon.state !=# 'connected'
+    call s:DaemonRefresh()
+  endif
+  let l:resource = s:BranchFsParse(a:uri)
+  let l:status = s:BranchFsStatus(l:resource.id)
+  let l:bytes = s:RequestRaw(
+        \ 'GET',
+        \ '/branches/' .. s:PathEscape(l:resource.id) .. '/files/' .. s:PathEscape(l:resource.path),
+        \ v:null,
+        \ {'timeout_ms': 3000})
+  setlocal modifiable noreadonly
+  silent %delete _
+  if l:bytes !=# ''
+    call setline(1, split(l:bytes, "\n", 1))
+    if getline('$') ==# ''
+      silent $delete _
+    endif
+  endif
+  let b:agent_harbor_branchfs_uri = a:uri
+  let b:agent_harbor_branchfs_branch_id = l:resource.id
+  let b:agent_harbor_branchfs_path = l:resource.path
+  let b:agent_harbor_branchfs_expected_head = s:Get(l:status, 'headSnapshotId', s:Get(l:status, 'head_snapshot_id'))
+  setlocal buftype=acwrite noswapfile
+  if s:Get(l:status, 'writable') == v:true
+    setlocal noreadonly modifiable
+  else
+    setlocal readonly nomodifiable
+  endif
+  setlocal nomodified
+  return {'uri': a:uri, 'branchId': l:resource.id, 'path': l:resource.path, 'writable': s:Get(l:status, 'writable')}
+endfunction
+
+function! agent_harbor#branchfs_write(uri) abort
+  if s:state.daemon.state !=# 'connected'
+    call s:DaemonRefresh()
+  endif
+  let l:resource = s:BranchFsParse(a:uri)
+  let l:status = s:BranchFsStatus(l:resource.id)
+  if s:Get(l:status, 'writable') != v:true
+    setlocal modified
+    throw 'Agent Harbor BranchFS branch is ' .. string(s:Get(l:status, 'mutationMode', s:Get(l:status, 'mutation_mode'))) .. '; writes are disabled'
+  endif
+  let l:expected = exists('b:agent_harbor_branchfs_expected_head')
+        \ ? b:agent_harbor_branchfs_expected_head
+        \ : s:Get(l:status, 'headSnapshotId', s:Get(l:status, 'head_snapshot_id'))
+  let l:bytes = join(getline(1, '$'), "\n") .. "\n"
+  try
+    let l:body = s:RequestRaw(
+          \ 'PUT',
+          \ '/branches/' .. s:PathEscape(l:resource.id) .. '/files/' .. s:PathEscape(l:resource.path),
+          \ l:bytes,
+          \ {'timeout_ms': 3000, 'expected_head': l:expected})
+    let l:response = json_decode(l:body)
+    let b:agent_harbor_branchfs_expected_head = s:Get(l:response, 'headSnapshotId',
+          \ s:Get(s:Get(l:response, 'head', {}), 'headSnapshotId',
+          \ s:Get(s:Get(l:response, 'head', {}), 'head_snapshot_id')))
+    setlocal noreadonly modifiable nomodified
+    return l:response
+  catch
+    let s:state.last_error = v:exception
+    setlocal modified
+    throw 'Agent Harbor BranchFS write failed: ' .. v:exception
+  endtry
 endfunction
 
 function! agent_harbor#unsupported(feature) abort

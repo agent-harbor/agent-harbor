@@ -14,3 +14,9 @@ command! -nargs=? -bang AgentHarborReply call agent_harbor#reply(<q-args>)
 command! -nargs=? AgentHarborVoice call agent_harbor#voice(<q-args>)
 command! AgentHarborDocs call agent_harbor#open_docs()
 command! AgentHarborDaemon echo agent_harbor#setup({})
+
+augroup AgentHarborBranchFS
+  autocmd!
+  autocmd BufReadCmd,FileReadCmd agent-harbor://* call agent_harbor#branchfs_read(expand('<amatch>'))
+  autocmd BufWriteCmd,FileWriteCmd agent-harbor://* call agent_harbor#branchfs_write(expand('<amatch>'))
+augroup END

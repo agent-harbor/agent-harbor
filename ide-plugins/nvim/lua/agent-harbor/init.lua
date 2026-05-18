@@ -11,6 +11,7 @@ local mux = require("agent-harbor.mux")
 local scm = require("agent-harbor.scm")
 local uri = require("agent-harbor.uri")
 local voice = require("agent-harbor.voice")
+local branchfs = require("agent-harbor.branchfs")
 
 local M = {}
 
@@ -135,6 +136,7 @@ function M.setup(opts)
   highlights.setup()
   define_commands()
   scm.setup()
+  branchfs.setup()
   uri.register_ui_open()
   daemon.start_monitor()
   return M
@@ -153,6 +155,7 @@ M.reply = reply
 M.voice = voice
 M.task_entry = task_entry
 M.scm = scm
+M.branchfs = branchfs
 M.uri = uri
 M.workspace = require("agent-harbor.workspace")
 

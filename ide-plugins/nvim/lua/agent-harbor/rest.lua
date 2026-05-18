@@ -311,6 +311,79 @@ function M.branch_file_content(base_url, branch_id, path, opts)
   )
 end
 
+local function query_string(params)
+  local parts = {}
+  for key, value in pairs(params or {}) do
+    if value ~= nil then
+      table.insert(parts, path_escape(key) .. "=" .. path_escape(value))
+    end
+  end
+  table.sort(parts)
+  return #parts > 0 and ("?" .. table.concat(parts, "&")) or ""
+end
+
+function M.agentfs_branch_manifest(base_url, branch_id, opts)
+  opts = opts or {}
+  return M.get_json(
+    M.api_base_url(base_url)
+      .. "/agentfs/branches/"
+      .. path_escape(branch_id)
+      .. "/manifest"
+      .. query_string({
+        prefix = opts.prefix,
+        cursor = opts.cursor,
+        limit = opts.limit,
+        token = opts.token,
+      }),
+    opts
+  )
+end
+
+function M.agentfs_snapshot_manifest(base_url, snapshot_id, opts)
+  opts = opts or {}
+  return M.get_json(
+    M.api_base_url(base_url)
+      .. "/agentfs/snapshots/"
+      .. path_escape(snapshot_id)
+      .. "/manifest"
+      .. query_string({
+        prefix = opts.prefix,
+        cursor = opts.cursor,
+        limit = opts.limit,
+        token = opts.token,
+      }),
+    opts
+  )
+end
+
+function M.agentfs_blob(base_url, algorithm, hash, opts)
+  opts = opts or {}
+  return M.bytes_request(
+    "GET",
+    M.api_base_url(base_url)
+      .. "/agentfs/blobs/"
+      .. path_escape(algorithm or "b3")
+      .. "/"
+      .. path_escape(hash)
+      .. query_string({ token = opts.token }),
+    nil,
+    opts
+  )
+end
+
+function M.agentfs_branch_prefetch(base_url, branch_id, opts)
+  opts = opts or {}
+  return M.post_json(
+    M.api_base_url(base_url) .. "/agentfs/branches/" .. path_escape(branch_id) .. "/prefetch",
+    {
+      prefixes = opts.prefixes,
+      globs = opts.globs,
+      limit = opts.limit,
+    },
+    opts
+  )
+end
+
 function M.write_branch_file(base_url, branch_id, path, bytes, opts)
   return decode_json(M.bytes_request(
     "PUT",

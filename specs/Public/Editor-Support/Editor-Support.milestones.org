@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M50 VS Code read/write BranchFS provider, then M51 Emacs/Vim BranchFS handlers. Treat M34/M35/M37/M38 as superseded historical retarget work and remove/deprecate those code paths in M52 after BranchFS E2E coverage is green.
+  :next_steps: Start M52 by retiring the old OS-level editor retarget feature paths now that VS Code, Emacs, Neovim, and Vim fallback BranchFS protocol coverage is green. Treat M34/M35/M37/M38 as superseded historical retarget work and remove/deprecate those code paths in M52.
   :last_updated: 2026-05-18
-  :current_milestone: M50
-  :executive_summary: M0-M49 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, and the daemon-side BranchFS mutation API. 2026-05-18 research confirmed every targeted editor family has read/write remote/protocol filesystem precedent: VS Code FileSystemProvider/Remote-SSH, Emacs TRAMP/file-name handlers, and Vim/Neovim netrw/BufRead-BufWrite handlers. The implementation plan now pivots from OS-level live retarget to read/write BranchFS protocol providers for branch heads, with immutable snapshot/base previews and M52 retirement of the old retarget feature.
+  :current_milestone: M51
+  :executive_summary: M0-M51 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, and read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback. The implementation plan has pivoted from OS-level live retarget to BranchFS protocol providers for writable branch heads, with immutable snapshot/base/import previews and M52 retirement of the old retarget feature.
   :END:
 
 * Introduction
@@ -3006,7 +3006,7 @@
 
 ** M51: Emacs and Vim/Neovim read/write BranchFS handlers
    :PROPERTIES:
-   :status: proposed
+   :status: completed
    :depends_on: M12 M16 M31 M49
    :END:
 
@@ -3047,23 +3047,34 @@
     - test_name: scenario_emacs_branchfs_write_round_trip
       file: tests/ide-e2e/emacs/tests/scenario_branchfs_write.rs
       description: Launch real batch/PTY Emacs with the package, find-file an agent-harbor://branch URI, edit/save bytes, verify daemon branch head/diff/readback, then reopen through Emacs and verify bytes
-      status: planned
+      status: passed 2026-05-18 with =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-emacs --test scenario_branchfs_write=; stale expected-head conflicts surfaced =currentHead=/=expectedHead= evidence, left the buffer modified, and did not overwrite daemon bytes.
     - test_name: scenario_emacs_branchfs_tree_operations
       file: tests/ide-e2e/emacs/tests/scenario_branchfs_write.rs
       description: Exercise file-name-handler directory listing, mkdir, rename, delete, completion, and read-only rejection against real daemon state
-      status: planned
+      status: passed 2026-05-18 with =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-emacs --test scenario_branchfs_write=; covered directory listing/completion, mkdir, write, rename, copy, delete, and base URI read-only rejection.
     - test_name: scenario_neovim_branchfs_write_round_trip
       file: tests/ide-e2e/vim/tests/scenario_branchfs_write.rs
       description: Launch real headless Neovim with the plugin, :edit an agent-harbor://branch URI, :write new bytes, verify daemon branch head/diff/readback, then reopen through Neovim and verify bytes
-      status: planned
+      status: passed 2026-05-18 with =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-vim --test scenario_branchfs_write=; stale writes rejected with exact head evidence and preserved modified buffer contents.
+    - test_name: scenario_neovim_branchfs_tree_operations
+      file: tests/ide-e2e/vim/tests/scenario_branchfs_write.rs
+      description: Exercise BranchFS list, mkdir, write, rename, copy, delete, and base URI read-only rejection against real daemon state through the Neovim protocol handler/explorer commands
+      status: passed 2026-05-18 with =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-vim --test scenario_branchfs_write=; covered command-backed tree operations, readback through BranchFS, and immutable base write rejection.
     - test_name: scenario_vim_branchfs_fallback_write_round_trip
       file: tests/ide-e2e/vim/tests/scenario_branchfs_vim_fallback.rs
       description: Run Vim 9 fallback autocmds against a real daemon and prove read/write or, where Vim fallback remains read-limited, an explicit documented limitation with skipped write UX absent from advertised capabilities
-      status: planned
-    - test_name: scenario_emacs_neovim_remote_branchfs_write
-      file: tests/ide-e2e/{emacs,vim}/tests/scenario_remote_branchfs_write.rs
-      description: Two real daemons share/import a write-capable branch; Emacs and Neovim each write through BranchFS and verify source-visible or local-fork semantics, hashes, and zero sandbox-retarget calls
-      status: planned
+      status: passed 2026-05-18 with =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-vim --test scenario_branchfs_vim_fallback=; Vim 9 fallback reads, writes, reopens, and verifies daemon bytes through BranchFS.
+    - test_name: scenario_emacs_neovim_remote_branchfs_read_only_import
+      file: tests/ide-e2e/emacs/tests/scenario_branchfs_write.rs
+      description: Two real daemons share/import a branch; Emacs and Neovim open the imported BranchFS URI, read via manifest/prefetch/blob, reject writes under current M49 =read-only-import= semantics, and verify source bytes remain unchanged
+      status: passed 2026-05-18 with =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-emacs --test scenario_branchfs_write=; this replaces the originally proposed write-through remote scenario with truthful M49 read-only import semantics.
+
+    Verification summary 2026-05-18:
+    - =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-emacs --test scenario_branchfs_write= passed 3/3.
+    - =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-vim --test scenario_branchfs_write= passed 2/2.
+    - =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-vim --test scenario_branchfs_vim_fallback= passed 1/1.
+    - =git diff --check=, =cargo fmt --check -p ide-e2e-emacs -p ide-e2e-vim=, Emacs package load, Neovim package load, Vim fallback plugin load, and =TMPDIR=$PWD/.tmp/t just lint-rust= passed.
+    - =TMPDIR=$PWD/.tmp/t prek run --files ...= ran on the staged M51 files. Non-Rust hooks passed; the =clippy= hook failed before checking M51 code on the existing GTK pkg-config environment gap: missing =gdk-pixbuf-2.0.pc=, =gdk-3.0.pc=, =pango.pc=, and =cairo.pc= for transitive GTK sys crates.
 
 ** M52: Retire OS-level editor retarget feature
    :PROPERTIES:
