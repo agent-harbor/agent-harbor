@@ -589,7 +589,8 @@ Notes:
   behavior for Sherpa. They do not require microphone input, audio hardware,
   network access at test runtime, downloads at test runtime, or real streaming
   ASR model files.
-- L7 and later milestones remain unchecked and unimplemented.
+- At the time of L6 completion, L7 and later milestones remained unchecked and
+  unimplemented.
 - Existing unrelated dirty `request.json` files were left untouched by the L6
   implementation.
 
@@ -717,7 +718,8 @@ Notes:
 - Default L7 tests use fixture ASR/TTS/VAD and synthetic WAVs. They do not
   require microphone input, audio hardware, network access, downloads, or real
   ASR/TTS model files.
-- L8 and later milestones remain unchecked and unimplemented.
+- At the time of L7 completion, L8 and later milestones remained unchecked and
+  unimplemented.
 - Existing unrelated dirty `request.json` files were left untouched by the L7
   implementation.
 
@@ -879,7 +881,7 @@ Independent review on 2026-05-18:
 ## Open Follow-Ups
 
 - Track the unrelated full-suite failures and the `prek --files` fontconfig hook
-  environment issue separately; neither failure is caused by L1/L2/L3/L4/L5/L6
-  voice backend code.
+  environment issue separately; neither failure is caused by the completed
+  L1-L8 voice backend and benchmark code.
 - Expand from deterministic clean fixture audio to a real-spoken corpus during
   production hardening; this is not an MVP blocker.
