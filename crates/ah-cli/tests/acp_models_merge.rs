@@ -81,34 +81,58 @@ impl IsolatedOpenCode {
     }
 
     async fn prewarm(&self) -> anyhow::Result<()> {
+        // Spawn `opencode-local acp` so the isolated HOME runs through the
+        // one-time SQLite migration before the access-point starts probing
+        // models. The acp subcommand has no "exit after init" flag, so we
+        // read stderr until we see the migration-complete banner, then kill
+        // the process. Without this prewarm, under heavy parallel-test load
+        // the migration races the access-point's bounded model probe and the
+        // merged model list ends up empty.
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
         let mut cmd = Command::new("opencode-local");
         cmd.arg("acp")
-            .arg("--pure")
+            .arg("--print-logs")
             .arg("--cwd")
             .arg(&self.workspace)
             .envs(self.env())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         let mut child =
             cmd.spawn().with_context(|| "failed to prewarm isolated opencode-local acp")?;
+        let stderr = child.stderr.take().expect("piped stderr");
+        let mut reader = BufReader::new(stderr).lines();
 
-        let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
-            Ok(status) => status?,
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                anyhow::bail!("timed out prewarming isolated opencode-local acp");
+        let wait_for_ready = async {
+            while let Some(line) = reader.next_line().await? {
+                if line.contains("service=acp-command setup connection")
+                    || line.contains("service=server")
+                    || line.contains("Database migration complete")
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
             }
+            anyhow::bail!("opencode-local acp exited before signaling readiness");
         };
 
-        anyhow::ensure!(
-            status.success(),
-            "prewarming isolated opencode-local acp failed with status {status}"
-        );
-        Ok(())
+        // opencode-local reaches `service=acp-command setup connection` within
+        // ~100ms of starting in a warm Nix store. Give it 20s for cold-cache
+        // startup or first-run sqlite migration on a freshly populated HOME,
+        // and rely on the outer nextest slow-timeout for the rare ENOMEM/IO
+        // hang. Anything past 20s is a real environmental issue, not a slow
+        // build — failing loudly here keeps the merge-budget assertions from
+        // being eclipsed by a hung prewarm.
+        let res = tokio::time::timeout(Duration::from_secs(20), wait_for_ready).await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => anyhow::bail!("timed out prewarming isolated opencode-local acp"),
+        }
     }
 
     fn acp_command(&self) -> String {
@@ -120,7 +144,7 @@ impl IsolatedOpenCode {
             .join(" ");
 
         format!(
-            "env {env_args} opencode-local acp --pure --cwd {}",
+            "env {env_args} opencode-local acp --cwd {}",
             quote_shell_arg(&self.workspace.to_string_lossy())
         )
     }
