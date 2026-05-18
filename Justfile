@@ -5396,9 +5396,15 @@ build-cli-linux-arm64:
     cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
 
 # Build CLI binaries for Windows x64
-# Output: target/x86_64-pc-windows-msvc/release/{ah.exe,agentfs-winfsp-host.exe,llm-api-proxy.exe}
+# Output: target/x86_64-pc-windows-msvc/release/
+#   - ah.exe                           (CLI with embedded webui)
+#   - agentfs-winfsp-host.exe          (AgentFS WinFsp adapter host)
+#   - llm-api-proxy.exe                (LLM API proxy)
+#   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
+# The interpose DLL is required for sandbox sessions per
+# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components.
 build-cli-windows-x64:
-    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --package agentfs-winfsp-host --package llm-api-proxy
+    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --package agentfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
 
 # ============================================================================
 # Electron Windows Desktop Application
