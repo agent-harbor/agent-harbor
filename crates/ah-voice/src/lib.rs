@@ -18,6 +18,7 @@ pub mod model_manager;
 pub mod pipeline;
 pub mod recorder;
 pub mod registry;
+pub mod sherpa_onnx_streaming;
 pub mod synthetic;
 pub mod transcript;
 pub mod transcription;
@@ -26,10 +27,11 @@ pub mod vad;
 pub mod whisper_local;
 
 pub use backend::{
-    AsrBackend, AsrCapabilities, AudioFormat, AudioInput, AudioOutput, BackendAvailability,
-    StreamingAsrBackend, TtsBackend, TtsCapabilities, TtsVoiceInfo, VadBackend, VadCapabilities,
-    VadClosedSegment, VadDiscardedSegment, VadOptions, VadSegment, VadSegmentEndReason,
-    VadSegmentEvidence, VadStream, VadStreamChunk, VadStreamOutput, VoicePipeline,
+    AsrBackend, AsrCapabilities, AsrStreamEvent, AsrStreamOptions, AsrStreamTranscriptEvent,
+    AudioFormat, AudioInput, AudioOutput, BackendAvailability, StreamingAsrBackend, TtsBackend,
+    TtsCapabilities, TtsVoiceInfo, VadBackend, VadCapabilities, VadClosedSegment,
+    VadDiscardedSegment, VadOptions, VadSegment, VadSegmentEndReason, VadSegmentEvidence,
+    VadStream, VadStreamChunk, VadStreamOutput, VoicePipeline,
 };
 pub use config::VoiceConfig;
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
@@ -44,6 +46,9 @@ pub use metrics::{
 };
 pub use recorder::AudioRecorder;
 pub use registry::VoiceBackendRegistry;
+pub use sherpa_onnx_streaming::{
+    SHERPA_ONNX_STREAMING_ASR_ID, SherpaOnnxStreamingAsrBackend, SherpaOnnxStreamingAsrOptions,
+};
 pub use synthetic::{
     FixtureArtifactEvidence, FixtureRunEvidence, SyntheticVoiceManifest, SyntheticVoicePhrase,
     SyntheticVoicePhraseCategory, WavFixtureIntegrity, generate_synthetic_voice_fixtures,

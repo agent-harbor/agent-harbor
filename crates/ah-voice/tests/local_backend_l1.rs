@@ -216,6 +216,7 @@ async fn assert_streaming_asr_contract(backend: &dyn StreamingAsrBackend, log: &
         .start_stream(AsrStreamOptions {
             language: Some("en".to_string()),
             prompt: None,
+            ..AsrStreamOptions::default()
         })
         .await
         .expect("fixture ASR starts stream");
@@ -223,15 +224,19 @@ async fn assert_streaming_asr_contract(backend: &dyn StreamingAsrBackend, log: &
         .push_audio(silence_wav_input().with_fixture_id("task-memo"))
         .await
         .expect("fixture ASR accepts stream chunk");
-    let final_transcript = stream.finish().await.expect("fixture ASR finishes stream");
+    let final_events = stream.finish().await.expect("fixture ASR finishes stream");
 
     log.record(format!("stream events={events:?}"));
     assert!(
-        matches!(events.as_slice(), [AsrStreamEvent::Partial(partial)] if partial.text == "Create an ACP bridge task"),
+        matches!(events.as_slice(), [AsrStreamEvent::Partial(partial)] if partial.transcript.text == "Create an ACP bridge task"),
         "stream should emit deterministic partial transcript, log={}",
         log.path.display()
     );
-    assert_eq!(final_transcript.text, "Create an ACP bridge task");
+    assert!(
+        matches!(final_events.as_slice(), [AsrStreamEvent::Final(final_event)] if final_event.transcript.text == "Create an ACP bridge task"),
+        "stream should emit deterministic final transcript, log={}",
+        log.path.display()
+    );
 }
 
 async fn assert_tts_contract(backend: &dyn TtsBackend, log: &mut TestLog) {

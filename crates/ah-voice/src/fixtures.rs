@@ -6,8 +6,9 @@
 use crate::Result;
 use crate::backend::{
     AsrBackend, AsrCapabilities, AsrOptions, AsrStream, AsrStreamEvent, AsrStreamOptions,
-    AudioFormat, AudioInput, AudioOutput, StreamingAsrBackend, TtsBackend, TtsCapabilities,
-    TtsOptions, VadBackend, VadCapabilities, VadOptions, VadResult, VadStream,
+    AsrStreamTranscriptEvent, AudioFormat, AudioInput, AudioOutput, StreamingAsrBackend,
+    TtsBackend, TtsCapabilities, TtsOptions, VadBackend, VadCapabilities, VadOptions, VadResult,
+    VadStream,
 };
 use crate::recorder::AudioRecorder;
 use crate::transcript::{Transcript, TranscriptSegment, TranscriptTiming};
@@ -112,6 +113,9 @@ impl StreamingAsrBackend for FixtureAsrBackend {
             backend: self.clone(),
             options,
             last_input: None,
+            next_sequence: 0,
+            next_event_index: 0,
+            cancelled: false,
         }))
     }
 }
@@ -136,11 +140,30 @@ struct FixtureAsrStream {
     backend: FixtureAsrBackend,
     options: AsrStreamOptions,
     last_input: Option<AudioInput>,
+    next_sequence: u64,
+    next_event_index: u64,
+    cancelled: bool,
 }
 
 #[async_trait]
 impl AsrStream for FixtureAsrStream {
     async fn push_audio(&mut self, input: AudioInput) -> Result<Vec<AsrStreamEvent>> {
+        if self.cancelled {
+            return Err(crate::VoiceError::Transcription(
+                "streaming ASR stream was cancelled".to_string(),
+            ));
+        }
+        if self.options.max_buffered_chunks == 0
+            || input.data.len() > self.options.max_buffered_audio_bytes
+        {
+            return Err(crate::VoiceError::Recording(format!(
+                "streaming ASR backpressure: audio chunk is {} bytes, bounded buffer allows {} bytes",
+                input.data.len(),
+                self.options.max_buffered_audio_bytes
+            )));
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
         let transcript = self.backend.transcript_for(
             &input,
             &AsrOptions {
@@ -149,18 +172,43 @@ impl AsrStream for FixtureAsrStream {
             },
         );
         self.last_input = Some(input);
-        Ok(vec![AsrStreamEvent::Partial(transcript)])
+        let event = AsrStreamTranscriptEvent {
+            sequence,
+            event_index: self.next_event_index,
+            transcript,
+        };
+        self.next_event_index += 1;
+        Ok(vec![AsrStreamEvent::Partial(event)])
     }
 
-    async fn finish(&mut self) -> Result<Transcript> {
+    async fn finish(&mut self) -> Result<Vec<AsrStreamEvent>> {
+        if self.cancelled {
+            return Err(crate::VoiceError::Transcription(
+                "streaming ASR stream was cancelled".to_string(),
+            ));
+        }
         let input = self.last_input.clone().unwrap_or_else(|| AudioInput::wav(Vec::new()));
-        Ok(self.backend.transcript_for(
+        let transcript = self.backend.transcript_for(
             &input,
             &AsrOptions {
                 language: self.options.language.clone(),
                 prompt: self.options.prompt.clone(),
             },
-        ))
+        );
+        let sequence = self.next_sequence.saturating_sub(1);
+        let event = AsrStreamTranscriptEvent {
+            sequence,
+            event_index: self.next_event_index,
+            transcript,
+        };
+        self.next_event_index += 1;
+        Ok(vec![AsrStreamEvent::Final(event)])
+    }
+
+    async fn cancel(&mut self) -> Result<()> {
+        self.last_input = None;
+        self.cancelled = true;
+        Ok(())
     }
 }
 

@@ -9,6 +9,7 @@ use crate::fixtures::{
     FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID, FixtureAsrBackend, FixtureTtsBackend,
     FixtureVadBackend,
 };
+use crate::sherpa_onnx_streaming::{SHERPA_ONNX_STREAMING_ASR_ID, SherpaOnnxStreamingAsrBackend};
 use crate::tts::{PIPER_TTS_ID, PiperTtsBackend, SYSTEM_TTS_ID, SystemTtsBackend};
 use crate::vad::{ONNX_VAD_ID, OnnxVadBackend, THRESHOLD_VAD_ID, ThresholdVadBackend};
 use crate::whisper_local::{WHISPER_LOCAL_BACKEND_ID, WhisperLocalProvider};
@@ -56,6 +57,9 @@ impl VoiceBackendRegistry {
                         })?;
                     registry.register_asr(provider);
                 }
+                SHERPA_ONNX_STREAMING_ASR_ID => registry.register_asr(
+                    SherpaOnnxStreamingAsrBackend::from_backend_definition(backend),
+                ),
                 id => {
                     return Err(VoiceConfigError::UnsupportedBackendId {
                         role: "asr",

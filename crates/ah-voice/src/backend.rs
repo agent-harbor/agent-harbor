@@ -148,10 +148,23 @@ pub struct AsrOptions {
 }
 
 /// Streaming ASR options.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsrStreamOptions {
     pub language: Option<String>,
     pub prompt: Option<String>,
+    pub max_buffered_chunks: usize,
+    pub max_buffered_audio_bytes: usize,
+}
+
+impl Default for AsrStreamOptions {
+    fn default() -> Self {
+        Self {
+            language: None,
+            prompt: None,
+            max_buffered_chunks: 4,
+            max_buffered_audio_bytes: 1024 * 1024,
+        }
+    }
 }
 
 /// TTS options common to local backends.
@@ -269,11 +282,47 @@ pub struct VadStreamOutput {
     pub discarded_segments: Vec<VadDiscardedSegment>,
 }
 
+/// Streaming ASR transcript event with stable ordering metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AsrStreamTranscriptEvent {
+    pub sequence: u64,
+    pub event_index: u64,
+    pub transcript: Transcript,
+}
+
 /// Streaming ASR event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AsrStreamEvent {
-    Partial(Transcript),
-    Final(Transcript),
+    Partial(AsrStreamTranscriptEvent),
+    Final(AsrStreamTranscriptEvent),
+}
+
+impl AsrStreamEvent {
+    /// Return the input chunk sequence that produced this event.
+    pub fn sequence(&self) -> u64 {
+        match self {
+            Self::Partial(event) | Self::Final(event) => event.sequence,
+        }
+    }
+
+    /// Return the monotonically increasing stream event index.
+    pub fn event_index(&self) -> u64 {
+        match self {
+            Self::Partial(event) | Self::Final(event) => event.event_index,
+        }
+    }
+
+    /// Return the transcript carried by this event.
+    pub fn transcript(&self) -> &Transcript {
+        match self {
+            Self::Partial(event) | Self::Final(event) => &event.transcript,
+        }
+    }
+
+    /// Return whether this event is final.
+    pub fn is_final(&self) -> bool {
+        matches!(self, Self::Final(_))
+    }
 }
 
 /// Input options for a composed voice pipeline turn.
@@ -299,6 +348,13 @@ pub trait AsrBackend: Send + Sync {
     /// Backend capability declaration.
     fn capabilities(&self) -> AsrCapabilities;
 
+    /// Runtime availability without loading model weights. Model-backed
+    /// backends should return structured unavailable metadata when runtime or
+    /// model files are missing.
+    fn availability(&self) -> BackendAvailability {
+        BackendAvailability::Available
+    }
+
     /// Transcribe one complete audio input.
     async fn transcribe(&self, input: AudioInput, options: AsrOptions) -> Result<Transcript>;
 }
@@ -317,8 +373,12 @@ pub trait AsrStream: Send {
     /// backend for that chunk.
     async fn push_audio(&mut self, input: AudioInput) -> Result<Vec<AsrStreamEvent>>;
 
-    /// Finish the stream and return the final transcript.
-    async fn finish(&mut self) -> Result<Transcript>;
+    /// Finish the stream and return final transcript events.
+    async fn finish(&mut self) -> Result<Vec<AsrStreamEvent>>;
+
+    /// Cancel the stream. Implementations must release buffered audio and make
+    /// later push/finish calls fail deterministically.
+    async fn cancel(&mut self) -> Result<()>;
 }
 
 /// Text-to-speech backend.

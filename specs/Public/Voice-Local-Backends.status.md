@@ -4,7 +4,7 @@ status: In Progress
 last_updated: 2026-05-18
 ---
 
-<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave -->
+<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip -->
 
 # Voice Local Backends Status
 
@@ -18,7 +18,7 @@ Tracks implementation progress for
 - [x] L3 - Hardened Whisper Local ASR
 - [x] L4 - Local TTS Baseline
 - [x] L5 - VAD And End-Of-Utterance
-- [ ] L6 - Streaming ASR Candidate
+- [x] L6 - Streaming ASR Candidate
 - [ ] L7 - End-To-End Local Voice Pipeline
 - [ ] L8 - Benchmark Harness
 - [ ] L9 - Resource Budget And Tier-1 Integration
@@ -153,6 +153,10 @@ Verification commands run:
 - `just lint-rust`
   - Result: passed. Cargo reported the existing future-incompatibility warning
     for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed.
 - `prek run`
   - Result: passed. The hook runner reported no files to check because it
     stashed unstaged working-tree changes before running unstaged-aware hooks.
@@ -499,10 +503,149 @@ Independent review verification on 2026-05-18:
     `ide-e2e-vim::multiplexer_dispatch::scenario_neovim_open_new_instance_zellij`,
     and `unified-e2e::recording_replay_e2e::{test_extended_pipeline_recording,test_recording_replay_pipeline}`.
 
+## L6 Completion Notes
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Extended the existing L1 `StreamingAsrBackend` contract for interactive
+  streaming use: partial/final events now carry stable input sequence and
+  event-order metadata, stream finish returns final events, and streams support
+  explicit cancellation.
+- Added bounded streaming ASR options and deterministic backpressure errors for
+  oversized chunks or invalid bounded-buffer settings.
+- Updated the deterministic fixture ASR stream to exercise the L6 contract with
+  partial/final transcript events, cancellation, and bounded-buffer behavior.
+- Added optional `sherpa-onnx-streaming` ASR config/backend support behind the
+  `streaming-sherpa-onnx` feature. The backend wires Sherpa ONNX
+  `OnlineRecognizer` streaming inference when the feature and model files are
+  present, and reports clear structured unavailable errors when the feature or
+  model/runtime files are absent.
+- Added explicit Sherpa config fields for streaming transducer models:
+  `encoder`, `decoder`, `joiner`, `tokens`, `provider`, `num_threads`,
+  `sample_rate_hz`, and `decoding_method`. A `model` directory can also fill
+  normalized `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, and `tokens.txt`
+  paths.
+- Added an opt-in model-backed integration lane keyed by
+  `AH_VOICE_L6_SHERPA_ONNX_ENCODER`, `AH_VOICE_L6_SHERPA_ONNX_DECODER`,
+  `AH_VOICE_L6_SHERPA_ONNX_JOINER`, and `AH_VOICE_L6_SHERPA_ONNX_TOKENS`.
+  Default CI writes artifact logs/metrics and deterministically reports the
+  lane unavailable without model files.
+
+Dependency/license check:
+
+- Selected `sherpa-onnx v1.13.2` because it is locally runnable, exposes a real
+  online streaming recognizer API, and is licensed `Apache-2.0`.
+- `sherpa-onnx-sys v1.13.2` is also `Apache-2.0`.
+- New transitive build/archive dependencies from the Sherpa sys crate are
+  `bzip2 v0.4.4` and `bzip2-sys v0.1.13+1.0.8`, both `MIT/Apache-2.0`.
+- The Sherpa sys build can download native runtime archives unless
+  `SHERPA_ONNX_LIB_DIR` or `SHERPA_ONNX_ARCHIVE_DIR` is provided. Runtime/model
+  files remain explicit opt-in and are not required by default CI tests.
+
+Changed files for L6:
+
+- `Cargo.lock`
+- `crates/ah-voice/Cargo.toml`
+- `crates/ah-voice/src/backend.rs`
+- `crates/ah-voice/src/config.rs`
+- `crates/ah-voice/src/fixtures.rs`
+- `crates/ah-voice/src/lib.rs`
+- `crates/ah-voice/src/registry.rs`
+- `crates/ah-voice/src/sherpa_onnx_streaming.rs`
+- `crates/ah-voice/tests/local_backend_l1.rs`
+- `crates/ah-voice/tests/local_backend_l6.rs`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run:
+
+- `cargo fmt --package ah-voice`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 72 tests passed, 0 skipped.
+- `cargo check -p ah-voice --features streaming-sherpa-onnx`
+  - Result: passed. This verified the optional Sherpa streaming feature builds
+    without model downloads; the Sherpa sys crate did populate its native
+    runtime archive cache during feature compilation.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed.
+- `prek run --files Cargo.lock crates/ah-voice/Cargo.toml crates/ah-voice/src/backend.rs crates/ah-voice/src/config.rs crates/ah-voice/src/fixtures.rs crates/ah-voice/src/lib.rs crates/ah-voice/src/registry.rs crates/ah-voice/src/sherpa_onnx_streaming.rs crates/ah-voice/tests/local_backend_l1.rs crates/ah-voice/tests/local_backend_l6.rs specs/Public/Voice-Local-Backends.status.md`
+  - Result: failed outside L6 logic. The scoped `clippy` hook failed building
+    unrelated `ah-tier1` because `fontconfig.pc` was not available to
+    pkg-config in the hook environment. `cargo-sort`, Markdown lint, Prettier,
+    cargo fmt, Taplo, cspell, and large-file/conflict checks passed. The SPDX
+    hook also refused to finalize against unstaged L6 edits; the L6 source
+    files already contain SPDX headers.
+
+Notes:
+
+- Default L6 tests use deterministic fixture ASR and deterministic unavailable
+  behavior for Sherpa. They do not require microphone input, audio hardware,
+  network access at test runtime, downloads at test runtime, or real streaming
+  ASR model files.
+- L7 and later milestones remain unchecked and unimplemented.
+- Existing unrelated dirty `request.json` files were left untouched by the L6
+  implementation.
+
+Independent review verification on 2026-05-18:
+
+- Inspected the L6 diff, milestone scope, fixture/Sherpa streaming code, tests,
+  and new dependency metadata. Confirmed the L6 tests are not ignored and the
+  default `ah-voice` test lane does not require microphone input, audio
+  hardware, network access at test runtime, downloads at test runtime, or real
+  streaming ASR model files.
+- Hardened `crates/ah-voice/Cargo.toml` with an explicit comment that
+  `streaming-sherpa-onnx` is opt-in and that compiling it may download native
+  Sherpa ONNX archives unless `SHERPA_ONNX_LIB_DIR` or
+  `SHERPA_ONNX_ARCHIVE_DIR` points at local artifacts.
+- Verified local dependency metadata from the cargo registry:
+  `sherpa-onnx v1.13.2` and `sherpa-onnx-sys v1.13.2` are `Apache-2.0`;
+  `bzip2 v0.4.4` and `bzip2-sys v0.1.13+1.0.8` are `MIT/Apache-2.0`.
+  The `sherpa-onnx-sys` build script uses `ureq` to download native archives
+  from Sherpa ONNX GitHub releases when neither Sherpa local-artifact env var is
+  set; this is not part of default tests.
+- `cargo fmt --package ah-voice --check`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 72 tests passed, 0 skipped.
+- `cargo check -p ah-voice --features streaming-sherpa-onnx`
+  - Result: passed. The local target already contained the opt-in cached native
+    Sherpa archive at
+    `target/sherpa-onnx-prebuilt/sherpa-onnx-v1.13.2-linux-x64-shared-lib.tar.bz2`.
+- `just lint-rust`
+  - Result: passed. The command printed a transient `setup-git-spell`
+    `config.lock` error before clippy, then completed successfully; the stale
+    zero-byte Git config lock was removed. Cargo again reported the existing
+    future-incompatibility warning for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed.
+- `prek run --files Cargo.lock crates/ah-voice/Cargo.toml crates/ah-voice/src/backend.rs crates/ah-voice/src/config.rs crates/ah-voice/src/fixtures.rs crates/ah-voice/src/lib.rs crates/ah-voice/src/registry.rs crates/ah-voice/src/sherpa_onnx_streaming.rs crates/ah-voice/tests/local_backend_l1.rs crates/ah-voice/tests/local_backend_l6.rs specs/Public/Voice-Local-Backends.status.md`
+  - Result: failed outside L6 logic. The scoped `clippy` hook failed building
+    unrelated `ah-tier1` because `fontconfig.pc` was not available to
+    pkg-config in the hook environment. Other scoped hooks passed except the
+    SPDX hook, which refused to finalize against unstaged L6 edits; the L6
+    source files already contain SPDX headers.
+- `just test-rust`
+  - Result: failed outside L6 after running 13019 tests: 13002 passed, 12
+    failed, 5 timed out, and 67 were reported skipped by nextest. The failing
+    and timed-out tests were outside `ah-voice`: REST CLI/API parity, AgentFS
+    provider support, OpenAPI contract drift, anti-halting fixture
+    classification, PTY resource catalog coverage, editor retarget docs,
+    complete REST coverage gates, ACP model merge coverage, IDE e2e timeouts,
+    and unified recording replay timeout.
+
 ## Open Follow-Ups
 
 - Track the unrelated full-suite failures and the `prek --files` fontconfig hook
-  environment issue separately; neither failure is caused by L1/L2/L3/L4/L5 voice
-  backend code.
+  environment issue separately; neither failure is caused by L1/L2/L3/L4/L5/L6
+  voice backend code.
 - Expand from deterministic clean fixture audio to a real-spoken corpus during
   production hardening; this is not an MVP blocker.

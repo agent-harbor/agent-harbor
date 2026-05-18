@@ -4,6 +4,7 @@
 //! Voice backend configuration parsing and validation.
 
 use crate::fixtures::{FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID};
+use crate::sherpa_onnx_streaming::SHERPA_ONNX_STREAMING_ASR_ID;
 use crate::tts::{PIPER_TTS_ID, SYSTEM_TTS_ID};
 use crate::vad::{ONNX_VAD_ID, THRESHOLD_VAD_ID};
 use crate::whisper_local::WHISPER_LOCAL_BACKEND_ID;
@@ -91,6 +92,14 @@ pub struct VoiceBackendDefinition {
     #[serde(default)]
     pub context_hints: Vec<String>,
     pub runtime: Option<String>,
+    pub encoder: Option<PathBuf>,
+    pub decoder: Option<PathBuf>,
+    pub joiner: Option<PathBuf>,
+    pub tokens: Option<PathBuf>,
+    pub provider: Option<String>,
+    pub num_threads: Option<usize>,
+    pub sample_rate_hz: Option<u32>,
+    pub decoding_method: Option<String>,
     pub voice: Option<String>,
     pub service: Option<String>,
     pub browser_profile: Option<String>,
@@ -198,7 +207,10 @@ fn validate_backend(
 
 /// Return whether an ASR backend id is available in the default build.
 pub fn is_supported_asr_backend_id(backend_id: &str) -> bool {
-    matches!(backend_id, FIXTURE_ASR_ID | WHISPER_LOCAL_BACKEND_ID)
+    matches!(
+        backend_id,
+        FIXTURE_ASR_ID | WHISPER_LOCAL_BACKEND_ID | SHERPA_ONNX_STREAMING_ASR_ID
+    )
 }
 
 /// Return whether a TTS backend id is available in the default build.
