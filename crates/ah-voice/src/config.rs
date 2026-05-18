@@ -4,6 +4,7 @@
 //! Voice backend configuration parsing and validation.
 
 use crate::fixtures::{FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID};
+use crate::privacy::VoicePrivacyConfig;
 use crate::sherpa_onnx_streaming::SHERPA_ONNX_STREAMING_ASR_ID;
 use crate::tts::{PIPER_TTS_ID, SYSTEM_TTS_ID};
 use crate::vad::{ONNX_VAD_ID, THRESHOLD_VAD_ID};
@@ -62,6 +63,7 @@ pub struct VoiceConfig {
     pub enabled: bool,
     pub pipeline: VoicePipelineConfig,
     pub backends: VoiceBackendsConfig,
+    pub privacy: VoicePrivacyConfig,
 }
 
 /// Parsed voice pipeline defaults.
@@ -152,6 +154,7 @@ impl VoiceConfig {
                 default_vad: pipeline.default_vad,
             },
             backends,
+            privacy: voice.privacy.unwrap_or_default(),
         })
     }
 
@@ -181,6 +184,7 @@ impl VoiceConfig {
                     ..VoiceBackendDefinition::default()
                 }],
             },
+            privacy: VoicePrivacyConfig::default(),
         }
     }
 }
@@ -234,6 +238,7 @@ struct RawVoiceConfig {
     enabled: Option<bool>,
     pipeline: Option<RawVoicePipelineConfig>,
     backends: Option<RawVoiceBackendsConfig>,
+    privacy: Option<VoicePrivacyConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]

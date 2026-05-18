@@ -1,10 +1,10 @@
 ---
 title: Voice Local Backends Status
-status: In Progress
+status: Complete
 last_updated: 2026-05-18
 ---
 
-<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip -->
+<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip hotplug -->
 
 # Voice Local Backends Status
 
@@ -22,7 +22,7 @@ Tracks implementation progress for
 - [x] L7 - End-To-End Local Voice Pipeline
 - [x] L8 - Benchmark Harness
 - [x] L9 - Resource Budget And Tier-1 Integration
-- [ ] L10 - Production Hardening
+- [x] L10 - Production Hardening
 
 ## L1 Completion Notes
 
@@ -976,12 +976,121 @@ Notes:
   `ah-tier1 --measure-audio-footprint-seconds <SECONDS>` diagnostic path. CI
   evidence remains deterministic fixture evidence so default tests do not
   depend on host audio devices or local model files.
-- L10 remains unchecked and unimplemented.
+
+## L10 Completion Notes
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Added privacy/retention config for voice artifacts:
+  `[voice.privacy].save_input_audio`, `save_tts_audio`, `save_transcripts`,
+  `audio_retention_days`, and `transcript_retention_days`.
+- Enforced privacy settings in local pipeline artifact persistence. When raw
+  transcript retention is disabled, turn metadata keeps BLAKE3 hashes, byte
+  counts, backend ids, and speech evidence without raw transcript text.
+- Added structured artifact log entries containing artifact kind, ids, byte
+  counts, BLAKE3 hashes, retention state, path, and reason, without raw private
+  transcript payloads.
+- Added retention purging for saved input audio, TTS audio, and turn metadata
+  artifacts.
+- Added Whisper cache checksum validation in the model manager. Existing cache
+  files are SHA-256 checked before use, corrupt cache files produce actionable
+  errors, and missing/corrupt messages include destination, expected checksum,
+  size, source URL, and a download command.
+- Added a capture-device abstraction with fake capture backend coverage for
+  unavailable devices, permission denial, and hotplug/removal behavior. Real
+  platform device diagnostics are explicit opt-in through
+  `AH_VOICE_REAL_DEVICE_DIAGNOSTIC=1` and otherwise return structured
+  unavailable data.
+- Added Linux-first platform diagnostic plumbing through `cpal` device
+  enumeration while keeping default CI fixture/fake-backed. macOS and Windows
+  follow the same structured opt-in diagnostic path but were not exercised by
+  this Linux implementation run.
+- Added `tests/fixtures/voice/real/` with a small hand-curated command corpus
+  seed manifest covering microphone noise, accents, pauses, clipping, room
+  echo, and awkward project-term pronunciation. The checked-in corpus is
+  intentionally metadata-only at this point: every case is marked
+  `pending_human_recording`, no file is falsely claimed to be human-spoken, and
+  default tests report unavailable audio rows instead of requiring private
+  microphone recordings.
+- Added real-corpus integrity/report APIs that validate required phenomenon
+  coverage, require SHA-256 checksums for future checked-in human WAV files,
+  reject checksum mismatches, and emit benchmark-style rows without requiring
+  ASR models.
+- Independent L10 review added a regression check for human-spoken corpus audio
+  checksum validation so future real recordings cannot silently drift from the
+  manifest.
+
+Changed files for L10:
+
+- `crates/ah-voice/src/artifacts.rs`
+- `crates/ah-voice/src/backend.rs`
+- `crates/ah-voice/src/capture.rs`
+- `crates/ah-voice/src/config.rs`
+- `crates/ah-voice/src/lib.rs`
+- `crates/ah-voice/src/model_manager.rs`
+- `crates/ah-voice/src/pipeline.rs`
+- `crates/ah-voice/src/privacy.rs`
+- `crates/ah-voice/src/recorder.rs`
+- `crates/ah-voice/src/real_corpus.rs`
+- `crates/ah-voice/tests/local_backend_l10.rs`
+- `tests/fixtures/voice/real/README.md`
+- `tests/fixtures/voice/real/manifest.json`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run:
+
+- `cargo fmt --package ah-voice --check`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: passed, 90 tests, 0 skipped.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `just test-rust`
+  - Result: failed outside L10 voice scope after running the full workspace
+    suite: 13045 tests run, 13024 passed, 16 failed, 5 timed out, 67 nextest
+    skipped. The failures were in existing non-voice areas: CLI/API parity docs,
+    AgentFS provider socket availability, generated OpenAPI output, ACP scenario
+    matrix behavior, PTY resource-group coverage, editor retarget docs, unified
+    REST coverage matrix, IDE E2E scenarios/timeouts, and unified recording
+    replay. No `ah-voice` failures were reported.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed after an initial run let Prettier format this status entry
+    and added `hotplug` to the status-file cspell allowlist.
+- `prek run --files <L10 changed files>`
+  - Result: failed outside L10 logic in the repo hook environment. The clippy
+    hook failed building `ah-tier1` because `fontconfig.pc` was not found by
+    pkg-config, matching the prior milestone hook-environment failure; the
+    repo-standard `just lint-rust` passed immediately before this. The SPDX
+    fail-on-change hook also refused to finalize against unstaged edits even
+    though the touched Rust files already have SPDX headers.
+- Initial filtered attempt:
+  `just test-rust-package ah-voice local_backend_l10`
+  - Result: failed because the nextest filter matched 0 tests. The crate and
+    L10 test binary compiled; the unfiltered package test above was then run
+    successfully.
+
+Notes:
+
+- Default L10 tests do not require a real microphone, audio hardware, network
+  access, downloads, real ASR/TTS/VAD model files, or checked-in private human
+  recordings.
+- Platform real-device diagnostics are present but opt-in. On hosts with real
+  devices, run with `AH_VOICE_REAL_DEVICE_DIAGNOSTIC=1`; default CI reports a
+  structured unavailable diagnostic instead of ignoring the test.
+- The real-spoken corpus seed satisfies the metadata/integrity/reporting part
+  of L10 without misrepresenting synthetic or missing audio as human-spoken.
+  Adding actual consented WAV recordings remains a production corpus expansion
+  task, not an MVP blocker.
 
 ## Open Follow-Ups
 
-- Track the unrelated full-suite failures and the `prek --files` fontconfig hook
-  environment issue separately; neither failure is caused by the completed
-  L1-L9 voice backend, benchmark, and resource-budget code.
-- Expand from deterministic clean fixture audio to a real-spoken corpus during
-  production hardening; this is not an MVP blocker.
+- Track the unrelated full-suite failures and any repo hook-environment issues
+  separately; the observed failures are outside the completed L10 voice backend
+  hardening scope.
+- Expand the L10 seed corpus with consented human-spoken WAV recordings and
+  checksums when repository-appropriate recordings are available.

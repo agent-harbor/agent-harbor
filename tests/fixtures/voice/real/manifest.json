@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "corpus_id": "voice-local-l10-real-seed",
+  "cases": [
+    {
+      "id": "noise-accent-agentfs",
+      "reference": "Harbor please check AgentFS status after the ZFS import",
+      "phenomena": [
+        "microphone_noise",
+        "accent",
+        "project_term_pronunciation"
+      ],
+      "recording_status": "pending_human_recording",
+      "audio_file": null,
+      "sha256": null,
+      "notes": "Seed metadata for a non-native English speaker in light laptop fan noise."
+    },
+    {
+      "id": "pause-webui-acp",
+      "reference": "Harbor pause then open the WebUI and inspect the ACP bridge",
+      "phenomena": [
+        "pause",
+        "project_term_pronunciation"
+      ],
+      "recording_status": "pending_human_recording",
+      "audio_file": null,
+      "sha256": null,
+      "notes": "Seed metadata for long hesitation before the WebUI command."
+    },
+    {
+      "id": "clipping-room-echo-slint",
+      "reference": "Harbor run the Slint voice budget diagnostic",
+      "phenomena": [
+        "clipping",
+        "room_echo",
+        "project_term_pronunciation"
+      ],
+      "recording_status": "pending_human_recording",
+      "audio_file": null,
+      "sha256": null,
+      "notes": "Seed metadata for clipped first syllable with reflective-room echo."
+    }
+  ]
+}

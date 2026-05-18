@@ -55,6 +55,25 @@ impl AudioRecorder {
         Self::encode_wav(&samples, self.sample_rate)
     }
 
+    pub(crate) fn record_cpal_device_until_stopped<F>(
+        &self,
+        device: cpal::Device,
+        max_duration: Duration,
+        stop_requested: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: Fn() -> bool,
+    {
+        if max_duration.is_zero() {
+            return Self::encode_wav(&[], self.sample_rate);
+        }
+
+        let (samples, input_sample_rate) =
+            self.record_raw_from_device_until_stopped(device, max_duration, stop_requested)?;
+        let samples = resample_linear_mono(&samples, input_sample_rate, self.sample_rate);
+        Self::encode_wav(&samples, self.sample_rate)
+    }
+
     fn record_raw_until_stopped<F>(
         &self,
         max_duration: Duration,
@@ -63,13 +82,27 @@ impl AudioRecorder {
     where
         F: Fn() -> bool,
     {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-        use cpal::{FromSample, Sample, SizedSample};
+        use cpal::traits::HostTrait;
 
         let host = cpal::default_host();
         let device = host
             .default_input_device()
             .ok_or_else(|| VoiceError::Recording("No input device available".to_string()))?;
+
+        self.record_raw_from_device_until_stopped(device, max_duration, stop_requested)
+    }
+
+    fn record_raw_from_device_until_stopped<F>(
+        &self,
+        device: cpal::Device,
+        max_duration: Duration,
+        stop_requested: F,
+    ) -> Result<(Vec<f32>, u32)>
+    where
+        F: Fn() -> bool,
+    {
+        use cpal::traits::{DeviceTrait, StreamTrait};
+        use cpal::{FromSample, Sample, SizedSample};
 
         debug!(device = ?device.description(), "Using input device");
 

@@ -9,6 +9,7 @@
 pub mod artifacts;
 pub mod backend;
 pub mod benchmark;
+pub mod capture;
 pub mod channel;
 pub mod config;
 pub mod content;
@@ -19,6 +20,8 @@ pub mod manager_call;
 pub mod metrics;
 pub mod model_manager;
 pub mod pipeline;
+pub mod privacy;
+pub mod real_corpus;
 pub mod recorder;
 pub mod registry;
 pub mod resource_budget;
@@ -46,6 +49,10 @@ pub use benchmark::{
     VoiceBenchmarkOptions, VoiceBenchmarkReport, VoiceBenchmarkRunReport, VoiceBenchmarkSuite,
     run_voice_benchmark, run_voice_benchmark_with_sampler,
 };
+pub use capture::{
+    AudioCaptureBackend, AudioCaptureDevice, AudioDeviceSelection, CaptureDeviceState,
+    FakeAudioCaptureBackend, PlatformAudioDiagnostic, run_platform_audio_diagnostic,
+};
 pub use config::VoiceConfig;
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
 pub use correction::DomainErrorCorrector;
@@ -59,6 +66,12 @@ pub use manager_call::{
 pub use metrics::{
     DomainTermRecoveryEntry, DomainTermRecoveryMetrics, ErrorRateMetrics, LatencyMetrics,
     character_error_rate, domain_term_recovery, latency_metrics, word_error_rate,
+};
+pub use model_manager::{CachedModelIntegrity, ModelDownloadInstructions};
+pub use privacy::{VoiceArtifactLogEntry, VoicePrivacyConfig, VoiceRetentionPurgeReport};
+pub use real_corpus::{
+    RealCorpusCase, RealCorpusIntegrityReport, RealCorpusManifest, RealCorpusRecordingStatus,
+    RealCorpusReport,
 };
 pub use recorder::AudioRecorder;
 pub use registry::VoiceBackendRegistry;

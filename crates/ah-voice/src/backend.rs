@@ -5,6 +5,7 @@
 
 use crate::Result;
 use crate::leader::{LeaderPhraseConfig, LeaderPhraseResult};
+use crate::privacy::VoicePrivacyConfig;
 use crate::transcript::Transcript;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -335,6 +336,7 @@ pub struct VoicePipelineOptions {
     pub correction: VoiceCorrectionOptions,
     pub required_leader: Option<LeaderPhraseConfig>,
     pub artifact_dir: Option<PathBuf>,
+    pub privacy: VoicePrivacyConfig,
 }
 
 /// Domain correction settings for a composed voice pipeline turn.

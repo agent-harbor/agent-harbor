@@ -8,7 +8,9 @@
 //! URL, then fetch the file with curl or the CLI download command.
 
 use crate::{Result, VoiceError};
+use sha2::{Digest, Sha256};
 use std::fmt;
+use std::io::Read;
 use std::path::PathBuf;
 use std::str::FromStr;
 use tracing::debug;
@@ -94,6 +96,55 @@ pub struct WhisperModelMetadata {
     pub developer_default: bool,
 }
 
+/// Integrity state for a cached model file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CachedModelIntegrity {
+    Valid {
+        path: PathBuf,
+        sha256: String,
+        bytes: u64,
+    },
+    Missing {
+        path: PathBuf,
+    },
+    Corrupt {
+        path: PathBuf,
+        expected_sha256: String,
+        actual_sha256: String,
+        bytes: u64,
+    },
+}
+
+/// User-facing download guidance for an unavailable model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDownloadInstructions {
+    pub model_id: String,
+    pub destination: PathBuf,
+    pub source_url: String,
+    pub expected_sha256: String,
+    pub size_bytes: u64,
+    pub curl_command: String,
+}
+
+impl ModelDownloadInstructions {
+    pub fn for_model(model: WhisperModel, cache_dir: impl Into<PathBuf>) -> Self {
+        let destination = model_path_in(model, cache_dir);
+        let metadata = model.metadata();
+        Self {
+            model_id: metadata.id.to_string(),
+            destination: destination.clone(),
+            source_url: metadata.source_url.to_string(),
+            expected_sha256: metadata.sha256.to_string(),
+            size_bytes: metadata.size_bytes,
+            curl_command: format!(
+                "curl -L -o {} {}",
+                destination.display(),
+                metadata.source_url
+            ),
+        }
+    }
+}
+
 const WHISPER_MODEL_MANIFEST: &[WhisperModelMetadata] = &[
     WhisperModelMetadata {
         id: "tiny",
@@ -165,24 +216,46 @@ pub fn ensure_model(model: WhisperModel) -> Result<PathBuf> {
 pub fn ensure_model_in(model: WhisperModel, cache_dir: impl Into<PathBuf>) -> Result<PathBuf> {
     let cache_dir = cache_dir.into();
     if let Some(path) = cached_model_path_in(model, &cache_dir) {
-        debug!(model = ?model, path = %path.display(), "Using cached model");
-        return Ok(path);
+        match validate_cached_model_in(model, &cache_dir)? {
+            CachedModelIntegrity::Valid { .. } => {
+                debug!(model = ?model, path = %path.display(), "Using cached model");
+                return Ok(path);
+            }
+            CachedModelIntegrity::Corrupt {
+                expected_sha256,
+                actual_sha256,
+                bytes,
+                ..
+            } => {
+                return Err(VoiceError::Model(format!(
+                    "Whisper model '{}' cache is corrupt at {}: expected SHA-256 {}, got {} ({} bytes). Remove the file and download it again:\n  {}",
+                    model.id(),
+                    path.display(),
+                    expected_sha256,
+                    actual_sha256,
+                    bytes,
+                    ModelDownloadInstructions::for_model(model, &cache_dir).curl_command,
+                )));
+            }
+            CachedModelIntegrity::Missing { .. } => {}
+        }
     }
 
     std::fs::create_dir_all(&cache_dir)?;
 
-    let dest = cache_dir.join(model.filename());
+    let instructions = ModelDownloadInstructions::for_model(model, &cache_dir);
 
     Err(VoiceError::Model(format!(
         "Whisper model '{}' not found at {}.\n\
+         Size: {} bytes\n\
          Expected SHA-256: {}\n\
          Download it with:\n  \
-         curl -L -o {} {}",
+         {}",
         model.id(),
-        dest.display(),
-        model.metadata().sha256,
-        dest.display(),
-        model.download_url(),
+        instructions.destination.display(),
+        instructions.size_bytes,
+        instructions.expected_sha256,
+        instructions.curl_command,
     )))
 }
 
@@ -195,6 +268,50 @@ pub fn model_path(model: WhisperModel) -> PathBuf {
 /// Return the expected local path for a model in an explicit cache directory.
 pub fn model_path_in(model: WhisperModel, cache_dir: impl Into<PathBuf>) -> PathBuf {
     cache_dir.into().join(model.filename())
+}
+
+/// Validate a cached model in the default model cache.
+pub fn validate_cached_model(model: WhisperModel) -> Result<CachedModelIntegrity> {
+    validate_cached_model_in(model, model_cache_dir())
+}
+
+/// Validate a cached model in an explicit cache directory.
+pub fn validate_cached_model_in(
+    model: WhisperModel,
+    cache_dir: impl Into<PathBuf>,
+) -> Result<CachedModelIntegrity> {
+    let path = model_path_in(model, cache_dir);
+    if !path.exists() {
+        return Ok(CachedModelIntegrity::Missing { path });
+    }
+    let mut file = std::fs::File::open(&path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    let mut bytes = 0_u64;
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        bytes += read as u64;
+        hasher.update(&buf[..read]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    let expected = model.metadata().sha256;
+    if actual == expected {
+        Ok(CachedModelIntegrity::Valid {
+            path,
+            sha256: actual,
+            bytes,
+        })
+    } else {
+        Ok(CachedModelIntegrity::Corrupt {
+            path,
+            expected_sha256: expected.to_string(),
+            actual_sha256: actual,
+            bytes,
+        })
+    }
 }
 
 #[cfg(test)]
