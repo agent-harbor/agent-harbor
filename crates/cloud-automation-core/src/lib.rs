@@ -384,21 +384,22 @@ pub fn launch_playwright(
         }
     }
 
+    let mut reader_handles = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        spawn_reader(
+        reader_handles.push(spawn_reader(
             stdout,
             ConsoleStream::Stdout,
             tx.clone(),
             config.parse_driver_events,
-        );
+        ));
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_reader(
+        reader_handles.push(spawn_reader(
             stderr,
             ConsoleStream::Stderr,
             tx.clone(),
             config.parse_driver_events,
-        );
+        ));
     }
 
     let profile = request.profile.clone();
@@ -414,6 +415,9 @@ pub fn launch_playwright(
         });
 
         let status = child.wait().map_err(AutomationError::Io)?;
+        for handle in reader_handles {
+            handle.join().map_err(|panic| AutomationError::Join(format!("{panic:?}")))?;
+        }
         let outcome = SessionOutcome::from_status(status);
 
         let state = AuthState::new("playwright", start_url.to_string());
@@ -503,7 +507,7 @@ fn spawn_reader(
     stream_kind: ConsoleStream,
     tx: Sender<AutomationEvent>,
     parse_driver_events: bool,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let reader = BufReader::new(stream);
         for line in reader.lines().map_while(Result::ok) {
@@ -517,7 +521,7 @@ fn spawn_reader(
                 line,
             });
         }
-    });
+    })
 }
 
 /// Structured driver event parsed from NDJSON output.
