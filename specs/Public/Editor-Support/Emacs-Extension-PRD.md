@@ -8,9 +8,9 @@ last_updated: 2026-05-18
 
 ## Summary
 
-An Emacs package (`agent-harbor.el`) that surfaces Agent Harbor's task management and live agent-activity views inside Emacs, in a dedicated side window that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [WebUI Task Details page](../WebUI-PRD.md). Selecting an active task in the side window re-roots the current Emacs frame (Dired, `project.el`, Magit, `compilation-mode`, etc.) onto that task's AgentFS branch, while non-focused branches can be inspected through read-only daemon-backed virtual buffers.
+An Emacs package (`agent-harbor.el`) that surfaces Agent Harbor's task management and live agent-activity views inside Emacs, in a dedicated side window that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [WebUI Task Details page](../WebUI-PRD.md). Selecting an active task in the side window re-roots the current Emacs frame (Dired, `project.el`, Magit, `compilation-mode`, etc.) onto that task's AgentFS branch when a real branch path exists, or onto a BranchFS virtual filename when the branch is remote or intentionally virtual.
 
-Unlike the VS Code variant — which has to work around Chromium-sandbox and extension-host lifecycle constraints — Emacs has full process and filesystem access for branch-rooted work. The webview boundary disappears, task switching is ordinary Elisp frame re-rooting, and cross-branch preview uses Emacs file-name handlers / read-only buffers rather than a VS Code `FileSystemProvider`.
+Unlike the VS Code variant — which has to work around Chromium-sandbox and extension-host lifecycle constraints — Emacs has full process and filesystem access for branch-rooted work. The webview boundary disappears, task switching is ordinary Elisp frame re-rooting, and cross-branch/remote BranchFS access uses Emacs file-name handlers in the same spirit as TRAMP. Branch heads are writable when the daemon grants write capability; snapshots and base revisions remain read-only.
 
 ## Goals
 
@@ -206,6 +206,7 @@ ide-plugins/emacs/
 ├── agent-harbor-task-entry.el            ; new-task and draft buffer
 ├── agent-harbor-reply.el                 ; reply input overlay
 ├── agent-harbor-workspace.el             ; frame re-rooting, project.el integration
+├── agent-harbor-branchfs.el              ; BranchFS file-name handler / TRAMP-style method
 ├── agent-harbor-scm.el                   ; Magit/vc integration for AgentFS branches
 ├── agent-harbor-mux.el                   ; multiplexer dispatch: tmux/zellij/wezterm/kitty/iTerm2/screen/Windows-Terminal
 ├── agent-harbor-uri.el                   ; ah:// link handling
@@ -234,15 +235,31 @@ A header-line indicator on the `*Agent Harbor*` buffer shows daemon state: `AH �
 
 ### The Emacs advantage [status:proposed]
 
-Unlike the VS Code case, Emacs in this spec is assumed to be **the user's own Emacs**, run directly by the user — not a process the agent-harbor daemon launched into a sandbox. That removes both of the constraints the VS Code spec spends time on: there is no extension-host lifecycle to manage, and "switch task" never needs an OS-level mount/device-map retarget because Emacs's view of the filesystem is already the user's filesystem (where every AgentFS branch is already a real path).
+Emacs already has a mature model for opening non-local files: TRAMP and generic
+file-name handlers. A filename such as `/ssh:user@host:/path/to/file` is edited
+with normal Emacs commands, and the handler intercepts file reads, writes,
+directory listings, attributes, rename/copy/delete, and process operations.
+Agent Harbor should use the same pattern instead of an OS mount/device-map
+retarget.
 
-Re-rooting a frame to a different branch is therefore an Emacs-level operation only: update `default-directory`, refresh `project.el`, reload buffers under the old branch path, refresh Magit/vc. It is straightforward but still has to be done _carefully_ to avoid losing user state.
+The package therefore supports two branch locations:
 
-If a deployment chooses to launch Emacs _inside_ an AH retarget-capable sandbox (a power-user mode), the OS-level retarget path documented in the [VS Code spec's _Task-to-Workspace Coupling_ section](VS-Code-Extension-PRD.md#task-to-workspace-coupling) applies on Linux and Windows only. This is not a mechanism for retargeting an arbitrary already-running user Emacs; it only applies when AH launched the process with the required namespace/device-map preconditions. The characterization reports are [AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md) and [AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md). macOS does not support Model B or live in-window retarget at all; see [Editor-Support.md](Editor-Support.md) and the shared M36 decision record in [Editor-Support.milestones.org](Editor-Support.milestones.org). The sandboxed-Emacs power-user mode is therefore Linux/Windows-only. The same daemon `sandbox-retarget` endpoint is used; the change-manifest response (see [retarget protocol](Editor-Support.md#the-retarget-protocol)) drives the same surgical refresh described below. Emacs's `file-notify` infrastructure (which uses inotify / kqueue underneath on the supported platforms) has the same blind spots across mount swaps that VS Code's parcel-watcher does, so the daemon manifest is the load-bearing refresh signal in both the sandboxed and unsandboxed deployments.
+- **Real branch path**: when the daemon reports a mounted branch path, re-rooting
+  a frame updates `default-directory`, refreshes `project.el`, reloads buffers
+  under the old branch path, and refreshes Magit/vc.
+- **BranchFS virtual filename**: when the branch is remote, lazily imported, or
+  intentionally virtual, buffers use names like
+  `agent-harbor://branch/<bid>/<path>` or a TRAMP-style
+  `/agent-harbor:<bid>:/<path>`. The file-name handler talks to the daemon and is
+  read/write for mutable branch heads.
+
+The old sandboxed-Emacs retarget path is no longer a product mode. Existing
+degraded tests and code may remain until the retirement milestone removes them,
+but new work should use BranchFS handlers plus real branch paths.
 
 ### What "re-root the frame" means [status:proposed]
 
-When the user focuses a different task in the side window, `agent-harbor-workspace-reroot` runs. The driver is the **change manifest** returned by the daemon (a list of `(:path P :kind K)` plists where `K ∈ (added modified deleted tree-replaced)`); `file-notify`-derived events are _not_ relied on, even in the unsandboxed case where Emacs talks to the host filesystem directly, because they don't fire across an AgentFS-side branch change.
+When the user focuses a different task in the side window, `agent-harbor-workspace-reroot` runs. The driver is the **change manifest** returned by the daemon (a list of `(:path P :kind K)` plists where `K ∈ (added modified deleted tree-replaced)`); `file-notify`-derived events are _not_ the only signal, because BranchFS provider events and AgentFS branch updates can originate outside this Emacs process.
 
 1. **Capture state of the outgoing branch** — collect the set of file-visiting buffers whose `buffer-file-name` is under the outgoing branch's path. Group them by _clean_ (no unsaved changes), _modified_, and _transient_ (Dired, Magit, compilation, etc.).
 2. **Handle modified buffers** — based on `agent-harbor-on-switch-modified` (default: `prompt`; alternatives `stash`, `keep`, `kill`):
@@ -250,9 +267,9 @@ When the user focuses a different task in the side window, `agent-harbor-workspa
    - `stash`: save modified buffer contents to a per-task scratch location (`~/.cache/agent-harbor/emacs-stash/<task-id>/`) and revert. Restored on next focus.
    - `keep`: leave them open; the user may end up with buffers from two branches active simultaneously (rare but valid).
    - `kill`: silently revert (after saving). Aggressive; not the default.
-3. **Ask the daemon for the change manifest.** If Emacs runs inside an agent-harbor sandbox, the same call also performs the OS-level retarget (`POST /api/v1/sessions/<new-task>/sandbox-retarget`). Otherwise, it calls `POST /api/v1/sessions/<new-task>/sandbox-diff?from=<old>&to=<new>` to obtain just the manifest.
-4. **Compute the new branch path** from the daemon's task record (e.g. `/mnt/agentfs/branches/<branch-id>/`).
-5. **Re-root the frame's project** — set `default-directory` of the frame's selected window to the new branch path; clear `project-current`'s cache via `(project-forget-projects-under old-path)`; add the new path with `(project-remember-project)`.
+3. **Ask the daemon for the change manifest** with `POST /api/v1/sessions/<new-task>/sandbox-diff?from=<old>&to=<new>` when both branch ids are known.
+4. **Compute the target branch root** from the daemon's task record. Prefer the real mount path (e.g. `/mnt/agentfs/branches/<branch-id>/`) when available; otherwise use the BranchFS virtual root `agent-harbor://branch/<branch-id>/`.
+5. **Re-root the frame's project** — set `default-directory` of the frame's selected window to the real path or virtual root; clear `project-current`'s cache via `(project-forget-projects-under old-root)` where possible; add the new root with `(project-remember-project)` when `project.el` accepts it.
 6. **Drive buffer refresh off the manifest.** For each `(:path P :kind K)`:
    - `K = modified`: if a file-visiting buffer exists at `<old>/P`, find its `<new>/P` counterpart; if it exists and the buffer is clean, call `(revert-buffer-quick)`; otherwise honour the modified-buffer policy from step 2.
    - `K = added`: nothing to revert; refresh the Dired buffer for the parent dir if visible via `(dired-revert)`.
@@ -268,17 +285,35 @@ When the user focuses a different task in the side window, `agent-harbor-workspa
 
 - Re-rooting _all frames_ of the running Emacs instance. The package re-roots the _frame_ the user invokes the switch from. Multiple frames at different tasks are supported (and recommended for users who juggle ≥3 tasks).
 - Magically migrating running shell/term/eshell processes across branches. Active shell buffers are _not_ reverted — their CWD remains where the user left it. The user can manually `cd` or open a new shell with `C-c h s` (binding for `agent-harbor-open-agent-shell`, which opens a shell rooted at the focused task's branch).
-- Bypassing AgentFS's design: like the VS Code spec, this spec does _not_ attempt live in-process remapping of a fixed path. Each branch lives at its own filesystem path; the frame just changes which path it cares about.
+- Bypassing AgentFS's design: like the VS Code spec, this spec does _not_ attempt live in-process remapping of a fixed path. Each branch lives at its own filesystem path or BranchFS URI; the frame just changes which root it cares about.
+
+### BranchFS file-name handler [status:proposed]
+
+`agent-harbor-branchfs.el` registers an Emacs file-name handler for
+`agent-harbor://...` names and, optionally, a TRAMP-style method. It implements
+the file operations normal editing needs:
+
+- `insert-file-contents`, `write-region`, `file-attributes`, `file-exists-p`,
+  `directory-files`, `file-name-completion`, `make-directory`, `delete-file`,
+  `delete-directory`, `rename-file`, `copy-file`, and `set-file-modes` where
+  the daemon can support them.
+- `file-notify-add-watch` backed by daemon branch-update events when available.
+- `process-file` / `start-file-process` only when the branch can be mapped to a
+  real local path or a future daemon execution endpoint. Until then, shells,
+  Magit, Eglot, compilation, and debuggers should prefer real branch paths.
+
+Mutations call the BranchFS REST write endpoints with expected-head metadata.
+Stale writes raise `file-error` with conflict details instead of overwriting the
+agent's latest branch head. Immutable snapshot/base names and read-only share
+tokens throw a permission error from every mutating operation.
 
 ### Cross-task file open [status:proposed]
 
 When the user clicks a card from a task that is _not_ the current frame's focus:
 
-- Default behaviour (`agent-harbor-cross-task-files: 'preview`): open the file in a _read-only_ buffer. For local branch paths this can be a normal `find-file-read-only` buffer; for snapshots, remote branches, or Emacs instances that are not rooted in the branch, it uses an `agent-harbor://branch/<bid>/<path>` or `agent-harbor://snapshot/<sid>/<path>` virtual filename backed by daemon reads. The buffer has a header-line warning _"Read-only preview from task <id>. M-x agent-harbor-switch-to-task to focus."_
-- With `agent-harbor-cross-task-files: 'switch`: re-root the frame to the foreign task and then open the file normally.
+- Default behaviour (`agent-harbor-cross-task-files: 'preview`): open the file in a _read-only_ buffer. For local branch paths this can be a normal `find-file-read-only` buffer; for snapshots, remote branches, or Emacs instances that are not rooted in the branch, it uses an immutable BranchFS virtual filename backed by daemon reads. The buffer has a header-line warning _"Read-only preview from task <id>. M-x agent-harbor-switch-to-task to focus."_
+- With `agent-harbor-cross-task-files: 'switch`: re-root the frame to the foreign task and then open the file normally. If the branch is virtual, normal editing is backed by the BranchFS file-name handler.
 - With `agent-harbor-cross-task-files: 'new-frame`: open a new Emacs frame, re-root it to the foreign task, and open the file there.
-
-The virtual preview path is implemented with Emacs's file-name handler machinery (`file-name-handler-alist`), in the same spirit as TRAMP but scoped to read-only Agent Harbor content. The handler asks the daemon for file bytes and metadata, maps to the real branch path when that path is local and safe to expose, and otherwise keeps the buffer daemon-backed. Preview buffers are intentionally not primary project roots: shells, Magit, Eglot/LSP, and many file-local workflows should use the real branch path by switching focus or opening a new frame.
 
 ## Magit / vc Integration [status:proposed]
 
@@ -303,7 +338,7 @@ The package registers an `ah://` org-link handler:
 
 Clicking `[[agent-harbor:task/<id>]]` in any Org buffer focuses the corresponding task in the current frame's side window. `emacsclient` handler registration (`agent-harbor://...` from the OS) is documented in [Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md) and routes through `emacsclient -e "(agent-harbor-uri-open \"...\")"`.
 
-The handler also accepts `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs, which may carry `?host=` and `?token=` query parameters for cross-machine imports per [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md). For these, `agent-harbor-uri-open` asks the daemon to ensure the identifier is locally mounted (lazy-fetching blobs as needed) and then `find-file`s the resulting path — from Emacs's perspective the foreign branch is just another directory on the user's filesystem. Imports take a deferred form: the URI handler returns immediately and the side-window timeline surfaces a _"Fetching branch …"_ notification that resolves to a _"Branch ready: open"_ link when the manifest plus the prefetch warm-up set is materialized.
+The handler also accepts `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs, which may carry `?host=` and `?token=` query parameters for cross-machine imports per [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md). For these, `agent-harbor-uri-open` asks the daemon to ensure the identifier is reachable (lazy-fetching blobs as needed). If the daemon returns a local mount, Emacs `find-file`s the resulting path; otherwise branch URLs open through the BranchFS file-name handler and snapshot URLs open through an immutable handler path. Imports take a deferred form: the URI handler returns immediately and the side-window timeline surfaces a _"Fetching branch …"_ notification that resolves to a _"Branch ready: open"_ link when the manifest plus the prefetch warm-up set is materialized.
 
 ## Configuration
 

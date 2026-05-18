@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M8 window-per-task workflow proof. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
-  :last_updated: 2026-05-16
-  :current_milestone: M8
-  :executive_summary: M0-M7 are implemented through the VS Code extension scaffold, daemon PID-file discovery, auto-start, status-bar smoke coverage, read-only sidebar webview, inline task-entry flow, and sidebar reply/feedback flow with real-editor/real-daemon WDIO evidence. M7 now proves immediate and delayed feedback completion is gated by the editor-submitted REST response; richer editor UI milestones still require their own E2E proof and live-retarget remains probe-gated.
+  :next_steps: Start M49 BranchFS mutating REST API, then M50-M51 editor provider upgrades. Treat M34/M35/M37/M38 as superseded historical retarget work and remove/deprecate those code paths in M52 after BranchFS E2E coverage is green.
+  :last_updated: 2026-05-18
+  :current_milestone: M49
+  :executive_summary: M0-M48 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, and degraded OS-retarget experiments. 2026-05-18 research confirmed every targeted editor family has read/write remote/protocol filesystem precedent: VS Code FileSystemProvider/Remote-SSH, Emacs TRAMP/file-name handlers, and Vim/Neovim netrw/BufRead-BufWrite handlers. The implementation plan now pivots from OS-level live retarget to read/write BranchFS protocol providers for branch heads, with immutable snapshot/base previews and M52 retirement of the old retarget feature.
   :END:
 
 * Introduction
@@ -44,35 +44,24 @@
   black-box editor scenario before a user-visible milestone is marked complete.
 
   *Dependency graph (high level).* M0–M3 are foundation; every editor depends on
-  them. *Retarget-capable sandbox prototyping (M34/M35) runs in parallel with
-  the editor MVPs from day one* — these milestones are the highest-uncertainty
-  work in the plan, and their results (observed FD survival, watcher behavior,
-  cache invalidation semantics) directly inform the optional per-editor Model B
-  integration milestones (M37/M38). They are deliberately frontloaded so the
-  sandboxed power-user path can be designed against empirically-characterized
-  OS primitives rather than spec-derived guesses. They are not prerequisites for
-  the ordinary user-launched editor model: Model A branch windows, Model D
-  multi-root branch folders, and Model C virtual previews carry the main UX.
-  *macOS does not get a Model B probe or integration*: Model B on macOS would
-  require launching the IDE under an AH-controlled chroot wrapper, which we do
-  not require of end users. macOS gets branch windows, multi-root workspaces
-  where the editor supports them, and virtual previews. M36 is retained as a
-  decision-record milestone documenting why live retarget is absent.
-  Cross-machine sharing (M28–M33, M39–M40) is an independent long-running track.
-  The three editor MVPs (M4–M8 VS Code, M9–M12 Emacs, M13–M16 Vim) develop in
-  parallel once foundation lands.
+  them. Cross-machine sharing (M28–M33, M39–M40) remains the content-addressed
+  substrate for remote branches. The 2026-05-18 editor protocol research
+  supersedes the live-retarget track: VS Code, Emacs, and Vim/Neovim all have
+  read/write remote or virtual filesystem mechanisms, so the plan now builds a
+  read/write BranchFS layer instead of an OS-level retarget feature. M34/M35
+  remain historical feasibility probes; M37/M38 remain degraded implementation
+  evidence to remove. The active pivot track is M49-M52: mutating BranchFS REST,
+  VS Code provider/workspace support, Emacs/Vim read-write protocol handlers,
+  and retirement of the retarget endpoints/config/tests.
 
   #+begin_example
   Foundation (M0-M3)
         │
-        ├──── (PARALLEL TRACK, START EARLY) Live-retarget prototypes
-        │       ├──── Linux AH-launched open_tree+move_mount + probe binary (M34)
-        │       ├──── Windows AH-launched ProcessDeviceMap + probe binary (M35)
-        │       ├──── macOS: Model B not supported (M36 = decision record)
-        │       └──── Optional per-editor Model B integration (M37 VS Code Linux/Windows,
-        │            M38 Emacs/Vim retarget-capable sandbox mode Linux/Windows)
-        │       FEEDBACK: the probe binaries' characterization reports feed
-        │                back into editor PRDs and constrain Model B's design
+        ├──── Historical live-retarget research
+        │       ├──── Linux AH-launched open_tree+move_mount probe (M34, superseded)
+        │       ├──── Windows ProcessDeviceMap probe (M35, superseded)
+        │       ├──── macOS: no AH-controlled retarget UX (M36 decision record)
+        │       └──── Degraded editor integrations (M37/M38, superseded by BranchFS)
         │
         ├──── VS Code MVP (M4-M8) ──── Model C/SCM/URI (M21-M24) ──── Model D + chat sessions (M25,M26)
         │
@@ -88,6 +77,12 @@
         │       ├──── Editor URL handling (M31)
         │       ├──── AHR slim mode (M32) + full mode (M33)
         │       └──── Rendezvous + capability tokens (M39-M40)
+        │
+        ├──── BranchFS protocol pivot
+        │       ├──── Mutating REST API + generated clients (M49)
+        │       ├──── VS Code read/write FileSystemProvider + protocol workspace (M50)
+        │       ├──── Emacs/Vim read/write virtual filesystem handlers (M51)
+        │       └──── Retire/deprecate OS retarget code paths (M52)
         │
         ├──── Vim 9 fallback (M41)
         │
@@ -160,9 +155,10 @@
     | Chunked-blob threshold    | 1 MiB                               | Reasonable for partial fetch + dedup                   |
     | Manifest serialization    | JSON (Cap'n Proto later)            | Phase 1 simplicity; binary later if size demands       |
     | Sync transport            | HTTP/1.1 over existing daemon       | Reuse ah webui's REST surface; no new transport        |
-    | Linux retarget primitive  | AH-launched open_tree(2) + move_mount(2) | Requires a retarget-capable user + mount namespace created before editor launch |
-    | Windows retarget primitive| AH-launched NtSetInformationProcess(ProcessDeviceMap) | Requires an AH-owned device map and child propagation characterization |
-    | macOS retarget primitive  | _Not supported_                    | Model B requires AH-controlled IDE launch (chroot-at-wrapper); rejected as a user-experience requirement |
+    | BranchFS REST mutations   | HTTP raw bytes + JSON metadata      | Powers read/write editor filesystem providers          |
+    | VS Code BranchFS          | =FileSystemProvider=                | Same read/write abstraction as remote/virtual workspaces |
+    | Emacs BranchFS            | =file-name-handler-alist= / TRAMP-style method | Native transparent file reads/writes and directory ops |
+    | Vim/Neovim BranchFS       | =BufReadCmd= / =BufWriteCmd= autocmds | Matches netrw-style protocol file editing             |
 
 * Milestones
 
@@ -331,26 +327,27 @@
 
    Add the REST endpoints the editor extensions consume for the editor-level
    coordination flows described across the PRDs. Crucially the
-   =sandbox-retarget= endpoint computes and returns the branch-diff manifest —
-   the canonical signal the editors use to drive surgical refresh on task
-   switch, replacing OS-level FS notifications which are inadequate across the
-   swap (per the per-OS feasibility analysis).
+   =sandbox-diff= endpoint computes and returns the branch-diff manifest — the
+   canonical signal the editors use to drive surgical refresh on task switch.
+   The implemented =sandbox-retarget= endpoint is now a legacy compatibility
+   route that returns the same manifest shape for historical retarget tests.
 
 *** Goal
 
     - =ah webui= serves the new endpoints with documented response shapes.
     - The manifest's =changes[]= array matches the shape every editor's
-      =RetargetVM= consumes (=added=, =modified=, =deleted=, =tree-replaced=).
+      =BranchFocusVM= consumes (=added=, =modified=, =deleted=, =tree-replaced=).
 
 *** Deliverables
     - [X] =POST /api/v1/sessions/<task-id>/sandbox-retarget= — request:
       ={ editor_pid, current_branch_id }=; response: the change manifest plus
       bookkeeping (=from_branch=, =to_branch=, =retargeted=).
     - [X] =POST /api/v1/sessions/<task-id>/sandbox-diff= (=?from=<id>&to=<id>=) —
-      returns the same manifest without performing a retarget; used by Model C.
+      returns the same manifest without performing a retarget; used by branch
+      focus and BranchFS refresh flows.
     - [X] =POST /api/v1/sessions/<task-id>/stash= — stores a buffer's dirty
       contents under =.ah/stash/<task-id>/<basename>= keyed by =editor_pid=;
-      used by Model B's graceful-refresh stash mode.
+      used by dirty-buffer switch/stash flows.
     - [X] OpenAPI spec entries + integration into =specs/Public/REST-Service/API.md=.
     - [X] Document that branch file preview is an external dependency provided
       by Complete-REST-API M8, not an editor-owned endpoint.
@@ -1615,9 +1612,13 @@
 
 ** M34: Retarget-capable sandbox prototype + characterization — Linux
    :PROPERTIES:
-   :status: blocked
+   :status: superseded
    :depends_on: M3
    :END:
+
+   *Superseded 2026-05-18 by the BranchFS protocol pivot (M49-M52).* Keep this
+   section as historical feasibility evidence only. New editor work must not
+   depend on Linux OS-level retarget success.
 
    *Frontloaded with the editor MVPs.* Implements and characterizes only the
    AH-launched Linux retarget path: the editor must already be running in an
@@ -1741,9 +1742,13 @@
 
 ** M35: Retarget-capable sandbox prototype + characterization — Windows
    :PROPERTIES:
-   :status: blocked
+   :status: superseded
    :depends_on: M3
    :END:
+
+   *Superseded 2026-05-18 by the BranchFS protocol pivot (M49-M52).* Keep this
+   section as historical feasibility evidence only. New editor work must not
+   depend on Windows device-map retarget success.
 
    *Frontloaded with the editor MVPs.* Implements
    =NtSetInformationProcess(ProcessDeviceMap)= retarget for AH-launched
@@ -1875,9 +1880,13 @@
 
 ** M37: VS Code Model B — retarget-capable graceful refresh (Linux + Windows)
    :PROPERTIES:
-   :status: degraded
+   :status: superseded
    :depends_on: M34 M35 M5
    :END:
+
+   *Superseded 2026-05-18 by VS Code BranchFS protocol workspace work (M50) and
+   retarget retirement (M52).* The implementation and tests below are degraded
+   evidence to replace, not a product path to complete.
 
    Wire VS Code's =GracefulRefreshVM= and graceful-refresh sequence to call
    =sandbox-retarget= and apply the returned manifest (close FDs, revert
@@ -1947,9 +1956,13 @@
 
 ** M38: Emacs + Vim retarget-capable sandbox mode under Model B (Linux + Windows)
    :PROPERTIES:
-   :status: degraded-blocked
+   :status: superseded
    :depends_on: M12 M16 M34 M35
    :END:
+
+   *Superseded 2026-05-18 by Emacs/Vim BranchFS protocol handlers (M51) and
+   retarget retirement (M52).* The implementation and tests below are degraded
+   evidence to replace, not a product path to complete.
 
    Optional power-user mode where Emacs or Neovim is launched inside an AH
    retarget-capable sandbox and the daemon retargets the mount under it.
@@ -2831,3 +2844,258 @@
       description: Full pre-commit hook sweep with repo-local temp/cache environment
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, SPDX/addlicense, milestone lint, taplo, and webui type-check. Pre-existing generated =request.json= files remained dirty and were not staged.
+
+** M49: BranchFS mutating REST API for editor filesystem providers
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: M8 M28 M29 M30 M40
+   :END:
+
+   Add the daemon-side write surface that makes editor virtual filesystems
+   genuinely useful for branch heads. Current code only implements
+   =GET /api/v1/branches/:id/files/*path= and the VS Code provider is
+   read-only. M49 introduces file write, directory creation, delete, and
+   rename/move operations with expected-head conflict guards.
+
+*** Goal
+
+    - VS Code, Emacs, and Vim/Neovim can perform ordinary filesystem writes
+      through REST against a mutable AgentFS branch head.
+    - Snapshots, branch-base views, and read-only share tokens remain immutable.
+    - Stale editor writes fail with an explicit conflict instead of silently
+      overwriting agent or human changes.
+
+*** Implementation guidance
+
+    - Extend =crates/ah-rest-api-contract= with BranchFS mutation request and
+      response types, including current/expected head identifiers and OpenAPI
+      schemas.
+    - Extend =AgentFsSnapshotManager= in
+      =crates/ah-rest-server/src/agentfs_snapshots.rs= with:
+      =write_branch_file=, =create_branch_directory=, =delete_branch_path=, and
+      =move_branch_path=. The implementation must update the branch head
+      atomically by creating a new snapshot/content root and preserving base
+      snapshot metadata.
+    - Add handlers in =crates/ah-rest-server/src/handlers/branches.rs= and
+      routes in =crates/ah-rest-server/src/server.rs=:
+      - =PUT /api/v1/branches/:id/files/*path= for raw byte create/replace.
+      - =POST /api/v1/branches/:id/directories/*path= for mkdir.
+      - =DELETE /api/v1/branches/:id/files/*path= for file or empty-directory
+        deletion.
+      - =POST /api/v1/branches/:id/moves= for rename/move with ={from,to,overwrite}=.
+    - Honor =If-Match= and/or =X-AH-Expected-Head= on every mutation. Return
+      =412 Precondition Failed= with Problem+JSON current/expected head details
+      on stale writes; return =403= for immutable resources; return =409= for
+      path conflicts.
+    - Extend the TypeScript REST client and the Emacs/Lua REST helper layers
+      with matching methods. Generated/OpenAPI tests must cover the new routes.
+    - For imported remote branches, support two explicit modes: read-only import
+      unless the share token grants write; write-capable imports either proxy
+      the mutation to the source daemon and verify the returned head, or create
+      a clearly labeled local writable fork with =forkedFrom= metadata. The mode
+      must be visible in =GET /agentfs/branches/:id/status= so editors can label
+      the workspace honestly.
+
+*** Verification
+
+    - test_name: e2e_branchfs_write_file_round_trip
+      file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_mutations.rs
+      description: Start a real REST daemon, create snapshot+branch, PUT a new file and overwrite it, GET the file bytes back, verify the branch head snapshot/content id changes and branch diff reports the modification
+      status: planned
+    - test_name: e2e_branchfs_conflict_expected_head
+      file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_mutations.rs
+      description: Two clients read the same branch head; client A writes; client B writes with stale If-Match and receives 412 with current/expected head details; original client A bytes remain intact
+      status: planned
+    - test_name: e2e_branchfs_tree_mutations
+      file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_mutations.rs
+      description: mkdir, write nested file, rename directory/file, delete file, delete empty directory, and verify manifest, diff, and file reads after each operation
+      status: planned
+    - test_name: e2e_branchfs_readonly_rejections
+      file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_mutations.rs
+      description: Mutating a snapshot/base/read-only imported branch returns 403 and leaves branch/snapshot content unchanged
+      status: planned
+    - test_name: e2e_branchfs_remote_write_capability
+      file: crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_remote.rs
+      description: Two real daemons share/import a branch with a write-capable token; receiver writes through BranchFS; source-visible or local-fork semantics match the chosen status mode and all blob/head hashes verify
+      status: planned
+
+** M50: VS Code read/write BranchFS provider + protocol workspace
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: M7 M21 M24 M31 M49
+   :END:
+
+   Upgrade the VS Code =agentfs:= provider from read-only preview to a
+   read/write filesystem provider for mutable branch heads, while keeping
+   immutable preview URIs read-only.
+
+*** Goal
+
+    - =vscode.workspace.fs= operations and normal editor save flows work against
+      =agentfs://branches/<id>/...=.
+    - =agentHarbor.workspaceMode = "protocol-branch-workspace"= opens/focuses
+      =agentfs://branches/<id>/= as a VS Code virtual workspace.
+    - The deprecated =single-window-live-retarget= setting no longer calls
+      =sandbox-retarget=; during migration it aliases to protocol workspace with
+      a warning.
+
+*** Implementation guidance
+
+    - Replace the current =isReadonly: true= provider in
+      =ide-plugins/vscode/src/agentfs.ts= with a write-capable provider. Keep
+      per-URI read-only enforcement for snapshots, branch bases, and read-only
+      shares by throwing =vscode.FileSystemError.NoPermissions= from mutating
+      methods.
+    - Implement =writeFile=, =createDirectory=, =delete=, =rename=, and =watch=
+      using the M49 REST client helpers. Emit =onDidChangeFile= for local
+      provider writes and daemon branch-update events.
+    - Add URI parsing for =agentfs://branches/=, =agentfs://snapshots/=,
+      =agentfs://branch-bases/=, and =agentfs://shares/=.
+    - Update =workspace-folders.ts= / workspace mode handling to add
+      =protocol-branch-workspace= and deprecate =single-window-live-retarget=.
+      Remove =sandbox-retarget= calls from the normal switch-task path.
+    - Declare VS Code =virtualWorkspaces= support in =package.json= and gate
+      disk-path-only commands with a clear virtual-workspace warning plus an
+      =Open real branch path= action when the daemon exposes a local mount.
+    - Update SCM quick-diff URIs to use immutable base/snapshot BranchFS URIs so
+      diffs remain stable while the branch head changes.
+
+*** Verification
+
+    - test_name: e2e_vscode_branchfs_provider_write_round_trip
+      file: ide-plugins/vscode/test/wdio/specs/workspace/branchfs-provider.e2e.ts
+      description: Launch real VS Code with the extension and a real daemon; open an agentfs branch file, edit and save it, then verify through REST and a fresh editor read that branch bytes/head/diff changed
+      status: planned
+    - test_name: e2e_vscode_branchfs_tree_operations
+      file: ide-plugins/vscode/test/wdio/specs/workspace/branchfs-provider.e2e.ts
+      description: Exercise VS Code workspace.fs createDirectory/writeFile/rename/delete against agentfs://branches/<id>/ and verify daemon manifest/diff after each operation
+      status: planned
+    - test_name: e2e_vscode_protocol_branch_workspace_focus
+      file: ide-plugins/vscode/test/wdio/specs/workspace/protocol-branch-workspace.e2e.ts
+      description: With workspaceMode=protocol-branch-workspace, focusing Task B replaces/focuses the workspace folder URI, opens the requested file, preserves dirty-buffer policy, updates SCM/timeline state, and records zero sandbox-retarget calls
+      status: planned
+    - test_name: e2e_vscode_remote_branchfs_write
+      file: ide-plugins/vscode/test/wdio/specs/scenarios/remote-branchfs-write.e2e.ts
+      description: Two real daemons share/import a write-capable branch; VS Code opens the imported BranchFS workspace, saves an edit, and the source-visible or local-fork result matches M49 status semantics
+      status: planned
+    - test_name: e2e_vscode_branchfs_readonly_guard
+      file: ide-plugins/vscode/test/wdio/specs/workspace/branchfs-provider.e2e.ts
+      description: Opening a snapshot/base/read-only share shows a read-only banner and write/save/delete attempts fail with VS Code NoPermissions without mutating daemon state
+      status: planned
+
+** M51: Emacs and Vim/Neovim read/write BranchFS handlers
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: M12 M16 M31 M49
+   :END:
+
+   Add native read/write protocol-file support to the terminal/editor family
+   packages. Emacs uses file-name handlers / optional TRAMP-style names;
+   Neovim/Vim use protocol autocmds similar to netrw.
+
+*** Goal
+
+    - Emacs can =find-file=, edit, save, rename, delete, and list
+      =agent-harbor://branch/<id>/...= paths through normal file APIs.
+    - Neovim/Vim can =:edit= and =:write= =agent-harbor://branch/<id>/...=
+      buffers, and can browse/create/delete/rename via the Agent Harbor explorer.
+    - Snapshot/base/read-only share paths are immutable in both editor families.
+
+*** Implementation guidance
+
+    - Add =ide-plugins/emacs/agent-harbor-branchfs.el= and wire it from
+      =agent-harbor.el=. Register =file-name-handler-alist= entries for
+      =agent-harbor://= and, if the UX works cleanly, a TRAMP-style
+      =/agent-harbor:<branch>:/path= method.
+    - Implement Emacs handler operations for reads, writes, directory listing,
+      completion, attributes, mkdir, delete, rename/copy, and read-only
+      permission errors. Map process operations only when a real local branch
+      path or daemon execution endpoint exists.
+    - Add =ide-plugins/nvim/lua/agent-harbor/branchfs.lua= and Vimscript
+      fallback handlers. Register =BufReadCmd=, =BufWriteCmd=, =FileReadCmd=,
+      =FileWriteCmd=, and explorer commands for =agent-harbor://= URIs.
+    - Extend Emacs/Lua/Vim REST helpers with M49 mutations and conflict error
+      decoding. Stale writes must leave buffers modified and show exact conflict
+      evidence.
+    - Update cross-task switch behavior so virtual branches open writable
+      BranchFS buffers under =switch= and immutable buffers under =preview=.
+      Remove =sandbox-retarget= calls from normal Emacs/Neovim focus paths.
+
+*** Verification
+
+    - test_name: scenario_emacs_branchfs_write_round_trip
+      file: tests/ide-e2e/emacs/tests/scenario_branchfs_write.rs
+      description: Launch real batch/PTY Emacs with the package, find-file an agent-harbor://branch URI, edit/save bytes, verify daemon branch head/diff/readback, then reopen through Emacs and verify bytes
+      status: planned
+    - test_name: scenario_emacs_branchfs_tree_operations
+      file: tests/ide-e2e/emacs/tests/scenario_branchfs_write.rs
+      description: Exercise file-name-handler directory listing, mkdir, rename, delete, completion, and read-only rejection against real daemon state
+      status: planned
+    - test_name: scenario_neovim_branchfs_write_round_trip
+      file: tests/ide-e2e/vim/tests/scenario_branchfs_write.rs
+      description: Launch real headless Neovim with the plugin, :edit an agent-harbor://branch URI, :write new bytes, verify daemon branch head/diff/readback, then reopen through Neovim and verify bytes
+      status: planned
+    - test_name: scenario_vim_branchfs_fallback_write_round_trip
+      file: tests/ide-e2e/vim/tests/scenario_branchfs_vim_fallback.rs
+      description: Run Vim 9 fallback autocmds against a real daemon and prove read/write or, where Vim fallback remains read-limited, an explicit documented limitation with skipped write UX absent from advertised capabilities
+      status: planned
+    - test_name: scenario_emacs_neovim_remote_branchfs_write
+      file: tests/ide-e2e/{emacs,vim}/tests/scenario_remote_branchfs_write.rs
+      description: Two real daemons share/import a write-capable branch; Emacs and Neovim each write through BranchFS and verify source-visible or local-fork semantics, hashes, and zero sandbox-retarget calls
+      status: planned
+
+** M52: Retire OS-level editor retarget feature
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: M50 M51
+   :END:
+
+   Remove or hard-deprecate the old OS-level retarget feature after the
+   read/write BranchFS provider path is green in all editor families.
+
+*** Goal
+
+    - No supported editor workflow calls =sandbox-retarget=.
+    - Public docs, settings, tests, and extension code present BranchFS protocol
+      workspaces/handlers as the single-window remote/virtual branch model.
+    - Historical retarget research remains findable but cannot be mistaken for a
+      product commitment.
+
+*** Implementation guidance
+
+    - Remove =single-window-live-retarget= as an active setting in VS Code. If a
+      compatibility release is needed, map it to =protocol-branch-workspace= and
+      emit a deprecation warning before full removal.
+    - Remove or quarantine =ide-plugins/vscode/src/graceful-refresh.ts=,
+      live-retarget WDIO specs, Emacs/Neovim sandboxed retarget paths, and
+      retarget-only CLI UX. Keep only shared manifest consumption that BranchFS
+      still needs.
+    - Change =POST /api/v1/sessions/:id/sandbox-retarget= to either return
+      =410 Gone= with migration guidance or require
+      =AH_ENABLE_LEGACY_SANDBOX_RETARGET=1= for one compatibility release.
+    - Audit =crates/ah-rest-server/src/editor_retarget.rs=,
+      =crates/ah-sandbox-windows= device-map retarget code, and
+      =tests/ide-e2e/retarget-probe=. Delete dead code that has no remaining
+      sandbox use; preserve separate sandbox capabilities that are still used by
+      agent execution tests.
+    - Update Editor Support specs, REST docs, docs site, and troubleshooting so
+      retarget appears only under historical notes.
+
+*** Verification
+
+    - test_name: verify_no_editor_sandbox_retarget_calls
+      file: tests/ide-e2e/harness/tests/no_retarget_calls.rs
+      description: Static and runtime checks prove VS Code, Emacs, and Neovim normal focus/switch/write scenarios record zero sandbox-retarget calls; only legacy-gated tests may mention the endpoint
+      status: planned
+    - test_name: e2e_vscode_emacs_neovim_branchfs_switch_matrix
+      file: tests/ide-e2e/scenarios/branchfs-switch-matrix.yaml
+      description: The three real editors switch among local branch path, remote BranchFS branch, and immutable snapshot; writes succeed only on mutable branch heads and all SCM/timeline state follows the selected branch
+      status: planned
+    - test_name: rest_sandbox_retarget_deprecated
+      file: crates/ah-rest-server/tests/editor_retarget_deprecation.rs
+      description: sandbox-retarget returns the chosen deprecation response by default and cannot be accidentally used as a success path; legacy gate behavior, if retained, is explicit
+      status: planned
+    - test_name: full_regression_suite
+      file: workspace
+      description: =just test-rust=, =just lint-rust=, editor WDIO/PTY suites touched by M50-M52, and =prek run= pass with no ignored/weakened BranchFS tests
+      status: planned

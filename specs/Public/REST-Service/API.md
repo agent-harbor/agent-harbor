@@ -1540,6 +1540,22 @@ Implemented M8 AgentFS branch endpoints:
 - `GET /api/v1/branches/{id}/diff` — convenience that computes the diff between the branch's base snapshot and its head. Equivalent to `/snapshots/{base}/diff?against={head}`.
 - `GET /api/v1/branches/{id}/files/{path}` — read file content from the selected branch head snapshot, with path traversal protection and byte `Range` support.
 
+Planned Editor-Support BranchFS mutation endpoints:
+
+- `PUT /api/v1/branches/{id}/files/{path}` — create or replace a file in the branch head. Request body is raw bytes; `Content-Type` is preserved as metadata when useful. Clients SHOULD send `If-Match: "<head-snapshot-or-manifest-etag>"` or `X-AH-Expected-Head: <snapshot-id>` so stale writes fail with `412 Precondition Failed`.
+- `POST /api/v1/branches/{id}/directories/{path}` — create a directory. Supports idempotent success when the directory already exists and `X-AH-Idempotent: true` is supplied; otherwise existing non-directory paths return `409 Conflict`.
+- `DELETE /api/v1/branches/{id}/files/{path}` — delete a file or empty directory from the branch head, with the same expected-head guards as `PUT`.
+- `POST /api/v1/branches/{id}/moves` — rename/move a file or directory with body `{ "from": "old/path", "to": "new/path", "overwrite": false }`.
+
+All BranchFS mutations return the updated `AgentFsBranchInfo`, including the new
+head snapshot id/content id and an ETag clients can use on the next mutation.
+Snapshot, branch-base, and read-only share resources reject mutations with
+`403 Forbidden`. Stale expected-head values return `412 Precondition Failed`
+with Problem+JSON details that include the current head and the client's
+expected head. These endpoints are the daemon side of the editor
+`FileSystemProvider`, Emacs file-name handler, and Vim/Neovim `BufWriteCmd`
+implementations.
+
 Implemented Editor-Support M29 AgentFS sync endpoints:
 
 - `GET /api/v1/agentfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors.
@@ -3553,6 +3569,10 @@ claims that an endpoint exists.
 | implemented | DELETE /api/v1/branches/{id}                            | ah branch delete <BRANCH_ID>                                                | -                                                                                |
 | implemented | GET /api/v1/branches/{id}/diff                          | ah branch diff <BRANCH_ID>                                                  | -                                                                                |
 | implemented | GET /api/v1/branches/{id}/files/{path}                  | ah branch file <BRANCH_ID> <PATH>                                           | -                                                                                |
+| proposed    | PUT /api/v1/branches/{id}/files/{path}                  | ah branch file put <BRANCH_ID> <PATH>                                       | Raw byte write with expected-head/ETag conflict guard                            |
+| proposed    | DELETE /api/v1/branches/{id}/files/{path}               | ah branch file delete <BRANCH_ID> <PATH>                                    | Delete file or empty directory with expected-head/ETag conflict guard            |
+| proposed    | POST /api/v1/branches/{id}/directories/{path}           | ah branch mkdir <BRANCH_ID> <PATH>                                          | Create directory for editor filesystem providers                                 |
+| proposed    | POST /api/v1/branches/{id}/moves                        | ah branch mv <BRANCH_ID> <FROM> <TO>                                        | Rename/move file or directory; optional overwrite flag                           |
 | implemented | GET /api/v1/agentfs/blobs/{algorithm}/{hash}            | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                         |
 | implemented | GET /api/v1/agentfs/branches/{id}/manifest              | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
 | implemented | GET /api/v1/agentfs/snapshots/{id}/manifest             | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
@@ -3694,28 +3714,29 @@ capability surface and the knobs it auto-fills.
 are daemon REST/SSE clients with their own dedicated endpoints — most
 notably:
 
-- `POST /api/v1/sessions/{taskId}/sandbox-retarget` — compute the
-  editor-refresh branch change manifest from the caller's current branch to
-  the task/session's current AgentFS branch. Current M3 implementations return
-  `retargeted: false` with `retarget_status: "manifest-only"` because
-  OS-level live retarget remains probe-gated by default; they do not pretend a
-  mount or process retarget occurred. Linux M34 builds may attempt the live
-  retarget only when `AH_ENABLE_LINUX_SANDBOX_RETARGET=1`; missing
-  `CAP_SYS_ADMIN`, namespace, kernel, or path preconditions return
-  `retarget_status: "blocked"` with the reason in `retarget_message`.
+- `POST /api/v1/sessions/{taskId}/sandbox-retarget` — legacy compatibility
+  endpoint that computes the editor-refresh branch change manifest from the
+  caller's current branch to the task/session's current AgentFS branch. This is
+  deprecated as a product feature; new editor clients use BranchFS provider
+  operations plus `sandbox-diff`. Current implementations return
+  `retargeted=false` with `retarget_status: "manifest-only"` unless all historical
+  retarget preconditions pass; removal/narrowing is tracked by the Editor
+  Support retirement milestone.
 - `POST /api/v1/sessions/{taskId}/sandbox-diff?from=<branchId>&to=<branchId>` —
-  read-only branch-diff manifest for cross-task preview without a retarget
-  attempt.
+  branch-diff manifest for branch focus changes and provider refresh without a
+  retarget attempt.
 - `POST /api/v1/sessions/{taskId}/stash?editor_pid=<pid>&path=<path>` —
   store raw dirty-buffer bytes under
   `.ah/stash/<task-id>/<sanitized-basename>/<editor_pid>.buf`.
 - `GET /api/v1/sessions/{taskId}/stash?editor_pid=<pid>&path=<path>` —
   retrieve the same raw bytes. The `editor_pid` is part of the lookup key, so
   one editor process cannot read another editor process's stashed buffer.
-- `GET /api/v1/branches/{branchId}/files/{path}` — single-file content for
-  VS Code's `FileSystemProvider` cross-task preview. This is implemented by
-  the M8 task-management branch surface; the Editor-Support work consumes it
-  instead of defining a separate file-preview endpoint.
+- `GET /api/v1/branches/{branchId}/files/{path}` plus the planned BranchFS
+  mutation endpoints under `/api/v1/branches/{branchId}` — file content and
+  write/create/delete/rename operations for VS Code's `FileSystemProvider`,
+  Emacs file-name handlers, and Vim/Neovim protocol buffers. The current
+  read endpoint is implemented by the M8 task-management branch surface; the
+  mutation endpoints are planned by Editor-Support BranchFS milestones.
 - The cross-machine sync family at `/api/v1/agentfs/*` — manifests, CAS
   blobs, prefetch, import lifecycle, share-URL issuance. See
   [AgentFS/Cross-Machine-Branch-Sharing.md](../AgentFS/Cross-Machine-Branch-Sharing.md)
@@ -3739,7 +3760,7 @@ Sandbox-retarget and sandbox-diff response shape:
   "to_branch": "ah1b-next",
   "retargeted": false,
   "retarget_status": "manifest-only",
-  "retarget_message": "Change manifest computed; OS-level editor retarget is not implemented in this build and remains probe-gated.",
+  "retarget_message": "Change manifest computed; OS-level editor retarget is deprecated. Use BranchFS provider operations plus sandbox-diff.",
   "changes": [
     { "path": "src/lex/tokenizer.rs", "kind": "modified" },
     { "path": "src/lex/peekable.rs", "kind": "added" },

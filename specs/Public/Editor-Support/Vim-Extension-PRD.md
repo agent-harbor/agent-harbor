@@ -8,7 +8,7 @@ last_updated: 2026-05-18
 
 ## Summary
 
-A plugin (`agent-harbor.nvim`, with a `vim/` compatibility shim) that surfaces Agent Harbor's task management and live agent-activity views inside (Neo)Vim, in a side panel that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [Emacs extension](Emacs-Extension-PRD.md). Selecting an active task in the panel re-roots the current tab/window (`:cd`, file explorer, `:Gstatus`, terminals, search) onto that task's AgentFS branch, while non-focused branches can be inspected through read-only daemon-backed scratch buffers.
+A plugin (`agent-harbor.nvim`, with a `vim/` compatibility shim) that surfaces Agent Harbor's task management and live agent-activity views inside (Neo)Vim, in a side panel that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [Emacs extension](Emacs-Extension-PRD.md). Selecting an active task in the panel re-roots the current tab/window (`:cd`, file explorer, `:Gstatus`, terminals, search) onto that task's AgentFS branch when a real branch path exists, or focuses daemon-backed BranchFS buffers when the branch is remote or intentionally virtual.
 
 Neovim is the primary target — the implementation language is Lua, the UI uses floating windows and extmarks, and async I/O uses Neovim's native `vim.loop` (libuv) and `vim.system`. Vim 9 is supported best-effort with a smaller feature set; details in [Vim 9 Compatibility](#vim-9-compatibility).
 
@@ -207,6 +207,7 @@ ide-plugins/vim/
 ├── lua/agent-harbor/task-entry.lua        ; new-task floating window
 ├── lua/agent-harbor/reply.lua             ; reply input floating window
 ├── lua/agent-harbor/workspace.lua         ; re-rooting, buffer refresh
+├── lua/agent-harbor/branchfs.lua          ; BranchFS BufRead/BufWrite handlers + explorer
 ├── lua/agent-harbor/scm.lua               ; gitsigns / fugitive bridge
 ├── lua/agent-harbor/mux.lua               ; multiplexer dispatch: tmux/zellij/wezterm/kitty/iTerm2/screen/Windows-Terminal
 ├── lua/agent-harbor/uri.lua               ; ah:// URI handler
@@ -238,11 +239,30 @@ A persistent statusline integration shows daemon health (`AH ●` / `AH ◐` / `
 
 ### The Neovim advantage [status:proposed]
 
-This spec assumes Neovim/Vim is **the user's own editor**, run directly by the user — not a process the agent-harbor daemon launched into a sandbox. That keeps the design simple: switching tasks is an editor-level `:tcd` + buffer reload, and never needs an OS-level mount/device-map retarget because every AgentFS branch is already a real path on the user's filesystem. There is no Chromium-sandbox or extension-host constraint to fight.
+Vim and Neovim already have a protocol-file precedent through netrw:
+`scp://`, `sftp://`, and related URL buffers can be read and written with
+ordinary `:edit` / `:write` flows, and netrw provides remote directory browsing.
+Agent Harbor should follow that model with `agent-harbor://...` handlers rather
+than trying to retarget an OS-level workspace path.
 
-If a deployment chooses to launch Neovim _inside_ an AH retarget-capable sandbox (a power-user mode), the OS-level retarget path documented in the [VS Code spec's _Task-to-Workspace Coupling_ section](VS-Code-Extension-PRD.md#task-to-workspace-coupling) applies on Linux and Windows only. This is not a mechanism for retargeting an arbitrary already-running user Neovim; it only applies when AH launched the process with the required namespace/device-map preconditions. The characterization reports are [AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md) and [AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md). macOS does not support Model B or live in-window retarget at all; see [Editor-Support.md](Editor-Support.md) and the shared M36 decision record in [Editor-Support.milestones.org](Editor-Support.milestones.org). The sandboxed-Neovim power-user mode is therefore Linux/Windows-only. The same daemon `sandbox-retarget` endpoint is used; the change-manifest response (see [retarget protocol](Editor-Support.md#the-retarget-protocol)) drives the same surgical refresh described below.
+The plugin supports two branch locations:
 
-Whether or not Neovim is sandboxed, the plugin **does not rely on `:checktime` / `autoread` / `vim.uv.fs_event` to detect the branch change** — none of these reliably fire across an AgentFS-side branch swap, which is the same blind spot that affects VS Code's parcel-watcher and Emacs's `file-notify`. The change manifest is the canonical refresh signal.
+- **Real branch path**: when the daemon reports a mounted branch path, switching
+  tasks is an editor-level `:tcd` + buffer reload. Terminals, LSP roots, git
+  plugins, Telescope/fzf-lua search, and external tools see an ordinary
+  filesystem.
+- **BranchFS protocol buffers**: when the branch is remote, lazily imported, or
+  intentionally virtual, buffers use `agent-harbor://branch/<bid>/<path>` names
+  backed by daemon reads and writes. This gives good file editing and directory
+  browsing, but it is not a full workspace abstraction like VS Code's.
+
+The old sandboxed-Neovim retarget path is no longer a product mode. Existing
+degraded tests and code may remain until the retirement milestone removes them,
+but new work should use BranchFS handlers plus real branch paths.
+
+The plugin **does not rely on `:checktime` / `autoread` / `vim.uv.fs_event` to
+detect the branch change**. The change manifest and BranchFS provider events are
+the canonical refresh signals.
 
 The challenges that remain are editor-side: handling modified buffers gracefully and refreshing the right set of plugin state.
 
@@ -256,9 +276,9 @@ The challenges that remain are editor-side: handling modified buffers gracefully
    - `'stash'`: write each modified buffer to `vim.fn.stdpath('cache') .. '/agent-harbor/stash/<task-id>/<basename>'`, then revert. Restored on next focus.
    - `'keep'`: leave them open.
    - `'kill'`: silently `:edit!` each.
-3. **Ask the daemon for the change manifest**: when sandboxed, `POST /api/v1/sessions/<task-id>/sandbox-retarget` (which also performs the OS-level swap and returns the diff); when unsandboxed, `POST /api/v1/sessions/<task-id>/sandbox-diff?from=<old>&to=<new>` for just the diff.
-4. **Compute the new branch path** from the daemon's task record.
-5. **Update CWD**: `vim.cmd.tcd(new_branch_path)` (tab-local cd) or `vim.cmd.cd(new_branch_path)` (global cd), per `config.cwd_scope`. Default `'tab'`.
+3. **Ask the daemon for the change manifest** with `POST /api/v1/sessions/<task-id>/sandbox-diff?from=<old>&to=<new>` when both branch ids are known.
+4. **Compute the target branch root** from the daemon's task record. Prefer the real mount path; otherwise use the BranchFS virtual root `agent-harbor://branch/<branch-id>/`.
+5. **Update CWD or branch focus**: for real paths, `vim.cmd.tcd(new_branch_path)` (tab-local cd) or `vim.cmd.cd(new_branch_path)` (global cd), per `config.cwd_scope`. For BranchFS virtual roots, update plugin focus state and file-pickers to use the daemon-backed explorer; do not pretend `:cd` can target a non-file URI.
 6. **Drive buffer refresh off the manifest.** For each `{ path = P, kind = K }`:
    - `K = 'modified'`: if a buffer is loaded at `<old>/P` and is clean, `winsaveview()` → `:edit! <new>/P` → `winrestview()` to load the new content while preserving cursor position. (Run as `vim.api.nvim_buf_call(bufnr, function() ... end)`.)
    - `K = 'added'`: no buffer to refresh; for any visible directory listing (`oil.nvim`, `:NvimTreeRefresh`, netrw) on the parent directory, fire a refresh hook.
@@ -277,15 +297,33 @@ The challenges that remain are editor-side: handling modified buffers gracefully
 
 Same exclusions as the Emacs spec: no live in-process remapping of a fixed path; no migration of running shell/terminal processes across branches; no implicit refresh of all Neovim instances (this plugin acts on the current instance only).
 
+### BranchFS protocol handlers [status:proposed]
+
+The plugin registers URL handlers for `agent-harbor://branch/<bid>/...`,
+`agent-harbor://snapshot/<sid>/...`, and base/diff variants:
+
+- Neovim: `BufReadCmd`, `BufWriteCmd`, `FileReadCmd`, `FileWriteCmd`,
+  `BufEnter`, and `BufDelete` autocmds dispatch to Lua BranchFS code.
+- Vim 9 fallback: equivalent Vimscript autocmds call the REST helper layer.
+- Directory browsing uses a small Agent Harbor explorer buffer rather than
+  relying on netrw internals, but the user-visible semantics mirror netrw:
+  list, open, create directory, delete, rename/move, and copy where the daemon
+  grants capability.
+
+Branch head buffers are writable and `:write` calls the BranchFS REST mutation
+endpoints with expected-head metadata. Stale writes surface a conflict message
+and leave the buffer modified. Snapshot/base/read-only share buffers set
+`readonly` and reject writes.
+
 ### Cross-task file open [status:proposed]
 
 When the user activates an `edited`/`read` card from a non-focused task:
 
-- Default behaviour (`config.cross_task_files = 'preview'`): open the file as read-only in a floating window with a banner extmark `Read-only preview from task <id>`. For local branch paths this can read the real file directly; for snapshots, remote branches, or instances not rooted in the branch, the plugin uses an `agent-harbor://branch/<bid>/<path>` or `agent-harbor://snapshot/<sid>/<path>` scratch buffer populated from daemon reads.
-- `'switch'`: re-root the tab to the foreign task, then open the file.
+- Default behaviour (`config.cross_task_files = 'preview'`): open the file as read-only in a floating window with a banner extmark `Read-only preview from task <id>`. For local branch paths this can read the real file directly; for snapshots, remote branches, or instances not rooted in the branch, the plugin uses an immutable BranchFS buffer populated from daemon reads.
+- `'switch'`: re-root the tab to the foreign task, then open the file. If the branch is virtual, normal editing is backed by the BranchFS protocol handler.
 - `'new-tab'`: create a new tab page, `:tcd` to the foreign task's branch, then open the file there.
 
-Preview buffers are not primary workspaces. In Neovim they are read-only buffers with stable `agent-harbor://...` names, `buftype=nofile` unless the daemon maps them to a safe local branch path, and buffer-local metadata that records branch/snapshot identity for diff actions. Vim 9 uses the same read-only scratch-buffer model with fewer UI affordances. Full editing, terminals, LSP roots, and git plugins use the real branch path by switching focus or opening a new tab/window.
+Preview buffers are not primary workspaces. In Neovim they are read-only buffers with stable `agent-harbor://...` names and buffer-local metadata that records branch/snapshot identity for diff actions. Writable BranchFS buffers are primary edit buffers for remote/virtual branch heads, but full terminal, LSP root, and git-plugin parity still requires a real branch path by switching focus or opening a new tab/window when one exists.
 
 ## Git Plugin Integration [status:proposed]
 
@@ -309,7 +347,7 @@ The checkpoint action prompts for a message and posts to `POST /api/v1/sessions/
 
 `agent-harbor://task/<id>` deep links route through `vim.ui.open` registration. On supported platforms (xdg-open / open / Windows shell), the OS-level `agent-harbor://` handler ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)) invokes a small `ah open vim <url>` helper that calls `nvim --remote-expr "luaeval(...)"` on a running Neovim, or `nvim --listen $XDG_RUNTIME_DIR/nvim.sock` to attach.
 
-The handler also accepts `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs, with optional `?host=` and `?token=` query parameters for cross-machine imports per [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md). For these the helper asks the daemon to ensure the identifier is mounted locally and passes the resulting local path to `:tcd` / `:edit` — foreign branches and snapshots become indistinguishable from local paths once the manifest is fetched. The side panel surfaces a _Fetching branch…_ spinner while the daemon is materializing.
+The handler also accepts `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs, with optional `?host=` and `?token=` query parameters for cross-machine imports per [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md). For these the helper asks the daemon to ensure the identifier is reachable. If a local mount is available, it passes the resulting local path to `:tcd` / `:edit`; otherwise branch URLs open through writable BranchFS buffers and snapshot URLs open through immutable BranchFS buffers. The side panel surfaces a _Fetching branch…_ spinner while the daemon is materializing or lazy-fetching.
 
 Inside Neovim, a `:AgentHarborGoto agent-harbor://task/<id>` command (autoloaded) parses the URL and switches focus; the same command handles `agent-harbor://fs/...` URLs by delegating to the daemon's import endpoint.
 

@@ -8,7 +8,7 @@ last_updated: 2026-05-18
 
 ## Summary
 
-A VS Code extension that surfaces Agent Harbor's task management and live agent-activity views inside the editor, packaged so the **same SolidJS components and ViewModels that render those views in the [WebUI](../WebUI-PRD.md) are reused inside a docked sidebar**. The sidebar looks and behaves like the GitHub Copilot Chat sidebar but is wired to the local `ah webui` daemon. Selecting an active task opens, focuses, or adds that task's AgentFS branch as a normal VS Code workspace; non-focused branches are available through read-only virtual previews.
+A VS Code extension that surfaces Agent Harbor's task management and live agent-activity views inside the editor, packaged so the **same SolidJS components and ViewModels that render those views in the [WebUI](../WebUI-PRD.md) are reused inside a docked sidebar**. The sidebar looks and behaves like the GitHub Copilot Chat sidebar but is wired to the local `ah webui` daemon. Selecting an active task opens, focuses, or adds that task's AgentFS branch as a normal VS Code workspace or a BranchFS protocol workspace; non-focused snapshots and cautious cross-task views remain available as read-only previews.
 
 The extension targets stock VS Code, VSCodium, Cursor, and Windsurf — anything that loads VS Code extensions and ships a recent enough API. The build artifact is a single `.vsix`.
 
@@ -104,7 +104,7 @@ The accordion mirrors the WebUI dashboard's session list:
   - Status indicator: `●` running (cyan), `◐` waiting on input (amber), `✓` completed, `✗` failed, `·` queued/paused. Mapped from the same semantic enums the WebUI ViewModels expose.
   - Task title (one line, truncated with ellipsis).
   - Optional inline badge: `needs input!`, `merged`, `N comments`.
-  - **Row actions** on hover (and via keyboard menu): _Focus this task_ (default on click; opens/focuses a branch window, focuses/adds a workspace folder, or retargets only when the current window is AH-launched and retarget-capable), _Open in new window_ (`vscode.openFolder(branchUri, { forceNewWindow: true })` — always available regardless of `workspaceMode`), _Open in WebUI_, _Stop / pause_. The "Open in new window" action is the recommended way to keep a side-by-side view of two tasks even when a retarget-capable sandbox window is enabled.
+  - **Row actions** on hover (and via keyboard menu): _Focus this task_ (default on click; opens/focuses a branch window, focuses/adds a workspace folder, or focuses/replaces a BranchFS protocol workspace), _Open in new window_ (`vscode.openFolder(branchUri, { forceNewWindow: true })` — always available regardless of `workspaceMode`), _Open in WebUI_, _Stop / pause_. The "Open in new window" action is the recommended way to keep a side-by-side view of two tasks.
 - **Filter button** (top-right of the accordion header). Opens a small popover with the WebUI's standard filter set: by status, by repository, by agent.
 - **Drag-to-resize**: vertical resize handle at the bottom of the accordion controls how many task rows are shown before scrolling. State persisted per workspace via VS Code's `Memento` storage.
 - **Order**: blocked-on-input first, then running, then queued, then completed (matching the WebUI Input-Required ordering rules).
@@ -242,7 +242,7 @@ The mapping from agent-harbor concepts to the API:
 
 What the chat-sessions API **does not** give us (and what we therefore keep in the bespoke webview):
 
-- A first-class link between a `ChatSessionItem` and a workspace folder / worktree. Triggering Model D (multi-root) is via a context-menu command on the session, not a capability flag on the API. Same for Model A's "open in new window" and Model B's retarget-capable sandbox command.
+- A first-class link between a `ChatSessionItem` and a workspace folder / worktree. Triggering Model D (multi-root) is via a context-menu command on the session, not a capability flag on the API. Same for Model A's "open in new window" and Model B's BranchFS protocol-workspace command.
 - A way to render the rich diff / hero-card / code-edit-inline-view that the WebUI Task Details page does. Those richer cards remain in the bespoke webview; the chat-session content is a flattened textual log.
 - Customization of the right-hand Changes panel — limited to listing files via `ChatSessionChangedFile`. The bespoke webview retains the WebUI's richer diff/review surface.
 
@@ -263,131 +263,72 @@ A status-bar item shows daemon health (`AH ● connected` / `AH ◐ starting` / 
 ## Task-to-Workspace Coupling
 
 This is the load-bearing design question. The product requirement is that the
-user can launch VS Code however they normally do, while Agent Harbor still
-gives them a coherent view of the branch a task is using. For ordinary
-user-launched VS Code windows, "focus task" must therefore be implemented with
-normal VS Code workspace primitives: open/focus the branch window (Model A),
-add/focus the branch as a multi-root workspace folder (Model D), or show an
-individual file through the read-only `agentfs:` provider (Model C). It must
-not depend on moving the already-running VS Code process into a different
-filesystem namespace.
+user can launch VS Code, Cursor, Windsurf, or VSCodium however they normally do,
+while Agent Harbor still gives them a coherent view of the branch a task is
+using. The new conclusion is that VS Code's existing protocol and remote-file
+primitives are good enough to solve this without OS-level process retargeting:
+Remote-SSH opens whole remote folders read/write, and the extension API's
+`FileSystemProvider` is explicitly designed for remote/virtual filesystems with
+read, write, directory, delete, rename, create, and watch operations.
 
-Live OS-level retarget remains useful, but only for a VS Code process Agent
-Harbor deliberately launches in a retarget-capable sandbox. That mode is a
-power-user path, not the baseline user-launched workflow.
+Agent Harbor therefore has two supported workspace backends:
 
-### OS-level retargeting feasibility [status:proposed]
+1. **Real branch paths** (`file://...`) for full local tool parity. This remains
+   the default when the branch is mounted locally, because terminals, debuggers,
+   tasks, native file watchers, and disk-path-dependent extensions behave exactly
+   as users expect.
+2. **BranchFS protocol workspaces** (`agentfs://branches/<id>/...`) for local
+   or remote branch heads when the current VS Code window is not rooted inside
+   that branch, or when the branch should remain virtual. This path is read/write
+   for mutable branch heads and read-only for snapshots, base revisions, or
+   read-only shares.
 
-Agent Harbor exposes each task's filesystem branch at a distinct real path
-under the AgentFS mount (`/mnt/agentfs/branches/<id>/` on Linux,
-`/Volumes/AgentFS/branches/<id>/` on macOS,
-`\Device\AgentFS-<id>\branches\<id>\` under Windows). In the normal VS Code
-workflow, those paths are opened directly as `file://` workspace folders. The
-retarget question only applies to an AH-launched sandbox window where the
-editor sees a stable path such as `/workspace` or `W:\workspace` and the daemon
-tries to swap that path to another branch.
+OS-level live retarget is superseded. The old Linux `open_tree` / `move_mount`
+and Windows `ProcessDeviceMap` work is retained only as historical research and
+as code to remove or deprecate; the extension must not make `sandbox-retarget`
+part of the normal focus-task flow.
 
-#### Linux — AH-launched retargetable sandbox only
+### BranchFS provider [status:proposed]
 
-The research conclusion for arbitrary already-running IDEs is negative. Linux
-has `setns(2)` and `unshare(2)`, but both operate on the calling
-thread/process. There is no API that lets a privileged daemon put another
-already-running VS Code/Electron process into a new user namespace and then
-perform bind mounts "on its behalf." Code injection would merely run those
-syscalls inside the target process and therefore inherits the same practical
-blockers: user-namespace transitions require the right credentials and a
-suitable thread/process state, and Electron is multi-process and
-multi-threaded. Agent Harbor must not rely on this for user-launched VS Code.
+The current implementation registers `agentfs` with `isReadonly: true` and
+throws `NoPermissions` from `writeFile`, `createDirectory`, `delete`, and
+`rename`. The next implementation track turns this into a real BranchFS provider:
 
-The supported Linux retarget design is therefore a controlled launch: AH starts
-VS Code in an AH-managed user + mount namespace, makes `/` private, bind-mounts
-the initial branch at `/workspace`, records the editor PID as retarget-capable,
-and keeps the daemon/helper with the required capabilities in that user
-namespace. Only then can the daemon attempt:
+- URI shapes:
+  - `agentfs://branches/<branch-id>/<path>` — mutable branch head, read/write when the caller has write capability.
+  - `agentfs://snapshots/<snapshot-id>/<path>` — immutable snapshot, read-only.
+  - `agentfs://branch-bases/<branch-id>/<path>` — immutable base revision for quick diff, read-only.
+  - `agentfs://shares/<token-id>/<path>` — capability-token view; read/write only when the token grants write.
+- Provider methods:
+  - `stat`, `readDirectory`, `readFile` keep their current shape but must read from manifest/tree APIs instead of inferring directories only from diffs.
+  - `writeFile`, `createDirectory`, `delete`, `rename`, and optional `copy` call new BranchFS REST mutations and surface `FileNotFound`, `FileExists`, `NoPermissions`, and conflict errors as VS Code `FileSystemError`s.
+  - `watch` records subscribers and emits `onDidChangeFile` from daemon branch-update events and local provider writes.
+- Consistency:
+  - `stat`/`readFile` responses carry branch-head snapshot id or ETag metadata.
+  - Mutations send `If-Match` / expected-head metadata so a write made against a stale branch head fails with a conflict instead of silently overwriting another editor/agent update.
+  - Conflict UI offers _reload remote_, _overwrite_, and _save as new task note/stash_ choices.
+- Virtual workspace behavior:
+  - `vscode.openFolder(Uri.parse("agentfs://branches/<id>/"), { forceNewWindow })` opens a protocol workspace for that branch.
+  - `vscode.workspace.updateWorkspaceFolders` can add a BranchFS URI to a multi-root workspace when the user chooses a single-window protocol workflow.
+  - The extension declares limited `virtualWorkspaces` support and disables commands that truly require a disk path. It must explain the limitation in the Extensions view.
 
-1. `open_tree(AT_FDCWD, "/mnt/agentfs/branches/<new-id>", OPEN_TREE_CLONE)` to produce a detached clone of the new branch mount.
-2. A helper thread/process joins the already-created editor namespace with `setns(pidfd_of_editor, CLONE_NEWUSER | CLONE_NEWNS)`.
-3. `move_mount(detached, "", AT_FDCWD, "/workspace", MOVE_MOUNT_F_EMPTY_PATH)` stacks the new mount over `/workspace`.
-4. `umount2("/workspace", MNT_DETACH)` peels off the old mount when safe.
+### Editor-level refresh [status:proposed]
 
-The Linux characterization report for this controlled path lives at
-[AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md);
-M34 is blocked until a privileged runner can exercise the success path. See
-[setns(2)](https://man7.org/linux/man-pages/man2/setns.2.html),
-[unshare(2)](https://man7.org/linux/man-pages/man2/unshare.2.html), and
-[mount_namespaces(7)](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html).
+The extension still needs deterministic refresh behavior, but it is now keyed by
+branch URI changes and provider events rather than an OS mount swap:
 
-#### Windows — AH-managed device-map launch only
-
-The existing Windows sandbox approach uses `subst` for drive-letter mapping,
-which is per-logon-session, not per-process. Windows has a better primitive for
-controlled launches: the per-process **device map**, set via the Native API
-`NtSetInformationProcess(hProcess, ProcessDeviceMap, &info, sizeof(info))`
-where `info.DirectoryHandle` is an NT object-manager directory containing the
-editor's view of drive letters and DOS device names (the `\??\` namespace).
-
-This is still not a promise to mutate an arbitrary user-launched VS Code
-window. The editor must have been opened through an AH-managed path such as
-`W:\workspace`, the launcher must own the per-sandbox NT directory, and child
-process propagation must be characterized. The retarget-capable recipe is:
-
-1. At sandbox launch, the agent-harbor sandboxer creates a per-sandbox NT directory `\??\<sandbox-id>` containing a symlink `W:` -> `\Device\AgentFS-<branch-id>\branches\<initial-id>`.
-2. It applies that directory as the editor's `ProcessDeviceMap` and launches the editor with `W:\workspace` as its workspace path.
-3. When the daemon retargets, it opens the same `\??\<sandbox-id>` directory, replaces the `W:` symlink to point at the new branch's `\Device\` path, and re-applies the map or atomically recreates the symlink under a lock.
-
-The Windows characterization report for this path lives at
-[AgentFS/Retarget-Behavior-Windows.md](../AgentFS/Retarget-Behavior-Windows.md);
-M35 is blocked until a Windows runner exercises daemon-driven device-map
-retarget.
-
-#### macOS — no live retarget
-
-macOS has no mount namespaces, no per-process device map, no accepted
-`mount --bind` equivalent for this use case, and `chroot(2)` is captured at
-fork-exec. The previous chroot-wrapper + FSKit-mount-swap sketch required AH
-to launch the editor in a special way and has been rejected as a user
-requirement. This [M36 decision record](Editor-Support.milestones.org) means
-macOS uses branch windows, multi-root workspaces where supported, and virtual
-previews; it does not support live in-window retarget.
-
-References kept for historical context: [unmount(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/unmount.2.html), [chroot(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/chroot.2.html), [FSKit framework](https://developer.apple.com/documentation/FSKit).
-
-#### Summary table
-
-| OS      | User-launched VS Code                                                      | AH-launched retarget-capable VS Code                                                                                                      | Existing-FD writes after retarget            |
-| ------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| Linux   | Model A / D / C only; no post-hoc namespace move.                          | Probe-gated `open_tree(2)` + `move_mount(2)` in an AH-created user + mount namespace with required capabilities.                          | Pinned to old branch unless FDs closed first |
-| Windows | Model A / D / C only; no product promise to mutate arbitrary running IDEs. | Per-process `ProcessDeviceMap` once the launcher opens VS Code through an AH-owned `W:\workspace` and child propagation is characterized. | Pinned to old branch unless handles closed   |
-| macOS   | Model A / D / C only.                                                      | Not supported.                                                                                                                            | N/A                                          |
-
-### Editor-level coordination [status:proposed]
-
-OS-level retargeting gets the kernel's _next_ path resolution onto the new branch; it does not by itself give the editor a coherent view of the new branch's state. Crucially, **OS file-watcher events across the swap are inadequate** — VS Code uses `@parcel/watcher` on top of inotify / ReadDirectoryChangesW / FSEvents, all of which have well-documented blind spots across bind-mount / device-map / volume-swap boundaries (see [Why an out-of-band manifest](Editor-Support.md#why-an-out-of-band-manifest) in the shared overview). The extension therefore relies on the daemon's **change manifest** (the response payload of `sandbox-retarget` for retarget-capable windows or `sandbox-diff` for ordinary branch switches — see [The retarget protocol](Editor-Support.md#the-retarget-protocol)) to drive a surgical, deterministic refresh rather than a "rescan everything" pass.
-
-The full **graceful refresh** sequence:
-
-1. **Pause input** to the affected window — display a non-blocking modal _"Switching to task B…"_.
-2. **Flush dirty buffers** the user explicitly wants to keep. The extension iterates `vscode.workspace.textDocuments`, identifies docs under `/workspace`, and either:
-   - **Migrate**: writes the dirty content to the corresponding path on the new branch (the "carry my unsaved changes across" mode — opt-in per task).
-   - **Stash to daemon**: posts the dirty content to `POST /api/v1/sessions/<old-task>/stash` so it can be restored when the user comes back to task A.
-   - **Discard**: drops the dirty content with a confirmation.
-     Default: prompt the user with the choice.
-3. **Close all editor tabs and terminals** that hold FDs under `/workspace`, since their handles are pinned to the old branch. Tabs are tracked via `vscode.window.tabGroups`; terminals via `vscode.window.terminals` (matched by CWD).
-4. **Trigger the OS-level retarget only for a registered retarget-capable window** by calling `POST /api/v1/sessions/<new-task>/sandbox-retarget`. The daemon performs the platform-appropriate retarget when all preconditions pass (Linux AH-created namespace + `open_tree`/`move_mount`, Windows AH-owned `ProcessDeviceMap`), then **returns the change manifest** (added/modified/deleted/tree-replaced per path) computed from the AgentFS branch diff. If the current window is not registered as retarget-capable, the extension does not call this endpoint; it uses Model A / D / C behavior instead.
-5. **Drive the file explorer and watchers off the manifest, not the OS notifications:**
-   - For each `modified` path in the manifest, if a file watcher is registered, dispose and recreate it via `vscode.workspace.createFileSystemWatcher`. For each `deleted` path, dispose the watcher.
-   - Refresh the file explorer with `vscode.commands.executeCommand('workbench.files.action.refreshFilesExplorer')`.
-6. **Reload open editors** the user kept open: for each path the manifest marks `modified`, run `vscode.commands.executeCommand('workbench.action.files.revert', uri)` (which re-reads through the new mount); for `deleted` paths whose buffer the user kept open, close the tab.
-7. **Synthesize LSP `workspace/didChangeWatchedFiles` notifications** for the affected paths. LSP's `workspace/didChangeWorkspaceFolders` is unreliable in practice (rust-analyzer, lua-language-server, and others either ignore it or partially handle it); `didChangeWatchedFiles` is reliable and matches the manifest's shape one-to-one. For language servers that don't honour it (a maintained allow-list), call the language-specific restart command: `typescript.restartTsServer`, `rust-analyzer.restartServer`, `pylance.restartServer`, etc. For unknown LSPs, fall back to `workbench.action.reloadWindow` only if the user has opted into aggressive reload (`agentHarbor.refresh.aggressive: true`).
-8. **Refresh Source Control**: the extension's own SCM provider re-fetches the task's modified-files list; `git.refresh` is invoked on the built-in Git extension.
-9. **Reopen editor tabs and terminals** at corresponding paths on the new branch. Terminal CWD is set to `/workspace` (the new branch).
-10. **Resume input** — close the modal.
-
-This is the same Model B refresh sequence on Linux and Windows when VS Code was launched through an AH retarget-capable path; the only platform-specific work is at step 4 (which OS primitive the daemon uses). Ordinary user-launched windows do not run this sequence to change their workspace. They open/focus branch windows, update multi-root folders, or show virtual previews. The change manifest is the single signal that drives steps 5–8; OS file-watcher events are ignored during the refresh window.
+1. **Pause input** to the affected window — display a non-blocking progress item while switching branch focus.
+2. **Flush dirty buffers** for the outgoing branch URI/path. The extension iterates `vscode.workspace.textDocuments` and either saves, stashes to the daemon, keeps open, or discards according to `agentHarbor.onSwitchModified`.
+3. **Switch focus** by opening/focusing the branch window, adding/focusing a multi-root folder, or replacing the protocol workspace folder with `agentfs://branches/<new-id>/`.
+4. **Ask the daemon for the change manifest** with `POST /api/v1/sessions/<new-task>/sandbox-diff?from=<old>&to=<new>` when the previous branch is known. BranchFS provider events cover provider-originated writes; the manifest covers branch focus changes and agent-originated updates.
+5. **Drive the file explorer and watchers off the manifest/provider events:** emit `onDidChangeFile`, refresh the explorer, and recreate any extension-owned watchers under the old branch URI.
+6. **Reload open editors** whose resources changed and close or mark deleted resources.
+7. **Synthesize LSP `workspace/didChangeWatchedFiles` notifications** for providers/LSPs that support URI-backed workspaces. For language servers that still require disk paths, surface the virtual-workspace limitation and offer _Open real branch path_ when available.
+8. **Refresh Source Control**: the extension's own SCM provider re-fetches the task's modified-files list; built-in Git is invoked only for real `file://` branch folders.
 
 ### Models [status:proposed]
 
-Three production workspace models, with one read-only virtual-preview mechanism that is enabled in all of them.
+Three production workspace models, with immutable preview available in all of them.
 
 #### Model A — Window-per-task / branch (recommended default)
 
@@ -401,27 +342,52 @@ Why this is the MVP recommendation:
 
 This is the recommended default for the MVP and remains the simplest durable model after the MVP.
 
-#### Model B — Retargetable AH-launched sandbox window (opt-in)
+#### Model B — BranchFS protocol workspace (opt-in)
 
-Agent Harbor launches **one** VS Code window in a retarget-capable sandbox. Selecting a different task in the sidebar performs the OS-level retarget + graceful refresh described above. Enabled by `agentHarbor.workspaceMode: "single-window-live-retarget"` only when the current window advertises `retarget_capable=true` in its daemon registration. Default remains `"window-per-task"`.
+One VS Code window is rooted at a BranchFS URI such as
+`agentfs://branches/<branch-id>/`. Selecting a different task replaces or
+focuses the protocol workspace folder for that task. No OS namespace or device
+map is changed; the branch identity is explicit in the workspace URI.
 
-Phased delivery (the _UX_ is identical on Linux and Windows once shipped; the engineering work is per-platform):
+This is the best single-window model for remote or lazily imported branches
+where no local mount exists. It is also useful for local branches when the user
+prefers one window and accepts virtual-workspace limitations. It is enabled by
+`agentHarbor.workspaceMode: "protocol-branch-workspace"`.
 
-- **Phase 1** (Linux): the daemon keeps `POST /api/v1/sessions/<id>/sandbox-retarget`; the launcher starts VS Code in an AH-managed user + mount namespace; the daemon/helper uses `open_tree` + `move_mount` only for registered retarget-capable windows; the extension adds the graceful-refresh sequence behind a flag.
-- **Phase 2** (Windows): the Windows sandboxer switches retarget-capable editor launches from `subst` to an AH-owned `ProcessDeviceMap`; the daemon's `sandbox-retarget` endpoint gains a Windows success path.
-- **macOS**: no Model B phase. macOS users stay on Model A / D / C. See the macOS section above for the rationale.
+Limitations are surfaced honestly:
 
-Model B is a power-user feature for users willing to launch VS Code through Agent Harbor. It is materially more complex than Model A/D, has more failure modes (a misbehaving extension holding stale FDs can write to the old branch), and must remain probe-gated until M34/M35 have positive platform results. It is not the answer for arbitrary already-running VS Code windows.
+- Terminals, debug sessions, build tasks, and extensions that require `Uri.fsPath`
+  may be disabled or degraded in a virtual workspace.
+- Built-in Git only works against real `file://` folders; Agent Harbor's SCM
+  provider supplies branch diff/status for BranchFS workspaces.
+- The _Open real branch path_ action is shown whenever the daemon can map the
+  BranchFS URI to a mounted local branch path.
 
-#### Model C — Virtual branch provider for read-only preview
+The historical `single-window-live-retarget` setting is deprecated. During a
+transition release it may be accepted as an alias for
+`protocol-branch-workspace` with a warning; after that it should be rejected.
 
-Enabled in every workspace mode. The extension registers a `FileSystemProvider` for `agentfs:` URIs so the user can preview files on tasks they are not currently focused on, without switching or mutating the current workspace. This is the primary mechanism for a VS Code instance that was not launched inside a branch to display useful information from another branch, snapshot, or imported remote branch.
+#### Model C — Immutable preview
 
-The provider asks the daemon for file content via `GET /api/v1/branches/<bid>/files/<path>` for local branches, and for foreign branches the daemon transparently lazy-fetches blobs over the content-addressed sync path defined in [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md). From the extension's perspective there is no difference between a local and a foreign branch — the daemon hides the locality.
+Enabled in every workspace mode. The same `FileSystemProvider` opens immutable
+resources for timeline cards, quick diffs, snapshot inspection, and cautious
+cross-task triage:
 
-The provider is read-only by default and should be used for timeline cards, quick diffs, snapshot inspection, and remote-branch triage. It is not a primary workspace root: VS Code virtual workspaces disable or degrade terminals, debug, tasks, file watching, and many `Uri.fsPath`-dependent extensions.
+- `agentfs://snapshots/<sid>/<path>`
+- `agentfs://branch-bases/<bid>/<path>`
+- `agentfs://branches/<bid>/<path>?readonly=1`
 
-When the user opens an `agent-harbor://fs/branch/<bid>?host=<host>` OS-level URL, the extension's [URI handler](#uri-handler) asks the daemon to import the branch. If the user chooses full editing, the handler opens the resulting local mount path as a regular `file://` workspace (Model A / D behaviour). If the current instance is not branch-rooted and the user only needs to inspect a file, the handler can open the requested path as an `agentfs:` preview.
+Preview documents show a read-only banner and every mutation method throws
+`NoPermissions`. When the user chooses _Edit branch_, the extension opens the
+corresponding mutable `agentfs://branches/<bid>/...` resource or a real
+`file://` branch path.
+
+When the user opens an `agent-harbor://fs/branch/<bid>?host=<host>` OS-level
+URL, the extension's [URI handler](#uri-handler) asks the daemon to import the
+branch. If the daemon can expose a local mount, full editing opens that mount as
+a regular `file://` workspace. Otherwise full editing opens
+`agentfs://branches/<bid>/` as a BranchFS protocol workspace. Snapshot URLs
+always open read-only protocol resources.
 
 #### Model D — Multi-root worktree workspace (opt-in)
 
@@ -429,7 +395,7 @@ AgentFS branches are semantically very close to git worktrees: each is an isolat
 
 Mechanism:
 
-- One VS Code window per user, with a multi-root workspace (`*.code-workspace`). Folder index 0 is a stable "home" placeholder (the user's normal project root, or a synthetic root if none) so the first-folder swap that would restart the extension host (see Model B) is never triggered.
+- One VS Code window per user, with a multi-root workspace (`*.code-workspace`). Folder index 0 is a stable "home" placeholder (the user's normal project root, or a synthetic root if none) so first-folder replacement does not restart the extension host.
 - When the user picks a task in the sidebar, the extension calls `vscode.workspace.updateWorkspaceFolders(start, deleteCount, ...folders)` to splice the task's branch path into the workspace as a non-first folder named `task-<id> · <title>`. This is a hot operation — no reload, just an `onDidChangeWorkspaceFolders` event ([VS Code multi-root docs](https://code.visualstudio.com/docs/editing/workspaces/multi-root-workspaces)).
 - When the task is dismissed, the same call removes the folder.
 - The File Explorer shows N folders, one per active task plus the home placeholder. Built-in Git's worktree detection (`git.detectWorktrees: true`, default) renders each as its own repository in the Source Control Repositories view.
@@ -452,36 +418,36 @@ Cons:
 - **Source Control panel clutter** at 5+ active tasks. The built-in Git extension renders each folder as a separate repository; long-standing issue [microsoft/vscode#251392](https://github.com/microsoft/vscode/issues/251392) requests a flat-mode SCM view for exactly this case. We can ship a small custom view that groups by task in our own SCM provider while the built-in provider stays as a fallback.
 - **`vscode.scm` does not let one extension nest multiple `SourceControl` instances under a parent header** — the worktree-as-child rendering in the built-in Git extension is internal. The extension's own per-task SCM groups will sit at top level, ordered by registration. Acceptable; visually distinct from Git's groups.
 
-This is offered as the opt-in `agentHarbor.workspaceMode: "multi-root-worktrees"` — _not_ the MVP default, but the recommended single-window path for ordinary user-launched VS Code when users actively juggle 3–8 simultaneous tasks. It composes cleanly with Model C (read-only preview of tasks not currently in the workspace) and with Model A (right-click a task -> "Open in new window" still available).
+This is offered as the opt-in `agentHarbor.workspaceMode: "multi-root-worktrees"` — _not_ the MVP default, but the recommended local single-window path for ordinary user-launched VS Code when users actively juggle 3–8 simultaneous tasks. It composes cleanly with Model B for remote branches, Model C for immutable previews, and Model A (right-click a task -> "Open in new window" still available).
 
 #### Model selection: how to choose
 
-| Workspace mode                          | Best for                                                                                                 | Cost                                                                                            | Defaults to     |
-| --------------------------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | --------------- |
-| `window-per-task` (Model A)             | 1–3 active tasks, isolation, simplicity                                                                  | N extension hosts; window-switch ceremony                                                       | MVP default     |
-| `multi-root-worktrees` (Model D)        | 3–8 active tasks, side-by-side comparison, native VS Code worktree feel                                  | LSP quirks (rust-analyzer in particular); SCM panel clutter at scale                            | Phase 2 opt-in  |
-| `single-window-live-retarget` (Model B) | Retarget-capable AH-launched VS Code, >=10 active tasks, willingness to accept graceful-refresh ceremony | Most complex code path; failure modes for misbehaving extensions; AH-controlled launch required | Phase 3+ opt-in |
+| Workspace mode                             | Best for                                                              | Cost                                                                 | Defaults to    |
+| ------------------------------------------ | --------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------- |
+| `window-per-task` (Model A)                | 1–3 active local tasks, isolation, full terminal/debug/LSP behavior   | N extension hosts; window-switch ceremony                            | MVP default    |
+| `protocol-branch-workspace` (Model B)      | Remote/lazily imported branches, one-window virtual editing           | VS Code virtual-workspace restrictions; custom SCM/provider required | Phase 2 opt-in |
+| `multi-root-worktrees` (Model D)           | 3–8 active local tasks, side-by-side comparison, native worktree feel | LSP quirks; SCM panel clutter at scale                               | Phase 2 opt-in |
+| `single-window-live-retarget` (deprecated) | Historical setting only                                               | Maps to `protocol-branch-workspace` during migration, then removed   | Never          |
 
-Model C (the read-only `agentfs://` preview provider) is enabled in all three modes.
+Model C immutable preview is enabled in all supported modes.
 
 ### Cross-task file open [status:proposed]
 
 When the user is focused on Task A and clicks an `edited` card from Task B in the sidebar:
 
-1. Default (`agentHarbor.openCrossTaskFiles: "preview"`): open the file as `agentfs://<task-B-branch>/<path>` in a read-only editor with a banner _"Read-only preview from Task B."_ (Model C.)
+1. Default (`agentHarbor.openCrossTaskFiles: "preview"`): open the file as an immutable preview, preferably `agentfs://branch-bases/<task-B-branch>/<path>` plus the branch-head comparison or `agentfs://branches/<task-B-branch>/<path>?readonly=1`, with a banner _"Read-only preview from Task B."_ (Model C.)
 2. With `"switch"`: depends on `agentHarbor.workspaceMode`:
    - Under `"window-per-task"` (default): open or focus a window at Task B's branch (Model A).
    - Under `"multi-root-worktrees"`: add/focus Task B's branch folder in the current workspace (Model D) and reveal the file there.
-   - Under `"single-window-live-retarget"` with `retarget_capable=true`: retarget the current AH-launched sandbox window to Task B (Model B) and reveal the file there.
-   - Under `"single-window-live-retarget"` without `retarget_capable=true`: fall back to opening or focusing Task B's branch window; do not attempt post-hoc process retarget.
+   - Under `"protocol-branch-workspace"`: replace/focus the current BranchFS workspace folder with `agentfs://branches/<task-B-branch>/` and reveal the file there.
+   - Under deprecated `"single-window-live-retarget"`: behave as `"protocol-branch-workspace"` and show a one-time migration warning.
 
 ### What is explicitly out of scope [status:proposed]
 
 - **AgentFS-internal per-process FS view swap.** The [AgentFS Branch-Directory architecture](../AgentFS/Branch-Directory-Architecture.md) deliberately rejects that approach because of VFS-cache pollution. Branches stay distinct real paths; Model C is a read-only virtual preview layer, not a hidden AgentFS path-remapping mechanism.
-- **Retroactive retarget of arbitrary running IDEs.** The extension does not inject code into a user-launched VS Code process, move it into a new namespace, or rewrite the meaning of its existing workspace path. Model B only applies to AH-launched retarget-capable windows.
-- **External chroot retarget.** No Unix shipping today exposes a `chroot_pid()` syscall, and `chroot(2)` is not retroactively inherited by children that have already forked. The rejected macOS chroot-wrapper + FSKit mount-swap design required AH-controlled IDE startup; it is documented only as historical rationale for the M36 decision record.
-- **Transparent migration of open file descriptors.** On every platform, FDs the editor has already opened keep pointing at the old branch's files (or become dead-fs errors under `MNT_FORCE`). The extension closes them as part of the graceful-refresh sequence; this is not negotiable.
-- **A custom-scheme primary workspace** (`agentfs://...` as the only workspace folder). VS Code's [Virtual Workspaces guide](https://code.visualstudio.com/api/extension-guides/virtual-workspaces) is explicit that terminals, debug, tasks, and any `URI.fsPath`-dependent extension are disabled or broken when the workspace root is on a non-`file://` scheme. The extension wants those to work.
+- **Retroactive retarget of arbitrary running IDEs.** The extension does not inject code into a user-launched VS Code process, move it into a new namespace, or rewrite the meaning of its existing workspace path.
+- **AH-launched OS live-retarget mode.** The old Linux/Windows/macOS retarget sketches are historical context only. BranchFS protocol workspaces replace the product need for them.
+- **Pretending virtual workspaces are full local workspaces.** VS Code's virtual-workspace model is first-class for browsing/editing provider-backed resources, but some extensions and tools require disk paths. The extension must offer a real branch-path escape hatch when available instead of hiding the limitation.
 
 ## Source Control Integration
 
@@ -512,18 +478,18 @@ SOURCE CONTROL
 
 Contributed under the `agentHarbor.*` namespace, surfaced in VS Code's Settings UI:
 
-| Key                                       | Scope   | Default           | Description                                                                                                                                                                                                                                                                                               |
-| ----------------------------------------- | ------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agentHarbor.daemonUrl`                   | machine | (auto)            | Override the auto-discovered daemon URL.                                                                                                                                                                                                                                                                  |
-| `agentHarbor.autoStartDaemon`             | machine | `true`            | Launch `ah webui --background` if not running.                                                                                                                                                                                                                                                            |
-| `agentHarbor.workspaceMode`               | window  | `window-per-task` | One of `window-per-task` (Model A) \| `multi-root-worktrees` (Model D) \| `single-window-live-retarget` (Model B). See [Task-to-Workspace Coupling](#task-to-workspace-coupling) for the tradeoffs; Model B requires an AH-launched retarget-capable window and the daemon's `sandbox-retarget` endpoint. |
-| `agentHarbor.sidebar.surface`             | machine | `both`            | One of `webview` \| `chat-sessions` \| `both`. `webview` uses only the bespoke sidebar; `chat-sessions` integrates only into Agent HQ via the proposed `chatSessionsProvider` API (Insiders / when stable); `both` ships them in parallel.                                                                |
-| `agentHarbor.openCrossTaskFiles`          | window  | `preview`         | `preview` \| `switch`. Controls cross-task file-open behaviour.                                                                                                                                                                                                                                           |
-| `agentHarbor.sidebar.defaultExpanded`     | window  | `true`            | Whether the Active Tasks accordion starts expanded.                                                                                                                                                                                                                                                       |
-| `agentHarbor.sidebar.activityCardDensity` | window  | `comfortable`     | `compact` \| `comfortable`. Matches the WebUI's density toggle.                                                                                                                                                                                                                                           |
-| `agentHarbor.voiceInput.mode`             | window  | `disabled`        | `disabled` \| `click-to-talk` \| `hold-to-talk` \| `always-on`.                                                                                                                                                                                                                                           |
-| `agentHarbor.theme`                       | window  | `follow-editor`   | `follow-editor` \| `light` \| `dark`. Maps to the WebUI's theme tokens.                                                                                                                                                                                                                                   |
-| `agentHarbor.notifications.inputRequired` | machine | `notification`    | `silent` \| `notification` \| `modal`.                                                                                                                                                                                                                                                                    |
+| Key                                       | Scope   | Default           | Description                                                                                                                                                                                                                                |
+| ----------------------------------------- | ------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `agentHarbor.daemonUrl`                   | machine | (auto)            | Override the auto-discovered daemon URL.                                                                                                                                                                                                   |
+| `agentHarbor.autoStartDaemon`             | machine | `true`            | Launch `ah webui --background` if not running.                                                                                                                                                                                             |
+| `agentHarbor.workspaceMode`               | window  | `window-per-task` | One of `window-per-task` (Model A) \| `protocol-branch-workspace` (Model B) \| `multi-root-worktrees` (Model D). Deprecated value `single-window-live-retarget` is accepted only as a temporary alias for `protocol-branch-workspace`.     |
+| `agentHarbor.sidebar.surface`             | machine | `both`            | One of `webview` \| `chat-sessions` \| `both`. `webview` uses only the bespoke sidebar; `chat-sessions` integrates only into Agent HQ via the proposed `chatSessionsProvider` API (Insiders / when stable); `both` ships them in parallel. |
+| `agentHarbor.openCrossTaskFiles`          | window  | `preview`         | `preview` \| `switch`. Controls cross-task file-open behaviour.                                                                                                                                                                            |
+| `agentHarbor.sidebar.defaultExpanded`     | window  | `true`            | Whether the Active Tasks accordion starts expanded.                                                                                                                                                                                        |
+| `agentHarbor.sidebar.activityCardDensity` | window  | `comfortable`     | `compact` \| `comfortable`. Matches the WebUI's density toggle.                                                                                                                                                                            |
+| `agentHarbor.voiceInput.mode`             | window  | `disabled`        | `disabled` \| `click-to-talk` \| `hold-to-talk` \| `always-on`.                                                                                                                                                                            |
+| `agentHarbor.theme`                       | window  | `follow-editor`   | `follow-editor` \| `light` \| `dark`. Maps to the WebUI's theme tokens.                                                                                                                                                                    |
+| `agentHarbor.notifications.inputRequired` | machine | `notification`    | `silent` \| `notification` \| `modal`.                                                                                                                                                                                                     |
 
 [status:proposed] All settings persist via VS Code's standard configuration store. Per-task overrides are stored in workspace state.
 
@@ -579,8 +545,8 @@ Every ViewModel — both the shared ones from `webui/shared/viewmodel/` and the 
 
 Coverage target ≥ 90 % of branches in:
 
-- The shared `ActivityTimelineVM`, `ModifiedFilesVM`, `DraftCardVM`, `SessionListVM`, `RetargetVM`, `ReplyInputVM`, `FocusedTaskVM`.
-- The VS-Code-specific `WorkspaceFoldersVM` (Model D folder splicing + per-folder SCM grouping), `SidebarSurfaceVM` (webview vs `chatSessionsProvider` dispatch), `UriRouteVM` (`agent-harbor://...` URL parsing and dispatch), `GracefulRefreshVM` (the consumer of the change manifest that decides which VS Code commands to run).
+- The shared `ActivityTimelineVM`, `ModifiedFilesVM`, `DraftCardVM`, `SessionListVM`, `BranchFocusVM`, `ReplyInputVM`, `FocusedTaskVM`.
+- The VS-Code-specific `WorkspaceFoldersVM` (Model D folder splicing + per-folder SCM grouping), `BranchFsWorkspaceVM` (provider URI focus, write conflicts, virtual-workspace capability warnings), `SidebarSurfaceVM` (webview vs `chatSessionsProvider` dispatch), and `UriRouteVM` (`agent-harbor://...` URL parsing and dispatch).
 
 This layer ships with the same `just ide-test-shared` target the rest of the project uses; it is the fastest feedback loop and where the bulk of test code lives.
 
@@ -619,17 +585,17 @@ test/wdio/
 │   │   ├── timeline-streaming.e2e.ts
 │   │   ├── new-task.e2e.ts
 │   │   └── reply-flow.e2e.ts
-│   ├── workspace/             # Model A / D / B selection and behaviour
+│   ├── workspace/             # Model A / B / D selection and behaviour
 │   │   ├── window-per-task.e2e.ts
 │   │   ├── multi-root.e2e.ts
-│   │   └── live-retarget.e2e.ts        # gated on `agentHarbor.workspaceMode`
+│   │   └── protocol-branch-workspace.e2e.ts
 │   ├── scm/                   # SCM provider + QuickDiffProvider
 │   │   └── per-task-scm.e2e.ts
 │   ├── uri/                   # URI handler — task URLs and agent-harbor://fs/...
 │   │   └── uri-handler.e2e.ts
 │   └── deep/                  # Slow, full-flow scenarios (cross-task preview, etc.)
 │       ├── cross-task-preview.e2e.ts
-│       └── retarget-graceful-refresh.e2e.ts
+│       └── branchfs-write-roundtrip.e2e.ts
 ```
 
 #### Why WDIO over alternatives
@@ -812,42 +778,41 @@ The REST and SSE contract is verified by the existing `js-libs/rest-client/` and
 | 4   | Task entry inline panel.                                                                    | Implements `<DraftTaskCard>` consumption.                                                                                                                                                                                                                   |
 | 5   | Reply input + voice input.                                                                  | Optional voice input under a setting.                                                                                                                                                                                                                       |
 | 6   | Window-per-task workflow (Model A).                                                         | Cross-window focus broker via daemon.                                                                                                                                                                                                                       |
-| 7   | `agentfs:` FileSystemProvider for cross-task preview (Model C).                             | Requires daemon endpoint `GET /branches/<id>/files/<path>`.                                                                                                                                                                                                 |
+| 7   | `agentfs:` FileSystemProvider for immutable preview (Model C).                              | Requires daemon endpoint `GET /branches/<id>/files/<path>` and snapshot/base URI support.                                                                                                                                                                   |
 | 8   | Source Control provider with `QuickDiffProvider`.                                           | Requires Model C.                                                                                                                                                                                                                                           |
 | 9   | URI handler for `ah://task/...` and `agent-harbor://fs/...`.                                | Round-tripped with the OS-level `agent-harbor://` handler.                                                                                                                                                                                                  |
 | 10  | Multi-root worktree workspace (Model D).                                                    | Uses `vscode.workspace.updateWorkspaceFolders`; integrates with the built-in Git extension's worktree commands; contributes a "Scope to Focused Task" search action and `terminal.integrated.cwd` per folder to suppress the CWD picker in the common case. |
 | 11  | `chatSessionsProvider` integration.                                                         | Publishes tasks as chat sessions in Agent HQ; renders activity timeline as chat-session content; surfaces changed files in the Changes panel. Available on Insiders first; stable when the API graduates.                                                   |
-| 12  | Retargetable AH-launched VS Code — Linux (Model B, Phase 1).                                | Launcher starts VS Code in an AH-managed user + mount namespace; daemon uses probe-gated `open_tree` + `move_mount`; extension implements graceful refresh.                                                                                                 |
-| 13  | Retargetable AH-launched VS Code — Windows (Model B, Phase 2).                              | Windows sandboxer switches retarget-capable launches to an AH-owned `ProcessDeviceMap`; daemon's `sandbox-retarget` gains a Windows implementation.                                                                                                         |
+| 12  | Read/write BranchFS REST + VS Code provider.                                                | Implement `writeFile`, `createDirectory`, `delete`, `rename`, provider watch events, per-URI read-only enforcement, ETag/expected-head conflict handling, and WDIO write/delete/rename coverage.                                                            |
+| 13  | BranchFS protocol workspace focus (Model B).                                                | `agentHarbor.workspaceMode = "protocol-branch-workspace"` opens/focuses `agentfs://branches/<id>/` folders for local or remote branch heads; deprecated `single-window-live-retarget` aliases here during migration.                                        |
 | 14  | Marketplace + Open VSX publishing.                                                          | Phase 2.                                                                                                                                                                                                                                                    |
 
 Detailed sequencing belongs in a separate `.status.md` file once this PRD is approved.
 
 ## Risks
 
-| Risk                                                                                                        | Likelihood           | Impact           | Mitigation                                                                                                                                                                                                                                              |
-| ----------------------------------------------------------------------------------------------------------- | -------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Extracting `webui/shared/` is harder than expected because of SolidStart-only modules in shared components. | Medium               | High (blocks #3) | Audit early; carve out a SolidStart-free sub-tree before starting the extension.                                                                                                                                                                        |
-| Webview bundle size grows past the 250 KB budget.                                                           | Medium               | Medium           | Code-split per route within the webview; lazy-load the task-entry form.                                                                                                                                                                                 |
-| Window-per-task UX feels heavyweight to users running ≥3 simultaneous tasks.                                | Medium               | Medium           | Ship Model D (multi-root worktrees) as the first opt-in escape hatch — it requires no sandbox or AgentFS changes and reuses VS Code's worktree infrastructure. Model B is reserved for users willing to launch a retarget-capable sandbox window.       |
-| Model D's per-folder LSP behaviour degrades for rust-analyzer users with cross-toolchain tasks.             | Confirmed gap        | Medium           | Document the limitation; recommend Model A for full per-branch LSP isolation, or Model B only when the user explicitly uses an AH-launched retarget-capable window; track [rust-analyzer#1104](https://github.com/rust-lang/rust-analyzer/issues/1104). |
-| The `chatSessionsProvider` API is proposed-only at extension time; ships on Insiders before stable.         | Medium               | Low              | Default `agentHarbor.sidebar.surface = "webview"` until the API graduates; `both` becomes the default once stable. The bespoke webview is always available as a fallback.                                                                               |
-| A misbehaving extension keeps stale FDs across a live retarget and writes to the previous branch.           | Medium under Model B | High             | Default to Model A; make Model D the ordinary single-window escape hatch; require AH-launched retarget-capable registration for Model B; document the known set of LSPs / extensions verified safe.                                                     |
-| macOS users feel under-served because they do not get Model B.                                              | Medium               | Low              | Model A, Model D, and Model C work on macOS. The rejected macOS Model B path required AH-controlled IDE startup, which we do not require.                                                                                                               |
-| `vscode.git` extension API breaks across Cursor/Windsurf forks.                                             | Low                  | Medium           | Feature-detect; fall back to shelling out to `git`.                                                                                                                                                                                                     |
-| Daemon does not yet expose `GET /branches/<id>/files/<path>` — required for cross-task preview.             | Confirmed gap        | Medium           | Add the endpoint as part of milestone #7.                                                                                                                                                                                                               |
-| Some third-party language servers behave badly under multi-root mode.                                       | Medium               | Low              | Document; default to window-per-task.                                                                                                                                                                                                                   |
+| Risk                                                                                                        | Likelihood    | Impact           | Mitigation                                                                                                                                                                                                                           |
+| ----------------------------------------------------------------------------------------------------------- | ------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Extracting `webui/shared/` is harder than expected because of SolidStart-only modules in shared components. | Medium        | High (blocks #3) | Audit early; carve out a SolidStart-free sub-tree before starting the extension.                                                                                                                                                     |
+| Webview bundle size grows past the 250 KB budget.                                                           | Medium        | Medium           | Code-split per route within the webview; lazy-load the task-entry form.                                                                                                                                                              |
+| Window-per-task UX feels heavyweight to users running ≥3 simultaneous tasks.                                | Medium        | Medium           | Ship Model D for mounted local branches and Model B BranchFS protocol workspaces for remote/virtual branches; keep Model A as the full-fidelity default.                                                                             |
+| Model D's per-folder LSP behaviour degrades for rust-analyzer users with cross-toolchain tasks.             | Confirmed gap | Medium           | Document the limitation; recommend Model A for full per-branch LSP isolation, Model B only for workflows that tolerate virtual-workspace limits; track [rust-analyzer#1104](https://github.com/rust-lang/rust-analyzer/issues/1104). |
+| The `chatSessionsProvider` API is proposed-only at extension time; ships on Insiders before stable.         | Medium        | Low              | Default `agentHarbor.sidebar.surface = "webview"` until the API graduates; `both` becomes the default once stable. The bespoke webview is always available as a fallback.                                                            |
+| BranchFS provider writes race with agent/editor writes to the same branch.                                  | Medium        | High             | Require expected-head/ETag writes, return conflicts, and test reload/overwrite/stash flows.                                                                                                                                          |
+| BranchFS protocol workspace lacks full terminal/debug/LSP parity.                                           | Medium        | Medium           | Surface VS Code virtual-workspace limitations, disable disk-path-only commands, and offer _Open real branch path_ whenever a local mount exists.                                                                                     |
+| `vscode.git` extension API breaks across Cursor/Windsurf forks.                                             | Low           | Medium           | Feature-detect; fall back to shelling out to `git`.                                                                                                                                                                                  |
+| Daemon does not yet expose mutating BranchFS endpoints — required for read/write protocol workspaces.       | Confirmed gap | High             | Add write/mkdir/delete/rename endpoints, generated client helpers, OpenAPI coverage, and E2E provider tests before enabling Model B.                                                                                                 |
+| Some third-party language servers behave badly under multi-root mode.                                       | Medium        | Low              | Document; default to window-per-task.                                                                                                                                                                                                |
 
 ## Open Questions
 
 1. [status:open] Should `webui/shared/` extraction land before, alongside, or after the extension MVP? Landing it before is cleanest but slows time-to-first-demo.
-2. [status:open] Where does the `GET /api/v1/branches/<id>/files/<path>` endpoint live in the REST spec? It is not currently part of [REST API](../REST-Service/API.md). Proposed to add under the existing `/branches` resource; needs spec sign-off.
+2. [status:open] What exact REST mutation shape should BranchFS use? Current proposal: `PUT /branches/<id>/files/<path>`, `DELETE /branches/<id>/files/<path>`, `POST /branches/<id>/directories/<path>`, and `POST /branches/<id>/moves`, all with expected-head conflict guards.
 3. [status:open] Remote-cluster support: should the extension's daemon discovery support a remote `ah webui` over HTTPS, or do we ship a separate "remote" mode? Probably the latter, paired with the existing [Remote-Mode](../Remote-Mode.md) spec.
-4. [status:open] The Windows sandbox launcher currently uses `subst` (per [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md)). Model B Phase 2 requires AH-launched retarget-capable editors to use `NtSetInformationProcess(ProcessDeviceMap)`. Should that become the default Windows sandbox approach for AH-launched editors, or stay opt-in to avoid disturbing the existing tested-good `subst` path? The Native API call is undocumented but stable since Windows 2000; Windows Server containers rely on it in production.
-5. [status:open] LSP restart on retarget is currently per-language: should the extension carry a maintained list of known-good "tell LSP X to reload" commands, or rely on each LSP extension to react to `onDidChangeWorkspaceFolders`? The Explore research found most LSPs ignore that event in practice; a maintained list is probably necessary.
-6. [status:open] In Model A (window-per-task), how does cross-window focus work on Linux/Wayland where window activation is restricted? Likely needs a daemon-side notification ("user wants focus") plus an in-extension toast in the target window with a _Focus_ button as a fallback.
-7. [status:open] Should the extension auto-pin the focused task to the user's OS taskbar / Dock badge (via VS Code's badge API or a fallback) when input is required? Or only via VS Code notifications?
-8. [status:open] How is theme parity maintained between the webview (CSS variables: `var(--vscode-editor-background)`) and the WebUI (Tailwind tokens)? Most likely answer: the WebUI shared package exposes a token mapping consumed via CSS variables, and the extension provides a thin VS Code → WebUI token bridge.
-9. [status:open] In Model D, when a task is removed from the workspace (the user closes a folder), should its activity-timeline subscription be torn down or kept alive? Keep-alive matches the "ambient awareness" model the WebUI dashboard uses (you see N tasks running even when you're not focused on them); tear-down matches the workspace-folder semantic. Probably keep-alive at the daemon level, tear down the UI binding when the folder is removed — but worth user testing.
-10. [status:open] Model D's per-folder SCM panel becomes cluttered at 5+ active tasks. Track [microsoft/vscode#251392](https://github.com/microsoft/vscode/issues/251392) (flat-mode SCM) for an upstream fix. In the meantime, should we ship a "compact SCM" custom view that groups our per-task SCM providers into a single tree? Probably yes for Model D users.
-11. [status:open] Should agent-harbor file feature requests / contribute PRs to microsoft/vscode for [#311148](https://github.com/microsoft/vscode/issues/311148) (multi-root + worktrees in Agents App) and [#311858](https://github.com/microsoft/vscode/issues/311858) (group terminals/editors/agents per worktree)? Both are unclaimed by Microsoft and both reduce the work we'd have to do in Model D. Worth weighing engineering investment vs in-extension workarounds.
+4. [status:open] Which BranchFS URI should the QuickDiff provider use for uncommitted task changes: immutable base snapshot id or a stable `branch-bases/<bid>` alias that tracks branch metadata?
+5. [status:open] In Model A (window-per-task), how does cross-window focus work on Linux/Wayland where window activation is restricted? Likely needs a daemon-side notification ("user wants focus") plus an in-extension toast in the target window with a _Focus_ button as a fallback.
+6. [status:open] Should the extension auto-pin the focused task to the user's OS taskbar / Dock badge (via VS Code's badge API or a fallback) when input is required? Or only via VS Code notifications?
+7. [status:open] How is theme parity maintained between the webview (CSS variables: `var(--vscode-editor-background)`) and the WebUI (Tailwind tokens)? Most likely answer: the WebUI shared package exposes a token mapping consumed via CSS variables, and the extension provides a thin VS Code -> WebUI token bridge.
+8. [status:open] In Model D, when a task is removed from the workspace (the user closes a folder), should its activity-timeline subscription be torn down or kept alive? Keep-alive matches the "ambient awareness" model the WebUI dashboard uses (you see N tasks running even when you're not focused on them); tear-down matches the workspace-folder semantic. Probably keep-alive at the daemon level, tear down the UI binding when the folder is removed — but worth user testing.
+9. [status:open] Model D's per-folder SCM panel becomes cluttered at 5+ active tasks. Track [microsoft/vscode#251392](https://github.com/microsoft/vscode/issues/251392) (flat-mode SCM) for an upstream fix. In the meantime, should we ship a "compact SCM" custom view that groups our per-task SCM providers into a single tree? Probably yes for Model D users.
+10. [status:open] Should agent-harbor file feature requests / contribute PRs to microsoft/vscode for [#311148](https://github.com/microsoft/vscode/issues/311148) (multi-root + worktrees in Agents App) and [#311858](https://github.com/microsoft/vscode/issues/311858) (group terminals/editors/agents per worktree)? Both are unclaimed by Microsoft and both reduce the work we'd have to do in Model D. Worth weighing engineering investment vs in-extension workarounds.

@@ -22,7 +22,7 @@ This folder contains three sibling product requirements documents — one per ed
 
 The feature set is shared but the implementation diverges sharply:
 
-- **VS Code** is a sandboxed Chromium-based editor. The sidebar is a webview that can host SolidJS components shared verbatim with the WebUI. The hard problem is coordinating one branch-rooted window per task, multi-root branch workspaces, and read-only virtual previews without assuming an arbitrary already-running VS Code process can be retargeted after launch.
+- **VS Code** is a sandboxed Chromium-based editor. The sidebar is a webview that can host SolidJS components shared verbatim with the WebUI. The hard problem is coordinating one branch-rooted window per task, multi-root branch workspaces, and read/write BranchFS protocol workspaces without assuming an arbitrary already-running VS Code process can be retargeted after launch.
 - **Emacs** has full filesystem and process access; the hard problem is rendering an activity timeline in a buffer-oriented UI without inventing a new widget toolkit. Live workspace switching is trivial (`default-directory`, buffer reload).
 - **Vim/Neovim** has a similar advantage to Emacs (full process access, live `:cd`), and Neovim's modern UI primitives (floating windows, virtual text, extmarks) cover the timeline rendering. Vim 9 support is best-effort because of UI limitations.
 
@@ -37,7 +37,7 @@ Every editor extension implements, at minimum, the following surface — derived
    - An **Active Tasks accordion** listing tasks visible to the current user. When collapsed it shows the task count and behaves as a dropdown; when expanded it shows the task list like the WebUI dashboard's session list. [status:proposed]
    - A **currently-running-agents counter** and an **activity stream picker** for the focused task (so the user can switch between, e.g., the implementation agent, a code-review agent, and a follow-up agent for the same task). [status:proposed]
    - The **Agent Activity timeline** for the focused task — the same stream of `thought`, `ran`, `edited`, `read`, `completed`, `user`, `plan`, `llm_request` cards rendered by `<ActivityTimeline>` in the WebUI. [status:proposed]
-2. **Workspace coupling**: when the user focuses a task in the sidebar, the editor either opens/focuses the window rooted at that task's branch, adds/focuses that branch as a workspace folder, or opens a read-only virtual preview for individual files. Live in-place retargeting is only for editor processes Agent Harbor launched in a retarget-capable sandbox. The exact mechanism differs per editor — see each PRD's "Task-to-Workspace Coupling" section. [status:proposed]
+2. **Workspace coupling**: when the user focuses a task in the sidebar, the editor either opens/focuses the window rooted at that task's branch, adds/focuses that branch as a workspace folder, or opens a protocol-backed branch filesystem view. Mutable branch heads are read/write through that protocol view; snapshots, base revisions, and branches reached with read-only capability tokens stay read-only. OS-level in-place process retargeting is no longer a product feature. The exact mechanism differs per editor — see each PRD's "Task-to-Workspace Coupling" section. [status:proposed]
 3. **New-task entry**: a minimal task-entry form (prompt, repository, agent selection) that posts to `POST /api/v1/tasks` via the [REST Service](../REST-Service/API.md). [status:proposed]
 4. **Feedback responses**: when an active task is in the "input required" state, the sidebar surfaces the request and lets the user respond in-place. [status:proposed]
 
@@ -45,15 +45,31 @@ Every editor extension implements, at minimum, the following surface — derived
 
 - **REST + SSE client**. All extensions talk to the local `ah webui` daemon's REST API for task CRUD and to its SSE stream for live activity events. The TypeScript client lives in [`js-libs/rest-client`](../../../js-libs/rest-client/) and [`js-libs/sse-client`](../../../js-libs/sse-client/); the equivalent Emacs Lisp and Lua clients are scoped in their respective PRDs.
 - **Daemon discovery**. Extensions discover the running `ah webui` process via the PID file documented in [Agent-Harbor-GUI.md](../Agent-Harbor-GUI.md#pid-file-and-port-discovery), and auto-launch the daemon when absent. The same mechanism that the Electron app uses.
-- **AgentFS branches as real paths**. Each task's filesystem branch is exposed at a real path under the AgentFS mount (e.g. `/mnt/agentfs/branches/<branch-id>/` on Linux, `/Volumes/AgentFS/branches/<branch-id>/` on macOS, `X:\branches\<branch-id>\` on Windows). This is the established Branch-Directory architecture described in [AgentFS-Per-process-FS-mounts.md](../AgentFS/AgentFS-Per-process-FS-mounts.md) and [Branch-Directory-Architecture.md](../AgentFS/Branch-Directory-Architecture.md). The primary editing model is to point an editor window, frame, tab, or workspace folder at one of these real branch paths.
-- **Editor virtual branch views**. Editors also expose read-only views of non-focused branches through their host-native virtual-file mechanisms: VS Code `FileSystemProvider` URIs, Emacs file-name handlers / TRAMP-style virtual names or daemon-backed read-only buffers, and Vim/Neovim scratch buffers with `agent-harbor://` names. These providers are for previews, diffs, snapshots, and remote branches from an instance that is not launched inside the branch. They are not primary workspaces because terminals, debuggers, file watchers, and many language tools require ordinary filesystem paths.
-- **Daemon-emitted change manifest**. The daemon's `sandbox-diff` endpoint and the retarget-capable `sandbox-retarget` endpoint return a per-file diff between the outgoing and incoming branches; see [The retarget protocol](#the-retarget-protocol) below. This is the canonical refresh signal — it is _not_ derived from OS-level FS notifications, which are inadequate for this purpose (see [Why an out-of-band manifest](#why-an-out-of-band-manifest)).
+- **AgentFS branches as real paths**. Each task's filesystem branch is exposed at a real path under the AgentFS mount (e.g. `/mnt/agentfs/branches/<branch-id>/` on Linux, `/Volumes/AgentFS/branches/<branch-id>/` on macOS, `X:\branches\<branch-id>\` on Windows). This is the established Branch-Directory architecture described in [AgentFS-Per-process-FS-mounts.md](../AgentFS/AgentFS-Per-process-FS-mounts.md) and [Branch-Directory-Architecture.md](../AgentFS/Branch-Directory-Architecture.md). Opening an editor window, frame, tab, or workspace folder at one of these real paths remains the highest-fidelity local model because terminals, debuggers, file watchers, and language tools see an ordinary filesystem.
+- **Protocol-backed BranchFS views**. Editors also expose branches through host-native virtual-file mechanisms: VS Code `FileSystemProvider` URIs, Emacs file-name handlers / TRAMP-style virtual names, and Vim/Neovim `BufReadCmd` / `BufWriteCmd` handlers plus a daemon-backed directory browser. The BranchFS provider is read/write for mutable branch heads and read-only for immutable snapshots/base revisions or branches opened with read-only tokens. This is the primary way for an editor instance that is not launched inside a branch to inspect and, when permitted, edit local or imported remote Agent Harbor branches.
+- **Daemon-emitted change manifest**. The daemon's `sandbox-diff` endpoint returns a per-file diff between branch heads and remains the canonical refresh signal. The legacy `sandbox-retarget` endpoint returns the same manifest for old degraded retarget experiments, but new editor work must use BranchFS provider events and `sandbox-diff` instead of OS-level process retargeting. The manifest is _not_ derived from OS-level FS notifications, which are inadequate for this purpose (see [Why an out-of-band manifest](#why-an-out-of-band-manifest)).
 - **Terminal-multiplexer adapter**. For editors that live inside a terminal (Vim, Emacs in `-nw` mode, terminal Neovim), the "open this task in a new editor instance" gesture is routed through the existing [Mux trait + AH adapter](../Terminal-Multiplexers/TUI-Multiplexers-Overview.md). The extension does not spawn terminals itself; it asks the AH multiplexer layer to create a window/tab/pane at the new branch path and launch the editor there.
-- **Cross-machine URLs**. `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs identify branches and snapshots with content-verifiable identifiers that work across machines. Local imports, lazy blob fetch, and the optional AHR-carrying modes (slim VCS-delta and full snapshot) are defined in the [Cross-Machine Branch Sharing spec](../AgentFS/Cross-Machine-Branch-Sharing.md). Each editor extension registers `agent-harbor://fs/...` as a handler; the daemon resolves the URL to a local mount path which the editor opens normally.
+- **Cross-machine URLs**. `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs identify branches and snapshots with content-verifiable identifiers that work across machines. Local imports, lazy blob fetch, and the optional AHR-carrying modes (slim VCS-delta and full snapshot) are defined in the [Cross-Machine Branch Sharing spec](../AgentFS/Cross-Machine-Branch-Sharing.md). Each editor extension registers `agent-harbor://fs/...` as a handler; the daemon resolves the URL either to a local branch path when the branch is mounted or to a BranchFS protocol URI when the branch is remote, lazily imported, or intentionally virtual.
 
-## The retarget protocol
+## Protocol-backed branch filesystem research
 
-`POST /api/v1/sessions/<task-id>/sandbox-retarget` — request `{ editor_pid: number, current_branch_id: string }`. Response shape: [status:implemented]
+The 2026-05-18 editor research found enough read/write virtual-filesystem precedent in every targeted editor family to make BranchFS a viable replacement for OS-level retargeting:
+
+| Editor family                       | Existing precedent                                                                                                                                                                                                                                                                                                                                                                     | Read/write support                                                                                                                                                                                                                                                                                         | Agent Harbor conclusion                                                                                                                                                                                                                                                                                                                                  |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| VS Code, Cursor, Windsurf, VSCodium | VS Code supports [virtual workspaces](https://code.visualstudio.com/api/extension-guides/virtual-workspaces) backed by a [`FileSystemProvider`](https://code.visualstudio.com/api/references/vscode-api#FileSystemProvider); [Remote-SSH](https://code.visualstudio.com/docs/remote/ssh) opens folders on SSH hosts and exposes normal file, terminal, extension, and debug workflows. | A `FileSystemProvider` implements `readFile`, `readDirectory`, `writeFile`, `createDirectory`, `delete`, `rename`, and watch events. Remote-SSH is also read/write because commands and extensions run on the remote host.                                                                                 | Implement `agentfs:` as a read/write provider for branch heads and use `vscode.openFolder` / `updateWorkspaceFolders` on `agentfs://branches/<id>/` for protocol workspaces. Keep real `file://` branch paths as the full-fidelity local option because virtual workspaces restrict extensions that require disk paths, terminals, tasks, and debuggers. |
+| Emacs                               | [TRAMP](https://www.gnu.org/software/emacs/manual/html_node/tramp/) opens remote files/directories such as `/ssh:user@host:/path`, and Emacs's generic [file-name handler](https://www.gnu.org/software/emacs/manual/html_node/elisp/Magic-File-Names.html) system can intercept normal file primitives.                                                                               | TRAMP supports editing, saving, renaming/copying, directory access, and remote `default-directory` process execution. File-name handlers can implement `insert-file-contents`, `write-region`, `make-directory`, `delete-file`, `rename-file`, `file-attributes`, completion, and file notification hooks. | Implement an `agent-harbor:` file-name handler / TRAMP-style method. Branch heads are writable; snapshots and base revisions are read-only. Process operations may map to local branch paths or future daemon execution endpoints rather than pretending every BranchFS URI has a shell.                                                                 |
+| Vim / Neovim                        | [netrw](https://neovim.io/doc/user/pi_netrw.html) supports URL-based remote reads/writes (`scp://`, `sftp://`, `ftp://`, etc.) and remote directory browsing.                                                                                                                                                                                                                          | Regular `:e URL`, `:w URL`, `BufReadCmd`, and `BufWriteCmd` paths support file reads/writes; remote directory browsers support listing, creation, deletion, rename/move, and copy.                                                                                                                         | Implement `agent-harbor://branch/<id>/...` autocmd handlers for read/write buffers plus a daemon-backed explorer. Vim has no first-class workspace object, so "focus branch" means plugin state, `:tcd` when a real path exists, and protocol buffers when it does not.                                                                                  |
+
+This does not make virtual workspaces identical to local workspaces. The rule is:
+local branch path when the user needs full tool/process parity; BranchFS protocol
+URI when the branch is remote, intentionally virtual, or the current editor was
+not opened inside the branch. That is still a better product model than trying
+to move an arbitrary editor process into a new namespace after launch.
+
+## Branch diff manifest and legacy retarget endpoint
+
+`POST /api/v1/sessions/<task-id>/sandbox-retarget` — request `{ editor_pid: number, current_branch_id: string }`. Response shape: [status:implemented, deprecated]
 
 ```jsonc
 {
@@ -61,7 +77,7 @@ Every editor extension implements, at minimum, the following surface — derived
   "to_branch": "<new-id>",
   "retargeted": false,
   "retarget_status": "manifest-only",
-  "retarget_message": "Change manifest computed; OS-level editor retarget is not implemented in this build and remains probe-gated.",
+  "retarget_message": "Change manifest computed; OS-level editor retarget is deprecated. Use BranchFS provider operations plus sandbox-diff.",
   "changes": [
     { "path": "src/lex/tokenizer.rs", "kind": "modified" },
     { "path": "src/lex/peekable.rs", "kind": "added" },
@@ -71,18 +87,14 @@ Every editor extension implements, at minimum, the following surface — derived
 }
 ```
 
-M3 implements manifest computation. `sandbox-retarget` is only a live
-OS-level action for a registered editor process that Agent Harbor launched in a
-retarget-capable sandbox. Ordinary user-launched editors should use
-`sandbox-diff`, branch-window focus, multi-root branch folders, or virtual
-read-only previews instead. Current servers truthfully return `retargeted:
-false` with `retarget_status: "manifest-only"` unless a retargetable launch,
-privilege, namespace, kernel, and path precondition all pass. M34 keeps the
-Linux prototype behind `AH_ENABLE_LINUX_SANDBOX_RETARGET=1`; missing
-preconditions return `retarget_status: "blocked"` with an exact
-`retarget_message`. The Linux characterization report is
-[AgentFS/Retarget-Behavior-Linux.md](../AgentFS/Retarget-Behavior-Linux.md).
-The separate
+M3 implements manifest computation. `sandbox-retarget` is now a legacy
+manifest-compatible endpoint kept for existing degraded experiments and tests;
+it is no longer a product feature or a dependency for editor workspace
+switching. New editor work must not depend on a live OS-level retarget success
+path. Current servers truthfully return `retargeted: false` with
+`retarget_status: "manifest-only"` unless all historical retarget preconditions
+pass, and the implementation-removal track will retire this endpoint or narrow
+it to an internal compatibility shim. The separate
 `POST /api/v1/sessions/<task-id>/sandbox-diff?from=<branch-a>&to=<branch-b>`
 endpoint exposes the same manifest without attempting any retarget and returns
 `retarget_status: "not-requested"`.
@@ -102,9 +114,9 @@ OS-level FS notifications across the swap are inadequate as a refresh signal on 
 
 - **Linux**: `inotify` watches are inode-keyed; after a `move_mount` + `umount2(MNT_DETACH)`, existing watches either go silent (the lazy unmount defers superblock teardown so `IN_IGNORED` may never fire) or keep delivering events from the orphaned old-branch inodes. `fanotify` mount marks are torn down on unmount and do not retarget. `IN_IGNORED` is a single "watch is gone" signal, not a content diff.
 - **Windows**: `ReadDirectoryChangesW` handles are bound to the NT `FILE_OBJECT` at open time, not to the DOS path. A per-process device-map swap has zero effect on existing handles; they keep delivering events for the old branch's volume. Only an actual `FSCTL_DISMOUNT_VOLUME` invalidates them, and the invalidation surfaces as I/O failure, not a per-file diff.
-- **macOS**: Model B is not supported. The historical FSKit mount-swap sketches were rejected because they required AH-controlled editor startup; if that design were ever revived, `FSEvents` / `kqueue` would still provide only coarse invalidation rather than a per-file diff.
+- **macOS**: the historical FSKit mount-swap sketches were rejected because they required AH-controlled editor startup; if that design were ever revived, `FSEvents` / `kqueue` would still provide only coarse invalidation rather than a per-file diff.
 
-So even where the kernel emits _something_, the only response the editor could derive from it alone is "drop every watch and rescan the entire tree" — heavy on large workspaces and racy with the user's edits. AgentFS already knows the exact A→B delta because it's the core of the snapshot/branch data model; emitting that diff over the daemon channel is cheap, deterministic, and lets the editor refresh surgically. Retarget-capable Model B, branch-window focus, multi-root folder changes, and virtual-preview refresh all consume the daemon manifest; OS-level notifications are not relied upon.
+So even where the kernel emits _something_, the only response the editor could derive from it alone is "drop every watch and rescan the entire tree" — heavy on large workspaces and racy with the user's edits. AgentFS already knows the exact A→B delta because it's the core of the snapshot/branch data model; emitting that diff over the daemon channel is cheap, deterministic, and lets the editor refresh surgically. Branch-window focus, multi-root folder changes, and BranchFS protocol provider refresh all consume the daemon manifest; OS-level notifications are not relied upon.
 
 This is the same problem VS Code hits today on Docker bind mounts ([VS Code File Watcher Issues](https://github.com/microsoft/vscode/wiki/File-Watcher-Issues), [parcel-bundler/watcher#148](https://github.com/parcel-bundler/watcher/issues/148)). Their documented workaround is polling; ours is the daemon manifest.
 
@@ -116,7 +128,7 @@ In addition to the "switch the current editor to task X" gesture, every editor e
 - **Vim / Neovim**: routed through the [AH multiplexer adapter](../Terminal-Multiplexers/TUI-Multiplexers-Overview.md). The extension calls the adapter's `open_window(WindowOptions { cwd: Some(branch_path), title: Some("task-<id>"), focus: true })` (or `split_pane`) and the adapter spawns the new editor pane in whichever multiplexer the user is running (tmux, screen, zellij, wezterm, kitty, iTerm2, Windows Terminal, …). The same machinery already powers `ah tui --follow <task>` panes.
 - **Emacs**: same multiplexer path when Emacs is in `-nw` mode inside a multiplexer. For GUI Emacs (running its own X11/Cocoa frame), the extension calls `(make-frame)` (or, from outside the running Emacs, `emacsclient -c -e '(agent-harbor-open-task "<id>")'`). When the user runs neither under a multiplexer nor in GUI mode (rare — a bare terminal Emacs in a single terminal window), the action falls back to spawning a new OS terminal via the AH terminal-emulator adapter.
 
-The action is always available as a button on each task row (next to the focus action) and as a command (`agentHarbor.openTaskInNewInstance` / `M-x agent-harbor-open-in-new-frame` / `:AgentHarborOpenNew`). It is the recommended path for the default branch-window model and a useful escape hatch for retarget-capable sandbox windows that occasionally need a side-by-side view of two tasks.
+The action is always available as a button on each task row (next to the focus action) and as a command (`agentHarbor.openTaskInNewInstance` / `M-x agent-harbor-open-in-new-frame` / `:AgentHarborOpenNew`). It is the recommended path for the default branch-window model and a useful escape hatch when the user wants a side-by-side view of two tasks.
 
 ## Testing architecture
 
@@ -126,7 +138,7 @@ Testing the editor extensions has three layers, one shared and two per-editor. T
 
 Every piece of behaviour that can be expressed without rendering lives in a ViewModel and is unit-tested headlessly. This is the same testing pattern the [WebUI](../WebUI-PRD.md) uses today (`webui/app/src/viewmodel/`); the editor extensions consume the same `webui/shared/viewmodel/` package and add their own editor-specific ViewModels alongside.
 
-- **Shared ViewModels** — `webui/shared/viewmodel/` — model concepts that appear in every surface: `ActivityTimelineVM`, `ModifiedFilesVM`, `DraftCardVM`, `SessionListVM`, `FocusedTaskVM`, `ReplyInputVM`, `RetargetVM` (consumes the change manifest). Tested with Vitest. Inputs are stubbed REST/SSE event streams; outputs are observed via the ViewModel's reactive signals. No DOM, no SolidJS rendering, no editor host required.
+- **Shared ViewModels** — `webui/shared/viewmodel/` — model concepts that appear in every surface: `ActivityTimelineVM`, `ModifiedFilesVM`, `DraftCardVM`, `SessionListVM`, `FocusedTaskVM`, `ReplyInputVM`, `BranchFocusVM` (consumes the change manifest). Tested with Vitest. Inputs are stubbed REST/SSE event streams; outputs are observed via the ViewModel's reactive signals. No DOM, no SolidJS rendering, no editor host required.
 - **Editor-specific ViewModels** — `ide-plugins/vscode/src/viewmodel/`, `viewmodel-emacs/`, `viewmodel-vim/` — model the concepts that _only_ exist in that host: e.g. VS Code's `WorkspaceFoldersVM` (Model D folder splicing logic), `SidebarSurfaceVM` (webview-vs-chat-sessions dispatch); Emacs's `SwitchModifiedBuffersVM` (the prompt/stash/keep/kill decision tree); Vim's `NewInstanceTargetVM` (which multiplexer adapter command to invoke). Same Vitest-based unit tests; the language matches the host (TypeScript for VS Code, generated TS types consumed from Emacs Lisp / Lua for the other two — see below).
 - **Coverage target**: 90 %+ of the deterministic behaviour of each extension. Anything that can be reduced to "given these events, the ViewModel produces this state" lives here.
 - **Run**: `just ide-test-shared` runs every ViewModel test for every editor's shared package in one pass. CI fails on any drop in coverage; PRs touching a ViewModel must update or add a corresponding test.
@@ -178,7 +190,7 @@ The same Layer-2 scenarios re-run nightly against a real LLM endpoint (with the 
 
 Per-editor specifics — including the framework choice, the EditorHost adapter implementation, page-object catalogue, and CI integration — are documented in each editor's PRD.
 
-## Workspace coupling: branch-first model
+## Workspace coupling: branch-first plus BranchFS protocol
 
 The "switch to task X and the editor follows" gesture is branch-first:
 AgentFS exposes every branch at a distinct real path, and editors use their
@@ -188,54 +200,58 @@ containing several branch folders. This lets users launch their IDE normally
 while still giving each task a coherent file explorer, SCM view, terminal CWD,
 search scope, and language-server root.
 
-Instances that are not rooted inside a branch still need useful visibility
-into other branches. They get it through virtual preview providers, not through
-a hidden workspace retarget. VS Code opens `agentfs:` / `agent-harbor:` URIs
-through a `FileSystemProvider`; Emacs uses file-name handlers or daemon-backed
-read-only buffers; Vim/Neovim uses read-only scratch buffers with stable
-`agent-harbor://` names. These previews are intentionally read-only by default
-and are suited to timeline cards, diffs, snapshots, and remote branches. When
-the user wants a full editing environment, the editor opens or focuses the real
+Instances that are not rooted inside a branch still need useful visibility and,
+for branch heads, useful editing. They get it through BranchFS protocol
+providers, not through a hidden workspace retarget. VS Code opens `agentfs:` /
+`agent-harbor:` URIs through a `FileSystemProvider`; Emacs uses a file-name
+handler / TRAMP-style name; Vim/Neovim uses `agent-harbor://` buffers and a
+daemon-backed explorer. Branch heads are writable when the caller has a write
+capability. Snapshots, base revisions, and read-only shares are immutable.
+
+The protocol path is also the cross-machine path. A branch imported from
+another Agent Harbor daemon can be edited through the same BranchFS interface
+without first requiring a host OS mount swap. The daemon owns lazy blob fetch,
+content verification, write authorization, conflict detection, and branch-head
+updates. When a local real mount exists and the user needs terminals/debuggers
+or language tools that demand disk paths, the editor should still open the real
 branch path.
 
-Live in-place retarget is a separate, optional power-user path. It is only
-valid for editor processes Agent Harbor launched with retargetable startup
-preconditions. The Linux research result is the critical constraint:
-`setns(2)` joins namespaces for the calling thread, and `unshare(2)` creates
-namespaces for the calling process; neither API lets a privileged daemon move
-an arbitrary already-running IDE into a new user or mount namespace. Code
-injection would still execute those syscalls inside the target process and
-therefore inherits the same single-threading, credential, and mount-propagation
-constraints that make Electron/VS Code an unreliable target. Windows
-per-process device maps and macOS chroot/FSKit sketches have the same product
-constraint: if the editor was not opened through an AH-managed branch path, the
-system must not promise transparent in-window retarget.
+OS-level live retarget is dropped as a product feature. The negative Linux
+research result remains the key constraint: `setns(2)` joins namespaces for the
+calling thread, and `unshare(2)` creates namespaces for the calling process;
+neither API lets a privileged daemon move an arbitrary already-running IDE into
+a new user or mount namespace. Code injection would still execute those
+syscalls inside the target process and therefore inherits the same
+single-threading, credential, and mount-propagation constraints that make
+Electron/VS Code an unreliable target. Windows per-process device maps and
+macOS chroot/FSKit sketches have the same product constraint: they only help
+when Agent Harbor controlled editor launch from the start, which is not the
+desired user model.
 
-| OS      | User-launched editor model                                                                                            | AH-launched retarget-capable model                                                                                                                                        |
-| ------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Linux   | Branch windows, multi-root branch folders, and virtual previews. No post-hoc namespace move.                          | Probe-gated `open_tree(2)` + `move_mount(2)` only when the editor was launched in an AH-managed user + mount namespace with the daemon holding the required capabilities. |
-| Windows | Branch windows, multi-root branch folders, and virtual previews. No product promise to mutate arbitrary running IDEs. | Possible once the Windows launcher creates and owns a per-process `ProcessDeviceMap` for the editor and child-process propagation is characterized.                       |
-| macOS   | Branch windows, multi-root branch folders where the editor supports them, and virtual previews.                       | Not supported. The old chroot-wrapper + FSKit mount-swap path required AH-controlled editor startup and is rejected as a user requirement.                                |
+| OS      | Supported refocus model                                                                                                                                                     | Dropped model                                                                                                              |
+| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Linux   | Branch windows, multi-root branch folders, and read/write BranchFS protocol providers for local or remote branch heads.                                                     | Post-hoc namespace retarget of an arbitrary already-running editor; AH-launched `open_tree` / `move_mount` retarget as UX. |
+| Windows | Branch windows, multi-root branch folders where supported, and read/write BranchFS protocol providers for local or remote branch heads.                                     | Per-process `ProcessDeviceMap` retarget as a user-facing editor feature.                                                   |
+| macOS   | Branch windows, multi-root branch folders where supported, and read/write BranchFS protocol providers for local or remote branch heads; snapshots/base revisions read-only. | chroot-wrapper + FSKit mount-swap or any AH-controlled editor-startup requirement for normal use.                          |
 
-In the retarget-capable path, the OS-level retarget only affects the kernel's
-_next_ path resolution; existing open file descriptors / handles keep pointing
-at the old branch's inodes/files until closed. The editor extension is still
-responsible for the graceful-refresh sequence: flush or stash dirty buffers,
-close stale FDs, re-arm file watchers, restart language servers, and drive
-SCM/file-explorer refresh from the daemon manifest. See the VS Code spec's
-_Editor-level coordination_ section for the canonical recipe.
+The editor extension is still responsible for editor-level refresh: flush or
+stash dirty buffers, re-arm file watchers when applicable, restart language
+servers when needed, and drive SCM/file-explorer refresh from the daemon
+manifest or BranchFS provider events. The difference is that the backing branch
+identity is carried by the URI / workspace folder, not by a mutable OS view of a
+fixed path.
 
 This affects each editor PRD slightly differently:
 
-- The [VS Code spec](VS-Code-Extension-PRD.md) makes one branch-rooted window per task the default, treats multi-root branch workspaces as the recommended single-window workflow for ordinary user-launched VS Code, and keeps live retarget only for AH-launched retarget-capable sandbox windows.
-- The [Emacs spec](Emacs-Extension-PRD.md) and [Vim spec](Vim-Extension-PRD.md) primarily address the case where the editor is _not_ sandboxed (run directly by the user); they re-root via `default-directory` / `:tcd` plus buffer reload and use virtual read-only buffers for cross-branch preview. When the editor _is_ launched inside an AH retarget-capable sandbox, the same daemon retarget API used by VS Code's Model B applies. This sandboxed-mode option is not available on macOS.
+- The [VS Code spec](VS-Code-Extension-PRD.md) makes one branch-rooted window per task the default, treats multi-root branch workspaces as the recommended local single-window workflow, and adds a read/write `agentfs:` BranchFS workspace mode for local or remote branch heads. The old `single-window-live-retarget` mode is deprecated.
+- The [Emacs spec](Emacs-Extension-PRD.md) and [Vim spec](Vim-Extension-PRD.md) primarily address the case where the editor is _not_ sandboxed (run directly by the user); they re-root via `default-directory` / `:tcd` when a real branch path exists and use read/write protocol file handlers for BranchFS paths when it does not.
 
 ## What this initiative deliberately does _not_ attempt
 
 - **AgentFS-internal per-process FS-view swap.** AgentFS deliberately does not serve different content at the same path to different processes — see [Branch-Directory-Architecture.md §Design Philosophy](../AgentFS/Branch-Directory-Architecture.md). Branches stay distinct real paths; editor previews use virtual read-only providers when a full workspace is not appropriate.
 - **Retroactive retarget of arbitrary running IDEs.** No supported design attempts to inject code into an already-running user-launched editor, move it into a new namespace, or replace the meaning of its existing project path. Linux `setns` / `unshare` act on the calling thread/process, Windows device maps only help when the editor is opened through an AH-managed path, and macOS has no accepted equivalent.
-- **macOS Model B with AH-controlled IDE startup.** Previously this spec sketched a chroot-wrapper + FSKit-volume-swap approach (sub-options [2a] and [2b]) that would let AH retarget the editor's `/workspace` mount. It worked only if AH launched the editor (chroot is set at fork-exec). We've decided we don't want to require that; users on macOS launch their editor normally and use branch windows, multi-root workspaces where available, and virtual previews.
-- **Transparent migration of open file descriptors.** On every platform, FDs the editor has already opened keep pointing at the old branch's files. The editor extension must close them before (or immediately after) the OS-level swap; writes through stale FDs go to the old branch.
+- **AH-launched OS retarget as a user-facing editor mode.** The old Linux `open_tree` / `move_mount`, Windows `ProcessDeviceMap`, and macOS chroot/FSKit sketches are retained only as historical research and implementation-removal context. They are superseded by BranchFS protocol providers and branch-window/multi-root workflows.
+- **Transparent migration of running processes.** A BranchFS URI can make editor file reads/writes work, but it does not move an existing terminal, debugger, LSP server process, or external build tool to a different branch. For that, open a real local branch path or start the process through an editor/daemon command bound to the desired branch.
 - **A full web IDE.** Like the WebUI, these extensions integrate with the existing editor — they do not replace its core editing surface.
 - **Sandboxed-cloud editor support.** The MVP targets locally installed editors. github.dev, vscode.dev, and Cursor's cloud workspaces are out of scope until a server-side companion to `ah webui` is in place.
 
