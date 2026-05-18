@@ -108,6 +108,66 @@ impl PathRewriter {
         self.rewrite_drive_path(path)
     }
 
+    /// Return `true` if `path` refers to a user-visible filesystem location
+    /// that the sandbox must mediate (i.e., a drive-letter path under any
+    /// supported prefix: bare `C:\…`, extended-length `\\?\C:\…`, or NT
+    /// native `\??\C:\…`).
+    ///
+    /// Returns `false` for NT object paths (`\Device\…`, named pipes,
+    /// `\??\PIPE\…`, etc.) and UNC network paths. The OS uses these paths
+    /// during process startup (e.g. `\Device\KsecDD` for the kernel's
+    /// security support provider) and during DLL loading — denying them
+    /// would crash the sandboxed process before `main()` runs.
+    ///
+    /// Hooks should only consult the supervisor for paths where this
+    /// returns `true`. Everything else falls through to the real syscall
+    /// unchanged.
+    pub fn is_sandboxed_path(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+
+        // Strip any path prefix we recognize, then check whether what
+        // remains is a drive-letter path. Paths under \\?\ and \??\ that
+        // are NOT drive-letter paths (e.g., `\??\PIPE\foo`,
+        // `\??\GLOBAL??\...`) are NT object names and must not be gated.
+        let candidate = if let Some(rest) = path.strip_prefix(r"\\?\") {
+            rest
+        } else if let Some(rest) = path.strip_prefix(r"\??\") {
+            rest
+        } else if path.starts_with(r"\\") {
+            // UNC: \\server\share — not a sandboxed path
+            return false;
+        } else if path.starts_with(r"\Device\") {
+            // NT device path — not a sandboxed path
+            return false;
+        } else if path.starts_with('\\') {
+            // Any other leading-backslash NT object path
+            // (\??\..., \BaseNamedObjects, etc.)
+            return false;
+        } else {
+            path
+        };
+
+        // After prefix stripping, we expect "X:..." for a sandboxed drive
+        let bytes = candidate.as_bytes();
+        if bytes.len() < 2 {
+            return false;
+        }
+        if !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+            return false;
+        }
+
+        // Don't gate paths already on the overlay drive (those represent
+        // our own rewritten I/O and would re-enter the supervisor check).
+        let letter = (bytes[0] as char).to_ascii_uppercase();
+        if letter == self.overlay_letter {
+            return false;
+        }
+
+        true
+    }
+
     /// Rewrite a path that starts with a drive letter (e.g., `C:\...`).
     fn rewrite_drive_path(&self, path: &str) -> Option<String> {
         let bytes = path.as_bytes();
@@ -553,5 +613,75 @@ mod tests {
         let rewritten = r.rewrite_path(original).unwrap();
         let reversed = r.reverse_path(&rewritten).unwrap();
         assert_eq!(reversed, original);
+    }
+
+    // ── is_sandboxed_path tests ──────────────────────────────────────────
+
+    /// Drive-letter paths are sandboxed.
+    #[test]
+    fn test_is_sandboxed_drive_letter() {
+        let r = rewriter();
+        assert!(r.is_sandboxed_path(r"C:\Users\test\file.txt"));
+        assert!(r.is_sandboxed_path(r"D:\data"));
+        assert!(r.is_sandboxed_path("c:\\windows"));
+        assert!(r.is_sandboxed_path("C:"));
+    }
+
+    /// Drive-letter paths with extended-length and NT native prefixes are
+    /// sandboxed.
+    #[test]
+    fn test_is_sandboxed_drive_with_prefix() {
+        let r = rewriter();
+        assert!(r.is_sandboxed_path(r"\\?\C:\Users\foo"));
+        assert!(r.is_sandboxed_path(r"\??\D:\data\file.txt"));
+    }
+
+    /// NT device paths (used by the kernel for system services) are NOT
+    /// sandboxed; gating them would crash the helper at process init.
+    #[test]
+    fn test_is_sandboxed_device_paths() {
+        let r = rewriter();
+        assert!(!r.is_sandboxed_path(r"\Device\KsecDD"));
+        assert!(!r.is_sandboxed_path(r"\Device\HarddiskVolume3\foo"));
+        assert!(!r.is_sandboxed_path(r"\Device\Afd"));
+    }
+
+    /// UNC paths are NOT sandboxed.
+    #[test]
+    fn test_is_sandboxed_unc_paths() {
+        let r = rewriter();
+        assert!(!r.is_sandboxed_path(r"\\server\share\file"));
+        assert!(!r.is_sandboxed_path(r"\\.\pipe\foo"));
+        assert!(!r.is_sandboxed_path(r"\\server\C$\Windows"));
+    }
+
+    /// NT object paths that are not drive-letter paths are NOT sandboxed.
+    /// These include `\??\PIPE\…`, `\??\GLOBALROOT\…`, etc.
+    #[test]
+    fn test_is_sandboxed_nt_object_paths() {
+        let r = rewriter();
+        assert!(!r.is_sandboxed_path(r"\??\PIPE\foo"));
+        assert!(!r.is_sandboxed_path(r"\??\GLOBALROOT\Device\NamedPipe"));
+        assert!(!r.is_sandboxed_path(r"\BaseNamedObjects\foo"));
+    }
+
+    /// Paths already on the overlay drive are NOT sandboxed (those
+    /// represent the shim's own rewritten I/O).
+    #[test]
+    fn test_is_sandboxed_overlay_drive_bypass() {
+        let r = rewriter();
+        assert!(!r.is_sandboxed_path(r"S:\C\Users\test"));
+        assert!(!r.is_sandboxed_path(r"\\?\S:\C\Windows"));
+        assert!(!r.is_sandboxed_path(r"\??\S:\D\data"));
+    }
+
+    /// Empty / malformed paths are NOT sandboxed.
+    #[test]
+    fn test_is_sandboxed_empty_or_malformed() {
+        let r = rewriter();
+        assert!(!r.is_sandboxed_path(""));
+        assert!(!r.is_sandboxed_path("notapath"));
+        assert!(!r.is_sandboxed_path(r"\relative\path"));
+        assert!(!r.is_sandboxed_path("1:"));
     }
 }
