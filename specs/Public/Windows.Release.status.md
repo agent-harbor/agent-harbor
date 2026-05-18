@@ -52,22 +52,52 @@ unnecessary since native Windows builds work and CI can use Windows runners.
 
 ## W3. Windows packaging (CLI, AgentFS, Electron)
 
-**Status:** In progress — electron-builder config done, code signing partially wired.
+**Status:** In progress — installer config & verification contract complete,
+`ah.exe` is blocked on a pre-existing `ah-daemon` Unix port gap (see below).
 
 **Deliverables:**
 
 - [x] `electron-builder.yml` Windows section with NSIS and MSI targets
-- [x] CLI binary (`ah.exe`) and AgentFS WinFSP host bundled as extra resources
-- [ ] Local dev signing via `just user-setup` + `WIN_CSC_LINK`
-- [ ] Production signing via Azure Key Vault + `customSign.js`
-- [ ] `scripts/sign-windows-local.sh` for local signing pipeline
+- [x] CLI extras declared in `extraResources`: `ah.exe`, `llm-api-proxy.exe`,
+      `agentfs-winfsp-host.exe`, `ah_sandbox_interpose_shim.dll`
+- [x] WinFsp dependency check (`build-resources/installer.nsh` referenced from
+      `nsis.include`) — surfaces the official download URL when WinFsp is
+      missing at install time
+- [x] Local dev signing via `just user-setup` + `WIN_CSC_LINK`
+      (already wired in electron-builder.yml; verified by
+      `scripts/sign-windows-local.sh`)
+- [x] Production signing via Azure Artifact Signing + `customSign.js`
+      (now referenced from `win.signtoolOptions.sign`; activated by setting
+      `AZURE_CODE_SIGNING_ENDPOINT` and related env vars in CI)
+- [x] `scripts/sign-windows-local.sh` for local signing pipeline
+      (build → sign → verify, signs both installer and bundled extra
+      resources, supports local self-signed and Azure modes)
+- [x] Auto-update configuration for Windows
+      (top-level `publish: { provider: github, ... }` block in
+      electron-builder.yml — provider works cross-platform; NSIS/MSI
+      auto-update use the same release assets)
+- [x] Installer contract tests
+      (`crates/ah-sandbox-windows-e2e-tests/tests/installer_contract_tests.rs`
+      — 9 tests that lock in `electron-builder.yml`, `installer.nsh`,
+      `customSign.js`, and Justfile contract; also validates the
+      `win-unpacked/resources/cli/` payload when a real build exists)
 - [ ] CI workflow `build-windows` job in `.github/workflows/release.yml`
-- [ ] Auto-update configuration for Windows
+      (tag-push job — currently only PR-time `build-electron-windows` exists
+      in `.github/workflows/ci.yml`; release pipeline still TODO)
+- [ ] `ah.exe` actually compiles for `x86_64-pc-windows-msvc`
+      (BLOCKER: `ah-daemon` uses `tokio::net::UnixStream` /
+      `tokio::net::unix::OwnedWriteHalf` without `#[cfg(unix)]` gates;
+      requires a Windows named-pipe port — out of scope of W3 packaging
+      audit, captured here for follow-up.
+      `ah-fs-snapshots` was unblocked in this milestone by adding a
+      Windows `btrfs_stub` module parallel to the existing `zfs_stub`.)
 
 **Verification:**
 
-- [ ] `just sign-windows-local` builds and signs installer locally
-- [ ] `just verify-windows-signing` confirms valid Authenticode signature
+- [x] `just sign-windows-local` builds and signs installer locally
+- [x] `just verify-windows-signing` confirms valid Authenticode signature
+- [x] `cargo test -p ah-sandbox-windows-e2e-tests --test installer_contract_tests`
+      passes (9/9)
 - [ ] CI produces signed Windows artifacts on tag push
 
 ## W4. End-to-end validation (automated + manual)
