@@ -283,6 +283,12 @@ $markdownlintCli2Version = $versions["DIY_MARKDOWNLINT_CLI2_VERSION"]
 $prettierVersion = $versions["DIY_PRETTIER_VERSION"]
 $justVersion = $versions["JUST_VERSION"]
 $nextestVersion = $versions["CARGO_NEXTEST_VERSION"]
+$opencodeVersion = $versions["DIY_OPENCODE_VERSION"]
+$codexVersion = $versions["DIY_CODEX_VERSION"]
+$codexAcpVersion = $versions["DIY_CODEX_ACP_VERSION"]
+$claudeCodeVersion = $versions["DIY_CLAUDE_CODE_VERSION"]
+$claudeCodeAcpVersion = $versions["DIY_CLAUDE_CODE_ACP_VERSION"]
+$gooseVersion = $versions["DIY_GOOSE_VERSION"]
 if ([string]::IsNullOrWhiteSpace($rustupInitVersion)) {
   throw "RUSTUP_INIT_VERSION is missing from toolchain-versions.env"
 }
@@ -320,6 +326,16 @@ $nodeToolsSourceDir = Join-Path $PSScriptRoot "node-tools"
 $customToolsBinDir = Join-Path $InstallRoot "bin"
 $tempDir = Join-Path $InstallRoot "tmp"
 
+# AI coding-agent CLIs (mirror the Nix dev-shell's aiCodingAgents).
+# Each agent is pinned and installed under $InstallRoot/<tool>/<version>/,
+# then exposed via `.cmd` shims under $InstallRoot/bin so they show up on PATH.
+$opencodeDir = if (-not [string]::IsNullOrWhiteSpace($opencodeVersion)) { Join-Path $InstallRoot "opencode\$opencodeVersion" } else { $null }
+$codexDir = if (-not [string]::IsNullOrWhiteSpace($codexVersion)) { Join-Path $InstallRoot "codex\$codexVersion" } else { $null }
+$codexAcpDir = if (-not [string]::IsNullOrWhiteSpace($codexAcpVersion)) { Join-Path $InstallRoot "codex-acp\$codexAcpVersion" } else { $null }
+$claudeCodeDir = if (-not [string]::IsNullOrWhiteSpace($claudeCodeVersion)) { Join-Path $InstallRoot "claude-code\$claudeCodeVersion" } else { $null }
+$claudeCodeAcpDir = if (-not [string]::IsNullOrWhiteSpace($claudeCodeAcpVersion)) { Join-Path $InstallRoot "claude-code-acp\$claudeCodeAcpVersion" } else { $null }
+$gooseDir = if (-not [string]::IsNullOrWhiteSpace($gooseVersion)) { Join-Path $InstallRoot "goose\$gooseVersion" } else { $null }
+
 Ensure-Dir $nodeDir
 Ensure-Dir $rustupHome
 Ensure-Dir $cargoHome
@@ -336,6 +352,12 @@ Ensure-Dir $worktreeEnvDir
 Ensure-Dir $nodeToolsDir
 Ensure-Dir $customToolsBinDir
 Ensure-Dir $tempDir
+if ($opencodeDir) { Ensure-Dir $opencodeDir }
+if ($codexDir) { Ensure-Dir $codexDir }
+if ($codexAcpDir) { Ensure-Dir $codexAcpDir }
+if ($claudeCodeDir) { Ensure-Dir $claudeCodeDir }
+if ($claudeCodeAcpDir) { Ensure-Dir $claudeCodeAcpDir }
+if ($gooseDir) { Ensure-Dir $gooseDir }
 
 # Ensure rustup shims resolve against the project-local DIY toolchain state.
 $env:RUSTUP_HOME = $rustupHome
@@ -797,6 +819,200 @@ if ($syncMsvcOk) {
   }
 }
 
+# ─────────────────────────────────────────────────────────────────────────
+# AI coding agents (opencode, codex, codex-acp, claude-code, claude-code-acp,
+# goose). These mirror the Nix dev-shell's `aiCodingAgents` so the same e2e
+# test suites run on Windows DIY without modifications.
+#
+# For each agent we:
+#   1) Download the upstream Windows release asset (zip).
+#   2) Verify SHA256 against the pinned hash in toolchain-versions.env.
+#   3) Extract under $InstallRoot/<tool>/<version>/.
+#   4) Materialize one or more `.cmd` shims under $InstallRoot/bin so the
+#      test harness's `which::which(...)` calls resolve. The shim names match
+#      what acp-client-runs-scenario/src/agent_types.rs::binary_names() and
+#      launcher-commands tests look up.
+#
+# Why .cmd shims and not just direct exes:
+# - Nix uses writeShellScriptBin to provide compatibility aliases (e.g.
+#   `opencode-local` is a wrapper around `opencode`). Windows has no exec()
+#   so we mimic the same indirection via tiny `.cmd` shims that `call` the
+#   underlying .exe. This is the same pattern used elsewhere in this script
+#   for yarn.cmd (line ~386).
+# ─────────────────────────────────────────────────────────────────────────
+
+# Write a `<name>.cmd` shim into $customToolsBinDir that forwards all args to
+# $TargetExe. The shim uses CRLF line endings and ASCII encoding so cmd.exe
+# parses it predictably regardless of the user's locale.
+function Write-CmdShim {
+  param(
+    [string]$ShimName,
+    [string]$TargetExe,
+    [string[]]$PrependArgs = @()
+  )
+  if (-not (Test-Path $TargetExe)) {
+    throw "Cannot create $ShimName shim: target executable does not exist: $TargetExe"
+  }
+  $shimPath = Join-Path $customToolsBinDir ($ShimName + ".cmd")
+  # Use call+%* so callers receive the underlying tool's exit code and all
+  # quoted args (including paths containing spaces) are forwarded verbatim.
+  # The leading "@echo off" suppresses command echoing.
+  $argsPrefix = ""
+  if ($PrependArgs.Count -gt 0) {
+    $argsPrefix = ($PrependArgs -join " ") + " "
+  }
+  $shimContent = "@echo off`r`ncall `"$TargetExe`" $argsPrefix%*`r`n"
+  [System.IO.File]::WriteAllText($shimPath, $shimContent, [System.Text.Encoding]::ASCII)
+}
+
+# Download a zip asset, verify SHA256, and expand it into $DestDir.  Both the
+# download and extraction are skipped when the target executable already
+# exists (idempotency) unless -Force was passed to this script.
+function Install-ZipAsset {
+  param(
+    [string]$Url,
+    [string]$Sha256,
+    [string]$Label,
+    [string]$DestDir,
+    [string]$SentinelExe
+  )
+  if (-not $Force -and (Test-Path $SentinelExe)) {
+    return
+  }
+  $tempZip = Join-Path $tempDir ("agent-" + [Guid]::NewGuid().ToString("N") + ".zip")
+  Download-File -Url $Url -OutFile $tempZip
+  Assert-FileSha256 -Path $tempZip -Expected $Sha256 -Label $Label
+  Expand-Archive -Path $tempZip -DestinationPath $DestDir -Force
+}
+
+# ── opencode (sst/opencode) ──────────────────────────────────────────────
+# Upstream ships a single `opencode.exe` inside the zip.  We install to
+# $InstallRoot/opencode/<version>/opencode.exe and expose both `opencode`
+# (used by tests that look up the canonical binary) and `opencode-local`
+# (the Nix shim alias used by the bulk of acp-client-runs-scenario tests).
+if ($opencodeDir) {
+  $opencodeArchTag = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "windows-arm64" } else { "windows-x64" }
+  $opencodeShaKey = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "OPENCODE_SHA256_WINDOWS_ARM64" } else { "OPENCODE_SHA256_WINDOWS_X64" }
+  $opencodeAsset = "opencode-$opencodeArchTag.zip"
+  $opencodeUrl = "https://github.com/sst/opencode/releases/download/v$opencodeVersion/$opencodeAsset"
+  $opencodeExe = Join-Path $opencodeDir "opencode.exe"
+  $opencodeSha = Get-RequiredSha256 -Versions $versions -Key $opencodeShaKey
+  Install-ZipAsset -Url $opencodeUrl -Sha256 $opencodeSha -Label $opencodeAsset -DestDir $opencodeDir -SentinelExe $opencodeExe
+  if (-not (Test-Path $opencodeExe)) {
+    throw "opencode.exe not found at $opencodeExe after opencode sync."
+  }
+  Write-CmdShim -ShimName "opencode" -TargetExe $opencodeExe
+  Write-CmdShim -ShimName "opencode-local" -TargetExe $opencodeExe
+}
+
+# ── codex (openai/codex) ────────────────────────────────────────────────
+# The upstream zip bundles three exes (main + sandbox-setup + command-runner)
+# named after the target triple.  We expose the main exe as both `codex` and
+# `codex.exe` via a `.cmd` shim so the launcher tests can find it on PATH.
+if ($codexDir) {
+  $codexTriple = $targets.Rust
+  $codexAsset = "codex-$codexTriple.exe.zip"
+  $codexShaKey = "CODEX_SHA256_" + $codexTriple.Replace("-", "_").ToUpperInvariant()
+  $codexUrl = "https://github.com/openai/codex/releases/download/rust-v$codexVersion/$codexAsset"
+  $codexMainExe = Join-Path $codexDir ("codex-$codexTriple.exe")
+  $codexSha = Get-RequiredSha256 -Versions $versions -Key $codexShaKey
+  Install-ZipAsset -Url $codexUrl -Sha256 $codexSha -Label $codexAsset -DestDir $codexDir -SentinelExe $codexMainExe
+  if (-not (Test-Path $codexMainExe)) {
+    throw "codex main exe not found at $codexMainExe after codex sync."
+  }
+  # Tests look up `codex` (launcher-commands::launcher_basic) and `codex-acp`
+  # is provided separately by the codex-acp package below. The launcher_basic
+  # test only requires `codex`.
+  Write-CmdShim -ShimName "codex" -TargetExe $codexMainExe
+}
+
+# ── codex-acp (zed-industries/codex-acp) ────────────────────────────────
+# Single-binary ACP bridge for codex. Tests in acp-client-runs-scenario look
+# up `codex-acp` for the AgentType::Codex matrix branch.
+if ($codexAcpDir) {
+  $codexAcpTriple = $targets.Rust
+  $codexAcpAsset = "codex-acp-$codexAcpVersion-$codexAcpTriple.zip"
+  $codexAcpShaKey = "CODEX_ACP_SHA256_" + $codexAcpTriple.Replace("-", "_").ToUpperInvariant()
+  $codexAcpUrl = "https://github.com/zed-industries/codex-acp/releases/download/v$codexAcpVersion/$codexAcpAsset"
+  $codexAcpExe = Join-Path $codexAcpDir "codex-acp.exe"
+  $codexAcpSha = Get-RequiredSha256 -Versions $versions -Key $codexAcpShaKey
+  Install-ZipAsset -Url $codexAcpUrl -Sha256 $codexAcpSha -Label $codexAcpAsset -DestDir $codexAcpDir -SentinelExe $codexAcpExe
+  if (-not (Test-Path $codexAcpExe)) {
+    throw "codex-acp.exe not found at $codexAcpExe after codex-acp sync."
+  }
+  Write-CmdShim -ShimName "codex-acp" -TargetExe $codexAcpExe
+}
+
+# ── claude-code (anthropics/claude-code) ────────────────────────────────
+# Upstream's zip contains a single `claude.exe`.  Tests look up `claude`
+# (session_format_scenarios.rs etc.) and `claude-code` (older alias).
+if ($claudeCodeDir) {
+  $claudeCodeArchTag = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "win32-arm64" } else { "win32-x64" }
+  $claudeCodeShaKey = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "CLAUDE_CODE_SHA256_WIN32_ARM64" } else { "CLAUDE_CODE_SHA256_WIN32_X64" }
+  $claudeCodeAsset = "claude-$claudeCodeArchTag.zip"
+  $claudeCodeUrl = "https://github.com/anthropics/claude-code/releases/download/v$claudeCodeVersion/$claudeCodeAsset"
+  $claudeCodeExe = Join-Path $claudeCodeDir "claude.exe"
+  $claudeCodeSha = Get-RequiredSha256 -Versions $versions -Key $claudeCodeShaKey
+  Install-ZipAsset -Url $claudeCodeUrl -Sha256 $claudeCodeSha -Label $claudeCodeAsset -DestDir $claudeCodeDir -SentinelExe $claudeCodeExe
+  if (-not (Test-Path $claudeCodeExe)) {
+    throw "claude.exe not found at $claudeCodeExe after claude-code sync."
+  }
+  Write-CmdShim -ShimName "claude" -TargetExe $claudeCodeExe
+  Write-CmdShim -ShimName "claude-code" -TargetExe $claudeCodeExe
+}
+
+# ── claude-code-acp (@zed-industries/claude-code-acp on npm) ────────────
+# This one is Node-only.  We install via npm into a worktree-local prefix so
+# the install never touches the user's global node_modules. The package
+# defines a `claude-code-acp` bin; we additionally expose `claude-agent-acp`
+# (the renamed nixpkgs alias) so both binary lookups from agent_types.rs
+# (line 212) succeed.
+if ($claudeCodeAcpDir -and (Test-Path $npmCmd)) {
+  $claudeAcpNodeModules = Join-Path $claudeCodeAcpDir "node_modules"
+  $claudeAcpPkgJsonPath = Join-Path $claudeCodeAcpDir "package.json"
+  $claudeAcpBinJs = Join-Path $claudeAcpNodeModules "@zed-industries\claude-code-acp\dist\index.js"
+  if ($Force -or -not (Test-Path $claudeAcpBinJs)) {
+    # Use a stable package.json so `npm install` is fully reproducible:
+    # version is pinned, no metadata churn, and the install is idempotent.
+    $claudeAcpPkgJson = "{`n  `"name`": `"diy-claude-code-acp`",`n  `"version`": `"0.0.0`",`n  `"private`": true,`n  `"dependencies`": {`n    `"@zed-industries/claude-code-acp`": `"$claudeCodeAcpVersion`"`n  }`n}`n"
+    [System.IO.File]::WriteAllText($claudeAcpPkgJsonPath, $claudeAcpPkgJson, [System.Text.Encoding]::ASCII)
+    & $npmCmd install --prefix $claudeCodeAcpDir --no-audit --no-fund --ignore-scripts
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to install @zed-industries/claude-code-acp@$claudeCodeAcpVersion via npm"
+    }
+  }
+  if (-not (Test-Path $claudeAcpBinJs)) {
+    throw "claude-code-acp dist/index.js not found at $claudeAcpBinJs after npm install."
+  }
+  # Wrap with a .cmd shim that invokes node directly — the npm-generated
+  # `claude-code-acp.cmd` under node_modules\.bin works, but copying its
+  # path into PATH would also expose every other npm-installed bin.
+  # Instead, drop our own shim that runs node $bin %*.
+  $nodeExeForAcp = $nodeExe
+  $shimContent = "@echo off`r`ncall `"$nodeExeForAcp`" `"$claudeAcpBinJs`" %*`r`n"
+  $claudeCodeAcpShim = Join-Path $customToolsBinDir "claude-code-acp.cmd"
+  [System.IO.File]::WriteAllText($claudeCodeAcpShim, $shimContent, [System.Text.Encoding]::ASCII)
+  $claudeAgentAcpShim = Join-Path $customToolsBinDir "claude-agent-acp.cmd"
+  [System.IO.File]::WriteAllText($claudeAgentAcpShim, $shimContent, [System.Text.Encoding]::ASCII)
+}
+
+# ── goose (block/goose) ─────────────────────────────────────────────────
+# Upstream only ships x86_64 Windows. Under WoA we install the x86_64 build
+# anyway, which Windows-on-ARM runs through the x64 emulator. The Nix shim
+# `goose-local` simply runs `goose`, so our .cmd shim does the same.
+if ($gooseDir) {
+  $gooseAsset = "goose-x86_64-pc-windows-msvc.zip"
+  $gooseUrl = "https://github.com/block/goose/releases/download/v$gooseVersion/$gooseAsset"
+  $gooseExe = Join-Path $gooseDir "goose-package\goose.exe"
+  $gooseSha = Get-RequiredSha256 -Versions $versions -Key "GOOSE_SHA256_X86_64_PC_WINDOWS_MSVC"
+  Install-ZipAsset -Url $gooseUrl -Sha256 $gooseSha -Label $gooseAsset -DestDir $gooseDir -SentinelExe $gooseExe
+  if (-not (Test-Path $gooseExe)) {
+    throw "goose.exe not found at $gooseExe after goose sync."
+  }
+  Write-CmdShim -ShimName "goose" -TargetExe $gooseExe
+  Write-CmdShim -ShimName "goose-local" -TargetExe $gooseExe
+}
+
 Write-Host "DIY toolchain synced under: $InstallRoot"
 Write-Host "Rust: $rustVersion"
 Write-Host "Node: $nodeVersion"
@@ -815,3 +1031,4 @@ Write-Host "Standalone hooks: shfmt=$shfmtVersion addlicense=$addlicenseVersion"
 if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
   Write-Host "WinFsp: $winfspVersion"
 }
+Write-Host "AI agents: opencode=$opencodeVersion codex=$codexVersion codex-acp=$codexAcpVersion claude-code=$claudeCodeVersion claude-code-acp=$claudeCodeAcpVersion goose=$gooseVersion"
