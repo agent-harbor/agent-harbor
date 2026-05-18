@@ -1279,7 +1279,13 @@ impl NativeTuiHarness {
             .clone()
             .context("OpenCode config path not set - was spawn_agent_pty called?")?;
 
-        let mut cmd = Command::new("opencode-local");
+        // Resolve via PATHEXT-aware `which::which` so the Windows DIY `.cmd`
+        // shim is found. `Command::new("opencode-local")` alone fails on
+        // Windows because std doesn't traverse PATHEXT.
+        let opencode_path = crate::agent_types::AgentType::OpenCode
+            .resolve_binary()
+            .context("opencode-local not on PATH")?;
+        let mut cmd = Command::new(opencode_path);
         cmd.arg("run").arg(prompt).current_dir(&self.working_dir);
         cmd.env("HOME", &self.working_dir);
         for (key, value) in config_gen::opencode_test_env(&config_path) {
