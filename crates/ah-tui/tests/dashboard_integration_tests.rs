@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#![cfg(unix)]
+
 //! PTY-level integration tests for the dashboard.
 //!
 //! These tests spawn the real `mock-tui-dashboard` binary inside a PTY via the
