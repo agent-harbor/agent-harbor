@@ -165,6 +165,28 @@ pub enum VoiceCommands {
         #[arg(long, default_value = "auto")]
         measurement_mode: BenchMeasurementModeArg,
     },
+    /// Measure local voice backend resident-resource budget phases
+    Budget {
+        /// Voice config TOML path. Defaults to fixture voice config.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+
+        /// Artifact directory used when --json/--markdown are not supplied
+        #[arg(long, value_name = "DIR")]
+        output_dir: Option<PathBuf>,
+
+        /// JSON report output path
+        #[arg(long = "json-report", value_name = "FILE")]
+        json_report: Option<PathBuf>,
+
+        /// Markdown report output path
+        #[arg(long, value_name = "FILE")]
+        markdown: Option<PathBuf>,
+
+        /// Measurement mode: auto, system, or deterministic
+        #[arg(long, default_value = "auto")]
+        measurement_mode: BenchMeasurementModeArg,
+    },
 }
 
 pub async fn run(args: &VoiceArgs, repo_root: &std::path::Path) -> anyhow::Result<()> {
@@ -258,6 +280,25 @@ pub async fn run(args: &VoiceArgs, repo_root: &std::path::Path) -> anyhow::Resul
             measurement_mode,
         } => {
             let report = run_bench(BenchRequest {
+                config: config.as_deref(),
+                output_dir: output_dir.as_deref(),
+                json: json_report.as_deref(),
+                markdown: markdown.as_deref(),
+                measurement_mode: (*measurement_mode).into(),
+                repo_root,
+            })
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        VoiceCommands::Budget {
+            config,
+            output_dir,
+            json_report,
+            markdown,
+            measurement_mode,
+        } => {
+            let report = run_budget(BudgetRequest {
                 config: config.as_deref(),
                 output_dir: output_dir.as_deref(),
                 json: json_report.as_deref(),
@@ -399,6 +440,24 @@ struct BenchCliReport {
     measurement_mode: ah_voice::BenchmarkMeasurementMode,
 }
 
+struct BudgetRequest<'a> {
+    config: Option<&'a Path>,
+    output_dir: Option<&'a Path>,
+    json: Option<&'a Path>,
+    markdown: Option<&'a Path>,
+    measurement_mode: ah_voice::BenchmarkMeasurementMode,
+    repo_root: &'a Path,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct BudgetCliReport {
+    json_path: PathBuf,
+    markdown_path: PathBuf,
+    phases: usize,
+    degraded: bool,
+    measurement_mode: ah_voice::BenchmarkMeasurementMode,
+}
+
 struct VadRequest<'a> {
     backend: &'a str,
     file: &'a Path,
@@ -516,6 +575,45 @@ async fn run_bench(request: BenchRequest<'_>) -> anyhow::Result<BenchCliReport> 
         json_path,
         markdown_path,
         runs: report.runs.len(),
+        measurement_mode: report.measurement_mode,
+    })
+}
+
+async fn run_budget(request: BudgetRequest<'_>) -> anyhow::Result<BudgetCliReport> {
+    let config = if let Some(config_path) = request.config {
+        let config_text = std::fs::read_to_string(config_path)?;
+        ah_voice::VoiceConfig::from_toml_str(&config_text)?
+    } else {
+        ah_voice::VoiceConfig::fixture_defaults()
+    };
+
+    let output_dir = request
+        .output_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| request.repo_root.join(".ah/voice-budget"));
+    let json_path = request
+        .json
+        .map(PathBuf::from)
+        .unwrap_or_else(|| output_dir.join("voice-budget.json"));
+    let markdown_path = request
+        .markdown
+        .map(PathBuf::from)
+        .unwrap_or_else(|| output_dir.join("voice-budget.md"));
+
+    let report = ah_voice::run_voice_resource_budget(
+        &config,
+        ah_voice::VoiceResourceBudgetOptions {
+            measurement_mode: request.measurement_mode,
+        },
+    )
+    .await?;
+    report.write_artifacts(&json_path, &markdown_path)?;
+
+    Ok(BudgetCliReport {
+        json_path,
+        markdown_path,
+        phases: report.phases.len(),
+        degraded: report.health.degraded,
         measurement_mode: report.measurement_mode,
     })
 }
@@ -964,6 +1062,47 @@ voice = "missing-piper-model"
         assert_eq!(measurement_mode, BenchMeasurementModeArg::Deterministic);
     }
 
+    #[test]
+    fn parses_voice_budget_flags() {
+        let log = TestLog::new("parses_voice_budget_flags");
+        let cli = Cli::try_parse_from([
+            "ah",
+            "voice",
+            "budget",
+            "--config",
+            "voice.toml",
+            "--output-dir",
+            "budget-out",
+            "--json-report",
+            "budget.json",
+            "--markdown",
+            "budget.md",
+            "--measurement-mode",
+            "deterministic",
+        ])
+        .expect("parse ah voice budget flags");
+
+        let Commands::Voice(args) = cli.command else {
+            panic!("expected voice command, log={}", log.path.display());
+        };
+        let VoiceCommands::Budget {
+            config,
+            output_dir,
+            json_report,
+            markdown,
+            measurement_mode,
+        } = args.command
+        else {
+            panic!("expected budget subcommand, log={}", log.path.display());
+        };
+
+        assert_eq!(config.as_deref(), Some(Path::new("voice.toml")));
+        assert_eq!(output_dir.as_deref(), Some(Path::new("budget-out")));
+        assert_eq!(json_report.as_deref(), Some(Path::new("budget.json")));
+        assert_eq!(markdown.as_deref(), Some(Path::new("budget.md")));
+        assert_eq!(measurement_mode, BenchMeasurementModeArg::Deterministic);
+    }
+
     #[tokio::test]
     async fn voice_bench_fixture_writes_json_and_markdown_reports() {
         let mut log = TestLog::new("voice_bench_fixture_writes_json_and_markdown_reports");
@@ -1022,6 +1161,35 @@ voice = "missing-piper-model"
                 log.path.display()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn voice_budget_fixture_writes_json_and_markdown_reports() {
+        let mut log = TestLog::new("voice_budget_fixture_writes_json_and_markdown_reports");
+        let temp_dir = tempfile::tempdir().expect("create budget temp dir");
+        let output_dir = temp_dir.path().join("budget");
+        let report = run_budget(BudgetRequest {
+            config: None,
+            output_dir: Some(&output_dir),
+            json: None,
+            markdown: None,
+            measurement_mode: ah_voice::BenchmarkMeasurementMode::Deterministic,
+            repo_root: temp_dir.path(),
+        })
+        .await
+        .expect("run fixture voice budget diagnostic");
+        log.record(format!("report={report:?}"));
+
+        assert_eq!(report.phases, 7);
+        assert!(!report.degraded);
+        assert_eq!(report.json_path, output_dir.join("voice-budget.json"));
+        assert_eq!(report.markdown_path, output_dir.join("voice-budget.md"));
+        let json = std::fs::read_to_string(&report.json_path).expect("read JSON report");
+        let markdown =
+            std::fs::read_to_string(&report.markdown_path).expect("read Markdown report");
+        assert!(json.contains("\"phase\": \"tier1-baseline-hidden\""));
+        assert!(json.contains("\"phase\": \"full-local-manager-call\""));
+        assert!(markdown.contains("# Voice Resource Budget Report"));
     }
 
     #[tokio::test]

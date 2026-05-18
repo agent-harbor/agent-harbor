@@ -21,6 +21,7 @@ pub mod model_manager;
 pub mod pipeline;
 pub mod recorder;
 pub mod registry;
+pub mod resource_budget;
 pub mod sherpa_onnx_streaming;
 pub mod synthetic;
 pub mod transcript;
@@ -61,6 +62,11 @@ pub use metrics::{
 };
 pub use recorder::AudioRecorder;
 pub use registry::VoiceBackendRegistry;
+pub use resource_budget::{
+    VoiceBackendHealth, VoiceBackendHealthReport, VoiceBackendHealthRole,
+    VoiceResourceBudgetOptions, VoiceResourceBudgetPhase, VoiceResourceBudgetPhaseReport,
+    VoiceResourceBudgetReport, run_voice_resource_budget, run_voice_resource_budget_with_sampler,
+};
 pub use sherpa_onnx_streaming::{
     SHERPA_ONNX_STREAMING_ASR_ID, SherpaOnnxStreamingAsrBackend, SherpaOnnxStreamingAsrOptions,
 };

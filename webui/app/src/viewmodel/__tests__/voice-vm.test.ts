@@ -24,6 +24,7 @@ import {
   ALL_VOICE_STATUSES,
   ALL_SPEAKERS,
 } from '../voice-vm';
+import { buildVoiceBackendSelectionVM } from '../../../../shared/src/viewmodel/voice-vm';
 
 // =============================================================================
 // getVoiceStatusIcon
@@ -164,5 +165,80 @@ describe('getSpeakerLabel', () => {
     for (const speaker of ALL_SPEAKERS) {
       expect(getSpeakerLabel(speaker).length).toBeGreaterThan(0);
     }
+  });
+});
+
+// =============================================================================
+// buildVoiceBackendSelectionVM
+// =============================================================================
+
+describe('buildVoiceBackendSelectionVM', () => {
+  it('exposes available selected backend without degraded state', () => {
+    const vm = buildVoiceBackendSelectionVM(
+      [
+        {
+          id: 'fixture-asr',
+          label: 'Fixture ASR',
+          availability: 'available',
+          requiresModel: false,
+        },
+        {
+          id: 'whisper-local',
+          label: 'Whisper Local',
+          availability: 'unavailable',
+          reason: 'model missing',
+          requiresModel: true,
+        },
+      ],
+      'fixture-asr',
+    );
+
+    expect(vm.selectedBackendId).toBe('fixture-asr');
+    expect(vm.degraded).toBe(false);
+    expect(vm.options.find(option => option.id === 'fixture-asr')?.selected).toBe(true);
+  });
+
+  it('keeps unavailable selected backend visible as degraded', () => {
+    const vm = buildVoiceBackendSelectionVM(
+      [
+        {
+          id: 'whisper-local',
+          label: 'Whisper Local',
+          availability: 'unavailable',
+          reason: 'ggml-tiny.bin missing',
+          requiresModel: true,
+        },
+      ],
+      'whisper-local',
+    );
+
+    expect(vm.selectedBackendId).toBe('whisper-local');
+    expect(vm.degraded).toBe(true);
+    expect(vm.degradedReason).toBe('ggml-tiny.bin missing');
+    expect(vm.options[0]?.statusLabel).toBe('unavailable');
+  });
+
+  it('falls back to the first available backend when selection is absent', () => {
+    const vm = buildVoiceBackendSelectionVM(
+      [
+        {
+          id: 'whisper-local',
+          label: 'Whisper Local',
+          availability: 'unavailable',
+          reason: 'model missing',
+          requiresModel: true,
+        },
+        {
+          id: 'fixture-asr',
+          label: 'Fixture ASR',
+          availability: 'available',
+          requiresModel: false,
+        },
+      ],
+      'missing-backend',
+    );
+
+    expect(vm.selectedBackendId).toBe('fixture-asr');
+    expect(vm.degraded).toBe(false);
   });
 });

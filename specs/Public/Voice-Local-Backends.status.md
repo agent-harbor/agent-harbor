@@ -21,7 +21,7 @@ Tracks implementation progress for
 - [x] L6 - Streaming ASR Candidate
 - [x] L7 - End-To-End Local Voice Pipeline
 - [x] L8 - Benchmark Harness
-- [ ] L9 - Resource Budget And Tier-1 Integration
+- [x] L9 - Resource Budget And Tier-1 Integration
 - [ ] L10 - Production Hardening
 
 ## L1 Completion Notes
@@ -878,10 +878,109 @@ Independent review on 2026-05-18:
     snapshot indicator, and recording replay tests; no L8 voice benchmark test
     failed.
 
+## L9 Completion Notes
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Added no-load local voice backend health reporting for ASR, TTS, and VAD
+  selection, availability, model requirement, deterministic status, and
+  degraded selected-backend state.
+- Added `ah-voice` resource budget diagnostics that record RSS, CPU, thread,
+  and FD deltas for Tier-1 baseline hidden state, hold-to-talk idle, active
+  capture, always-on, ASR loaded, TTS loaded, and a full local manager call.
+- Added `ah voice budget` with JSON and Markdown artifacts, fixture-safe
+  defaults, configurable voice TOML, and deterministic/system measurement
+  modes.
+- Kept default budget tests fixture-backed. They do not require microphone
+  input, audio hardware, network access, downloads, or real ASR/TTS/VAD model
+  files.
+- Preserved the Tier-1 resident hidden-state rule by keeping model-heavy ASR
+  and TTS provider construction out of health/baseline paths; model/provider
+  construction is only exercised in explicit loaded diagnostic phases.
+- Added Slint/Tier-1 and WebUI voice view-model selection state for backend
+  availability, selected backend, and degraded selected-backend status.
+- Independent review tightened the no-load health proof with a real Whisper
+  provider construction counter, asserted thread deltas in the resource budget
+  diagnostic, and wired the Tier-1 view model directly to
+  `VoiceBackendHealthReport` data.
+
+Changed files for L9:
+
+- `crates/ah-cli/src/voice.rs`
+- `crates/ah-tier1/src/lib.rs`
+- `crates/ah-tier1/src/view_model.rs`
+- `crates/ah-voice/src/lib.rs`
+- `crates/ah-voice/src/resource_budget.rs`
+- `crates/ah-voice/src/whisper_local.rs`
+- `crates/ah-voice/tests/local_backend_l9.rs`
+- `webui/app/src/viewmodel/__tests__/voice-vm.test.ts`
+- `webui/shared/src/viewmodel/voice-vm.ts`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Independent review verification on 2026-05-18:
+
+- `cargo fmt --package ah-voice --package ah-cli --package ah-tier1 --check`
+  - Result: passed.
+- `just test-rust-package ah-voice diagnostic_budget_records_resource_deltas_for_all_l9_phases`
+  - Result: passed, 1 test; nextest reported 82 skipped due to the explicit
+    filter.
+- `just test-rust-package ah-voice health_report_does_not_construct_whisper_provider`
+  - Result: passed, 1 test; nextest reported 82 skipped due to the explicit
+    filter.
+- `just test-rust-package ah-voice`
+  - Result: passed, 83 tests, 0 skipped.
+- `just test-rust-package ah-cli voice_budget`
+  - Result: passed, 2 tests; nextest reported 1228 skipped due to the explicit
+    filter. Covered CLI parsing and fixture JSON/Markdown artifact writing.
+- `just test-rust-package ah-tier1 voice_backend_selection_uses_health_without_loading_models`
+  - Result: passed, 1 test; nextest reported 61 skipped due to the explicit
+    filter.
+- `just test-rust-package ah-tier1 resident_idle_does_not_load_asr_or_tts_models`
+  - Result: passed, 1 test; nextest reported 61 skipped due to the explicit
+    filter.
+- `yarn --cwd webui/app vitest run src/viewmodel/__tests__/voice-vm.test.ts`
+  - Result: passed, 29 tests.
+- `yarn --cwd webui/app type-check`
+  - Result: passed.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files crates/ah-cli/src/voice.rs crates/ah-tier1/src/lib.rs crates/ah-tier1/src/view_model.rs crates/ah-voice/src/lib.rs crates/ah-voice/src/resource_budget.rs crates/ah-voice/src/whisper_local.rs crates/ah-voice/tests/local_backend_l9.rs webui/app/src/viewmodel/__tests__/voice-vm.test.ts webui/shared/src/viewmodel/voice-vm.ts specs/Public/Voice-Local-Backends.status.md`
+  - Result: failed outside L9 logic. The hook clippy environment failed
+    building `ah-tier1` because `fontconfig.pc` was not found by pkg-config,
+    matching prior milestone hook-environment failures. The same hook also
+    reported two pre-existing `clippy::manual_is_multiple_of` findings in
+    `crates/ah-voice/src/sherpa_onnx_streaming.rs` under the hook toolchain;
+    `just lint-rust` passed in the project dev shell. `cspell`, ESLint,
+    Markdown lint, Prettier, cargo fmt, and WebUI type-check passed. The SPDX
+    hook refused to finalize against unstaged edits; the L9 files already have
+    SPDX headers.
+- `just test-rust`
+  - Result: failed outside L9 logic after running 13038 tests: 13018 passed, 15
+    failed, 5 timed out, and 67 were reported skipped by nextest. No L9
+    `ah-voice`, `ah-cli voice_budget`, Tier-1 voice, or WebUI voice view-model
+    test failed. Failures were concentrated in existing REST parity/OpenAPI and
+    coverage gates, AgentFS provider support, ACP matrix Codex tool-completion
+    scenarios, PTY resource catalog coverage, IDE retarget documentation/e2e
+    tests, and unified recording replay.
+
+Notes:
+
+- Live resident budget measurement is available through
+  `ah voice budget --measurement-mode system` and Tier-1's existing
+  `ah-tier1 --measure-audio-footprint-seconds <SECONDS>` diagnostic path. CI
+  evidence remains deterministic fixture evidence so default tests do not
+  depend on host audio devices or local model files.
+- L10 remains unchecked and unimplemented.
+
 ## Open Follow-Ups
 
 - Track the unrelated full-suite failures and the `prek --files` fontconfig hook
   environment issue separately; neither failure is caused by the completed
-  L1-L8 voice backend and benchmark code.
+  L1-L9 voice backend, benchmark, and resource-budget code.
 - Expand from deterministic clean fixture audio to a real-spoken corpus during
   production hardening; this is not an MVP blocker.

@@ -20,12 +20,18 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+#[cfg(test)]
+use std::sync::Mutex;
 #[cfg(feature = "local-whisper")]
 use std::time::Instant;
 #[cfg(feature = "local-whisper")]
 use tracing::debug;
 
 pub const WHISPER_LOCAL_BACKEND_ID: &str = "whisper-local";
+
+#[cfg(test)]
+static PROVIDER_CONSTRUCTION_ATTEMPTS: Mutex<Vec<(WhisperModel, Option<PathBuf>)>> =
+    Mutex::new(Vec::new());
 
 /// Configuration for the local Whisper ASR provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +128,7 @@ impl WhisperLocalProvider {
 
     /// Create a provider from registry-backed options.
     pub fn from_options(options: WhisperLocalOptions) -> Result<Self> {
+        record_provider_construction_attempt(&options);
         let model_path = options.resolve_model_path()?;
         let metadata = model_manager::model_metadata(options.model);
         Self::new_with_options_and_model_path(options, &model_path, metadata)
@@ -271,6 +278,27 @@ impl WhisperLocalProvider {
             "Whisper local backend requires the 'local-whisper' feature. Build with: cargo build --features ah-voice/local-whisper".to_string(),
         ))
     }
+}
+
+#[cfg(test)]
+fn record_provider_construction_attempt(options: &WhisperLocalOptions) {
+    PROVIDER_CONSTRUCTION_ATTEMPTS
+        .lock()
+        .expect("lock Whisper provider construction attempts")
+        .push((options.model, options.cache_dir.clone()));
+}
+
+#[cfg(not(test))]
+fn record_provider_construction_attempt(_options: &WhisperLocalOptions) {}
+
+#[cfg(test)]
+pub(crate) fn provider_construction_attempts_for_cache_dir(cache_dir: &Path) -> usize {
+    PROVIDER_CONSTRUCTION_ATTEMPTS
+        .lock()
+        .expect("lock Whisper provider construction attempts")
+        .iter()
+        .filter(|(_, attempt_cache_dir)| attempt_cache_dir.as_deref() == Some(cache_dir))
+        .count()
 }
 
 impl TranscriptionProvider for WhisperLocalProvider {

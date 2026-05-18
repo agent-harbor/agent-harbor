@@ -41,6 +41,33 @@ export type VoiceStatus = 'idle' | 'listening' | 'processing' | 'speaking';
  */
 export type VoiceSpeaker = 'user' | 'agent';
 
+/** Local voice backend runtime availability from health diagnostics. */
+export type VoiceBackendAvailability = 'available' | 'unavailable';
+
+/** Health metadata for one local voice backend. */
+export interface VoiceBackendHealth {
+  id: string;
+  label: string;
+  availability: VoiceBackendAvailability;
+  reason?: string;
+  requiresModel: boolean;
+}
+
+/** Render-ready backend selector state. */
+export interface VoiceBackendSelectionVM {
+  selectedBackendId: string | null;
+  selectedBackendLabel: string;
+  degraded: boolean;
+  degradedReason: string | null;
+  options: VoiceBackendOptionVM[];
+}
+
+/** Render-ready backend option. */
+export interface VoiceBackendOptionVM extends VoiceBackendHealth {
+  selected: boolean;
+  statusLabel: string;
+}
+
 // =============================================================================
 // Constants
 // =============================================================================
@@ -161,4 +188,36 @@ export function getSpeakerLabel(speaker: VoiceSpeaker): string {
     default:
       return 'Unknown';
   }
+}
+
+/**
+ * Builds local voice backend selection state from no-load health data.
+ *
+ * The selected backend remains visible even when unavailable so the UI can show
+ * degraded state without triggering model/provider construction.
+ */
+export function buildVoiceBackendSelectionVM(
+  backends: readonly VoiceBackendHealth[],
+  selectedBackendId: string | null,
+): VoiceBackendSelectionVM {
+  const selected =
+    backends.find(backend => backend.id === selectedBackendId) ??
+    backends.find(backend => backend.availability === 'available') ??
+    null;
+  const degraded = selected ? selected.availability !== 'available' : backends.length > 0;
+  const degradedReason = degraded
+    ? (selected?.reason ?? 'Selected voice backend is unavailable')
+    : null;
+
+  return {
+    selectedBackendId: selected?.id ?? null,
+    selectedBackendLabel: selected?.label ?? 'No voice backend',
+    degraded,
+    degradedReason,
+    options: backends.map(backend => ({
+      ...backend,
+      selected: selected?.id === backend.id,
+      statusLabel: backend.availability === 'available' ? 'available' : 'unavailable',
+    })),
+  };
 }

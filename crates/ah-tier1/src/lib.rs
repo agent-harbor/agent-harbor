@@ -75,6 +75,7 @@ pub use view_model::{
     ChatServiceAvailability, ChatServiceDefinition, ChatServiceOptionView, ChatServiceRunStatus,
     FileAutocompleteDefinition, LaunchParamsValidationError, LauncherMode, LauncherViewModel,
     PromptEnterResult, RepoDefinition, SelectedAgentView, SelectorOptionView, ValidationState,
+    VoiceLocalBackendAvailability, VoiceLocalBackendDefinition, VoiceLocalBackendOptionView,
     WorkflowAutocompleteDefinition,
 };
 

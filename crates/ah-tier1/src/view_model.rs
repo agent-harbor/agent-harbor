@@ -308,6 +308,51 @@ pub struct ChatServiceOptionView {
     pub highlighted: bool,
 }
 
+/// No-load local voice backend health metadata supplied by backend diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceLocalBackendDefinition {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub availability: VoiceLocalBackendAvailability,
+    pub requires_model: bool,
+}
+
+/// Availability state for local voice backend selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceLocalBackendAvailability {
+    Available,
+    Unavailable,
+}
+
+impl VoiceLocalBackendAvailability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    fn from_health_availability(availability: &ah_voice::BackendAvailability) -> Self {
+        match availability {
+            ah_voice::BackendAvailability::Available => Self::Available,
+            ah_voice::BackendAvailability::Unavailable { .. } => Self::Unavailable,
+        }
+    }
+}
+
+/// Render-ready local voice backend option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceLocalBackendOptionView {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub selected: bool,
+    pub availability: VoiceLocalBackendAvailability,
+    pub requires_model: bool,
+    pub status_label: String,
+}
+
 /// Static browser profile metadata for web-chat launches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserProfileDefinition {
@@ -569,6 +614,7 @@ pub struct LauncherViewModel {
     repos: Vec<RepoDefinition>,
     autocomplete: AutocompleteSnapshot,
     chat_services: Vec<ChatServiceDefinition>,
+    voice_backends: Vec<VoiceLocalBackendDefinition>,
     browser_profiles: Vec<BrowserProfileDefinition>,
     selected_agents: BTreeMap<String, i32>,
     selected_chat_services: BTreeMap<String, bool>,
@@ -577,6 +623,7 @@ pub struct LauncherViewModel {
     agent_filter: String,
     highlighted_agent: usize,
     highlighted_chat_service: usize,
+    selected_voice_backend_id: String,
     selected_repo_id: String,
     selected_branch_id: String,
     selected_browser_profile_id: String,
@@ -758,6 +805,12 @@ impl LauncherViewModel {
             .map(|branch| branch.id.clone())
             .unwrap_or_default();
         let chat_services = default_chat_services();
+        let voice_backends = default_voice_backends();
+        let selected_voice_backend_id = voice_backends
+            .iter()
+            .find(|backend| backend.availability == VoiceLocalBackendAvailability::Available)
+            .map(|backend| backend.id.clone())
+            .unwrap_or_default();
         let browser_profiles = default_browser_profiles();
         let selected_browser_profile_id =
             browser_profiles.first().map(|profile| profile.id.clone()).unwrap_or_default();
@@ -768,6 +821,7 @@ impl LauncherViewModel {
             repos,
             autocomplete,
             chat_services,
+            voice_backends,
             browser_profiles,
             selected_agents: BTreeMap::new(),
             selected_chat_services: BTreeMap::new(),
@@ -776,6 +830,7 @@ impl LauncherViewModel {
             agent_filter: String::new(),
             highlighted_agent: 0,
             highlighted_chat_service: 0,
+            selected_voice_backend_id,
             selected_repo_id,
             selected_branch_id,
             selected_browser_profile_id,
@@ -807,6 +862,7 @@ impl LauncherViewModel {
     pub fn reset_visual_capture_state(&mut self) {
         self.launcher_mode = LauncherMode::CodingTask;
         self.chat_services = default_chat_services();
+        self.voice_backends = default_voice_backends();
         self.browser_profiles = default_browser_profiles();
         self.selected_agents.clear();
         self.selected_chat_services.clear();
@@ -817,6 +873,12 @@ impl LauncherViewModel {
         self.agent_filter.clear();
         self.highlighted_agent = 0;
         self.highlighted_chat_service = 0;
+        self.selected_voice_backend_id = self
+            .voice_backends
+            .iter()
+            .find(|backend| backend.availability == VoiceLocalBackendAvailability::Available)
+            .map(|backend| backend.id.clone())
+            .unwrap_or_default();
         self.selected_repo_id = self.repos.first().map(|repo| repo.id.clone()).unwrap_or_default();
         self.selected_branch_id = self
             .repos
@@ -880,6 +942,40 @@ impl LauncherViewModel {
     #[doc(hidden)]
     pub fn set_chat_launch_wired_for_visual_capture(&mut self, wired: bool) {
         self.chat_launch_wired = wired;
+    }
+
+    #[doc(hidden)]
+    pub fn set_voice_backend_availability_for_visual_capture(
+        &mut self,
+        backend_id: &str,
+        availability: VoiceLocalBackendAvailability,
+        detail: impl Into<String>,
+    ) {
+        if let Some(backend) =
+            self.voice_backends.iter_mut().find(|backend| backend.id == backend_id)
+        {
+            backend.availability = availability;
+            backend.detail = detail.into();
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set_voice_backend_health_for_visual_capture(
+        &mut self,
+        health: &ah_voice::VoiceBackendHealthReport,
+    ) {
+        self.voice_backends =
+            health.backends.iter().map(VoiceLocalBackendDefinition::from_health).collect();
+        self.selected_voice_backend_id = health
+            .backends
+            .iter()
+            .find(|backend| {
+                backend.role == ah_voice::VoiceBackendHealthRole::Asr && backend.selected
+            })
+            .or_else(|| health.backends.iter().find(|backend| backend.selected))
+            .or_else(|| health.backends.iter().find(|backend| backend.availability.is_available()))
+            .map(|backend| backend.backend_id.clone())
+            .unwrap_or_default();
     }
 
     pub fn set_agent_filter(&mut self, filter: impl Into<String>) {
@@ -1155,6 +1251,41 @@ impl LauncherViewModel {
                 highlighted: index == self.highlighted_chat_service,
             })
             .collect()
+    }
+
+    pub fn voice_backend_options(&self) -> Vec<VoiceLocalBackendOptionView> {
+        self.voice_backends
+            .iter()
+            .map(|backend| VoiceLocalBackendOptionView {
+                id: backend.id.clone(),
+                name: backend.name.clone(),
+                detail: backend.detail.clone(),
+                selected: backend.id == self.selected_voice_backend_id,
+                availability: backend.availability,
+                requires_model: backend.requires_model,
+                status_label: backend.availability.as_str().to_owned(),
+            })
+            .collect()
+    }
+
+    pub fn select_voice_backend(&mut self, backend_id: &str) -> bool {
+        if self.voice_backends.iter().any(|backend| backend.id == backend_id) {
+            self.selected_voice_backend_id = backend_id.to_owned();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn selected_voice_backend_id(&self) -> &str {
+        &self.selected_voice_backend_id
+    }
+
+    pub fn voice_backend_degraded(&self) -> bool {
+        self.voice_backends
+            .iter()
+            .find(|backend| backend.id == self.selected_voice_backend_id)
+            .is_some_and(|backend| backend.availability != VoiceLocalBackendAvailability::Available)
     }
 
     pub fn browser_profile_options(&self) -> Vec<SelectorOptionView> {
@@ -1852,6 +1983,62 @@ fn default_chat_services() -> Vec<ChatServiceDefinition> {
     ]
 }
 
+fn default_voice_backends() -> Vec<VoiceLocalBackendDefinition> {
+    vec![
+        VoiceLocalBackendDefinition {
+            id: "fixture-asr".to_owned(),
+            name: "Fixture ASR".to_owned(),
+            detail: "deterministic no-model backend".to_owned(),
+            availability: VoiceLocalBackendAvailability::Available,
+            requires_model: false,
+        },
+        VoiceLocalBackendDefinition {
+            id: "whisper-local".to_owned(),
+            name: "Whisper Local".to_owned(),
+            detail: "model health not loaded".to_owned(),
+            availability: VoiceLocalBackendAvailability::Unavailable,
+            requires_model: true,
+        },
+        VoiceLocalBackendDefinition {
+            id: "piper".to_owned(),
+            name: "Piper TTS".to_owned(),
+            detail: "model health not loaded".to_owned(),
+            availability: VoiceLocalBackendAvailability::Unavailable,
+            requires_model: true,
+        },
+    ]
+}
+
+impl VoiceLocalBackendDefinition {
+    fn from_health(backend: &ah_voice::VoiceBackendHealth) -> Self {
+        Self {
+            id: backend.backend_id.clone(),
+            name: voice_backend_name(backend.role, &backend.backend_id),
+            detail: voice_backend_detail(&backend.availability),
+            availability: VoiceLocalBackendAvailability::from_health_availability(
+                &backend.availability,
+            ),
+            requires_model: backend.requires_model,
+        }
+    }
+}
+
+fn voice_backend_name(role: ah_voice::VoiceBackendHealthRole, backend_id: &str) -> String {
+    let role_label = match role {
+        ah_voice::VoiceBackendHealthRole::Asr => "ASR",
+        ah_voice::VoiceBackendHealthRole::Tts => "TTS",
+        ah_voice::VoiceBackendHealthRole::Vad => "VAD",
+    };
+    format!("{backend_id} {role_label}")
+}
+
+fn voice_backend_detail(availability: &ah_voice::BackendAvailability) -> String {
+    match availability {
+        ah_voice::BackendAvailability::Available => "available from health diagnostics".to_owned(),
+        ah_voice::BackendAvailability::Unavailable { reason } => reason.clone(),
+    }
+}
+
 fn chat_service_detail_for_availability(
     service_id: &str,
     availability: ChatServiceAvailability,
@@ -2276,6 +2463,76 @@ mod tests {
                 && service.status_label == "failed"
                 && service.status_tone == "error"
         }));
+    }
+
+    #[test]
+    fn voice_backend_selection_uses_health_without_loading_models() {
+        let mut model = LauncherViewModel::fixture();
+        let temp_dir = tempfile::tempdir().expect("create health config temp dir");
+        let health_config = ah_voice::VoiceConfig::from_toml_str(&format!(
+            r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "whisper-local"
+default_tts = "fixture-tts"
+default_vad = "fixture-vad"
+
+[[voice.backends.asr]]
+id = "whisper-local"
+kind = "local"
+model = "tiny"
+cache_dir = "{}"
+
+[[voice.backends.tts]]
+id = "fixture-tts"
+kind = "fixture"
+
+[[voice.backends.vad]]
+id = "fixture-vad"
+kind = "fixture"
+"#,
+            temp_dir.path().display(),
+        ))
+        .expect("parse no-load voice health config");
+        let health = ah_voice::VoiceBackendHealthReport::from_config(&health_config);
+
+        assert_eq!(model.selected_voice_backend_id(), "fixture-asr");
+        assert!(!model.voice_backend_degraded());
+        assert!(model.voice_backend_options().iter().any(|backend| {
+            backend.id == "fixture-asr"
+                && backend.selected
+                && backend.availability == VoiceLocalBackendAvailability::Available
+                && !backend.requires_model
+        }));
+
+        assert!(model.select_voice_backend("whisper-local"));
+        assert_eq!(model.selected_voice_backend_id(), "whisper-local");
+        assert!(model.voice_backend_degraded());
+        assert!(model.voice_backend_options().iter().any(|backend| {
+            backend.id == "whisper-local"
+                && backend.selected
+                && backend.status_label == "unavailable"
+                && backend.requires_model
+        }));
+
+        model.set_voice_backend_health_for_visual_capture(&health);
+        assert_eq!(model.selected_voice_backend_id(), "whisper-local");
+        assert!(model.voice_backend_degraded());
+        assert!(model.voice_backend_options().iter().any(|backend| {
+            backend.id == "whisper-local"
+                && backend.selected
+                && backend.detail.contains("Whisper model 'tiny' not found")
+                && backend.requires_model
+        }));
+
+        model.set_voice_backend_availability_for_visual_capture(
+            "whisper-local",
+            VoiceLocalBackendAvailability::Available,
+            "ggml-tiny.bin present",
+        );
+        assert!(!model.voice_backend_degraded());
     }
 
     #[test]
