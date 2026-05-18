@@ -160,12 +160,21 @@ mod windows_approval_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        // The helper should fail because the supervisor denied access
+        // The helper should fail because the supervisor denied access.
+        // We require evidence the helper actually ran and CreateFileW
+        // returned the supervisor's deny — a `CreateFileW failed` message
+        // with a non-zero exit. This rules out DLL-init-failure crashes,
+        // which would silently satisfy `!success()` without proving the
+        // sandbox actually enforced the policy.
         assert!(
-            !output.status.success()
-                || stderr.contains("Access is denied")
-                || stderr.contains("ERROR"),
+            !output.status.success(),
             "helper should fail with access denied. exit={:?}, stdout={stdout}, stderr={stderr}",
+            output.status.code()
+        );
+        assert!(
+            stderr.contains("CreateFileW failed")
+                || stderr.contains("Access is denied"),
+            "helper must report CreateFileW denial (proves the shim, not the runtime, denied the path). exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
         );
     }
@@ -362,12 +371,18 @@ mod windows_approval_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        // The helper should fail because the supervisor denies all unknown paths
+        // The helper should fail because the supervisor denies all unknown
+        // paths. Require evidence the shim actually denied the CreateFileW
+        // (not a process crash that happens to also return non-zero).
         assert!(
-            !output.status.success()
-                || stderr.contains("Access is denied")
-                || stderr.contains("ERROR"),
+            !output.status.success(),
             "helper should fail (deny-by-default). exit={:?}, stdout={stdout}, stderr={stderr}",
+            output.status.code()
+        );
+        assert!(
+            stderr.contains("CreateFileW failed")
+                || stderr.contains("Access is denied"),
+            "helper must report CreateFileW denial. exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
         );
     }
@@ -428,13 +443,17 @@ mod windows_approval_tests {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         // Even though the file exists in the overlay, the supervisor denied it.
-        // The shim should have returned INVALID_HANDLE_VALUE with ERROR_ACCESS_DENIED
-        // without ever calling the real CreateFileW.
+        // The shim should have returned INVALID_HANDLE_VALUE with
+        // ERROR_ACCESS_DENIED without ever calling the real CreateFileW.
         assert!(
-            !output.status.success()
-                || stderr.contains("Access is denied")
-                || stderr.contains("ERROR"),
+            !output.status.success(),
             "file should be denied even though it exists. exit={:?}, stdout={stdout}, stderr={stderr}",
+            output.status.code()
+        );
+        assert!(
+            stderr.contains("CreateFileW failed")
+                || stderr.contains("Access is denied"),
+            "helper must report CreateFileW denial. exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
         );
 
