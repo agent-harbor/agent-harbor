@@ -13,6 +13,7 @@ repository.workspace = true
 [dependencies]
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-ipc = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }

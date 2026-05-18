@@ -82,6 +82,7 @@ default = []
 acp-raw-log = []
 
 [dev-dependencies]
+ah-ipc = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-test-scenarios = { workspace = true }

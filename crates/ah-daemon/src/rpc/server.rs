@@ -23,13 +23,16 @@ use ah_core::workspace_prep::{
     cleanup_workspace_local, prepare_workspace_local,
 };
 use ah_domain_types::AgentChoice;
+use ah_ipc::BoxedIpcStream;
 use ah_rest_client::{RestClient, auth::AuthConfig};
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
+
+/// Owned write half of a control-plane IPC stream.
+type ControlWriter = tokio::io::WriteHalf<BoxedIpcStream>;
 
 /// M13e2 (N6a): callable injected at daemon startup that resolves a
 /// `(session_id, execution_id)` pair to the executor's local session-socket
@@ -145,18 +148,16 @@ fn validate_remote_prepared_workspace(
     }
 }
 
-#[cfg(unix)]
 pub async fn serve_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
-    stream: UnixStream,
+    stream: BoxedIpcStream,
 ) -> Result<()> {
     serve_control_socket_inner(task_manager, stream, None, None).await
 }
 
-#[cfg(unix)]
 pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
-    stream: UnixStream,
+    stream: BoxedIpcStream,
     remote_workspace: Option<RemoteWorkspaceProxy>,
 ) -> Result<()> {
     serve_control_socket_inner(task_manager, stream, None, remote_workspace).await
@@ -176,23 +177,21 @@ pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static
 /// that want a tunnel MUST open a fresh control-plane connection for it
 /// (the client side does this in
 /// [`crate::rpc::client::open_session_socket_tunnel_via_daemon`]).
-#[cfg(unix)]
 pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
-    stream: UnixStream,
+    stream: BoxedIpcStream,
     resolver: Option<SessionSocketResolver>,
 ) -> Result<()> {
     serve_control_socket_inner(task_manager, stream, resolver, None).await
 }
 
-#[cfg(unix)]
 async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
-    stream: UnixStream,
+    stream: BoxedIpcStream,
     resolver: Option<SessionSocketResolver>,
     remote_workspace: Option<RemoteWorkspaceProxy>,
 ) -> Result<()> {
-    let (mut reader, writer) = stream.into_split();
+    let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
     let next_subscription_id = Arc::new(AtomicU64::new(1));
 
@@ -240,11 +239,11 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
                     .await;
 
                     // Drop the Arc<Mutex<_>> wrapping the writer so we can
-                    // unwrap to the raw `OwnedWriteHalf` and reunite with
-                    // the reader. There are no outstanding clones of
-                    // `writer` because `OpenSessionSocketTunnel` is
-                    // dispatched inline (no spawned subscription tasks
-                    // share the writer at this point in the loop).
+                    // unwrap to the raw write half and reunite with the
+                    // reader. There are no outstanding clones of `writer`
+                    // because `OpenSessionSocketTunnel` is dispatched inline
+                    // (no spawned subscription tasks share the writer at
+                    // this point in the loop).
                     let writer = match Arc::try_unwrap(writer) {
                         Ok(mu) => mu.into_inner(),
                         Err(_arc) => {
@@ -254,17 +253,11 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
                             return Ok(());
                         }
                     };
-                    let control_stream = match reader.reunite(writer) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            warn!(?err, "failed to reunite control-stream halves for tunnel");
-                            return Ok(());
-                        }
-                    };
+                    let control_stream: BoxedIpcStream = reader.unsplit(writer);
 
                     // Open the executor's session-socket and bridge bytes.
                     // Either direction closing tears down the tunnel.
-                    let uds = match UnixStream::connect(&uds_path).await {
+                    let uds = match ah_ipc::connect(&uds_path).await {
                         Ok(s) => s,
                         Err(err) => {
                             warn!(
@@ -328,7 +321,7 @@ where
 async fn dispatch<TM: TaskManager + ?Sized + 'static>(
     req: ControlRequest,
     tm: Arc<TM>,
-    writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    writer: Arc<Mutex<ControlWriter>>,
     next_subscription_id: Arc<AtomicU64>,
     remote_workspace: Option<RemoteWorkspaceProxy>,
 ) {
@@ -827,7 +820,7 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
     }
 }
 
-async fn send(writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>, response: ControlResponse) {
+async fn send(writer: &Arc<Mutex<ControlWriter>>, response: ControlResponse) {
     let mut guard = writer.lock().await;
     if let Err(err) = response.write_to(&mut *guard).await {
         warn!(?err, "control socket write failed");
@@ -835,7 +828,7 @@ async fn send(writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>, response: C
 }
 
 async fn try_send(
-    writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    writer: &Arc<Mutex<ControlWriter>>,
     response: ControlResponse,
 ) -> bool {
     let mut guard = writer.lock().await;

@@ -2578,8 +2578,8 @@ mod tests {
             recordings_dir,
         } = env;
         let aggregator = RecordingAggregator::new(recordings_dir);
-        let control_listener = tokio::net::UnixListener::bind(&control_sock)?;
-        let tm_listener = tokio::net::UnixListener::bind(&task_manager_sock)?;
+        let mut control_listener = ah_ipc::IpcListener::bind(&control_sock)?;
+        let mut tm_listener = ah_ipc::IpcListener::bind(&task_manager_sock)?;
         let pid_contents = DaemonPidFile {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2598,7 +2598,7 @@ mod tests {
 
         // Dispatch tm connections through the aggregator.
         tokio::spawn(async move {
-            while let Ok((stream, _)) = tm_listener.accept().await {
+            while let Ok(stream) = tm_listener.accept().await {
                 let agg = aggregator.clone();
                 tokio::spawn(async move {
                     let _ = agg.handle_connection(stream).await;
