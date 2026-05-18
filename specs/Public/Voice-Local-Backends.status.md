@@ -4,7 +4,7 @@ status: In Progress
 last_updated: 2026-05-18
 ---
 
-<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS WER CER ggml -->
+<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS WER CER ggml Piper piper espeak pico2wave -->
 
 # Voice Local Backends Status
 
@@ -16,7 +16,7 @@ Tracks implementation progress for
 - [x] L1 - Backend Contracts And Registry
 - [x] L2 - Synthetic Audio Fixtures And Metrics
 - [x] L3 - Hardened Whisper Local ASR
-- [ ] L4 - Local TTS Baseline
+- [x] L4 - Local TTS Baseline
 - [ ] L5 - VAD And End-Of-Utterance
 - [ ] L6 - Streaming ASR Candidate
 - [ ] L7 - End-To-End Local Voice Pipeline
@@ -300,10 +300,84 @@ Independent review verification on 2026-05-18:
     REST coverage gates, Neovim/Emacs editor e2e scenarios, `ah-mux` wezterm
     GUI setup, and ACP model merge coverage.
 
+## L4 Completion Notes
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Added `ah voice synthesize` with fixture, `system-tts`, and `piper` backend
+  selection, explicit `--output`, predictable `.ah/voice-artifacts` fallback
+  paths, voice/sample-rate flags, and structured JSON output.
+- Added `ah voice voices` with structured JSON voice reports and runtime
+  availability metadata. Voice listing initializes only TTS backends, so it
+  does not require microphones, audio hardware, ASR model files, downloads, or
+  unrelated ASR backend initialization.
+- Extended the TTS backend contract with default runtime availability and
+  configured voice reporting.
+- Implemented `system-tts` runtime detection for artifact-capable platform
+  commands (`say`, `espeak-ng`, `espeak`, and `pico2wave`) with structured
+  unavailable status when no supported command is present.
+- Implemented `piper` as a deterministic local TTS backend when explicit
+  runtime/model paths are configured, with structured unavailable reports when
+  the binary or model is missing.
+- Hardened command-backed TTS availability so configured runtime paths must be
+  executable files, with regression coverage for non-executable `piper` and
+  `system-tts` paths.
+- Added reusable content adaptation for fenced code blocks, long URLs,
+  markdown tables, and noisy log excerpts.
+- Added synthesis artifact persistence with deterministic artifact names,
+  BLAKE3 text hashes, WAV metadata, backend id, and voice metadata.
+- Kept default CI coverage fixture-backed; no test requires real audio
+  hardware, piper, system TTS, network, downloads, or model files.
+
+Changed files for L4:
+
+- `Cargo.lock`
+- `crates/ah-voice/Cargo.toml`
+- `crates/ah-voice/src/backend.rs`
+- `crates/ah-voice/src/config.rs`
+- `crates/ah-voice/src/content.rs`
+- `crates/ah-voice/src/lib.rs`
+- `crates/ah-voice/src/registry.rs`
+- `crates/ah-voice/src/tts.rs`
+- `crates/ah-voice/tests/local_backend_l4.rs`
+- `crates/ah-cli/src/voice.rs`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run:
+
+- `cargo fmt --package ah-voice --package ah-cli --check`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 62 tests passed, 0 skipped.
+- `scripts/run-test-suite.sh cargo nextest run -p ah-cli --profile single -E 'test(/parses_voice_synthesize_fixture_flags|voice_voices_reports_configured_voices_without_audio_hardware|voice_synthesize_fixture_tts_produces_valid_wav/)'`
+  - Result: 3 targeted tests passed. Nextest reported 1221 skipped because the
+    command intentionally filtered to the L4 CLI voice tests.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files Cargo.lock crates/ah-cli/src/voice.rs crates/ah-voice/Cargo.toml crates/ah-voice/src/backend.rs crates/ah-voice/src/config.rs crates/ah-voice/src/content.rs crates/ah-voice/src/lib.rs crates/ah-voice/src/registry.rs crates/ah-voice/src/tts.rs crates/ah-voice/tests/local_backend_l4.rs specs/Public/Voice-Local-Backends.status.md`
+  - Result: failed in the repository clippy hook before reaching a voice
+    diagnostic because `ah-tier1` could not locate `fontconfig` through
+    pkg-config. The direct `just lint-rust` check passed in the same review.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed after adding the new L4 TTS command names to the document's
+    cspell word list.
+- `just test-rust`
+  - Result: completed and reproduced unrelated repository-wide failures:
+    12990 passed, 13 failed, 5 timed out, 67 skipped, 3 slow, and 15 leaky.
+    The failures/timeouts are in REST parity/OpenAPI, AgentFS provider
+    availability, PTY resource catalog, editor retarget docs/e2e, ACP model
+    merge, and unified e2e recording/replay paths; no `ah-voice` or L4 voice
+    CLI tests failed.
+
 ## Open Follow-Ups
 
 - Track the unrelated full-suite failures and the `prek --files` fontconfig hook
-  environment issue separately; neither failure is caused by L1/L2/L3 voice
+  environment issue separately; neither failure is caused by L1/L2/L3/L4 voice
   backend code.
 - Expand from deterministic clean fixture audio to a real-spoken corpus during
   production hardening; this is not an MVP blocker.

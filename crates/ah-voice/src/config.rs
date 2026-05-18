@@ -4,6 +4,7 @@
 //! Voice backend configuration parsing and validation.
 
 use crate::fixtures::{FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID};
+use crate::tts::{PIPER_TTS_ID, SYSTEM_TTS_ID};
 use crate::whisper_local::WHISPER_LOCAL_BACKEND_ID;
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -201,7 +202,7 @@ pub fn is_supported_asr_backend_id(backend_id: &str) -> bool {
 
 /// Return whether a TTS backend id is available in the default build.
 pub fn is_supported_tts_backend_id(backend_id: &str) -> bool {
-    backend_id == FIXTURE_TTS_ID
+    matches!(backend_id, FIXTURE_TTS_ID | SYSTEM_TTS_ID | PIPER_TTS_ID)
 }
 
 /// Return whether a VAD backend id is available in the default build.

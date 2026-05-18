@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod channel;
 pub mod config;
+pub mod content;
 pub mod correction;
 pub mod fixtures;
 pub mod leader;
@@ -20,13 +21,16 @@ pub mod registry;
 pub mod synthetic;
 pub mod transcript;
 pub mod transcription;
+pub mod tts;
 pub mod whisper_local;
 
 pub use backend::{
-    AsrBackend, AsrCapabilities, AudioFormat, AudioInput, AudioOutput, StreamingAsrBackend,
-    TtsBackend, TtsCapabilities, VadBackend, VadCapabilities, VoicePipeline,
+    AsrBackend, AsrCapabilities, AudioFormat, AudioInput, AudioOutput, BackendAvailability,
+    StreamingAsrBackend, TtsBackend, TtsCapabilities, TtsVoiceInfo, VadBackend, VadCapabilities,
+    VoicePipeline,
 };
 pub use config::VoiceConfig;
+pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
 pub use correction::DomainErrorCorrector;
 pub use fixtures::{FixtureAsrBackend, FixtureTtsBackend, FixtureVadBackend};
 pub use leader::{
@@ -45,6 +49,10 @@ pub use synthetic::{
 };
 pub use transcript::{Transcript, TranscriptSegment, TranscriptTiming};
 pub use transcription::TranscriptionProvider;
+pub use tts::{
+    PIPER_TTS_ID, PiperTtsBackend, SYSTEM_TTS_ID, SynthesisArtifact, SystemTtsBackend,
+    default_synthesis_artifact_path, persist_synthesis_artifact,
+};
 
 /// Errors from the voice processing pipeline.
 #[derive(Debug, thiserror::Error)]

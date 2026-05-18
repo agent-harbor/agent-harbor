@@ -6,6 +6,7 @@
 use crate::Result;
 use crate::transcript::Transcript;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 /// Audio container or sample representation understood by voice backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,33 @@ pub struct TtsCapabilities {
     pub backend_id: String,
     pub voices: Vec<String>,
     pub output_formats: Vec<AudioFormat>,
+    pub requires_model: bool,
+    pub deterministic: bool,
+}
+
+/// Runtime availability for a backend or configured voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BackendAvailability {
+    Available,
+    Unavailable { reason: String },
+}
+
+impl BackendAvailability {
+    /// Return whether the backend is available for immediate use.
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
+/// A configured TTS voice with runtime availability metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsVoiceInfo {
+    pub backend_id: String,
+    pub voice_id: Option<String>,
+    pub name: String,
+    pub language: Option<String>,
+    pub availability: BackendAvailability,
     pub requires_model: bool,
     pub deterministic: bool,
 }
@@ -226,6 +254,31 @@ pub trait TtsBackend: Send + Sync {
 
     /// Backend capability declaration.
     fn capabilities(&self) -> TtsCapabilities;
+
+    /// Runtime availability without synthesizing audio or touching audio
+    /// hardware. Model-backed backends should return structured unavailable
+    /// metadata here when binaries or model files are missing.
+    fn availability(&self) -> BackendAvailability {
+        BackendAvailability::Available
+    }
+
+    /// Configured voices exposed by this backend.
+    fn voices(&self) -> Vec<TtsVoiceInfo> {
+        let capabilities = self.capabilities();
+        capabilities
+            .voices
+            .iter()
+            .map(|voice| TtsVoiceInfo {
+                backend_id: capabilities.backend_id.clone(),
+                voice_id: Some(voice.clone()),
+                name: voice.clone(),
+                language: None,
+                availability: self.availability(),
+                requires_model: capabilities.requires_model,
+                deterministic: capabilities.deterministic,
+            })
+            .collect()
+    }
 
     /// Synthesize text into audio.
     async fn synthesize(&self, text: &str, options: TtsOptions) -> Result<AudioOutput>;

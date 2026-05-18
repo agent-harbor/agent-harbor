@@ -9,6 +9,7 @@ use crate::fixtures::{
     FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID, FixtureAsrBackend, FixtureTtsBackend,
     FixtureVadBackend,
 };
+use crate::tts::{PIPER_TTS_ID, PiperTtsBackend, SYSTEM_TTS_ID, SystemTtsBackend};
 use crate::whisper_local::{WHISPER_LOCAL_BACKEND_ID, WhisperLocalProvider};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -63,17 +64,7 @@ impl VoiceBackendRegistry {
             }
         }
 
-        for backend in &config.backends.tts {
-            match backend.id.as_str() {
-                FIXTURE_TTS_ID => registry.register_tts(FixtureTtsBackend::default()),
-                id => {
-                    return Err(VoiceConfigError::UnsupportedBackendId {
-                        role: "tts",
-                        backend_id: id.to_string(),
-                    });
-                }
-            }
-        }
+        registry.register_tts_backends(config)?;
 
         for backend in &config.backends.vad {
             match backend.id.as_str() {
@@ -87,6 +78,15 @@ impl VoiceBackendRegistry {
             }
         }
 
+        Ok(registry)
+    }
+
+    /// Create a registry containing only TTS backends from validated voice
+    /// config. This is used by voice-listing commands that must report TTS
+    /// availability without initializing unrelated ASR models.
+    pub fn tts_from_config(config: &VoiceConfig) -> std::result::Result<Self, VoiceConfigError> {
+        let mut registry = Self::new();
+        registry.register_tts_backends(config)?;
         Ok(registry)
     }
 
@@ -124,8 +124,43 @@ impl VoiceBackendRegistry {
         self.tts.get(backend_id).cloned()
     }
 
+    /// Return all configured TTS backends in stable id order.
+    pub fn tts_backends(&self) -> Vec<Arc<dyn TtsBackend>> {
+        self.tts.values().cloned().collect()
+    }
+
+    /// Return all configured TTS voices with runtime availability metadata.
+    pub fn tts_voices(&self) -> Vec<crate::backend::TtsVoiceInfo> {
+        self.tts_backends().into_iter().flat_map(|backend| backend.voices()).collect()
+    }
+
     /// Get a VAD backend by id.
     pub fn vad(&self, backend_id: &str) -> Option<Arc<dyn VadBackend>> {
         self.vad.get(backend_id).cloned()
+    }
+
+    fn register_tts_backends(
+        &mut self,
+        config: &VoiceConfig,
+    ) -> std::result::Result<(), VoiceConfigError> {
+        for backend in &config.backends.tts {
+            match backend.id.as_str() {
+                FIXTURE_TTS_ID => self.register_tts(FixtureTtsBackend::default()),
+                SYSTEM_TTS_ID => {
+                    self.register_tts(SystemTtsBackend::from_backend_definition(backend))
+                }
+                PIPER_TTS_ID => {
+                    self.register_tts(PiperTtsBackend::from_backend_definition(backend))
+                }
+                id => {
+                    return Err(VoiceConfigError::UnsupportedBackendId {
+                        role: "tts",
+                        backend_id: id.to_string(),
+                    });
+                }
+            }
+        }
+
+        Ok(())
     }
 }
