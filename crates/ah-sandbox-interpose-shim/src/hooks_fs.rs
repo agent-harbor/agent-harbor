@@ -31,12 +31,30 @@ mod windows_hooks {
     /// Check with the supervisor client whether a path access should be allowed.
     /// Returns `true` if allowed (or if dynamic approval is disabled).
     ///
+    /// The supervisor is only consulted for paths the sandbox actually
+    /// mediates — i.e., drive-letter paths the [`PathRewriter`] would
+    /// rewrite (bare `C:\…`, `\\?\C:\…`, or `\??\C:\…`). Everything else
+    /// (NT device paths like `\Device\KsecDD`, UNC paths, named pipes,
+    /// and other NT object paths) is allowed unconditionally because the
+    /// OS itself uses those during process startup; gating them would
+    /// crash the sandboxed process with `STATUS_DLL_INIT_FAILED` before
+    /// `main()` runs.
+    ///
     /// Also returns `true` when [`RewriteBypass`] is active, because the
     /// supervisor client's own pipe I/O uses `RewriteBypass::enter()` and
     /// must not re-enter the supervisor check (which would deadlock on
     /// the pipe mutex).
     fn check_access(path: &str, op: FsOperation) -> bool {
         if RewriteBypass::is_active() {
+            return true;
+        }
+        let rewriter = match get_rewriter() {
+            Some(r) => r,
+            // No path rewriter configured -- the sandbox is not mediating
+            // filesystem paths at all, so don't consult the supervisor.
+            None => return true,
+        };
+        if !rewriter.is_sandboxed_path(path) {
             return true;
         }
         crate::check_supervisor_access(path, op)
