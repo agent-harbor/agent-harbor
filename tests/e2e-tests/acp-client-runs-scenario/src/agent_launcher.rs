@@ -328,7 +328,17 @@ impl AgentLauncher {
             // run waits ~120s for that request to time out before responding
             // to the first prompt. The other long-form ACP tests in this
             // package already set it.
-            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            // Give each Claude invocation its own HOME so per-session state
+            // files under ~/.claude/ don't contend across matrix runs. When
+            // matrix_simple_text runs OpenCode → Codex → ClaudeCode, the
+            // previous agents leave Node module caches and the like in the
+            // user's home; on subsequent claude-code startups the SDK then
+            // races those file-system layouts against its own lock files,
+            // and the first prompt response takes ~120 s instead of ~2 s.
+            // matrix_thinking only runs ClaudeCode + MockAgent and has no
+            // such contention, which is why it passes uninstrumented.
+            .env("HOME", &self.working_dir);
 
         // Defensive override for the Nix dev-shell's claude-agent-acp wrapper.
         // nixpkgs's wrapper tries to inject CLAUDE_CODE_EXECUTABLE via
