@@ -1,7 +1,7 @@
 ---
 title: Auto-Daemonization — Unified Per-User Daemon for the AH CLI
 status: Draft, Needs-Implementation
-last_updated: 2026-05-01
+last_updated: 2026-05-18
 ---
 
 ## Summary
@@ -547,6 +547,11 @@ A minimal long-lived process whose only jobs are:
 - Hold the global keyboard shortcut and the
   [`agent-harbor://`](Handling-AH-URL-Scheme.md) URL-scheme
   registration.
+- Hold the optional global voice-entry shortcuts described in
+  [Voice-Channel.md](Voice-Channel.md) and
+  [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md): a
+  hold-to-talk shortcut and, only when explicitly enabled, an always-on
+  leader-keyword listener.
 - Render a _static_ tray icon — the AH constellation in a fixed
   state, with no per-session aggregation. The activity-driven
   rendering described in [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)
@@ -565,6 +570,19 @@ the Tier-1 implementation. The remaining viable family is a system-
 webview wrapper (Tauri 2, Wails 3, Dioxus desktop), a Rust-native
 toolkit (Slint, iced, egui), or a per-OS native stack (SwiftUI/AppKit
 on macOS, GTK4 on Linux, WinUI 3 on Windows).
+
+The budget applies to the normal resident Tier-1 process with the
+launcher hidden, no active audio capture, and always-on audio disabled.
+Hold-to-talk must not keep an ASR model, TTS model, semantic index, or
+large rolling audio buffer resident while idle; it may open the
+microphone only for the key-down capture interval and must hand the
+captured WAV/PCM payload to the same Tier-2/`ah task --voice-input`
+voice-processing path used by the CLI. Always-on leader-keyword mode is
+opt-in and has its own measurement gate: enabling it must report the RSS,
+idle CPU, thread, and open-audio-device deltas separately. If local
+keyword detection requires a model or runtime that would push Tier-1
+over the baseline budget, it must run in a separately measured audio
+worker or in Tier-2, not silently inflate the always-resident launcher.
 
 #### Tier 2 — the _full daemon_ (spawned on demand)
 

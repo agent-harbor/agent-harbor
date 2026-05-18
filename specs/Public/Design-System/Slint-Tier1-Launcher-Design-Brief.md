@@ -19,6 +19,9 @@ native companion to the WebUI, not a separate app or a marketing surface.
 - **Web chat launcher**: shared prompt input plus service multi-select, browser
   profile/account selector, deep research, deep think/pro, capability status,
   streaming/timeout, and result handling controls where supported.
+- **Audio tray entry**: tray icon states for hold-to-talk capture and
+  leader-keyword-triggered capture, using an additive audio overlay rather than
+  replacing the existing AH constellation/stat graphic.
 
 Review both modes together. They should look like sibling modes of one launcher,
 with shared prompt behavior and clearly different selector surfaces.
@@ -52,6 +55,9 @@ with shared prompt behavior and clearly different selector surfaces.
    partial-success states are all professional and readable.
 7. **Native polish** - The Slint window looks crisp on high-DPI displays, has
    stable dimensions, and does not show placeholder-only controls.
+8. **Audio state continuity** - Hold-to-talk and leader-keyword audio states
+   transition softly from the standard tray/stat visual into the active audio
+   overlay and back, without losing the underlying Agent Harbor identity.
 
 ## Color Semantics
 
@@ -76,6 +82,9 @@ Avoid hardcoded one-off colors and one-note monochrome palettes.
 - Decorative gradients, blobs, or SVG illustrations.
 - Controls that imply unsupported services, capabilities, streaming, fanout, or
   result handling.
+- Audio indicators that hide whether capture is active, imply always-on mode is
+  enabled when it is not, or replace the tray icon with an unrelated microphone
+  badge instead of an Agent Harbor overlay.
 - Hidden validation errors, clipped text, invisible focus, or mode switches that
   lose prompt text.
 

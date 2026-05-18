@@ -17,6 +17,12 @@ The launcher has two direct shortcut entry modes:
 Both modes share the same prompt input behavior. They differ in their selector
 surfaces and launch destination.
 
+The same Tier-1 process also owns global audio entry for the Manager Agent:
+a configurable hold-to-talk shortcut and an optional always-on leader-keyword
+mode. These audio paths are entry points into the existing
+[Voice Channel](Voice-Channel.md) / `ah task --voice-input` pipeline, not a
+separate transcription or routing implementation.
+
 ## Related Documents
 
 - **Design system**: [Design-System.md](Design-System/Design-System.md) -
@@ -53,6 +59,9 @@ surfaces and launch destination.
 - Make coding-task launch faster than opening the WebUI while preserving the
   same launch semantics and validation expectations.
 - Make multi-service web chat fanout obvious before submission.
+- Let the user send a voice message to the Manager Agent without opening the
+  full WebUI, while preserving the same audio processing semantics as
+  `ah task --voice-input` and `ah task --voice-prompt-file`.
 - Reuse WebUI visual language: dark terminal-inspired surfaces, compact density,
   semantic status colors, subtle borders, and polished developer-tool
   typography.
@@ -97,6 +106,67 @@ Mode switching must preserve the current prompt text. Selectors are mode-local:
 switching from coding to web chat must not leak agent/repo choices into service
 choices, and switching back must restore the coding selections from the current
 draft.
+
+## Audio Entry Modes
+
+Audio entry is global and does not require the launcher window to be visible.
+It routes user speech to the Manager Agent through the existing voice pipeline.
+
+### Hold-To-Talk Shortcut
+
+- A configurable global hold-to-talk shortcut starts microphone capture on key
+  down and finalizes capture on key up.
+- The finalized audio message is processed exactly like `ah task --voice-input`
+  or `ah task --voice-prompt-file`: recording/audio normalization,
+  transcription, domain correction, intent parsing, and Manager Agent routing
+  must use the shared Agent Harbor voice/task path. Tier-1 must not maintain a
+  divergent transcription path or a second intent parser.
+- Very short captures, empty/silent captures, microphone-denied errors,
+  transcription failures, daemon startup failures, and Manager Agent routing
+  failures surface as explicit errors in the tray/menu state and optional
+  launcher status, without losing the captured audio until the retry/discard
+  decision is made.
+- Hold-to-talk is inactive while conflicting secure input states are detected,
+  while another capture is in progress, or while the configured shortcut cannot
+  be registered. Diagnostics must explain the conflict.
+
+### Always-On Leader Keyword
+
+- Always-on audio is opt-in and disabled by default.
+- When enabled, the listener waits for a configurable leader phrase of the form
+  `<leader>, please ...`. The default leader is `Harbor`, producing
+  `Harbor, please ...`.
+- Users can configure the leader token to match the name they use for their
+  Manager Agent, for example `Jarvis, please ...`. The spoken prefix is removed
+  before the remainder is sent to the Manager Agent.
+- The system captures from leader-keyword detection until end-of-transmission:
+  explicit silence timeout, max-duration bound, user cancellation, or transport
+  failure.
+- Always-on mode must be privacy-visible: the tray/menu exposes that the
+  microphone listener is enabled, and the active audio overlay appears after
+  keyword detection until the transmission has been acknowledged, failed, or
+  cancelled.
+- The normal resident Tier-1 memory budget applies with always-on disabled.
+  Always-on mode must report its additional RSS, idle CPU, thread, and audio
+  device costs separately and must not load ASR/TTS or large semantic-index
+  models into the baseline resident launcher.
+
+### Audio Tray State
+
+- While hold-to-talk is recording, processing, or transmitting, the tray icon
+  changes state.
+- After a leader keyword is detected, the same active audio state remains visible
+  until the transmission is over.
+- The audio state is rendered as an additive overlay over the existing AH
+  constellation/stat icon rather than replacing the underlying status graphic.
+  The transition into and out of audio mode should be soft: brief cross-fade,
+  restrained pulse, or another tokenized animation that reads as the same design
+  family as the WebUI and Slint launcher.
+- The overlay states are model-backed: idle, listening-enabled, capturing,
+  processing, transmitting, sent, cancelled, and failed.
+- Automated rendering tests must cover non-empty output and state distinction for
+  the audio overlays; visual review captures must include the active
+  hold-to-talk state and the leader-keyword active state.
 
 ## Shared Launcher Shell
 
@@ -256,6 +326,9 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
 ## Configuration and Defaults
 
 - Direct mode shortcuts are configurable.
+- Hold-to-talk shortcut, always-on enabled/disabled state, leader token, silence
+  timeout, max capture duration, microphone device, and audio-save policy are
+  configurable.
 - Last-used coding selections and web chat selections are remembered separately.
 - Defaults can come from repo context, Agent Harbor config, browser-profile
   config, or daemon state, but the UI must show the selected effective value.
@@ -279,6 +352,9 @@ mark any M12c-M12h item complete.
   and web chat submission paths without weakening error handling.
 - **M12g**: tray/menu behavior must expose both direct entry modes.
 - **M12h**: polish must be reviewed across both modes and all meaningful states.
+- **M12i**: audio entry must add hold-to-talk, optional leader-keyword mode, and
+  additive tray audio overlays without regressing the Tier-1 resident-memory
+  budget or duplicating the `ah task --voice-input` pipeline.
 
 ## Testing and Acceptance Strategy
 

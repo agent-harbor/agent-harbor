@@ -1195,6 +1195,52 @@ first-run Accessibility prompting, or Apple Silicon TTFP.
       (passed), and staged `./scripts/nix-env.sh -c 'prek run'`
       (passed).
 
+##### M12i — Global audio entry + tray audio overlay
+
+Scope: add two optional voice entry paths to the Tier-1 resident process without
+regressing the baseline memory budget or forking the audio pipeline:
+
+- A global hold-to-talk shortcut records while held, finalizes on release, and
+  sends the audio message to the Manager Agent through the exact same processing
+  path used by `ah task --voice-input` / `ah task --voice-prompt-file`.
+- An opt-in always-on listener detects a configurable leader phrase of the form
+  `<leader>, please ...` (default `Harbor, please ...`) and captures the
+  following utterance until silence, max duration, cancellation, or transport
+  failure.
+- The tray icon uses an additive Agent Harbor audio overlay with a soft
+  transition during capture/processing/transmission; the same overlay style is
+  used after leader-keyword detection until transmission completion.
+
+Acceptance checklist (M12i):
+
+- [ ] L9a Config supports a distinct hold-to-talk global shortcut, an
+      always-on enable flag, configurable leader token, leader suffix, silence
+      timeout, max capture duration, microphone device selection, and audio-save
+      policy. The default always-on state is disabled.
+- [ ] L9b Hold-to-talk registers independently of the coding/web-chat shortcuts,
+      starts capture on key-down, stops on key-up, rejects duplicate/conflicting
+      shortcuts, and has automated tests for key-down/key-up/cancel/error paths.
+- [ ] L9c The send path reuses a shared `ah task --voice-input` /
+      `--voice-prompt-file` implementation boundary. Review must reject any
+      duplicated transcription, correction, or intent parser inside Tier-1.
+- [ ] L9d Always-on mode detects `<leader>, please ...`, strips the activation
+      phrase from the submitted content, bounds capture by silence/max duration,
+      and is privacy-visible in tray/menu state while enabled and while active.
+- [ ] L9e Tray rendering has model-backed states for idle, listening-enabled,
+      capturing, processing, transmitting, sent, cancelled, and failed. Automated
+      rendering tests prove the audio overlay is non-empty, distinguishable from
+      the normal icon, and visually additive rather than a replacement.
+- [ ] L9f Memory and CPU gates are explicit: with always-on disabled and no
+      active capture, Tier-1 remains within the sub-50 MiB macOS/Linux and
+      sub-120 MiB Windows resident budget; enabling always-on reports additional
+      RSS, idle CPU, thread, and open-device deltas separately. Tier-1 must not
+      keep ASR/TTS models, semantic-index data, or large rolling audio buffers
+      resident in the baseline hidden state.
+- [ ] L9g Regression coverage includes the manager-routing success path, empty
+      or silent capture, microphone-denied failure, transcription failure,
+      daemon startup/routing failure, and retry/discard behavior without ignored
+      or weakened tests.
+
 #### M13 — Migrate consumers to the daemon-mediated flow
 
 The M1–M11 daemon is an architectural backbone with no production

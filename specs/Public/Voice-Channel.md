@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-03-17
+last_updated: 2026-05-18
 ---
 
 # Voice Channel
@@ -156,6 +156,46 @@ Parsed intent: {
   references: ["ACP bridge", "REST API proxy"]
 }
 ```
+
+### Desktop Global Audio Entry
+
+The Tier-1 desktop process provides two global audio entry surfaces that feed the
+same voice memo / task voice-input pipeline:
+
+- **Hold-to-talk shortcut**: press and hold a configurable global shortcut to
+  record; release to finalize and send.
+- **Always-on leader keyword**: when explicitly enabled, listen for
+  `<leader>, please ...` and capture the utterance following that prefix.
+
+Both surfaces must reuse the `ah task --voice-input` /
+`ah task --voice-prompt-file` path exactly. The shared path owns audio
+normalization, ASR, domain correction, intent parsing, and Manager Agent routing.
+Tier-1 may capture audio and show state, but it must not carry a divergent ASR
+implementation or a separate intent parser.
+
+Default leader phrase:
+
+```text
+Harbor, please ...
+```
+
+The leader token is user-configurable so a user can rename the Manager Agent in
+speech:
+
+```text
+Jarvis, please ...
+```
+
+The leading phrase is activation metadata, not prompt content. The content sent
+to the Manager Agent is the remainder of the utterance after the recognized
+prefix, plus normal voice metadata such as transcript confidence, correction
+details, and optional saved-audio path.
+
+Always-on mode is off by default. When enabled, it must be visibly disclosed in
+the tray/menu, bound by max-duration and silence-timeout settings, and separately
+measured for resident memory, idle CPU, threads, and open audio-device cost. The
+baseline Tier-1 process must not keep ASR/TTS models, semantic-index data, or
+large rolling buffers resident when always-on is disabled.
 
 ## Transcription Pipeline
 
@@ -361,6 +401,14 @@ audio_path = ".ah/voice-memos/"
 [voice.realtime]
 vad_threshold = 0.5
 silence_timeout_ms = 2000
+
+[voice.desktop]
+hold_to_talk_shortcut = "Super+Alt+Space"
+always_on_enabled = false
+leader = "Harbor"
+leader_suffix = "please"
+max_capture_secs = 120
+save_audio = true
 ```
 
 ## Crate Architecture
