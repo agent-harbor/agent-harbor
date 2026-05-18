@@ -150,6 +150,10 @@ impl VadBackend for OnnxVadBackend {
         }
     }
 
+    fn availability(&self) -> BackendAvailability {
+        OnnxVadBackend::availability(self)
+    }
+
     async fn detect(&self, _input: AudioInput, _options: VadOptions) -> Result<VadResult> {
         Err(VoiceError::Model(format!("{:?}", self.availability())))
     }

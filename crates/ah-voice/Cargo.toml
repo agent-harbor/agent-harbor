@@ -13,6 +13,7 @@ blake3 = { workspace = true }
 cpal = "0.17"
 dirs = { workspace = true }
 hound = "3.5"
+libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

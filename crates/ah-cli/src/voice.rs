@@ -143,6 +143,28 @@ pub enum VoiceCommands {
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
     },
+    /// Run repeatable local backend benchmark suites
+    Bench {
+        /// Voice config TOML path. Defaults to fixture voice config.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+
+        /// Artifact directory used when --json/--markdown are not supplied
+        #[arg(long, value_name = "DIR")]
+        output_dir: Option<PathBuf>,
+
+        /// JSON report output path
+        #[arg(long = "json-report", value_name = "FILE")]
+        json_report: Option<PathBuf>,
+
+        /// Markdown report output path
+        #[arg(long, value_name = "FILE")]
+        markdown: Option<PathBuf>,
+
+        /// Measurement mode: auto, system, or deterministic
+        #[arg(long, default_value = "auto")]
+        measurement_mode: BenchMeasurementModeArg,
+    },
 }
 
 pub async fn run(args: &VoiceArgs, repo_root: &std::path::Path) -> anyhow::Result<()> {
@@ -226,6 +248,25 @@ pub async fn run(args: &VoiceArgs, repo_root: &std::path::Path) -> anyhow::Resul
                 "{}",
                 serde_json::to_string_pretty(&VoicesReport { voices })?
             );
+            Ok(())
+        }
+        VoiceCommands::Bench {
+            config,
+            output_dir,
+            json_report,
+            markdown,
+            measurement_mode,
+        } => {
+            let report = run_bench(BenchRequest {
+                config: config.as_deref(),
+                output_dir: output_dir.as_deref(),
+                json: json_report.as_deref(),
+                markdown: markdown.as_deref(),
+                measurement_mode: (*measurement_mode).into(),
+                repo_root,
+            })
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
     }
@@ -324,6 +365,40 @@ struct VoicesReport {
     voices: Vec<ah_voice::TtsVoiceInfo>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BenchMeasurementModeArg {
+    Auto,
+    System,
+    Deterministic,
+}
+
+impl From<BenchMeasurementModeArg> for ah_voice::BenchmarkMeasurementMode {
+    fn from(value: BenchMeasurementModeArg) -> Self {
+        match value {
+            BenchMeasurementModeArg::Auto => Self::Auto,
+            BenchMeasurementModeArg::System => Self::System,
+            BenchMeasurementModeArg::Deterministic => Self::Deterministic,
+        }
+    }
+}
+
+struct BenchRequest<'a> {
+    config: Option<&'a Path>,
+    output_dir: Option<&'a Path>,
+    json: Option<&'a Path>,
+    markdown: Option<&'a Path>,
+    measurement_mode: ah_voice::BenchmarkMeasurementMode,
+    repo_root: &'a Path,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct BenchCliReport {
+    json_path: PathBuf,
+    markdown_path: PathBuf,
+    runs: usize,
+    measurement_mode: ah_voice::BenchmarkMeasurementMode,
+}
+
 struct VadRequest<'a> {
     backend: &'a str,
     file: &'a Path,
@@ -397,6 +472,51 @@ fn run_vad(request: VadRequest<'_>) -> anyhow::Result<VadReport> {
                 reason: segment.reason,
             })
             .collect(),
+    })
+}
+
+async fn run_bench(request: BenchRequest<'_>) -> anyhow::Result<BenchCliReport> {
+    let (voice_config, benchmark_config) = if let Some(config_path) = request.config {
+        let config_text = std::fs::read_to_string(config_path)?;
+        (
+            ah_voice::VoiceConfig::from_toml_str(&config_text)?,
+            ah_voice::VoiceBenchmarkConfig::from_toml_str(&config_text)?,
+        )
+    } else {
+        (
+            ah_voice::VoiceConfig::fixture_defaults(),
+            ah_voice::VoiceBenchmarkConfig::default(),
+        )
+    };
+
+    let output_dir = request
+        .output_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| request.repo_root.join(".ah/voice-bench"));
+    let json_path = request
+        .json
+        .map(PathBuf::from)
+        .unwrap_or_else(|| output_dir.join("voice-bench.json"));
+    let markdown_path = request
+        .markdown
+        .map(PathBuf::from)
+        .unwrap_or_else(|| output_dir.join("voice-bench.md"));
+
+    let report = ah_voice::run_voice_benchmark(
+        &voice_config,
+        &benchmark_config,
+        ah_voice::VoiceBenchmarkOptions {
+            measurement_mode: request.measurement_mode,
+        },
+    )
+    .await?;
+    report.write_artifacts(&json_path, &markdown_path)?;
+
+    Ok(BenchCliReport {
+        json_path,
+        markdown_path,
+        runs: report.runs.len(),
+        measurement_mode: report.measurement_mode,
     })
 }
 
@@ -801,6 +921,107 @@ voice = "missing-piper-model"
             "piper should report structured unavailable without model, log={}",
             log.path.display()
         );
+    }
+
+    #[test]
+    fn parses_voice_bench_flags() {
+        let log = TestLog::new("parses_voice_bench_flags");
+        let cli = Cli::try_parse_from([
+            "ah",
+            "voice",
+            "bench",
+            "--config",
+            "voice.toml",
+            "--output-dir",
+            "bench-out",
+            "--json-report",
+            "bench.json",
+            "--markdown",
+            "bench.md",
+            "--measurement-mode",
+            "deterministic",
+        ])
+        .expect("parse ah voice bench flags");
+
+        let Commands::Voice(args) = cli.command else {
+            panic!("expected voice command, log={}", log.path.display());
+        };
+        let VoiceCommands::Bench {
+            config,
+            output_dir,
+            json_report,
+            markdown,
+            measurement_mode,
+        } = args.command
+        else {
+            panic!("expected bench subcommand, log={}", log.path.display());
+        };
+
+        assert_eq!(config.as_deref(), Some(Path::new("voice.toml")));
+        assert_eq!(output_dir.as_deref(), Some(Path::new("bench-out")));
+        assert_eq!(json_report.as_deref(), Some(Path::new("bench.json")));
+        assert_eq!(markdown.as_deref(), Some(Path::new("bench.md")));
+        assert_eq!(measurement_mode, BenchMeasurementModeArg::Deterministic);
+    }
+
+    #[tokio::test]
+    async fn voice_bench_fixture_writes_json_and_markdown_reports() {
+        let mut log = TestLog::new("voice_bench_fixture_writes_json_and_markdown_reports");
+        let temp_dir = tempfile::tempdir().expect("create bench temp dir");
+        let output_dir = temp_dir.path().join("bench");
+        let report = run_bench(BenchRequest {
+            config: None,
+            output_dir: Some(&output_dir),
+            json: None,
+            markdown: None,
+            measurement_mode: ah_voice::BenchmarkMeasurementMode::Deterministic,
+            repo_root: temp_dir.path(),
+        })
+        .await
+        .expect("run fixture voice benchmark");
+        log.record(format!("report={report:?}"));
+
+        assert_eq!(report.runs, 4);
+        assert_eq!(report.json_path, output_dir.join("voice-bench.json"));
+        assert_eq!(report.markdown_path, output_dir.join("voice-bench.md"));
+        let json = std::fs::read_to_string(&report.json_path).expect("read JSON report");
+        let markdown =
+            std::fs::read_to_string(&report.markdown_path).expect("read Markdown report");
+        assert!(json.contains("\"schema_version\": 1"));
+        assert!(markdown.contains("# Voice Benchmark Report"));
+
+        let benchmark_report: ah_voice::VoiceBenchmarkReport =
+            serde_json::from_str(&json).expect("parse benchmark JSON report");
+        assert_eq!(
+            benchmark_report.measurement_mode,
+            ah_voice::BenchmarkMeasurementMode::Deterministic
+        );
+        for run in &benchmark_report.runs {
+            assert_eq!(
+                run.resources.before,
+                ah_voice::BenchmarkResourceSnapshot {
+                    rss_bytes: Some(1_000_000),
+                    cpu_user_ms: Some(20),
+                    cpu_system_ms: Some(5),
+                    threads: Some(3),
+                    file_descriptors: Some(7),
+                },
+                "deterministic CLI reports must not contain live resource samples, log={}",
+                log.path.display()
+            );
+            assert_eq!(
+                run.resources.delta,
+                ah_voice::BenchmarkResourceDelta {
+                    rss_bytes: Some(0),
+                    cpu_user_ms: Some(0),
+                    cpu_system_ms: Some(0),
+                    threads: Some(0),
+                    file_descriptors: Some(0),
+                },
+                "deterministic CLI reports must have stable resource deltas, log={}",
+                log.path.display()
+            );
+        }
     }
 
     #[tokio::test]

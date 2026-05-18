@@ -20,7 +20,7 @@ Tracks implementation progress for
 - [x] L5 - VAD And End-Of-Utterance
 - [x] L6 - Streaming ASR Candidate
 - [x] L7 - End-To-End Local Voice Pipeline
-- [ ] L8 - Benchmark Harness
+- [x] L8 - Benchmark Harness
 - [ ] L9 - Resource Budget And Tier-1 Integration
 - [ ] L10 - Production Hardening
 
@@ -777,6 +777,104 @@ Independent review commands run:
     gates, IDE e2e timeouts/marker extraction, and unified recording replay.
     No failing test was in `ah-voice` L7 coverage, the CLI voice task test, the
     REST voice L7 test, or the Tier-1 idle regression.
+
+## L8 Completion Notes
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Added reusable `ah-voice` benchmark APIs for parsing `[voice.bench]` config,
+  running ASR, TTS, VAD, and default full-pipeline suites, and rendering stable
+  JSON and Markdown reports.
+- Added `ah voice bench` with fixture-safe defaults, configurable voice TOML,
+  output directory, `--json-report`, `--markdown`, and
+  `--measurement-mode auto|system|deterministic`.
+- Included per-run availability, RSS, CPU, thread count, FD count, latency,
+  WER/CER, domain recovery, TTS RTF, and VAD speech evidence in reports.
+- Added deterministic fixture measurement mode for commit-ready golden artifacts
+  while preserving live system measurement mode for non-fixture benchmark runs.
+- Added structured unavailable benchmark rows for missing model/runtime cases,
+  including missing Whisper model files, instead of silently passing or
+  requiring downloads.
+- Added VAD runtime availability to the shared VAD backend contract so optional
+  model-backed VAD candidates can be reported consistently by benchmarks.
+
+Changed files for L8:
+
+- `Cargo.lock`
+- `crates/ah-cli/src/voice.rs`
+- `crates/ah-voice/Cargo.toml`
+- `crates/ah-voice/src/backend.rs`
+- `crates/ah-voice/src/benchmark.rs`
+- `crates/ah-voice/src/lib.rs`
+- `crates/ah-voice/src/vad.rs`
+- `crates/ah-voice/tests/local_backend_l8.rs`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run:
+
+- `cargo fmt --package ah-voice --package ah-cli`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 80 tests passed, 0 skipped.
+- `just test-rust-package ah-cli voice_bench`
+  - Result: 2 targeted tests passed. Nextest reported 1226 skipped because the
+    command intentionally filtered to the L8 CLI benchmark tests.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `cargo fmt --package ah-voice --package ah-cli --check`
+  - Result: passed.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed after an initial Prettier formatting pass modified this
+    status file.
+- `AH_TEST_RESOURCE_GUARD=1 CARGO_TARGET_DIR=/tmp/ah-target cargo test -p ah-voice --test local_backend_l8`
+  - Result: 5 L8 tests passed. This was used while iterating before the
+    repo-standard `just test-rust-package ah-voice` run.
+- `AH_TEST_RESOURCE_GUARD=1 CARGO_TARGET_DIR=/tmp/ah-target cargo test -p ah-cli voice_bench --lib`
+  - Result: 2 targeted CLI benchmark tests passed. This was used while
+    iterating before the repo-standard filtered ah-cli benchmark run.
+
+Notes:
+
+- Default L8 tests and default `ah voice bench` coverage use fixture
+  ASR/TTS/VAD and synthetic WAV input. They do not require microphone input,
+  audio hardware, network access, downloads, or real ASR/TTS/VAD model files.
+- L9 and later milestones remain unchecked and unimplemented.
+- Existing unrelated dirty `request.json` files were left untouched by the L8
+  implementation.
+
+Independent review on 2026-05-18:
+
+- Confirmed L8 implementation matches the milestone scope after a narrow review
+  fix that makes default deterministic benchmark runs use a fixed resource
+  sampler, so CLI JSON/Markdown artifacts do not include live RSS/CPU/thread/FD
+  samples in deterministic mode.
+- Confirmed the L8 tests are active, not ignored, and use fixture/synthetic
+  inputs without microphone, audio hardware, network, downloads, or real
+  ASR/TTS/VAD model dependencies.
+- Verification:
+  - `cargo fmt --package ah-voice --package ah-cli --check`: passed.
+  - `just test-rust-package ah-voice`: passed, 80 tests, 0 skipped.
+  - `just test-rust-package ah-cli voice_bench`: passed, 2 tests; nextest
+    reported 1226 skipped due to the explicit filter.
+  - `just lint-rust`: passed; Cargo reported the existing
+    `sqlx-postgres v0.8.0` future-incompatibility warning.
+  - `git diff --check`: passed.
+  - `prek run --files ...` on the L8 files and status: failed only in
+    repo-wide hooks outside L8. The clippy hook failed building `ah-tier1`
+    because `fontconfig.pc` was not found by pkg-config in the hook
+    environment, while `just lint-rust` passed in the configured Nix dev shell.
+    The SPDX hook reported the unstaged L8 diff but did not change the new L8
+    Rust files, which already contain SPDX headers.
+  - `just test-rust`: failed outside L8 after 13032 tests ran: 13010 passed, 17
+    failed, 5 timed out, 67 skipped. Failures were in AgentFS, REST/OpenAPI
+    coverage/parity, ACP/e2e, IDE retarget/e2e, ah-cli ACP model merge,
+    snapshot indicator, and recording replay tests; no L8 voice benchmark test
+    failed.
 
 ## Open Follow-Ups
 

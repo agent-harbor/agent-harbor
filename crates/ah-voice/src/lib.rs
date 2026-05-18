@@ -8,6 +8,7 @@
 
 pub mod artifacts;
 pub mod backend;
+pub mod benchmark;
 pub mod channel;
 pub mod config;
 pub mod content;
@@ -36,6 +37,13 @@ pub use backend::{
     VadDiscardedSegment, VadOptions, VadSegment, VadSegmentEndReason, VadSegmentEvidence,
     VadStream, VadStreamChunk, VadStreamOutput, VoiceCorrectionOptions, VoicePipeline,
     VoicePipelineArtifacts, VoicePipelineOptions, VoicePipelineOutput,
+};
+pub use benchmark::{
+    BenchmarkMeasurementMode, BenchmarkResourceDelta, BenchmarkResourceReport,
+    BenchmarkResourceSampler, BenchmarkResourceSnapshot, FixedBenchmarkResourceSampler,
+    SystemBenchmarkResourceSampler, VoiceBenchmarkCase, VoiceBenchmarkConfig,
+    VoiceBenchmarkOptions, VoiceBenchmarkReport, VoiceBenchmarkRunReport, VoiceBenchmarkSuite,
+    run_voice_benchmark, run_voice_benchmark_with_sampler,
 };
 pub use config::VoiceConfig;
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};

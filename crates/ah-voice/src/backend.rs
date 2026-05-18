@@ -452,6 +452,11 @@ pub trait VadBackend: Send + Sync {
     /// Backend capability declaration.
     fn capabilities(&self) -> VadCapabilities;
 
+    /// Runtime availability without loading model weights.
+    fn availability(&self) -> BackendAvailability {
+        BackendAvailability::Available
+    }
+
     /// Detect speech segments in a complete audio input.
     async fn detect(&self, input: AudioInput, options: VadOptions) -> Result<VadResult>;
 
