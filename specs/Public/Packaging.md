@@ -13,7 +13,7 @@ Agent Harbor ships on three platforms:
 | -------- | --------------- | --------------------------------------------------------- | ------- |
 | Linux    | x86_64, aarch64 | .deb, .rpm, AppImage, .pkg.tar.zst, .apk, tarball, Docker | Active  |
 | macOS    | arm64, x86_64   | .dmg (app bundle), Homebrew                               | Active  |
-| Windows  | x86_64          | .exe / .msi                                               | Planned |
+| Windows  | x86_64          | .exe (NSIS) / .msi                                        | Active  |
 
 ## Package Components
 
@@ -1254,6 +1254,116 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 - Fresh macOS VM: Run install script → Verify GUI launches → Complete wizard
 - Fresh Linux VM: Run install script → Run `ah onboard` → Launch `ah tui`
 - Re-run install script: Verify idempotency, no duplicate installations
+
+---
+
+## Windows Packaging
+
+### Design Constraints
+
+Windows packaging is governed by a few platform realities:
+
+1. **End users expect a single installer (.exe or .msi)** — not a tarball or a
+   pile of files. Both NSIS (`.exe`) and MSI are shipped so users and IT
+   admins can pick the appropriate format.
+2. **WinFsp is a hard runtime dependency** for the AgentFS Windows adapter
+   and for the sandbox's hidden fallback mounts. See
+   [Local-Sandboxing-on-Windows §3](Sandboxing/Local-Sandboxing-on-Windows.md)
+   and [AgentFS-WinFsp-Adapter](AgentFS/AgentFS-WinFsp-Adapter.md).
+3. **Authenticode signing is required** to avoid SmartScreen warnings.
+   Two modes are supported: a self-signed certificate for local development
+   and Azure Artifact Signing (managed HSM certs) for production CI.
+4. **The Windows sandbox needs an interpose DLL** in addition to executables;
+   `ah_sandbox_interpose_shim.dll` is bundled alongside the `.exe`s.
+5. **No daemon binary on Windows.** `ah-fs-snapshots-daemon` is Unix-only.
+   Sandbox privilege boundaries on Windows are provided by AppContainer + Job
+   Objects (per Local-Sandboxing-on-Windows §15), with a small WFP/loopback
+   helper added as a follow-up if required. The installer therefore does
+   **not** ship a Windows analogue of `ah-fs-snapshots-daemon`.
+
+### Installer Payload
+
+Both the NSIS and MSI installers produce the same on-disk layout under the
+chosen installation directory, with the Electron app's auxiliary files in
+`resources/` next to the main `.exe`:
+
+```
+<install dir>/
+  Agent Harbor.exe                    # Electron host
+  resources/
+    ah-lib/                           # Standard library (review agents, skills, …)
+    cli/
+      ah.exe                          # CLI with embedded webui
+      llm-api-proxy.exe               # LLM API proxy
+      agentfs-winfsp-host.exe         # AgentFS WinFsp adapter host
+      ah_sandbox_interpose_shim.dll   # Sandbox interpose DLL (cdylib)
+    app.asar
+    …
+```
+
+The set of files in `resources/cli/` is locked in by an integration test
+(`crates/ah-sandbox-windows-e2e-tests/tests/installer_contract_tests.rs`)
+which fails CI if any required entry is removed from the
+`win.extraResources` block of `electron-builder.yml` or from the
+`build-cli-windows-x64` Justfile recipe.
+
+### WinFsp Dependency Handling
+
+WinFsp is **not** bundled in the installer (it is a kernel-mode driver with
+its own signed installer maintained upstream at <https://winfsp.dev/>).
+
+The NSIS installer detects WinFsp at install time via
+`build-resources/installer.nsh`:
+
+- Reads `HKLM\SOFTWARE\WinFsp\InstallDir` on both the 64-bit and 32-bit
+  registry views.
+- If missing, shows a clear dialog with the official download URL and lets
+  the user choose whether to continue (default Yes — so the GUI can still
+  guide the user through manual WinFsp installation post-install).
+
+### Code Signing
+
+| Mode    | Trigger                         | Tool                              |
+| ------- | ------------------------------- | --------------------------------- |
+| Local   | `WIN_CSC_LINK` / `WIN_CSC_KEY_PASSWORD` set | electron-builder native (PFX) |
+| Prod CI | `AZURE_CODE_SIGNING_ENDPOINT` + Azure creds | `build-resources/customSign.js` → signtool + Azure dlib |
+
+`customSign.js` is referenced unconditionally from the `win.signtoolOptions`
+block in `electron-builder.yml`. The hook short-circuits to a no-op if
+`AZURE_CODE_SIGNING_ENDPOINT` is unset, so local builds continue using the
+native PFX flow without modification.
+
+`scripts/sign-windows-local.sh` orchestrates the full pipeline:
+
+1. Build NSIS + MSI via `just build-electron-windows-x64`.
+2. Sign the bundled CLI binaries (`resources/cli/*.exe`) — electron-builder
+   only signs the host `.exe` and the installer itself, so the extras need a
+   separate pass.
+3. Verify Authenticode signatures with `Get-AuthenticodeSignature`.
+
+### Distribution Formats
+
+| Format | Use Case                                  | Built By                            |
+| ------ | ----------------------------------------- | ----------------------------------- |
+| NSIS   | Interactive install, change install dir   | `just build-electron-windows-nsis`  |
+| MSI    | IT-managed deployments, MDM/Intune push   | `just build-electron-windows-msi`   |
+
+Auto-updates use electron-builder's GitHub provider (configured in the
+top-level `publish:` block). The same release asset stream serves macOS,
+Linux AppImage, and Windows NSIS/MSI.
+
+### Key Source Files
+
+| File                                                       | Purpose                                                      |
+| ---------------------------------------------------------- | ------------------------------------------------------------ |
+| `electron-app/electron-builder.yml` (`win:`/`nsis:`/`msi:`) | Windows packaging config — NSIS + MSI targets, extraResources |
+| `electron-app/build-resources/installer.nsh`               | NSIS include script — WinFsp prerequisite check              |
+| `electron-app/build-resources/customSign.js`               | Production code-signing hook (Azure Artifact Signing)        |
+| `scripts/sign-windows-local.sh`                            | Local build + sign + verify pipeline                         |
+| `crates/ah-sandbox-windows-e2e-tests/tests/installer_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS include, sign hook, publish |
+| `Justfile` `build-cli-windows-x64`                         | Builds `ah.exe`, `llm-api-proxy.exe`, `agentfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |
+| `docs/contributors/getting-started-on-windows.md`          | Dev environment bootstrap (incl. WinFsp install)             |
+| `docs/contributors/how-to-set-up-production-code-signing.md` | Azure Artifact Signing setup                               |
 
 ---
 
