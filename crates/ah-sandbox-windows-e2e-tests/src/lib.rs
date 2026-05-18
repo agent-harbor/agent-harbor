@@ -91,16 +91,16 @@ fn find_dll_in_root(root: &Path, profile: &str) -> Option<PathBuf> {
 }
 
 fn locate_shim_dll(profile: &str) -> PathBuf {
-    let roots = target_search_roots();
-
-    for root in &roots {
-        if let Some(path) = find_dll_in_root(root, profile) {
-            return path;
-        }
-    }
-
-    // Build if not found
+    // Always invoke cargo build first — it's a no-op when the shim source
+    // hasn't changed, but it ensures we never inject a stale DLL after the
+    // shim's source has been modified. Skipping this caused a regression
+    // where the DLL injected at test time still contained the
+    // pre-`is_sandboxed_path` `check_access` from before the kernel-object
+    // path filter landed, so the loader still aborted with
+    // STATUS_DLL_INIT_FAILED on `NtCreateFile(\Device\KsecDD)`.
     ensure_shim_built();
+
+    let roots = target_search_roots();
 
     for root in &roots {
         if let Some(path) = find_dll_in_root(root, profile) {
@@ -134,16 +134,13 @@ fn find_binary_in_root(root: &Path, profile: &str, name: &str) -> Option<PathBuf
 }
 
 fn locate_helper_binary(profile: &str) -> PathBuf {
-    let roots = target_search_roots();
-
-    for root in &roots {
-        if let Some(path) = find_binary_in_root(root, profile, "sandbox_test_helper") {
-            return path;
-        }
-    }
-
-    // Build if not found
+    // Same staleness rationale as `locate_shim_dll`: cargo's incremental
+    // rebuild is fast when nothing changed, but if we skip it the test
+    // launches an outdated helper binary that does not reflect recent
+    // source changes.
     ensure_helper_built();
+
+    let roots = target_search_roots();
 
     for root in &roots {
         if let Some(path) = find_binary_in_root(root, profile, "sandbox_test_helper") {
