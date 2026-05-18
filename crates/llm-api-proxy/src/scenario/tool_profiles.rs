@@ -2892,7 +2892,20 @@ mod tests {
 
     #[test]
     fn test_tool_profiles_qwen_relative_path_uses_workspace_root() {
-        let profiles = ToolProfiles::with_workspace_root("/tmp/ah-qwen-workspace");
+        // Use a real tempdir so the workspace root is platform-absolute on
+        // both Windows (e.g. `D:\Users\...`) and unix (`/tmp/...`). Compute
+        // the expected joined path the same way the impl does
+        // (`tool_profiles::join_workspace_relative_path` -> `to_string_lossy`).
+        // Mirrors the pattern used by
+        // `test_tool_profiles_claude_file_tools_resolve_workspace_relative_paths`.
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let profiles = ToolProfiles::with_workspace_root(workspace.path());
+        let expected_path = std::fs::canonicalize(workspace.path())
+            .expect("canonicalize temp workspace")
+            .join("src")
+            .join("test.txt")
+            .to_string_lossy()
+            .into_owned();
 
         let mut write_args = HashMap::new();
         write_args.insert("path".to_string(), string_arg("src/test.txt"));
@@ -2901,10 +2914,7 @@ mod tests {
             .map_tool_call(AgentSoftware::Qwen, "writeFile", &write_args)
             .expect("writeFile should map for Qwen");
         assert_eq!(write.name, "write_file");
-        assert_eq!(
-            write.args.get("file_path"),
-            Some(&string_arg("/tmp/ah-qwen-workspace/src/test.txt"))
-        );
+        assert_eq!(write.args.get("file_path"), Some(&string_arg(&expected_path)));
 
         let mut edit_args = HashMap::new();
         edit_args.insert("file_path".to_string(), string_arg("./src/test.txt"));
@@ -2914,10 +2924,7 @@ mod tests {
             .map_tool_call(AgentSoftware::Qwen, "editFile", &edit_args)
             .expect("editFile should map for Qwen");
         assert_eq!(edit.name, "edit");
-        assert_eq!(
-            edit.args.get("file_path"),
-            Some(&string_arg("/tmp/ah-qwen-workspace/src/test.txt"))
-        );
+        assert_eq!(edit.args.get("file_path"), Some(&string_arg(&expected_path)));
         assert_eq!(edit.args.get("old_string"), Some(&string_arg("hello")));
         assert_eq!(edit.args.get("new_string"), Some(&string_arg("hello qwen")));
     }
@@ -3037,7 +3044,16 @@ mod tests {
 
     #[test]
     fn test_tool_profiles_copilot_relative_path_uses_workspace_root() {
-        let profiles = ToolProfiles::with_workspace_root("/tmp/ah-copilot-workspace");
+        // Same rationale as `test_tool_profiles_qwen_relative_path_uses_workspace_root`:
+        // hardcoded `/tmp/...` workspace roots don't behave as absolute paths
+        // on Windows.
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let profiles = ToolProfiles::with_workspace_root(workspace.path());
+        let expected_read_path = std::fs::canonicalize(workspace.path())
+            .expect("canonicalize temp workspace")
+            .join("test.txt")
+            .to_string_lossy()
+            .into_owned();
 
         let mut write_args = HashMap::new();
         write_args.insert("path".to_string(), string_arg("src/test.txt"));
@@ -3046,6 +3062,8 @@ mod tests {
             .map_tool_call(AgentSoftware::Copilot, "writeFile", &write_args)
             .expect("writeFile should map for Copilot");
         assert_eq!(write.name, "apply_patch");
+        // The patch payload is the original (un-rewritten) relative path
+        // because Copilot's apply_patch consumes the raw user input.
         assert_eq!(
             write.args.get("input"),
             Some(&string_arg(
@@ -3059,10 +3077,7 @@ mod tests {
             .map_tool_call(AgentSoftware::Copilot, "readFile", &read_args)
             .expect("readFile should map for Copilot");
         assert_eq!(read.name, "view");
-        assert_eq!(
-            read.args.get("path"),
-            Some(&string_arg("/tmp/ah-copilot-workspace/test.txt"))
-        );
+        assert_eq!(read.args.get("path"), Some(&string_arg(&expected_read_path)));
 
         let mut edit_args = HashMap::new();
         edit_args.insert("path".to_string(), string_arg("notes/test.txt"));

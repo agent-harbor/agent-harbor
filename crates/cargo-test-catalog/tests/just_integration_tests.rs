@@ -163,6 +163,12 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
         &format!("CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM={platform_flags}"),
     )?;
 
+    // The platform build list intentionally omits the TUI helpers on Windows
+    // because their only consumers — the PTY-based integration tests in
+    // `crates/ah-tui/tests/` and `crates/tui-testing/tests/` — are themselves
+    // `cfg(unix)`-gated. Asserting the helpers on the unix-only platform list
+    // matches that real coverage matrix.
+    #[cfg(unix)]
     for package in ["mock-tui-dashboard", "mock-session-viewer"] {
         let expected_flag = format!("-p {package}");
         if !includes_package_flag(&platform_flags, package) {
