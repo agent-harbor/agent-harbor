@@ -74,6 +74,50 @@ pub enum SessionUpdate {
     /// agents. See: https://github.com/agentclientprotocol/agent-client-protocol
     #[cfg(feature = "unstable")]
     ConfigOptionUpdate(ConfigOptionUpdate),
+
+    /// Per-turn token usage update.
+    ///
+    /// Emitted by claude-agent-acp 0.26.0+ after each `result` SDK message
+    /// (see acp-agent.js prompt handler). The agent reports cumulative
+    /// usage so the client can render context-window progress without
+    /// running its own tokenizer.
+    #[cfg(feature = "unstable")]
+    #[serde(rename_all = "camelCase")]
+    UsageUpdate(UsageUpdate),
+}
+
+/// **UNSTABLE**
+///
+/// Per-turn token usage update emitted by newer agents.
+#[cfg(feature = "unstable")]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageUpdate {
+    /// Tokens consumed so far in this turn (input + output + cache reads + cache writes).
+    /// `null` when the agent hasn't observed a top-level assistant message yet
+    /// (e.g. compact boundary fires before the first assistant reply).
+    pub used: Option<u64>,
+    /// Effective context window size for the current model, in tokens.
+    pub size: u64,
+    /// Optional cost summary attached to this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<UsageCost>,
+    /// Extension point for implementations.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "_meta")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// **UNSTABLE**
+///
+/// Cost summary attached to a per-turn usage update.
+#[cfg(feature = "unstable")]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCost {
+    /// Monetary amount accrued so far for this session.
+    pub amount: f64,
+    /// ISO-4217 currency code (typically "USD").
+    pub currency: String,
 }
 
 /// **UNSTABLE**

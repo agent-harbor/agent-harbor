@@ -174,6 +174,9 @@ impl acp::Client for LoggingClient {
                 format!("config options: {}", update.config_options.len())
             }
             acp::SessionUpdate::AvailableCommandsUpdate { .. } => "commands update".into(),
+            acp::SessionUpdate::UsageUpdate(update) => {
+                format!("usage: used={:?}, size={}", update.used, update.size)
+            }
         };
         println!("[session/update] {}", rendered);
         Ok(())
