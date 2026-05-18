@@ -37,7 +37,7 @@ use anyhow::{Context, Result, bail};
 use crate::uploader::{AhrUploader, EncodedFrame};
 use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
+use ah_ipc::BoxedIpcStream;
 use tracing::{debug, warn};
 
 /// Owns the shared `AhrEventWriterRegistry` and dispatches incoming
@@ -112,7 +112,7 @@ impl RecordingAggregator {
     /// session's `events.ahr` file. The first frame MUST be
     /// `TaskManagerMessage::RegisterSession`; otherwise the function
     /// returns an error and the caller is expected to drop the stream.
-    pub async fn handle_connection(&self, mut stream: UnixStream) -> Result<()> {
+    pub async fn handle_connection(&self, mut stream: BoxedIpcStream) -> Result<()> {
         let first = TaskManagerMessage::read_from(&mut stream)
             .await
             .context("reading RegisterSession handshake from recorder")?;
@@ -450,7 +450,6 @@ pub fn default_recordings_dir() -> PathBuf {
 /// Production code uses [`SpawnPolicy::Production`] which fork+execs via
 /// the M3 helper; tests pass an in-process closure through
 /// [`DaemonSessionClient::open_for_tests`].
-#[cfg(unix)]
 enum SpawnPolicy {
     Production {
         spawn_args: Vec<std::ffi::OsString>,
@@ -459,15 +458,12 @@ enum SpawnPolicy {
     InProc(Arc<dyn InProcSpawner + Send + Sync>),
 }
 
-#[cfg(unix)]
 trait InProcSpawner {
     fn spawn(&self, opts: crate::client::EnsureDaemonOptions) -> Result<()>;
 }
 
-#[cfg(unix)]
 struct InProcClosure<F>(pub F);
 
-#[cfg(unix)]
 impl<F> InProcSpawner for InProcClosure<F>
 where
     F: Fn(
@@ -501,7 +497,6 @@ where
 /// Confirmation model: "bytes flushed = durable enough". We bump
 /// `confirmed_seq` after each successful `flush()`. Per-event acks are
 /// a future optimization.
-#[cfg(unix)]
 pub struct DaemonSessionClient {
     session_id: String,
     pid_file_path: PathBuf,
@@ -510,12 +505,11 @@ pub struct DaemonSessionClient {
     next_seq: u64,
     confirmed_seq: u64,
     pending: std::collections::VecDeque<(u64, SessionEvent)>,
-    stream: Option<UnixStream>,
+    stream: Option<BoxedIpcStream>,
     backoff_ms: u64,
     overall_timeout: Duration,
 }
 
-#[cfg(unix)]
 impl DaemonSessionClient {
     /// Open a new client. Does NOT eagerly connect — the first `send`
     /// triggers daemon discovery + the opening `RegisterSession`.
@@ -707,7 +701,7 @@ impl DaemonSessionClient {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
 
-        let mut stream = match UnixStream::connect(&tm_sock).await {
+        let mut stream = match ah_ipc::connect(&tm_sock).await {
             Ok(s) => s,
             Err(err) => {
                 self.bump_backoff();
@@ -773,19 +767,18 @@ impl DaemonSessionClient {
 }
 
 /// Producer-side helper: ensure the unified daemon is running, then open a
-/// fresh `UnixStream` connected to its `task_manager_sock` and send the
+/// fresh IPC stream connected to its `task_manager_sock` and send the
 /// initial `RegisterSession` handshake.
 ///
 /// Retained for compatibility with the M7 callers that don't yet need
 /// reconnect-with-resume. New code should use [`DaemonSessionClient`].
-#[cfg(unix)]
 pub async fn connect_recorder_to_daemon(
     pid_file_path: PathBuf,
     control_sock_path: PathBuf,
     spawn_args: Vec<std::ffi::OsString>,
     spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     session_id: &str,
-) -> Result<UnixStream> {
+) -> Result<BoxedIpcStream> {
     let opts = crate::client::EnsureDaemonOptions {
         pid_file_path: pid_file_path.clone(),
         control_sock_path,
@@ -805,7 +798,7 @@ pub async fn connect_recorder_to_daemon(
         )
     })?;
 
-    let mut stream = UnixStream::connect(&tm_sock).await.with_context(|| {
+    let mut stream = ah_ipc::connect(&tm_sock).await.with_context(|| {
         format!(
             "connecting to daemon task_manager_sock at {}",
             tm_sock.display()
@@ -821,14 +814,13 @@ pub async fn connect_recorder_to_daemon(
 }
 
 /// Test variant of [`connect_recorder_to_daemon`].
-#[cfg(unix)]
 #[doc(hidden)]
 pub async fn connect_recorder_to_daemon_for_tests<F, Fut>(
     pid_file_path: PathBuf,
     control_sock_path: PathBuf,
     session_id: &str,
     inproc_daemon: F,
-) -> Result<UnixStream>
+) -> Result<BoxedIpcStream>
 where
     F: FnOnce(crate::client::EnsureDaemonOptions) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
@@ -861,7 +853,7 @@ where
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
 
-    let mut stream = UnixStream::connect(&tm_sock).await.with_context(|| {
+    let mut stream = ah_ipc::connect(&tm_sock).await.with_context(|| {
         format!(
             "connecting to daemon task_manager_sock at {}",
             tm_sock.display()
@@ -879,6 +871,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_ipc::IpcListener;
     use ah_rest_api_contract::SessionStatus;
     use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
     use tokio::io::AsyncWriteExt;
@@ -889,15 +882,15 @@ mod tests {
         let agg = RecordingAggregator::new(tmp.path().to_path_buf());
 
         let sock_path = tmp.path().join("agg.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
 
         let agg_clone = agg.clone();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
+            let stream = listener.accept().await.unwrap();
             agg_clone.handle_connection(stream).await
         });
 
-        let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
         // Send a non-RegisterSession frame as the first message.
         let event = SessionEvent::status(SessionStatus::Running, 1);
         TaskManagerMessage::SessionEvent(event).write_to(&mut client).await.unwrap();
@@ -917,15 +910,15 @@ mod tests {
         let agg = RecordingAggregator::new(tmp.path().to_path_buf());
 
         let sock_path = tmp.path().join("agg.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
 
         let agg_clone = agg.clone();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
+            let stream = listener.accept().await.unwrap();
             agg_clone.handle_connection(stream).await
         });
 
-        let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
         TaskManagerMessage::RegisterSession(RegisterSessionPayload {
             session_id: b"sess-A".to_vec(),
             last_event_seq: 0,
@@ -959,15 +952,15 @@ mod tests {
         let agg = RecordingAggregator::new(tmp.path().to_path_buf());
 
         let sock_path = tmp.path().join("agg.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
 
         let agg_clone = agg.clone();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
+            let stream = listener.accept().await.unwrap();
             agg_clone.handle_connection(stream).await
         });
 
-        let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
         // Resume at seq=3 — the aggregator believes 1..=3 are already
         // durable (even though events.ahr is empty for this session in
         // this test; we're exercising the "trust the producer" branch).

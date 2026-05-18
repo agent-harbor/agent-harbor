@@ -22,16 +22,16 @@ use ah_core::task_manager::{
 };
 use ah_core::workspace_prep::{PrepareWorkspaceRequestPayload, PreparedWorkspace};
 use ah_domain_types::{AgentChoice, TaskExecution, TaskInfo, TaskState, WorkingCopyMode};
+use ah_ipc::BoxedIpcStream;
 use anyhow::Result;
 use async_trait::async_trait;
-use tokio::net::UnixStream;
 use tokio::sync::{Mutex, broadcast, oneshot};
 use tracing::warn;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 type ResponseSender = oneshot::Sender<ControlResponse>;
-type WriterHalf = tokio::net::unix::OwnedWriteHalf;
+type WriterHalf = tokio::io::WriteHalf<BoxedIpcStream>;
 
 struct Pending {
     inner: StdMutex<HashMap<u64, ResponseSender>>,
@@ -83,8 +83,8 @@ pub struct RpcTaskManager {
 }
 
 impl RpcTaskManager {
-    pub async fn connect(stream: UnixStream) -> Result<Arc<Self>> {
-        let (mut reader, writer) = stream.into_split();
+    pub async fn connect(stream: BoxedIpcStream) -> Result<Arc<Self>> {
+        let (mut reader, writer) = tokio::io::split(stream);
         let pending = Arc::new(Pending::new());
         let events = Arc::new(EventRoutes::new());
 
@@ -730,9 +730,9 @@ impl TaskManager for RpcTaskManager {
     }
 }
 
-/// M13e2 (N6a): open a fresh control-plane UDS connection to the daemon,
+/// M13e2 (N6a): open a fresh control-plane IPC connection to the daemon,
 /// issue a single [`OpenSessionSocketTunnelRequest`], and on success return
-/// the underlying [`UnixStream`] in raw byte mode (no further `ControlRequest`
+/// the underlying stream in raw byte mode (no further `ControlRequest`
 /// framing).
 ///
 /// The returned stream implements `AsyncRead + AsyncWrite + Unpin + Send +
@@ -747,8 +747,8 @@ pub async fn open_session_socket_tunnel_via_daemon(
     control_sock_path: &std::path::Path,
     session_id: &str,
     execution_id: &str,
-) -> std::result::Result<tokio::net::UnixStream, String> {
-    let mut stream = tokio::net::UnixStream::connect(control_sock_path).await.map_err(|e| {
+) -> std::result::Result<BoxedIpcStream, String> {
+    let mut stream = ah_ipc::connect(control_sock_path).await.map_err(|e| {
         format!(
             "connect daemon control socket {}: {e}",
             control_sock_path.display()

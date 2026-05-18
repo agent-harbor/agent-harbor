@@ -22,8 +22,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_ipc::BoxedIpcStream;
 use anyhow::{Context, Result, anyhow, bail};
-use tokio::net::UnixStream;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -74,8 +74,7 @@ impl EnsureDaemonOptions {
 /// When [`INPROC_ENV_VAR`] is set, the production entry deliberately
 /// refuses to spawn — preventing tests from accidentally fork-spawning a
 /// real daemon.
-#[cfg(unix)]
-pub async fn ensure_daemon_running(opts: EnsureDaemonOptions) -> Result<UnixStream> {
+pub async fn ensure_daemon_running(opts: EnsureDaemonOptions) -> Result<BoxedIpcStream> {
     if std::env::var(INPROC_ENV_VAR).is_ok() {
         bail!(
             "{} is set but no in-process daemon entry was provided; \
@@ -86,19 +85,13 @@ pub async fn ensure_daemon_running(opts: EnsureDaemonOptions) -> Result<UnixStre
     ensure_daemon_running_inner(opts, ProductionSpawner).await
 }
 
-#[cfg(not(unix))]
-pub async fn ensure_daemon_running(_opts: EnsureDaemonOptions) -> Result<UnixStream> {
-    bail!("ensure_daemon_running is not supported on this platform")
-}
-
 /// Test-only entry point. The `inproc_daemon` closure is invoked in place
 /// of fork+exec when a spawn is required.
 #[doc(hidden)]
-#[cfg(unix)]
 pub async fn ensure_daemon_running_for_tests<F, Fut>(
     opts: EnsureDaemonOptions,
     inproc_daemon: F,
-) -> Result<UnixStream>
+) -> Result<BoxedIpcStream>
 where
     F: FnOnce(EnsureDaemonOptions) -> Fut + Send + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
@@ -106,28 +99,12 @@ where
     ensure_daemon_running_inner(opts, InProcSpawner { inproc_daemon }).await
 }
 
-#[doc(hidden)]
-#[cfg(not(unix))]
-pub async fn ensure_daemon_running_for_tests<F, Fut>(
-    _opts: EnsureDaemonOptions,
-    _inproc_daemon: F,
-) -> Result<UnixStream>
-where
-    F: FnOnce(EnsureDaemonOptions) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<()>> + Send + 'static,
-{
-    bail!("ensure_daemon_running_for_tests is not supported on this platform")
-}
-
-#[cfg(unix)]
 trait Spawner {
     fn spawn(self, opts: &EnsureDaemonOptions) -> Result<()>;
 }
 
-#[cfg(unix)]
 struct ProductionSpawner;
 
-#[cfg(unix)]
 impl Spawner for ProductionSpawner {
     fn spawn(self, opts: &EnsureDaemonOptions) -> Result<()> {
         if opts.spawn_args.is_empty() {
@@ -137,12 +114,10 @@ impl Spawner for ProductionSpawner {
     }
 }
 
-#[cfg(unix)]
 struct InProcSpawner<F> {
     inproc_daemon: F,
 }
 
-#[cfg(unix)]
 impl<F, Fut> Spawner for InProcSpawner<F>
 where
     F: FnOnce(EnsureDaemonOptions) -> Fut + Send + 'static,
@@ -160,11 +135,10 @@ where
     }
 }
 
-#[cfg(unix)]
 async fn ensure_daemon_running_inner<S: Spawner>(
     opts: EnsureDaemonOptions,
     spawner: S,
-) -> Result<UnixStream> {
+) -> Result<BoxedIpcStream> {
     let deadline = Instant::now() + opts.overall_timeout;
 
     let needs_spawn = match read_pid_file_opt(&opts.pid_file_path) {
@@ -194,7 +168,7 @@ async fn ensure_daemon_running_inner<S: Spawner>(
     };
 
     if !needs_spawn {
-        match UnixStream::connect(&opts.control_sock_path).await {
+        match ah_ipc::connect(&opts.control_sock_path).await {
             Ok(stream) => return Ok(stream),
             Err(err)
                 if matches!(
@@ -226,13 +200,11 @@ async fn ensure_daemon_running_inner<S: Spawner>(
     connect_with_retry(&opts.control_sock_path, deadline).await
 }
 
-#[cfg(unix)]
 async fn cleanup_stale(pid_file: &Path, control_sock: &Path) {
     let _ = tokio::fs::remove_file(control_sock).await;
     let _ = tokio::fs::remove_file(pid_file).await;
 }
 
-#[cfg(unix)]
 async fn wait_for_pid_file(path: &Path, deadline: Instant) -> Result<()> {
     loop {
         if path.exists() {
@@ -248,10 +220,9 @@ async fn wait_for_pid_file(path: &Path, deadline: Instant) -> Result<()> {
     }
 }
 
-#[cfg(unix)]
-async fn connect_with_retry(path: &Path, deadline: Instant) -> Result<UnixStream> {
+async fn connect_with_retry(path: &Path, deadline: Instant) -> Result<BoxedIpcStream> {
     loop {
-        match UnixStream::connect(path).await {
+        match ah_ipc::connect(path).await {
             Ok(stream) => return Ok(stream),
             Err(err)
                 if matches!(
@@ -281,7 +252,7 @@ async fn connect_with_retry(path: &Path, deadline: Instant) -> Result<UnixStream
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -304,7 +275,10 @@ mod tests {
             None => std::env::remove_var(INPROC_ENV_VAR),
         }
 
-        let err = res.expect_err("production entry must refuse with INPROC env set");
+        // Use `.err().expect()` rather than `.expect_err()` because the Ok
+        // type (`BoxedIpcStream` = `Box<dyn IpcStream>`) is not `Debug`,
+        // which `Result::expect_err` requires for the Ok branch.
+        let err = res.err().expect("production entry must refuse with INPROC env set");
         let msg = format!("{err:#}");
         assert!(
             msg.contains(INPROC_ENV_VAR),
