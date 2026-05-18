@@ -5833,7 +5833,7 @@ timeline:
         let tool_calls = prompt_response.payload["choices"][0]["message"]["tool_calls"]
             .as_array()
             .expect("Goose scripted response should include tool calls");
-        assert_eq!(tool_calls[0]["function"]["name"], "shell");
+        assert_eq!(tool_calls[0]["function"]["name"], "developer__shell");
         assert_eq!(
             session.current_event_index, 3,
             "real prompt should consume the user input plus following tool action"

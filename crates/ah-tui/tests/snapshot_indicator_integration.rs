@@ -5736,8 +5736,12 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             assert!(
                 has_indicator,
                 "Expected at least one snapshot (counter or gutter indicator) for {}. \
-                 This may mean the PostToolUse hook did not fire, or \
-                 `ah agent fs snapshot` failed silently.",
+                 Possible causes per agent: PostToolUse hook did not fire (Claude); \
+                 protocol ToolResult was not observed by the recorder \
+                 (Codex/Cursor/OpenCode); direct-child command was not spawned by the \
+                 agent in response to the scripted tool call (Goose). The agent may \
+                 also have rejected the scripted tool name (e.g. Goose 1.23.x requires \
+                 the `developer__` prefix) or failed to reach the mock LLM.",
                 agent_name
             );
         }
