@@ -359,8 +359,17 @@ impl UltimateTestOrchestrator {
                 .unwrap_or_else(|_| "root".to_string());
             let mut mutagen_yml = String::from("sync:\n");
             for (name, dir) in &follower_dirs {
+                // `one-way-replica` deletes any path on beta that doesn't exist
+                // on alpha, so anything the follower writes — pytest sentinels in
+                // `.ah/follower-tests/`, scratch directories, etc. — has to be on
+                // the ignore list or Mutagen will reap it before the leader has
+                // a chance to check for it. The test waits 60s for
+                // `.ah/follower-tests/${AH_FLEET_HOST_NAME}-{greeting,farewell}.passed`,
+                // so without `.ah/` here the test panics with
+                // "follower pytest sentinels missing after 60s" even though the
+                // pytest+touch commands run successfully on every follower.
                 mutagen_yml.push_str(&format!(
-                    "  {}:\n    alpha: \".\"\n    beta: \"{}@localhost:{}\"\n    mode: \"one-way-replica\"\n    ignore:\n      paths:\n        - \".git/\"\n        - \".agents/\"\n        - \"__pycache__/\"\n        - \".pytest_cache/\"\n\n",
+                    "  {}:\n    alpha: \".\"\n    beta: \"{}@localhost:{}\"\n    mode: \"one-way-replica\"\n    ignore:\n      paths:\n        - \".git/\"\n        - \".agents/\"\n        - \".ah/\"\n        - \"__pycache__/\"\n        - \".pytest_cache/\"\n\n",
                     name,
                     username,
                     dir.display()
