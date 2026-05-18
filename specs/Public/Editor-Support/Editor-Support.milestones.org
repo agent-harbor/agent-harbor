@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M52 by retiring the old OS-level editor retarget feature paths now that VS Code, Emacs, Neovim, and Vim fallback BranchFS protocol coverage is green. Treat M34/M35/M37/M38 as superseded historical retarget work and remove/deprecate those code paths in M52.
+  :next_steps: M49-M52 are complete. Keep M34/M35/M37/M38 as superseded historical retarget evidence only; run the full pre-commit sweep again after the local GTK pkg-config environment is repaired.
   :last_updated: 2026-05-18
-  :current_milestone: M51
-  :executive_summary: M0-M51 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, and read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback. The implementation plan has pivoted from OS-level live retarget to BranchFS protocol providers for writable branch heads, with immutable snapshot/base/import previews and M52 retirement of the old retarget feature.
+  :current_milestone: M49-M52 complete
+  :executive_summary: M0-M52 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback, and retirement of the OS-level editor live-retarget workflow. The implementation plan has pivoted from OS-level live retarget to BranchFS protocol providers for writable branch heads, with immutable snapshot/base/import previews and sandbox-retarget retained only as a retired API returning migration guidance.
   :END:
 
 * Introduction
@@ -2922,7 +2922,7 @@
 
 ** M50: VS Code read/write BranchFS provider + protocol workspace
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M7 M21 M24 M31 M49
    :END:
 
@@ -3079,7 +3079,7 @@
 
 ** M52: Retire OS-level editor retarget feature
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M50 M51
    :END:
 
