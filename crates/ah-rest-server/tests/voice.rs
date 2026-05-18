@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    fs::{File, metadata},
+    fs::{self, File, metadata},
     io::Write,
     path::PathBuf,
     time::Duration,
@@ -42,6 +42,29 @@ impl Drop for TestLog {
             let size = metadata(&self.path).map(|m| m.len()).unwrap_or(0);
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &std::path::Path) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            std::env::set_var(self.key, previous);
+        } else {
+            std::env::remove_var(self.key);
         }
     }
 }
@@ -275,6 +298,66 @@ async fn voice_endpoints_reject_bad_inputs_and_bound_streams() -> anyhow::Result
             .await?
             .error_for_status()?;
     }
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_transcription_uses_registry_pipeline_and_returns_artifact_metadata()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("registry-pipeline-transcription");
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice.toml");
+    let artifact_dir = temp_dir.path().join("artifacts");
+    fs::write(
+        &config_path,
+        r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_vad = "fixture-vad"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+transcript = "check agent office metadata"
+
+[[voice.backends.vad]]
+id = "fixture-vad"
+kind = "fixture"
+"#,
+    )?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let _artifact_guard = EnvVarGuard::set("AH_VOICE_REST_ARTIFACT_DIR", &artifact_dir);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let response: Value = client
+        .post(format!("{}/api/v1/voice/transcriptions", server.base_url))
+        .header("content-type", "audio/wav")
+        .body(wav_bytes(16_000, 1_600, 0.25))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("response={response}"));
+
+    assert_eq!(response["transcript"], "check agent office metadata");
+    assert_eq!(response["correctedTranscript"], "check AgentFS metadata");
+    assert_eq!(response["backendId"], "fixture-asr");
+    assert_eq!(response["correction"]["applied"], true);
+    assert!(response["artifacts"]["inputAudioId"].as_str().is_some());
+    assert!(response["artifacts"]["turnMetadataId"].as_str().is_some());
+    assert!(
+        artifact_dir.read_dir()?.next().is_some(),
+        "expected persisted artifacts, log={}",
+        log.path.display()
+    );
 
     server.stop().await;
     Ok(())

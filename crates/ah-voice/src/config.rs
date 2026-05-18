@@ -101,6 +101,7 @@ pub struct VoiceBackendDefinition {
     pub sample_rate_hz: Option<u32>,
     pub decoding_method: Option<String>,
     pub voice: Option<String>,
+    pub transcript: Option<String>,
     pub service: Option<String>,
     pub browser_profile: Option<String>,
     pub virtual_audio: Option<String>,

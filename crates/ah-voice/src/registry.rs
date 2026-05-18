@@ -45,7 +45,13 @@ impl VoiceBackendRegistry {
 
         for backend in &config.backends.asr {
             match backend.id.as_str() {
-                FIXTURE_ASR_ID => registry.register_asr(FixtureAsrBackend::default()),
+                FIXTURE_ASR_ID => registry.register_asr(
+                    backend
+                        .transcript
+                        .as_deref()
+                        .map(FixtureAsrBackend::with_default_text)
+                        .unwrap_or_default(),
+                ),
                 WHISPER_LOCAL_BACKEND_ID => {
                     let provider =
                         WhisperLocalProvider::from_backend_definition(backend).map_err(|err| {

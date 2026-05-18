@@ -24,6 +24,7 @@ use ah_tui_multiplexer::{
     MultiplexerChoice, SessionLauncher, build_multiplexer, create_task_manager_no_recording,
     determine_multiplexer_choice,
 };
+use ah_voice::VoicePipeline;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use config_core::{env, load_all, paths};
@@ -41,6 +42,8 @@ use crate::rest_cli::{RestTargetArgs, print_json, write_stdout, write_stdout_lin
 static VOICE_TRANSCRIPTION_PROVIDER_OVERRIDE: std::sync::Mutex<
     Option<Arc<dyn ah_voice::transcription::TranscriptionProvider>>,
 > = std::sync::Mutex::new(None);
+
+const VOICE_TASK_CONFIG_ENV: &str = "AH_VOICE_TASK_CONFIG";
 
 #[cfg(test)]
 struct VoiceTranscriptionProviderOverrideGuard;
@@ -1397,11 +1400,11 @@ impl TaskCreateArgs {
             })?;
             Ok(Some(content))
         } else if self.voice_input {
-            let transcript = Self::voice_record_and_transcribe(5.0)?;
+            let transcript = Self::voice_record_and_transcribe(5.0).await?;
             let transcript = self.apply_required_voice_leader(transcript)?;
             Ok(Some(transcript))
         } else if let Some(audio_path) = &self.voice_prompt_file {
-            let transcript = Self::voice_transcribe_file(audio_path)?;
+            let transcript = Self::voice_transcribe_file(audio_path).await?;
             let transcript = self.apply_required_voice_leader(transcript)?;
             Ok(Some(transcript))
         } else {
@@ -1434,7 +1437,7 @@ impl TaskCreateArgs {
 
     /// Record audio from the microphone, transcribe, and apply domain correction.
     #[allow(clippy::disallowed_methods)] // CLI progress output to stderr
-    fn voice_record_and_transcribe(duration: f32) -> Result<String> {
+    async fn voice_record_and_transcribe(duration: f32) -> Result<String> {
         eprintln!("Recording {duration}s of audio...");
         let recorder = ah_voice::recorder::AudioRecorder::new();
         let wav_data = recorder.record_duration(duration).context("Failed to record audio")?;
@@ -1442,27 +1445,52 @@ impl TaskCreateArgs {
             "Recording complete ({} bytes). Transcribing...",
             wav_data.len()
         );
-        Self::voice_transcribe_wav(&wav_data)
+        Self::voice_transcribe_wav(&wav_data).await
     }
 
     /// Transcribe a WAV file and apply domain correction.
     #[allow(clippy::disallowed_methods)] // CLI progress output to stderr
-    fn voice_transcribe_file(path: &std::path::Path) -> Result<String> {
+    async fn voice_transcribe_file(path: &std::path::Path) -> Result<String> {
         if !path.exists() {
             anyhow::bail!("Audio file not found: {}", path.display());
         }
         let wav_data =
             std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
         eprintln!("Transcribing {}...", path.display());
-        Self::voice_transcribe_wav(&wav_data)
+        Self::voice_transcribe_wav(&wav_data).await
     }
 
     /// Transcribe WAV data using Whisper and apply domain correction.
     #[allow(clippy::disallowed_methods, clippy::needless_return)] // CLI progress output to stderr; return needed for cfg branches
-    fn voice_transcribe_wav(wav_data: &[u8]) -> Result<String> {
+    async fn voice_transcribe_wav(wav_data: &[u8]) -> Result<String> {
         #[cfg(test)]
         if let Some(provider) = Self::voice_transcription_provider_override_for_tests() {
             return Self::voice_transcribe_with_provider(provider.as_ref(), wav_data);
+        }
+
+        if let Some(config_path) = std::env::var_os(VOICE_TASK_CONFIG_ENV).map(PathBuf::from) {
+            let config_text = std::fs::read_to_string(&config_path)
+                .with_context(|| format!("Failed to read {}", config_path.display()))?;
+            let config = ah_voice::VoiceConfig::from_toml_str(&config_text)
+                .with_context(|| format!("Invalid voice config {}", config_path.display()))?;
+            let pipeline = ah_voice::pipeline::BackendVoicePipeline::from_config(
+                "task-voice-prompt-file",
+                &config,
+            )
+            .context("Failed to initialize voice pipeline")?;
+            let output = pipeline
+                .transcribe_prompt(
+                    ah_voice::AudioInput::wav(wav_data.to_vec()),
+                    ah_voice::VoicePipelineOptions {
+                        correction: Self::default_voice_correction_options(),
+                        ..ah_voice::VoicePipelineOptions::default()
+                    },
+                )
+                .await
+                .context("Voice pipeline transcription failed")?;
+            let corrected = output.command_text.unwrap_or(output.corrected_transcript);
+            eprintln!("Transcription: {corrected}");
+            return Ok(corrected);
         }
 
         let model_path =
@@ -1484,6 +1512,20 @@ impl TaskCreateArgs {
                 "Voice input requires the 'local-whisper' feature.\n\
                  Build with: cargo build --features ah-voice/local-whisper"
             );
+        }
+    }
+
+    fn default_voice_correction_options() -> ah_voice::VoiceCorrectionOptions {
+        ah_voice::VoiceCorrectionOptions {
+            vocabulary: vec![
+                "AgentFS".to_string(),
+                "ACP".to_string(),
+                "MCP".to_string(),
+                "Slint".to_string(),
+                "ZFS".to_string(),
+                "WebUI".to_string(),
+            ],
+            known_corrections: vec![("agent office".to_string(), "AgentFS".to_string())],
         }
     }
 
@@ -2264,6 +2306,29 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
 
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = &self.previous {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
     fn base_task_args() -> TaskCreateArgs {
         TaskCreateArgs {
             branch: None,
@@ -2442,6 +2507,104 @@ mod tests {
 
         let launched = manager.get_launched_tasks().await;
         assert_eq!(launched.len(), 1, "log={}", log_path.display());
+        assert_eq!(
+            launched[0].title,
+            processed_prompt,
+            "log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn voice_prompt_file_uses_registry_pipeline_for_leader_stripping_and_mock_launch() {
+        let temp_dir = TempDir::new().unwrap();
+        let audio_path = temp_dir.path().join("voice-prompt-registry.wav");
+        let wav_data = ah_voice::AudioRecorder::encode_wav(&vec![0.25; 1_600], 16_000)
+            .expect("encode registry pipeline test WAV");
+        fs::write(&audio_path, wav_data).expect("write registry pipeline test WAV");
+        let config_path = temp_dir.path().join("voice.toml");
+        fs::write(
+            &config_path,
+            r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_vad = "fixture-vad"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+transcript = "Harbor, please launch the registry backed task"
+
+[[voice.backends.vad]]
+id = "fixture-vad"
+kind = "fixture"
+"#,
+        )
+        .expect("write registry voice config");
+        let _config_guard = EnvVarGuard::set(VOICE_TASK_CONFIG_ENV, &config_path);
+
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir).expect("create task test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "voice_prompt_file_uses_registry_pipeline_for_leader_stripping_and_mock_launch-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        fs::write(
+            &log_path,
+            format!("config_path={}\n", config_path.display()),
+        )
+        .expect("write task test log");
+
+        let mut args = base_task_args();
+        args.voice_prompt_file = Some(audio_path);
+        args.voice_required_leader = Some("Harbor, please".to_string());
+
+        let prompt_content = args
+            .get_prompt_content()
+            .await
+            .expect("voice prompt file should transcribe through registry pipeline")
+            .expect("voice prompt content is present");
+        let processed_prompt = TaskCreateArgs::process_prompt(&prompt_content, "#");
+        assert_eq!(processed_prompt, "launch the registry backed task");
+
+        let manager = MockRestClient::with_delay(0);
+        let params = TaskLaunchParams::builder()
+            .starting_point(StartingPoint::RepositoryBranch {
+                repository: temp_dir.path().to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description(processed_prompt.clone())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "default".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }])
+            .agent_type(AgentSoftware::Codex)
+            .task_id("voice-prompt-registry-launch-test".to_string())
+            .build()
+            .expect("build mock launch params from registry voice prompt");
+        let result = manager.launch_task(params).await;
+        assert!(
+            matches!(result, TaskLaunchResult::Success { .. }),
+            "mock manager should accept registry-transcribed prompt launch, log={}",
+            log_path.display()
+        );
+        let launched = manager.get_launched_tasks().await;
         assert_eq!(
             launched[0].title,
             processed_prompt,

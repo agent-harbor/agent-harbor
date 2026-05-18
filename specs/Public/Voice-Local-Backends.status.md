@@ -19,7 +19,7 @@ Tracks implementation progress for
 - [x] L4 - Local TTS Baseline
 - [x] L5 - VAD And End-Of-Utterance
 - [x] L6 - Streaming ASR Candidate
-- [ ] L7 - End-To-End Local Voice Pipeline
+- [x] L7 - End-To-End Local Voice Pipeline
 - [ ] L8 - Benchmark Harness
 - [ ] L9 - Resource Budget And Tier-1 Integration
 - [ ] L10 - Production Hardening
@@ -641,6 +641,142 @@ Independent review verification on 2026-05-18:
     classification, PTY resource catalog coverage, editor retarget docs,
     complete REST coverage gates, ACP model merge coverage, IDE e2e timeouts,
     and unified recording replay timeout.
+
+## L7 Completion Notes
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Extended `BackendVoicePipeline` into a complete registry-backed local voice
+  turn pipeline covering VAD, ASR, domain correction, optional leader phrase
+  handling, artifact storage, and TTS synthesis.
+- Added file-backed voice artifacts for input WAVs, turn metadata, and TTS WAVs
+  with stable artifact ids.
+- Added configured fixture ASR transcripts so CLI/REST e2e tests can exercise
+  registry-backed local voice paths without microphone/audio hardware, network,
+  downloads, or real ASR/TTS models.
+- Made `ah task --voice-prompt-file` use the registry-backed pipeline when
+  `AH_VOICE_TASK_CONFIG` points at a voice config, while preserving the legacy
+  Whisper/compatibility provider path when no task voice config is supplied.
+- Added REST transcription support for `AH_VOICE_REST_CONFIG` and
+  `AH_VOICE_REST_ARTIFACT_DIR`, returning transcript/correction metadata and
+  artifact ids while preserving the existing fixture-env fallback path.
+- Added library-level manager audio-call draft support: two local user audio
+  turns and two local assistant TTS turns produce a confirmed `TaskDraft`
+  through mock manager responses.
+- Added a Tier-1 idle regression seam proving resident idle voice handling only
+  shells out to `ah task --voice-prompt-file` and does not instantiate ASR/TTS
+  model backends.
+- Added deterministic failure coverage for missing Whisper model config, silent
+  input, rejected leader phrase, and unavailable TTS.
+
+Changed files for L7:
+
+- `crates/ah-cli/src/task.rs`
+- `crates/ah-rest-server/src/handlers/voice.rs`
+- `crates/ah-rest-server/tests/voice.rs`
+- `crates/ah-tier1/src/audio.rs`
+- `crates/ah-tier1/src/lib.rs`
+- `crates/ah-voice/src/artifacts.rs`
+- `crates/ah-voice/src/backend.rs`
+- `crates/ah-voice/src/config.rs`
+- `crates/ah-voice/src/lib.rs`
+- `crates/ah-voice/src/manager_call.rs`
+- `crates/ah-voice/src/pipeline.rs`
+- `crates/ah-voice/src/registry.rs`
+- `crates/ah-voice/tests/local_backend_l7.rs`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run:
+
+- `cargo fmt --package ah-voice --package ah-cli --package ah-rest-server --package ah-tier1`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 75 tests passed, 0 skipped.
+- `just test-rust-package ah-cli voice_prompt_file_uses_registry_pipeline_for_leader_stripping_and_mock_launch`
+  - Result: 1 targeted test passed. Nextest reported 1225 skipped because the
+    command intentionally filtered to the L7 CLI regression test.
+- `just test-rust-package ah-rest-server voice_transcription_uses_registry_pipeline_and_returns_artifact_metadata`
+  - Result: 1 targeted test passed. Nextest reported 473 skipped because the
+    command intentionally filtered to the L7 REST regression test.
+- `just test-rust-package ah-tier1 resident_idle_does_not_load_asr_or_tts_models`
+  - Result: 1 targeted test passed. Nextest reported 60 skipped because the
+    command intentionally filtered to the Tier-1 idle regression test.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed after an initial Prettier formatting pass modified this
+    status file.
+
+Notes:
+
+- Default L7 tests use fixture ASR/TTS/VAD and synthetic WAVs. They do not
+  require microphone input, audio hardware, network access, downloads, or real
+  ASR/TTS model files.
+- L8 and later milestones remain unchecked and unimplemented.
+- Existing unrelated dirty `request.json` files were left untouched by the L7
+  implementation.
+
+Independent L7 review verification on 2026-05-18:
+
+- Confirmed the L7 scope is implemented without marking L8+ complete:
+  `VoicePipeline` now composes VAD, ASR, correction, leader handling, artifact
+  storage, and TTS; CLI/REST use registry-backed fixture paths for default
+  tests; manager-call draft support produces a confirmed `TaskDraft`; Tier-1
+  resident idle continues to hand captured WAVs to the short-lived
+  `ah task --voice-prompt-file` path instead of constructing ASR/TTS backends.
+- Strengthened review findings with narrow fixes:
+  - Tier-1 idle regression now verifies the actual CLI handoff argument builder
+    used by `AhCliAudioCommandRunner` instead of asserting a hard-coded boolean
+    seam.
+  - The REST L7 test now guards `AH_VOICE_REST_CONFIG` and
+    `AH_VOICE_REST_ARTIFACT_DIR` so failures cannot leak env vars into later
+    tests.
+- Reviewed the L7 tests for hidden defaults. The default L7 paths use fixture
+  ASR/TTS/VAD, synthetic WAVs, and local temp dirs only; no default L7 test
+  needs microphone/audio hardware, network, downloads, or real ASR/TTS model
+  files.
+
+Independent review commands run:
+
+- `cargo fmt --package ah-voice --package ah-cli --package ah-rest-server --package ah-tier1 --check`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 75 tests passed, 0 skipped.
+- `just test-rust-package ah-cli voice_prompt_file_uses_registry_pipeline_for_leader_stripping_and_mock_launch`
+  - Result: 1 targeted test passed. Nextest reported 1225 skipped because the
+    command intentionally filtered to the L7 CLI regression test.
+- `just test-rust-package ah-rest-server voice_transcription_uses_registry_pipeline_and_returns_artifact_metadata`
+  - Result: 1 targeted test passed. Nextest reported 473 skipped because the
+    command intentionally filtered to the L7 REST regression test.
+- `just test-rust-package ah-tier1 resident_idle_does_not_load_asr_or_tts_models`
+  - Result: 1 targeted test passed. Nextest reported 60 skipped because the
+    command intentionally filtered to the Tier-1 idle regression test.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files <L7 changed files>`
+  - Result: failed in pre-existing hook infrastructure, not in L7 code.
+    `clippy` failed to build `ah-tier1` inside the hook because `fontconfig.pc`
+    was not present in the hook pkg-config environment; `just lint-rust`
+    passed immediately before this. The SPDX hook also reported the already
+    dirty L7 diff as a fail-on-change condition while all reviewed Rust files
+    already had SPDX headers.
+- `just test-rust`
+  - Result: failed after running 13025 tests: 13007 passed, 67 skipped, 13
+    failed, 5 timed out, and 1 failed+leaky. The failures are unrelated to L7:
+    CLI/API parity docs, AgentFS provider/daemon availability, generated
+    OpenAPI contract drift, ACP Codex matrix tool completion, PTY resource
+    catalog coverage, IDE retarget documentation gates, complete REST coverage
+    gates, IDE e2e timeouts/marker extraction, and unified recording replay.
+    No failing test was in `ah-voice` L7 coverage, the CLI voice task test, the
+    REST voice L7 test, or the Tier-1 idle regression.
 
 ## Open Follow-Ups
 

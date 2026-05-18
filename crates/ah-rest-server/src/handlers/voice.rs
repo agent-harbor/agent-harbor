@@ -5,7 +5,7 @@
 
 use ah_voice::{
     AudioRecorder, DomainErrorCorrector, ThresholdVadBackend, TranscriptionProvider, VadBackend,
-    VoiceError,
+    VoiceError, VoicePipeline,
     backend::{VadOptions, VadStreamChunk},
 };
 use axum::{
@@ -22,6 +22,8 @@ use crate::error::{ServerError, ServerResult};
 use crate::state::{AppState, VoiceAlwaysOnOptions, VoiceAlwaysOnSession};
 
 const FIXTURE_TRANSCRIPT_ENV: &str = "AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT";
+const VOICE_REST_CONFIG_ENV: &str = "AH_VOICE_REST_CONFIG";
+const VOICE_REST_ARTIFACT_DIR_ENV: &str = "AH_VOICE_REST_ARTIFACT_DIR";
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -56,11 +58,16 @@ pub struct AlwaysOnChunkJsonRequest {
 pub struct TranscriptionResponse {
     pub transcript: String,
     pub corrected_transcript: String,
+    pub backend_id: String,
+    pub language: Option<String>,
+    pub confidence: Option<f32>,
     pub audio_bytes: usize,
     pub sample_rate: u32,
     pub audio_blake3: String,
     pub segments: Vec<VoiceSegment>,
     pub vad: VadStatus,
+    pub correction: CorrectionStatus,
+    pub artifacts: VoiceArtifactsResponse,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,6 +128,22 @@ pub struct VadStatus {
     pub max_segment_ms: Option<u32>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrectionStatus {
+    pub applied: bool,
+    pub original: String,
+    pub corrected: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceArtifactsResponse {
+    pub input_audio_id: Option<String>,
+    pub turn_metadata_id: Option<String>,
+    pub tts_audio_ids: Vec<String>,
+}
+
 struct EnvFixtureProvider;
 
 impl TranscriptionProvider for EnvFixtureProvider {
@@ -146,7 +169,7 @@ pub async fn transcribe_wav(
             "expected audio/wav or audio/x-wav, got {content_type}"
         )));
     }
-    transcribe_audio_bytes(body.as_ref()).map(Json)
+    transcribe_audio_bytes(body.as_ref()).await.map(Json)
 }
 
 pub async fn transcribe_json(
@@ -161,7 +184,7 @@ pub async fn transcribe_json(
     let audio = B64
         .decode(request.audio_base64.as_bytes())
         .map_err(|err| ServerError::BadRequest(format!("invalid base64 audio payload: {err}")))?;
-    transcribe_audio_bytes(&audio).map(Json)
+    transcribe_audio_bytes(&audio).await.map(Json)
 }
 
 pub async fn start_always_on(
@@ -268,9 +291,70 @@ pub async fn finalize_always_on(
     }))
 }
 
-fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse> {
+async fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse> {
     validate_audio_size(wav_data)?;
     let (samples, sample_rate) = decode_non_empty_wav(wav_data)?;
+
+    if let Some(config_path) = std::env::var_os(VOICE_REST_CONFIG_ENV).map(std::path::PathBuf::from)
+    {
+        let config_text = std::fs::read_to_string(&config_path).map_err(|err| {
+            ServerError::BadRequest(format!("failed to read voice config: {err}"))
+        })?;
+        let config = ah_voice::VoiceConfig::from_toml_str(&config_text)
+            .map_err(|err| ServerError::BadRequest(format!("invalid voice config: {err}")))?;
+        let pipeline = ah_voice::pipeline::BackendVoicePipeline::from_config(
+            "rest-voice-transcription",
+            &config,
+        )
+        .map_err(|err| ServerError::NotImplemented(err.to_string()))?;
+        let output = pipeline
+            .transcribe_prompt(
+                ah_voice::AudioInput::wav(wav_data.to_vec()),
+                ah_voice::VoicePipelineOptions {
+                    correction: default_correction_options(),
+                    artifact_dir: std::env::var_os(VOICE_REST_ARTIFACT_DIR_ENV)
+                        .map(std::path::PathBuf::from),
+                    ..ah_voice::VoicePipelineOptions::default()
+                },
+            )
+            .await
+            .map_err(voice_pipeline_error)?;
+        let segments = deterministic_segments(&samples, sample_rate)?;
+        return Ok(TranscriptionResponse {
+            transcript: output.transcript.text.clone(),
+            corrected_transcript: output.corrected_transcript.clone(),
+            backend_id: output.transcript.backend_id,
+            language: output.transcript.language,
+            confidence: output.transcript.confidence,
+            audio_bytes: wav_data.len(),
+            sample_rate,
+            audio_blake3: blake3::hash(wav_data).to_hex().to_string(),
+            segments,
+            vad: VadStatus {
+                mode: output
+                    .vad
+                    .as_ref()
+                    .map(|vad| vad.backend_id.clone())
+                    .unwrap_or_else(|| "none".to_string()),
+                implemented: output.vad.is_some(),
+                threshold: 0.02,
+                silence_ms: None,
+                pre_roll_ms: None,
+                post_roll_ms: None,
+                max_segment_ms: None,
+            },
+            correction: CorrectionStatus {
+                applied: output.transcript.text != output.corrected_transcript,
+                original: output.transcript.text,
+                corrected: output.corrected_transcript,
+            },
+            artifacts: VoiceArtifactsResponse {
+                input_audio_id: output.artifacts.input_audio_id,
+                turn_metadata_id: output.artifacts.turn_metadata_id,
+                tts_audio_ids: output.artifacts.tts_audio_ids,
+            },
+        });
+    }
 
     let provider = EnvFixtureProvider;
     let transcript = provider
@@ -281,8 +365,11 @@ fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse
     let segments = deterministic_segments(&samples, sample_rate)?;
 
     Ok(TranscriptionResponse {
-        transcript,
-        corrected_transcript,
+        transcript: transcript.clone(),
+        corrected_transcript: corrected_transcript.clone(),
+        backend_id: provider.backend_id().to_string(),
+        language: None,
+        confidence: None,
         audio_bytes: wav_data.len(),
         sample_rate,
         audio_blake3: blake3::hash(wav_data).to_hex().to_string(),
@@ -296,7 +383,40 @@ fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse
             post_roll_ms: None,
             max_segment_ms: None,
         },
+        correction: CorrectionStatus {
+            applied: transcript != corrected_transcript,
+            original: transcript,
+            corrected: corrected_transcript,
+        },
+        artifacts: VoiceArtifactsResponse::default(),
     })
+}
+
+fn default_correction_options() -> ah_voice::VoiceCorrectionOptions {
+    ah_voice::VoiceCorrectionOptions {
+        vocabulary: vec![
+            "AgentFS".to_string(),
+            "Agent Harbor".to_string(),
+            "Neovim".to_string(),
+            "Emacs".to_string(),
+            "VS Code".to_string(),
+            "feedback".to_string(),
+        ],
+        known_corrections: vec![("agent office".to_string(), "AgentFS".to_string())],
+    }
+}
+
+fn voice_pipeline_error(err: VoiceError) -> ServerError {
+    match err {
+        VoiceError::Transcription(message) | VoiceError::Recording(message) => {
+            ServerError::BadRequest(message)
+        }
+        VoiceError::Model(message) | VoiceError::Config(message) => {
+            ServerError::NotImplemented(message)
+        }
+        VoiceError::Serialization(message) => ServerError::BadRequest(message),
+        VoiceError::Io(err) => ServerError::BadRequest(err.to_string()),
+    }
 }
 
 fn is_wav_content_type(content_type: &str) -> bool {
@@ -365,7 +485,7 @@ async fn process_always_on_chunk(
 
     let mut transcriptions = Vec::new();
     for segment in &result.closed_segments {
-        transcriptions.push(transcribe_audio_bytes(&segment.wav_audio)?);
+        transcriptions.push(transcribe_audio_bytes(&segment.wav_audio).await?);
     }
 
     Ok(AlwaysOnChunkResponse {
@@ -590,9 +710,9 @@ mod tests {
         assert_eq!(result.next_sequence, 1);
     }
 
-    #[test]
-    fn transcribe_rejects_non_wav_bytes() {
-        let err = transcribe_audio_bytes(b"not wav").expect_err("invalid wav should fail");
+    #[tokio::test]
+    async fn transcribe_rejects_non_wav_bytes() {
+        let err = transcribe_audio_bytes(b"not wav").await.expect_err("invalid wav should fail");
         assert!(matches!(err, ServerError::BadRequest(_)));
     }
 }

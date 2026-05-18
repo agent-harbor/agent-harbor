@@ -6,6 +6,7 @@
 //! Provides audio recording, transcription, and domain error correction.
 //! See `specs/Public/Voice-Channel.md` for the full specification.
 
+pub mod artifacts;
 pub mod backend;
 pub mod channel;
 pub mod config;
@@ -13,6 +14,7 @@ pub mod content;
 pub mod correction;
 pub mod fixtures;
 pub mod leader;
+pub mod manager_call;
 pub mod metrics;
 pub mod model_manager;
 pub mod pipeline;
@@ -26,12 +28,14 @@ pub mod tts;
 pub mod vad;
 pub mod whisper_local;
 
+pub use artifacts::{VoiceArtifactKind, VoiceArtifactRecord, VoiceArtifactStore};
 pub use backend::{
     AsrBackend, AsrCapabilities, AsrStreamEvent, AsrStreamOptions, AsrStreamTranscriptEvent,
     AudioFormat, AudioInput, AudioOutput, BackendAvailability, StreamingAsrBackend, TtsBackend,
     TtsCapabilities, TtsVoiceInfo, VadBackend, VadCapabilities, VadClosedSegment,
     VadDiscardedSegment, VadOptions, VadSegment, VadSegmentEndReason, VadSegmentEvidence,
-    VadStream, VadStreamChunk, VadStreamOutput, VoicePipeline,
+    VadStream, VadStreamChunk, VadStreamOutput, VoiceCorrectionOptions, VoicePipeline,
+    VoicePipelineArtifacts, VoicePipelineOptions, VoicePipelineOutput,
 };
 pub use config::VoiceConfig;
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
@@ -39,6 +43,9 @@ pub use correction::DomainErrorCorrector;
 pub use fixtures::{FixtureAsrBackend, FixtureTtsBackend, FixtureVadBackend};
 pub use leader::{
     LeaderPhraseConfig, LeaderPhraseRejectReason, LeaderPhraseResult, strip_leader_phrase,
+};
+pub use manager_call::{
+    ManagerAudioCallOptions, MockManagerCallScript, TaskDraft, run_mock_manager_audio_call,
 };
 pub use metrics::{
     DomainTermRecoveryEntry, DomainTermRecoveryMetrics, ErrorRateMetrics, LatencyMetrics,

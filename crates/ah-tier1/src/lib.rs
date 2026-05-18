@@ -4491,6 +4491,37 @@ mod tests {
     }
 
     #[test]
+    fn resident_idle_does_not_load_asr_or_tts_models() {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-tier1-resident-idle-does-not-load-asr-or-tts-models-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &log_path,
+            "test=resident_idle_does_not_load_asr_or_tts_models\n",
+        )
+        .expect("write resident idle test log");
+
+        let wav_path = PathBuf::from("/tmp/agent-harbor-idle-contract.wav");
+        assert_eq!(
+            audio::idle_voice_handoff_command(&wav_path, Some("Harbor, please")),
+            vec![
+                OsString::from("task"),
+                OsString::from("--voice-prompt-file"),
+                wav_path.into_os_string(),
+                OsString::from("--voice-required-leader"),
+                OsString::from("Harbor, please"),
+            ],
+            "resident idle must only hand WAVs to the short-lived CLI task path; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
     fn parses_measure_ttfp_options() {
         let config = Tier1Config::from_args_and_env([
             "ah-tier1",

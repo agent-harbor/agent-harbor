@@ -160,9 +160,7 @@ impl AhCliAudioCommandRunner {
 impl AudioCommandRunner for AhCliAudioCommandRunner {
     fn run_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<ExitStatus> {
         Command::new(&self.ah_bin)
-            .arg("task")
-            .arg("--voice-prompt-file")
-            .arg(wav_path)
+            .args(voice_prompt_file_args(wav_path, None))
             .stdin(Stdio::null())
             .status()
             .with_context(|| {
@@ -180,11 +178,7 @@ impl AudioCommandRunner for AhCliAudioCommandRunner {
         leader_phrase: &str,
     ) -> anyhow::Result<ExitStatus> {
         Command::new(&self.ah_bin)
-            .arg("task")
-            .arg("--voice-prompt-file")
-            .arg(wav_path)
-            .arg("--voice-required-leader")
-            .arg(leader_phrase)
+            .args(voice_prompt_file_args(wav_path, Some(leader_phrase)))
             .stdin(Stdio::null())
             .status()
             .with_context(|| {
@@ -196,6 +190,24 @@ impl AudioCommandRunner for AhCliAudioCommandRunner {
                 )
             })
     }
+}
+
+fn voice_prompt_file_args(wav_path: &Path, required_leader: Option<&str>) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("task"),
+        OsString::from("--voice-prompt-file"),
+        wav_path.as_os_str().to_owned(),
+    ];
+    if let Some(leader_phrase) = required_leader {
+        args.push(OsString::from("--voice-required-leader"));
+        args.push(OsString::from(leader_phrase));
+    }
+    args
+}
+
+#[cfg(test)]
+pub fn idle_voice_handoff_command(wav_path: &Path, required_leader: Option<&str>) -> Vec<OsString> {
+    voice_prompt_file_args(wav_path, required_leader)
 }
 
 #[derive(Clone)]

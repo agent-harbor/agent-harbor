@@ -4,9 +4,11 @@
 //! Backend contracts for local voice processing.
 
 use crate::Result;
+use crate::leader::{LeaderPhraseConfig, LeaderPhraseResult};
 use crate::transcript::Transcript;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Audio container or sample representation understood by voice backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,13 +332,35 @@ impl AsrStreamEvent {
 pub struct VoicePipelineOptions {
     pub asr: AsrOptions,
     pub vad: VadOptions,
+    pub correction: VoiceCorrectionOptions,
+    pub required_leader: Option<LeaderPhraseConfig>,
+    pub artifact_dir: Option<PathBuf>,
+}
+
+/// Domain correction settings for a composed voice pipeline turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VoiceCorrectionOptions {
+    pub vocabulary: Vec<String>,
+    pub known_corrections: Vec<(String, String)>,
 }
 
 /// Output from a composed voice pipeline turn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoicePipelineOutput {
     pub transcript: Transcript,
+    pub corrected_transcript: String,
+    pub command_text: Option<String>,
+    pub leader: Option<LeaderPhraseResult>,
     pub vad: Option<VadResult>,
+    pub artifacts: VoicePipelineArtifacts,
+}
+
+/// Persisted artifact identifiers emitted by a composed voice pipeline turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VoicePipelineArtifacts {
+    pub input_audio_id: Option<String>,
+    pub turn_metadata_id: Option<String>,
+    pub tts_audio_ids: Vec<String>,
 }
 
 /// Speech-to-text backend.
