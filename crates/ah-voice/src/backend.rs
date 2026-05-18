@@ -1,0 +1,262 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Backend contracts for local voice processing.
+
+use crate::Result;
+use crate::transcript::Transcript;
+use async_trait::async_trait;
+
+/// Audio container or sample representation understood by voice backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFormat {
+    /// WAV container.
+    Wav,
+    /// Raw 32-bit floating point PCM samples.
+    PcmF32,
+    /// Raw signed 16-bit integer PCM samples.
+    PcmI16,
+}
+
+/// Audio input passed to ASR and VAD backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioInput {
+    /// Audio bytes in the declared format.
+    pub data: Vec<u8>,
+    /// Audio format.
+    pub format: AudioFormat,
+    /// Sample rate when known without decoding the container.
+    pub sample_rate_hz: Option<u32>,
+    /// Channel count when known without decoding the container.
+    pub channels: Option<u16>,
+    /// Deterministic fixture id used by fixture backends and contract tests.
+    pub fixture_id: Option<String>,
+}
+
+impl AudioInput {
+    /// Build WAV audio input.
+    pub fn wav(data: impl Into<Vec<u8>>) -> Self {
+        Self {
+            data: data.into(),
+            format: AudioFormat::Wav,
+            sample_rate_hz: None,
+            channels: None,
+            fixture_id: None,
+        }
+    }
+
+    /// Attach a fixture id to this input.
+    pub fn with_fixture_id(mut self, fixture_id: impl Into<String>) -> Self {
+        self.fixture_id = Some(fixture_id.into());
+        self
+    }
+}
+
+/// Audio returned by TTS backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutput {
+    /// Audio bytes in the declared format.
+    pub data: Vec<u8>,
+    /// Audio format.
+    pub format: AudioFormat,
+    /// Output sample rate.
+    pub sample_rate_hz: u32,
+    /// Output channel count.
+    pub channels: u16,
+    /// Audio duration in milliseconds.
+    pub duration_ms: u64,
+    /// Backend id that produced this audio.
+    pub backend_id: String,
+}
+
+/// ASR backend capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsrCapabilities {
+    pub backend_id: String,
+    pub languages: Vec<String>,
+    pub streaming: bool,
+    pub segment_timestamps: bool,
+    pub word_timestamps: bool,
+    pub confidence: bool,
+    pub requires_model: bool,
+    pub deterministic: bool,
+}
+
+/// TTS backend capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtsCapabilities {
+    pub backend_id: String,
+    pub voices: Vec<String>,
+    pub output_formats: Vec<AudioFormat>,
+    pub requires_model: bool,
+    pub deterministic: bool,
+}
+
+/// VAD backend capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VadCapabilities {
+    pub backend_id: String,
+    pub streaming: bool,
+    pub segment_timestamps: bool,
+    pub confidence: bool,
+    pub requires_model: bool,
+    pub deterministic: bool,
+}
+
+/// Pipeline capabilities for composed voice workflows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoicePipelineCapabilities {
+    pub pipeline_id: String,
+    pub asr_backend_id: String,
+    pub tts_backend_id: Option<String>,
+    pub vad_backend_id: Option<String>,
+}
+
+/// ASR options common to local backends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AsrOptions {
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+}
+
+/// Streaming ASR options.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AsrStreamOptions {
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+}
+
+/// TTS options common to local backends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TtsOptions {
+    pub voice: Option<String>,
+    pub sample_rate_hz: Option<u32>,
+}
+
+/// VAD options common to local backends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VadOptions {
+    pub threshold: f32,
+    pub min_speech_ms: u64,
+}
+
+impl Default for VadOptions {
+    fn default() -> Self {
+        Self {
+            threshold: 0.01,
+            min_speech_ms: 0,
+        }
+    }
+}
+
+/// A speech segment detected by VAD.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VadSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub confidence: Option<f32>,
+}
+
+/// VAD result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VadResult {
+    pub backend_id: String,
+    pub speech_detected: bool,
+    pub segments: Vec<VadSegment>,
+    pub audio_duration_ms: u64,
+}
+
+/// Streaming ASR event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AsrStreamEvent {
+    Partial(Transcript),
+    Final(Transcript),
+}
+
+/// Input options for a composed voice pipeline turn.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VoicePipelineOptions {
+    pub asr: AsrOptions,
+    pub vad: VadOptions,
+}
+
+/// Output from a composed voice pipeline turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoicePipelineOutput {
+    pub transcript: Transcript,
+    pub vad: Option<VadResult>,
+}
+
+/// Speech-to-text backend.
+#[async_trait]
+pub trait AsrBackend: Send + Sync {
+    /// Stable backend id.
+    fn id(&self) -> &str;
+
+    /// Backend capability declaration.
+    fn capabilities(&self) -> AsrCapabilities;
+
+    /// Transcribe one complete audio input.
+    async fn transcribe(&self, input: AudioInput, options: AsrOptions) -> Result<Transcript>;
+}
+
+/// Streaming speech-to-text backend.
+#[async_trait]
+pub trait StreamingAsrBackend: AsrBackend {
+    /// Start a bounded streaming ASR session.
+    async fn start_stream(&self, options: AsrStreamOptions) -> Result<Box<dyn AsrStream>>;
+}
+
+/// A streaming ASR session.
+#[async_trait]
+pub trait AsrStream: Send {
+    /// Push one audio chunk and return any transcript events emitted by the
+    /// backend for that chunk.
+    async fn push_audio(&mut self, input: AudioInput) -> Result<Vec<AsrStreamEvent>>;
+
+    /// Finish the stream and return the final transcript.
+    async fn finish(&mut self) -> Result<Transcript>;
+}
+
+/// Text-to-speech backend.
+#[async_trait]
+pub trait TtsBackend: Send + Sync {
+    /// Stable backend id.
+    fn id(&self) -> &str;
+
+    /// Backend capability declaration.
+    fn capabilities(&self) -> TtsCapabilities;
+
+    /// Synthesize text into audio.
+    async fn synthesize(&self, text: &str, options: TtsOptions) -> Result<AudioOutput>;
+}
+
+/// Voice activity detection backend.
+#[async_trait]
+pub trait VadBackend: Send + Sync {
+    /// Stable backend id.
+    fn id(&self) -> &str;
+
+    /// Backend capability declaration.
+    fn capabilities(&self) -> VadCapabilities;
+
+    /// Detect speech segments in a complete audio input.
+    async fn detect(&self, input: AudioInput, options: VadOptions) -> Result<VadResult>;
+}
+
+/// Composed voice pipeline contract.
+#[async_trait]
+pub trait VoicePipeline: Send + Sync {
+    /// Stable pipeline id.
+    fn id(&self) -> &str;
+
+    /// Pipeline capability declaration.
+    fn capabilities(&self) -> VoicePipelineCapabilities;
+
+    /// Run one complete voice prompt through the configured pipeline.
+    async fn transcribe_prompt(
+        &self,
+        input: AudioInput,
+        options: VoicePipelineOptions,
+    ) -> Result<VoicePipelineOutput>;
+}

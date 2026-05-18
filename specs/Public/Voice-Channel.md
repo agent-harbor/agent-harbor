@@ -17,6 +17,10 @@ The Voice Channel is a [Communication Channel](Communication-Channels.md) implem
 - Support async voice memos: record, transcribe, correct, parse intent, route to Manager Agent.
 - Support real-time voice conversation for interactive task discussion.
 - Abstract the transcription provider so users can choose between local (Whisper) and cloud ASR.
+- Support a backend registry for local ASR/TTS, browser-driven web chat/voice
+  sessions, optional official APIs, and deterministic fixture providers. The
+  detailed backend design is tracked in
+  [Voice Backend System](Voice-Backend-System.md).
 
 ## Non-Goals
 
@@ -370,12 +374,14 @@ interface TranscriptionProvider {
 
 ### Built-in Providers
 
-| Provider                | Model            | Latency              | Quality   | Notes                                |
-| ----------------------- | ---------------- | -------------------- | --------- | ------------------------------------ |
-| Local Whisper (default) | whisper-large-v3 | ~2x real-time on CPU | Excellent | No network, ONNX Runtime             |
-| OpenAI Whisper API      | whisper-1        | ~0.5x real-time      | Excellent | Requires API key                     |
-| Deepgram                | nova-2           | Real-time streaming  | Very good | Low latency, good for real-time mode |
-| Google Cloud STT        | latest_long      | ~1x real-time        | Very good | Good language coverage               |
+Provider details are intentionally split out into
+[Voice Backend System](Voice-Backend-System.md). The important distinction is
+that browser-backed services can appear in two forms:
+
+- **Browser text chat**: Agent Harbor owns ASR/TTS locally and submits the
+  transcribed text to a provider web UI through the chat-service adapter layer.
+- **Browser voice dialogue**: the provider web UI owns the voice session, so ASR,
+  turn-taking, and TTS may be a single compound `DialogueBackend`.
 
 ## Configuration
 

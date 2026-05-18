@@ -1,0 +1,119 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Voice backend registry.
+
+use crate::backend::{AsrBackend, TtsBackend, VadBackend};
+use crate::config::{VoiceConfig, VoiceConfigError};
+use crate::fixtures::{
+    FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID, FixtureAsrBackend, FixtureTtsBackend,
+    FixtureVadBackend,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Registry of configured voice backends.
+#[derive(Default)]
+pub struct VoiceBackendRegistry {
+    asr: BTreeMap<String, Arc<dyn AsrBackend>>,
+    tts: BTreeMap<String, Arc<dyn TtsBackend>>,
+    vad: BTreeMap<String, Arc<dyn VadBackend>>,
+}
+
+impl VoiceBackendRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a registry containing deterministic fixture backends.
+    pub fn with_fixture_backends() -> Self {
+        let mut registry = Self::new();
+        registry.register_asr(FixtureAsrBackend::default());
+        registry.register_tts(FixtureTtsBackend::default());
+        registry.register_vad(FixtureVadBackend::default());
+        registry
+    }
+
+    /// Create a registry from validated voice config.
+    pub fn from_config(config: &VoiceConfig) -> std::result::Result<Self, VoiceConfigError> {
+        let mut registry = Self::new();
+
+        for backend in &config.backends.asr {
+            match backend.id.as_str() {
+                FIXTURE_ASR_ID => registry.register_asr(FixtureAsrBackend::default()),
+                id => {
+                    return Err(VoiceConfigError::UnsupportedBackendId {
+                        role: "asr",
+                        backend_id: id.to_string(),
+                    });
+                }
+            }
+        }
+
+        for backend in &config.backends.tts {
+            match backend.id.as_str() {
+                FIXTURE_TTS_ID => registry.register_tts(FixtureTtsBackend::default()),
+                id => {
+                    return Err(VoiceConfigError::UnsupportedBackendId {
+                        role: "tts",
+                        backend_id: id.to_string(),
+                    });
+                }
+            }
+        }
+
+        for backend in &config.backends.vad {
+            match backend.id.as_str() {
+                FIXTURE_VAD_ID => registry.register_vad(FixtureVadBackend::default()),
+                id => {
+                    return Err(VoiceConfigError::UnsupportedBackendId {
+                        role: "vad",
+                        backend_id: id.to_string(),
+                    });
+                }
+            }
+        }
+
+        Ok(registry)
+    }
+
+    /// Register an ASR backend.
+    pub fn register_asr<B>(&mut self, backend: B)
+    where
+        B: AsrBackend + 'static,
+    {
+        self.asr.insert(backend.id().to_string(), Arc::new(backend));
+    }
+
+    /// Register a TTS backend.
+    pub fn register_tts<B>(&mut self, backend: B)
+    where
+        B: TtsBackend + 'static,
+    {
+        self.tts.insert(backend.id().to_string(), Arc::new(backend));
+    }
+
+    /// Register a VAD backend.
+    pub fn register_vad<B>(&mut self, backend: B)
+    where
+        B: VadBackend + 'static,
+    {
+        self.vad.insert(backend.id().to_string(), Arc::new(backend));
+    }
+
+    /// Get an ASR backend by id.
+    pub fn asr(&self, backend_id: &str) -> Option<Arc<dyn AsrBackend>> {
+        self.asr.get(backend_id).cloned()
+    }
+
+    /// Get a TTS backend by id.
+    pub fn tts(&self, backend_id: &str) -> Option<Arc<dyn TtsBackend>> {
+        self.tts.get(backend_id).cloned()
+    }
+
+    /// Get a VAD backend by id.
+    pub fn vad(&self, backend_id: &str) -> Option<Arc<dyn VadBackend>> {
+        self.vad.get(backend_id).cloned()
+    }
+}

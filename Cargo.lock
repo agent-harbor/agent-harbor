@@ -2335,14 +2335,17 @@ version = "0.1.0"
 dependencies = [
  "ah-core",
  "ah-semantic-index",
+ "async-trait",
  "cpal",
  "dirs 5.0.1",
  "hound",
  "reqwest 0.12.28",
+ "serde",
  "strsim",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "whisper-rs",
 ]

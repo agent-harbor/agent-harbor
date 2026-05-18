@@ -37,6 +37,23 @@ use tui_testing::TestedTerminalProgram;
 
 use crate::rest_cli::{RestTargetArgs, print_json, write_stdout, write_stdout_line};
 
+#[cfg(test)]
+static VOICE_TRANSCRIPTION_PROVIDER_OVERRIDE: std::sync::Mutex<
+    Option<Arc<dyn ah_voice::transcription::TranscriptionProvider>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct VoiceTranscriptionProviderOverrideGuard;
+
+#[cfg(test)]
+impl Drop for VoiceTranscriptionProviderOverrideGuard {
+    fn drop(&mut self) {
+        *VOICE_TRANSCRIPTION_PROVIDER_OVERRIDE
+            .lock()
+            .expect("voice transcription provider override mutex poisoned") = None;
+    }
+}
+
 // Re-export tui-testing types for convenience in tests
 // Removed unused re-export of TuiTestRunner
 
@@ -1443,23 +1460,20 @@ impl TaskCreateArgs {
     /// Transcribe WAV data using Whisper and apply domain correction.
     #[allow(clippy::disallowed_methods, clippy::needless_return)] // CLI progress output to stderr; return needed for cfg branches
     fn voice_transcribe_wav(wav_data: &[u8]) -> Result<String> {
+        #[cfg(test)]
+        if let Some(provider) = Self::voice_transcription_provider_override_for_tests() {
+            return Self::voice_transcribe_with_provider(provider.as_ref(), wav_data);
+        }
+
         let model_path =
             ah_voice::model_manager::ensure_model(ah_voice::model_manager::WhisperModel::Tiny)
                 .context("Whisper model not available")?;
 
         #[cfg(feature = "local-whisper")]
         {
-            use ah_voice::transcription::TranscriptionProvider;
             let provider = ah_voice::whisper_local::WhisperLocalProvider::new(&model_path)
                 .context("Failed to initialise Whisper provider")?;
-            let text = provider.transcribe(wav_data).context("Transcription failed")?;
-
-            // Apply lightweight domain correction (empty vocabulary -- no
-            // semantic index available in this sync context).
-            let corrector = ah_voice::correction::DomainErrorCorrector::new(vec![]);
-            let corrected = corrector.correct(&text);
-            eprintln!("Transcription: {corrected}");
-            return Ok(corrected);
+            return Self::voice_transcribe_with_provider(&provider, wav_data);
         }
 
         #[cfg(not(feature = "local-whisper"))]
@@ -1471,6 +1485,46 @@ impl TaskCreateArgs {
                  Build with: cargo build --features ah-voice/local-whisper"
             );
         }
+    }
+
+    #[cfg(any(test, feature = "local-whisper"))]
+    #[allow(clippy::disallowed_methods)] // CLI progress output to stderr
+    fn voice_transcribe_with_provider(
+        provider: &dyn ah_voice::transcription::TranscriptionProvider,
+        wav_data: &[u8],
+    ) -> Result<String> {
+        let text = provider.transcribe(wav_data).context("Transcription failed")?;
+
+        // Apply lightweight domain correction (empty vocabulary -- no semantic
+        // index available in this sync context).
+        let corrector = ah_voice::correction::DomainErrorCorrector::new(vec![]);
+        let corrected = corrector.correct(&text);
+        eprintln!("Transcription: {corrected}");
+        Ok(corrected)
+    }
+
+    #[cfg(test)]
+    fn voice_transcription_provider_override_for_tests()
+    -> Option<Arc<dyn ah_voice::transcription::TranscriptionProvider>> {
+        VOICE_TRANSCRIPTION_PROVIDER_OVERRIDE
+            .lock()
+            .expect("voice transcription provider override mutex poisoned")
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn set_voice_transcription_provider_override_for_tests(
+        provider: Arc<dyn ah_voice::transcription::TranscriptionProvider>,
+    ) -> VoiceTranscriptionProviderOverrideGuard {
+        let mut override_slot = VOICE_TRANSCRIPTION_PROVIDER_OVERRIDE
+            .lock()
+            .expect("voice transcription provider override mutex poisoned");
+        assert!(
+            override_slot.is_none(),
+            "voice transcription provider override already installed"
+        );
+        *override_slot = Some(provider);
+        VoiceTranscriptionProviderOverrideGuard
     }
 
     /// Handle new branch creation with validation
@@ -2207,6 +2261,7 @@ mod tests {
     use super::*;
     use clap::Parser;
     use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
 
     fn base_task_args() -> TaskCreateArgs {
@@ -2270,6 +2325,48 @@ mod tests {
                 .expect_err("missing leader rejected")
                 .to_string()
                 .contains("required leader phrase")
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_prompt_file_uses_transcription_provider_compatibility_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let audio_path = temp_dir.path().join("voice-prompt.wav");
+        let wav_data = ah_voice::AudioRecorder::encode_wav(&[0.0; 1_600], 16_000)
+            .expect("encode compatibility test WAV");
+        fs::write(&audio_path, wav_data).expect("write compatibility test WAV");
+
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir).expect("create task test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "voice_prompt_file_uses_transcription_provider_compatibility_path-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        fs::write(&log_path, format!("audio_path={}\n", audio_path.display()))
+            .expect("write task test log");
+
+        let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
+            std::sync::Arc::new(ah_voice::FixtureAsrBackend::with_default_text(
+                "Harbor, please run the compatibility regression",
+            )),
+        );
+        let mut args = base_task_args();
+        args.voice_prompt_file = Some(audio_path);
+        args.voice_required_leader = Some("Harbor, please".to_string());
+
+        let content = args
+            .get_prompt_content()
+            .await
+            .expect("voice prompt file should transcribe through compatibility provider");
+        assert_eq!(
+            content,
+            Some("run the compatibility regression".to_string()),
+            "unexpected voice prompt content, log={}",
+            log_path.display()
         );
     }
 
