@@ -64,20 +64,20 @@ tokio-rustls = "0.26"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 tower = "0.5"
-
-[dev-dependencies]
-pretty_assertions = "1.4"
-tempfile = "3.0"
-tokio-test = "0.4"
-
-# Used to dlsym the native shim's runtime-toggle hook at proxy launch on
-# Unix-likes, so the proxy can disable auto-propagation when wrapping a
-# Node-redirector agent.
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-libc = "0.2"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
 
 # Logging and tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+pretty_assertions = "1.4"
+tempfile = "3.0"
+tokio-test = "0.4"
+
+# `libc::dlsym` is used by `disable_native_shim_auto_propagation_for_node_redirector`
+# to flip the loaded shim's auto-propagation flag at runtime. See the comment
+# on that function for the rationale.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"

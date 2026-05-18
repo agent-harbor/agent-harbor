@@ -815,13 +815,29 @@ async fn run_raw_tls_mitm_launch(
             format!("invalid host '{}': {}", host, e),
         )
     })?;
-    // When the agent is routed via the Node connect shim, the native
-    // command-trace shim must NOT propagate into the agent process — its
-    // posix_spawn hook breaks Node's `child_process.fork` IPC channel on
-    // Linux (gemini-cli's relaunch path fails with `write EPIPE`). The
-    // stop-propagation work is done at the shim layer via
-    // `disable_native_shim_auto_propagation_for_node_redirector`, which
-    // toggles the runtime atomic that gates `modify_envp_with_injection`.
+    // Node-redirector agents (gemini-cli, cursor-cli) handle connect(2)
+    // redirection in JS via `ah_node_connect_redirect.cjs`. The native
+    // LD_PRELOAD shim is hostile to these agents' Node-internal IPC: when
+    // the agent calls `child_process.fork`, the spawned child loads the
+    // shim and the shim's posix_spawn / write hooks race with Node's IPC
+    // channel setup; the parent's `target.send(...)` then fails with
+    // `EPIPE` (gemini-cli's `relaunchAppInChildProcess` is the canonical
+    // failure on Linux).
+    //
+    // Trade-off: for these specific agents we disable native-shim
+    // auto-propagation at the proxy boundary. The proxy is loaded with
+    // the shim via inherited preload, and the shim's
+    // `modify_envp_with_injection` strips LD_PRELOAD from every child's
+    // envp when propagation is disabled. Result: the Node-redirector
+    // agent and its subprocess tree run without the native shim. We lose
+    // command-trace coverage for the agent's grandchildren in this mode,
+    // but AHR event fusion still receives `LlmRequest` events via the
+    // TLS MITM observation path (the documented source for these agents
+    // in AHR-Event-Fusion.md "Monitoring Modes and Capabilities"), and
+    // snapshot indicators still fire via the LLM proxy's
+    // `ShimTraceValidation::ToolResult` mechanism. Native-redirector
+    // agents (claude, codex, opencode) are unaffected and keep full
+    // shim propagation.
     if node_connect_shim.is_some() {
         disable_native_shim_auto_propagation_for_node_redirector();
     }
@@ -1434,23 +1450,15 @@ fn find_shim_in_dir(dir: &std::path::Path) -> Result<Option<PathBuf>, std::io::E
     Ok(candidates.into_iter().find(|path| path.is_file()))
 }
 
-/// Disable the native command-trace shim's auto-propagation for the
-/// current process, after the shim's ctor has already run.
-///
-/// Background: when the recorder spawns this proxy, the recorder injects
-/// the native shim via `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`. The shim's
-/// ctor sees `AH_CMDTRACE_SOCKET` set and enters Ready mode with
-/// auto-propagation enabled. That propagation hooks `execve`/`posix_spawn`
-/// and re-adds `LD_PRELOAD` to every spawned child's envp at the syscall
-/// layer — so tokio's per-child `env_remove` / `env("LD_PRELOAD", "")`
-/// cannot prevent the shim from leaking into Node-redirector agents like
-/// gemini-cli, where the native shim breaks `child_process.fork` IPC.
+/// Flip the loaded native shim's auto-propagation atomic via `dlsym`.
 ///
 /// `stackable-hooks` exports `stackable_hooks_disable_auto_propagation` as
 /// a `#[no_mangle] extern "C"` symbol from the loaded shim dylib. We
-/// `dlsym(RTLD_DEFAULT, ...)` it and call it to flip the runtime atomic
-/// that gates `modify_envp_with_injection`. If the shim is not loaded
-/// (no preload), the dlsym returns null and this is a no-op.
+/// resolve it via `dlsym(RTLD_DEFAULT, ...)` and call it to disable
+/// propagation. If the shim is not loaded into this process (no preload),
+/// the dlsym returns null and this is a no-op.
+///
+/// Used in the Node-redirector path; see the comment at the call site.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn disable_native_shim_auto_propagation_for_node_redirector() {
     use std::ffi::CString;
@@ -1459,9 +1467,8 @@ fn disable_native_shim_auto_propagation_for_node_redirector() {
         Err(_) => return,
     };
     // SAFETY: RTLD_DEFAULT is the standard pseudo-handle for the current
-    // process's loaded dynamic symbol table. dlsym is async-signal-unsafe
-    // but we are on the proxy's normal Tokio runtime, not inside a signal
-    // handler.
+    // process's loaded symbol table; dlsym is async-signal-unsafe but we
+    // are on the proxy's normal Tokio runtime, not a signal handler.
     let fn_ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };
     if fn_ptr.is_null() {
         return;

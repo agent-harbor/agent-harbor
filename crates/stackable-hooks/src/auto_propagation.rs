@@ -161,13 +161,8 @@ pub fn disable_auto_propagation() {
 /// C-ABI export so a host process that has the shim loaded via LD_PRELOAD /
 /// DYLD_INSERT_LIBRARIES can disable this library's auto-propagation at
 /// runtime via `dlsym`. This is the runtime equivalent of setting
-/// `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1` before the shim's ctor runs.
-///
-/// Use case: the llm-api-proxy is invoked with the shim already loaded
-/// (inherited LD_PRELOAD from the recorder), but when wrapping a
-/// Node-redirector agent it must not propagate the native shim into the
-/// agent because the shim's posix_spawn hook breaks Node's
-/// child_process.fork IPC channel.
+/// `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1` before the shim's ctor runs,
+/// but works after the fact.
 #[no_mangle]
 pub extern "C" fn stackable_hooks_disable_auto_propagation() {
     disable_auto_propagation();
