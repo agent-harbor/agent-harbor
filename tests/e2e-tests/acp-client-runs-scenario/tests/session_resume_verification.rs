@@ -24,7 +24,7 @@ use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::session_seeding::SessionSeeder;
 use ah_scenario_format::Scenario;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -171,7 +171,10 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
     // ------------------------------------------------------------------ //
     let base_url = format!("http://localhost:{}", proxy.port());
 
-    let mut cmd = tokio::process::Command::new("claude");
+    // Resolve `claude` to a full path so `Command::new` finds the Windows
+    // `.cmd` shim (std doesn't traverse `PATHEXT`).
+    let claude_path = which::which("claude").context("claude binary not on PATH")?;
+    let mut cmd = tokio::process::Command::new(claude_path);
     cmd.arg("--resume")
         .arg(&session_id)
         .arg("--print")

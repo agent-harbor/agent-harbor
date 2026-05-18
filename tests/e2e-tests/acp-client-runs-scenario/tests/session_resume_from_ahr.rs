@@ -642,7 +642,9 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
 
     let base_url = format!("http://localhost:{}", proxy.port());
 
-    let mut cmd = tokio::process::Command::new("claude");
+    // Resolve via `which::which` so the Windows `.cmd` shim is found.
+    let claude_path = which::which("claude").context("claude binary not on PATH")?;
+    let mut cmd = tokio::process::Command::new(claude_path);
     cmd.arg("--resume")
         .arg(&resume_session_id)
         .arg("--print")

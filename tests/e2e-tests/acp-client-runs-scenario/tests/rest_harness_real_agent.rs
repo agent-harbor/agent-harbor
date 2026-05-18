@@ -100,7 +100,11 @@ fn opencode_xdg_env(home: &Path) -> Vec<String> {
 async fn prewarm_opencode(config_path: &Path, home: &Path, cwd: &Path) -> Result<()> {
     tokio::fs::create_dir_all(home).await?;
 
-    let mut cmd = Command::new("opencode-local");
+    // Resolve via `which::which` so `Command::new` finds the Windows `.cmd`
+    // shim (std doesn't traverse `PATHEXT`).
+    let opencode_path =
+        which::which("opencode-local").context("opencode-local not on PATH")?;
+    let mut cmd = Command::new(opencode_path);
     cmd.arg("acp")
         .arg("--print-logs")
         .arg("--cwd")
