@@ -845,7 +845,8 @@ Notes:
 - Default L8 tests and default `ah voice bench` coverage use fixture
   ASR/TTS/VAD and synthetic WAV input. They do not require microphone input,
   audio hardware, network access, downloads, or real ASR/TTS/VAD model files.
-- L9 and later milestones remain unchecked and unimplemented.
+- At the time of L8 completion, L9 and later milestones remained unchecked and
+  unimplemented.
 - Existing unrelated dirty `request.json` files were left untouched by the L8
   implementation.
 
