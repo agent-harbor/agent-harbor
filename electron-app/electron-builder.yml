@@ -189,8 +189,18 @@ win:
       arch:
         - x64
   icon: assets/icon.ico
-  # Bundle CLI binaries for ah webui subprocess and AgentFS WinFSP host
-  # Built by: cargo build --release --target x86_64-pc-windows-msvc -p ah-cli -p agentfs-winfsp-host
+  # Production code signing via CI uses the customSign.js hook (Azure Artifact Signing).
+  # The hook is activated by setting AZURE_CODE_SIGNING_ENDPOINT in the environment;
+  # otherwise electron-builder falls back to WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD for
+  # local dev (self-signed cert from `just user-setup`). See
+  # docs/contributors/how-to-set-up-production-code-signing.md.
+  signtoolOptions:
+    sign: build-resources/customSign.js
+  # Bundle CLI binaries for ah webui subprocess, AgentFS WinFSP host, and the
+  # Windows sandbox interpose shim DLL (required for sandbox sessions per
+  # specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components).
+  # Built by: cargo build --release --target x86_64-pc-windows-msvc \
+  #   -p ah-cli -p agentfs-winfsp-host -p llm-api-proxy -p ah-sandbox-interpose-shim
   extraResources:
     # M3: ah-lib standard library (review agents, skills, agent prompts, workflows)
     - from: ../ah-lib
@@ -209,6 +219,13 @@ win:
       to: cli/agentfs-winfsp-host.exe
       filter:
         - '**/*'
+    # Sandbox interpose DLL injected into sandboxed processes for filesystem,
+    # network, and process API hooks. The cdylib produced by cargo is named
+    # ah_sandbox_interpose_shim.dll (underscores per Rust convention).
+    - from: ../target/x86_64-pc-windows-msvc/release/ah_sandbox_interpose_shim.dll
+      to: cli/ah_sandbox_interpose_shim.dll
+      filter:
+        - '**/*'
 
 nsis:
   oneClick: false
@@ -219,6 +236,12 @@ nsis:
   uninstallerIcon: assets/icon.ico
   license: ../LICENSE
   runAfterFinish: true
+  # Custom NSIS script that checks for the WinFsp driver at install time.
+  # AgentFS on Windows is hosted by WinFsp (see specs/Public/AgentFS/AgentFS-WinFsp-Adapter.md
+  # and specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3 Prerequisites).
+  # The check is non-fatal — it warns the user and provides the install URL
+  # so the GUI still opens and tells the user what to do.
+  include: build-resources/installer.nsh
 
 msi:
   oneClick: false
