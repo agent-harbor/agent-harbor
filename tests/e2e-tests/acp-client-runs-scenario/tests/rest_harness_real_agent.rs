@@ -21,7 +21,7 @@ use acp_client_runs_scenario::test_harness::TestHarness;
 use acp_client_runs_scenario::{RestTaskHarnessBuilder, SpawnMode};
 use ah_domain_types::AcpLaunchCommand;
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
