@@ -562,13 +562,18 @@ $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$pythonRuntimeTarget\
 
 # AI coding-agent shims live under $customToolsDir (already on PATH).
 # Sentinel paths used to decide whether to trigger windows-diy-sync.ps1.
-# The .cmd shims forward to executables under $InstallRoot\<tool>\<version>\.
-$opencodeShim = Join-Path $customToolsDir "opencode-local.cmd"
-$codexShim = Join-Path $customToolsDir "codex.cmd"
-$codexAcpShim = Join-Path $customToolsDir "codex-acp.cmd"
-$claudeShim = Join-Path $customToolsDir "claude.cmd"
+# Native-binary agents (opencode, codex, codex-acp, claude, goose) live as
+# real `.exe` files so `Command::new(name)` from Rust spawns them as the
+# direct child without a cmd.exe interposer — see Install-ExeShim in
+# windows-diy-sync.ps1 for why this matters for test cleanup. Only the
+# Node-based claude-code-acp wrapper still goes through a `.cmd` shim
+# (it has to call node.exe with the script path).
+$opencodeShim = Join-Path $customToolsDir "opencode-local.exe"
+$codexShim = Join-Path $customToolsDir "codex.exe"
+$codexAcpShim = Join-Path $customToolsDir "codex-acp.exe"
+$claudeShim = Join-Path $customToolsDir "claude.exe"
 $claudeCodeAcpShim = Join-Path $customToolsDir "claude-code-acp.cmd"
-$gooseShim = Join-Path $customToolsDir "goose-local.cmd"
+$gooseShim = Join-Path $customToolsDir "goose-local.exe"
 
 # WinFsp detection (installed by MSI to Program Files)
 $winfspVersion = $versions["DIY_WINFSP_VERSION"]
