@@ -4,7 +4,7 @@ status: In Progress
 last_updated: 2026-05-18
 ---
 
-<!-- cspell:words fontconfig -->
+<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS WER CER -->
 
 # Voice Local Backends Status
 
@@ -14,7 +14,7 @@ Tracks implementation progress for
 ## Milestone Status
 
 - [x] L1 - Backend Contracts And Registry
-- [ ] L2 - Synthetic Audio Fixtures And Metrics
+- [x] L2 - Synthetic Audio Fixtures And Metrics
 - [ ] L3 - Hardened Whisper Local ASR
 - [ ] L4 - Local TTS Baseline
 - [ ] L5 - VAD And End-Of-Utterance
@@ -110,14 +110,96 @@ Verification commands run:
     hook environment. The SPDX hook also refused to finalize against unstaged
     edits. `git diff --check` passed afterward.
 
-No L2 or later milestone work is marked complete.
+No L3 or later milestone work is marked complete.
+
+## L2 Completion Notes
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Added a reusable synthetic voice fixture manifest and deterministic fixture
+  generation API that writes clean fixture TTS WAV artifacts.
+- Added the default L2 clean fixture phrase set covering `Harbor, please ...`
+  leader stripping, project terms (`AgentFS`, `ACP`, `MCP`, `Slint`, `ZFS`,
+  and `WebUI`), feedback responses, and manager task kickoff prompts.
+- Added BLAKE3 hash manifests, WAV integrity metadata, aggregate evidence
+  hashes, and stable pretty JSON evidence output for fixture generation runs.
+- Added WER, CER, domain-term recovery, and latency metric helpers for future
+  benchmark and CLI reuse.
+- Added leader phrase stripping helpers covering default `Harbor, please ...`
+  matching, rejection reasons, punctuation, and whitespace.
+- Added fixture-backed clean TTS-to-ASR coverage that does not require a real
+  microphone, real TTS model, real ASR model, downloads, network, or
+  `local-whisper`.
+- Tracked future real-spoken corpus expansion as production-hardening only; it
+  is not an MVP blocker for the local backend path.
+
+Changed files for L2:
+
+- `Cargo.lock`
+- `crates/ah-voice/Cargo.toml`
+- `crates/ah-voice/src/leader.rs`
+- `crates/ah-voice/src/lib.rs`
+- `crates/ah-voice/src/metrics.rs`
+- `crates/ah-voice/src/synthetic.rs`
+- `crates/ah-voice/tests/local_backend_l2.rs`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run:
+
+- `cargo fmt --package ah-voice`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 44 tests passed, 0 skipped.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `prek run`
+  - Result: passed. The hook runner reported no files to check because it
+    stashed unstaged working-tree changes before running unstaged-aware hooks.
+- `prek run --files Cargo.lock crates/ah-voice/Cargo.toml crates/ah-voice/src/leader.rs crates/ah-voice/src/lib.rs crates/ah-voice/src/metrics.rs crates/ah-voice/src/synthetic.rs crates/ah-voice/tests/local_backend_l2.rs specs/Public/Voice-Local-Backends.status.md`
+  - Result: failed outside L2 logic. The `clippy` hook failed building
+    `ah-tier1` because `fontconfig.pc` was not found by pkg-config in this
+    hook environment. Other hooks continued; `cspell`, Markdown lint,
+    Prettier, `cargo fmt`, and Taplo passed. The SPDX hook also refused to
+    finalize against unstaged edits. `git diff --check` passed afterward.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md`
+  - Result: passed.
+
+Independent review verification on 2026-05-18:
+
+- `cargo fmt --package ah-voice --check`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: 44 tests passed, 0 skipped.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `git diff --check`
+  - Result: passed.
+- `prek run --files Cargo.lock crates/ah-voice/Cargo.toml crates/ah-voice/src/leader.rs crates/ah-voice/src/lib.rs crates/ah-voice/src/metrics.rs crates/ah-voice/src/synthetic.rs crates/ah-voice/tests/local_backend_l2.rs specs/Public/Voice-Local-Backends.status.md`
+  - Result: failed outside L2 logic. The `clippy` hook failed building
+    `ah-tier1` because `fontconfig.pc` was not found by pkg-config in this
+    hook environment. Other scoped hooks passed except the SPDX hook, which
+    refused to finalize against unstaged L2 edits; the files already contain
+    SPDX headers and no extra hook edits remained in the working tree.
+- `prek run`
+  - Result: passed but not meaningful for L2 validation because `prek` stashed
+    all unstaged changes and then found no files to check.
+- `just test-rust`
+  - Result: failed outside L2 logic after running 12983 tests: 12967 passed,
+    11 failed, 5 timed out, and 67 were reported skipped by nextest. The
+    failing/time-out tests were outside `ah-voice`: REST parity/OpenAPI/coverage
+    gates, AgentFS provider support, PTY resource catalog coverage, editor
+    retarget documentation/e2e tests, and ACP model merge coverage.
 
 ## Open Follow-Ups
 
 - Track the unrelated full-suite failures and the `prek --files` fontconfig hook
-  environment issue separately; neither failure is caused by L1 voice backend
-  code.
-- L2 should add synthetic audio fixture generation, metrics, and fixture
-  artifact integrity checks.
+  environment issue separately; neither failure is caused by L1/L2 voice
+  backend code.
+- Expand from deterministic clean fixture audio to a real-spoken corpus during
+  production hardening; this is not an MVP blocker.
 - L3 should wrap the existing Whisper provider as a registry-backed
   `AsrBackend` with model manifest and missing-model error coverage.

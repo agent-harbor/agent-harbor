@@ -11,10 +11,13 @@ pub mod channel;
 pub mod config;
 pub mod correction;
 pub mod fixtures;
+pub mod leader;
+pub mod metrics;
 pub mod model_manager;
 pub mod pipeline;
 pub mod recorder;
 pub mod registry;
+pub mod synthetic;
 pub mod transcript;
 pub mod transcription;
 #[cfg(feature = "local-whisper")]
@@ -27,8 +30,20 @@ pub use backend::{
 pub use config::VoiceConfig;
 pub use correction::DomainErrorCorrector;
 pub use fixtures::{FixtureAsrBackend, FixtureTtsBackend, FixtureVadBackend};
+pub use leader::{
+    LeaderPhraseConfig, LeaderPhraseRejectReason, LeaderPhraseResult, strip_leader_phrase,
+};
+pub use metrics::{
+    DomainTermRecoveryEntry, DomainTermRecoveryMetrics, ErrorRateMetrics, LatencyMetrics,
+    character_error_rate, domain_term_recovery, latency_metrics, word_error_rate,
+};
 pub use recorder::AudioRecorder;
 pub use registry::VoiceBackendRegistry;
+pub use synthetic::{
+    FixtureArtifactEvidence, FixtureRunEvidence, SyntheticVoiceManifest, SyntheticVoicePhrase,
+    SyntheticVoicePhraseCategory, WavFixtureIntegrity, generate_synthetic_voice_fixtures,
+    inspect_wav_bytes,
+};
 pub use transcript::{Transcript, TranscriptSegment, TranscriptTiming};
 pub use transcription::TranscriptionProvider;
 
@@ -43,6 +58,8 @@ pub enum VoiceError {
     Model(String),
     #[error("Configuration error: {0}")]
     Config(String),
+    #[error("Serialization error: {0}")]
+    Serialization(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
