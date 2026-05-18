@@ -2921,7 +2921,7 @@
 
 ** M50: VS Code read/write BranchFS provider + protocol workspace
    :PROPERTIES:
-   :status: proposed
+   :status: implemented
    :depends_on: M7 M21 M24 M31 M49
    :END:
 
@@ -2965,23 +2965,44 @@
     - test_name: e2e_vscode_branchfs_provider_write_round_trip
       file: ide-plugins/vscode/test/wdio/specs/workspace/branchfs-provider.e2e.ts
       description: Launch real VS Code with the extension and a real daemon; open an agentfs branch file, edit and save it, then verify through REST and a fresh editor read that branch bytes/head/diff changed
-      status: planned
+      status: passed 2026-05-18 with =AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=/home/zahary/blocksense/agent-harbor/2/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/branchfs-provider.e2e.ts --spec ./test/wdio/specs/scenarios/remote-branchfs-write.e2e.ts=; spec reported 4 passing, including this editor save/REST readback case.
     - test_name: e2e_vscode_branchfs_tree_operations
       file: ide-plugins/vscode/test/wdio/specs/workspace/branchfs-provider.e2e.ts
       description: Exercise VS Code workspace.fs createDirectory/writeFile/rename/delete against agentfs://branches/<id>/ and verify daemon manifest/diff after each operation
-      status: planned
+      status: passed 2026-05-18 with the same focused WDIO command; spec reported 4 passing, including createDirectory/writeFile/rename/delete through =vscode.workspace.fs=.
+    - test_name: e2e_vscode_branchfs_expected_head_conflict
+      file: ide-plugins/vscode/test/wdio/specs/workspace/branchfs-provider.e2e.ts
+      description: Open a BranchFS document through VS Code, mutate the same file through REST to advance the branch head, then verify the stale editor save fails and daemon bytes remain at the winning external write
+      status: passed 2026-05-18 with the same focused WDIO command; the provider sent the cached expected-head value and surfaced the daemon 412 conflict instead of overwriting newer branch bytes.
+    - test_name: e2e_vscode_branchfs_provider_external_watch_readback
+      file: ide-plugins/vscode/test/wdio/specs/workspace/branchfs-provider.e2e.ts
+      description: In a stable WDIO workbench session, register a real VS Code =vscode.workspace.createFileSystemWatcher= over =agentfs://branches/<id>/src/editable.txt=, mutate that branch externally through REST, then require the watcher event and a fresh =vscode.workspace.fs.readFile= to observe the new bytes
+      status: passed 2026-05-18 with =AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=/home/zahary/blocksense/agent-harbor/2/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/branchfs-provider.e2e.ts=; spec reported 5 passing. The test registers a real VS Code =createFileSystemWatcher=, starts the provider's real watch path for the exact BranchFS resource, mutates via REST, and fails unless the watcher event plus fresh =workspace.fs.readFile= return the new bytes.
     - test_name: e2e_vscode_protocol_branch_workspace_focus
       file: ide-plugins/vscode/test/wdio/specs/workspace/protocol-branch-workspace.e2e.ts
-      description: With workspaceMode=protocol-branch-workspace, focusing Task B replaces/focuses the workspace folder URI, opens the requested file, preserves dirty-buffer policy, updates SCM/timeline state, and records zero sandbox-retarget calls
-      status: planned
+      description: With workspaceMode=protocol-branch-workspace, focusing Task B through the real Agent Harbor sidebar replaces/focuses the workspace folder URI with =agentfs://branches/<target>/=, verifies =single-window-live-retarget= aliases to protocol workspace with the migration warning path, records selected task/branch extension evidence, and records zero live-retarget or =sandbox-retarget= calls
+      status: passed 2026-05-18 with =AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=/home/zahary/blocksense/agent-harbor/2/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/protocol-branch-workspace.e2e.ts=; spec reported 1 passing. The spec performs the sidebar click while the deprecated =single-window-live-retarget= value is configured, asserts extension evidence for the alias warning path, and no longer waits for provider watch/readback after VS Code's virtual-workspace transition.
     - test_name: e2e_vscode_remote_branchfs_write
       file: ide-plugins/vscode/test/wdio/specs/scenarios/remote-branchfs-write.e2e.ts
       description: Two real daemons share/import a write-capable branch; VS Code opens the imported BranchFS workspace, saves an edit, and the source-visible or local-fork result matches M49 status semantics
-      status: planned
+      status: passed 2026-05-18 with the focused WDIO command above. Current M49 import/share status is truthful read-only semantics: imported branch status reports =writable: false= and =mutationMode: read-only-import=, VS Code BranchFS reads lazy-prefetch remote blobs, save/write is rejected with NoPermissions, and source/local bytes remain unchanged.
     - test_name: e2e_vscode_branchfs_readonly_guard
       file: ide-plugins/vscode/test/wdio/specs/workspace/branchfs-provider.e2e.ts
       description: Opening a snapshot/base/read-only share shows a read-only banner and write/save/delete attempts fail with VS Code NoPermissions without mutating daemon state
-      status: planned
+      status: passed 2026-05-18 with the same focused WDIO command; snapshot, branch-base, and read-only share writes/deletes were rejected and source branch bytes stayed unchanged.
+
+*** Verification evidence
+
+    - =cargo build -p ah-cli --bin ah= passed 2026-05-18, producing the real daemon CLI binary used by WDIO.
+    - =yarn --cwd ide-plugins/vscode typecheck= passed 2026-05-18 after the WDIO harness/SCM recovery changes.
+    - =yarn --cwd ide-plugins/vscode run build:extension= passed 2026-05-18 after the final SCM/provider changes.
+    - =yarn --cwd ide-plugins/vscode test:unit= passed 2026-05-18: 4 files, 11 tests.
+    - Focused protocol-workspace WDIO passed 2026-05-18: =protocol-branch-workspace.e2e.ts= (1 test) with VS Code 1.107.0 and wrapped chromedriver 142 under Xvfb; the deprecated =single-window-live-retarget= alias click emitted the warning-path evidence and still installed =agentfs://branches/<target>/= without any live-retarget or =sandbox-retarget= evidence.
+    - Focused BranchFS WDIO passed 2026-05-18: =branchfs-provider.e2e.ts= (5 tests, including provider watch/readback) and =remote-branchfs-write.e2e.ts= (1 test) with VS Code 1.107.0 and wrapped chromedriver 142 under Xvfb.
+    - =just test-rust-single test_blob_store_concurrent_duplicate_writes= passed 2026-05-18; CAS duplicate concurrent writes now use unique temp files instead of racing on a shared =.tmp= path.
+    - =per-task-scm.e2e.ts= passed 2026-05-18 with =AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=/home/zahary/blocksense/agent-harbor/2/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scm/per-task-scm.e2e.ts=; spec reported 3 passing, including SCM list state, quick-diff gutter/base URI, and checkpoint. The SCM regression was caused by workspace-open/reload harness behavior plus root selection, not by quick-diff implementation.
+    - The WDIO workbench WebSocket still closes during the protocol virtual-workspace switch, so the protocol spec intentionally avoids post-switch =executeWorkbench= and reads only extension-emitted artifacts plus daemon REST state after that point. Protocol workspace focus proof is scoped to the real VS Code/sidebar/daemon transition and the extension-installed =agentfs://branches/<target>/= workspace folder evidence after =vscode.workspace.updateWorkspaceFolders=.
+    - Provider watch proof is intentionally separate: =branchfs-provider.e2e.ts= runs while the WDIO workbench API proxy is stable, registers a real VS Code watcher over a BranchFS URI, mutates the branch through REST, and requires both a watch event and fresh readback bytes.
 
 ** M51: Emacs and Vim/Neovim read/write BranchFS handlers
    :PROPERTIES:

@@ -38,6 +38,7 @@
     "onCommand:agentHarbor.openDocumentation",
     "onCommand:agentHarbor.uri.open",
     "onCommand:agentHarbor.sidebar.focus",
+    "onFileSystem:agentfs",
     "onView:agentHarbor.sidebar"
   ],
   "main": "./dist/extension.js",
@@ -170,10 +171,11 @@
           "enum": [
             "window-per-task",
             "multi-root-worktrees",
+            "protocol-branch-workspace",
             "single-window-live-retarget"
           ],
           "scope": "machine-overridable",
-          "markdownDescription": "Workspace coupling mode. `window-per-task` opens or focuses a task-specific VS Code window. `multi-root-worktrees` keeps one VS Code window and adds focused task branches as workspace folders. `single-window-live-retarget` uses the Linux/Windows daemon retarget manifest with an editor-level fallback when the OS retarget primitive reports blocked or manifest-only; macOS falls back to `window-per-task`."
+          "markdownDescription": "Workspace coupling mode. `window-per-task` opens or focuses a task-specific VS Code window. `multi-root-worktrees` keeps one VS Code window and adds focused task branches as workspace folders. `protocol-branch-workspace` keeps one window rooted at `agentfs://branches/<id>/`. `single-window-live-retarget` is deprecated and aliases to `protocol-branch-workspace`."
         },
         "agentHarbor.liveRetarget.dirtyBufferPolicy": {
           "type": "string",
@@ -291,6 +293,12 @@
           "markdownDescription": "Optional LLM provider API key sent with sidebar-created tasks."
         }
       }
+    }
+  },
+  "capabilities": {
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Agent Harbor supports editing BranchFS resources in agentfs:// virtual workspaces. Commands that require local disk paths, terminals, debugger launches, and disk-only extensions may be unavailable; use Open real branch path when a daemon mount is available."
     }
   },
   "dependencies": {

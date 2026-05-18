@@ -14,6 +14,7 @@ import type { SSEClient } from '@agent-harbor/sse-client';
 import * as vscode from 'vscode';
 
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
+import { writeE2eEvidenceSync } from './e2e-evidence.js';
 import type { AgentHarborExtensionDiagnostics, AgentHarborExtensionApi } from './extension.js';
 import type { GracefulRefreshVM } from './graceful-refresh.js';
 import { sidebarFocusCommandSequence } from './sidebar-focus.js';
@@ -109,6 +110,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function stringProperty(
+  record: Record<string, unknown>,
+  camel: string,
+  snake?: string,
+): string | undefined {
+  const value = record[camel] ?? (snake !== undefined ? record[snake] : undefined);
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function sessionWorkspacePath(session: Record<string, unknown>): string | undefined {
+  const workspace = session['workspace'];
+  if (isRecord(workspace)) {
+    const mountPath = stringProperty(workspace, 'mountPath', 'mount_path');
+    if (mountPath !== undefined) {
+      return mountPath;
+    }
+  }
+  return stringProperty(session, 'workspacePath', 'workspace_path');
+}
+
+function newestBranch(branches: unknown[]): Record<string, unknown> | undefined {
+  return branches.filter(isRecord).sort((left, right) => {
+    const leftUpdated = stringProperty(left, 'updatedAt', 'updated_at') ?? '';
+    const rightUpdated = stringProperty(right, 'updatedAt', 'updated_at') ?? '';
+    const leftCreated = stringProperty(left, 'createdAt', 'created_at') ?? '';
+    const rightCreated = stringProperty(right, 'createdAt', 'created_at') ?? '';
+    return (
+      rightUpdated.localeCompare(leftUpdated) ||
+      rightCreated.localeCompare(leftCreated) ||
+      (stringProperty(right, 'id') ?? '').localeCompare(stringProperty(left, 'id') ?? '')
+    );
+  })[0];
+}
+
 function serializeError(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
@@ -131,7 +166,10 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       'getDiagnostics' | 'refreshDaemonStatus'
     >,
     private readonly windowBroker: Pick<EditorWindowBroker, 'focusOrOpenTaskBranch'>,
-    private readonly workspaceFolders: Pick<WorkspaceFoldersVM, 'focusTaskBranch' | 'mode'>,
+    private readonly workspaceFolders: Pick<
+      WorkspaceFoldersVM,
+      'focusTaskBranch' | 'focusProtocolTaskBranch' | 'mode'
+    >,
     private readonly gracefulRefresh: Pick<
       GracefulRefreshVM,
       'focusTaskBranch' | 'recordMacModelAFallback'
@@ -368,6 +406,13 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       );
     }
 
+    if (method === 'listSessions') {
+      const value = await client.rest.listSessions(
+        ...(args as Parameters<typeof client.rest.listSessions>),
+      );
+      return this.enrichListSessionsWithBranches(client, value);
+    }
+
     if (!ALLOWED_REST_METHODS.has(method)) {
       throw new Error(`REST method ${method} is not available to the sidebar`);
     }
@@ -383,6 +428,48 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
     return fn.apply(client.rest, args);
   }
 
+  private async enrichListSessionsWithBranches(
+    client: AgentHarborDaemonClient,
+    response: unknown,
+  ): Promise<unknown> {
+    if (!isRecord(response) || !Array.isArray(response['items'])) {
+      return response;
+    }
+
+    const items = await Promise.all(
+      response['items'].map(async item => {
+        if (!isRecord(item)) {
+          return item;
+        }
+        if (stringProperty(item, 'agentfsBranchId', 'agentfs_branch_id') !== undefined) {
+          return item;
+        }
+
+        const sessionId = stringProperty(item, 'id');
+        const candidates: unknown[] = [];
+        if (sessionId !== undefined) {
+          const branches = await client.rest.listAgentFsBranches({ sessionId });
+          candidates.push(...branches.branches);
+        }
+
+        const branch =
+          newestBranch(candidates) ??
+          (await (async () => {
+            const workspacePath = sessionWorkspacePath(item);
+            if (workspacePath === undefined) {
+              return undefined;
+            }
+            const branches = await client.rest.listAgentFsBranches({ workspacePath });
+            return newestBranch(branches.branches);
+          })());
+        const branchId = branch === undefined ? undefined : stringProperty(branch, 'id');
+        return branchId === undefined ? item : { ...item, agentfsBranchId: branchId };
+      }),
+    );
+
+    return { ...response, items };
+  }
+
   private async focusOrOpenTaskBranch(args: unknown[]): Promise<unknown> {
     const [request] = args;
     if (!isRecord(request)) {
@@ -396,20 +483,38 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       branchPath,
       ...(typeof request['taskId'] === 'string' ? { taskId: request['taskId'] } : {}),
       ...(typeof request['branchId'] === 'string' ? { branchId: request['branchId'] } : {}),
+      ...(typeof request['filePath'] === 'string' ? { filePath: request['filePath'] } : {}),
       ...(typeof request['forceNewWindow'] === 'boolean'
         ? { forceNewWindow: request['forceNewWindow'] }
         : {}),
     };
     const mode = this.workspaceFolders.mode();
+    const configuredWorkspaceMode = vscode.workspace
+      .getConfiguration('agentHarbor')
+      .get<string>('workspaceMode', 'window-per-task');
+    writeE2eEvidenceSync('webview-focus-or-open-task-branch', {
+      kind: 'webview-focus-or-open-task-branch',
+      mode,
+      configuredWorkspaceMode,
+      payload,
+    });
     if (mode === 'multi-root-worktrees') {
       return this.workspaceFolders.focusTaskBranch(payload);
     }
-    if (mode === 'single-window-live-retarget' && payload.forceNewWindow !== true) {
-      if (process.platform === 'darwin') {
-        this.gracefulRefresh.recordMacModelAFallback(payload);
-        return this.windowBroker.focusOrOpenTaskBranch(payload);
+    if (mode === 'protocol-branch-workspace' && payload.forceNewWindow !== true) {
+      if (configuredWorkspaceMode === 'single-window-live-retarget') {
+        writeE2eEvidenceSync('deprecated-live-retarget-alias-warning', {
+          kind: 'deprecated-live-retarget-alias-warning',
+          mode,
+          configuredWorkspaceMode,
+          taskId: payload.taskId,
+          branchId: payload.branchId,
+        });
+        void vscode.window.showWarningMessage(
+          'Agent Harbor single-window-live-retarget is deprecated and now uses BranchFS protocol workspaces.',
+        );
       }
-      return this.gracefulRefresh.focusTaskBranch(payload);
+      return this.workspaceFolders.focusProtocolTaskBranch(payload);
     }
     return this.windowBroker.focusOrOpenTaskBranch(payload);
   }

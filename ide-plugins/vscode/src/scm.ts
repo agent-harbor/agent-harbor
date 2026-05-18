@@ -21,6 +21,8 @@ const SOURCE_CONTROL_ID = 'agent-harbor';
 const CHECKPOINT_COMMAND = 'agentHarbor.scm.checkpoint';
 const OPEN_CHANGE_COMMAND = 'agentHarbor.scm.openChange';
 const TEST_STATE_COMMAND = 'agentHarbor.test.scm.state';
+const TEST_CACHED_STATE_COMMAND = 'agentHarbor.test.scm.cachedState';
+const TEST_ACTIVE_STATE_COMMAND = 'agentHarbor.test.scm.activeState';
 const TEST_QUICK_DIFF_COMMAND = 'agentHarbor.test.scm.quickDiff';
 const TEST_SUBMIT_INPUT_COMMAND = 'agentHarbor.test.scm.submitInput';
 
@@ -34,6 +36,7 @@ interface FocusedScmState {
   sessionId: string;
   branchId: string;
   rootPath: string;
+  rootUri: vscode.Uri;
   baseSnapshotId: string;
   baseContentId: string;
   snapshotId: string;
@@ -52,6 +55,7 @@ interface SourceControlHandle {
   group: vscode.SourceControlResourceGroup;
   sessionId: string;
   rootPath: string;
+  rootUri: string;
   branchId: string;
 }
 
@@ -109,6 +113,8 @@ export interface AgentHarborScmDiagnostics {
 
 interface RefreshDiagnostics {
   rootPath?: string;
+  rootUri?: string;
+  protocolBranchId?: string;
   sessionCount: number;
   workspaceSessionCount: number;
   candidateCount: number;
@@ -128,11 +134,45 @@ function serializeError(error: unknown): string {
   return String(error);
 }
 
-function currentWorkspaceRoot(): string | undefined {
-  const folder = vscode.workspace.workspaceFolders?.find(
-    candidate => candidate.uri.scheme === 'file',
+interface WorkspaceContext {
+  rootPath: string;
+  rootUri: vscode.Uri;
+  protocolBranchId?: string;
+}
+
+function decodePathSegments(value: string): string {
+  return value
+    .split('/')
+    .filter(segment => segment.length > 0)
+    .map(decodeURIComponent)
+    .join('/');
+}
+
+function protocolBranchId(uri: vscode.Uri): string | undefined {
+  if (uri.scheme !== 'agentfs' || decodeURIComponent(uri.authority) !== 'branches') {
+    return undefined;
+  }
+  const [branchId] = decodePathSegments(uri.path).split('/').filter(Boolean);
+  return branchId && branchId.length > 0 ? branchId : undefined;
+}
+
+function currentWorkspaceContext(): WorkspaceContext | undefined {
+  const protocolFolder = vscode.workspace.workspaceFolders?.find(
+    candidate => protocolBranchId(candidate.uri) !== undefined,
   );
-  return folder?.uri.fsPath;
+  if (protocolFolder !== undefined) {
+    const branchId = protocolBranchId(protocolFolder.uri);
+    return {
+      rootPath: protocolFolder.uri.toString(),
+      rootUri: protocolFolder.uri,
+      ...(branchId !== undefined ? { protocolBranchId: branchId } : {}),
+    };
+  }
+
+  const folder = [...(vscode.workspace.workspaceFolders ?? [])]
+    .reverse()
+    .find(candidate => candidate.uri.scheme === 'file');
+  return folder === undefined ? undefined : { rootPath: folder.uri.fsPath, rootUri: folder.uri };
 }
 
 function normalizePathForCompare(value: string): string {
@@ -212,6 +252,16 @@ function taskIdentityForSession(session: Session, byId: Map<string, Session>): T
 }
 
 function relativePathFromUri(rootPath: string, uri: vscode.Uri): string | undefined {
+  if (uri.scheme === 'agentfs') {
+    const root = vscode.Uri.parse(rootPath);
+    const rootBranchId = protocolBranchId(root);
+    const uriBranchId = protocolBranchId(uri);
+    if (rootBranchId === undefined || uriBranchId !== rootBranchId) {
+      return undefined;
+    }
+    const [, ...rest] = decodePathSegments(uri.path).split('/').filter(Boolean);
+    return rest.join('/');
+  }
   if (uri.scheme !== 'file') {
     return undefined;
   }
@@ -226,6 +276,17 @@ function encodePathSegments(value: string): string {
   return value.split('/').map(encodeURIComponent).join('/');
 }
 
+function resourceUriForFile(
+  context: WorkspaceContext,
+  branchId: string,
+  file: SessionFileMetadata,
+): vscode.Uri {
+  if (context.protocolBranchId === branchId) {
+    return vscode.Uri.joinPath(context.rootUri, ...file.path.split('/').filter(Boolean));
+  }
+  return vscode.Uri.file(path.join(context.rootPath, file.path));
+}
+
 function originalResourceUri(
   branchId: string,
   sessionId: string,
@@ -238,7 +299,7 @@ function originalResourceUri(
     path: file.oldPath ?? file.path,
   });
   return vscode.Uri.parse(
-    `agentfs://${encodeURIComponent(`${branchId}-base`)}/${encodePathSegments(
+    `agentfs://branch-bases/${encodeURIComponent(branchId)}/${encodePathSegments(
       file.oldPath ?? file.path,
     )}?${query.toString()}`,
   );
@@ -309,10 +370,12 @@ export class AgentHarborScmController implements vscode.Disposable {
       vscode.commands.registerCommand(OPEN_CHANGE_COMMAND, (resource?: AgentHarborResourceState) =>
         this.openChange(resource),
       ),
-      vscode.commands.registerCommand(TEST_STATE_COMMAND, async () => {
-        await this.refreshNow();
+      vscode.commands.registerCommand(TEST_STATE_COMMAND, () => {
+        this.scheduleRefresh();
         return this.diagnostics();
       }),
+      vscode.commands.registerCommand(TEST_CACHED_STATE_COMMAND, () => this.diagnostics()),
+      vscode.commands.registerCommand(TEST_ACTIVE_STATE_COMMAND, () => this.activeDiagnostics()),
       vscode.commands.registerCommand(TEST_QUICK_DIFF_COMMAND, (uri: string) =>
         this.quickDiffForTest(uri),
       ),
@@ -371,6 +434,38 @@ export class AgentHarborScmController implements vscode.Disposable {
     };
   }
 
+  activeDiagnostics(): AgentHarborScmDiagnostics {
+    const state = this.activeState;
+    if (state === undefined) {
+      return {};
+    }
+    return {
+      active: {
+        taskId: state.task.id,
+        ...(state.task.title !== undefined ? { taskTitle: state.task.title } : {}),
+        sessionId: state.sessionId,
+        branchId: state.branchId,
+        rootPath: state.rootPath,
+        baseSnapshotId: state.baseSnapshotId,
+        baseContentId: state.baseContentId,
+        snapshotId: state.snapshotId,
+        snapshotContentId: state.snapshotContentId,
+        resourceCount: state.resources.length,
+        resources: state.resources.map(resource => ({
+          path: resource.metadata.path,
+          status: resource.metadata.status,
+          branchId: resource.branchId,
+          resourceUri: resource.resourceUri.toString(),
+          originalUri: resource.originalUri.toString(),
+          baseSnapshotId: resource.metadata.baseSnapshot.id,
+          baseContentId: resource.metadata.baseSnapshot.contentId,
+          snapshotId: resource.metadata.snapshot.id,
+          snapshotContentId: resource.metadata.snapshot.contentId,
+        })),
+      },
+    };
+  }
+
   private scheduleRefresh(): void {
     if (this.refreshInFlight) {
       return;
@@ -392,8 +487,8 @@ export class AgentHarborScmController implements vscode.Disposable {
   }
 
   private async refresh(): Promise<void> {
-    const rootPath = currentWorkspaceRoot();
-    if (rootPath === undefined) {
+    const context = currentWorkspaceContext();
+    if (context === undefined) {
       this.lastRefresh = {
         sessionCount: 0,
         workspaceSessionCount: 0,
@@ -408,7 +503,7 @@ export class AgentHarborScmController implements vscode.Disposable {
 
     try {
       const client = await this.daemonClient();
-      const nextState = await this.resolveFocusedState(client, rootPath);
+      const nextState = await this.resolveFocusedState(client, context);
       this.lastError = undefined;
       if (nextState === undefined) {
         this.activeState = undefined;
@@ -425,22 +520,34 @@ export class AgentHarborScmController implements vscode.Disposable {
 
   private async resolveFocusedState(
     client: AgentHarborDaemonClient,
-    rootPath: string,
+    context: WorkspaceContext,
   ): Promise<FocusedScmState | undefined> {
+    const { rootPath } = context;
     const sessionsResponse = await client.rest.listSessions({ perPage: 100 });
     const sessions = sessionsResponse.items;
     const byId = new Map(sessions.map(session => [session.id, session]));
     const skipped: RefreshDiagnostics['skipped'] = [];
-    const workspaceSessions = sessions.filter(session => {
-      const mountPath = workspaceMountPath(session);
-      return mountPath !== undefined && pathsEqual(mountPath, rootPath);
-    });
+    const workspaceSessions =
+      context.protocolBranchId === undefined
+        ? sessions.filter(session => {
+            const mountPath = workspaceMountPath(session);
+            return mountPath !== undefined && pathsEqual(mountPath, rootPath);
+          })
+        : sessions.filter(session => sessionBranchId(session) === context.protocolBranchId);
     const scopedSessions = workspaceSessions.length > 0 ? workspaceSessions : sessions;
 
     const states: FocusedScmState[] = [];
     let candidateCount = 0;
     for (const session of scopedSessions) {
-      const branchId = await this.resolveSessionBranchId(client, session, rootPath);
+      const branchId = await this.resolveSessionBranchId(client, session, context);
+      if (context.protocolBranchId !== undefined && branchId !== context.protocolBranchId) {
+        skipped.push({
+          sessionId: session.id,
+          ...(branchId !== undefined ? { branchId } : {}),
+          reason: 'different-protocol-branch',
+        });
+        continue;
+      }
       if (branchId === undefined) {
         const mountPath = workspaceMountPath(session);
         skipped.push({
@@ -477,7 +584,7 @@ export class AgentHarborScmController implements vscode.Disposable {
 
       const task = taskIdentityForSession(session, byId);
       const resources = files.items.map(file => {
-        const resourceUri = vscode.Uri.file(path.join(rootPath, file.path));
+        const resourceUri = resourceUriForFile(context, branchId, file);
         const originalUri = originalResourceUri(branchId, session.id, file);
         return {
           resourceUri,
@@ -503,6 +610,7 @@ export class AgentHarborScmController implements vscode.Disposable {
         sessionId: session.id,
         branchId,
         rootPath,
+        rootUri: context.rootUri,
         baseSnapshotId: files.baseSnapshot.id,
         baseContentId: files.baseSnapshot.contentId,
         snapshotId: files.snapshot.id,
@@ -513,6 +621,10 @@ export class AgentHarborScmController implements vscode.Disposable {
 
     this.lastRefresh = {
       rootPath,
+      rootUri: context.rootUri.toString(),
+      ...(context.protocolBranchId !== undefined
+        ? { protocolBranchId: context.protocolBranchId }
+        : {}),
       sessionCount: sessions.length,
       workspaceSessionCount: workspaceSessions.length,
       candidateCount,
@@ -531,7 +643,7 @@ export class AgentHarborScmController implements vscode.Disposable {
   private async resolveSessionBranchId(
     client: AgentHarborDaemonClient,
     session: Session,
-    rootPath: string,
+    context: WorkspaceContext,
   ): Promise<string | undefined> {
     const summaryBranchId = sessionBranchId(session);
     if (summaryBranchId !== undefined) {
@@ -542,7 +654,12 @@ export class AgentHarborScmController implements vscode.Disposable {
     if (sessionBranch !== undefined) {
       return sessionBranch.id;
     }
-    const workspaceBranches = await client.rest.listAgentFsBranches({ workspacePath: rootPath });
+    if (context.protocolBranchId !== undefined) {
+      return context.protocolBranchId;
+    }
+    const workspaceBranches = await client.rest.listAgentFsBranches({
+      workspacePath: context.rootPath,
+    });
     return newestAgentFsBranch(workspaceBranches.branches)?.id;
   }
 
@@ -552,13 +669,14 @@ export class AgentHarborScmController implements vscode.Disposable {
       this.sourceControl === undefined ||
       this.sourceControl.sessionId !== state.sessionId ||
       this.sourceControl.rootPath !== state.rootPath ||
+      this.sourceControl.rootUri !== state.rootUri.toString() ||
       this.sourceControl.branchId !== state.branchId
     ) {
       this.disposeSourceControl();
       const sourceControl = vscode.scm.createSourceControl(
         `${SOURCE_CONTROL_ID}.${state.task.id}`,
         label,
-        vscode.Uri.file(state.rootPath),
+        state.rootUri,
       );
       sourceControl.inputBox.placeholder = 'Checkpoint message';
       sourceControl.inputBox.visible = true;
@@ -579,6 +697,7 @@ export class AgentHarborScmController implements vscode.Disposable {
         group,
         sessionId: state.sessionId,
         rootPath: state.rootPath,
+        rootUri: state.rootUri.toString(),
         branchId: state.branchId,
       };
     }

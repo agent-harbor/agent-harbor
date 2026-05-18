@@ -17,6 +17,7 @@ export interface FocusOrOpenTaskBranchRequest {
   taskId?: string;
   branchPath: string;
   branchId?: string;
+  filePath?: string;
   forceNewWindow?: boolean;
   dryRun?: boolean;
 }

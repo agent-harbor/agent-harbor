@@ -39,7 +39,12 @@ import type {
   AgentFsBranchDiffResponse,
   AgentFsBranchFileDocument,
   AgentFsBranchInfo,
+  AgentFsBlobDocument,
+  AgentFsManifestQuery,
+  AgentFsManifestResponse,
   AgentFsBranchStatusResponse,
+  AgentFsPrefetchRequest,
+  AgentFsPrefetchResponse,
   BranchFsMoveRequest,
   BranchFsMutationResponse,
   AuthMessageResponse,
@@ -260,6 +265,23 @@ function encodeBranchFilePath(path: string): string {
     .split('/')
     .map(segment => encodeURIComponent(segment))
     .join('/');
+}
+
+function agentFsManifestQueryParams(query?: AgentFsManifestQuery): URLSearchParams {
+  const params = new URLSearchParams();
+  if (query?.prefix) {
+    params.set('prefix', query.prefix);
+  }
+  if (query?.limit !== undefined) {
+    params.set('limit', query.limit.toString());
+  }
+  if (query?.cursor) {
+    params.set('cursor', query.cursor);
+  }
+  if (query?.token) {
+    params.set('token', query.token);
+  }
+  return params;
 }
 
 function toBranchFsBodyInit(bytes: Blob | ArrayBuffer | Uint8Array | string): BodyInit {
@@ -2043,6 +2065,84 @@ export class ApiClient {
    */
   async getAgentFsBranchStatus(id: string): Promise<AgentFsBranchStatusResponse> {
     return this.request(`/agentfs/branches/${encodeURIComponent(id)}/status`);
+  }
+
+  /**
+   * Reads an AgentFS CAS blob by content hash.
+   */
+  async readAgentFsBlob(
+    algorithm: string,
+    hash: string,
+    token?: string,
+  ): Promise<AgentFsBlobDocument> {
+    const params = new URLSearchParams();
+    if (token) {
+      params.set('token', token);
+    }
+    const suffix = params.toString();
+    const response = await this.fetchFn(
+      `${this.baseUrl}/agentfs/blobs/${encodeURIComponent(algorithm)}/${encodeURIComponent(hash)}${suffix ? `?${suffix}` : ''}`,
+      { headers: { ...this.headers } },
+    );
+    if (!response.ok) {
+      throw await ApiClientError.fromResponse(response);
+    }
+
+    const document: AgentFsBlobDocument = {
+      blob: await response.blob(),
+      status: response.status,
+      headers: response.headers,
+    };
+    const contentType = response.headers.get('content-type');
+    if (contentType) document.contentType = contentType;
+    const contentLength = parseOptionalInteger(response.headers.get('content-length'));
+    if (contentLength !== undefined) document.contentLength = contentLength;
+    const responseAlgorithm = response.headers.get('x-ah-agentfs-algorithm');
+    if (responseAlgorithm) document.algorithm = responseAlgorithm;
+    const responseHash = response.headers.get('x-ah-agentfs-hash');
+    if (responseHash) document.hash = responseHash;
+    return document;
+  }
+
+  /**
+   * Reads the paginated AgentFS manifest for a branch head.
+   */
+  async getAgentFsBranchManifest(
+    id: string,
+    query?: AgentFsManifestQuery,
+  ): Promise<AgentFsManifestResponse> {
+    const params = agentFsManifestQueryParams(query);
+    const suffix = params.toString();
+    return this.request(
+      `/agentfs/branches/${encodeURIComponent(id)}/manifest${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
+  /**
+   * Reads the paginated AgentFS manifest for an immutable snapshot.
+   */
+  async getAgentFsSnapshotManifest(
+    id: string,
+    query?: AgentFsManifestQuery,
+  ): Promise<AgentFsManifestResponse> {
+    const params = agentFsManifestQueryParams(query);
+    const suffix = params.toString();
+    return this.request(
+      `/agentfs/snapshots/${encodeURIComponent(id)}/manifest${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
+  /**
+   * Prefetches blobs for an imported AgentFS branch into the local CAS.
+   */
+  async prefetchAgentFsBranch(
+    id: string,
+    request: AgentFsPrefetchRequest,
+  ): Promise<AgentFsPrefetchResponse> {
+    return this.request(`/agentfs/branches/${encodeURIComponent(id)}/prefetch`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use uuid::Uuid;
@@ -23,6 +24,7 @@ use uuid::Uuid;
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 const HASH_HEX_LEN: usize = 64;
 const IMPORT_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned by the CAS and identifier routines.
 #[derive(Debug, Error)]
@@ -832,7 +834,16 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         path: parent.to_path_buf(),
         source,
     })?;
-    let tmp = path.with_extension("tmp");
+    let counter = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "blob".into());
+    let tmp = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        counter
+    ));
     fs::write(&tmp, bytes).map_err(|source| CasError::Io {
         path: tmp.clone(),
         source,
@@ -889,6 +900,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::{Arc, Barrier};
 
     fn log_for(test_name: &str) -> tempfile::NamedTempFile {
         let mut log = tempfile::Builder::new()
@@ -952,6 +964,38 @@ mod tests {
         );
         writeln!(log, "small={} large={}", small_write.hash, large_write.hash)
             .expect("write test log");
+    }
+
+    #[test]
+    fn test_blob_store_concurrent_duplicate_writes() {
+        let mut log = log_for("test_blob_store_concurrent_duplicate_writes");
+        let temp = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(DiskBlobStore::new(temp.path().join("cas")).expect("store"));
+        let content = Arc::new(b"concurrent branchfs provider read".repeat(2048));
+        let barrier = Arc::new(Barrier::new(16));
+
+        let handles = (0..16)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                let content = Arc::clone(&content);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.write_blob(&content, BlobOrigin::Local)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut writes = Vec::new();
+        for handle in handles {
+            writes.push(handle.join().expect("join writer").expect("write blob"));
+        }
+        let hash = writes.first().expect("at least one write").hash.clone();
+        assert!(writes.iter().all(|write| write.hash == hash));
+        assert_eq!(store.read_blob(&hash).expect("read blob"), *content);
+        let metadata = store.read_metadata(&hash).expect("metadata");
+        assert!(metadata.writes >= 1);
+        writeln!(log, "hash={hash}").expect("write test log");
     }
 
     #[test]

@@ -4325,6 +4325,16 @@ export interface AgentFsBranchFileDocument {
   headers: Headers;
 }
 
+export interface AgentFsBlobDocument {
+  blob: Blob;
+  status: number;
+  contentType?: string;
+  contentLength?: number;
+  algorithm?: string;
+  hash?: string;
+  headers: Headers;
+}
+
 export interface BranchFsMoveRequest {
   from: string;
   to: string;
@@ -4349,6 +4359,38 @@ export interface BranchFsConflictMetadata {
   currentHeadSnapshotId: string;
   currentHeadContentId: string;
   expectedHead: string;
+}
+
+export interface AgentFsManifestQuery {
+  prefix?: string;
+  limit?: number;
+  cursor?: string;
+  token?: string;
+}
+
+export type AgentFsManifestEntryKind = 'file' | 'directory' | 'symlink';
+
+export interface AgentFsManifestEntry {
+  path: string;
+  kind: AgentFsManifestEntryKind;
+  hash: string;
+  size: number;
+  mode: number;
+  uid?: number;
+  gid?: number;
+  mtimeNanos?: number;
+}
+
+export interface AgentFsManifestResponse {
+  version: number;
+  sourceKind: string;
+  sourceId: string;
+  snapshotId: string;
+  algorithm: string;
+  manifestHash: string;
+  entries: AgentFsManifestEntry[];
+  totalEntries: number;
+  nextCursor?: string;
 }
 
 export interface AgentFsMaterializationStatus {
@@ -4402,6 +4444,20 @@ export interface AgentFsBranchStatusResponse {
   materialization: AgentFsMaterializationStatus;
   fetch: AgentFsFetchStatus;
   import?: AgentFsImportEvidence;
+}
+
+export interface AgentFsPrefetchRequest {
+  prefixes?: string[];
+  globs?: string[];
+  limit?: number;
+}
+
+export interface AgentFsPrefetchResponse {
+  branchId: string;
+  requestedBlobs: number;
+  fetchedBlobs: number;
+  bytesFetched: number;
+  alreadyLocalBlobs: number;
 }
 
 export interface CreateAgentFsImportRequest {

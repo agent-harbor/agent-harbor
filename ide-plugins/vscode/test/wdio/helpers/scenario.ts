@@ -58,6 +58,7 @@ export interface ScenarioDefinition {
   title: string;
   prompt: string;
   branchId?: string;
+  workspacePath?: string;
 }
 
 export const feedbackImmediateScenario: ScenarioDefinition & {
@@ -278,13 +279,14 @@ export function daemonBaseUrl(): string {
 
 export async function postSingleTaskScenario(
   evidenceName: string,
-  overrides: { taskAssertionId?: string; title?: string } = {},
+  overrides: { taskAssertionId?: string; title?: string; workspacePath?: string } = {},
 ): Promise<PostedScenarioTask> {
   return postEditorScenario(evidenceName, {
     scenarioFile: path.basename(scenarioPath),
     taskAssertionId: overrides.taskAssertionId ?? singleTaskScenario.taskAssertionId,
     title: overrides.title ?? singleTaskScenario.title,
     prompt: singleTaskScenario.prompt,
+    ...(overrides.workspacePath !== undefined ? { workspacePath: overrides.workspacePath } : {}),
   });
 }
 
@@ -295,7 +297,10 @@ export async function postEditorScenario(
   const selectedScenarioPath = path.join(scenarioDirectory, definition.scenarioFile);
   await fs.access(selectedScenarioPath);
   const llmMock = await LlmMockServer.start(evidenceName, selectedScenarioPath);
-  const workspacePath = await prepareWorkspace(evidenceName);
+  const workspacePath =
+    definition.workspacePath !== undefined
+      ? await prepareWorkspaceAt(definition.workspacePath)
+      : await prepareWorkspace(evidenceName);
   const evidenceDir = evidenceDirectory(evidenceName);
   await fs.mkdir(evidenceDir, { recursive: true });
 
@@ -873,6 +878,10 @@ function evidenceDirectory(name: string): string {
 async function prepareWorkspace(name: string): Promise<string> {
   const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '-');
   const workspacePath = await fs.mkdtemp(path.join(os.tmpdir(), `ah-vscode-${safeName}-`));
+  return prepareWorkspaceAt(workspacePath);
+}
+
+async function prepareWorkspaceAt(workspacePath: string): Promise<string> {
   await fs.mkdir(path.join(workspacePath, 'src'), { recursive: true });
   await fs.writeFile(
     path.join(workspacePath, 'Cargo.toml'),

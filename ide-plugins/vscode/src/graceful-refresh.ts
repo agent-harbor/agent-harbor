@@ -16,6 +16,7 @@ import type {
 import * as vscode from 'vscode';
 
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
+import { writeE2eEvidenceSync } from './e2e-evidence.js';
 import type { AgentHarborExtensionApi } from './extension.js';
 import type { FocusOrOpenTaskBranchRequest } from './window-broker.js';
 
@@ -240,7 +241,12 @@ export class GracefulRefreshVM implements vscode.Disposable {
     this.retargetCallCount = 0;
     this.workspaceFolderEvents = 0;
     this.fakeLspRestartCount = 0;
-    return this.diagnostics();
+    const diagnostics = this.diagnostics();
+    writeE2eEvidenceSync('live-retarget-reset', {
+      kind: 'live-retarget-reset',
+      diagnostics,
+    });
+    return diagnostics;
   }
 
   recordMacModelAFallback(request: FocusOrOpenTaskBranchRequest): GracefulRefreshResult {
@@ -276,6 +282,17 @@ export class GracefulRefreshVM implements vscode.Disposable {
   }
 
   async focusTaskBranch(request: FocusOrOpenTaskBranchRequest): Promise<GracefulRefreshResult> {
+    writeE2eEvidenceSync('live-retarget-focus-called', {
+      kind: 'live-retarget-focus-called',
+      taskId: request.taskId,
+      branchId: request.branchId,
+      branchPath: request.branchPath,
+      configuredWorkspaceMode: vscode.workspace
+        .getConfiguration('agentHarbor')
+        .get<string>('workspaceMode', 'window-per-task'),
+      retargetCallCount: this.retargetCallCount,
+    });
+
     if (process.platform === 'darwin') {
       return this.recordMacModelAFallback(request);
     }
@@ -332,6 +349,15 @@ export class GracefulRefreshVM implements vscode.Disposable {
     await this.closeEditorTabsUnder(previous.branchPath);
 
     this.retargetCallCount += 1;
+    writeE2eEvidenceSync('sandbox-retarget-call', {
+      kind: 'sandbox-retarget-call',
+      taskId,
+      fromTaskId: previous.taskId,
+      fromBranchId: previous.branchId,
+      toBranchId,
+      editorPid: process.pid,
+      retargetCallCount: this.retargetCallCount,
+    });
     const retarget = await client.rest.sandboxRetarget(taskId, {
       editor_pid: process.pid,
       current_branch_id: previous.branchId,

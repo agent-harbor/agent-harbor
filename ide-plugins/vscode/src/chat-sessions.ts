@@ -479,7 +479,7 @@ function originalResourceUri(
     path: sourcePath,
   });
   return vscode.Uri.parse(
-    `agentfs://${encodeURIComponent(`${branchId}-base`)}/${encodePathSegments(
+    `agentfs://branch-bases/${encodeURIComponent(branchId)}/${encodePathSegments(
       sourcePath,
     )}?${query.toString()}`,
   );

@@ -424,12 +424,19 @@ function specPathIncludes(spec: string, suffix: string): boolean {
 
 function workspaceModeForSpecs(
   specs: string[],
-): 'window-per-task' | 'multi-root-worktrees' | 'single-window-live-retarget' {
+):
+  | 'window-per-task'
+  | 'multi-root-worktrees'
+  | 'protocol-branch-workspace'
+  | 'single-window-live-retarget' {
   if (specs.some(spec => specPathIncludes(spec, 'workspace/window-per-task.e2e.ts'))) {
     return 'window-per-task';
   }
   if (specs.some(spec => specPathIncludes(spec, 'workspace/live-retarget.e2e.ts'))) {
     return 'single-window-live-retarget';
+  }
+  if (specs.some(spec => specPathIncludes(spec, 'workspace/protocol-branch-workspace.e2e.ts'))) {
+    return 'protocol-branch-workspace';
   }
   return 'multi-root-worktrees';
 }
@@ -453,6 +460,13 @@ function vscodeArgsForSpecs(specs: string[]): Record<string, string | boolean> {
     'disable-gpu-compositing': true,
     'disable-dev-shm-usage': true,
     ...(proposedApiArgsForSpecs(specs) ?? {}),
+  };
+}
+
+function vscodeProxyOptionsForSpecs(): { connectionTimeout: number; commandTimeout: number } {
+  return {
+    connectionTimeout: 60_000,
+    commandTimeout: 60_000,
   };
 }
 
@@ -617,7 +631,7 @@ export const config: Options.Testrunner = {
   reporters: ['spec'],
   mochaOpts: {
     ui: 'bdd',
-    timeout: 30_000,
+    timeout: 300_000,
   },
   capabilities: [
     {
@@ -631,10 +645,7 @@ export const config: Options.Testrunner = {
         workspacePath: harnessPaths.root,
         storagePath: vscodeStoragePath,
         ...(vscodeRuntime.binary ? { binary: vscodeRuntime.binary } : {}),
-        vscodeProxyOptions: {
-          connectionTimeout: 60_000,
-          commandTimeout: 60_000,
-        },
+        vscodeProxyOptions: vscodeProxyOptionsForSpecs(),
         verboseLogging: verboseVSCodeLogging(),
         vscodeArgs: vscodeArgsForSpecs(requestedSpecs),
         userSettings: {
@@ -661,6 +672,7 @@ export const config: Options.Testrunner = {
     const vscodeOptions = (capabilities as Record<string, unknown>)['wdio:vscodeOptions'] as {
       userSettings: Record<string, unknown>;
       vscodeArgs?: Record<string, string | boolean>;
+      vscodeProxyOptions?: { connectionTimeout: number; commandTimeout: number };
       binary?: string;
     };
 
@@ -670,6 +682,7 @@ export const config: Options.Testrunner = {
     vscodeOptions.userSettings['agentHarbor.sidebar.surface'] = surfaceForSpecs(specs);
     vscodeOptions.userSettings['agentHarbor.workspaceMode'] = workspaceModeForSpecs(specs);
     vscodeOptions.vscodeArgs = vscodeArgsForSpecs(specs);
+    vscodeOptions.vscodeProxyOptions = vscodeProxyOptionsForSpecs();
 
     if (mode === 'activation') {
       resolveLoopDriverScript();

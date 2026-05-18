@@ -7,6 +7,37 @@ import { $, $$, browser } from '@wdio/globals';
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
 
+function isSessionReloadError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    message.includes('Connection closed. Code: 1006') ||
+    message.includes('invalid session id') ||
+    message.includes('target frame detached') ||
+    message.includes('browser has closed the connection') ||
+    message.includes('not connected to DevTools') ||
+    message.includes('Remote command timeout exceeded') ||
+    message.includes('ECONNREFUSED') ||
+    message === 'Timeout'
+  );
+}
+
+async function reloadStaleSession(): Promise<void> {
+  let lastError: unknown;
+  for (const delayMs of [500, 1500, 2500]) {
+    await browser.pause(delayMs);
+    try {
+      await browser.reloadSession();
+      return;
+    } catch (error) {
+      if (!isSessionReloadError(error)) {
+        throw error;
+      }
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
 export interface TimelineCardSnapshot {
   id: string;
   type: string;
@@ -86,18 +117,49 @@ async function switchToFrameContaining(selector: string, depth = 0): Promise<boo
 
 export class AgentHarborSidebar {
   static async open(): Promise<AgentHarborSidebar> {
-    await browser.executeWorkbench(async vscode => {
-      try {
-        await vscode.commands.executeCommand('workbench.view.extension.agentHarbor');
-        await vscode.commands.executeCommand('agentHarbor.sidebar.focus');
-      } catch (error) {
-        return { error: error instanceof Error ? error.message : String(error) };
-      }
-      return null;
-    });
     const sidebar = new AgentHarborSidebar();
-    await sidebar.waitForRoot();
-    return sidebar;
+    const openInCurrentWindow = async () => {
+      await browser.switchToFrame(null);
+      await browser.executeWorkbench(async vscode => {
+        try {
+          await vscode.commands.executeCommand('workbench.view.extension.agentHarbor');
+          await vscode.commands.executeCommand('agentHarbor.sidebar.focus');
+        } catch (error) {
+          return { error: error instanceof Error ? error.message : String(error) };
+        }
+        return null;
+      });
+      await sidebar.waitForRoot(5_000);
+    };
+
+    try {
+      await openInCurrentWindow();
+      return sidebar;
+    } catch (firstError) {
+      if (isSessionReloadError(firstError)) {
+        await reloadStaleSession();
+      }
+      let handles: string[];
+      try {
+        handles = await browser.getWindowHandles();
+      } catch (handleError) {
+        if (!isSessionReloadError(handleError)) {
+          throw handleError;
+        }
+        await reloadStaleSession();
+        handles = await browser.getWindowHandles();
+      }
+      for (const handle of handles) {
+        try {
+          await browser.switchToWindow(handle);
+          await openInCurrentWindow();
+          return sidebar;
+        } catch {
+          // Try every VS Code window because protocol workspace reloads can shift focus.
+        }
+      }
+      throw firstError;
+    }
   }
 
   async inWebview<T>(fn: () => Promise<T>): Promise<T> {

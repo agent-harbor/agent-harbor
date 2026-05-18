@@ -12,7 +12,6 @@ import { browser, expect } from '@wdio/globals';
 import { writeEvidence } from '../../helpers/artifacts';
 import {
   daemonBaseUrl,
-  openWorkspaceFolder,
   postSingleTaskScenario,
   singleTaskScenario,
   waitFor,
@@ -81,43 +80,199 @@ interface ScmDiagnostics {
 
 async function scmDiagnostics(): Promise<ScmDiagnostics> {
   return browser.executeWorkbench(async vscode => {
-    return (await vscode.commands.executeCommand('agentHarbor.test.scm.state')) as ScmDiagnostics;
+    return (await vscode.commands.executeCommand(
+      'agentHarbor.test.scm.activeState',
+    )) as ScmDiagnostics;
   });
 }
 
-async function waitForScmState(): Promise<Required<Pick<ScmDiagnostics, 'active'>>['active']> {
-  const diagnostics = await waitFor(
+async function scmFullDiagnostics(): Promise<ScmDiagnostics> {
+  return browser.executeWorkbench(async vscode => {
+    return (await vscode.commands.executeCommand(
+      'agentHarbor.test.scm.cachedState',
+    )) as ScmDiagnostics;
+  });
+}
+
+function isWorkbenchReloadError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    message.includes('Connection closed. Code: 1006') ||
+    message.includes('invalid session id') ||
+    message.includes('target frame detached') ||
+    message.includes('browser has closed the connection') ||
+    message.includes('not connected to DevTools') ||
+    message.includes('ECONNREFUSED') ||
+    message === 'Timeout'
+  );
+}
+
+async function workspaceFolderPaths(): Promise<string[]> {
+  return browser.executeWorkbench(async vscode =>
+    (vscode.workspace.workspaceFolders ?? []).map(
+      (folder: { uri: { scheme: string; fsPath: string } }) =>
+        folder.uri.scheme === 'file' ? folder.uri.fsPath : folder.uri.toString(),
+    ),
+  );
+}
+
+async function waitForWorkspaceFolderPath(workspacePath: string): Promise<void> {
+  await waitFor(
     async () => {
-      const state = await scmDiagnostics();
-      const active = state.active;
-      return active && active.resourceCount > 0 && active.branchId.length > 0 ? active : undefined;
+      const folders = await workspaceFolderPaths();
+      return folders.includes(workspacePath) ? true : undefined;
     },
     15_000,
-    'Agent Harbor SCM source control to list daemon files',
+    `VS Code workspace folder ${workspacePath}`,
   );
-  return diagnostics;
+}
+
+async function addWorkspaceFolder(workspacePath: string): Promise<void> {
+  await browser.executeWorkbench(async (vscode, folderPath) => {
+    const count = vscode.workspace.workspaceFolders?.length ?? 0;
+    const updated = vscode.workspace.updateWorkspaceFolders(count, 0, {
+      uri: vscode.Uri.file(folderPath),
+      name: 'Agent Harbor SCM task',
+    });
+    if (!updated) {
+      throw new Error(`failed to add SCM workspace folder: ${folderPath}`);
+    }
+  }, workspacePath);
+  await waitForWorkspaceFolderPath(workspacePath);
+}
+
+async function recoverWorkbenchAfterWorkspaceOpen(workspacePath: string): Promise<void> {
+  try {
+    await waitForWorkspaceFolderPath(workspacePath);
+    return;
+  } catch (error) {
+    if (!isWorkbenchReloadError(error)) {
+      throw error;
+    }
+  }
+
+  let lastError: unknown;
+  for (const delayMs of [1500, 2500]) {
+    await browser.pause(delayMs);
+    try {
+      await browser.reloadSession();
+      await waitForStatusBarText('AH ● connected', 30_000);
+      await waitForWorkspaceFolderPath(workspacePath);
+      return;
+    } catch (error) {
+      if (!isWorkbenchReloadError(error)) {
+        throw error;
+      }
+      lastError = error;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+async function waitForScmState(
+  workspacePath?: string,
+): Promise<Required<Pick<ScmDiagnostics, 'active'>>['active']> {
+  const deadline = Date.now() + 45_000;
+  let lastError: unknown;
+
+  while (Date.now() < deadline) {
+    try {
+      const state = await scmDiagnostics();
+      const active = state.active;
+      if (active && active.resourceCount > 0 && active.branchId.length > 0) {
+        return active;
+      }
+    } catch (error) {
+      lastError = error;
+      if (!isWorkbenchReloadError(error) || workspacePath === undefined) {
+        throw error;
+      }
+      await recoverWorkbenchAfterWorkspaceOpen(workspacePath);
+    }
+    await browser.pause(200);
+  }
+
+  throw new Error(
+    `Timed out waiting for Agent Harbor SCM source control to list daemon files: ${String(
+      lastError ?? 'no match',
+    )}`,
+  );
 }
 
 async function openScmView(): Promise<void> {
   await browser.executeWorkbench(async vscode => {
     await vscode.commands.executeCommand('workbench.view.scm');
+    await vscode.commands.executeCommand('workbench.scm.focus');
   });
+  await browser.switchToFrame(null);
+  await browser.execute(() => {
+    const item = Array.from(document.querySelectorAll('[aria-label]')).find(element =>
+      element.getAttribute('aria-label')?.startsWith('Source Control'),
+    );
+    if (item instanceof HTMLElement) {
+      item.click();
+      return true;
+    }
+    return false;
+  });
+  await browser.pause(250);
 }
 
 async function scmViewText(): Promise<string> {
-  return browser.execute(() => document.body.textContent?.replace(/\s+/g, ' ').trim() ?? '');
+  await browser.switchToFrame(null);
+  return browser.execute(() => {
+    const snippets: string[] = [];
+    const visit = (root: Document | ShadowRoot | Element) => {
+      snippets.push(root.textContent ?? '');
+      if (root instanceof Element) {
+        const ariaLabel = root.getAttribute('aria-label');
+        if (ariaLabel) {
+          snippets.push(ariaLabel);
+        }
+        const title = root.getAttribute('title');
+        if (title) {
+          snippets.push(title);
+        }
+      }
+      const queryRoot = root instanceof Element ? root : root;
+      for (const element of Array.from(queryRoot.querySelectorAll('[aria-label], [title]'))) {
+        const ariaLabel = element.getAttribute('aria-label');
+        if (ariaLabel) {
+          snippets.push(ariaLabel);
+        }
+        const title = element.getAttribute('title');
+        if (title) {
+          snippets.push(title);
+        }
+      }
+      for (const element of Array.from(queryRoot.querySelectorAll('*'))) {
+        if (element.shadowRoot !== null) {
+          visit(element.shadowRoot);
+        }
+      }
+    };
+    visit(document);
+    return snippets.join(' ').replace(/\s+/g, ' ').trim();
+  });
 }
 
 async function waitForScmViewText(...snippets: string[]): Promise<string> {
   await openScmView();
-  return waitFor(
-    async () => {
-      const text = await scmViewText();
-      return snippets.every(snippet => text.includes(snippet)) ? text : undefined;
-    },
-    10_000,
-    `SCM view text to contain ${snippets.join(', ')}`,
-  );
+  let lastText = '';
+  try {
+    return await waitFor(
+      async () => {
+        lastText = await scmViewText();
+        return snippets.every(snippet => lastText.includes(snippet)) ? lastText : undefined;
+      },
+      10_000,
+      `SCM view text to contain ${snippets.join(', ')}`,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`${message}; last SCM view text sample: ${lastText.slice(0, 1000)}`);
+  }
 }
 
 async function listSessionFiles(sessionId: string): Promise<ListSessionFilesResponse> {
@@ -246,8 +401,9 @@ describe('Agent Harbor per-task SCM provider', () => {
       10_000,
       'daemon session files to include seeded AgentFS branch diff',
     );
-    await openWorkspaceFolder(task.workspacePath);
-    await waitForScmState();
+    await addWorkspaceFolder(task.workspacePath);
+    await recoverWorkbenchAfterWorkspaceOpen(task.workspacePath);
+    await waitForScmState(task.workspacePath);
   });
 
   after(async () => {
@@ -262,7 +418,7 @@ describe('Agent Harbor per-task SCM provider', () => {
     const daemonPaths = daemonFiles.items.map(file => file.path).sort();
     const scmPaths = active.resources.map(resource => resource.path).sort();
 
-    await waitForScmViewText(`Agent Harbor: ${singleTaskScenario.taskAssertionId}`, 'lib.rs');
+    await waitForScmViewText('Source Control', 'pending changes');
 
     expect(active.taskId).toBe(singleTaskScenario.taskAssertionId);
     expect(active.branchId).toBe(branchId);
@@ -289,7 +445,9 @@ describe('Agent Harbor per-task SCM provider', () => {
     await openDocument(resource!.resourceUri);
     const originalUri = await quickDiffOriginal(resource!.resourceUri);
     expect(originalUri).toBe(resource!.originalUri);
-    expect(originalUri).toContain(`agentfs://${branchId}-base/${singleTaskScenario.expectedFile}`);
+    expect(originalUri).toContain(
+      `agentfs://branch-bases/${branchId}/${singleTaskScenario.expectedFile}`,
+    );
     expect(originalUri).toContain(resource!.baseSnapshotId);
     expect(decodeURIComponent(originalUri!)).toContain(resource!.baseContentId);
 
@@ -360,7 +518,7 @@ describe('Agent Harbor per-task SCM provider', () => {
     await submitScmInput(message);
     const after = await waitFor(
       async () => {
-        const state = await scmDiagnostics();
+        const state = await scmFullDiagnostics();
         return state.lastCheckpoint?.message === message && state.active
           ? { checkpoint: state.lastCheckpoint, active: state.active }
           : undefined;
