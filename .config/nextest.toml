@@ -187,10 +187,17 @@ test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# Browser credentials E2E tests spawn Node.js cookie servers that need time
-# to start under heavy parallel load.
+# Browser credentials E2E tests spawn Node.js cookie servers and call
+# `require_playwright_browser`, which lazily runs `playwright install
+# <browser>` on first invocation. Chromium alone is ~200 MB to fetch, and
+# Firefox + WebKit double that, so a cold install easily exceeds the
+# default 60s slow-timeout on a fresh dev machine. Once installed, each
+# test still drives a real headed browser and parses its profile, which
+# under parallel load adds another ~10-30s. Give the binary a 60s × 5 =
+# 300s window so first-run installs and slow CPU runs both fit.
 filter = 'package(browser-credentials-migration) & binary(e2e_migration)'
 test-group = 'browser-credentials-e2e'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "20s" }
 
 [[profile.single.scripts]]
 filter = 'all()'

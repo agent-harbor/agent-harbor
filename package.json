@@ -48,5 +48,9 @@
     "solid-js": "^1.9.9",
     "zod": "^4.1.13"
   },
+  "resolutions": {
+    "playwright": "1.59.1",
+    "playwright-core": "1.59.1"
+  },
   "packageManager": "yarn@4.9.1"
 }
