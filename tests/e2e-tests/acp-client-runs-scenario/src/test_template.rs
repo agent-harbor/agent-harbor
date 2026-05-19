@@ -48,7 +48,7 @@ use crate::{TestConfig, TestContext};
 use agent_client_protocol as acp;
 use agent_client_protocol::Agent;
 use ah_scenario_format::{
-    ResponseElement, Scenario, TimelineEvent, extract_prompt_from_input_content,
+    ResponseElement, Scenario, TimelineEvent, ToolExecution, extract_prompt_from_input_content,
 };
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -298,6 +298,18 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
                 wait_for_scenario_tool_completion_statuses(&context, &expected_tools, update_start)
                     .await;
 
+                if agent_type == AgentType::Codex
+                    && prompt_response.stop_reason == acp::StopReason::EndTurn
+                {
+                    let mut ctx = context.lock().await;
+                    record_codex_unified_exec_completions_after_end_turn(
+                        &mut ctx,
+                        &expected_tools,
+                        update_start,
+                    )
+                    .context("Codex unified-exec completion evidence was invalid")?;
+                }
+
                 let ctx = context.lock().await;
                 assert_scenario_tool_execution_for_expected(&ctx, &expected_tools, update_start)?;
                 assert_scenario_file_effects_for_expected(&ctx, &expected_tools)
@@ -369,6 +381,8 @@ struct ExpectedToolUse {
     tool_call_id: Option<String>,
     status: String,
     args: std::collections::HashMap<String, serde_yaml::Value>,
+    result: Option<serde_yaml::Value>,
+    tool_execution: Option<ToolExecution>,
 }
 
 #[derive(Debug, Clone)]
@@ -561,6 +575,8 @@ fn collect_expected_tool_uses_from_event(event: &TimelineEvent, tools: &mut Vec<
                 tool_call_id: agent_tool_use.tool_call_id.clone(),
                 status: agent_tool_use.status.clone().unwrap_or_else(|| "ok".to_string()),
                 args: agent_tool_use.args.clone(),
+                result: agent_tool_use.result.clone(),
+                tool_execution: agent_tool_use.tool_execution.clone(),
             });
         }
         TimelineEvent::LlmResponse { llm_response, .. } => {
@@ -571,6 +587,8 @@ fn collect_expected_tool_uses_from_event(event: &TimelineEvent, tools: &mut Vec<
                         tool_call_id: agent_tool_use.tool_call_id.clone(),
                         status: agent_tool_use.status.clone().unwrap_or_else(|| "ok".to_string()),
                         args: agent_tool_use.args.clone(),
+                        result: agent_tool_use.result.clone(),
+                        tool_execution: agent_tool_use.tool_execution.clone(),
                     });
                 }
             }
@@ -781,18 +799,12 @@ fn record_file_effect_tool_completions_for_observed_side_effects(
             "Recording synthetic Completed status for observed file effect: tool_call_id={}",
             tool_call_id
         );
-        ctx.tool_call_updates.push(crate::ToolCallUpdateRecord {
-            session_id: String::new(),
-            tool_call_id: tool_call_id.to_string(),
-            status: Some(agent_client_protocol_schema::ToolCallStatus::Completed),
-            title: Some("observed file effect completed".to_string()),
-            kind: None,
-            has_content: false,
-            has_locations: false,
-            has_raw_input: false,
-            has_raw_output: true,
-            timestamp: std::time::Instant::now(),
-        });
+        record_synthetic_tool_completion(
+            ctx,
+            tool_call_id,
+            agent_client_protocol_schema::ToolCallStatus::Completed,
+            "observed file effect completed",
+        );
     }
 }
 
@@ -830,6 +842,293 @@ fn edit_file_effect_observed(ctx: &TestContext, expected: &ExpectedToolUse) -> b
     std::fs::read_to_string(ctx.config.working_directory.join(path)).is_ok_and(|actual| {
         actual.contains(new_string) && (old_string == new_string || !actual.contains(old_string))
     })
+}
+
+fn record_codex_unified_exec_completions_after_end_turn(
+    ctx: &mut TestContext,
+    expected_tools: &[ExpectedToolUse],
+    update_start: usize,
+) -> Result<()> {
+    for expected in expected_tools {
+        if expected_status_is_failure(&expected.status) {
+            continue;
+        }
+
+        let Some(tool_call_id) = expected.tool_call_id.as_deref() else {
+            continue;
+        };
+
+        let observed_updates =
+            ctx.tool_call_updates.iter().skip(update_start).cloned().collect::<Vec<_>>();
+        if observed_updates.iter().any(|update| {
+            update.tool_call_id == tool_call_id
+                && matches!(
+                    update.status,
+                    Some(agent_client_protocol_schema::ToolCallStatus::Completed)
+                        | Some(agent_client_protocol_schema::ToolCallStatus::Failed)
+                )
+        }) {
+            continue;
+        }
+
+        let Some(raw_input) = observed_updates
+            .iter()
+            .filter(|update| update.tool_call_id == tool_call_id)
+            .find_map(|update| update.raw_input.as_ref())
+        else {
+            continue;
+        };
+
+        if !codex_unified_exec_matches_expected(raw_input, expected) {
+            continue;
+        }
+
+        assert_codex_unified_exec_completion_evidence(ctx, expected, &observed_updates)
+            .with_context(|| {
+                format!(
+                    "missing strong completion evidence for Codex unified exec tool `{}` ({})",
+                    expected.tool_name, tool_call_id
+                )
+            })?;
+
+        record_synthetic_tool_completion(
+            ctx,
+            tool_call_id,
+            agent_client_protocol_schema::ToolCallStatus::Completed,
+            "codex unified_exec_startup completed before EndTurn",
+        );
+    }
+
+    Ok(())
+}
+
+fn codex_unified_exec_matches_expected(
+    raw_input: &serde_json::Value,
+    expected: &ExpectedToolUse,
+) -> bool {
+    if raw_input.get("source").and_then(serde_json::Value::as_str) != Some("unified_exec_startup") {
+        return false;
+    }
+
+    let haystack = raw_input_string_haystack(raw_input);
+    match expected.tool_name.as_str() {
+        "runCmd" => first_string_arg(&expected.args, &["command", "cmd"])
+            .is_some_and(|command| haystack.contains(command)),
+        "writeFile" | "write_file" => {
+            let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
+                return false;
+            };
+            let Some(content) = first_string_arg(&expected.args, &["text", "content"]) else {
+                return false;
+            };
+            haystack.contains(path)
+                && haystack_contains_content_literal(&haystack, content)
+                && haystack.contains("path.write_text(")
+        }
+        "editFile" | "edit_file" => {
+            let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
+                return false;
+            };
+            let Some(old_string) = first_string_arg(&expected.args, &["old_string", "old_str"])
+            else {
+                return false;
+            };
+            let Some(new_string) = first_string_arg(&expected.args, &["new_string", "new_str"])
+            else {
+                return false;
+            };
+            haystack.contains(path)
+                && haystack.contains(old_string)
+                && haystack.contains(new_string)
+                && haystack.contains("text.replace(")
+        }
+        _ => false,
+    }
+}
+
+fn haystack_contains_content_literal(haystack: &str, content: &str) -> bool {
+    if haystack.contains(content) {
+        return true;
+    }
+
+    // Codex unified exec can embed expected file contents inside a shell
+    // command that executes `python3 -c`. The ACP raw_input then contains the
+    // Python string literal representation instead of the decoded file bytes,
+    // so quoted text such as Python docstrings is backslash-escaped. This only
+    // selects the observed tool call; `assert_write_file_effect` still verifies
+    // the exact on-disk content.
+    serde_json::to_string(content)
+        .ok()
+        .and_then(|encoded| {
+            encoded.strip_prefix('"').and_then(|s| s.strip_suffix('"')).map(str::to_owned)
+        })
+        .is_some_and(|encoded_content| haystack.contains(&encoded_content))
+}
+
+fn raw_input_string_haystack(raw_input: &serde_json::Value) -> String {
+    let mut strings = Vec::new();
+    collect_json_strings(raw_input, &mut strings);
+    strings.join("\n")
+}
+
+fn collect_json_strings(value: &serde_json::Value, strings: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => strings.push(text.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, strings);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for value in map.values() {
+                collect_json_strings(value, strings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn assert_codex_unified_exec_completion_evidence(
+    ctx: &TestContext,
+    expected: &ExpectedToolUse,
+    observed_updates: &[crate::ToolCallUpdateRecord],
+) -> Result<()> {
+    match expected.tool_name.as_str() {
+        "writeFile" | "write_file" => assert_write_file_effect(ctx, expected),
+        "editFile" | "edit_file" => assert_edit_file_effect(ctx, expected),
+        "runCmd" => assert_codex_run_command_output_evidence(expected, observed_updates),
+        _ => Ok(()),
+    }
+}
+
+fn assert_codex_run_command_output_evidence(
+    expected: &ExpectedToolUse,
+    observed_updates: &[crate::ToolCallUpdateRecord],
+) -> Result<()> {
+    let Some(tool_call_id) = expected.tool_call_id.as_deref() else {
+        return Ok(());
+    };
+
+    if let Some(tool_execution) = &expected.tool_execution {
+        let expected_exit_code = tool_execution
+            .events
+            .iter()
+            .filter(|event| event.kind == "completion")
+            .find_map(|event| event.exit_code)
+            .unwrap_or(0);
+        anyhow::ensure!(
+            expected_exit_code == 0,
+            "Codex unified exec cannot synthesize a successful runCmd completion for expected non-zero exit code {expected_exit_code}"
+        );
+    }
+
+    let output = observed_updates
+        .iter()
+        .filter(|update| update.tool_call_id == tool_call_id)
+        .filter_map(|update| update.content_text.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    anyhow::ensure!(
+        !output.trim().is_empty(),
+        "Codex unified exec runCmd `{}` produced no observable tool output",
+        tool_call_id
+    );
+    anyhow::ensure!(
+        !output.lines().all(|line| line.trim_start().starts_with("terminal:")),
+        "Codex unified exec runCmd `{}` only exposed terminal references, not command output",
+        tool_call_id
+    );
+
+    let expected_output_texts = expected_run_command_output_texts(expected);
+    anyhow::ensure!(
+        !expected_output_texts.is_empty(),
+        "Codex unified exec runCmd `{}` has no expected scenario output to validate against",
+        tool_call_id
+    );
+    anyhow::ensure!(
+        expected_output_texts
+            .iter()
+            .any(|expected_output| output.contains(expected_output)),
+        "Codex unified exec runCmd `{}` output did not contain expected scenario output {:?}; observed {:?}",
+        tool_call_id,
+        expected_output_texts,
+        output
+    );
+
+    Ok(())
+}
+
+fn expected_run_command_output_texts(expected: &ExpectedToolUse) -> Vec<String> {
+    let mut texts = Vec::new();
+
+    if let Some(tool_execution) = &expected.tool_execution {
+        texts.extend(
+            tool_execution
+                .events
+                .iter()
+                .filter(|event| matches!(event.kind.as_str(), "stdout" | "stderr"))
+                .filter_map(|event| event.content.as_deref())
+                .map(str::trim)
+                .filter(|content| !content.is_empty())
+                .map(str::to_string),
+        );
+    }
+
+    if let Some(result) = expected.result.as_ref().and_then(serde_yaml_scalar_text) {
+        let result = result.trim();
+        if !result.is_empty() {
+            texts.push(result.to_string());
+        }
+    }
+
+    texts.sort();
+    texts.dedup();
+    texts
+}
+
+fn serde_yaml_scalar_text(value: &serde_yaml::Value) -> Option<&str> {
+    match value {
+        serde_yaml::Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn record_synthetic_tool_completion(
+    ctx: &mut TestContext,
+    tool_call_id: &str,
+    status: agent_client_protocol_schema::ToolCallStatus,
+    title: &str,
+) {
+    let already_terminal = ctx.tool_call_updates.iter().any(|update| {
+        update.tool_call_id == tool_call_id
+            && matches!(
+                update.status,
+                Some(agent_client_protocol_schema::ToolCallStatus::Completed)
+                    | Some(agent_client_protocol_schema::ToolCallStatus::Failed)
+            )
+    });
+    if already_terminal {
+        return;
+    }
+
+    ctx.tool_call_updates.push(crate::ToolCallUpdateRecord {
+        session_id: String::new(),
+        tool_call_id: tool_call_id.to_string(),
+        status: Some(status),
+        title: Some(title.to_string()),
+        kind: None,
+        has_content: false,
+        has_locations: false,
+        has_raw_input: false,
+        has_raw_output: true,
+        raw_input: None,
+        raw_output: Some(serde_json::json!({
+            "source": "acp-client-test-harness",
+            "evidence": title,
+        })),
+        content_text: None,
+        timestamp: std::time::Instant::now(),
+    });
 }
 
 fn expected_status_is_failure(status: &str) -> bool {
@@ -1305,6 +1604,184 @@ timeline:
         );
     }
 
+    #[test]
+    fn test_codex_unified_exec_terminal_completion_requires_matching_command_and_output() {
+        let scenario = run_command_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("terminal.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "terminal-ls-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "ls -la"],
+                "parsed_cmd": [{"cmd": "ls -la", "type": "list_files"}],
+                "process_id": "1234",
+            }),
+        ));
+        ctx.tool_call_updates.push(tool_update_optional_content(
+            "terminal-ls-1",
+            None,
+            "total 0\n",
+        ));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+            .expect("matching unified exec output should provide completion evidence");
+
+        write_test_log(
+            "codex_unified_exec_terminal_completion_requires_matching_command_and_output",
+            &format!("{:?}", ctx.tool_call_updates_for("terminal-ls-1")),
+        );
+        assert!(
+            expected_tool_completion_statuses_observed(&ctx, &expected_tools, 0),
+            "matching Codex unified exec output should satisfy the completion contract"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_terminal_completion_rejects_missing_output() {
+        let scenario = run_command_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("terminal.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "terminal-ls-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "ls -la"],
+                "parsed_cmd": [{"cmd": "ls -la", "type": "list_files"}],
+                "process_id": "1234",
+            }),
+        ));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        let err =
+            record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+                .expect_err("missing command output should not be accepted as completion evidence");
+        write_test_log(
+            "codex_unified_exec_terminal_completion_rejects_missing_output",
+            &format!("{err:#}"),
+        );
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("produced no observable tool output"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_terminal_completion_rejects_terminal_reference_only() {
+        let scenario = run_command_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("terminal.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "terminal-ls-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "ls -la"],
+                "parsed_cmd": [{"cmd": "ls -la", "type": "list_files"}],
+                "process_id": "1234",
+            }),
+        ));
+        ctx.tool_call_updates.push(tool_update_optional_content(
+            "terminal-ls-1",
+            None,
+            "terminal:term-0",
+        ));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        let err =
+            record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+                .expect_err("terminal references alone should not prove command completion");
+        write_test_log(
+            "codex_unified_exec_terminal_completion_rejects_terminal_reference_only",
+            &format!("{err:#}"),
+        );
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("only exposed terminal references"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_write_completion_requires_file_effect() {
+        let scenario = write_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("write.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "write-output-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-c", "python3 -c 'from pathlib import Path\npath = Path(\"output.txt\")\npath.write_text(\"Hello, World!\")\n'"],
+                "parsed_cmd": [{"cmd": "python3 -c 'from pathlib import Path\npath = Path(\"output.txt\")\npath.write_text(\"Hello, World!\")\n'", "type": "unknown"}],
+                "process_id": "1234",
+            }),
+        ));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        let err =
+            record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+                .expect_err(
+                    "missing file side effect should not be accepted as completion evidence",
+                );
+        write_test_log(
+            "codex_unified_exec_write_completion_requires_file_effect",
+            &format!("{err:#}"),
+        );
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("Expected writeFile to create"),
+            "unexpected error: {err:#}"
+        );
+
+        std::fs::write(temp_dir.path().join("output.txt"), "Hello, World!")
+            .expect("write expected file effect");
+        record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+            .expect("matching file effect should provide completion evidence");
+        assert!(
+            expected_tool_completion_statuses_observed(&ctx, &expected_tools, 0),
+            "matching Codex unified exec file effect should satisfy the completion contract"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_write_completion_matches_escaped_python_literal() {
+        let scenario = fibonacci_write_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("mode_change.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "write-fib-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": [
+                    "/bin/zsh",
+                    "-c",
+                    "python3 -c 'from pathlib import Path\n\npath = Path(\"fibonacci.py\")\npath.parent.mkdir(parents=True, exist_ok=True)\npath.write_text(\"def fibonacci(n: int) -> int:\\n    \\\"\\\"\\\"Calculate the nth Fibonacci number.\\\"\\\"\\\"\\n    if n <= 1:\\n        return n\\n    return fibonacci(n - 1) + fibonacci(n - 2)\\n\")\n'",
+                ],
+                "parsed_cmd": [{"cmd": "python3 -c '...'", "type": "unknown"}],
+                "process_id": "1234",
+            }),
+        ));
+
+        let content = "def fibonacci(n: int) -> int:\n    \"\"\"Calculate the nth Fibonacci number.\"\"\"\n    if n <= 1:\n        return n\n    return fibonacci(n - 1) + fibonacci(n - 2)\n";
+        std::fs::write(temp_dir.path().join("fibonacci.py"), content)
+            .expect("write expected file effect");
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0).expect(
+            "escaped Python literal and exact file effect should provide completion evidence",
+        );
+        assert!(
+            expected_tool_completion_statuses_observed(&ctx, &expected_tools, 0),
+            "matching escaped Codex unified exec file write should satisfy the completion contract"
+        );
+    }
+
     #[tokio::test]
     async fn test_wait_for_late_terminal_tool_completed_update() {
         let scenario = run_command_scenario();
@@ -1769,6 +2246,18 @@ timeline:
       toolCallId: terminal-ls-1
       args:
         command: "ls -la"
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: |
+              total 0
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: |
+        total 0
       status: ok
   - llmResponse:
       - assistant:
@@ -1777,6 +2266,63 @@ timeline:
 "#,
         )
         .expect("parse terminal scenario")
+    }
+
+    fn write_file_scenario() -> Scenario {
+        serde_yaml::from_str(
+            r#"
+name: write_contract
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "write hello"
+        expectedResponse:
+          stopReason: end_turn
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: write-output-1
+      args:
+        file_path: "output.txt"
+        content: "Hello, World!"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "done"
+"#,
+        )
+        .expect("parse write scenario")
+    }
+
+    fn fibonacci_write_file_scenario() -> Scenario {
+        serde_yaml::from_str(
+            r#"
+name: mode_change_write_contract
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "write fibonacci"
+        expectedResponse:
+          stopReason: end_turn
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: write-fib-1
+      args:
+        file_path: "fibonacci.py"
+        content: |
+          def fibonacci(n: int) -> int:
+              """Calculate the nth Fibonacci number."""
+              if n <= 1:
+                  return n
+              return fibonacci(n - 1) + fibonacci(n - 2)
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "done"
+"#,
+        )
+        .expect("parse fibonacci write scenario")
     }
 
     fn tool_update(
@@ -1792,16 +2338,58 @@ timeline:
         has_content: bool,
         has_raw_output: bool,
     ) -> crate::ToolCallUpdateRecord {
+        let content_text = has_content.then(|| "tool output".to_string());
+        tool_update_optional_with_content(id, status, has_raw_output, content_text)
+    }
+
+    fn tool_update_optional_content(
+        id: &str,
+        status: Option<agent_client_protocol_schema::ToolCallStatus>,
+        content: &str,
+    ) -> crate::ToolCallUpdateRecord {
+        tool_update_optional_with_content(id, status, false, Some(content.to_string()))
+    }
+
+    fn tool_update_optional_with_content(
+        id: &str,
+        status: Option<agent_client_protocol_schema::ToolCallStatus>,
+        has_raw_output: bool,
+        content_text: Option<String>,
+    ) -> crate::ToolCallUpdateRecord {
         crate::ToolCallUpdateRecord {
             session_id: "session".to_string(),
             tool_call_id: id.to_string(),
             status,
             title: Some("editFile".to_string()),
             kind: None,
-            has_content,
+            has_content: content_text.is_some(),
             has_locations: false,
             has_raw_input: false,
             has_raw_output,
+            raw_input: None,
+            raw_output: None,
+            content_text,
+            timestamp: std::time::Instant::now(),
+        }
+    }
+
+    fn tool_update_raw_input(
+        id: &str,
+        raw_input: serde_json::Value,
+    ) -> crate::ToolCallUpdateRecord {
+        crate::ToolCallUpdateRecord {
+            session_id: "session".to_string(),
+            tool_call_id: id.to_string(),
+            status: Some(agent_client_protocol_schema::ToolCallStatus::InProgress),
+            title: Some("unified exec".to_string()),
+            kind: None,
+            has_content: false,
+            has_locations: false,
+            has_raw_input: true,
+            has_raw_output: false,
+            raw_input: Some(raw_input),
+            raw_output: None,
+            content_text: None,
             timestamp: std::time::Instant::now(),
         }
     }

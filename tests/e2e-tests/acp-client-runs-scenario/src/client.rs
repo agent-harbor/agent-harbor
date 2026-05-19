@@ -174,6 +174,9 @@ impl acp::Client for TestAcpClient {
                 has_locations: !call.locations.is_empty(),
                 has_raw_input: call.raw_input.is_some(),
                 has_raw_output: call.raw_output.is_some(),
+                raw_input: call.raw_input.clone(),
+                raw_output: call.raw_output.clone(),
+                content_text: tool_call_content_text(&call.content),
                 timestamp: std::time::Instant::now(),
             });
 
@@ -200,6 +203,13 @@ impl acp::Client for TestAcpClient {
                 has_locations: update.fields.locations.is_some(),
                 has_raw_input: update.fields.raw_input.is_some(),
                 has_raw_output: update.fields.raw_output.is_some(),
+                raw_input: update.fields.raw_input.clone(),
+                raw_output: update.fields.raw_output.clone(),
+                content_text: update
+                    .fields
+                    .content
+                    .as_ref()
+                    .and_then(|content| tool_call_content_text(content)),
                 timestamp: std::time::Instant::now(),
             });
 
@@ -624,8 +634,57 @@ fn record_synthetic_tool_completion(
         has_locations: false,
         has_raw_input: false,
         has_raw_output: true,
+        raw_input: None,
+        raw_output: Some(serde_json::json!({
+            "source": "acp-client-test-harness",
+            "status": "completed",
+        })),
+        content_text: None,
         timestamp: std::time::Instant::now(),
     });
+}
+
+fn tool_call_content_text(
+    content: &[agent_client_protocol_schema::ToolCallContent],
+) -> Option<String> {
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            agent_client_protocol_schema::ToolCallContent::Content { content } => {
+                content_block_text(content)
+            }
+            agent_client_protocol_schema::ToolCallContent::Diff { diff } => {
+                Some(diff.new_text.clone())
+            }
+            agent_client_protocol_schema::ToolCallContent::Terminal { terminal_id } => {
+                Some(format!("terminal:{}", terminal_id.0))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn content_block_text(content: &agent_client_protocol_schema::ContentBlock) -> Option<String> {
+    match content {
+        agent_client_protocol_schema::ContentBlock::Text(text) => Some(text.text.clone()),
+        agent_client_protocol_schema::ContentBlock::Resource(resource) => {
+            match &resource.resource {
+                agent_client_protocol_schema::EmbeddedResourceResource::TextResourceContents(
+                    text,
+                ) => Some(text.text.clone()),
+                agent_client_protocol_schema::EmbeddedResourceResource::BlobResourceContents(_) => {
+                    None
+                }
+            }
+        }
+        agent_client_protocol_schema::ContentBlock::ResourceLink(resource) => {
+            Some(resource.uri.clone())
+        }
+        agent_client_protocol_schema::ContentBlock::Image(_)
+        | agent_client_protocol_schema::ContentBlock::Audio(_) => None,
+    }
 }
 
 fn expected_file_write_tool_call_id(

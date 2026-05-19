@@ -442,6 +442,15 @@ pub struct ToolCallUpdateRecord {
     /// Whether raw_output was provided in this update
     pub has_raw_output: bool,
 
+    /// Raw input payload, retained for validating agent-specific execution evidence
+    pub raw_input: Option<serde_json::Value>,
+
+    /// Raw output payload, retained for validating agent-specific execution evidence
+    pub raw_output: Option<serde_json::Value>,
+
+    /// Text extracted from tool-call content, if any
+    pub content_text: Option<String>,
+
     /// Timestamp when the update was received
     pub timestamp: std::time::Instant,
 }
@@ -472,12 +481,15 @@ impl TestContext {
             scenario.timeline.iter().map(|t| t.event.clone()).collect();
         filesystem_manager.register_expected_files(&plain_events);
 
+        let mut terminal_manager = terminal::TerminalManager::new();
+        register_terminal_execution_data(&mut terminal_manager, &plain_events);
+
         Self {
             scenario,
             config,
             timeline_position: 0,
             diagnostics: Vec::new(),
-            terminal_manager: terminal::TerminalManager::new(),
+            terminal_manager,
             filesystem_manager,
             file_operations: Vec::new(),
             permission_requests: Vec::new(),
@@ -589,6 +601,42 @@ impl TestContext {
         commands.sort();
         commands.dedup();
         commands
+    }
+}
+
+fn register_terminal_execution_data(
+    terminal_manager: &mut terminal::TerminalManager,
+    events: &[ah_scenario_format::TimelineEvent],
+) {
+    for event in events {
+        match event {
+            ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                if let (Some(tool_call_id), Some(tool_execution)) = (
+                    agent_tool_use.tool_call_id.as_ref(),
+                    agent_tool_use.tool_execution.as_ref(),
+                ) {
+                    terminal_manager
+                        .register_execution_data(tool_call_id.clone(), tool_execution.clone());
+                }
+            }
+            ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } => {
+                for element in llm_response {
+                    let ah_scenario_format::ResponseElement::AgentToolUse { agent_tool_use } =
+                        element
+                    else {
+                        continue;
+                    };
+                    if let (Some(tool_call_id), Some(tool_execution)) = (
+                        agent_tool_use.tool_call_id.as_ref(),
+                        agent_tool_use.tool_execution.as_ref(),
+                    ) {
+                        terminal_manager
+                            .register_execution_data(tool_call_id.clone(), tool_execution.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
