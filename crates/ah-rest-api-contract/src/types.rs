@@ -5559,6 +5559,57 @@ pub enum OpenIdePreference {
     Windsurf,
 }
 
+/// Browser microphone capture mode for persisted WebUI voice settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceAudioModePreference {
+    PushToTalk,
+    HoldToTalk,
+    AlwaysOn,
+}
+
+/// Screen context capture level for persisted WebUI voice settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceScreenContextModePreference {
+    Off,
+    Metadata,
+    ScreenshotOcr,
+    VisionSummary,
+}
+
+/// Persisted WebUI voice settings.
+///
+/// Fields are optional so callers can update a single voice preference without
+/// resending or clearing the rest of the nested voice settings object.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UserVoicePreferences {
+    /// Browser microphone capture mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mode: Option<VoiceAudioModePreference>,
+    /// Selected configured TTS engine id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_engine_id: Option<String>,
+    /// Selected configured TTS voice id for the selected engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_voice_id: Option<String>,
+    /// Always-on leader phrase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_phrase: Option<String>,
+    /// Always-on wake phrase suffix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_phrase: Option<String>,
+    /// Screen/window context capture level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_context_mode: Option<VoiceScreenContextModePreference>,
+    /// Explicit flag for whether always-on listening is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_on_enabled: Option<bool>,
+}
+
 /// User preferences for the dashboard and UI behavior.
 ///
 /// Each field is optional so that partial updates (merge semantics) are possible:
@@ -5579,6 +5630,9 @@ pub struct UserPreferences {
     /// Preferred IDE for local `agent-harbor://task/...` Open IDE actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_ide_preference: Option<OpenIdePreference>,
+    /// Persisted WebUI voice settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_preferences: Option<UserVoicePreferences>,
 }
 
 /// Request body for `PUT /api/v1/user/preferences`.
@@ -5615,6 +5669,69 @@ mod tests {
         assert!(
             serialized.get("auto_show_inbox").is_none(),
             "unset optional preferences should remain omitted"
+        );
+    }
+
+    #[test]
+    fn user_preferences_voice_preferences_roundtrip() {
+        let json = r#"{
+            "theme": "system",
+            "voice_preferences": {
+                "audio_mode": "always-on",
+                "tts_engine_id": "fixture-tts",
+                "tts_voice_id": "fixture-voice",
+                "leader_phrase": "Harbor",
+                "wake_phrase": "please",
+                "screen_context_mode": "vision-summary",
+                "always_on_enabled": true
+            }
+        }"#;
+        let preferences: UserPreferences =
+            serde_json::from_str(json).expect("voice preferences JSON should parse");
+        let voice_preferences = preferences
+            .voice_preferences
+            .as_ref()
+            .expect("voice preferences should be present");
+
+        assert_eq!(
+            voice_preferences.audio_mode,
+            Some(VoiceAudioModePreference::AlwaysOn)
+        );
+        assert_eq!(
+            voice_preferences.screen_context_mode,
+            Some(VoiceScreenContextModePreference::VisionSummary)
+        );
+        assert_eq!(
+            voice_preferences.tts_engine_id.as_deref(),
+            Some("fixture-tts")
+        );
+        assert_eq!(
+            voice_preferences.tts_voice_id.as_deref(),
+            Some("fixture-voice")
+        );
+        assert_eq!(voice_preferences.leader_phrase.as_deref(), Some("Harbor"));
+        assert_eq!(voice_preferences.wake_phrase.as_deref(), Some("please"));
+        assert_eq!(voice_preferences.always_on_enabled, Some(true));
+
+        let serialized =
+            serde_json::to_value(&preferences).expect("preferences should serialize to JSON");
+        assert_eq!(serialized["voice_preferences"]["audio_mode"], "always-on");
+        assert_eq!(
+            serialized["voice_preferences"]["screen_context_mode"],
+            "vision-summary"
+        );
+    }
+
+    #[test]
+    fn user_preferences_reject_unknown_voice_preference_variants() {
+        let err = serde_json::from_str::<UserPreferences>(
+            r#"{"voice_preferences":{"audio_mode":"voice-activated"}}"#,
+        )
+        .expect_err("unknown voice audio modes must not satisfy the REST contract");
+
+        assert!(
+            err.to_string().contains("unknown variant"),
+            "unexpected error for invalid voice preference: {err}"
         );
     }
 

@@ -15,7 +15,7 @@ import {
 import { Title, Meta } from '@solidjs/meta';
 import { VoicePanel } from '~/components/task-details/VoicePanel';
 import type { AssistantFinding, TranscriptSegment } from '~/components/task-details/VoicePanel';
-import { apiClient, type VoiceTtsBackendsResponse } from '~/lib/api';
+import { apiClient, type UserVoicePreferences, type VoiceTtsBackendsResponse } from '~/lib/api';
 import type {
   VoiceAudioMode,
   VoiceCallConnectionState,
@@ -32,6 +32,25 @@ const TABS = [
 ] as const;
 
 type TabId = (typeof TABS)[number]['id'];
+
+const VOICE_AUDIO_MODES = ['push-to-talk', 'hold-to-talk', 'always-on'] as const;
+const VOICE_SCREEN_CONTEXT_MODES = ['off', 'metadata', 'screenshot-ocr', 'vision-summary'] as const;
+
+function isVoiceAudioMode(value: unknown): value is VoiceAudioMode {
+  return typeof value === 'string' && VOICE_AUDIO_MODES.includes(value as VoiceAudioMode);
+}
+
+function isVoiceScreenContextMode(value: unknown): value is VoiceScreenContextMode {
+  return (
+    typeof value === 'string' &&
+    VOICE_SCREEN_CONTEXT_MODES.includes(value as VoiceScreenContextMode)
+  );
+}
+
+function optionalNonEmpty(value: string): string | undefined {
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? value : undefined;
+}
 
 function fallbackTtsBackends(reason: string): VoiceTtsBackendsResponse {
   return {
@@ -74,6 +93,56 @@ function mapTtsBackendsToVoiceEngines(response: VoiceTtsBackendsResponse): Voice
     }
     return mapped;
   });
+}
+
+function findFallbackTtsEngine(
+  engines: VoiceTtsEngine[],
+  defaultTtsEngineId: string | null,
+): VoiceTtsEngine | undefined {
+  return (
+    engines.find(engine => engine.id === defaultTtsEngineId) ??
+    engines.find(engine => engine.availability === 'available') ??
+    engines[0]
+  );
+}
+
+function resolveTtsSelection(
+  engines: VoiceTtsEngine[],
+  defaultTtsEngineId: string | null,
+  preferredEngineId: string | null,
+  preferredVoiceId: string | null,
+): { engineId: string; voiceId: string | null } | null {
+  const engine =
+    engines.find(engine => engine.id === preferredEngineId) ??
+    findFallbackTtsEngine(engines, defaultTtsEngineId);
+  if (!engine) {
+    return null;
+  }
+  const voice = engine.voices.find(voice => voice.id === preferredVoiceId) ?? engine.voices[0];
+  return {
+    engineId: engine.id,
+    voiceId: voice?.id ?? null,
+  };
+}
+
+function resolveSavedTtsSelection(
+  engines: VoiceTtsEngine[],
+  defaultTtsEngineId: string | null,
+  preferredEngineId: string | null,
+  preferredVoiceId: string | null,
+): { engineId: string; voiceId: string | null } | null {
+  const preferredEngine = engines.find(engine => engine.id === preferredEngineId);
+  const preferredVoice =
+    preferredEngine && preferredVoiceId
+      ? preferredEngine.voices.find(voice => voice.id === preferredVoiceId)
+      : undefined;
+  if (preferredEngine && (!preferredVoiceId || preferredVoice)) {
+    return {
+      engineId: preferredEngine.id,
+      voiceId: preferredVoice?.id ?? preferredEngine.voices[0]?.id ?? null,
+    };
+  }
+  return resolveTtsSelection(engines, defaultTtsEngineId, null, null);
 }
 
 export default function Settings(props: { initialTab?: TabId }) {
@@ -140,6 +209,9 @@ function VoiceSettings() {
   const [wakePhrase, setWakePhrase] = createSignal('please');
   const [micPermission, setMicPermission] = createSignal<'prompt' | 'granted'>('prompt');
   const [screenPermission, setScreenPermission] = createSignal<'prompt' | 'granted'>('prompt');
+  const [preferencesApplied, setPreferencesApplied] = createSignal(false);
+  const [ttsPreferencesApplied, setTtsPreferencesApplied] = createSignal(false);
+  const [userPreferences] = createResource(() => apiClient.getUserPreferences());
   const [ttsBackends] = createResource(() => apiClient.getVoiceTtsBackends());
 
   const transcript: TranscriptSegment[] = [
@@ -174,28 +246,144 @@ function VoiceSettings() {
     ),
   );
 
+  const persistedVoicePreferences = (updates: UserVoicePreferences = {}): UserVoicePreferences => {
+    const voicePreferences: UserVoicePreferences = {
+      audio_mode: audioMode(),
+      screen_context_mode: screenMode(),
+      always_on_enabled: audioMode() === 'always-on',
+    };
+    const engineId = ttsEngine();
+    const voiceId = ttsVoice();
+    const leader = optionalNonEmpty(leaderPhrase());
+    const wake = optionalNonEmpty(wakePhrase());
+    if (engineId) {
+      voicePreferences.tts_engine_id = engineId;
+    }
+    if (voiceId) {
+      voicePreferences.tts_voice_id = voiceId;
+    }
+    if (leader) {
+      voicePreferences.leader_phrase = leader;
+    }
+    if (wake) {
+      voicePreferences.wake_phrase = wake;
+    }
+    return {
+      ...voicePreferences,
+      ...updates,
+    };
+  };
+  const hasSavedTtsPreferences = () => {
+    const voicePreferences = userPreferences()?.voice_preferences;
+    return (
+      voicePreferences?.tts_engine_id !== undefined || voicePreferences?.tts_voice_id !== undefined
+    );
+  };
+
+  const updateVoicePreferences = (updates: UserVoicePreferences) => {
+    const voicePreferences = persistedVoicePreferences(updates);
+    void apiClient.updateUserPreferences({ voice_preferences: voicePreferences }).catch(() => {
+      // Settings stay usable with deterministic local state even when preferences cannot be saved.
+    });
+  };
+
+  createEffect(() => {
+    if (preferencesApplied()) {
+      return;
+    }
+    const preferences = userPreferences();
+    if (!preferences) {
+      return;
+    }
+    const voicePreferences = preferences.voice_preferences;
+    if (!voicePreferences) {
+      setPreferencesApplied(true);
+      return;
+    }
+
+    if (isVoiceAudioMode(voicePreferences.audio_mode)) {
+      setAudioMode(voicePreferences.audio_mode);
+      setStatus(voicePreferences.audio_mode === 'always-on' ? 'listening' : 'idle');
+    }
+    if (isVoiceScreenContextMode(voicePreferences.screen_context_mode)) {
+      setScreenMode(voicePreferences.screen_context_mode);
+      if (voicePreferences.screen_context_mode !== 'off') {
+        setScreenPermission('granted');
+      }
+    }
+    if (
+      typeof voicePreferences.leader_phrase === 'string' &&
+      voicePreferences.leader_phrase.trim().length > 0
+    ) {
+      setLeaderPhrase(voicePreferences.leader_phrase);
+    }
+    if (
+      typeof voicePreferences.wake_phrase === 'string' &&
+      voicePreferences.wake_phrase.trim().length > 0
+    ) {
+      setWakePhrase(voicePreferences.wake_phrase);
+    }
+    setPreferencesApplied(true);
+  });
+
+  createEffect(() => {
+    if (ttsPreferencesApplied()) {
+      return;
+    }
+    const preferences = userPreferences();
+    if (!preferences) {
+      return;
+    }
+    const voicePreferences = preferences.voice_preferences;
+    if (!voicePreferences || !hasSavedTtsPreferences()) {
+      setTtsPreferencesApplied(true);
+      return;
+    }
+    const response = ttsBackends();
+    if (!response && !ttsBackends.error) {
+      return;
+    }
+    if (response) {
+      const selection = resolveSavedTtsSelection(
+        mapTtsBackendsToVoiceEngines(response),
+        response.defaultTtsEngineId,
+        voicePreferences.tts_engine_id ?? null,
+        voicePreferences.tts_voice_id ?? null,
+      );
+      if (selection) {
+        setTtsEngine(selection.engineId);
+        setTtsVoice(selection.voiceId);
+      }
+    }
+    setTtsPreferencesApplied(true);
+  });
+
   createEffect(() => {
     const response = ttsBackends();
     if (!response) {
       return;
     }
-    const engines = mapTtsBackendsToVoiceEngines(response);
-    const selectedEngine = engines.find(engine => engine.id === ttsEngine());
-    const nextEngine =
-      selectedEngine ??
-      engines.find(engine => engine.id === response.defaultTtsEngineId) ??
-      engines.find(engine => engine.availability === 'available') ??
-      engines[0];
-    if (!nextEngine) {
+    if (!userPreferences() && !userPreferences.error) {
       return;
     }
-    if (ttsEngine() !== nextEngine.id) {
-      setTtsEngine(nextEngine.id);
+    if (hasSavedTtsPreferences()) {
+      return;
     }
-    const nextVoice =
-      nextEngine.voices.find(voice => voice.id === ttsVoice()) ?? nextEngine.voices[0];
-    if (nextVoice && ttsVoice() !== nextVoice.id) {
-      setTtsVoice(nextVoice.id);
+    const engines = mapTtsBackendsToVoiceEngines(response);
+    const selection = resolveTtsSelection(
+      engines,
+      response.defaultTtsEngineId,
+      ttsEngine(),
+      ttsVoice(),
+    );
+    if (!selection) {
+      return;
+    }
+    if (ttsEngine() !== selection.engineId) {
+      setTtsEngine(selection.engineId);
+    }
+    if (ttsVoice() !== selection.voiceId) {
+      setTtsVoice(selection.voiceId);
     }
   });
 
@@ -231,6 +419,10 @@ function VoiceSettings() {
         onAudioModeChange={mode => {
           setAudioMode(mode);
           setStatus(mode === 'always-on' ? 'listening' : 'idle');
+          updateVoicePreferences({
+            audio_mode: mode,
+            always_on_enabled: mode === 'always-on',
+          });
         }}
         onRequestMicrophonePermission={() => setMicPermission('granted')}
         onRequestScreenContextPermission={() => setScreenPermission('granted')}
@@ -239,18 +431,51 @@ function VoiceSettings() {
           if (mode !== 'off') {
             setScreenPermission('granted');
           }
+          updateVoicePreferences({ screen_context_mode: mode });
         }}
         onStopAudio={() => setStatus('idle')}
-        onStopScreenContext={() => setScreenMode('off')}
+        onStopScreenContext={() => {
+          setScreenMode('off');
+          updateVoicePreferences({ screen_context_mode: 'off' });
+        }}
         onInterruptPlayback={() => setStatus('interrupted')}
         onTtsEngineChange={engineId => {
-          setTtsEngine(engineId);
           const engine = ttsEngines().find(engine => engine.id === engineId);
-          setTtsVoice(engine?.voices[0]?.id ?? null);
+          if (!engine) {
+            return;
+          }
+          const voiceId = engine.voices[0]?.id ?? null;
+          setTtsEngine(engine.id);
+          setTtsVoice(voiceId);
+          const updates: UserVoicePreferences = { tts_engine_id: engine.id };
+          if (voiceId) {
+            updates.tts_voice_id = voiceId;
+          }
+          updateVoicePreferences(updates);
         }}
-        onTtsVoiceChange={setTtsVoice}
-        onLeaderPhraseChange={setLeaderPhrase}
-        onWakePhraseChange={setWakePhrase}
+        onTtsVoiceChange={voiceId => {
+          const engine = ttsEngines().find(engine => engine.id === ttsEngine());
+          const voice = engine?.voices.find(voice => voice.id === voiceId);
+          if (!voice) {
+            return;
+          }
+          setTtsVoice(voice.id);
+          updateVoicePreferences({ tts_voice_id: voice.id });
+        }}
+        onLeaderPhraseChange={value => {
+          setLeaderPhrase(value);
+          const leader_phrase = optionalNonEmpty(value);
+          if (leader_phrase) {
+            updateVoicePreferences({ leader_phrase });
+          }
+        }}
+        onWakePhraseChange={value => {
+          setWakePhrase(value);
+          const wake_phrase = optionalNonEmpty(value);
+          if (wake_phrase) {
+            updateVoicePreferences({ wake_phrase });
+          }
+        }}
       />
     </div>
   );

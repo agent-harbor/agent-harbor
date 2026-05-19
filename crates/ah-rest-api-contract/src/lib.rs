@@ -283,6 +283,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeatureStatusCounts,
             FeatureCatalogResponse,
             OpenIdePreference,
+            VoiceAudioModePreference,
+            VoiceScreenContextModePreference,
+            UserVoicePreferences,
             UserPreferences,
             UpdatePreferencesRequest
         ))

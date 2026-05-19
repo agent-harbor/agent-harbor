@@ -465,7 +465,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
               >
                 <For each={ttsSelection().engineOptions}>
                   {engine => (
-                    <option value={engine.id}>
+                    <option value={engine.id} selected={engine.selected}>
                       {engine.label} ({engine.statusLabel})
                     </option>
                   )}
@@ -481,7 +481,11 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                 onChange={event => props.onTtsVoiceChange?.(event.currentTarget.value)}
               >
                 <For each={ttsSelection().voiceOptions}>
-                  {voice => <option value={voice.id}>{voice.label}</option>}
+                  {voice => (
+                    <option value={voice.id} selected={voice.selected}>
+                      {voice.label}
+                    </option>
+                  )}
                 </For>
               </select>
             </label>

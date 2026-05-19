@@ -32,4 +32,50 @@ describe('test_rest_client_user_preferences', () => {
       }),
     );
   });
+
+  it('persists partial voice preferences through the existing preferences endpoint', async () => {
+    const storedPreference: UserPreferences = {
+      open_ide_preference: 'cursor',
+      voice_preferences: {
+        audio_mode: 'always-on',
+        tts_engine_id: 'fixture-tts',
+        tts_voice_id: 'fixture-voice',
+        leader_phrase: 'Harbor',
+        wake_phrase: 'please',
+        screen_context_mode: 'vision-summary',
+        always_on_enabled: true,
+      },
+    };
+    const fetchMock = vi.fn(async () => {
+      return new Response(JSON.stringify(storedPreference), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:8080/api/v1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    const response = await client.updateUserPreferences({
+      voice_preferences: {
+        tts_engine_id: 'fixture-tts',
+        tts_voice_id: 'fixture-voice',
+      },
+    });
+
+    expect(response).toEqual(storedPreference);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://localhost:8080/api/v1/user/preferences',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({
+          voice_preferences: {
+            tts_engine_id: 'fixture-tts',
+            tts_voice_id: 'fixture-voice',
+          },
+        }),
+      }),
+    );
+  });
 });

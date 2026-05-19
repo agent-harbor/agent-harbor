@@ -3510,6 +3510,29 @@ export interface ConversationExportDocument {
  * All fields are optional to support partial updates (merge semantics).
  */
 export type OpenIdePreference = 'vscode' | 'cursor' | 'windsurf';
+export type VoiceAudioModePreference = 'push-to-talk' | 'hold-to-talk' | 'always-on';
+export type VoiceScreenContextModePreference =
+  | 'off'
+  | 'metadata'
+  | 'screenshot-ocr'
+  | 'vision-summary';
+
+export interface UserVoicePreferences {
+  /** Browser microphone capture mode */
+  audio_mode?: VoiceAudioModePreference;
+  /** Selected configured TTS engine id */
+  tts_engine_id?: string;
+  /** Selected configured TTS voice id */
+  tts_voice_id?: string;
+  /** Always-on leader phrase */
+  leader_phrase?: string;
+  /** Always-on wake phrase suffix */
+  wake_phrase?: string;
+  /** Screen/window context capture level */
+  screen_context_mode?: VoiceScreenContextModePreference;
+  /** Explicit flag for whether always-on listening is enabled */
+  always_on_enabled?: boolean;
+}
 
 export interface UserPreferences {
   /** Auto-show inbox when tasks need input */
@@ -3520,6 +3543,8 @@ export interface UserPreferences {
   theme?: string;
   /** Preferred IDE for local `agent-harbor://task/...` Open IDE actions */
   open_ide_preference?: OpenIdePreference;
+  /** Persisted WebUI voice settings */
+  voice_preferences?: UserVoicePreferences;
 }
 
 /**

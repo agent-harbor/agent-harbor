@@ -480,6 +480,11 @@
             "type": "string",
             "description": "Optional relative POSIX path prefix, e.g. `src/`.",
             "nullable": true
+          },
+          "token": {
+            "type": "string",
+            "description": "Short-lived capability token for public share access.",
+            "nullable": true
           }
         }
       },
@@ -7132,6 +7137,61 @@
             "type": "string",
             "description": "Theme preference (e.g. \"light\", \"dark\", \"system\").",
             "nullable": true
+          },
+          "voice_preferences": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/UserVoicePreferences"
+              }
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "UserVoicePreferences": {
+        "type": "object",
+        "description": "Persisted WebUI voice settings.\n\nFields are optional so callers can update a single voice preference without\nresending or clearing the rest of the nested voice settings object.",
+        "properties": {
+          "always_on_enabled": {
+            "type": "boolean",
+            "description": "Explicit flag for whether always-on listening is enabled.",
+            "nullable": true
+          },
+          "audio_mode": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/VoiceAudioModePreference"
+              }
+            ],
+            "nullable": true
+          },
+          "leader_phrase": {
+            "type": "string",
+            "description": "Always-on leader phrase.",
+            "nullable": true
+          },
+          "screen_context_mode": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/VoiceScreenContextModePreference"
+              }
+            ],
+            "nullable": true
+          },
+          "tts_engine_id": {
+            "type": "string",
+            "description": "Selected configured TTS engine id.",
+            "nullable": true
+          },
+          "tts_voice_id": {
+            "type": "string",
+            "description": "Selected configured TTS voice id for the selected engine.",
+            "nullable": true
+          },
+          "wake_phrase": {
+            "type": "string",
+            "description": "Always-on wake phrase suffix.",
+            "nullable": true
           }
         }
       },
@@ -7178,6 +7238,25 @@
             "minimum": 0
           }
         }
+      },
+      "VoiceAudioModePreference": {
+        "type": "string",
+        "description": "Browser microphone capture mode for persisted WebUI voice settings.",
+        "enum": [
+          "push-to-talk",
+          "hold-to-talk",
+          "always-on"
+        ]
+      },
+      "VoiceScreenContextModePreference": {
+        "type": "string",
+        "description": "Screen context capture level for persisted WebUI voice settings.",
+        "enum": [
+          "off",
+          "metadata",
+          "screenshot-ocr",
+          "vision-summary"
+        ]
       },
       "WebhookConfig": {
         "type": "object",

@@ -379,7 +379,10 @@ export type {
   LeaderboardFilters,
   // User preferences types
   OpenIdePreference,
+  VoiceAudioModePreference,
+  VoiceScreenContextModePreference,
   UserPreferences,
+  UserVoicePreferences,
 } from './types.js';
 
 // Re-export type guards for session events

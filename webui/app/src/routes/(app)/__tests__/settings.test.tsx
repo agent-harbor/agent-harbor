@@ -7,10 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { MetaProvider } from '@solidjs/meta';
 
+const getUserPreferences = vi.hoisted(() => vi.fn());
+const updateUserPreferences = vi.hoisted(() => vi.fn());
 const getVoiceTtsBackends = vi.hoisted(() => vi.fn());
 
 vi.mock('~/lib/api', () => ({
   apiClient: {
+    getUserPreferences,
+    updateUserPreferences,
     getVoiceTtsBackends,
   },
 }));
@@ -19,6 +23,8 @@ import Settings from '../settings';
 
 describe('Settings voice surface', () => {
   beforeEach(() => {
+    getUserPreferences.mockResolvedValue({});
+    updateUserPreferences.mockResolvedValue({});
     getVoiceTtsBackends.mockResolvedValue({
       configSource: 'env:AH_VOICE_REST_CONFIG',
       defaultTtsEngineId: 'fixture-tts',
@@ -74,7 +80,19 @@ describe('Settings voice surface', () => {
     vi.clearAllMocks();
   });
 
-  it('renders VMC5 voice controls on the voice tab and persists local state changes', async () => {
+  it('loads saved voice preferences and persists user changes through the preferences API', async () => {
+    getUserPreferences.mockResolvedValue({
+      voice_preferences: {
+        audio_mode: 'always-on',
+        tts_engine_id: 'system-tts',
+        tts_voice_id: 'system-default',
+        leader_phrase: 'Artemis',
+        wake_phrase: 'now',
+        screen_context_mode: 'metadata',
+        always_on_enabled: true,
+      },
+    });
+
     render(() => (
       <MetaProvider>
         <Settings initialTab="voice" />
@@ -82,28 +100,44 @@ describe('Settings voice surface', () => {
     ));
 
     expect(screen.getByTestId('voice-settings-tab')).toBeInTheDocument();
-    expect(screen.getByTestId('audio-mode-push-to-talk')).toHaveAttribute('aria-pressed', 'true');
     await waitFor(() => {
       expect(screen.getByRole('option', { name: 'Configured Fixture (available)' })).toBeTruthy();
     });
-    expect(screen.getByTestId('tts-engine-select')).toHaveValue('fixture-tts');
-    expect(screen.getByTestId('tts-voice-select')).toHaveValue('fixture-voice');
-    expect(screen.getByRole('option', { name: 'Configured Piper (unavailable)' })).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'Configured Piper (unavailable)' })).toBeTruthy();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('tts-engine-select')).toHaveValue('system-tts');
+    });
 
-    await fireEvent.click(screen.getByTestId('audio-mode-always-on'));
     expect(screen.getByTestId('audio-mode-always-on')).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByTestId('leader-phrase-input')).toHaveValue('Harbor');
-    expect(screen.getByTestId('wake-phrase-input')).toHaveValue('please');
-    expect(screen.getByTestId('voice-call-state').textContent).toContain('Listening');
-
-    await fireEvent.input(screen.getByTestId('leader-phrase-input'), {
-      target: { value: 'Artemis' },
-    });
-    await fireEvent.input(screen.getByTestId('wake-phrase-input'), {
-      target: { value: 'now' },
-    });
     expect(screen.getByTestId('leader-phrase-input')).toHaveValue('Artemis');
     expect(screen.getByTestId('wake-phrase-input')).toHaveValue('now');
+    expect(screen.getByTestId('screen-context-metadata')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('tts-voice-select')).toHaveValue('system-default');
+    expect(updateUserPreferences).not.toHaveBeenCalled();
+
+    await fireEvent.input(screen.getByTestId('leader-phrase-input'), {
+      target: { value: 'Atlas' },
+    });
+    await fireEvent.input(screen.getByTestId('wake-phrase-input'), {
+      target: { value: 'go' },
+    });
+    expect(screen.getByTestId('leader-phrase-input')).toHaveValue('Atlas');
+    expect(screen.getByTestId('wake-phrase-input')).toHaveValue('go');
+
+    await fireEvent.click(screen.getByTestId('audio-mode-hold-to-talk'));
+    expect(screen.getByTestId('audio-mode-hold-to-talk')).toHaveAttribute('aria-pressed', 'true');
+    await waitFor(() => {
+      expect(updateUserPreferences).toHaveBeenCalledWith(
+        expect.objectContaining({
+          voice_preferences: expect.objectContaining({
+            audio_mode: 'hold-to-talk',
+            always_on_enabled: false,
+          }),
+        }),
+      );
+    });
 
     await fireEvent.click(screen.getByTestId('screen-context-vision-summary'));
     expect(screen.getByTestId('screen-context-vision-summary')).toHaveAttribute(
@@ -113,13 +147,63 @@ describe('Settings voice surface', () => {
     expect(screen.getByTestId('permission-screen-context').textContent).toContain(
       'Screen context granted',
     );
+    expect(updateUserPreferences).toHaveBeenCalledWith(
+      expect.objectContaining({
+        voice_preferences: expect.objectContaining({
+          screen_context_mode: 'vision-summary',
+        }),
+      }),
+    );
 
     await fireEvent.change(screen.getByTestId('tts-engine-select'), {
-      target: { value: 'system-tts' },
+      target: { value: 'piper' },
     });
-    expect(screen.getByTestId('tts-voice-select')).toHaveValue('system-default');
+    expect(screen.getByTestId('tts-voice-select')).toHaveValue('piper-model');
     expect(screen.getByTestId('tts-degraded').textContent).toContain(
-      'system TTS command not found',
+      'piper model path is not configured',
     );
+    expect(updateUserPreferences).toHaveBeenCalledWith(
+      expect.objectContaining({
+        voice_preferences: expect.objectContaining({
+          tts_engine_id: 'piper',
+          tts_voice_id: 'piper-model',
+        }),
+      }),
+    );
+    expect(updateUserPreferences).toHaveBeenCalledWith(
+      expect.objectContaining({
+        voice_preferences: expect.objectContaining({
+          leader_phrase: 'Atlas',
+        }),
+      }),
+    );
+    expect(updateUserPreferences).toHaveBeenCalledWith(
+      expect.objectContaining({
+        voice_preferences: expect.objectContaining({
+          wake_phrase: 'go',
+        }),
+      }),
+    );
+  });
+
+  it('falls back for invalid saved TTS selections without persisting normalization', async () => {
+    getUserPreferences.mockResolvedValue({
+      voice_preferences: {
+        tts_engine_id: 'missing-engine',
+        tts_voice_id: 'missing-voice',
+      },
+    });
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tts-engine-select')).toHaveValue('fixture-tts');
+    });
+    expect(screen.getByTestId('tts-voice-select')).toHaveValue('fixture-voice');
+    expect(updateUserPreferences).not.toHaveBeenCalled();
   });
 });

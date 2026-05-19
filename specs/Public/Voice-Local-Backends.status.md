@@ -24,6 +24,35 @@ Tracks implementation progress for
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
 
+## Post-L10 WebUI Voice Preferences Persistence Slice
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added structured `voice_preferences` to the existing user preferences REST
+  contract. The object stores WebUI voice audio mode, selected TTS engine and
+  voice, leader phrase, wake phrase, screen context mode, and an explicit
+  always-on enabled flag.
+- Updated `PUT /api/v1/user/preferences` merge behavior so partial nested
+  `voice_preferences` updates merge field-by-field without clearing unrelated
+  voice or non-voice preferences.
+- Updated the REST client and WebUI settings voice tab so voice preferences are
+  loaded from `/api/v1/user/preferences` and user changes are persisted back
+  through `updateUserPreferences({ voice_preferences: ... })`.
+- Saved TTS engine/voice ids are validated against discovered configured
+  backends before being applied. Invalid saved selections fall back to the API
+  default or first available backend without writing the normalization back
+  during load.
+
+Remaining gaps:
+
+- Persisted WebUI voice preferences are still settings defaults only; they are
+  not yet wired into live voice-call start requests or desktop/Tier-1 voice
+  runtime configuration.
+- Preference save failures keep the settings UI usable with local state, but no
+  inline save error indicator is shown yet.
+
 ## Post-L10 WebUI Configured TTS Selection Slice
 
 Completed on 2026-05-19.
@@ -39,17 +68,10 @@ Implemented:
   instantiate ASR/VAD models, synthesize audio, or touch microphone/audio
   devices.
 - Added typed REST client support and updated the WebUI settings voice tab to
-  fetch TTS engine data via `apiClient`. The tab keeps local, non-persisted
-  engine/voice selection state and uses a deterministic fixture fallback only
-  while loading or after fetch failure.
+  fetch TTS engine data via `apiClient`. The tab uses a deterministic fixture
+  fallback only while loading or after fetch failure.
 - Added focused REST and WebUI tests that prove configured engines are surfaced
   and unavailable backends remain visibly degraded.
-
-Not yet persisted:
-
-- WebUI voice preferences are still local component state. The selected TTS
-  engine, selected voice, audio mode, leader phrase, wake phrase, and screen
-  context mode are not saved to user/workspace configuration yet.
 
 Changed files for this slice:
 
