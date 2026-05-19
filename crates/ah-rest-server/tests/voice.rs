@@ -219,6 +219,176 @@ async fn voice_tts_backends_fall_back_to_fixture_defaults_without_runtime_config
 
 #[tokio::test]
 #[serial]
+async fn voice_tts_preview_synthesizes_fixture_wav_without_audio_hardware() -> anyhow::Result<()> {
+    let mut log = TestLog::new("tts-preview-fixture");
+    let _config_guard = EnvVarGuard::unset("AH_VOICE_REST_CONFIG");
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let response: Value = client
+        .post(format!("{}/api/v1/voice/tts/preview", server.base_url))
+        .json(&json!({
+            "backendId": "fixture-tts",
+            "voiceId": "fixture-voice",
+            "text": "Preview this code:\n```rust\nfn main() {}\n```\nNow.",
+            "sampleRateHz": 16000
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("response={response}"));
+
+    assert_eq!(response["backendId"], "fixture-tts");
+    assert_eq!(response["voiceId"], "fixture-voice");
+    assert_eq!(response["contentType"], "audio/wav");
+    assert_eq!(response["sampleRateHz"], 16000);
+    assert_eq!(response["adapted"], true);
+    assert!(
+        response["text"].as_str().expect("adapted text").contains("Code block in rust"),
+        "preview should apply content adaptation by default, log={}",
+        log.path.display()
+    );
+    let audio = base64::engine::general_purpose::STANDARD
+        .decode(response["audioBase64"].as_str().expect("base64 preview audio"))?;
+    assert!(
+        audio.starts_with(b"RIFF"),
+        "preview should return a WAV RIFF header"
+    );
+    assert_eq!(response["audioBytes"], audio.len());
+    assert_eq!(
+        response["audioBlake3"],
+        blake3::hash(&audio).to_hex().to_string()
+    );
+    assert!(
+        response["durationMs"].as_u64().expect("duration") > 0,
+        "fixture preview should have duration, log={}",
+        log.path.display()
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_tts_preview_rejects_unavailable_backend_and_too_long_text() -> anyhow::Result<()> {
+    let mut log = TestLog::new("tts-preview-errors");
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice.toml");
+    fs::write(
+        &config_path,
+        r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_tts = "fixture-tts"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+
+[[voice.backends.tts]]
+id = "fixture-tts"
+kind = "fixture"
+
+[[voice.backends.tts]]
+id = "piper"
+kind = "local"
+runtime = "/definitely/missing/piper"
+model = "/definitely/missing/piper-model.onnx"
+voice = "missing-piper-model"
+"#,
+    )?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let unknown_backend_response = client
+        .post(format!("{}/api/v1/voice/tts/preview", server.base_url))
+        .json(&json!({
+            "backendId": "not-a-configured-backend",
+            "voiceId": "fixture-voice"
+        }))
+        .send()
+        .await?;
+    assert_eq!(unknown_backend_response.status(), StatusCode::NOT_FOUND);
+    let unknown_backend: Value = unknown_backend_response.json().await?;
+    log.record(format!("unknown-backend={unknown_backend}"));
+    assert!(
+        unknown_backend["detail"]
+            .as_str()
+            .expect("problem detail")
+            .contains("not-a-configured-backend"),
+        "unknown backend error should identify the rejected backend, log={}",
+        log.path.display()
+    );
+
+    let unavailable_response = client
+        .post(format!("{}/api/v1/voice/tts/preview", server.base_url))
+        .json(&json!({
+            "backendId": "piper",
+            "voiceId": "missing-piper-model"
+        }))
+        .send()
+        .await?;
+    assert_eq!(unavailable_response.status(), StatusCode::BAD_REQUEST);
+    let unavailable: Value = unavailable_response.json().await?;
+    log.record(format!("unavailable={unavailable}"));
+    assert!(
+        unavailable["detail"].as_str().expect("problem detail").contains("unavailable"),
+        "unavailable backend error should be clear, log={}",
+        log.path.display()
+    );
+
+    let invalid_voice_response = client
+        .post(format!("{}/api/v1/voice/tts/preview", server.base_url))
+        .json(&json!({
+            "backendId": "fixture-tts",
+            "voiceId": "not-a-configured-voice"
+        }))
+        .send()
+        .await?;
+    assert_eq!(invalid_voice_response.status(), StatusCode::NOT_FOUND);
+    let invalid_voice: Value = invalid_voice_response.json().await?;
+    log.record(format!("invalid-voice={invalid_voice}"));
+    assert!(
+        invalid_voice["detail"]
+            .as_str()
+            .expect("problem detail")
+            .contains("not-a-configured-voice"),
+        "invalid voice error should identify the rejected voice, log={}",
+        log.path.display()
+    );
+
+    let too_long_text = "x".repeat(600);
+    let too_long = client
+        .post(format!("{}/api/v1/voice/tts/preview", server.base_url))
+        .json(&json!({
+            "backendId": "fixture-tts",
+            "voiceId": "fixture-voice",
+            "text": too_long_text
+        }))
+        .send()
+        .await?;
+    assert_eq!(too_long.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let too_long_body: Value = too_long.json().await?;
+    log.record(format!("too-long={too_long_body}"));
+    assert!(
+        too_long_body["detail"].as_str().expect("problem detail").contains("at most"),
+        "too-long text error should include limit, log={}",
+        log.path.display()
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
 async fn voice_always_on_stream_segments_and_transcribes_real_wav_chunks() -> anyhow::Result<()> {
     let mut log = TestLog::new("always-on-stream");
     std::env::set_var("AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT", RESPONSE_TEXT);

@@ -112,6 +112,12 @@ export interface VoicePanelProps {
   onTtsEngineChange?: (engineId: string) => void;
   /** Invoked when TTS voice changes */
   onTtsVoiceChange?: (voiceId: string) => void;
+  /** Invoked when the selected TTS voice should be previewed */
+  onPreviewTtsVoice?: () => void;
+  /** Whether a TTS preview request/playback is in progress */
+  ttsPreviewLoading?: boolean;
+  /** Last TTS preview error, if any */
+  ttsPreviewError?: string | null;
   /** Invoked when the always-on leader phrase changes */
   onLeaderPhraseChange?: (leaderPhrase: string) => void;
   /** Invoked when the always-on wake phrase changes */
@@ -500,6 +506,29 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                 </For>
               </select>
             </label>
+          </div>
+          <div class="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="rounded-md border border-bdr bg-surface-hover px-3 py-1.5 text-xs font-semibold text-primary hover:border-brand-primary/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={
+                props.ttsPreviewLoading ||
+                !ttsSelection().selectedEngineId ||
+                !ttsSelection().selectedVoiceId
+              }
+              data-testid="tts-preview-button"
+              onClick={() => props.onPreviewTtsVoice?.()}
+            >
+              {props.ttsPreviewLoading ? 'Previewing...' : 'Preview voice'}
+            </button>
+            <Show when={props.ttsPreviewError}>
+              <span
+                class="min-w-0 truncate text-[10px] font-semibold text-rose-300"
+                data-testid="tts-preview-error"
+              >
+                {props.ttsPreviewError}
+              </span>
+            </Show>
           </div>
         </div>
       </div>

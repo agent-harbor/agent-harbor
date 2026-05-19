@@ -2241,6 +2241,46 @@ export interface VoiceTtsBackendsResponse {
     engines: VoiceTtsEngine[];
 }
 /**
+ * Request body for synthesizing a short TTS preview.
+ */
+export interface VoiceTtsPreviewRequest {
+    /** Configured TTS backend id */
+    backendId: string;
+    /** Configured voice id; omitted only when the backend has a usable default */
+    voiceId?: string;
+    /** Optional preview phrase. Server defaults to a bounded phrase. */
+    text?: string;
+    /** Optional requested output sample rate */
+    sampleRateHz?: number;
+    /** Apply speech-friendly adaptation for code, URLs, tables, and logs. Defaults true. */
+    applyContentAdaptation?: boolean;
+}
+/**
+ * Synthesized TTS preview audio returned by the REST server.
+ */
+export interface VoiceTtsPreviewResponse {
+    /** Base64 encoded WAV audio */
+    audioBase64: string;
+    /** MIME content type for browser playback */
+    contentType: string;
+    /** Backend id that produced the audio */
+    backendId: string;
+    /** Voice id selected for synthesis */
+    voiceId: string;
+    /** Audio byte length before base64 encoding */
+    audioBytes: number;
+    /** Output sample rate */
+    sampleRateHz: number;
+    /** Audio duration in milliseconds */
+    durationMs: number;
+    /** BLAKE3 hash of the returned audio bytes */
+    audioBlake3: string;
+    /** Text sent to synthesis after optional adaptation */
+    text: string;
+    /** Whether content adaptation was applied */
+    adapted: boolean;
+}
+/**
  * External source opening a persistent voice-call session.
  */
 export type VoiceCallSource = 'alwaysOn' | 'webRtcBridge' | 'slack' | 'telegram' | (string & {});

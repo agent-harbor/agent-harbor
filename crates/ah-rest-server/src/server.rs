@@ -181,6 +181,10 @@ impl Server {
                 "/voice/tts/backends",
                 get(handlers::voice::get_tts_backends),
             )
+            .route(
+                "/voice/tts/preview",
+                post(handlers::voice::preview_tts).layer(DefaultBodyLimit::max(16 * 1024)),
+            )
             .route("/voice/always-on", post(handlers::voice::start_always_on))
             .route(
                 "/voice/always-on/:stream_id/chunks",

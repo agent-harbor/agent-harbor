@@ -31,6 +31,8 @@ import type {
   OutputMetrics,
   PipelineStage,
   VoiceTtsBackendsResponse,
+  VoiceTtsPreviewRequest,
+  VoiceTtsPreviewResponse,
 } from '../src/types.js';
 import {
   isStatusEvent,
@@ -1077,5 +1079,31 @@ describe('Voice TTS backend types', () => {
     expect(response.engines.map(engine => engine.id)).toEqual(['fixture-tts', 'piper']);
     expect(response.engines[1]?.availability).toBe('unavailable');
     expect(response.engines[1]?.voices[0]?.reason).toContain('piper model');
+  });
+
+  it('models TTS preview requests and audio responses', () => {
+    const request: VoiceTtsPreviewRequest = {
+      backendId: 'fixture-tts',
+      voiceId: 'fixture-voice',
+      text: 'Preview this voice.',
+      sampleRateHz: 16000,
+      applyContentAdaptation: true,
+    };
+    const response: VoiceTtsPreviewResponse = {
+      audioBase64: 'UklGRg==',
+      contentType: 'audio/wav',
+      backendId: request.backendId,
+      voiceId: request.voiceId!,
+      audioBytes: 44,
+      sampleRateHz: 16000,
+      durationMs: 250,
+      audioBlake3: 'preview-hash',
+      text: 'Preview this voice.',
+      adapted: true,
+    };
+
+    expect(response.backendId).toBe(request.backendId);
+    expect(response.contentType).toBe('audio/wav');
+    expect(response.audioBytes).toBeGreaterThan(0);
   });
 });

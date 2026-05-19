@@ -2245,6 +2245,18 @@ export class ApiClient {
         return this.request('/voice/tts/backends');
     }
     /**
+     * Synthesizes a bounded preview phrase with the selected local TTS backend.
+     *
+     * @param data - Backend, voice, optional preview text, and synthesis options
+     * @returns Base64 WAV preview audio plus metadata
+     */
+    async previewVoiceTts(data) {
+        return this.request('/voice/tts/preview', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
      * Opens a persistent voice-call session.
      *
      * @param data - Call source, preferences, and source-context metadata

@@ -13,8 +13,9 @@ use ah_voice::{
     ScriptedVoiceCallResponder, ThresholdVadBackend, TranscriptionProvider, VadBackend,
     VoiceBackendRegistry, VoiceCallAgentReply, VoiceCallAudioChunk, VoiceCallEndPolicy,
     VoiceCallEndReason, VoiceCallEvent, VoiceCallOptions, VoiceCallResponder, VoiceCallSession,
-    VoiceCallSource, VoiceError, VoicePipeline, assemble_live_manager_voice_prompt,
-    backend::{TtsOptions, VadOptions, VadStreamChunk},
+    VoiceCallSource, VoiceError, VoicePipeline, adapt_tts_content,
+    assemble_live_manager_voice_prompt,
+    backend::{AudioFormat, BackendAvailability, TtsOptions, VadOptions, VadStreamChunk},
     pipeline::BackendVoicePipeline,
 };
 use async_trait::async_trait;
@@ -49,6 +50,10 @@ const CONTEXT_RESOURCES_MAX: usize = 64;
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_CALL_IDLE_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_CALL_MAX_DURATION_MS: u64 = 30 * 60_000;
+const DEFAULT_TTS_PREVIEW_TEXT: &str = "Agent Harbor voice preview is ready.";
+const MAX_TTS_PREVIEW_TEXT_CHARS: usize = 512;
+const MIN_TTS_PREVIEW_SAMPLE_RATE_HZ: u32 = 8_000;
+const MAX_TTS_PREVIEW_SAMPLE_RATE_HZ: u32 = 96_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -299,6 +304,32 @@ pub struct VoiceTtsVoiceResponse {
 pub enum VoiceTtsAvailabilityResponse {
     Available,
     Unavailable,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceTtsPreviewRequest {
+    pub backend_id: String,
+    pub voice_id: Option<String>,
+    pub text: Option<String>,
+    pub sample_rate_hz: Option<u32>,
+    #[serde(default = "default_true")]
+    pub apply_content_adaptation: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceTtsPreviewResponse {
+    pub audio_base64: String,
+    pub content_type: String,
+    pub backend_id: String,
+    pub voice_id: String,
+    pub audio_bytes: usize,
+    pub sample_rate_hz: u32,
+    pub duration_ms: u64,
+    pub audio_blake3: String,
+    pub text: String,
+    pub adapted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -870,6 +901,12 @@ pub async fn get_voice_call_context(
 
 pub async fn get_tts_backends() -> ServerResult<Json<VoiceTtsBackendsResponse>> {
     Ok(Json(tts_backends_response()?))
+}
+
+pub async fn preview_tts(
+    Json(request): Json<VoiceTtsPreviewRequest>,
+) -> ServerResult<Json<VoiceTtsPreviewResponse>> {
+    Ok(Json(tts_preview_response(request).await?))
 }
 
 pub async fn get_manager_context_snapshot(
@@ -1946,6 +1983,133 @@ fn tts_backends_response() -> ServerResult<VoiceTtsBackendsResponse> {
         default_tts_engine_id,
         engines,
     })
+}
+
+async fn tts_preview_response(
+    request: VoiceTtsPreviewRequest,
+) -> ServerResult<VoiceTtsPreviewResponse> {
+    let backend_id = request.backend_id.trim();
+    if backend_id.is_empty() {
+        return Err(ServerError::BadRequest(
+            "voice TTS preview requires backendId".to_string(),
+        ));
+    }
+    let sample_rate_hz = request.sample_rate_hz;
+    if let Some(sample_rate_hz) = sample_rate_hz {
+        if !(MIN_TTS_PREVIEW_SAMPLE_RATE_HZ..=MAX_TTS_PREVIEW_SAMPLE_RATE_HZ)
+            .contains(&sample_rate_hz)
+        {
+            return Err(ServerError::BadRequest(format!(
+                "voice TTS preview sampleRateHz must be between {MIN_TTS_PREVIEW_SAMPLE_RATE_HZ} and {MAX_TTS_PREVIEW_SAMPLE_RATE_HZ}"
+            )));
+        }
+    }
+
+    let text = bounded_tts_preview_text(request.text.as_deref())?;
+    let adapted = request.apply_content_adaptation;
+    let synthesis_text = if adapted {
+        adapt_tts_content(&text).text
+    } else {
+        text.clone()
+    };
+    let (config, _) = load_tts_voice_config()?;
+    let registry = VoiceBackendRegistry::tts_from_config(&config)
+        .map_err(|err| ServerError::NotImplemented(err.to_string()))?;
+    let backend = registry.tts(backend_id).ok_or_else(|| {
+        ServerError::NotFound(format!("TTS backend '{backend_id}' is not configured"))
+    })?;
+
+    ensure_tts_available("backend", backend.id(), backend.availability())?;
+    let voice_id = selected_tts_voice_id(backend.voices(), request.voice_id.as_deref())?;
+    let output = backend
+        .synthesize(
+            &synthesis_text,
+            TtsOptions {
+                voice: Some(voice_id.clone()),
+                sample_rate_hz,
+            },
+        )
+        .await
+        .map_err(voice_pipeline_error)?;
+    if output.format != AudioFormat::Wav {
+        return Err(ServerError::NotImplemented(format!(
+            "TTS backend '{}' returned unsupported preview audio format {:?}",
+            output.backend_id, output.format
+        )));
+    }
+    let audio_blake3 = blake3::hash(&output.data).to_hex().to_string();
+    Ok(VoiceTtsPreviewResponse {
+        audio_base64: B64.encode(&output.data),
+        content_type: "audio/wav".to_string(),
+        backend_id: output.backend_id,
+        voice_id,
+        audio_bytes: output.data.len(),
+        sample_rate_hz: output.sample_rate_hz,
+        duration_ms: output.duration_ms,
+        audio_blake3,
+        text: synthesis_text,
+        adapted,
+    })
+}
+
+fn bounded_tts_preview_text(text: Option<&str>) -> ServerResult<String> {
+    let text = text
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(DEFAULT_TTS_PREVIEW_TEXT);
+    let char_count = text.chars().count();
+    if char_count > MAX_TTS_PREVIEW_TEXT_CHARS {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "voice TTS preview text must be at most {MAX_TTS_PREVIEW_TEXT_CHARS} characters"
+        )));
+    }
+    Ok(text.to_string())
+}
+
+fn selected_tts_voice_id(
+    voices: Vec<ah_voice::TtsVoiceInfo>,
+    requested_voice_id: Option<&str>,
+) -> ServerResult<String> {
+    let requested_voice_id = requested_voice_id.map(str::trim).filter(|id| !id.is_empty());
+    let selected = if let Some(requested_voice_id) = requested_voice_id {
+        voices
+            .into_iter()
+            .find(|voice| voice.voice_id.as_deref().unwrap_or(&voice.name) == requested_voice_id)
+            .ok_or_else(|| {
+                ServerError::NotFound(format!(
+                    "TTS voice '{requested_voice_id}' is not configured"
+                ))
+            })?
+    } else {
+        voices
+            .into_iter()
+            .find(|voice| voice.availability.is_available())
+            .ok_or_else(|| {
+                ServerError::BadRequest(
+                    "TTS backend does not expose an available voice".to_string(),
+                )
+            })?
+    };
+    let voice_id = selected.voice_id.clone().unwrap_or_else(|| selected.name.clone());
+    ensure_tts_available("voice", &voice_id, selected.availability)?;
+    Ok(voice_id)
+}
+
+fn ensure_tts_available(
+    kind: &str,
+    id: &str,
+    availability: BackendAvailability,
+) -> ServerResult<()> {
+    match availability {
+        BackendAvailability::Available => Ok(()),
+        BackendAvailability::Unavailable { reason } => Err(ServerError::BadRequest(format!(
+            "TTS {kind} '{id}' is unavailable: {reason}"
+        ))),
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn load_tts_voice_config() -> ServerResult<(ah_voice::VoiceConfig, String)> {

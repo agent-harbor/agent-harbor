@@ -262,6 +262,8 @@ function VoiceSettings() {
   const [transcript, setTranscript] = createSignal<TranscriptSegment[]>([]);
   const [preferencesApplied, setPreferencesApplied] = createSignal(false);
   const [ttsPreferencesApplied, setTtsPreferencesApplied] = createSignal(false);
+  const [ttsPreviewLoading, setTtsPreviewLoading] = createSignal(false);
+  const [ttsPreviewError, setTtsPreviewError] = createSignal<string | null>(null);
   const [callState, setCallState] = createSignal<VoiceCallState>({
     callId: null,
     connectionState: 'idle',
@@ -625,6 +627,30 @@ function VoiceSettings() {
     });
   };
 
+  const previewTtsVoice = async () => {
+    const backendId = ttsEngine();
+    const voiceId = ttsVoice();
+    if (!backendId || !voiceId || ttsPreviewLoading()) {
+      return;
+    }
+    setTtsPreviewLoading(true);
+    setTtsPreviewError(null);
+    try {
+      const preview = await apiClient.previewVoiceTts({
+        backendId,
+        voiceId,
+      });
+      const played = await assistantAudioPlayback.playAudio(preview);
+      if (!played) {
+        setTtsPreviewError('Preview playback is unavailable');
+      }
+    } catch {
+      setTtsPreviewError('Preview failed');
+    } finally {
+      setTtsPreviewLoading(false);
+    }
+  };
+
   createEffect(() => {
     if (preferencesApplied()) {
       return;
@@ -747,6 +773,8 @@ function VoiceSettings() {
         ttsEngines={ttsEngines()}
         selectedTtsEngineId={ttsEngine()}
         selectedTtsVoiceId={ttsVoice()}
+        ttsPreviewLoading={ttsPreviewLoading()}
+        ttsPreviewError={ttsPreviewError()}
         leaderPhrase={leaderPhrase()}
         wakePhrase={wakePhrase()}
         callState={callState()}
@@ -782,6 +810,7 @@ function VoiceSettings() {
           const voiceId = engine.voices[0]?.id ?? null;
           setTtsEngine(engine.id);
           setTtsVoice(voiceId);
+          setTtsPreviewError(null);
           const updates: UserVoicePreferences = { tts_engine_id: engine.id };
           if (voiceId) {
             updates.tts_voice_id = voiceId;
@@ -795,8 +824,10 @@ function VoiceSettings() {
             return;
           }
           setTtsVoice(voice.id);
+          setTtsPreviewError(null);
           updateVoicePreferences({ tts_voice_id: voice.id });
         }}
+        onPreviewTtsVoice={() => void previewTtsVoice()}
         onLeaderPhraseChange={value => {
           setLeaderPhrase(value);
           const leader_phrase = optionalNonEmpty(value);

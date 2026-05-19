@@ -24,6 +24,67 @@ Tracks implementation progress for
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
 
+## Post-L10 WebUI TTS Preview Slice
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added `POST /api/v1/voice/tts/preview`, which reads
+  `AH_VOICE_REST_CONFIG` when present and otherwise uses fixture defaults,
+  validates the configured TTS backend and voice, bounds preview text/sample
+  rate, applies existing speech content adaptation by default, and returns
+  base64 WAV preview audio with content type, backend id, voice id, byte count,
+  sample rate, duration, and BLAKE3 hash.
+- The preview endpoint uses the TTS-only registry path and does not initialize
+  ASR, VAD, microphone capture, or audio output devices.
+- Added typed REST client request/response support for TTS preview and rebuilt
+  the generated client `dist` files.
+- Refactored the WebUI browser audio playback helper so assistant call audio
+  still only plays validated `assistantAudio` events while preview playback can
+  play real preview audio payloads through the same object URL cleanup and
+  unsupported-browser handling.
+- Added a `Preview voice` control to the WebUI TTS selection panel. The settings
+  voice tab calls the preview endpoint for the selected engine/voice, plays the
+  returned audio, surfaces loading/error state, and does not start or finalize a
+  manager voice call.
+
+Changed files for this slice:
+
+- `crates/ah-rest-server/src/handlers/voice.rs`
+- `crates/ah-rest-server/src/server.rs`
+- `crates/ah-rest-server/tests/voice.rs`
+- `js-libs/rest-client/src/client.ts`
+- `js-libs/rest-client/src/index.ts`
+- `js-libs/rest-client/src/types.ts`
+- `js-libs/rest-client/dist/client.d.ts`
+- `js-libs/rest-client/dist/client.d.ts.map`
+- `js-libs/rest-client/dist/client.js`
+- `js-libs/rest-client/dist/client.js.map`
+- `js-libs/rest-client/dist/index.d.ts`
+- `js-libs/rest-client/dist/index.d.ts.map`
+- `js-libs/rest-client/dist/index.js.map`
+- `js-libs/rest-client/dist/types.d.ts`
+- `js-libs/rest-client/dist/types.d.ts.map`
+- `js-libs/rest-client/tests/types.test.ts`
+- `js-libs/rest-client/tests/voice-calls.test.ts`
+- `webui/app/src/lib/voice/assistant-audio-playback.ts`
+- `webui/app/src/lib/voice/__tests__/assistant-audio-playback.test.ts`
+- `webui/app/src/routes/(app)/settings.tsx`
+- `webui/app/src/routes/(app)/__tests__/settings.test.tsx`
+- `webui/app/src/components/task-details/__tests__/VoicePanel.test.tsx`
+- `webui/shared/src/components/task-details/VoicePanel.tsx`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Remaining gaps:
+
+- CLI `ah voice say` and `just voice-samples` already exist; this slice only
+  adds REST/WebUI preview for the selected local TTS engine and voice.
+- Preview playback is complete payload playback, not low-latency WebRTC
+  audio-output streaming.
+- True barge-in, upstream manager interruption, and transport-specific
+  Telegram/Slack voice channel adapters remain pending.
+
 ## Post-L10 WebUI Browser REST Chunk Streaming Slice
 
 Completed on 2026-05-19.

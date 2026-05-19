@@ -7,6 +7,58 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/client.js';
 
 describe('persistent voice-call client methods', () => {
+  it('posts selected TTS preview options to the preview endpoint', async () => {
+    const previewResponse = {
+      audioBase64: 'UklGRg==',
+      contentType: 'audio/wav',
+      backendId: 'fixture-tts',
+      voiceId: 'fixture-voice',
+      audioBytes: 44,
+      sampleRateHz: 16000,
+      durationMs: 250,
+      audioBlake3: 'preview-hash',
+      text: 'Agent Harbor voice preview is ready.',
+      adapted: true,
+    };
+    const fetchMock = vi.fn(async () => {
+      return new Response(JSON.stringify(previewResponse), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:8080/api/v1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    await expect(
+      client.previewVoiceTts({
+        backendId: 'fixture-tts',
+        voiceId: 'fixture-voice',
+        text: 'Preview this.',
+        sampleRateHz: 16000,
+        applyContentAdaptation: false,
+      }),
+    ).resolves.toEqual(previewResponse);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://localhost:8080/api/v1/voice/tts/preview',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json',
+        }),
+        body: JSON.stringify({
+          backendId: 'fixture-tts',
+          voiceId: 'fixture-voice',
+          text: 'Preview this.',
+          sampleRateHz: 16000,
+          applyContentAdaptation: false,
+        }),
+      }),
+    );
+  });
+
   it('starts a persistent voice call with camelCase preferences and source context', async () => {
     const startResponse = {
       callId: 'call-123',

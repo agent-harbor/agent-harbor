@@ -365,6 +365,8 @@ export type {
   VoiceTtsVoice,
   VoiceTtsEngine,
   VoiceTtsBackendsResponse,
+  VoiceTtsPreviewRequest,
+  VoiceTtsPreviewResponse,
   // Configuration management types
   ConfigSource,
   ConfigType,

@@ -106,6 +106,25 @@ describe('createAssistantAudioPlayback', () => {
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:assistant-audio-0');
   });
 
+  it('plays generic preview audio payloads without assistant event metadata', async () => {
+    const { createObjectURL, revokeObjectURL } = installPlaybackApis();
+    const playback = createAssistantAudioPlayback();
+
+    const result = playback.playAudio({
+      audioBase64: 'UklGRg==',
+      contentType: 'audio/wav',
+    });
+    await Promise.resolve();
+
+    expect(MockAudioElement.instances).toHaveLength(1);
+    expect(createObjectURL).toHaveBeenCalledWith(expect.any(Blob));
+
+    MockAudioElement.instances[0]?.emit('ended');
+
+    await expect(result).resolves.toBe(true);
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:assistant-audio-0');
+  });
+
   it('stops current playback and revokes the active object URL', async () => {
     const { revokeObjectURL } = installPlaybackApis();
     const playback = createAssistantAudioPlayback();

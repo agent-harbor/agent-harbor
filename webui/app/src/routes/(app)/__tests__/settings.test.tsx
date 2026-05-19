@@ -10,11 +10,13 @@ import { MetaProvider } from '@solidjs/meta';
 const getUserPreferences = vi.hoisted(() => vi.fn());
 const updateUserPreferences = vi.hoisted(() => vi.fn());
 const getVoiceTtsBackends = vi.hoisted(() => vi.fn());
+const previewVoiceTts = vi.hoisted(() => vi.fn());
 const startVoiceCall = vi.hoisted(() => vi.fn());
 const pushVoiceCallChunk = vi.hoisted(() => vi.fn());
 const finalizeVoiceCall = vi.hoisted(() => vi.fn());
 const startBrowserVoiceCapture = vi.hoisted(() => vi.fn());
 const playAssistantAudio = vi.hoisted(() => vi.fn());
+const playPreviewAudio = vi.hoisted(() => vi.fn());
 const stopAssistantAudioPlayback = vi.hoisted(() => vi.fn());
 const disposeAssistantAudioPlayback = vi.hoisted(() => vi.fn());
 
@@ -38,6 +40,7 @@ vi.mock('~/lib/api', () => ({
     getUserPreferences,
     updateUserPreferences,
     getVoiceTtsBackends,
+    previewVoiceTts,
     startVoiceCall,
     pushVoiceCallChunk,
     finalizeVoiceCall,
@@ -53,6 +56,7 @@ vi.mock('~/lib/voice/audio-capture', () => ({
 vi.mock('~/lib/voice/assistant-audio-playback', () => ({
   createAssistantAudioPlayback: () => ({
     play: playAssistantAudio,
+    playAudio: playPreviewAudio,
     stop: stopAssistantAudioPlayback,
     dispose: disposeAssistantAudioPlayback,
   }),
@@ -76,6 +80,19 @@ describe('Settings voice surface', () => {
       maxAudioBytes: 10485760,
     });
     playAssistantAudio.mockResolvedValue(true);
+    playPreviewAudio.mockResolvedValue(true);
+    previewVoiceTts.mockResolvedValue({
+      audioBase64: 'UklGRlBSRVZJRVc=',
+      contentType: 'audio/wav',
+      backendId: 'fixture-tts',
+      voiceId: 'fixture-voice',
+      audioBytes: 88,
+      sampleRateHz: 16000,
+      durationMs: 250,
+      audioBlake3: 'preview-hash',
+      text: 'Agent Harbor voice preview is ready.',
+      adapted: true,
+    });
     pushVoiceCallChunk.mockImplementation(
       (
         callId: string,
@@ -291,6 +308,90 @@ describe('Settings voice surface', () => {
     });
     expect(screen.getByTestId('tts-voice-select')).toHaveValue('fixture-voice');
     expect(updateUserPreferences).not.toHaveBeenCalled();
+  });
+
+  it('previews the selected TTS engine and voice without starting a manager call', async () => {
+    getUserPreferences.mockResolvedValue({
+      voice_preferences: {
+        tts_engine_id: 'fixture-tts',
+        tts_voice_id: 'fixture-voice',
+      },
+    });
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tts-engine-select')).toHaveValue('fixture-tts');
+    });
+    await fireEvent.click(screen.getByTestId('tts-preview-button'));
+
+    await waitFor(() => {
+      expect(previewVoiceTts).toHaveBeenCalledWith({
+        backendId: 'fixture-tts',
+        voiceId: 'fixture-voice',
+      });
+    });
+    await waitFor(() => {
+      expect(playPreviewAudio).toHaveBeenCalledWith(
+        expect.objectContaining({
+          audioBase64: 'UklGRlBSRVZJRVc=',
+          contentType: 'audio/wav',
+        }),
+      );
+    });
+    expect(startVoiceCall).not.toHaveBeenCalled();
+    expect(startBrowserVoiceCapture).not.toHaveBeenCalled();
+    expect(finalizeVoiceCall).not.toHaveBeenCalled();
+    expect(playAssistantAudio).not.toHaveBeenCalled();
+  });
+
+  it('shows TTS preview API and playback failures without starting or finalizing calls', async () => {
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tts-engine-select')).toHaveValue('fixture-tts');
+    });
+    previewVoiceTts.mockRejectedValueOnce(new Error('preview failed'));
+
+    await fireEvent.click(screen.getByTestId('tts-preview-button'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tts-preview-error').textContent).toContain('Preview failed');
+    });
+    expect(playPreviewAudio).not.toHaveBeenCalled();
+
+    previewVoiceTts.mockResolvedValueOnce({
+      audioBase64: 'UklGRlBSRVZJRVc=',
+      contentType: 'audio/wav',
+      backendId: 'fixture-tts',
+      voiceId: 'fixture-voice',
+      audioBytes: 88,
+      sampleRateHz: 16000,
+      durationMs: 250,
+      audioBlake3: 'preview-hash',
+      text: 'Agent Harbor voice preview is ready.',
+      adapted: true,
+    });
+    playPreviewAudio.mockResolvedValueOnce(false);
+
+    await fireEvent.click(screen.getByTestId('tts-preview-button'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tts-preview-error').textContent).toContain(
+        'Preview playback is unavailable',
+      );
+    });
+    expect(startVoiceCall).not.toHaveBeenCalled();
+    expect(startBrowserVoiceCapture).not.toHaveBeenCalled();
+    expect(finalizeVoiceCall).not.toHaveBeenCalled();
   });
 
   it('starts and stops a WebUI push/hold voice call with persisted preferences', async () => {

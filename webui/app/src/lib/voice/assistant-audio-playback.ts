@@ -10,8 +10,14 @@ export type AssistantAudioPlaybackPayload = Pick<
   'type' | 'audioBase64' | 'contentType'
 >;
 
+export interface VoiceAudioPlaybackPayload {
+  audioBase64?: string | undefined;
+  contentType?: string | undefined;
+}
+
 export interface AssistantAudioPlaybackController {
   play: (payload: AssistantAudioPlaybackPayload) => Promise<boolean>;
+  playAudio: (payload: VoiceAudioPlaybackPayload) => Promise<boolean>;
   stop: () => void;
   dispose: () => void;
 }
@@ -35,8 +41,15 @@ class BrowserAssistantAudioPlayback implements AssistantAudioPlaybackController 
   private queue: Promise<void> = Promise.resolve();
 
   play(payload: AssistantAudioPlaybackPayload): Promise<boolean> {
+    if (payload.type !== 'assistantAudio') {
+      return Promise.resolve(false);
+    }
+    return this.playAudio(payload);
+  }
+
+  playAudio(payload: VoiceAudioPlaybackPayload): Promise<boolean> {
     const playbackGeneration = this.generation;
-    const playback = this.queue.then(() => this.playNow(payload, playbackGeneration));
+    const playback = this.queue.then(() => this.playAudioNow(payload, playbackGeneration));
     this.queue = playback.then(
       () => undefined,
       () => undefined,
@@ -54,8 +67,8 @@ class BrowserAssistantAudioPlayback implements AssistantAudioPlaybackController 
     this.stop();
   }
 
-  private async playNow(
-    payload: AssistantAudioPlaybackPayload,
+  private async playAudioNow(
+    payload: VoiceAudioPlaybackPayload,
     playbackGeneration: number,
   ): Promise<boolean> {
     if (playbackGeneration !== this.generation) {
@@ -64,7 +77,6 @@ class BrowserAssistantAudioPlayback implements AssistantAudioPlaybackController 
     const browserApis = resolveBrowserPlaybackApis();
     if (
       !browserApis ||
-      payload.type !== 'assistantAudio' ||
       !payload.audioBase64 ||
       payload.audioBase64.trim().length === 0 ||
       !payload.contentType ||

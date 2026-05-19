@@ -199,6 +199,7 @@ describe('VoicePanel VMC5 controls', () => {
   it('renders TTS engine and voice selection including degraded engine status', async () => {
     const onTtsEngineChange = vi.fn();
     const onTtsVoiceChange = vi.fn();
+    const onPreviewTtsVoice = vi.fn();
 
     render(() => (
       <VoicePanel
@@ -209,6 +210,7 @@ describe('VoicePanel VMC5 controls', () => {
         selectedTtsVoiceId="af-heart"
         onTtsEngineChange={onTtsEngineChange}
         onTtsVoiceChange={onTtsVoiceChange}
+        onPreviewTtsVoice={onPreviewTtsVoice}
       />
     ));
 
@@ -223,6 +225,33 @@ describe('VoicePanel VMC5 controls', () => {
       target: { value: 'af-heart' },
     });
     expect(onTtsVoiceChange).toHaveBeenCalledWith('af-heart');
+
+    await fireEvent.click(screen.getByTestId('tts-preview-button'));
+    expect(onPreviewTtsVoice).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders TTS preview loading and error state', async () => {
+    const onPreviewTtsVoice = vi.fn();
+
+    render(() => (
+      <VoicePanel
+        status="idle"
+        duration={0}
+        ttsEngines={ttsEngines}
+        selectedTtsEngineId="piper"
+        selectedTtsVoiceId="lessac"
+        ttsPreviewLoading
+        ttsPreviewError="Preview failed"
+        onPreviewTtsVoice={onPreviewTtsVoice}
+      />
+    ));
+
+    expect(screen.getByTestId('tts-preview-button')).toBeDisabled();
+    expect(screen.getByTestId('tts-preview-button').textContent).toContain('Previewing');
+    expect(screen.getByTestId('tts-preview-error').textContent).toContain('Preview failed');
+
+    await fireEvent.click(screen.getByTestId('tts-preview-button'));
+    expect(onPreviewTtsVoice).not.toHaveBeenCalled();
   });
 
   it('renders permission prompts and screen-context controls with stop actions', async () => {
