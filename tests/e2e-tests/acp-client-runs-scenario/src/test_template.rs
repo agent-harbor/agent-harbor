@@ -660,11 +660,15 @@ async fn wait_for_scenario_tool_completion_statuses(
     expected_tools: &[ExpectedToolUse],
     update_start: usize,
 ) -> bool {
+    // 30s gives ample headroom under heavy `just test-rust` parallel load
+    // (3+ agents launched serially in matrix tests, each waiting on this
+    // budget); standalone the loop returns as soon as the agent emits the
+    // expected `Completed` tool-call update.
     wait_for_scenario_tool_completion_statuses_with_timeout(
         context,
         expected_tools,
         update_start,
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await
 }

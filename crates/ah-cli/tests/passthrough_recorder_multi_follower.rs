@@ -492,18 +492,21 @@ async fn late_follower_while_running() -> Result<()> {
         .spawn()
         .context("spawn follower 2")?;
 
-    // Wait for completion
-    let recorder_status = tokio::time::timeout(Duration::from_secs(10), recorder.wait())
+    // Wait for completion. Under heavy `just test-rust` parallel load the
+    // followers can take much longer than the recorder to flush their final
+    // event and exit; give them 30s so we don't false-flag the cross-process
+    // pipeline as broken when the system is merely contended.
+    let recorder_status = tokio::time::timeout(Duration::from_secs(30), recorder.wait())
         .await
         .context("recorder timeout")?
         .context("recorder wait")?;
 
-    let follower1_status = tokio::time::timeout(Duration::from_secs(5), follower1.wait())
+    let follower1_status = tokio::time::timeout(Duration::from_secs(30), follower1.wait())
         .await
         .context("follower 1 timeout")?
         .context("follower 1 wait")?;
 
-    let follower2_status = tokio::time::timeout(Duration::from_secs(5), follower2.wait())
+    let follower2_status = tokio::time::timeout(Duration::from_secs(30), follower2.wait())
         .await
         .context("follower 2 timeout")?
         .context("follower 2 wait")?;

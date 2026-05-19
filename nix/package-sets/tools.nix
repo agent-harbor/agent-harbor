@@ -233,6 +233,14 @@
         exec ${pkgs.opencode}/bin/opencode "$@"
       '';
 
+      # Compatibility alias for E2E harnesses that historically launched the
+      # locally-built Goose binary as `goose-local`. AgentType::Goose prefers
+      # this name so the matrix harness can target a specific Goose build
+      # without competing with system-installed `goose` shells.
+      goose-local = pkgs.writeShellScriptBin "goose-local" ''
+        exec ${pkgs.goose-cli}/bin/goose "$@"
+      '';
+
     in
     {
       legacyPackages = {
@@ -241,6 +249,7 @@
         # cache instead of compiling pinned upstream agent flakes locally.
         aiCodingAgents =
           lib.optional (pkgs ? goose-cli) pkgs.goose-cli
+          ++ lib.optional (pkgs ? goose-cli) goose-local
           ++ [
             pkgs.claude-code
             pkgs.gemini-cli
