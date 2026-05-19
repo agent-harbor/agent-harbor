@@ -95,6 +95,7 @@ import type {
   LogsResponse,
   MachineClass,
   ManagedExecutor,
+  ManagerVoiceDescriptorsResponse,
   MilestoneProgressResponse,
   OrgMember,
   OrgResponse,
@@ -2805,6 +2806,15 @@ export class ApiClient {
    */
   async getVoiceTtsBackends(): Promise<VoiceTtsBackendsResponse> {
     return this.request('/voice/tts/backends');
+  }
+
+  /**
+   * Gets MCP-style descriptor metadata for manager voice resources, prompts, and tools.
+   *
+   * @returns Deterministic REST descriptor metadata for future MCP/UI wiring
+   */
+  async getManagerVoiceDescriptors(): Promise<ManagerVoiceDescriptorsResponse> {
+    return this.request('/manager/voice-descriptors');
   }
 
   /**

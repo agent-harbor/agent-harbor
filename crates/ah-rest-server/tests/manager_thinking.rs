@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    collections::BTreeSet,
     fs::{File, metadata},
     io::Write,
     path::PathBuf,
@@ -56,6 +57,161 @@ impl RunningServer {
         self.handle.abort();
         let _ = self.handle.await;
     }
+}
+
+#[tokio::test]
+async fn manager_voice_descriptors_are_deterministic_bounded_and_private_free() -> anyhow::Result<()>
+{
+    let mut log = TestLog::new("voice-descriptors");
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+    let url = format!(
+        "{}/api/v1/manager/voice-descriptors?workspaceId=private-workspace&taskId=secret-task",
+        server.base_url
+    );
+
+    let first: Value = client.get(&url).send().await?.error_for_status()?.json().await?;
+    let second: Value = client.get(&url).send().await?.error_for_status()?.json().await?;
+    log.record(format!("descriptors={first}"));
+
+    assert_eq!(first, second);
+    assert_eq!(first["schemaVersion"], "manager-voice-descriptors.v1");
+    assert_eq!(first["transport"], "rest");
+
+    let resource_ids = ids(&first["resources"]);
+    for required in [
+        "manager.context_snapshot",
+        "voice.call_context",
+        "workspace.focus",
+        "project.focus",
+        "task.focus",
+        "session.focus",
+        "channel.thread_context",
+        "surface.webui",
+        "surface.desktop",
+        "task.context_files",
+        "task.memory_files",
+    ] {
+        assert!(
+            resource_ids.contains(required),
+            "missing resource descriptor {required}"
+        );
+    }
+    assert_eq!(
+        descriptor(&first["resources"], "channel.thread_context")["consentRequired"],
+        true
+    );
+    assert_eq!(
+        descriptor(&first["resources"], "surface.desktop")["consentRequired"],
+        true
+    );
+    assert_eq!(
+        descriptor(&first["resources"], "surface.webui")["consentRequired"],
+        false
+    );
+    for resource in first["resources"].as_array().expect("resources array") {
+        assert!(
+            resource.get("uriTemplate").is_some() || resource.get("uri").is_some(),
+            "resource descriptor must include uriTemplate or uri: {resource}"
+        );
+        assert!(resource["description"].as_str().is_some_and(|text| !text.is_empty()));
+        assert!(resource["source"].as_str().is_some_and(|text| !text.is_empty()));
+    }
+
+    let prompt_ids = ids(&first["prompts"]);
+    for required in [
+        "manager.voice.live_responder",
+        "manager.thinking.objective",
+        "manager.thinking.report",
+        "manager.intervention.consent_confirmation",
+    ] {
+        assert!(
+            prompt_ids.contains(required),
+            "missing prompt descriptor {required}"
+        );
+        let prompt = descriptor(&first["prompts"], required);
+        assert_eq!(prompt["userControlled"], true);
+        assert!(
+            prompt["arguments"].as_array().is_some_and(|arguments| !arguments.is_empty()),
+            "prompt descriptor must expose argument names: {prompt}"
+        );
+    }
+
+    let tool_ids = ids(&first["tools"]);
+    for required in [
+        "manager.context_snapshot.fetch",
+        "manager.thinking_assistant.spawn",
+        "manager.thinking_assistant.report",
+        "manager.intervention.propose",
+        "manager.intervention.pause_task",
+    ] {
+        assert!(
+            tool_ids.contains(required),
+            "missing tool descriptor {required}"
+        );
+        let tool = descriptor(&first["tools"], required);
+        assert!(tool["method"].as_str().is_some_and(|text| !text.is_empty()));
+        assert!(tool["path"].as_str().is_some_and(|text| text.starts_with("/api/v1/")));
+        assert!(
+            tool["resourceUriScopes"].as_array().is_some_and(|scopes| !scopes.is_empty()),
+            "tool descriptor must expose resource scopes: {tool}"
+        );
+    }
+
+    let fetch = descriptor(&first["tools"], "manager.context_snapshot.fetch");
+    assert_eq!(fetch["readOnly"], true);
+    assert_eq!(fetch["mutating"], false);
+    assert_eq!(fetch["consentRequired"], false);
+    for scope in [
+        "ah://projects/{projectId}",
+        "ah://desktop/windows/{windowId}",
+        "ah://channels/{channelType}/{channelId}/threads/{threadId}",
+        "ah://tasks/{taskId}/context-files/{name}",
+    ] {
+        assert!(
+            fetch["resourceUriScopes"].as_array().unwrap().contains(&json!(scope)),
+            "context snapshot scope should include {scope}"
+        );
+    }
+
+    let spawn = descriptor(&first["tools"], "manager.thinking_assistant.spawn");
+    assert_eq!(spawn["readOnly"], false);
+    assert_eq!(spawn["mutating"], true);
+    assert_eq!(spawn["consentRequired"], true);
+
+    let report = descriptor(&first["tools"], "manager.thinking_assistant.report");
+    assert_eq!(report["mutating"], true);
+    assert_eq!(report["consentRequired"], false);
+
+    let propose = descriptor(&first["tools"], "manager.intervention.propose");
+    assert_eq!(propose["mutating"], true);
+    assert_eq!(propose["consentRequired"], false);
+    assert!(
+        propose["resourceUriScopes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ah://tasks/{taskId}/context-files/{name}"))
+    );
+
+    let pause = descriptor(&first["tools"], "manager.intervention.pause_task");
+    assert_eq!(pause["readOnly"], false);
+    assert_eq!(pause["mutating"], true);
+    assert_eq!(pause["consentRequired"], true);
+    assert!(
+        pause["resourceUriScopes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ah://tasks/{taskId}"))
+    );
+
+    let encoded = serde_json::to_string(&first)?;
+    assert!(!encoded.contains("private-workspace"));
+    assert!(!encoded.contains("secret-task"));
+    assert!(!encoded.contains("selectedTextSummary"));
+    assert!(!encoded.contains("screenContextSummary"));
+
+    server.stop().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -486,6 +642,15 @@ async fn start_server_with_task(
     task_id: &str,
     workspace_path: &str,
 ) -> anyhow::Result<RunningServer> {
+    let server = start_server_with_state(Some((task_id, workspace_path))).await?;
+    Ok(server)
+}
+
+async fn start_server() -> anyhow::Result<RunningServer> {
+    start_server_with_state(None).await
+}
+
+async fn start_server_with_state(task: Option<(&str, &str)>) -> anyhow::Result<RunningServer> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         enable_cors: true,
@@ -493,7 +658,9 @@ async fn start_server_with_task(
     };
     let deps = DefaultServerDependencies::new(config.clone()).await?;
     let state = deps.into_state();
-    seed_task(&state, task_id, workspace_path).await?;
+    if let Some((task_id, workspace_path)) = task {
+        seed_task(&state, task_id, workspace_path).await?;
+    }
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let addr = bound.local_addr();
@@ -503,6 +670,24 @@ async fn start_server_with_task(
     });
     wait_for_health(&base_url).await;
     Ok(RunningServer { base_url, handle })
+}
+
+fn ids(items: &Value) -> BTreeSet<String> {
+    items
+        .as_array()
+        .expect("descriptor array")
+        .iter()
+        .map(|item| item["id"].as_str().expect("descriptor id").to_string())
+        .collect()
+}
+
+fn descriptor<'a>(items: &'a Value, id: &str) -> &'a Value {
+    items
+        .as_array()
+        .expect("descriptor array")
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap_or_else(|| panic!("descriptor {id} should exist"))
 }
 
 async fn seed_task(

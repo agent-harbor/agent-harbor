@@ -30,6 +30,7 @@ import type {
   SessionErrorEvent,
   OutputMetrics,
   PipelineStage,
+  ManagerVoiceDescriptorsResponse,
   VoiceTtsBackendsResponse,
   VoiceTtsPreviewRequest,
   VoiceTtsPreviewResponse,
@@ -1038,6 +1039,49 @@ describe('test_typescript_types_match_rust_contract', () => {
 });
 
 describe('Voice TTS backend types', () => {
+  it('models manager voice descriptor metadata for REST-backed MCP-style wiring', () => {
+    const response: ManagerVoiceDescriptorsResponse = {
+      schemaVersion: 'manager-voice-descriptors.v1',
+      transport: 'rest',
+      resources: [
+        {
+          id: 'surface.desktop',
+          name: 'Desktop Surface',
+          uriTemplate: 'ah://desktop/windows/{windowId}',
+          description: 'Active app/window metadata and approved screen summary references.',
+          source: 'desktop',
+          consentRequired: true,
+        },
+      ],
+      prompts: [
+        {
+          id: 'manager.thinking.objective',
+          name: 'Thinking Assistant Objective',
+          description: 'Bounded background assistant objective template.',
+          arguments: ['callId', 'taskId', 'objective'],
+          userControlled: true,
+        },
+      ],
+      tools: [
+        {
+          id: 'manager.context_snapshot.fetch',
+          name: 'Fetch Manager Context Snapshot',
+          method: 'GET',
+          path: '/api/v1/manager/context-snapshot',
+          description: 'Fetch policy-filtered context metadata.',
+          readOnly: true,
+          mutating: false,
+          consentRequired: false,
+          resourceUriScopes: ['ah://manager/context-snapshot'],
+        },
+      ],
+    };
+
+    expect(response.resources[0]?.consentRequired).toBe(true);
+    expect(response.prompts[0]?.arguments).toContain('objective');
+    expect(response.tools[0]?.readOnly).toBe(true);
+  });
+
   it('models configured TTS engine availability and voices', () => {
     const response: VoiceTtsBackendsResponse = {
       configSource: 'env:AH_VOICE_REST_CONFIG',

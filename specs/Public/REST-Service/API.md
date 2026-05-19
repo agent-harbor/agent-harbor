@@ -2051,6 +2051,57 @@ On failure:
 }
 ```
 
+##### Manager Voice Descriptors
+
+- `GET /api/v1/manager/voice-descriptors`
+
+Returns deterministic REST metadata that mirrors MCP-style resources, prompts,
+and tools for the manager voice orchestration surface. This is descriptor
+metadata for future MCP and UI wiring, not a standalone MCP server, and it does
+not look up tasks, initialize model/audio backends, mutate calls/sessions, or
+include private user context.
+
+Response `200 OK`:
+
+```json
+{
+  "schemaVersion": "manager-voice-descriptors.v1",
+  "transport": "rest",
+  "resources": [
+    {
+      "id": "manager.context_snapshot",
+      "name": "Manager Context Snapshot",
+      "uriTemplate": "ah://manager/context-snapshot{?source,workspaceId,projectId,taskId,sessionId}",
+      "description": "Policy-filtered manager context snapshot with stable resource URIs and redaction metadata.",
+      "source": "rest",
+      "consentRequired": false
+    }
+  ],
+  "prompts": [
+    {
+      "id": "manager.voice.live_responder",
+      "name": "Live Manager Voice Responder",
+      "description": "Template for brief spoken replies, interruption handling, delegation, and consent-aware synthesis.",
+      "arguments": ["callId", "source", "locale", "contextResourceUris"],
+      "userControlled": true
+    }
+  ],
+  "tools": [
+    {
+      "id": "manager.intervention.pause_task",
+      "name": "Pause Task Via Consented Intervention",
+      "method": "POST",
+      "path": "/api/v1/manager/thinking-assistants/{assistantId}/interventions",
+      "description": "Apply a consented pauseTask intervention to a task through the task pause lifecycle.",
+      "readOnly": false,
+      "mutating": true,
+      "consentRequired": true,
+      "resourceUriScopes": ["ah://tasks/{taskId}"]
+    }
+  ]
+}
+```
+
 ##### Manager SDK Notifications
 
 - `POST /api/v1/manager/notifications`
@@ -3596,6 +3647,7 @@ claims that an endpoint exists.
 | implemented | PATCH /api/v1/manager/channels/{id}                     | ah manager channels update <CHANNEL_ID>                                     | -                                                                                |
 | implemented | DELETE /api/v1/manager/channels/{id}                    | ah manager channels delete <CHANNEL_ID>                                     | -                                                                                |
 | implemented | POST /api/v1/manager/channels/{id}/test                 | ah manager channels test <CHANNEL_ID>                                       | -                                                                                |
+| implemented | GET /api/v1/manager/voice-descriptors                   | none                                                                        | REST metadata for future manager voice MCP/UI wiring                             |
 | implemented | GET /api/v1/sdk                                         | none                                                                        | TaskOrchestrationSDK capability discovery                                        |
 | implemented | POST /api/v1/tasks/{id}/sub-sessions                    | none                                                                        | TaskOrchestrationSDK task-scoped sub-session spawn                               |
 | implemented | GET /api/v1/tasks/{id}/loop-state                       | none                                                                        | TaskOrchestrationSDK loop-state read with ETag                                   |

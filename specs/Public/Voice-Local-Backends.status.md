@@ -24,6 +24,51 @@ Tracks implementation progress for
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
 
+## Post-L10 Manager Voice Descriptor Metadata Slice
+
+Completed on 2026-05-20.
+
+Implemented:
+
+- Added `GET /api/v1/manager/voice-descriptors` as deterministic REST metadata
+  for future MCP and UI wiring. This is not a full MCP server implementation.
+- The descriptor response covers manager voice context resources, prompt
+  templates, and tool/intervention surfaces, including consent and mutating
+  flags, without embedding private workspace, task, channel, desktop, or call
+  state.
+- Added REST client types and a typed client method for the descriptor endpoint.
+
+Changed files for this slice:
+
+- `crates/ah-rest-server/src/handlers/manager_thinking.rs`
+- `crates/ah-rest-server/src/server.rs`
+- `crates/ah-rest-server/tests/manager_thinking.rs`
+- `js-libs/rest-client/src/client.ts`
+- `js-libs/rest-client/src/index.ts`
+- `js-libs/rest-client/src/types.ts`
+- `js-libs/rest-client/tests/types.test.ts`
+- `js-libs/rest-client/tests/voice-calls.test.ts`
+- `specs/Public/REST-Service/API.md`
+- `specs/Public/Voice-Channel.md`
+- `specs/Public/Voice-Local-Backends.status.md`
+- `tests/unified-e2e/complete-rest-coverage.yaml`
+
+Verification commands:
+
+- `cargo fmt -p ah-rest-server --check`: passed.
+- `yarn --cwd js-libs/rest-client build`: passed.
+- `yarn --cwd js-libs/rest-client test:run tests/voice-calls.test.ts tests/types.test.ts`:
+  passed, 75 tests.
+- `just test-rust-single manager_voice_descriptors_are_deterministic_bounded_and_private_free`:
+  passed, 1 test.
+- `just test-complete-rest-e2e verify_complete_rest_coverage_matrix`: passed,
+  2 tests.
+- `git diff --check`: passed.
+- `prek run --files ...`: clippy, cspell, eslint, Markdown lint, prettier,
+  cargo fmt, and other preceding hooks passed; the SPDX hook failed because it
+  checks `git diff --exit-code` against intentionally modified, unstaged files.
+- `just lint-rust`: passed.
+
 ## Post-L10 Live Manager Orchestration Prompt Slice
 
 Completed on 2026-05-20.

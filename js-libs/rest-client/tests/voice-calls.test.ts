@@ -7,6 +7,65 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/client.js';
 
 describe('persistent voice-call client methods', () => {
+  it('gets manager voice MCP-style descriptors from the REST metadata endpoint', async () => {
+    const descriptors = {
+      schemaVersion: 'manager-voice-descriptors.v1',
+      transport: 'rest',
+      resources: [
+        {
+          id: 'manager.context_snapshot',
+          name: 'Manager Context Snapshot',
+          uriTemplate: 'ah://manager/context-snapshot{?source,workspaceId}',
+          description: 'Policy-filtered manager context snapshot.',
+          source: 'rest',
+          consentRequired: false,
+        },
+      ],
+      prompts: [
+        {
+          id: 'manager.voice.live_responder',
+          name: 'Live Manager Voice Responder',
+          description: 'Template for brief spoken replies.',
+          arguments: ['callId', 'contextResourceUris'],
+          userControlled: true,
+        },
+      ],
+      tools: [
+        {
+          id: 'manager.intervention.pause_task',
+          name: 'Pause Task Via Consented Intervention',
+          method: 'POST',
+          path: '/api/v1/manager/thinking-assistants/{assistantId}/interventions',
+          description: 'Apply a consented pauseTask intervention.',
+          readOnly: false,
+          mutating: true,
+          consentRequired: true,
+          resourceUriScopes: ['ah://tasks/{taskId}'],
+        },
+      ],
+    };
+    const fetchMock = vi.fn(async () => {
+      return new Response(JSON.stringify(descriptors), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:8080/api/v1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    await expect(client.getManagerVoiceDescriptors()).resolves.toEqual(descriptors);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://localhost:8080/api/v1/manager/voice-descriptors',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json',
+        }),
+      }),
+    );
+  });
+
   it('posts selected TTS preview options to the preview endpoint', async () => {
     const previewResponse = {
       audioBase64: 'UklGRg==',

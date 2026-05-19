@@ -2463,6 +2463,40 @@ export interface VoiceCallEndedEventResponse {
     reason: string;
     completedTurns: number;
 }
+export interface ManagerVoiceResourceDescriptor {
+    id: string;
+    name: string;
+    uriTemplate?: string;
+    uri?: string;
+    description: string;
+    source: string;
+    consentRequired: boolean;
+}
+export interface ManagerVoicePromptDescriptor {
+    id: string;
+    name: string;
+    description: string;
+    arguments: string[];
+    userControlled: boolean;
+}
+export interface ManagerVoiceToolDescriptor {
+    id: string;
+    name: string;
+    method: string;
+    path: string;
+    description: string;
+    readOnly: boolean;
+    mutating: boolean;
+    consentRequired: boolean;
+    resourceUriScopes: string[];
+}
+export interface ManagerVoiceDescriptorsResponse {
+    schemaVersion: 'manager-voice-descriptors.v1';
+    transport: 'rest';
+    resources: ManagerVoiceResourceDescriptor[];
+    prompts: ManagerVoicePromptDescriptor[];
+    tools: ManagerVoiceToolDescriptor[];
+}
 /**
  * Source scope of a configuration value.
  */

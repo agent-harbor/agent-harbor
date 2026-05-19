@@ -2245,6 +2245,14 @@ export class ApiClient {
         return this.request('/voice/tts/backends');
     }
     /**
+     * Gets MCP-style descriptor metadata for manager voice resources, prompts, and tools.
+     *
+     * @returns Deterministic REST descriptor metadata for future MCP/UI wiring
+     */
+    async getManagerVoiceDescriptors() {
+        return this.request('/manager/voice-descriptors');
+    }
+    /**
      * Synthesizes a bounded preview phrase with the selected local TTS backend.
      *
      * @param data - Backend, voice, optional preview text, and synthesis options

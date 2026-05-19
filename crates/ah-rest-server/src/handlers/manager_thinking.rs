@@ -144,6 +144,298 @@ pub struct InterventionAttemptResponse {
     pub intervention: ThinkingInterventionResponse,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerVoiceDescriptorsResponse {
+    pub schema_version: &'static str,
+    pub transport: &'static str,
+    pub resources: Vec<ManagerVoiceResourceDescriptor>,
+    pub prompts: Vec<ManagerVoicePromptDescriptor>,
+    pub tools: Vec<ManagerVoiceToolDescriptor>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerVoiceResourceDescriptor {
+    pub id: &'static str,
+    pub name: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri_template: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<&'static str>,
+    pub description: &'static str,
+    pub source: &'static str,
+    pub consent_required: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerVoicePromptDescriptor {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub arguments: Vec<&'static str>,
+    pub user_controlled: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerVoiceToolDescriptor {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    pub description: &'static str,
+    pub read_only: bool,
+    pub mutating: bool,
+    pub consent_required: bool,
+    pub resource_uri_scopes: Vec<&'static str>,
+}
+
+pub async fn get_voice_descriptors() -> Json<ManagerVoiceDescriptorsResponse> {
+    Json(ManagerVoiceDescriptorsResponse {
+        schema_version: "manager-voice-descriptors.v1",
+        transport: "rest",
+        resources: vec![
+            ManagerVoiceResourceDescriptor {
+                id: "manager.context_snapshot",
+                name: "Manager Context Snapshot",
+                uri_template: Some(
+                    "ah://manager/context-snapshot{?source,workspaceId,projectId,taskId,sessionId}",
+                ),
+                uri: None,
+                description: "Policy-filtered manager context snapshot with stable resource URIs and redaction metadata.",
+                source: "rest",
+                consent_required: false,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "voice.call_context",
+                name: "Voice Call Context",
+                uri_template: Some("ah://voice/calls/{callId}/context"),
+                uri: None,
+                description: "Live call lifecycle, transcript summary, backend ids, and assistant report context.",
+                source: "voice-call",
+                consent_required: false,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "workspace.focus",
+                name: "Workspace Focus",
+                uri_template: Some("ah://workspaces/{workspaceId}"),
+                uri: None,
+                description: "Selected workspace and project focus metadata for manager orchestration.",
+                source: "rest",
+                consent_required: false,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "project.focus",
+                name: "Project Focus",
+                uri_template: Some("ah://projects/{projectId}"),
+                uri: None,
+                description: "Selected project focus metadata for manager orchestration.",
+                source: "rest",
+                consent_required: false,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "task.focus",
+                name: "Task Focus",
+                uri_template: Some("ah://tasks/{taskId}"),
+                uri: None,
+                description: "Current task, pending feedback, blockers, and recent activity references.",
+                source: "rest",
+                consent_required: false,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "session.focus",
+                name: "Session Focus",
+                uri_template: Some("ah://sessions/{sessionId}"),
+                uri: None,
+                description: "Current or related session focus metadata for a task.",
+                source: "rest",
+                consent_required: false,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "channel.thread_context",
+                name: "Channel Thread Context",
+                uri_template: Some("ah://channels/{channelType}/{channelId}/threads/{threadId}"),
+                uri: None,
+                description: "Communication-channel origin metadata and consent-filtered thread summary references.",
+                source: "channel-adapter",
+                consent_required: true,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "surface.webui",
+                name: "WebUI Surface",
+                uri_template: Some("ah://webui/routes/{route}"),
+                uri: None,
+                description: "Current WebUI route, selection, focused artifact, and visible panel references.",
+                source: "webui",
+                consent_required: false,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "surface.desktop",
+                name: "Desktop Surface",
+                uri_template: Some("ah://desktop/windows/{windowId}"),
+                uri: None,
+                description: "Active app/window metadata and user-approved screen or OCR summary references.",
+                source: "desktop",
+                consent_required: true,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "task.context_files",
+                name: "Task Context Files",
+                uri_template: Some("ah://tasks/{taskId}/context-files/{name}"),
+                uri: None,
+                description: "Call-specific task context files used for bounded voice-manager context.",
+                source: "context-files",
+                consent_required: true,
+            },
+            ManagerVoiceResourceDescriptor {
+                id: "task.memory_files",
+                name: "Task Memory Files",
+                uri_template: Some("ah://tasks/{taskId}/memory/{filename}"),
+                uri: None,
+                description: "Manager memory resources used for durable voice-assistant notes.",
+                source: "memory",
+                consent_required: true,
+            },
+        ],
+        prompts: vec![
+            ManagerVoicePromptDescriptor {
+                id: "manager.voice.live_responder",
+                name: "Live Manager Voice Responder",
+                description: "Template for brief spoken replies, interruption handling, delegation, and consent-aware synthesis.",
+                arguments: vec!["callId", "source", "locale", "contextResourceUris"],
+                user_controlled: true,
+            },
+            ManagerVoicePromptDescriptor {
+                id: "manager.thinking.objective",
+                name: "Thinking Assistant Objective",
+                description: "Template for bounded background assistant objectives, deadline, reporting cadence, and resource scope.",
+                arguments: vec![
+                    "callId",
+                    "taskId",
+                    "objective",
+                    "deadlineMs",
+                    "reportCadenceMs",
+                ],
+                user_controlled: true,
+            },
+            ManagerVoicePromptDescriptor {
+                id: "manager.thinking.report",
+                name: "Assistant Report",
+                description: "Template for short ranked findings, blockers, next actions, and durable context updates.",
+                arguments: vec![
+                    "assistantId",
+                    "status",
+                    "summary",
+                    "rankedFindings",
+                    "blockers",
+                    "nextActions",
+                ],
+                user_controlled: true,
+            },
+            ManagerVoicePromptDescriptor {
+                id: "manager.intervention.consent_confirmation",
+                name: "Intervention Consent And Confirmation",
+                description: "Template for asking the user to approve or reject a proposed intervention with target, effect, and risk.",
+                arguments: vec![
+                    "assistantId",
+                    "action",
+                    "targetUri",
+                    "rationale",
+                    "riskLevel",
+                ],
+                user_controlled: true,
+            },
+        ],
+        tools: vec![
+            ManagerVoiceToolDescriptor {
+                id: "manager.context_snapshot.fetch",
+                name: "Fetch Manager Context Snapshot",
+                method: "GET",
+                path: "/api/v1/manager/context-snapshot",
+                description: "Fetch policy-filtered context metadata without initializing audio, models, or task mutations.",
+                read_only: true,
+                mutating: false,
+                consent_required: false,
+                resource_uri_scopes: vec![
+                    "ah://manager/context-snapshot",
+                    "ah://manager/heartbeat",
+                    "ah://workspaces/{workspaceId}",
+                    "ah://workspaces/{workspaceId}/manager-heartbeat",
+                    "ah://projects/{projectId}",
+                    "ah://tasks/{taskId}",
+                    "ah://sessions/{sessionId}",
+                    "ah://webui/routes/{route}",
+                    "ah://desktop/windows/{windowId}",
+                    "ah://channels/{channelType}/{channelId}/threads/{threadId}",
+                    "ah://tasks/{taskId}/context-files/{name}",
+                    "ah://source-context/{key}",
+                ],
+            },
+            ManagerVoiceToolDescriptor {
+                id: "manager.thinking_assistant.spawn",
+                name: "Spawn Thinking Assistant",
+                method: "POST",
+                path: "/api/v1/manager/thinking-assistants",
+                description: "Launch a bounded background manager-thinking assistant for a live call objective.",
+                read_only: false,
+                mutating: true,
+                consent_required: true,
+                resource_uri_scopes: vec![
+                    "ah://voice/calls/{callId}",
+                    "ah://tasks/{taskId}",
+                    "ah://tasks/{taskId}/context-files/{name}",
+                    "ah://tasks/{taskId}/memory/{filename}",
+                ],
+            },
+            ManagerVoiceToolDescriptor {
+                id: "manager.thinking_assistant.report",
+                name: "Post Assistant Report",
+                method: "POST",
+                path: "/api/v1/manager/thinking-assistants/{assistantId}/reports",
+                description: "Post visible assistant findings and optional durable context or memory updates.",
+                read_only: false,
+                mutating: true,
+                consent_required: false,
+                resource_uri_scopes: vec![
+                    "ah://voice/calls/{callId}",
+                    "ah://manager/thinking-assistants/{assistantId}",
+                    "ah://tasks/{taskId}/context-files/{name}",
+                    "ah://tasks/{taskId}/memory/{filename}",
+                ],
+            },
+            ManagerVoiceToolDescriptor {
+                id: "manager.intervention.propose",
+                name: "Propose Intervention",
+                method: "POST",
+                path: "/api/v1/manager/thinking-assistants/{assistantId}/interventions",
+                description: "Record a proposed intervention or dry run so the live responder can ask for consent.",
+                read_only: false,
+                mutating: true,
+                consent_required: false,
+                resource_uri_scopes: vec![
+                    "ah://manager/thinking-assistants/{assistantId}",
+                    "ah://tasks/{taskId}",
+                    "ah://sessions/{sessionId}",
+                    "ah://tasks/{taskId}/context-files/{name}",
+                ],
+            },
+            ManagerVoiceToolDescriptor {
+                id: "manager.intervention.pause_task",
+                name: "Pause Task Via Consented Intervention",
+                method: "POST",
+                path: "/api/v1/manager/thinking-assistants/{assistantId}/interventions",
+                description: "Apply a consented pauseTask intervention to a task through the task pause lifecycle.",
+                read_only: false,
+                mutating: true,
+                consent_required: true,
+                resource_uri_scopes: vec!["ah://tasks/{taskId}"],
+            },
+        ],
+    })
+}
+
 pub async fn spawn_thinking_assistant(
     State(state): State<AppState>,
     Json(request): Json<SpawnThinkingAssistantRequest>,

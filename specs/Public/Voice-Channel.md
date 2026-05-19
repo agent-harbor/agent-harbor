@@ -377,10 +377,17 @@ voice-manager implementation must add endpoints equivalent to:
 ```text
 GET /api/v1/voice/calls/{callId}/context
 GET /api/v1/manager/context-snapshot?source={source}&workspaceId={workspaceId}
+GET /api/v1/manager/voice-descriptors
 POST /api/v1/manager/thinking-assistants
 POST /api/v1/manager/thinking-assistants/{assistantId}/reports
 POST /api/v1/manager/thinking-assistants/{assistantId}/interventions
 ```
+
+`GET /api/v1/manager/voice-descriptors` is REST metadata for future MCP and UI
+wiring, not a standalone MCP server. It returns deterministic descriptor lists
+for manager voice resources, user-controlled prompt templates, and tool or
+intervention surfaces without looking up tasks, initializing audio/model
+backends, mutating call state, or embedding private context.
 
 The snapshot response must include stable resource URIs for context objects
 rather than inlining unbounded content. Each item includes provenance, freshness,
@@ -453,8 +460,9 @@ Milestone VMC2 - Context Snapshot REST Surface:
 
 - Add or reuse REST endpoints that produce atomic, policy-filtered call context
   snapshots with stable resource URIs.
-- Add MCP-style resource/prompt/tool descriptors for the same context and
-  intervention surfaces when the MCP server layer is available.
+- Add deterministic REST-exposed MCP-style resource/prompt/tool descriptors for
+  the same context and intervention surfaces, then reuse that contract when the
+  MCP server layer is available.
 - Tests:
   - REST integration tests cover active projects, tasks, sessions, current
     channel context, WebUI page context, Telegram origin metadata, desktop

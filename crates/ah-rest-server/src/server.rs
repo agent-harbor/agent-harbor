@@ -218,6 +218,10 @@ impl Server {
                 get(handlers::voice::get_manager_context_snapshot),
             )
             .route(
+                "/manager/voice-descriptors",
+                get(handlers::manager_thinking::get_voice_descriptors),
+            )
+            .route(
                 "/manager/thinking-assistants",
                 post(handlers::manager_thinking::spawn_thinking_assistant),
             )

@@ -331,6 +331,8 @@ endpoints:
         manager_context_snapshot_returns_webui_and_telegram_resource_contract,
         manager_context_snapshot_redacts_screen_and_channel_without_consent,
       ]
+  - endpoint: GET /api/v1/manager/voice-descriptors
+    scenarios: [manager_voice_descriptors_are_deterministic_bounded_and_private_free]
   - endpoint: GET /api/v1/manager/status
     scenarios:
       [
