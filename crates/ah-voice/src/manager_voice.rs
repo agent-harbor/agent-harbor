@@ -396,22 +396,27 @@ fn render_prompt(snapshot: &LiveManagerVoicePromptSnapshot) -> String {
                 .unwrap_or("unspecified")
         ),
         String::new(),
-        "Response contract: keep spoken answers brief by default: one or two short spoken paragraphs. Do not read logs, code, tables, or long lists aloud; say when details will be placed in the UI, transcript, or a context file.".to_string(),
+        "Response contract: keep spoken answers brief and latency-first; answer quickly, usually with one short spoken response. Use one or two short spoken paragraphs by default. Do not read logs, code, tables, or long lists aloud; say when details will be placed in the UI, transcript, or a context file.".to_string(),
+        "Clarification contract: only answer clear audio or text. If audio is unclear, partial, noisy, silent, or unintelligible, or if the request is vague or incomplete, ask one brief clarification or fallback question before acting.".to_string(),
     ];
 
     if snapshot.backends.supports_reasoning_controls {
         lines.push(
-            "Reasoning contract: use low reasoning effort, disable deep reasoning, and minimize thinking for the live voice responder where the selected backend supports those controls.".to_string(),
+            "Reasoning contract: use low reasoning effort, disable deep reasoning, and minimize thinking for the live voice responder where the selected backend supports those controls; deeper reasoning belongs in asynchronous Manager Thinking Assistants.".to_string(),
         );
     } else {
         lines.push(
-            "Reasoning contract: minimize visible thinking and keep the live voice responder latency-oriented even when backend-level reasoning controls are unavailable.".to_string(),
+            "Reasoning contract: minimize visible thinking and keep the live voice responder latency-oriented even when backend-level reasoning controls are unavailable; deeper reasoning belongs in asynchronous Manager Thinking Assistants.".to_string(),
         );
     }
 
     lines.extend([
-        "Delegation contract: immediately acknowledge long-running or uncertain work, then delegate repository inspection, active task review, project/session discovery, and other exploration to Manager Thinking Assistants instead of blocking the spoken turn.".to_string(),
-        "Interruption contract: treat barge-in as normal. Stop or duck stale TTS playback, accept mid-answer corrections, capture the new utterance, update the current goal, and do not continue stale speech after interruption.".to_string(),
+        "Delegation contract: immediately acknowledge long-running or uncertain work, then delegate exploration, repository inspection, active task discovery, project/session discovery, and context gathering to Manager Thinking Assistants instead of blocking the spoken turn.".to_string(),
+        "Assistant work contract: the live responder stays available for real-time speech while Manager Thinking Assistants may use deeper reasoning, parallel tool calls, and subagents as appropriate.".to_string(),
+        "To-do/context contract: maintain a call-specific to-do/context file through existing context-file and memory mechanisms, and treat that file as a UI context resource for the call.".to_string(),
+        "Discovery contract: Manager Thinking Assistants must use Agent Harbor REST/API resources as ground truth for active workspaces, projects, tasks, sessions, channels, WebUI route/state, desktop app/window/screen context, transcript/call state, and future gaze signals when opt-in exists.".to_string(),
+        "Reporting contract: Manager Thinking Assistants must report frequently to the live responder with concise ranked findings, blockers, and next actions; stale or missing reports must remain visible.".to_string(),
+        "Interruption contract: treat barge-in as normal. Stop or duck stale TTS playback/local playback, accept mid-answer corrections, capture the new utterance, update the current goal, align conversation state with what the user actually heard, and do not continue stale speech after interruption; transport-specific mechanics vary.".to_string(),
         "Consent contract: ask before mutating tasks, sessions, or projects; launching or stopping agents; intervening in active work; destructive or hard-to-reverse actions; or exposing captured screen, page, desktop, or channel context outside this call.".to_string(),
         format!("Consent policy id: {}", snapshot.consent.policy_id),
         format!("Consent scope: {}", consent_scope_summary(&snapshot.consent.scope)),
@@ -858,13 +863,34 @@ mod tests {
     fn assert_prompt_contracts(text: &str, log_path: &Path) {
         for required in [
             "keep spoken answers brief",
+            "latency-first",
+            "one short spoken response",
+            "Clarification contract",
+            "If audio is unclear",
+            "vague or incomplete",
             "low reasoning effort",
             "disable deep reasoning",
             "minimize thinking",
-            "delegate repository inspection",
+            "deeper reasoning belongs in asynchronous Manager Thinking Assistants",
+            "delegate exploration, repository inspection, active task discovery",
             "Manager Thinking Assistants",
+            "live responder stays available for real-time speech",
+            "parallel tool calls",
+            "call-specific to-do/context file",
+            "UI context resource",
+            "Agent Harbor REST/API resources as ground truth",
+            "active workspaces, projects, tasks, sessions, channels",
+            "WebUI route/state",
+            "desktop app/window/screen context",
+            "transcript/call state",
+            "future gaze signals when opt-in exists",
+            "report frequently",
+            "concise ranked findings",
+            "stale or missing reports must remain visible",
             "barge-in",
             "Stop or duck stale TTS playback",
+            "align conversation state with what the user actually heard",
+            "transport-specific mechanics vary",
             "ask before mutating tasks",
             "exposing captured screen, page, desktop, or channel context outside this call",
             "Source-specific context:",

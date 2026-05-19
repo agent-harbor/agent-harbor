@@ -248,9 +248,17 @@ control channel so Agent Harbor can monitor the session, update instructions,
 and answer tool calls while the client owns microphone and speaker media
 ([OpenAI server-side controls](https://platform.openai.com/docs/guides/realtime-server-controls)).
 Realtime prompt updates should use clear bullet instructions, examples,
-precision around tool use, short speech guidance, and VAD/session update
-configuration
-([OpenAI Realtime prompting](https://platform.openai.com/docs/guides/realtime-models-prompting)).
+precision around tool use, explicit unclear-audio behavior, short speech
+guidance, and VAD/session update configuration. OpenAI's realtime prompting
+guide emphasizes precise non-conflicting bullets and explicit behavior for
+unclear, partial, noisy, silent, or unintelligible audio
+([OpenAI Realtime prompting guide](https://cdn.openai.com/API/docs/realtime-prompting-guide.pdf)).
+When using realtime voice agents, prefer low reasoning effort for the live
+session, use interruption/VAD hooks to keep state current, and delegate complex
+backend work through tools or handoffs instead of making the spoken responder
+block on deep work
+([OpenAI Agents SDK voice docs](https://openai.github.io/openai-agents-js/guides/voice-agents/build/),
+[OpenAI Python realtime guide](https://openai.github.io/openai-agents-python/realtime/guide/)).
 
 #### Live Responder Prompt Contract
 
@@ -262,20 +270,40 @@ The prompt must contain:
   consent policy, and audio/TTS backend ids.
 - The current task/project/session/page/channel snapshot summary, so the first
   answer does not require a tool call for critical context.
-- A brief-response contract: answer in one or two short spoken paragraphs by
-  default, avoid reading logs/code/tables aloud, and say when details will be
-  placed in the UI or context file.
-- A delegation contract: assign any exploration, repository inspection, active
-  task review, or context gathering to manager thinking assistants.
+- A latency-first response contract: keep the live responder's reasoning off or
+  minimal where the backend supports it, answer quickly, usually with one short
+  spoken response, avoid reading logs/code/tables aloud, and say when details
+  will be placed in the UI or context file.
+- A clarification/fallback contract: only act on clear audio or text; when audio
+  is unclear, partial, noisy, silent, or unintelligible, or the request is vague
+  or incomplete, ask one brief clarification or fallback question before acting.
+- A delegation contract: immediately assign any exploration, repository
+  inspection, active task discovery, project/session discovery, or context
+  gathering to asynchronous Manager Thinking Assistants instead of blocking the
+  spoken turn.
+- An assistant-work contract: thinking assistants may use deeper reasoning,
+  parallel tool calls, and subagents as appropriate, while the live responder
+  stays available for real-time speech.
+- A to-do/context-file contract: maintain a call-specific to-do/context file
+  through existing Context File and Agent Memory mechanisms and expose it as a
+  UI context resource for the call.
+- A reporting contract: thinking assistants report frequently to the live
+  responder with concise ranked findings, blockers, and next actions; stale or
+  missing reports must remain visible in the call context.
 - A safety contract: ask before mutating tasks/sessions/projects, launching
-  agents, stopping active work, or exposing captured screen/channel context
-  outside the current call.
-- An interruption contract: accept mid-answer corrections, update the current
-  goal, and do not continue stale speech after barge-in.
+  agents, stopping active work, or exposing captured page/screen/channel/desktop
+  context outside the current call.
+- An interruption contract: accept mid-answer corrections, stop or duck local
+  playback where possible, align conversation state with what the user actually
+  heard, update the current goal, and do not continue stale speech after
+  barge-in. Transport-specific mechanics vary, especially for remote or delayed
+  playback such as telephony.
 
 Prompt assembly is testable output, not hidden glue. The implementation must
 provide deterministic prompt snapshots for fixture call contexts and must verify
-that brief-response, delegation, consent, and source-context clauses are present.
+that brief-response, clarification, delegation, to-do/context-file, REST/API
+discovery, frequent reporting, consent, interruption, and source-context clauses
+are present.
 
 #### Manager Thinking Assistant Contract
 
@@ -287,11 +315,12 @@ deadline, and reporting cadence.
 Assistant responsibilities:
 
 - Maintain or update a call-specific to-do/context file through existing Context
-  File and Agent Memory mechanisms.
+  File and Agent Memory mechanisms. Treat that file as a call UI context
+  resource, not hidden scratch state.
 - Report frequently to the live responder with short, ranked findings and
-  blockers.
-- Read ground truth from Harbor tools and environment state rather than relying
-  on stale prompt assumptions.
+  blockers, plus the next action the assistant intends to take.
+- Read ground truth from Agent Harbor REST/API resources, MCP-style resources,
+  and environment state rather than relying on stale prompt assumptions.
 - Pause and ask the live responder for human feedback when consent is required
   or a blocker cannot be resolved safely.
 - Leave durable notes for the next Manager session when the call ends.
@@ -300,9 +329,18 @@ The assistant tool surface should look like MCP concepts even when implemented
 over Agent Harbor REST first: resources provide context by stable URI with
 annotations, prompts are user-controlled reusable templates, and tools are
 model-controlled operations whose invocation stays visible for user trust
-([MCP resources](https://modelcontextprotocol.io/docs/concepts/resources),
-[MCP prompts](https://modelcontextprotocol.io/docs/concepts/prompts),
+([MCP resources](https://modelcontextprotocol.io/specification/2025-06-18/server/resources),
+[MCP prompts](https://modelcontextprotocol.io/specification/2025-06-18/server/prompts),
 [MCP tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)).
+The architecture follows an orchestrator-workers pattern: the live manager acts
+as lead/orchestrator for speech while background assistants perform dynamically
+delegated work, use tool feedback as ground truth, persist plans in memory, and
+report compact findings back for synthesis
+([Anthropic effective agents](https://www.anthropic.com/engineering/building-effective-agents),
+[Anthropic multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system)).
+Conversation fallbacks should recover gracefully with clarification questions
+for vague or incomplete input instead of ending the interaction abruptly
+([Microsoft conversation design](https://learn.microsoft.com/en-us/power-platform/well-architected/experience-optimization/conversation-design)).
 
 Assistants must be able to discover:
 

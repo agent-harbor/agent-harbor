@@ -908,6 +908,17 @@ async fn vmc6_webrtc_call_sends_live_manager_prompt_to_llm_and_returns_audio() -
     );
     let system = request["system"].as_str().expect("system prompt");
     assert!(system.contains("Response contract: keep spoken answers brief"));
+    assert!(system.contains("latency-first"));
+    assert!(system.contains("Clarification contract: only answer clear audio or text"));
+    assert!(system.contains("vague or incomplete"));
+    assert!(
+        system.contains("deeper reasoning belongs in asynchronous Manager Thinking Assistants")
+    );
+    assert!(system.contains("live responder stays available for real-time speech"));
+    assert!(system.contains("call-specific to-do/context file"));
+    assert!(system.contains("Agent Harbor REST/API resources as ground truth"));
+    assert!(system.contains("concise ranked findings"));
+    assert!(system.contains("stale or missing reports must remain visible"));
     assert!(system.contains("Consent contract: ask before mutating tasks"));
     assert!(
         system.contains(
@@ -1989,7 +2000,13 @@ kind = "fixture"
     let prompt_text = snapshot["prompt"]["text"].as_str().expect("prompt text");
     assert!(prompt_text.contains("Response contract: keep spoken answers brief"));
     assert!(prompt_text.contains("Delegation contract:"));
+    assert!(prompt_text.contains("Clarification contract: only answer clear audio or text"));
+    assert!(prompt_text.contains("call-specific to-do/context file"));
+    assert!(prompt_text.contains("Agent Harbor REST/API resources as ground truth"));
+    assert!(prompt_text.contains("concise ranked findings"));
+    assert!(prompt_text.contains("live responder stays available for real-time speech"));
     assert!(prompt_text.contains("Interruption contract:"));
+    assert!(prompt_text.contains("align conversation state with what the user actually heard"));
     assert!(prompt_text.contains("Consent contract:"));
     assert!(
         snapshot["resources"].as_array().unwrap().iter().any(|item| {

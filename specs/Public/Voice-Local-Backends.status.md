@@ -1,7 +1,7 @@
 ---
 title: Voice Local Backends Status
 status: Complete
-last_updated: 2026-05-19
+last_updated: 2026-05-20
 ---
 
 <!-- cspell:words fontconfig AgentFS WebUI WebRTC webrtc Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip hotplug Lessac addlicense unskipped Nemotron nemotron Parakeet parakeet Kokoro kokoro Kitten kitten -->
@@ -23,6 +23,49 @@ Tracks implementation progress for
 - [x] L8 - Benchmark Harness
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
+
+## Post-L10 Live Manager Orchestration Prompt Slice
+
+Completed on 2026-05-20.
+
+Implemented:
+
+- Strengthened the deterministic live-manager voice prompt so the live
+  responder is explicitly latency-first, keeps its own reasoning minimal, asks
+  clarification/fallback questions for unclear audio or vague requests, and
+  delegates repository inspection, active task discovery, and broader context
+  gathering to asynchronous Manager Thinking Assistants.
+- Added prompt contracts for call-specific to-do/context-file maintenance,
+  treating that file as a UI context resource, REST/API ground-truth discovery
+  across active Harbor workspaces/projects/tasks/sessions/channels/surfaces,
+  frequent ranked assistant reports, stale or missing report visibility,
+  consent-gated mutations/context exposure, and interruption state alignment
+  with what the user actually heard.
+- Updated REST prompt snapshot coverage so both the LLM system prompt path and
+  `/voice/calls/{callId}/context` expose the strengthened orchestration
+  contract.
+- Updated the public Voice Channel spec with research-grounded implementation
+  expectations for precise realtime prompting, low-latency spoken turns,
+  asynchronous orchestrator-workers, MCP-style REST resources/prompts/tools,
+  graceful clarification/fallback, and transport-qualified interruption
+  behavior.
+
+Changed files for this slice:
+
+- `crates/ah-voice/src/manager_voice.rs`
+- `crates/ah-rest-server/tests/voice.rs`
+- `specs/Public/Voice-Channel.md`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands:
+
+- `cargo fmt --package ah-voice --package ah-rest-server --check`: passed.
+- `just test-rust-package ah-voice manager_voice`: passed with 6 tests passed.
+- `just test-rust-package ah-rest-server voice`: passed with 19 tests passed.
+- `git diff --check`: passed.
+- `just lint-rust`: passed.
+- `prek run --files crates/ah-voice/src/manager_voice.rs crates/ah-rest-server/tests/voice.rs specs/Public/Voice-Channel.md specs/Public/Voice-Local-Backends.status.md`:
+  passed after staging only these four files for the staged-change hooks.
 
 ## Post-L10 WebUI TTS Preview Slice
 
