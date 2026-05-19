@@ -1,7 +1,7 @@
 ---
 title: Linux Desktop Audio Entry Research
 status: Implemented-Linux-Initial
-last_updated: 2026-05-18
+last_updated: 2026-05-19
 ---
 
 <!-- cspell:words ALSA ashpd downmix CPAL PipeWire PulseAudio Wayland XDG -->
@@ -77,35 +77,48 @@ Always-on mode is opt-in and is allowed to increase Regime B memory:
 - The leader token is configurable, so `Jarvis, please ...` and similar names
   are supported.
 
+The Tier-1 audio footprint measurement now has explicit gates for the resident
+baseline and hold-to-talk idle path:
+
+- Baseline RSS must remain at or below 50 MiB on Linux/macOS and 120 MiB on
+  Windows.
+- Hold-to-talk idle must remain at or below +8 MiB RSS, +2 threads, +0 FDs, and
+  1.0% CPU.
+- Always-on RSS, thread, FD, and CPU deltas are still printed separately, but
+  they are not part of the baseline/hold-to-talk gate because always-on is an
+  opt-in Regime B mode.
+
 ## Linux Measurement
 
 Command:
 
 ```sh
-nix develop -c cargo run -p ah-tier1 -- --measure-audio-footprint-seconds 2
+cargo run -p ah-tier1 -- --measure-audio-footprint-seconds 1
 ```
 
 Environment:
 
 - Linux TTY session.
-- No active `DISPLAY` or `WAYLAND_DISPLAY`.
+- No active `DISPLAY`, `WAYLAND_DISPLAY`, or `XDG_CURRENT_DESKTOP`.
 - No desktop portal session validated in this run.
 - No microphone latency or real keyword-detection quality was measured here.
+- Measurement completed after the new gates were enforced.
 
 Results:
 
 | Mode              |  RSS bytes | RSS delta | Threads | Thread delta | FDs | FD delta | CPU percent |
 | ----------------- | ---------: | --------: | ------: | -----------: | --: | -------: | ----------: |
-| Baseline          | 18,509,824 |         0 |       1 |            0 |   4 |        0 |         n/a |
-| Hold-to-talk idle | 21,544,960 | 3,035,136 |       2 |            1 |   4 |        0 |      0.0000 |
-| Always-on enabled | 27,643,904 | 9,134,080 |       8 |            7 |  30 |       26 |      3.0000 |
+| Baseline          | 18,792,448 |         0 |       1 |            0 |   4 |        0 |         n/a |
+| Hold-to-talk idle | 21,897,216 | 3,104,768 |       2 |            1 |   4 |        0 |      0.0000 |
+| Always-on enabled | 24,338,432 | 5,545,984 |       4 |            3 |   4 |        0 |      2.0000 |
 
 Interpretation:
 
 - Hold-to-talk meets the intended shape: one idle control thread, no audio
   device open while idle, and no measurable idle CPU in this environment.
-- Always-on has a meaningful Regime B cost, as expected. It opens audio-related
-  runtime resources and should remain opt-in.
+- Always-on has a meaningful Regime B CPU/thread/RSS cost, as expected, and
+  should remain opt-in. In this no-desktop/no-mic run it did not retain extra
+  file descriptors after initialization.
 - The numbers above are not final product gates for desktop RSS because this
   measurement mode does not instantiate the Slint window or tray; it isolates
   the audio-entry wiring.
@@ -117,5 +130,3 @@ Interpretation:
 - Validate fallback behavior on Wayland compositors without the portal.
 - Validate CPAL capture against PipeWire, PulseAudio compatibility, raw ALSA,
   and JACK-enabled hosts.
-- Replace the initial fixed-window always-on loop with VAD-backed end-of-
-  transmission once a shared VAD boundary is available.

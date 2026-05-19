@@ -2979,6 +2979,14 @@ fn measure_audio_footprint(config: Tier1Config, duration: Duration) -> anyhow::R
             duration,
         )
         .cpu_percent;
+    let report = AudioFootprintReport::new(
+        baseline,
+        hold_sample,
+        hold_cpu,
+        always_sample,
+        always_cpu,
+        reservation_bytes as u64,
+    );
 
     write_diagnostic(format_args!(
         "ah-tier1 measure-audio-footprint: duration_s={:.3} hold_to_talk_hotkey={} always_on_leader={:?}",
@@ -2986,38 +2994,227 @@ fn measure_audio_footprint(config: Tier1Config, duration: Duration) -> anyhow::R
         config.voice.hold_to_talk_hotkey,
         config.voice.leader_phrase()
     ));
-    write_diagnostic(format_args!(
-        "ah-tier1 measure-audio-footprint: baseline rss_bytes={} threads={} fds={}",
-        baseline.rss_bytes, baseline.threads, baseline.fds
-    ));
-    write_diagnostic(format_args!(
-        "ah-tier1 measure-audio-footprint: hold_to_talk_idle rss_bytes={} delta_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
-        hold_sample.rss_bytes,
-        hold_sample.rss_delta_from(baseline),
-        hold_sample.threads,
-        hold_sample.thread_delta_from(baseline),
-        hold_sample.fds,
-        hold_sample.fd_delta_from(baseline),
-        hold_cpu
-    ));
-    write_diagnostic(format_args!(
-        "ah-tier1 measure-audio-footprint: always_on_enabled rss_bytes={} delta_bytes={} reserved_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
-        always_sample.rss_bytes,
-        always_sample.rss_delta_from(baseline),
-        reservation_bytes,
-        always_sample.threads,
-        always_sample.thread_delta_from(baseline),
-        always_sample.fds,
-        always_sample.fd_delta_from(baseline),
-        always_cpu
-    ));
+    for line in report.diagnostic_lines() {
+        write_diagnostic(format_args!("{line}"));
+    }
 
     drop(hold_controller);
     drop(always_controller);
-    Ok(())
+    report.validate(AudioFootprintPlatform::current())
 }
 
-#[derive(Debug, Clone, Copy)]
+const MIB_BYTES: u64 = 1024 * 1024;
+const AUDIO_FOOTPRINT_UNIX_BASELINE_RSS_BUDGET_BYTES: u64 = 50 * MIB_BYTES;
+const AUDIO_FOOTPRINT_WINDOWS_BASELINE_RSS_BUDGET_BYTES: u64 = 120 * MIB_BYTES;
+const HOLD_TO_TALK_IDLE_RSS_DELTA_BUDGET_BYTES: i128 = (8 * MIB_BYTES) as i128;
+const HOLD_TO_TALK_IDLE_THREAD_DELTA_BUDGET: i128 = 2;
+const HOLD_TO_TALK_IDLE_FD_DELTA_BUDGET: i128 = 0;
+const HOLD_TO_TALK_IDLE_CPU_PERCENT_BUDGET: f64 = 1.0;
+
+/// Platform policy used by the Tier-1 audio footprint gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFootprintPlatform {
+    /// Linux resident baseline gate.
+    Linux,
+    /// macOS resident baseline gate.
+    Macos,
+    /// Windows resident baseline gate.
+    Windows,
+    /// Conservative fallback for other Unix-like targets.
+    OtherUnix,
+}
+
+impl AudioFootprintPlatform {
+    fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            Self::Macos
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Self::OtherUnix
+        }
+    }
+
+    fn baseline_rss_budget_bytes(self) -> u64 {
+        match self {
+            Self::Linux | Self::Macos | Self::OtherUnix => {
+                AUDIO_FOOTPRINT_UNIX_BASELINE_RSS_BUDGET_BYTES
+            }
+            Self::Windows => AUDIO_FOOTPRINT_WINDOWS_BASELINE_RSS_BUDGET_BYTES,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Linux => "Linux",
+            Self::Macos => "macOS",
+            Self::Windows => "Windows",
+            Self::OtherUnix => "Unix",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AudioFootprintReport {
+    baseline: AudioFootprintSample,
+    hold_to_talk_idle: AudioFootprintModeReport,
+    always_on: AudioFootprintModeReport,
+}
+
+impl AudioFootprintReport {
+    fn new(
+        baseline: AudioFootprintSample,
+        hold_to_talk_idle: AudioFootprintSample,
+        hold_to_talk_idle_cpu_percent: f64,
+        always_on: AudioFootprintSample,
+        always_on_cpu_percent: f64,
+        always_on_reserved_bytes: u64,
+    ) -> Self {
+        Self {
+            baseline,
+            hold_to_talk_idle: AudioFootprintModeReport::new(
+                hold_to_talk_idle,
+                baseline,
+                hold_to_talk_idle_cpu_percent,
+                None,
+            ),
+            always_on: AudioFootprintModeReport::new(
+                always_on,
+                baseline,
+                always_on_cpu_percent,
+                Some(always_on_reserved_bytes),
+            ),
+        }
+    }
+
+    fn diagnostic_lines(&self) -> Vec<String> {
+        vec![
+            format!(
+                "ah-tier1 measure-audio-footprint: baseline rss_bytes={} threads={} fds={}",
+                self.baseline.rss_bytes, self.baseline.threads, self.baseline.fds
+            ),
+            format!(
+                "ah-tier1 measure-audio-footprint: hold_to_talk_idle rss_bytes={} delta_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
+                self.hold_to_talk_idle.sample.rss_bytes,
+                self.hold_to_talk_idle.rss_delta_bytes,
+                self.hold_to_talk_idle.sample.threads,
+                self.hold_to_talk_idle.thread_delta,
+                self.hold_to_talk_idle.sample.fds,
+                self.hold_to_talk_idle.fd_delta,
+                self.hold_to_talk_idle.cpu_percent
+            ),
+            format!(
+                "ah-tier1 measure-audio-footprint: always_on_enabled rss_bytes={} delta_bytes={} reserved_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
+                self.always_on.sample.rss_bytes,
+                self.always_on.rss_delta_bytes,
+                self.always_on.reserved_bytes.unwrap_or(0),
+                self.always_on.sample.threads,
+                self.always_on.thread_delta,
+                self.always_on.sample.fds,
+                self.always_on.fd_delta,
+                self.always_on.cpu_percent
+            ),
+        ]
+    }
+
+    fn validate(self, platform: AudioFootprintPlatform) -> anyhow::Result<()> {
+        let mut violations = Vec::new();
+        let baseline_budget = platform.baseline_rss_budget_bytes();
+
+        if self.baseline.rss_bytes > baseline_budget {
+            violations.push(format!(
+                "{} baseline RSS {} exceeds {} budget {}; resident Tier-1 must not preload ASR/TTS models, semantic-index data, or large audio buffers",
+                platform.label(),
+                format_bytes(self.baseline.rss_bytes),
+                platform.label(),
+                format_bytes(baseline_budget)
+            ));
+        }
+
+        if self.hold_to_talk_idle.rss_delta_bytes > HOLD_TO_TALK_IDLE_RSS_DELTA_BUDGET_BYTES {
+            violations.push(format!(
+                "hold-to-talk idle RSS delta {} exceeds budget {}; idle audio wiring must stay below model-sized resident growth",
+                format_signed_bytes(self.hold_to_talk_idle.rss_delta_bytes),
+                format_signed_bytes(HOLD_TO_TALK_IDLE_RSS_DELTA_BUDGET_BYTES)
+            ));
+        }
+
+        if self.hold_to_talk_idle.thread_delta > HOLD_TO_TALK_IDLE_THREAD_DELTA_BUDGET {
+            violations.push(format!(
+                "hold-to-talk idle thread delta {} exceeds budget {}; idle path should add only lightweight control threads",
+                self.hold_to_talk_idle.thread_delta,
+                HOLD_TO_TALK_IDLE_THREAD_DELTA_BUDGET
+            ));
+        }
+
+        if self.hold_to_talk_idle.fd_delta > HOLD_TO_TALK_IDLE_FD_DELTA_BUDGET {
+            violations.push(format!(
+                "hold-to-talk idle FD delta {} exceeds budget {}; idle path must not keep audio devices open",
+                self.hold_to_talk_idle.fd_delta, HOLD_TO_TALK_IDLE_FD_DELTA_BUDGET
+            ));
+        }
+
+        if !self.hold_to_talk_idle.cpu_percent.is_finite()
+            || self.hold_to_talk_idle.cpu_percent > HOLD_TO_TALK_IDLE_CPU_PERCENT_BUDGET
+        {
+            violations.push(format!(
+                "hold-to-talk idle CPU {:.4}% exceeds budget {:.4}%; idle audio wiring must remain near-zero CPU",
+                self.hold_to_talk_idle.cpu_percent, HOLD_TO_TALK_IDLE_CPU_PERCENT_BUDGET
+            ));
+        }
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "audio footprint gate failed: {}",
+                violations.join("; ")
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AudioFootprintModeReport {
+    sample: AudioFootprintSample,
+    rss_delta_bytes: i128,
+    thread_delta: i128,
+    fd_delta: i128,
+    cpu_percent: f64,
+    reserved_bytes: Option<u64>,
+}
+
+impl AudioFootprintModeReport {
+    fn new(
+        sample: AudioFootprintSample,
+        baseline: AudioFootprintSample,
+        cpu_percent: f64,
+        reserved_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            sample,
+            rss_delta_bytes: sample.rss_delta_from(baseline),
+            thread_delta: sample.thread_delta_from(baseline),
+            fd_delta: sample.fd_delta_from(baseline),
+            cpu_percent,
+            reserved_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AudioFootprintSample {
     rss_bytes: u64,
     threads: u64,
@@ -3046,6 +3243,20 @@ impl AudioFootprintSample {
     fn fd_delta_from(self, baseline: Self) -> i128 {
         i128::from(self.fds) - i128::from(baseline.fds)
     }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    format!("{bytes} bytes ({:.1} MiB)", bytes as f64 / MIB_BYTES as f64)
+}
+
+fn format_signed_bytes(bytes: i128) -> String {
+    let sign = if bytes < 0 { "-" } else { "" };
+    let magnitude = bytes.unsigned_abs() as f64;
+    format!(
+        "{sign}{} bytes ({sign}{:.1} MiB)",
+        bytes.unsigned_abs(),
+        magnitude / MIB_BYTES as f64
+    )
 }
 
 #[derive(Debug)]
@@ -4781,6 +4992,188 @@ mod tests {
     }
 
     #[test]
+    fn audio_footprint_baseline_budget_matches_platforms() {
+        let log_path =
+            audio_footprint_test_log("audio_footprint_baseline_budget_matches_platforms");
+
+        assert_eq!(
+            AudioFootprintPlatform::Linux.baseline_rss_budget_bytes(),
+            50 * MIB_BYTES,
+            "Linux budget should remain sub-50 MiB; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            AudioFootprintPlatform::Macos.baseline_rss_budget_bytes(),
+            50 * MIB_BYTES,
+            "macOS budget should remain sub-50 MiB; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            AudioFootprintPlatform::Windows.baseline_rss_budget_bytes(),
+            120 * MIB_BYTES,
+            "Windows budget should remain sub-120 MiB; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn audio_footprint_report_passes_small_hold_to_talk_delta() {
+        let log_path =
+            audio_footprint_test_log("audio_footprint_report_passes_small_hold_to_talk_delta");
+        let report = audio_footprint_report(
+            20,
+            audio_footprint_delta(2, 2, 0, 0.05),
+            audio_footprint_delta(12, 6, 26, 3.0),
+        );
+
+        report.validate(AudioFootprintPlatform::Linux).unwrap_or_else(|err| {
+            panic!(
+                "small hold-to-talk idle footprint should pass; err={err}; log={}",
+                log_path.display()
+            )
+        });
+    }
+
+    #[test]
+    fn audio_footprint_report_rejects_baseline_rss_over_budget() {
+        let log_path =
+            audio_footprint_test_log("audio_footprint_report_rejects_baseline_rss_over_budget");
+        let report = audio_footprint_report(
+            51,
+            audio_footprint_delta(0, 0, 0, 0.0),
+            audio_footprint_delta(0, 0, 0, 0.0),
+        );
+
+        let err = report
+            .validate(AudioFootprintPlatform::Linux)
+            .expect_err("baseline above Linux budget should fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("baseline RSS") && message.contains("50.0 MiB"),
+            "baseline error should name the RSS budget; err={message}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn audio_footprint_report_rejects_hold_to_talk_model_sized_rss_delta() {
+        let log_path = audio_footprint_test_log(
+            "audio_footprint_report_rejects_hold_to_talk_model_sized_rss_delta",
+        );
+        let report = audio_footprint_report(
+            20,
+            audio_footprint_delta(96, 1, 0, 0.0),
+            audio_footprint_delta(0, 0, 0, 0.0),
+        );
+
+        let err = report
+            .validate(AudioFootprintPlatform::Linux)
+            .expect_err("model-sized hold-to-talk RSS delta should fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("hold-to-talk idle RSS delta")
+                && message.contains("model-sized resident growth"),
+            "RSS delta error should explain model-sized resident growth; err={message}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn audio_footprint_report_rejects_hold_to_talk_open_fds() {
+        let log_path =
+            audio_footprint_test_log("audio_footprint_report_rejects_hold_to_talk_open_fds");
+        let report = audio_footprint_report(
+            20,
+            audio_footprint_delta(1, 1, 1, 0.0),
+            audio_footprint_delta(0, 0, 0, 0.0),
+        );
+
+        let err = report
+            .validate(AudioFootprintPlatform::Linux)
+            .expect_err("hold-to-talk idle FD growth should fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("hold-to-talk idle FD delta")
+                && message.contains("must not keep audio devices open"),
+            "FD error should name idle open-device budget; err={message}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn audio_footprint_report_rejects_hold_to_talk_excess_threads() {
+        let log_path =
+            audio_footprint_test_log("audio_footprint_report_rejects_hold_to_talk_excess_threads");
+        let report = audio_footprint_report(
+            20,
+            audio_footprint_delta(1, 3, 0, 0.0),
+            audio_footprint_delta(0, 0, 0, 0.0),
+        );
+
+        let err = report
+            .validate(AudioFootprintPlatform::Linux)
+            .expect_err("hold-to-talk idle thread growth should fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("hold-to-talk idle thread delta")
+                && message.contains("lightweight control threads"),
+            "thread error should name lightweight idle-thread budget; err={message}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn audio_footprint_report_rejects_hold_to_talk_high_cpu() {
+        let log_path =
+            audio_footprint_test_log("audio_footprint_report_rejects_hold_to_talk_high_cpu");
+        let report = audio_footprint_report(
+            20,
+            audio_footprint_delta(1, 1, 0, 2.5),
+            audio_footprint_delta(0, 0, 0, 0.0),
+        );
+
+        let err = report
+            .validate(AudioFootprintPlatform::Linux)
+            .expect_err("hold-to-talk idle CPU above budget should fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("hold-to-talk idle CPU") && message.contains("near-zero CPU"),
+            "CPU error should name near-zero idle budget; err={message}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn audio_footprint_report_includes_always_on_without_gating_baseline_idle() {
+        let log_path = audio_footprint_test_log(
+            "audio_footprint_report_includes_always_on_without_gating_baseline_idle",
+        );
+        let report = audio_footprint_report(
+            20,
+            audio_footprint_delta(1, 1, 0, 0.05),
+            audio_footprint_delta(256, 64, 32, 42.0),
+        );
+
+        report
+            .validate(AudioFootprintPlatform::Linux)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "always-on diagnostic deltas should not fail baseline/hold-to-talk gate; err={err}; log={}",
+                    log_path.display()
+                )
+            });
+        let diagnostics = report.diagnostic_lines().join("\n");
+        assert!(
+            diagnostics.contains("always_on_enabled")
+                && diagnostics.contains("reserved_bytes=")
+                && diagnostics.contains("delta_fds=32")
+                && diagnostics.contains("cpu_percent=42.0000"),
+            "always-on deltas should remain visible in diagnostics; diagnostics={diagnostics}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
     fn parses_capture_visuals_options() {
         let config =
             Tier1Config::from_args_and_env(["ah-tier1", "--capture-visuals", "target/captures"])
@@ -4792,6 +5185,73 @@ mod tests {
                 output_dir: PathBuf::from("target/captures"),
             }
         );
+    }
+
+    fn audio_footprint_report(
+        baseline_rss_mib: u64,
+        hold_to_talk_idle_delta: AudioFootprintDeltaFixture,
+        always_on_delta: AudioFootprintDeltaFixture,
+    ) -> AudioFootprintReport {
+        let baseline = AudioFootprintSample {
+            rss_bytes: baseline_rss_mib * MIB_BYTES,
+            threads: 10,
+            fds: 4,
+        };
+        let hold_to_talk_idle = AudioFootprintSample {
+            rss_bytes: baseline.rss_bytes + hold_to_talk_idle_delta.rss_delta_mib * MIB_BYTES,
+            threads: baseline.threads + hold_to_talk_idle_delta.thread_delta,
+            fds: baseline.fds + hold_to_talk_idle_delta.fd_delta,
+        };
+        let always_on_sample = AudioFootprintSample {
+            rss_bytes: baseline.rss_bytes + always_on_delta.rss_delta_mib * MIB_BYTES,
+            threads: baseline.threads + always_on_delta.thread_delta,
+            fds: baseline.fds + always_on_delta.fd_delta,
+        };
+
+        AudioFootprintReport::new(
+            baseline,
+            hold_to_talk_idle,
+            hold_to_talk_idle_delta.cpu_percent,
+            always_on_sample,
+            always_on_delta.cpu_percent,
+            4 * MIB_BYTES,
+        )
+    }
+
+    #[derive(Clone, Copy)]
+    struct AudioFootprintDeltaFixture {
+        rss_delta_mib: u64,
+        thread_delta: u64,
+        fd_delta: u64,
+        cpu_percent: f64,
+    }
+
+    fn audio_footprint_delta(
+        rss_delta_mib: u64,
+        thread_delta: u64,
+        fd_delta: u64,
+        cpu_percent: f64,
+    ) -> AudioFootprintDeltaFixture {
+        AudioFootprintDeltaFixture {
+            rss_delta_mib,
+            thread_delta,
+            fd_delta,
+            cpu_percent,
+        }
+    }
+
+    fn audio_footprint_test_log(test_name: &str) -> PathBuf {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-tier1-{test_name}-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, format!("test={test_name}\n"))
+            .expect("write audio footprint test log");
+        log_path
     }
 
     #[test]

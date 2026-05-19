@@ -1272,17 +1272,29 @@ Acceptance checklist (M12i):
       capturing, processing, transmitting, sent, cancelled, and failed. Automated
       rendering tests prove the audio overlay is non-empty, distinguishable from
       the normal icon, and visually additive rather than a replacement.
-- [ ] L9f Memory and CPU gates are explicit: with always-on disabled and no
+- [x] L9f Memory and CPU gates are explicit: with always-on disabled and no
       active capture, Tier-1 remains within the sub-50 MiB macOS/Linux and
       sub-120 MiB Windows resident budget; enabling always-on reports additional
       RSS, idle CPU, thread, and open-device deltas separately. Tier-1 must not
       keep ASR/TTS models, semantic-index data, or large rolling audio buffers
-      resident in the baseline hidden state. **Linux progress 2026-05-18:**
-      `ah-tier1 --measure-audio-footprint-seconds` now reports RSS, CPU,
-      threads, and FDs. In a Linux TTY/no-desktop/no-mic measurement, idle
-      hold-to-talk wiring measured +3,035,136 bytes RSS, +1 thread, +0 FDs, and
-      0.0000% CPU; always-on measured +9,134,080 bytes RSS, +7 threads,
-      +26 FDs, and 3.0000% CPU. See
+      resident in the baseline hidden state. **Linux/Tier-1 2026-05-19:**
+      `ah-tier1 --measure-audio-footprint-seconds` now enforces explicit gates:
+      50 MiB baseline RSS on Linux/macOS, 120 MiB on Windows, and hold-to-talk
+      idle deltas of at most 8 MiB RSS, +2 threads, +0 FDs, and 1.0% CPU.
+      Always-on remains separately reported and diagnostic-only for this gate.
+      Added/run: `audio_footprint_baseline_budget_matches_platforms`,
+      `audio_footprint_report_passes_small_hold_to_talk_delta`,
+      `audio_footprint_report_rejects_baseline_rss_over_budget`,
+      `audio_footprint_report_rejects_hold_to_talk_model_sized_rss_delta`,
+      `audio_footprint_report_rejects_hold_to_talk_open_fds`,
+      `audio_footprint_report_rejects_hold_to_talk_excess_threads`,
+      `audio_footprint_report_rejects_hold_to_talk_high_cpu`, and
+      `audio_footprint_report_includes_always_on_without_gating_baseline_idle`.
+      Fresh Linux TTY/no-desktop measurement with
+      `cargo run -p ah-tier1 -- --measure-audio-footprint-seconds 1`: baseline
+      18,792,448 bytes RSS; hold-to-talk idle +3,104,768 bytes RSS, +1 thread,
+      +0 FDs, and 0.0000% CPU; always-on +5,545,984 bytes RSS, +3 threads,
+      +0 FDs, and 2.0000% CPU. See
       [Linux-Desktop-Audio-Entry.md](../Research/Linux-Desktop-Audio-Entry.md).
 - [ ] L9g Regression coverage includes the manager-routing success path, empty
       or silent capture, microphone-denied failure, transcription failure,
