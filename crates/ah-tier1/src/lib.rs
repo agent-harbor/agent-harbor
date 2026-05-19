@@ -50,10 +50,10 @@ pub use animation::{
 pub use audio::{
     ALWAYS_ON_AUDIO_ENV_VAR, AhCliAudioCommandRunner, AudioCommandRunner, AudioEntryCommand,
     AudioEntryController, AudioEntryEvent, HOLD_TO_TALK_HOTKEY_ENV_VAR, VOICE_LEADER_ENV_VAR,
-    VOICE_LEADER_SUFFIX_ENV_VAR, VOICE_MAX_CAPTURE_SECONDS_ENV_VAR, VOICE_SAVE_AUDIO_ENV_VAR,
-    VOICE_SILENCE_TIMEOUT_MS_ENV_VAR, VoiceDesktopConfig, always_on_memory_reservation_bytes,
-    default_hold_to_talk_hotkey_string, strip_leader_phrase,
-    wav_data_is_effectively_empty_or_silent,
+    VOICE_LEADER_SUFFIX_ENV_VAR, VOICE_MAX_CAPTURE_SECONDS_ENV_VAR,
+    VOICE_MICROPHONE_DEVICE_ENV_VAR, VOICE_SAVE_AUDIO_ENV_VAR, VOICE_SILENCE_TIMEOUT_MS_ENV_VAR,
+    VoiceDesktopConfig, always_on_memory_reservation_bytes, default_hold_to_talk_hotkey_string,
+    parse_audio_device_selection, strip_leader_phrase, wav_data_is_effectively_empty_or_silent,
 };
 pub use autostart::{
     AutostartAction, AutostartPaths, AutostartPlatform, AutostartReport, AutostartSpec,
@@ -398,6 +398,17 @@ impl Tier1Config {
                     })?;
                 config.voice.max_capture_duration =
                     audio::parse_seconds("--voice-max-capture-seconds", &value)?;
+            } else if let Some(value) = arg.strip_prefix("--voice-microphone-device=") {
+                config.voice.microphone_device =
+                    audio::parse_audio_device_selection("--voice-microphone-device", value)?;
+            } else if arg == "--voice-microphone-device" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--voice-microphone-device requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--voice-microphone-device value must be valid UTF-8"))?;
+                config.voice.microphone_device =
+                    audio::parse_audio_device_selection("--voice-microphone-device", &value)?;
             } else if let Some(value) = arg.strip_prefix("--voice-save-audio=") {
                 config.voice.save_audio = audio::parse_bool("--voice-save-audio", value)?;
             } else if arg == "--voice-save-audio" {
@@ -4675,6 +4686,7 @@ mod tests {
             "--voice-silence-timeout-ms",
             "2500",
             "--voice-max-capture-seconds=30",
+            "--voice-microphone-device=name:Desk Microphone",
             "--no-voice-save-audio",
         ])
         .expect("valid audio options");
@@ -4683,7 +4695,23 @@ mod tests {
         assert_eq!(config.voice.leader_phrase(), "Jarvis, please");
         assert_eq!(config.voice.silence_timeout, Duration::from_millis(2500));
         assert_eq!(config.voice.max_capture_duration, Duration::from_secs(30));
+        assert_eq!(
+            config.voice.microphone_device,
+            ah_voice::AudioDeviceSelection::Name("Desk Microphone".to_string())
+        );
         assert!(!config.voice.save_audio);
+    }
+
+    #[test]
+    fn rejects_ambiguous_voice_microphone_device() {
+        let err = Tier1Config::from_args_and_env([
+            "ah-tier1",
+            "--voice-microphone-device",
+            "Desk Microphone",
+        ])
+        .expect_err("microphone device selection requires an explicit form");
+
+        assert!(err.to_string().contains("--voice-microphone-device"));
     }
 
     #[test]

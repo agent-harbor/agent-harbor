@@ -7,6 +7,8 @@ use crate::backend::AudioInput;
 use crate::recorder::AudioRecorder;
 use crate::{Result, VoiceError};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +36,53 @@ pub enum AudioDeviceSelection {
     Default,
     Id(String),
     Name(String),
+}
+
+impl FromStr for AudioDeviceSelection {
+    type Err = VoiceError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.trim().eq_ignore_ascii_case("default") {
+            return Ok(Self::Default);
+        }
+        if value.trim().is_empty() {
+            return Err(VoiceError::Config(
+                "audio device selection must be one of: default, id:<device-id>, name:<device-name>"
+                    .to_string(),
+            ));
+        }
+        if let Some(id) = value.strip_prefix("id:") {
+            if id.trim().is_empty() {
+                return Err(VoiceError::Config(
+                    "audio device selection id:<device-id> must include a non-empty device id"
+                        .to_string(),
+                ));
+            }
+            return Ok(Self::Id(id.to_string()));
+        }
+        if let Some(name) = value.strip_prefix("name:") {
+            if name.trim().is_empty() {
+                return Err(VoiceError::Config(
+                    "audio device selection name:<device-name> must include a non-empty device name"
+                        .to_string(),
+                ));
+            }
+            return Ok(Self::Name(name.to_string()));
+        }
+        Err(VoiceError::Config(format!(
+            "unsupported audio device selection {value:?}; expected default, id:<device-id>, or name:<device-name>"
+        )))
+    }
+}
+
+impl fmt::Display for AudioDeviceSelection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => formatter.write_str("default"),
+            Self::Id(id) => write!(formatter, "id:{id}"),
+            Self::Name(name) => write!(formatter, "name:{name}"),
+        }
+    }
 }
 
 /// Capture backend boundary used by tests and UI/CLI selection code.
@@ -213,7 +262,7 @@ impl AudioCaptureBackend for AudioRecorder {
     }
 }
 
-fn selected_cpal_input_device(selection: &AudioDeviceSelection) -> Result<cpal::Device> {
+pub(crate) fn selected_cpal_input_device(selection: &AudioDeviceSelection) -> Result<cpal::Device> {
     use cpal::traits::{DeviceTrait, HostTrait};
 
     let host = cpal::default_host();
@@ -255,6 +304,71 @@ fn selected_cpal_input_device(selection: &AudioDeviceSelection) -> Result<cpal::
             Err(VoiceError::Recording(format!(
                 "input device selection is no longer available: {selection:?}"
             )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_device_selection_parses_supported_forms() {
+        assert_eq!(
+            "default".parse::<AudioDeviceSelection>().expect("default"),
+            AudioDeviceSelection::Default
+        );
+        assert_eq!(
+            "DEFAULT".parse::<AudioDeviceSelection>().expect("DEFAULT"),
+            AudioDeviceSelection::Default
+        );
+        assert_eq!(
+            "id:alsa_input.usb-123".parse::<AudioDeviceSelection>().expect("id"),
+            AudioDeviceSelection::Id("alsa_input.usb-123".to_string())
+        );
+        assert_eq!(
+            "name:Studio Microphone".parse::<AudioDeviceSelection>().expect("name"),
+            AudioDeviceSelection::Name("Studio Microphone".to_string())
+        );
+    }
+
+    #[test]
+    fn audio_device_selection_rejects_empty_and_unknown_forms() {
+        for value in [
+            "",
+            "   ",
+            "alsa_input.usb-123",
+            "id:",
+            "id:   ",
+            "name:",
+            "name:   ",
+            "path:/dev/snd/0",
+        ] {
+            let err = value
+                .parse::<AudioDeviceSelection>()
+                .expect_err("invalid selection must be rejected");
+            assert!(
+                err.to_string().contains("audio device selection")
+                    || err.to_string().contains("unsupported audio device selection"),
+                "{value:?} produced {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_device_selection_display_roundtrips_contract_forms() {
+        for selection in [
+            AudioDeviceSelection::Default,
+            AudioDeviceSelection::Id("fixture-id".to_string()),
+            AudioDeviceSelection::Id(" fixture-id ".to_string()),
+            AudioDeviceSelection::Name("Fixture microphone".to_string()),
+            AudioDeviceSelection::Name(" Fixture microphone ".to_string()),
+        ] {
+            let rendered = selection.to_string();
+            assert_eq!(
+                rendered.parse::<AudioDeviceSelection>().expect("roundtrip"),
+                selection
+            );
         }
     }
 }

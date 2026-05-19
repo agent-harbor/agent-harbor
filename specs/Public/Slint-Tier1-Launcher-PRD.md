@@ -332,9 +332,10 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
 ## Configuration and Defaults
 
 - Direct mode shortcuts are configurable.
-- Hold-to-talk shortcut, always-on enabled/disabled state, leader token, silence
-  timeout, max capture duration, microphone device, and audio-save policy are
-  configurable.
+- Hold-to-talk shortcut, always-on enabled/disabled state, leader token, leader
+  suffix, silence timeout, max capture duration, microphone device, and
+  audio-save policy are configurable. Microphone selection uses explicit
+  `default`, `id:<device-id>`, or `name:<device-name>` forms.
 - Last-used coding selections and web chat selections are remembered separately.
 - Defaults can come from repo context, Agent Harbor config, browser-profile
   config, or daemon state, but the UI must show the selected effective value.

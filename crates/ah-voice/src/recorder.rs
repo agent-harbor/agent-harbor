@@ -3,6 +3,7 @@
 
 //! Audio recording using cpal.
 
+use crate::capture::{AudioDeviceSelection, selected_cpal_input_device};
 use crate::{Result, VoiceError};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
@@ -53,6 +54,30 @@ impl AudioRecorder {
             self.record_raw_until_stopped(max_duration, stop_requested)?;
         let samples = resample_linear_mono(&samples, input_sample_rate, self.sample_rate);
         Self::encode_wav(&samples, self.sample_rate)
+    }
+
+    /// Record audio from the selected input device until `stop_requested`
+    /// returns true or `max_duration` is reached, then return 16 kHz mono WAV
+    /// data.
+    ///
+    /// `AudioDeviceSelection::Default` preserves the historical default
+    /// microphone behavior. `Id` and `Name` use the CPAL device discovery
+    /// identifiers exposed by `crate::capture`.
+    pub fn record_selected_until_stopped<F>(
+        &self,
+        selection: &AudioDeviceSelection,
+        max_duration: Duration,
+        stop_requested: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: Fn() -> bool,
+    {
+        if max_duration.is_zero() {
+            return Self::encode_wav(&[], self.sample_rate);
+        }
+
+        let device = selected_cpal_input_device(selection)?;
+        self.record_cpal_device_until_stopped(device, max_duration, stop_requested)
     }
 
     pub(crate) fn record_cpal_device_until_stopped<F>(

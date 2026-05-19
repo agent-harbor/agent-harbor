@@ -1221,12 +1221,16 @@ Platform follow-up:
 
 Acceptance checklist (M12i):
 
-- [ ] L9a Config supports a distinct hold-to-talk global shortcut, an
+- [x] L9a Config supports a distinct hold-to-talk global shortcut, an
       always-on enable flag, configurable leader token, leader suffix, silence
       timeout, max capture duration, microphone device selection, and audio-save
-      policy. The default always-on state is disabled. **Linux progress
-      2026-05-18:** all listed fields except microphone device selection are
-      implemented in `ah-tier1` CLI/env config.
+      policy. The default always-on state is disabled. **Linux/Tier-1 L9a
+      complete 2026-05-19:** `ah-tier1` CLI/env config includes microphone
+      selection via `--voice-microphone-device` /
+      `AH_TIER1_VOICE_MICROPHONE_DEVICE` with explicit `default`,
+      `id:<device-id>`, and `name:<device-name>` forms. Hold-to-talk and
+      always-on capture pass the configured selection into `ah-voice`
+      selected-device recording, so the option is not parse-only.
 - [ ] L9b Hold-to-talk registers independently of the coding/web-chat shortcuts,
       starts capture on key-down, stops on key-up, rejects duplicate/conflicting
       shortcuts, and has automated tests for key-down/key-up/cancel/error paths.
