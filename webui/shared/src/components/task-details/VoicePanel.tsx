@@ -4,29 +4,34 @@
  *
  * Feature 12: Voice Panel Component
  *
- * Compact panel showing voice session status with microphone icon,
- * real-time transcription display, transcript history with speaker labels,
- * and a duration counter.
- *
- * **Architecture Pattern**: Pure view component following MVVM. All business
- * logic lives in the ViewModel (voice-vm.ts). The component only handles
- * rendering and user interaction.
- *
- * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Dark surface backgrounds
- * - Pulsing animation for listening state
+ * Usable manager voice-call surface with audio-mode controls, browser
+ * permission disclosure, TTS selection, call state, transcript history, and
+ * background assistant findings.
  */
 
-import { For, Show, type JSX } from 'solid-js';
+import { createSignal, For, Show, type JSX } from 'solid-js';
 import {
-  getVoiceStatusIcon,
-  getVoiceStatusLabel,
-  getVoiceStatusColor,
+  buildVoiceCallStateVM,
+  buildVoiceLeaderPhraseVM,
+  buildVoicePermissionPrompts,
+  buildVoiceTtsSelectionVM,
   formatVoiceDuration,
   getSpeakerLabel,
-  type VoiceStatus,
+  getVoiceAudioModeDescription,
+  getVoiceAudioModeLabel,
+  getVoiceScreenContextModeLabel,
+  getVoiceStatusColor,
+  getVoiceStatusIcon,
+  getVoiceStatusLabel,
+  normalizeVoiceCallConnectionState,
+  type LegacyVoiceStatus,
+  type VoiceAudioMode,
+  type VoiceCallConnectionState,
+  type VoiceCallState,
+  type VoicePermissionState,
+  type VoiceScreenContextMode,
   type VoiceSpeaker,
+  type VoiceTtsEngine,
 } from '../../viewmodel/voice-vm.js';
 
 // =============================================================================
@@ -43,17 +48,72 @@ export interface TranscriptSegment {
 }
 
 /**
+ * A background assistant finding surfaced during a live voice call.
+ */
+export interface AssistantFinding {
+  id: string;
+  assistant: string;
+  summary: string;
+  status: 'queued' | 'running' | 'reported' | 'blocked';
+  timestamp: number;
+}
+
+/**
  * Props for the VoicePanel component.
  */
 export interface VoicePanelProps {
   /** Current voice session status */
-  status: VoiceStatus;
+  status: VoiceCallConnectionState | LegacyVoiceStatus;
   /** Current transcription text (real-time) */
-  transcription?: string;
+  transcription?: string | undefined;
   /** Session duration in seconds */
   duration: number;
   /** Transcript history segments */
   transcript?: TranscriptSegment[];
+  /** Background assistant findings from manager thinking assistants */
+  assistantFindings?: AssistantFinding[];
+  /** Active WebUI audio capture mode */
+  audioMode?: VoiceAudioMode;
+  /** Browser microphone permission status */
+  microphonePermission?: VoicePermissionState;
+  /** Browser screen/window context permission status */
+  screenContextPermission?: VoicePermissionState;
+  /** Active screen/window context capture mode */
+  screenContextMode?: VoiceScreenContextMode;
+  /** Persistent call state returned by the voice-call surface */
+  callState?: VoiceCallState;
+  /** TTS engine options */
+  ttsEngines?: VoiceTtsEngine[];
+  /** Selected TTS engine id */
+  selectedTtsEngineId?: string | null;
+  /** Selected TTS voice id */
+  selectedTtsVoiceId?: string | null;
+  /** Always-on leader phrase */
+  leaderPhrase?: string;
+  /** Always-on wake phrase suffix */
+  wakePhrase?: string;
+  /** Invoked when the audio mode is selected */
+  onAudioModeChange?: (mode: VoiceAudioMode) => void;
+  /** Invoked when microphone permission is requested */
+  onRequestMicrophonePermission?: () => void;
+  /** Invoked when screen context permission is requested */
+  onRequestScreenContextPermission?: () => void;
+  /** Invoked when screen context mode is selected */
+  onScreenContextModeChange?: (mode: VoiceScreenContextMode) => void;
+  /** Invoked when audio capture should stop */
+  onStopAudio?: () => void;
+  /** Invoked when screen context capture should stop */
+  onStopScreenContext?: () => void;
+  /** Invoked when TTS playback should be interrupted */
+  onInterruptPlayback?: () => void;
+  /** Invoked when TTS engine changes */
+  onTtsEngineChange?: (engineId: string) => void;
+  /** Invoked when TTS voice changes */
+  onTtsVoiceChange?: (voiceId: string) => void;
+  /** Invoked when the always-on leader phrase changes */
+  onLeaderPhraseChange?: (leaderPhrase: string) => void;
+  /** Invoked when the always-on wake phrase changes */
+  onWakePhraseChange?: (wakePhrase: string) => void;
 }
 
 // =============================================================================
@@ -70,6 +130,8 @@ function statusColorClass(semanticColor: string): string {
       return 'text-blue-400';
     case 'muted':
       return 'text-muted';
+    case 'error':
+      return 'text-rose-400';
     default:
       return 'text-secondary';
   }
@@ -85,6 +147,8 @@ function statusBgClass(semanticColor: string): string {
       return 'bg-blue-400/10';
     case 'muted':
       return 'bg-surface-hover';
+    case 'error':
+      return 'bg-rose-400/10';
     default:
       return 'bg-surface-hover';
   }
@@ -112,11 +176,41 @@ function speakerTextClass(speaker: VoiceSpeaker): string {
   }
 }
 
+function callToneClass(tone: ReturnType<typeof buildVoiceCallStateVM>['tone']): string {
+  switch (tone) {
+    case 'success':
+      return 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300';
+    case 'warning':
+      return 'border-amber-500/30 bg-amber-950/30 text-amber-300';
+    case 'info':
+      return 'border-sky-500/30 bg-sky-950/30 text-sky-300';
+    case 'error':
+      return 'border-rose-500/30 bg-rose-950/30 text-rose-300';
+    case 'muted':
+    default:
+      return 'border-bdr bg-surface-hover text-secondary';
+  }
+}
+
+function findingToneClass(status: AssistantFinding['status']): string {
+  switch (status) {
+    case 'reported':
+      return 'border-emerald-500/20 bg-emerald-950/20 text-emerald-300';
+    case 'running':
+      return 'border-sky-500/20 bg-sky-950/20 text-sky-300';
+    case 'blocked':
+      return 'border-rose-500/20 bg-rose-950/20 text-rose-300';
+    case 'queued':
+    default:
+      return 'border-bdr bg-surface-hover text-secondary';
+  }
+}
+
 // =============================================================================
 // Sub-components
 // =============================================================================
 
-function MicrophoneIcon(props: { status: VoiceStatus }): JSX.Element {
+function MicrophoneIcon(props: { status: VoiceCallConnectionState }): JSX.Element {
   const isListening = () => props.status === 'listening';
   const color = () => statusColorClass(getVoiceStatusColor(props.status));
   const iconName = () => getVoiceStatusIcon(props.status);
@@ -128,10 +222,10 @@ function MicrophoneIcon(props: { status: VoiceStatus }): JSX.Element {
       data-icon={iconName()}
     >
       <div
-        class={`w-10 h-10 rounded-full flex items-center justify-center ${statusBgClass(getVoiceStatusColor(props.status))}`}
+        class={`flex h-10 w-10 items-center justify-center rounded-full ${statusBgClass(getVoiceStatusColor(props.status))}`}
       >
         <Show when={iconName() === 'mic' || iconName() === 'mic-off'}>
-          <svg class={`w-5 h-5 ${color()}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class={`h-5 w-5 ${color()}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -145,7 +239,7 @@ function MicrophoneIcon(props: { status: VoiceStatus }): JSX.Element {
         </Show>
         <Show when={iconName() === 'loader'}>
           <svg
-            class={`w-5 h-5 ${color()} animate-spin`}
+            class={`h-5 w-5 animate-spin ${color()}`}
             fill="none"
             stroke="currentColor"
             viewBox="0 0 24 24"
@@ -154,7 +248,7 @@ function MicrophoneIcon(props: { status: VoiceStatus }): JSX.Element {
           </svg>
         </Show>
         <Show when={iconName() === 'volume-2'}>
-          <svg class={`w-5 h-5 ${color()}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class={`h-5 w-5 ${color()}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
             <path
               stroke-linecap="round"
@@ -164,10 +258,26 @@ function MicrophoneIcon(props: { status: VoiceStatus }): JSX.Element {
             />
           </svg>
         </Show>
+        <Show when={iconName() === 'pause-circle'}>
+          <svg class={`h-5 w-5 ${color()}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="10" stroke-width="2" />
+            <path stroke-linecap="round" stroke-width="2" d="M10 9v6M14 9v6" />
+          </svg>
+        </Show>
+        <Show when={iconName() === 'alert-triangle'}>
+          <svg class={`h-5 w-5 ${color()}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"
+            />
+            <path stroke-linecap="round" stroke-width="2" d="M12 9v4M12 17h.01" />
+          </svg>
+        </Show>
       </div>
-      {/* Pulsing ring for listening */}
       <Show when={isListening()}>
-        <div class="absolute inset-0 rounded-full border-2 border-emerald-400/30 animate-ping" />
+        <div class="absolute inset-0 animate-ping rounded-full border-2 border-emerald-400/30" />
       </Show>
     </div>
   );
@@ -179,71 +289,385 @@ function MicrophoneIcon(props: { status: VoiceStatus }): JSX.Element {
 
 /**
  * Voice Panel.
- *
- * Compact panel showing:
- * - Microphone icon with status-based animation
- * - Current status label
- * - Duration counter
- * - Real-time transcription
- * - Transcript history with speaker labels
  */
 export function VoicePanel(props: VoicePanelProps): JSX.Element {
-  const statusLabel = () => getVoiceStatusLabel(props.status);
-  const statusColor = () => getVoiceStatusColor(props.status);
+  const [activePane, setActivePane] = createSignal<'transcript' | 'assistants'>('transcript');
+  const connectionStatus = () => normalizeVoiceCallConnectionState(props.status);
+  const statusLabel = () => getVoiceStatusLabel(connectionStatus());
+  const statusColor = () => getVoiceStatusColor(connectionStatus());
+  const audioMode = () => props.audioMode ?? 'push-to-talk';
+  const screenContextMode = () => props.screenContextMode ?? 'off';
+  const microphonePermission = () => props.microphonePermission ?? 'prompt';
+  const screenContextPermission = () => props.screenContextPermission ?? 'prompt';
+  const captureActive = () => !['idle', 'ended', 'error'].includes(connectionStatus());
+  const callState = () =>
+    buildVoiceCallStateVM(
+      props.callState ?? {
+        callId: null,
+        connectionState: connectionStatus(),
+        sourceLabel: 'WebUI',
+        nextSequence: 0,
+        completedTurns: props.transcript?.length ?? 0,
+        closed: connectionStatus() === 'idle',
+      },
+    );
+  const ttsSelection = () =>
+    buildVoiceTtsSelectionVM(
+      props.ttsEngines ?? [],
+      props.selectedTtsEngineId ?? null,
+      props.selectedTtsVoiceId ?? null,
+    );
+  const permissionPrompts = () =>
+    buildVoicePermissionPrompts(microphonePermission(), screenContextPermission());
+  const leaderPhrase = () =>
+    buildVoiceLeaderPhraseVM({
+      leaderPhrase: props.leaderPhrase,
+      wakePhrase: props.wakePhrase,
+    });
+  const hasAssistantFindings = () => (props.assistantFindings?.length ?? 0) > 0;
+  const hasTranscript = () => (props.transcript?.length ?? 0) > 0;
 
   return (
-    <div class="w-full" data-testid="voice-panel">
-      {/* Status bar */}
-      <div class="flex items-center gap-3 p-3 rounded-lg border border-bdr bg-surface-hover mb-3">
-        <MicrophoneIcon status={props.status} />
+    <section class="w-full space-y-3" data-testid="voice-panel" aria-label="Manager voice controls">
+      <div class="flex items-center gap-3 rounded-lg border border-bdr bg-surface-hover p-3">
+        <MicrophoneIcon status={connectionStatus()} />
 
-        <div class="flex-1 min-w-0">
+        <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2">
             <span class={`text-sm font-medium ${statusColorClass(statusColor())}`}>
               {statusLabel()}
             </span>
           </div>
-          {/* Real-time transcription */}
           <Show when={props.transcription}>
-            <div class="text-xs text-primary mt-1 truncate" data-testid="live-transcription">
+            <div class="mt-1 truncate text-xs text-primary" data-testid="live-transcription">
               {props.transcription}
             </div>
           </Show>
         </div>
 
-        {/* Duration counter */}
-        <div class="text-sm font-mono text-muted flex-shrink-0" data-testid="duration">
+        <div class="flex-shrink-0 font-mono text-sm text-muted" data-testid="duration">
           {formatVoiceDuration(props.duration)}
         </div>
       </div>
 
-      {/* Transcript history */}
-      <Show when={props.transcript && props.transcript.length > 0}>
-        <div class="space-y-2" data-testid="transcript-history">
-          <div class="text-xs font-medium text-secondary px-1">Transcript</div>
-          <div class="max-h-[300px] overflow-y-auto space-y-1.5">
-            <For each={props.transcript}>
-              {segment => (
-                <div
-                  class={`p-2 rounded-lg border text-sm ${speakerBgClass(segment.speaker)}`}
-                  data-testid={`transcript-segment-${segment.speaker}`}
+      <div
+        class={`rounded-lg border px-3 py-2 text-xs ${callToneClass(callState().tone)}`}
+        data-testid="voice-call-state"
+      >
+        <div class="flex items-center gap-2">
+          <span class="font-semibold">{callState().label}</span>
+          <span class="min-w-0 truncate text-current/80">{callState().detail}</span>
+        </div>
+      </div>
+
+      <div class="grid gap-3 md:grid-cols-[1.2fr_1fr]">
+        <div
+          class="rounded-lg border border-bdr bg-surface-card p-3"
+          data-testid="audio-mode-controls"
+        >
+          <div class="mb-2 text-xs font-medium text-secondary">Audio mode</div>
+          <div class="grid grid-cols-3 gap-2" role="group" aria-label="Audio capture mode">
+            <For each={['push-to-talk', 'hold-to-talk', 'always-on'] as const}>
+              {mode => (
+                <button
+                  type="button"
+                  class={`min-h-10 rounded-md border px-2 py-2 text-left text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
+                    audioMode() === mode
+                      ? 'border-brand-primary bg-brand-primary/10 text-primary'
+                      : 'border-bdr bg-surface-hover text-secondary hover:border-brand-primary/50 hover:text-primary'
+                  }`}
+                  aria-pressed={audioMode() === mode}
+                  data-testid={`audio-mode-${mode}`}
+                  onClick={() => props.onAudioModeChange?.(mode)}
                 >
-                  <div class="flex items-center gap-2 mb-1">
-                    <span class={`text-xs font-medium ${speakerTextClass(segment.speaker)}`}>
-                      {getSpeakerLabel(segment.speaker)}
-                    </span>
-                    <span class="text-[10px] text-muted font-mono">
-                      {formatVoiceDuration(segment.timestamp)}
-                    </span>
-                  </div>
-                  <div class="text-primary">{segment.text}</div>
+                  <span class="block font-semibold">{getVoiceAudioModeLabel(mode)}</span>
+                  <span class="block truncate text-[10px] opacity-75">
+                    {getVoiceAudioModeDescription(mode)}
+                  </span>
+                </button>
+              )}
+            </For>
+          </div>
+
+          <Show when={audioMode() === 'always-on'}>
+            <div class="mt-3 grid gap-2 sm:grid-cols-2" data-testid="leader-phrase-controls">
+              <label class="text-xs text-secondary">
+                Leader
+                <input
+                  class="mt-1 w-full rounded-md border border-bdr bg-surface-hover px-2 py-2 text-xs text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                  data-testid="leader-phrase-input"
+                  value={leaderPhrase().leaderPhrase}
+                  aria-invalid={!leaderPhrase().valid}
+                  onInput={event => props.onLeaderPhraseChange?.(event.currentTarget.value)}
+                />
+              </label>
+              <label class="text-xs text-secondary">
+                Wake
+                <input
+                  class="mt-1 w-full rounded-md border border-bdr bg-surface-hover px-2 py-2 text-xs text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                  data-testid="wake-phrase-input"
+                  value={leaderPhrase().wakePhrase}
+                  aria-invalid={!leaderPhrase().valid}
+                  onInput={event => props.onWakePhraseChange?.(event.currentTarget.value)}
+                />
+              </label>
+              <Show when={!leaderPhrase().valid}>
+                <div class="text-[10px] font-semibold text-rose-300 sm:col-span-2">
+                  {leaderPhrase().validationMessage}
+                </div>
+              </Show>
+            </div>
+          </Show>
+
+          <div class="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              class="rounded-md border border-bdr bg-surface-hover px-3 py-1.5 text-xs font-semibold text-primary hover:border-rose-400/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={!captureActive() && !callState().canHangUp}
+              data-testid="stop-audio-button"
+              onClick={() => props.onStopAudio?.()}
+            >
+              Stop audio
+            </button>
+            <Show when={callState().canInterrupt || connectionStatus() === 'assistant-speaking'}>
+              <button
+                type="button"
+                class="rounded-md border border-sky-500/40 bg-sky-950/30 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:border-sky-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                data-testid="interrupt-playback-button"
+                onClick={() => props.onInterruptPlayback?.()}
+              >
+                Interrupt reply
+              </button>
+            </Show>
+          </div>
+        </div>
+
+        <div class="rounded-lg border border-bdr bg-surface-card p-3" data-testid="tts-selection">
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <span class="text-xs font-medium text-secondary">TTS output</span>
+            <Show when={ttsSelection().degraded}>
+              <span
+                class="truncate text-[10px] font-semibold text-amber-300"
+                data-testid="tts-degraded"
+              >
+                {ttsSelection().degradedReason}
+              </span>
+            </Show>
+          </div>
+          <div class="grid gap-2 sm:grid-cols-2">
+            <label class="text-xs text-secondary">
+              Engine
+              <select
+                class="mt-1 w-full rounded-md border border-bdr bg-surface-hover px-2 py-2 text-xs text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                data-testid="tts-engine-select"
+                value={ttsSelection().selectedEngineId ?? ''}
+                onChange={event => props.onTtsEngineChange?.(event.currentTarget.value)}
+              >
+                <For each={ttsSelection().engineOptions}>
+                  {engine => (
+                    <option value={engine.id}>
+                      {engine.label} ({engine.statusLabel})
+                    </option>
+                  )}
+                </For>
+              </select>
+            </label>
+            <label class="text-xs text-secondary">
+              Voice
+              <select
+                class="mt-1 w-full rounded-md border border-bdr bg-surface-hover px-2 py-2 text-xs text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                data-testid="tts-voice-select"
+                value={ttsSelection().selectedVoiceId ?? ''}
+                onChange={event => props.onTtsVoiceChange?.(event.currentTarget.value)}
+              >
+                <For each={ttsSelection().voiceOptions}>
+                  {voice => <option value={voice.id}>{voice.label}</option>}
+                </For>
+              </select>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid gap-3 md:grid-cols-2">
+        <div
+          class="rounded-lg border border-bdr bg-surface-card p-3"
+          data-testid="permission-prompts"
+        >
+          <div class="mb-2 text-xs font-medium text-secondary">Permissions</div>
+          <div class="space-y-2">
+            <For each={permissionPrompts()}>
+              {prompt => (
+                <div class="flex items-center justify-between gap-3 rounded-md bg-surface-hover px-3 py-2">
+                  <span
+                    class={`min-w-0 truncate text-xs ${
+                      prompt.blocked
+                        ? 'text-rose-300'
+                        : prompt.state === 'granted'
+                          ? 'text-emerald-300'
+                          : 'text-primary'
+                    }`}
+                    data-testid={`permission-${prompt.id}`}
+                  >
+                    {prompt.label}
+                  </span>
+                  <button
+                    type="button"
+                    class="rounded border border-bdr px-2 py-1 text-[11px] font-semibold text-secondary hover:border-brand-primary/50 hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:opacity-50"
+                    disabled={prompt.state === 'granted' || prompt.state === 'unavailable'}
+                    data-testid={`permission-action-${prompt.id}`}
+                    onClick={() =>
+                      prompt.id === 'microphone'
+                        ? props.onRequestMicrophonePermission?.()
+                        : props.onRequestScreenContextPermission?.()
+                    }
+                  >
+                    {prompt.actionLabel}
+                  </button>
                 </div>
               )}
             </For>
           </div>
         </div>
-      </Show>
-    </div>
+
+        <div
+          class="rounded-lg border border-bdr bg-surface-card p-3"
+          data-testid="screen-context-controls"
+        >
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <span class="text-xs font-medium text-secondary">Screen context</span>
+            <button
+              type="button"
+              class="rounded border border-bdr px-2 py-1 text-[11px] font-semibold text-secondary hover:border-rose-400/60 hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:opacity-50"
+              disabled={screenContextMode() === 'off'}
+              data-testid="stop-screen-context-button"
+              onClick={() => props.onStopScreenContext?.()}
+            >
+              Stop screen
+            </button>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <For each={['off', 'metadata', 'screenshot-ocr', 'vision-summary'] as const}>
+              {mode => (
+                <button
+                  type="button"
+                  class={`rounded-md border px-2 py-1.5 text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
+                    screenContextMode() === mode
+                      ? 'border-brand-primary bg-brand-primary/10 text-primary'
+                      : 'border-bdr bg-surface-hover text-secondary'
+                  }`}
+                  aria-pressed={screenContextMode() === mode}
+                  data-testid={`screen-context-${mode}`}
+                  onClick={() => props.onScreenContextModeChange?.(mode)}
+                >
+                  {getVoiceScreenContextModeLabel(mode)}
+                </button>
+              )}
+            </For>
+          </div>
+        </div>
+      </div>
+
+      <div class="rounded-lg border border-bdr bg-surface-card p-3">
+        <div
+          class="mb-3 flex gap-2 border-b border-bdr pb-2"
+          role="tablist"
+          aria-label="Voice conversation panes"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activePane() === 'transcript'}
+            class={`rounded-md px-3 py-1.5 text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
+              activePane() === 'transcript' ? 'bg-surface-hover text-primary' : 'text-secondary'
+            }`}
+            data-testid="voice-pane-transcript"
+            onClick={() => setActivePane('transcript')}
+          >
+            Transcript
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activePane() === 'assistants'}
+            class={`rounded-md px-3 py-1.5 text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
+              activePane() === 'assistants' ? 'bg-surface-hover text-primary' : 'text-secondary'
+            }`}
+            data-testid="voice-pane-assistants"
+            onClick={() => setActivePane('assistants')}
+          >
+            Assistant findings
+          </button>
+        </div>
+
+        <Show when={activePane() === 'transcript'}>
+          <Show
+            when={hasTranscript()}
+            fallback={
+              <div class="text-sm text-muted" data-testid="transcript-empty">
+                No transcript yet
+              </div>
+            }
+          >
+            <div class="space-y-2" data-testid="transcript-history">
+              <div class="max-h-[300px] space-y-1.5 overflow-y-auto">
+                <For each={props.transcript}>
+                  {segment => (
+                    <div
+                      class={`rounded-lg border p-2 text-sm ${speakerBgClass(segment.speaker)}`}
+                      data-testid={`transcript-segment-${segment.speaker}`}
+                    >
+                      <div class="mb-1 flex items-center gap-2">
+                        <span class={`text-xs font-medium ${speakerTextClass(segment.speaker)}`}>
+                          {getSpeakerLabel(segment.speaker)}
+                        </span>
+                        <span class="font-mono text-[10px] text-muted">
+                          {formatVoiceDuration(segment.timestamp)}
+                        </span>
+                      </div>
+                      <div class="text-primary">{segment.text}</div>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </div>
+          </Show>
+        </Show>
+
+        <Show when={activePane() === 'assistants'}>
+          <Show
+            when={hasAssistantFindings()}
+            fallback={
+              <div class="text-sm text-muted" data-testid="assistant-findings-empty">
+                No assistant findings yet
+              </div>
+            }
+          >
+            <div class="space-y-2" data-testid="assistant-findings">
+              <For each={props.assistantFindings}>
+                {finding => (
+                  <div
+                    class={`rounded-lg border p-2 text-sm ${findingToneClass(finding.status)}`}
+                    data-testid={`assistant-finding-${finding.id}`}
+                  >
+                    <div class="mb-1 flex items-center gap-2">
+                      <span class="text-xs font-semibold">{finding.assistant}</span>
+                      <span class="font-mono text-[10px] opacity-75">
+                        {formatVoiceDuration(finding.timestamp)}
+                      </span>
+                      <span class="ml-auto text-[10px] font-semibold uppercase opacity-80">
+                        {finding.status}
+                      </span>
+                    </div>
+                    <div class="text-primary">{finding.summary}</div>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+        </Show>
+      </div>
+    </section>
   );
 }
 

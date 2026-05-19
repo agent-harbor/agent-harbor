@@ -6,12 +6,12 @@
  *
  * Demonstrates voice panel with various session states.
  *
- * Stories: Idle, Listening, Processing, WithTranscript
+ * Stories: Idle, Listening, Thinking, WithTranscript
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { VoicePanel } from './VoicePanel';
-import type { TranscriptSegment } from './VoicePanel';
+import type { AssistantFinding, TranscriptSegment } from './VoicePanel';
 
 // =============================================================================
 // Meta
@@ -74,6 +74,42 @@ const sampleTranscript: TranscriptSegment[] = [
   },
 ];
 
+const sampleFindings: AssistantFinding[] = [
+  {
+    id: 'context',
+    assistant: 'Context scout',
+    summary: 'Found active task agent-harbor/voice-call with failing WebUI coverage.',
+    status: 'reported',
+    timestamp: 12,
+  },
+  {
+    id: 'screen',
+    assistant: 'Screen scout',
+    summary: 'Current page appears to be the task details view with terminal output visible.',
+    status: 'running',
+    timestamp: 22,
+  },
+];
+
+const ttsEngines = [
+  {
+    id: 'piper',
+    label: 'Piper',
+    availability: 'available' as const,
+    voices: [
+      { id: 'lessac', label: 'Lessac' },
+      { id: 'amy', label: 'Amy' },
+    ],
+  },
+  {
+    id: 'kokoro',
+    label: 'Kokoro',
+    availability: 'unavailable' as const,
+    reason: 'model not provisioned',
+    voices: [{ id: 'af-heart', label: 'AF Heart' }],
+  },
+];
+
 // =============================================================================
 // Stories
 // =============================================================================
@@ -90,19 +126,45 @@ export const Idle: Story = {
  */
 export const Listening: Story = {
   render: () => (
-    <VoicePanel status="listening" duration={12} transcription="Can you help me refactor the..." />
+    <VoicePanel
+      status="listening"
+      duration={12}
+      transcription="Can you help me refactor the..."
+      audioMode="hold-to-talk"
+      microphonePermission="granted"
+      screenContextPermission="prompt"
+      screenContextMode="metadata"
+      ttsEngines={ttsEngines}
+      selectedTtsEngineId="piper"
+      selectedTtsVoiceId="lessac"
+    />
   ),
 };
 
 /**
- * Processing state while transcription is being analyzed.
+ * Thinking state while transcription is being analyzed.
  */
-export const Processing: Story = {
+export const Thinking: Story = {
   render: () => (
     <VoicePanel
-      status="processing"
+      status="thinking"
       duration={15}
       transcription="Can you help me refactor the authentication module?"
+      audioMode="push-to-talk"
+      microphonePermission="granted"
+      screenContextPermission="granted"
+      screenContextMode="screenshot-ocr"
+      ttsEngines={ttsEngines}
+      selectedTtsEngineId="piper"
+      selectedTtsVoiceId="lessac"
+      callState={{
+        callId: 'call-webui-1',
+        connectionState: 'thinking',
+        sourceLabel: 'WebUI task details',
+        nextSequence: 3,
+        completedTurns: 1,
+        closed: false,
+      }}
     />
   ),
 };
@@ -111,5 +173,29 @@ export const Processing: Story = {
  * Full transcript history with multiple exchanges between user and agent.
  */
 export const WithTranscript: Story = {
-  render: () => <VoicePanel status="idle" duration={45} transcript={sampleTranscript} />,
+  render: () => (
+    <VoicePanel
+      status="assistant-speaking"
+      duration={45}
+      transcript={sampleTranscript}
+      assistantFindings={sampleFindings}
+      audioMode="always-on"
+      leaderPhrase="Harbor"
+      wakePhrase="please"
+      microphonePermission="granted"
+      screenContextPermission="granted"
+      screenContextMode="vision-summary"
+      ttsEngines={ttsEngines}
+      selectedTtsEngineId="piper"
+      selectedTtsVoiceId="lessac"
+      callState={{
+        callId: 'call-webui-2',
+        connectionState: 'assistant-speaking',
+        sourceLabel: 'WebUI task details',
+        nextSequence: 6,
+        completedTurns: 4,
+        closed: false,
+      }}
+    />
+  ),
 };

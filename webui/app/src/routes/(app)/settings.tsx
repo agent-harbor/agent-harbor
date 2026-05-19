@@ -5,9 +5,17 @@
 
 import { createSignal, For, Show, type JSX } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
+import { VoicePanel } from '~/components/task-details/VoicePanel';
+import type { AssistantFinding, TranscriptSegment } from '~/components/task-details/VoicePanel';
+import type {
+  VoiceAudioMode,
+  VoiceCallConnectionState,
+  VoiceScreenContextMode,
+} from '~/viewmodel/voice-vm';
 
 const TABS = [
   { id: 'general', label: 'General' },
+  { id: 'voice', label: 'Voice' },
   { id: 'keyboard', label: 'Keyboard Shortcuts' },
   { id: 'agents', label: 'Agent Settings' },
   { id: 'active', label: 'Active Agents' },
@@ -51,6 +59,9 @@ export default function Settings(props: { initialTab?: TabId }) {
           <Show when={activeTab() === 'general'}>
             <GeneralSettings />
           </Show>
+          <Show when={activeTab() === 'voice'}>
+            <VoiceSettings />
+          </Show>
           <Show when={activeTab() === 'keyboard'}>
             <KeyboardSettings />
           </Show>
@@ -63,6 +74,113 @@ export default function Settings(props: { initialTab?: TabId }) {
         </div>
       </div>
     </>
+  );
+}
+
+function VoiceSettings() {
+  const [status, setStatus] = createSignal<VoiceCallConnectionState>('idle');
+  const [audioMode, setAudioMode] = createSignal<VoiceAudioMode>('push-to-talk');
+  const [screenMode, setScreenMode] = createSignal<VoiceScreenContextMode>('off');
+  const [ttsEngine, setTtsEngine] = createSignal('piper');
+  const [ttsVoice, setTtsVoice] = createSignal('lessac');
+  const [leaderPhrase, setLeaderPhrase] = createSignal('Harbor');
+  const [wakePhrase, setWakePhrase] = createSignal('please');
+  const [micPermission, setMicPermission] = createSignal<'prompt' | 'granted'>('prompt');
+  const [screenPermission, setScreenPermission] = createSignal<'prompt' | 'granted'>('prompt');
+
+  const transcript: TranscriptSegment[] = [
+    {
+      speaker: 'user',
+      text: 'Harbor, please check the active task state.',
+      timestamp: 0,
+    },
+    {
+      speaker: 'agent',
+      text: 'I am checking task context and keeping the live response short.',
+      timestamp: 4,
+    },
+  ];
+  const findings: AssistantFinding[] = [
+    {
+      id: 'task-context',
+      assistant: 'Task context assistant',
+      summary: 'Active project and session metadata are available to the manager call.',
+      status: 'reported',
+      timestamp: 6,
+    },
+  ];
+  const ttsEngines = [
+    {
+      id: 'piper',
+      label: 'Piper',
+      availability: 'available' as const,
+      voices: [
+        { id: 'lessac', label: 'Lessac' },
+        { id: 'amy', label: 'Amy' },
+      ],
+    },
+    {
+      id: 'kokoro',
+      label: 'Kokoro',
+      availability: 'unavailable' as const,
+      reason: 'model not provisioned',
+      voices: [{ id: 'af-heart', label: 'AF Heart' }],
+    },
+  ];
+
+  return (
+    <div class="max-w-4xl space-y-6" data-testid="voice-settings-tab">
+      <div>
+        <h2 class="text-lg font-bold text-heading">Voice Settings</h2>
+        <p class="mt-1 text-sm text-secondary">Configure manager voice call defaults.</p>
+      </div>
+      <VoicePanel
+        status={status()}
+        duration={status() === 'idle' ? 0 : 28}
+        transcription={status() === 'listening' ? 'Checking the active task...' : undefined}
+        transcript={transcript}
+        assistantFindings={findings}
+        audioMode={audioMode()}
+        microphonePermission={micPermission()}
+        screenContextPermission={screenPermission()}
+        screenContextMode={screenMode()}
+        ttsEngines={ttsEngines}
+        selectedTtsEngineId={ttsEngine()}
+        selectedTtsVoiceId={ttsVoice()}
+        leaderPhrase={leaderPhrase()}
+        wakePhrase={wakePhrase()}
+        callState={{
+          callId: status() === 'idle' ? null : 'settings-preview-call',
+          connectionState: status() === 'idle' ? 'idle' : status(),
+          sourceLabel: 'WebUI settings',
+          nextSequence: status() === 'idle' ? 0 : 4,
+          completedTurns: status() === 'idle' ? 0 : 2,
+          closed: status() === 'idle',
+        }}
+        onAudioModeChange={mode => {
+          setAudioMode(mode);
+          setStatus(mode === 'always-on' ? 'listening' : 'idle');
+        }}
+        onRequestMicrophonePermission={() => setMicPermission('granted')}
+        onRequestScreenContextPermission={() => setScreenPermission('granted')}
+        onScreenContextModeChange={mode => {
+          setScreenMode(mode);
+          if (mode !== 'off') {
+            setScreenPermission('granted');
+          }
+        }}
+        onStopAudio={() => setStatus('idle')}
+        onStopScreenContext={() => setScreenMode('off')}
+        onInterruptPlayback={() => setStatus('interrupted')}
+        onTtsEngineChange={engineId => {
+          setTtsEngine(engineId);
+          setTtsVoice(engineId === 'piper' ? 'lessac' : 'af-heart');
+        }}
+        onTtsVoiceChange={setTtsVoice}
+        onLeaderPhraseChange={setLeaderPhrase}
+        onWakePhraseChange={setWakePhrase}
+      />
+    </div>
   );
 }
 

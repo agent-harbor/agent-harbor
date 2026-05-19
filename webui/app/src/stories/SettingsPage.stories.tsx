@@ -87,3 +87,12 @@ export const AgentSettings: Story = {
     </AppPageLayout>
   ),
 };
+
+/** Voice tab focused. */
+export const VoiceSettings: Story = {
+  render: () => (
+    <AppPageLayout>
+      <Settings initialTab="voice" />
+    </AppPageLayout>
+  ),
+};

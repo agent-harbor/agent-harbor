@@ -149,6 +149,60 @@ Remaining integration work:
   validates the persistent HTTP chunk bridge and real local audio models, but it
   intentionally does not require a WebRTC media stack or OS speaker loopback.
 
+## Post-L10 VMC5 WebUI Surface Slice
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Updated the shared WebUI voice view model to use the VMC5 persistent-call
+  state vocabulary: `idle`, `connecting`, `listening`, `user-speaking`,
+  `thinking`, `assistant-speaking`, `interrupted`, `reconnecting`, `ended`, and
+  `error`.
+- Kept legacy `processing` and `speaking` WebUI status values only as component
+  boundary compatibility and mapped them to `thinking` and
+  `assistant-speaking`.
+- Replaced the WebUI screen-context `live-window` mode with the spec
+  `vision-summary` mode.
+- Added render-ready leader/wake phrase state and explicit always-on leader and
+  wake phrase inputs in the VoicePanel.
+- Expanded the WebUI VoicePanel surface for push-to-talk, hold-to-talk,
+  always-on audio, TTS engine/voice selection, transcript history, assistant
+  findings, call state, permission prompts, screen-context controls, stop and
+  interruption actions, and keyboard-visible focus state.
+- Restored the app VoicePanel and voice view-model re-export shims to the
+  `@agent-harbor/webui-shared/...` package-alias convention.
+- Added focused Vitest coverage for the voice view model, VoicePanel controls,
+  and the settings voice tab.
+
+Changed files for the WebUI slice:
+
+- `webui/shared/src/viewmodel/voice-vm.ts`
+- `webui/shared/src/components/task-details/VoicePanel.tsx`
+- `webui/app/src/routes/(app)/settings.tsx`
+- `webui/app/src/components/task-details/VoicePanel.stories.tsx`
+- `webui/app/src/stories/SettingsPage.stories.tsx`
+- `webui/app/src/viewmodel/__tests__/voice-vm.test.ts`
+- `webui/app/src/components/task-details/__tests__/VoicePanel.test.tsx`
+- `webui/app/src/routes/(app)/__tests__/settings.test.tsx`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run for the WebUI slice:
+
+- `yarn workspace ah-webui-ssr-sidecar run test:run src/viewmodel/__tests__/voice-vm.test.ts src/components/task-details/__tests__/VoicePanel.test.tsx src/routes/\(app\)/__tests__/settings.test.tsx`
+  - Result: passed; 24 tests passed across 3 files.
+- `just webui-type-check`
+  - Result: passed; built WebUI shared libraries and ran the app type-check.
+- `prek run --files specs/Public/Voice-Local-Backends.status.md webui/shared/src/viewmodel/voice-vm.ts webui/shared/src/components/task-details/VoicePanel.tsx webui/app/src/components/task-details/VoicePanel.stories.tsx webui/app/src/routes/\(app\)/settings.tsx webui/app/src/stories/SettingsPage.stories.tsx webui/app/src/viewmodel/__tests__/voice-vm.test.ts webui/app/src/components/task-details/__tests__/VoicePanel.test.tsx webui/app/src/routes/\(app\)/__tests__/settings.test.tsx`
+  - Result: passed; scoped hooks passed for the WebUI status, implementation,
+    stories, and tests.
+
+Remaining integration work:
+
+- Desktop capture disclosure surfaces are not complete in this slice. Active
+  microphone disclosure, desktop screen/window disclosure, current app/window
+  naming, retained artifact events, and delete controls remain pending VMC5b.
+
 ## Post-L10 Clippy Cleanup
 
 Completed on 2026-05-19.
