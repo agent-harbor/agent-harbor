@@ -189,6 +189,10 @@ impl Server {
             )
             .route("/voice/calls", post(handlers::voice::start_voice_call))
             .route(
+                "/voice/calls/:call_id/context",
+                get(handlers::voice::get_voice_call_context),
+            )
+            .route(
                 "/voice/calls/:call_id/chunks",
                 post(handlers::voice::push_voice_call_chunk)
                     .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
@@ -196,6 +200,10 @@ impl Server {
             .route(
                 "/voice/calls/:call_id",
                 delete(handlers::voice::finalize_voice_call),
+            )
+            .route(
+                "/manager/context-snapshot",
+                get(handlers::voice::get_manager_context_snapshot),
             )
             // Manager-facing TaskOrchestrationSDK discovery
             .route("/sdk", get(handlers::sdk::discover_sdk))

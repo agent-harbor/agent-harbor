@@ -489,6 +489,340 @@ kind = "fixture"
     Ok(())
 }
 
+#[tokio::test]
+#[serial]
+async fn voice_call_context_snapshot_exposes_telegram_call_prompt_and_contract()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("call-context-snapshot");
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice-call.toml");
+    fs::write(
+        &config_path,
+        r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_tts = "fixture-tts"
+default_vad = "fixture-vad"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+transcript = "Harbor please review the Telegram task"
+
+[[voice.backends.tts]]
+id = "fixture-tts"
+kind = "fixture"
+
+[[voice.backends.vad]]
+id = "fixture-vad"
+kind = "fixture"
+"#,
+    )?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let started: Value = client
+        .post(format!("{}/api/v1/voice/calls", server.base_url))
+        .json(&json!({
+            "source": "telegram",
+            "locale": "en-US",
+            "participant": {
+                "userId": "tg-user-7",
+                "displayName": "Ada"
+            },
+            "channel": {
+                "channelId": "chat-42",
+                "threadId": "thread-99",
+                "displayName": "ops"
+            },
+            "telegram": {
+                "chatId": "chat-42",
+                "threadId": "thread-99",
+                "userId": "tg-user-7",
+                "username": "ada",
+                "recentThreadSummary": "Need a concise deployment status."
+            },
+            "consent": {
+                "policyId": "telegram-read",
+                "readCallContext": true,
+                "readSourceContext": true,
+                "useScreenOrChannelContext": true
+            },
+            "sourceContext": [{
+                "key": "telegram-thread",
+                "source": "telegram",
+                "summary": "Deployment status question from Telegram.",
+                "resourceUri": "ah://channels/telegram/chat-42/threads/thread-99",
+                "requiresScreenOrChannelConsent": true
+            }],
+            "scriptedReplies": ["Acknowledged."]
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("started={started}"));
+    let call_id = started["callId"].as_str().expect("call id");
+
+    let snapshot: Value = client
+        .get(format!(
+            "{}/api/v1/voice/calls/{call_id}/context",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("snapshot={snapshot}"));
+
+    assert_eq!(
+        snapshot["call"]["resourceUri"],
+        format!("ah://voice/calls/{call_id}")
+    );
+    assert_eq!(
+        snapshot["call"]["backendIds"]["asr_backend_id"],
+        "fixture-asr"
+    );
+    assert_eq!(
+        snapshot["call"]["backendIds"]["tts_backend_id"],
+        "fixture-tts"
+    );
+    assert_eq!(
+        snapshot["call"]["backendIds"]["vad_backend_id"],
+        "fixture-vad"
+    );
+    assert_eq!(snapshot["consent"]["policy_id"], "telegram-read");
+    assert_eq!(
+        snapshot["consent"]["scope"]["mutate_tasks_or_sessions"],
+        false
+    );
+    let prompt_text = snapshot["prompt"]["text"].as_str().expect("prompt text");
+    assert!(prompt_text.contains("Response contract: keep spoken answers brief"));
+    assert!(prompt_text.contains("Delegation contract:"));
+    assert!(prompt_text.contains("Interruption contract:"));
+    assert!(prompt_text.contains("Consent contract:"));
+    assert!(
+        snapshot["resources"].as_array().unwrap().iter().any(|item| {
+            item["resourceUri"] == "ah://channels/telegram/chat-42/threads/thread-99"
+                && item["provenance"]["source"] == "telegram"
+                && item["freshness"]["stale"] == false
+                && item["redaction"]["redacted"] == false
+        })
+    );
+
+    client
+        .delete(format!("{}/api/v1/voice/calls/{call_id}", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?;
+    let closed = client
+        .get(format!(
+            "{}/api/v1/voice/calls/{call_id}/context",
+            server.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(closed.status(), StatusCode::NOT_FOUND);
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn manager_context_snapshot_returns_webui_and_telegram_resource_contract()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("manager-context-snapshot");
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let webui: Value = client
+        .get(format!(
+            "{}/api/v1/manager/context-snapshot",
+            server.base_url
+        ))
+        .query(&[
+            ("source", "webUi"),
+            ("workspaceId", "workspace-1"),
+            ("projectId", "project-1"),
+            ("taskId", "task-1"),
+            ("sessionId", "session-1"),
+            ("route", "/tasks/task-1"),
+            ("selectedTextSummary", "current WebUI selection"),
+            (
+                "focusedArtifactUri",
+                "ah://tasks/task-1/context-files/notes",
+            ),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("webui={webui}"));
+    assert_eq!(webui["workspace"]["workspaceId"], "workspace-1");
+    assert_eq!(webui["project"]["taskId"], "task-1");
+    assert!(webui["resources"].as_array().unwrap().iter().any(|item| {
+        item["resourceUri"] == "ah://tasks/task-1"
+            && item["provenance"]["collectedVia"] == "manager-context-snapshot"
+            && item["freshness"]["capturedAt"].as_str().is_some()
+            && item["redaction"]["redacted"] == false
+    }));
+    assert!(
+        webui["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| { item["resourceUri"] == "ah://sessions/session-1" })
+    );
+    assert!(webui["surface"].as_array().unwrap().iter().any(|item| {
+        item["resourceUri"] == "ah://webui/routes/tasks/task-1"
+            && item["summary"] == "current WebUI selection"
+    }));
+
+    let telegram: Value = client
+        .get(format!(
+            "{}/api/v1/manager/context-snapshot",
+            server.base_url
+        ))
+        .query(&[
+            ("source", "telegram"),
+            ("telegramChatId", "chat-77"),
+            ("telegramThreadId", "topic-3"),
+            ("telegramUserId", "tg-user-8"),
+            ("telegramUsername", "grace"),
+            ("recentThreadSummary", "Telegram origin metadata summary"),
+            ("allowChannelHistory", "true"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("telegram={telegram}"));
+    assert!(telegram["channel"].as_array().unwrap().iter().any(|item| {
+        item["resourceUri"] == "ah://channels/telegram/chat-77/threads/topic-3"
+            && item["summary"] == "Telegram origin metadata summary"
+            && item["provenance"]["source"] == "telegram"
+            && item["redaction"]["redacted"] == false
+    }));
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn manager_context_snapshot_redacts_screen_and_channel_without_consent() -> anyhow::Result<()>
+{
+    let mut log = TestLog::new("manager-context-redaction");
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let redacted_desktop: Value = client
+        .get(format!(
+            "{}/api/v1/manager/context-snapshot",
+            server.base_url
+        ))
+        .query(&[
+            ("source", "desktop"),
+            ("desktopAppName", "Terminal"),
+            ("desktopWindowTitle", "secret deploy window"),
+            ("desktopScreenSummary", "private screen details"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("redacted_desktop={redacted_desktop}"));
+    let surface = &redacted_desktop["surface"].as_array().unwrap()[0];
+    assert_eq!(surface["redaction"]["redacted"], true);
+    assert_eq!(surface["summary"], "redacted: consent required");
+
+    let allowed_desktop: Value = client
+        .get(format!(
+            "{}/api/v1/manager/context-snapshot",
+            server.base_url
+        ))
+        .query(&[
+            ("source", "desktop"),
+            ("desktopAppName", "Terminal"),
+            ("desktopWindowTitle", "deploy window"),
+            ("desktopScreenSummary", "release checklist is visible"),
+            ("allowScreenContext", "true"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("allowed_desktop={allowed_desktop}"));
+    let allowed_surface = &allowed_desktop["surface"].as_array().unwrap()[0];
+    assert_eq!(allowed_surface["redaction"]["redacted"], false);
+    assert_eq!(allowed_surface["summary"], "release checklist is visible");
+
+    let redacted_channel: Value = client
+        .get(format!(
+            "{}/api/v1/manager/context-snapshot",
+            server.base_url
+        ))
+        .query(&[
+            ("source", "telegram"),
+            ("telegramChatId", "chat-1"),
+            ("telegramThreadId", "thread-1"),
+            ("recentThreadSummary", "private channel history"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("redacted_channel={redacted_channel}"));
+    let channel = &redacted_channel["channel"].as_array().unwrap()[0];
+    assert_eq!(channel["redaction"]["redacted"], true);
+    assert_eq!(channel["summary"], "redacted: consent required");
+
+    let long_summary = "x".repeat(2_048);
+    let bounded: Value = client
+        .get(format!(
+            "{}/api/v1/manager/context-snapshot",
+            server.base_url
+        ))
+        .query(&[
+            ("source", "webUi"),
+            ("route", "/tasks/bounded"),
+            ("selectedTextSummary", long_summary.as_str()),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("bounded={bounded}"));
+    let bounded_surface = &bounded["surface"].as_array().unwrap()[0];
+    assert_eq!(
+        bounded_surface["summary"].as_str().expect("bounded summary").len(),
+        512
+    );
+    assert_eq!(
+        bounded["prompt"]["snapshot"]["call"]["source"]["selected_text_summary"]
+            .as_str()
+            .expect("bounded prompt source summary")
+            .len(),
+        512
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
 async fn start_server() -> anyhow::Result<RunningServer> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,

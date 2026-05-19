@@ -320,10 +320,22 @@ pub(crate) type RestVoiceCallSession =
     ah_voice::VoiceCallSession<Box<dyn ah_voice::VoiceCallResponder>>;
 type SharedRestVoiceCallSession = Arc<Mutex<RestVoiceCallSession>>;
 
+/// Companion metadata captured when a persistent voice call starts.
+#[derive(Clone, Debug)]
+pub struct VoiceCallContextMetadata {
+    pub prompt_context: ah_voice::LiveManagerVoicePromptContext,
+}
+
+#[derive(Clone)]
+struct VoiceCallRecord {
+    session: SharedRestVoiceCallSession,
+    metadata: VoiceCallContextMetadata,
+}
+
 /// Bounded in-memory store for persistent voice-call bridge sessions.
 #[derive(Default)]
 pub struct VoiceCallStore {
-    inner: Mutex<HashMap<String, SharedRestVoiceCallSession>>,
+    inner: Mutex<HashMap<String, VoiceCallRecord>>,
 }
 
 impl VoiceCallStore {
@@ -340,6 +352,7 @@ impl VoiceCallStore {
         &self,
         call_id: String,
         session: RestVoiceCallSession,
+        metadata: VoiceCallContextMetadata,
     ) -> Result<(), String> {
         let mut guard = self.inner.lock().await;
         if guard.len() >= Self::MAX_CALLS {
@@ -348,14 +361,26 @@ impl VoiceCallStore {
                 Self::MAX_CALLS
             ));
         }
-        guard.insert(call_id, Arc::new(Mutex::new(session)));
+        guard.insert(
+            call_id,
+            VoiceCallRecord {
+                session: Arc::new(Mutex::new(session)),
+                metadata,
+            },
+        );
         Ok(())
     }
 
     /// Remove and return one call session.
     pub(crate) async fn remove(&self, call_id: &str) -> Option<SharedRestVoiceCallSession> {
         let mut guard = self.inner.lock().await;
-        guard.remove(call_id)
+        guard.remove(call_id).map(|record| record.session)
+    }
+
+    /// Return companion metadata for an active call.
+    pub(crate) async fn metadata(&self, call_id: &str) -> Option<VoiceCallContextMetadata> {
+        let guard = self.inner.lock().await;
+        guard.get(call_id).map(|record| record.metadata.clone())
     }
 
     /// Push one audio chunk into an active call.
@@ -366,7 +391,7 @@ impl VoiceCallStore {
     ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, bool)>> {
         let session = {
             let guard = self.inner.lock().await;
-            guard.get(call_id).cloned()?
+            guard.get(call_id).map(|record| Arc::clone(&record.session))?
         };
         let mut session = session.lock().await;
         Some(

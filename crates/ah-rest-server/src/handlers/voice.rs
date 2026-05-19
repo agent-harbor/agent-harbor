@@ -4,10 +4,15 @@
 //! Voice transcription endpoints for editor integrations.
 
 use ah_voice::{
-    AudioRecorder, DomainErrorCorrector, ScriptedVoiceCallResponder, ThresholdVadBackend,
-    TranscriptionProvider, VadBackend, VoiceBackendRegistry, VoiceCallAgentReply,
-    VoiceCallAudioChunk, VoiceCallEndPolicy, VoiceCallEndReason, VoiceCallEvent, VoiceCallOptions,
-    VoiceCallResponder, VoiceCallSession, VoiceCallSource, VoiceError, VoicePipeline,
+    AudioRecorder, DomainErrorCorrector, LiveManagerVoiceBackendLocation,
+    LiveManagerVoiceBackendSelection, LiveManagerVoiceCallContext, LiveManagerVoiceCallLifecycle,
+    LiveManagerVoiceCallSource, LiveManagerVoiceChannelIdentity, LiveManagerVoiceConsentPolicy,
+    LiveManagerVoiceConsentScope, LiveManagerVoiceParticipant, LiveManagerVoicePrompt,
+    LiveManagerVoicePromptContext, LiveManagerVoiceSourceContextSummary,
+    ScriptedVoiceCallResponder, ThresholdVadBackend, TranscriptionProvider, VadBackend,
+    VoiceBackendRegistry, VoiceCallAgentReply, VoiceCallAudioChunk, VoiceCallEndPolicy,
+    VoiceCallEndReason, VoiceCallEvent, VoiceCallOptions, VoiceCallResponder, VoiceCallSession,
+    VoiceCallSource, VoiceError, VoicePipeline, assemble_live_manager_voice_prompt,
     backend::{TtsOptions, VadOptions, VadStreamChunk},
     pipeline::BackendVoicePipeline,
 };
@@ -15,7 +20,7 @@ use async_trait::async_trait;
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, header},
 };
 use base64::Engine;
@@ -24,11 +29,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{ServerError, ServerResult};
-use crate::state::{AppState, VoiceAlwaysOnOptions, VoiceAlwaysOnSession};
+use ah_rest_api_contract::{ContextFile, FilterQuery};
+use chrono::Utc;
+
+use crate::state::{
+    AppState, VoiceAlwaysOnOptions, VoiceAlwaysOnSession, VoiceCallContextMetadata,
+};
 
 const FIXTURE_TRANSCRIPT_ENV: &str = "AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT";
 const VOICE_REST_CONFIG_ENV: &str = "AH_VOICE_REST_CONFIG";
 const VOICE_REST_ARTIFACT_DIR_ENV: &str = "AH_VOICE_REST_ARTIFACT_DIR";
+const CONTEXT_ID_MAX_CHARS: usize = 128;
+const CONTEXT_SUMMARY_MAX_CHARS: usize = 512;
+const CONTEXT_RESOURCE_URI_MAX_CHARS: usize = 256;
+const CONTEXT_SOURCE_ITEMS_MAX: usize = 16;
+const CONTEXT_RESOURCES_MAX: usize = 64;
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +77,20 @@ pub struct AlwaysOnChunkJsonRequest {
 #[serde(rename_all = "camelCase")]
 pub struct VoiceCallStartRequest {
     pub source: Option<String>,
+    pub locale: Option<String>,
+    pub participant: Option<VoiceParticipantContextRequest>,
+    pub channel: Option<VoiceChannelContextRequest>,
+    pub workspace_id: Option<String>,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub session_id: Option<String>,
+    pub web_ui: Option<VoiceWebUiContextRequest>,
+    pub telegram: Option<VoiceTelegramContextRequest>,
+    pub slack: Option<VoiceChannelAdapterContextRequest>,
+    pub desktop: Option<VoiceDesktopContextRequest>,
+    #[serde(default)]
+    pub source_context: Vec<VoiceSourceContextRequest>,
+    pub consent: Option<VoiceConsentRequest>,
     pub threshold: Option<f32>,
     pub silence_ms: Option<u32>,
     pub pre_roll_ms: Option<u32>,
@@ -85,6 +114,106 @@ pub struct VoiceCallLlmProviderRequest {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceParticipantContextRequest {
+    pub user_id: Option<String>,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceChannelContextRequest {
+    pub channel_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceWebUiContextRequest {
+    pub route: Option<String>,
+    pub selected_text_summary: Option<String>,
+    pub focused_artifact_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceTelegramContextRequest {
+    pub chat_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub user_id: Option<String>,
+    pub username: Option<String>,
+    pub recent_thread_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceChannelAdapterContextRequest {
+    pub channel_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub user_id: Option<String>,
+    pub username: Option<String>,
+    pub recent_thread_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceDesktopContextRequest {
+    pub app_name: Option<String>,
+    pub window_title: Option<String>,
+    pub screen_context_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSourceContextRequest {
+    pub key: String,
+    pub source: Option<String>,
+    pub summary: Option<String>,
+    pub resource_uri: Option<String>,
+    pub requires_screen_or_channel_consent: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceConsentRequest {
+    pub policy_id: Option<String>,
+    pub read_call_context: Option<bool>,
+    pub read_source_context: Option<bool>,
+    pub expose_context_outside_call: Option<bool>,
+    pub mutate_tasks_or_sessions: Option<bool>,
+    pub launch_or_stop_agents: Option<bool>,
+    pub use_screen_or_channel_context: Option<bool>,
+    #[serde(default)]
+    pub standing_authorizations: Vec<String>,
+    #[serde(default)]
+    pub required_confirmations: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerContextSnapshotQuery {
+    pub source: Option<String>,
+    pub workspace_id: Option<String>,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub session_id: Option<String>,
+    pub route: Option<String>,
+    pub selected_text_summary: Option<String>,
+    pub focused_artifact_uri: Option<String>,
+    pub telegram_chat_id: Option<String>,
+    pub telegram_thread_id: Option<String>,
+    pub telegram_user_id: Option<String>,
+    pub telegram_username: Option<String>,
+    pub recent_thread_summary: Option<String>,
+    pub desktop_app_name: Option<String>,
+    pub desktop_window_title: Option<String>,
+    pub desktop_screen_summary: Option<String>,
+    pub allow_screen_context: Option<bool>,
+    pub allow_channel_history: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +323,89 @@ pub struct VoiceCallStartResponse {
     pub source: String,
     pub next_sequence: u64,
     pub max_audio_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerContextSnapshotResponse {
+    pub snapshot_id: String,
+    pub generated_at: String,
+    pub call: Option<ContextSnapshotCall>,
+    pub workspace: ContextSnapshotWorkspace,
+    pub project: ContextSnapshotProject,
+    pub surface: Vec<ContextSnapshotResource>,
+    pub channel: Vec<ContextSnapshotResource>,
+    pub memory: Vec<ContextSnapshotResource>,
+    pub consent: LiveManagerVoiceConsentPolicy,
+    pub resources: Vec<ContextSnapshotResource>,
+    pub prompt: LiveManagerVoicePrompt,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSnapshotCall {
+    pub call_id: String,
+    pub source: String,
+    pub lifecycle: LiveManagerVoiceCallLifecycle,
+    pub participant: Option<LiveManagerVoiceParticipant>,
+    pub channel: Option<LiveManagerVoiceChannelIdentity>,
+    pub backend_ids: LiveManagerVoiceBackendSelection,
+    pub resource_uri: String,
+    pub provenance: ContextSnapshotProvenance,
+    pub freshness: ContextSnapshotFreshness,
+    pub redaction: ContextSnapshotRedaction,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSnapshotWorkspace {
+    pub workspace_id: Option<String>,
+    pub active_project_ids: Vec<String>,
+    pub manager_heartbeat: ContextSnapshotResource,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSnapshotProject {
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub session_id: Option<String>,
+    pub pending_feedback: Vec<ContextSnapshotResource>,
+    pub blockers: Vec<ContextSnapshotResource>,
+    pub recent_activity: Vec<ContextSnapshotResource>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSnapshotResource {
+    pub kind: String,
+    pub resource_uri: String,
+    pub summary: String,
+    pub provenance: ContextSnapshotProvenance,
+    pub freshness: ContextSnapshotFreshness,
+    pub redaction: ContextSnapshotRedaction,
+    pub update_permission: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSnapshotProvenance {
+    pub source: String,
+    pub collected_via: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSnapshotFreshness {
+    pub captured_at: String,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSnapshotRedaction {
+    pub redacted: bool,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -415,9 +627,32 @@ pub async fn start_voice_call(
     });
     let vad = vad_options_from_call_request(&request)?;
     let (pipeline, vad_backend) = build_voice_call_pipeline()?;
+    let pipeline_capabilities = pipeline.capabilities();
     let responder = build_voice_call_responder(&state, &request)?;
     let call_id = uuid::Uuid::new_v4().to_string();
     let source_label = voice_call_source_label(&source).to_string();
+    let prompt_context = live_prompt_context_from_start_request(
+        &request,
+        &call_id,
+        &source,
+        LiveManagerVoiceBackendSelection {
+            asr_backend_id: pipeline_capabilities.asr_backend_id,
+            asr_backend_location: LiveManagerVoiceBackendLocation::Local,
+            asr_language: request.locale.clone(),
+            tts_backend_id: pipeline_capabilities
+                .tts_backend_id
+                .unwrap_or_else(|| "none".to_string()),
+            tts_backend_location: LiveManagerVoiceBackendLocation::Local,
+            tts_language: request.locale.clone(),
+            vad_backend_id: pipeline_capabilities.vad_backend_id,
+            live_responder_backend_id: request
+                .llm_provider
+                .as_ref()
+                .and_then(|provider| provider.model.clone())
+                .or_else(|| request.scripted_replies.as_ref().map(|_| "scripted".to_string())),
+            supports_reasoning_controls: false,
+        },
+    );
     let session = VoiceCallSession::new(
         call_id.clone(),
         pipeline,
@@ -439,7 +674,11 @@ pub async fn start_voice_call(
     );
     state
         .voice_calls
-        .insert(call_id.clone(), session)
+        .insert(
+            call_id.clone(),
+            session,
+            VoiceCallContextMetadata { prompt_context },
+        )
         .await
         .map_err(ServerError::BadRequest)?;
     Ok(Json(VoiceCallStartResponse {
@@ -501,6 +740,222 @@ pub async fn finalize_voice_call(
         closed: true,
         events: events.into_iter().map(voice_call_event_response).collect(),
     }))
+}
+
+pub async fn get_voice_call_context(
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+) -> ServerResult<Json<ManagerContextSnapshotResponse>> {
+    let metadata = state
+        .voice_calls
+        .metadata(&call_id)
+        .await
+        .ok_or_else(|| ServerError::NotFound(format!("voice call {call_id} was not found")))?;
+    build_context_snapshot(&state, metadata.prompt_context, Some(call_id))
+        .await
+        .map(Json)
+}
+
+pub async fn get_manager_context_snapshot(
+    State(state): State<AppState>,
+    Query(query): Query<ManagerContextSnapshotQuery>,
+) -> ServerResult<Json<ManagerContextSnapshotResponse>> {
+    let prompt_context = live_prompt_context_from_manager_query(query);
+    build_context_snapshot(&state, prompt_context, None).await.map(Json)
+}
+
+async fn build_context_snapshot(
+    state: &AppState,
+    prompt_context: LiveManagerVoicePromptContext,
+    active_call_id: Option<String>,
+) -> ServerResult<ManagerContextSnapshotResponse> {
+    let prompt_context = bounded_prompt_context(prompt_context);
+    let generated_at = Utc::now().to_rfc3339();
+    let prompt = assemble_live_manager_voice_prompt(&prompt_context);
+    let focus = source_focus(&prompt_context.call.source);
+    let consent = prompt.snapshot.consent.clone();
+    let mut resources = Vec::new();
+    let mut surface = surface_resources(&prompt_context.call.source, &consent, &generated_at);
+    let mut channel = channel_resources(&prompt_context.call.source, &consent, &generated_at);
+    resources.extend(surface.clone());
+    resources.extend(channel.clone());
+
+    if let Some(workspace_id) = focus.workspace_id.clone() {
+        resources.push(context_resource(ContextResourceInput {
+            kind: "workspace",
+            resource_uri: format!("ah://workspaces/{workspace_id}"),
+            summary: format!("Workspace focus {workspace_id}"),
+            source: "rest",
+            collected_via: "manager-context-snapshot",
+            captured_at: &generated_at,
+            redacted: false,
+            redaction_reason: None,
+            update_permission: Some("read-only".to_string()),
+        }));
+    }
+    if let Some(project_id) = focus.project_id.clone() {
+        resources.push(context_resource(ContextResourceInput {
+            kind: "project",
+            resource_uri: format!("ah://projects/{project_id}"),
+            summary: format!("Project focus {project_id}"),
+            source: "rest",
+            collected_via: "manager-context-snapshot",
+            captured_at: &generated_at,
+            redacted: false,
+            redaction_reason: None,
+            update_permission: Some("read-only".to_string()),
+        }));
+    }
+    if let Some(task_id) = focus.task_id.clone() {
+        resources.push(context_resource(ContextResourceInput {
+            kind: "task",
+            resource_uri: format!("ah://tasks/{task_id}"),
+            summary: format!("Task focus {task_id}"),
+            source: "rest",
+            collected_via: "manager-context-snapshot",
+            captured_at: &generated_at,
+            redacted: false,
+            redaction_reason: None,
+            update_permission: Some("read-only".to_string()),
+        }));
+    }
+    if let Some(session_id) = focus.session_id.clone() {
+        resources.push(context_resource(ContextResourceInput {
+            kind: "session",
+            resource_uri: format!("ah://sessions/{session_id}"),
+            summary: format!("Session focus {session_id}"),
+            source: "rest",
+            collected_via: "manager-context-snapshot",
+            captured_at: &generated_at,
+            redacted: false,
+            redaction_reason: None,
+            update_permission: Some("read-only".to_string()),
+        }));
+    }
+
+    let mut memory = Vec::new();
+    if let Some(task_id) = focus.task_id.as_deref() {
+        if let Some(files) = state.task_context_files.get(task_id).await {
+            for file in files.into_iter().take(CONTEXT_SOURCE_ITEMS_MAX) {
+                let item = context_file_resource(task_id, &file, &generated_at);
+                memory.push(item.clone());
+                resources.push(item);
+            }
+        }
+        let sessions = state
+            .session_store
+            .list_sessions(&FilterQuery {
+                status: None,
+                agent: None,
+                project_id: None,
+                tenant_id: None,
+                task_id: Some(task_id.to_string()),
+            })
+            .await
+            .unwrap_or_default();
+        for session in sessions.into_iter().take(8) {
+            resources.push(context_resource(ContextResourceInput {
+                kind: "session",
+                resource_uri: format!("ah://sessions/{}", session.id),
+                summary: format!("{} session for task {task_id}", session.status),
+                source: "rest",
+                collected_via: "session-store",
+                captured_at: &generated_at,
+                redacted: false,
+                redaction_reason: None,
+                update_permission: Some("read-only".to_string()),
+            }));
+        }
+    }
+
+    for item in &prompt.snapshot.source_context {
+        let resource_uri = item
+            .resource_uri
+            .clone()
+            .unwrap_or_else(|| format!("ah://source-context/{}", item.key));
+        resources.push(context_resource(ContextResourceInput {
+            kind: "source-context",
+            resource_uri,
+            summary: item.summary.clone(),
+            source: &item.source,
+            collected_via: "start-call-metadata",
+            captured_at: &generated_at,
+            redacted: item.redacted,
+            redaction_reason: item
+                .redacted
+                .then(|| "consent required for screen or channel context".to_string()),
+            update_permission: Some("read-only".to_string()),
+        }));
+    }
+
+    let call = active_call_id.map(|call_id| ContextSnapshotCall {
+        call_id: call_id.clone(),
+        source: live_voice_source_label(&prompt.snapshot.call.source).to_string(),
+        lifecycle: prompt.snapshot.call.lifecycle,
+        participant: prompt.snapshot.call.participant.clone(),
+        channel: prompt.snapshot.call.channel.clone(),
+        backend_ids: prompt.snapshot.backends.clone(),
+        resource_uri: format!("ah://voice/calls/{call_id}"),
+        provenance: ContextSnapshotProvenance {
+            source: "voice-call".to_string(),
+            collected_via: "voice-call-store".to_string(),
+        },
+        freshness: freshness(&generated_at),
+        redaction: redaction(false, None),
+    });
+
+    let workspace = ContextSnapshotWorkspace {
+        workspace_id: focus.workspace_id.clone(),
+        active_project_ids: focus.project_id.clone().into_iter().collect(),
+        manager_heartbeat: context_resource(ContextResourceInput {
+            kind: "manager-heartbeat",
+            resource_uri: focus
+                .workspace_id
+                .as_ref()
+                .map(|id| format!("ah://workspaces/{id}/manager-heartbeat"))
+                .unwrap_or_else(|| "ah://manager/heartbeat".to_string()),
+            summary: "No bounded live heartbeat registry is attached to this REST snapshot"
+                .to_string(),
+            source: "rest",
+            collected_via: "manager-context-snapshot",
+            captured_at: &generated_at,
+            redacted: true,
+            redaction_reason: Some("unavailable in current server state".to_string()),
+            update_permission: Some("read-only".to_string()),
+        }),
+    };
+    let project = ContextSnapshotProject {
+        project_id: focus.project_id,
+        task_id: focus.task_id,
+        session_id: focus.session_id,
+        pending_feedback: Vec::new(),
+        blockers: Vec::new(),
+        recent_activity: resources
+            .iter()
+            .filter(|resource| matches!(resource.kind.as_str(), "task" | "session"))
+            .cloned()
+            .collect(),
+    };
+
+    surface.sort_by(|left, right| left.resource_uri.cmp(&right.resource_uri));
+    channel.sort_by(|left, right| left.resource_uri.cmp(&right.resource_uri));
+    memory.sort_by(|left, right| left.resource_uri.cmp(&right.resource_uri));
+    resources.sort_by(|left, right| left.resource_uri.cmp(&right.resource_uri));
+    resources.truncate(CONTEXT_RESOURCES_MAX);
+
+    Ok(ManagerContextSnapshotResponse {
+        snapshot_id: format!("ctx-{}", uuid::Uuid::new_v4()),
+        generated_at,
+        call,
+        workspace,
+        project,
+        surface,
+        channel,
+        memory,
+        consent,
+        resources,
+        prompt,
+    })
 }
 
 async fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse> {
@@ -633,6 +1088,672 @@ fn vad_options_from_call_request(request: &VoiceCallStartRequest) -> ServerResul
         silence_timeout_ms: u64::from(request.silence_ms.unwrap_or(250).clamp(1, 10_000)),
         max_segment_ms: u64::from(request.max_segment_ms.unwrap_or(60_000).clamp(1, 600_000)),
     })
+}
+
+#[derive(Debug, Clone, Default)]
+struct ContextFocus {
+    workspace_id: Option<String>,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    session_id: Option<String>,
+}
+
+struct ContextResourceInput<'a> {
+    kind: &'a str,
+    resource_uri: String,
+    summary: String,
+    source: &'a str,
+    collected_via: &'a str,
+    captured_at: &'a str,
+    redacted: bool,
+    redaction_reason: Option<String>,
+    update_permission: Option<String>,
+}
+
+fn bounded_prompt_context(
+    mut context: LiveManagerVoicePromptContext,
+) -> LiveManagerVoicePromptContext {
+    context.call.call_id = bounded_id(context.call.call_id);
+    context.call.locale = bounded_optional_id(context.call.locale);
+    context.call.participant =
+        context.call.participant.map(|participant| LiveManagerVoiceParticipant {
+            user_id: bounded_optional_id(participant.user_id),
+            display_name: bounded_optional_summary(participant.display_name),
+        });
+    context.call.channel = context.call.channel.map(|channel| LiveManagerVoiceChannelIdentity {
+        channel_id: bounded_optional_id(channel.channel_id),
+        thread_id: bounded_optional_id(channel.thread_id),
+        display_name: bounded_optional_summary(channel.display_name),
+    });
+    context.call.source = bounded_call_source(context.call.source);
+    context.backends = bounded_backends(context.backends);
+    context.consent = bounded_consent(context.consent);
+    context.source_context = context
+        .source_context
+        .into_iter()
+        .take(CONTEXT_SOURCE_ITEMS_MAX)
+        .map(|item| LiveManagerVoiceSourceContextSummary {
+            key: bounded_id(item.key),
+            source: bounded_id(item.source),
+            summary: bounded_summary(item.summary),
+            resource_uri: bounded_optional_resource_uri(item.resource_uri),
+            redacted: item.redacted,
+        })
+        .collect();
+    context.assistant_reports.truncate(CONTEXT_SOURCE_ITEMS_MAX);
+    context
+}
+
+fn bounded_call_source(source: LiveManagerVoiceCallSource) -> LiveManagerVoiceCallSource {
+    match source {
+        LiveManagerVoiceCallSource::WebUi {
+            route,
+            workspace_id,
+            project_id,
+            task_id,
+            session_id,
+            selected_text_summary,
+            focused_artifact_uri,
+        } => LiveManagerVoiceCallSource::WebUi {
+            route: bounded_resource_uri(route),
+            workspace_id: bounded_optional_id(workspace_id),
+            project_id: bounded_optional_id(project_id),
+            task_id: bounded_optional_id(task_id),
+            session_id: bounded_optional_id(session_id),
+            selected_text_summary: bounded_optional_summary(selected_text_summary),
+            focused_artifact_uri: bounded_optional_resource_uri(focused_artifact_uri),
+        },
+        LiveManagerVoiceCallSource::Telegram {
+            chat_id,
+            thread_id,
+            user_id,
+            username,
+            recent_thread_summary,
+        } => LiveManagerVoiceCallSource::Telegram {
+            chat_id: bounded_id(chat_id),
+            thread_id: bounded_optional_id(thread_id),
+            user_id: bounded_optional_id(user_id),
+            username: bounded_optional_id(username),
+            recent_thread_summary: bounded_optional_summary(recent_thread_summary),
+        },
+        LiveManagerVoiceCallSource::DesktopPushToTalk {
+            app_name,
+            window_title,
+            screen_context_summary,
+        } => LiveManagerVoiceCallSource::DesktopPushToTalk {
+            app_name: bounded_optional_id(app_name),
+            window_title: bounded_optional_summary(window_title),
+            screen_context_summary: bounded_optional_summary(screen_context_summary),
+        },
+        LiveManagerVoiceCallSource::DesktopHoldToTalk {
+            app_name,
+            window_title,
+            screen_context_summary,
+        } => LiveManagerVoiceCallSource::DesktopHoldToTalk {
+            app_name: bounded_optional_id(app_name),
+            window_title: bounded_optional_summary(window_title),
+            screen_context_summary: bounded_optional_summary(screen_context_summary),
+        },
+        LiveManagerVoiceCallSource::AlwaysOnLeaderWake {
+            leader_phrase,
+            wake_suffix,
+            app_name,
+            window_title,
+            screen_context_summary,
+        } => LiveManagerVoiceCallSource::AlwaysOnLeaderWake {
+            leader_phrase: bounded_id(leader_phrase),
+            wake_suffix: bounded_optional_id(wake_suffix),
+            app_name: bounded_optional_id(app_name),
+            window_title: bounded_optional_summary(window_title),
+            screen_context_summary: bounded_optional_summary(screen_context_summary),
+        },
+        LiveManagerVoiceCallSource::WebRtcBridge { client_id } => {
+            LiveManagerVoiceCallSource::WebRtcBridge {
+                client_id: bounded_optional_id(client_id),
+            }
+        }
+        LiveManagerVoiceCallSource::Other { label } => LiveManagerVoiceCallSource::Other {
+            label: bounded_summary(label),
+        },
+    }
+}
+
+fn bounded_backends(
+    backends: LiveManagerVoiceBackendSelection,
+) -> LiveManagerVoiceBackendSelection {
+    LiveManagerVoiceBackendSelection {
+        asr_backend_id: bounded_id(backends.asr_backend_id),
+        asr_backend_location: backends.asr_backend_location,
+        asr_language: bounded_optional_id(backends.asr_language),
+        tts_backend_id: bounded_id(backends.tts_backend_id),
+        tts_backend_location: backends.tts_backend_location,
+        tts_language: bounded_optional_id(backends.tts_language),
+        vad_backend_id: bounded_optional_id(backends.vad_backend_id),
+        live_responder_backend_id: bounded_optional_id(backends.live_responder_backend_id),
+        supports_reasoning_controls: backends.supports_reasoning_controls,
+    }
+}
+
+fn bounded_consent(consent: LiveManagerVoiceConsentPolicy) -> LiveManagerVoiceConsentPolicy {
+    LiveManagerVoiceConsentPolicy {
+        policy_id: bounded_id(consent.policy_id),
+        scope: consent.scope,
+        standing_authorizations: consent
+            .standing_authorizations
+            .into_iter()
+            .take(CONTEXT_SOURCE_ITEMS_MAX)
+            .map(bounded_summary)
+            .collect(),
+        required_confirmations: consent
+            .required_confirmations
+            .into_iter()
+            .take(CONTEXT_SOURCE_ITEMS_MAX)
+            .map(bounded_summary)
+            .collect(),
+    }
+}
+
+fn live_prompt_context_from_start_request(
+    request: &VoiceCallStartRequest,
+    call_id: &str,
+    source: &VoiceCallSource,
+    backends: LiveManagerVoiceBackendSelection,
+) -> LiveManagerVoicePromptContext {
+    let consent = consent_policy(request.consent.as_ref());
+    let call_source = live_call_source_from_start_request(request, source, &consent.scope);
+    LiveManagerVoicePromptContext {
+        call: LiveManagerVoiceCallContext {
+            call_id: call_id.to_string(),
+            source: call_source,
+            lifecycle: LiveManagerVoiceCallLifecycle::Listening,
+            locale: request.locale.clone(),
+            participant: request.participant.as_ref().map(|participant| {
+                LiveManagerVoiceParticipant {
+                    user_id: participant.user_id.clone(),
+                    display_name: participant.display_name.clone(),
+                }
+            }),
+            channel: request.channel.as_ref().map(|channel| LiveManagerVoiceChannelIdentity {
+                channel_id: channel.channel_id.clone(),
+                thread_id: channel.thread_id.clone(),
+                display_name: channel.display_name.clone(),
+            }),
+        },
+        backends,
+        consent: consent.clone(),
+        source_context: request
+            .source_context
+            .iter()
+            .map(|item| source_context_summary(item, &consent.scope))
+            .collect(),
+        assistant_reports: Vec::new(),
+    }
+}
+
+fn live_prompt_context_from_manager_query(
+    query: ManagerContextSnapshotQuery,
+) -> LiveManagerVoicePromptContext {
+    let use_screen_or_channel_context =
+        query.allow_screen_context.unwrap_or(false) || query.allow_channel_history.unwrap_or(false);
+    let consent = consent_policy(Some(&VoiceConsentRequest {
+        policy_id: Some("manager-context-snapshot".to_string()),
+        read_call_context: Some(true),
+        read_source_context: Some(true),
+        expose_context_outside_call: Some(false),
+        mutate_tasks_or_sessions: Some(false),
+        launch_or_stop_agents: Some(false),
+        use_screen_or_channel_context: Some(use_screen_or_channel_context),
+        standing_authorizations: Vec::new(),
+        required_confirmations: vec![
+            "mutate_tasks_or_sessions".to_string(),
+            "launch_or_stop_agents".to_string(),
+        ],
+    }));
+    let source_label = query.source.as_deref().unwrap_or("webUi");
+    let source = match source_label {
+        "telegram" => LiveManagerVoiceCallSource::Telegram {
+            chat_id: query.telegram_chat_id.clone().unwrap_or_else(|| "unknown".to_string()),
+            thread_id: query.telegram_thread_id.clone(),
+            user_id: query.telegram_user_id.clone(),
+            username: query.telegram_username.clone(),
+            recent_thread_summary: redacted_text(
+                query.recent_thread_summary.clone(),
+                query.allow_channel_history.unwrap_or(false),
+            ),
+        },
+        "desktopPushToTalk" | "desktop" => LiveManagerVoiceCallSource::DesktopPushToTalk {
+            app_name: query.desktop_app_name.clone(),
+            window_title: redacted_text(
+                query.desktop_window_title.clone(),
+                query.allow_screen_context.unwrap_or(false),
+            ),
+            screen_context_summary: redacted_text(
+                query.desktop_screen_summary.clone(),
+                query.allow_screen_context.unwrap_or(false),
+            ),
+        },
+        _ => LiveManagerVoiceCallSource::WebUi {
+            route: query.route.unwrap_or_else(|| "/".to_string()),
+            workspace_id: query.workspace_id.clone(),
+            project_id: query.project_id.clone(),
+            task_id: query.task_id.clone(),
+            session_id: query.session_id.clone(),
+            selected_text_summary: query.selected_text_summary.clone(),
+            focused_artifact_uri: query.focused_artifact_uri.clone(),
+        },
+    };
+    LiveManagerVoicePromptContext {
+        call: LiveManagerVoiceCallContext {
+            call_id: "manager-context-snapshot".to_string(),
+            source,
+            lifecycle: LiveManagerVoiceCallLifecycle::Listening,
+            locale: None,
+            participant: None,
+            channel: None,
+        },
+        backends: LiveManagerVoiceBackendSelection {
+            asr_backend_id: "not-required".to_string(),
+            asr_backend_location: LiveManagerVoiceBackendLocation::Unspecified,
+            asr_language: None,
+            tts_backend_id: "not-required".to_string(),
+            tts_backend_location: LiveManagerVoiceBackendLocation::Unspecified,
+            tts_language: None,
+            vad_backend_id: None,
+            live_responder_backend_id: None,
+            supports_reasoning_controls: false,
+        },
+        consent,
+        source_context: Vec::new(),
+        assistant_reports: Vec::new(),
+    }
+}
+
+fn live_call_source_from_start_request(
+    request: &VoiceCallStartRequest,
+    source: &VoiceCallSource,
+    scope: &LiveManagerVoiceConsentScope,
+) -> LiveManagerVoiceCallSource {
+    match source {
+        VoiceCallSource::AlwaysOn => LiveManagerVoiceCallSource::AlwaysOnLeaderWake {
+            leader_phrase: request.leader.clone().unwrap_or_else(|| "Harbor".to_string()),
+            wake_suffix: request.leader_suffix.clone(),
+            app_name: request.desktop.as_ref().and_then(|desktop| desktop.app_name.clone()),
+            window_title: redacted_text(
+                request.desktop.as_ref().and_then(|desktop| desktop.window_title.clone()),
+                scope.use_screen_or_channel_context,
+            ),
+            screen_context_summary: redacted_text(
+                request
+                    .desktop
+                    .as_ref()
+                    .and_then(|desktop| desktop.screen_context_summary.clone()),
+                scope.use_screen_or_channel_context,
+            ),
+        },
+        VoiceCallSource::Telegram => {
+            let telegram = request.telegram.clone().unwrap_or_default();
+            LiveManagerVoiceCallSource::Telegram {
+                chat_id: telegram
+                    .chat_id
+                    .or_else(|| {
+                        request.channel.as_ref().and_then(|channel| channel.channel_id.clone())
+                    })
+                    .unwrap_or_else(|| "unknown".to_string()),
+                thread_id: telegram.thread_id.or_else(|| {
+                    request.channel.as_ref().and_then(|channel| channel.thread_id.clone())
+                }),
+                user_id: telegram.user_id.or_else(|| {
+                    request.participant.as_ref().and_then(|participant| participant.user_id.clone())
+                }),
+                username: telegram.username,
+                recent_thread_summary: redacted_text(
+                    telegram.recent_thread_summary,
+                    scope.use_screen_or_channel_context,
+                ),
+            }
+        }
+        VoiceCallSource::Slack => {
+            let slack = request.slack.clone().unwrap_or_default();
+            LiveManagerVoiceCallSource::Other {
+                label: format!(
+                    "slack channel={} thread={} summary={}",
+                    slack.channel_id.unwrap_or_else(|| "unknown".to_string()),
+                    slack.thread_id.unwrap_or_else(|| "none".to_string()),
+                    redacted_text(
+                        slack.recent_thread_summary,
+                        scope.use_screen_or_channel_context
+                    )
+                    .unwrap_or_else(|| "redacted".to_string())
+                ),
+            }
+        }
+        VoiceCallSource::WebRtcBridge => LiveManagerVoiceCallSource::WebUi {
+            route: request
+                .web_ui
+                .as_ref()
+                .and_then(|web_ui| web_ui.route.clone())
+                .unwrap_or_else(|| "/".to_string()),
+            workspace_id: request.workspace_id.clone(),
+            project_id: request.project_id.clone(),
+            task_id: request.task_id.clone(),
+            session_id: request.session_id.clone(),
+            selected_text_summary: request
+                .web_ui
+                .as_ref()
+                .and_then(|web_ui| web_ui.selected_text_summary.clone()),
+            focused_artifact_uri: request
+                .web_ui
+                .as_ref()
+                .and_then(|web_ui| web_ui.focused_artifact_uri.clone()),
+        },
+        VoiceCallSource::Other(label) => LiveManagerVoiceCallSource::Other {
+            label: label.clone(),
+        },
+    }
+}
+
+fn consent_policy(request: Option<&VoiceConsentRequest>) -> LiveManagerVoiceConsentPolicy {
+    let required_confirmations = request
+        .map(|request| request.required_confirmations.clone())
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                "mutate_tasks_or_sessions".to_string(),
+                "launch_or_stop_agents".to_string(),
+                "expose_context_outside_call".to_string(),
+            ]
+        });
+    LiveManagerVoiceConsentPolicy {
+        policy_id: request
+            .and_then(|request| request.policy_id.clone())
+            .unwrap_or_else(|| "read-only-default".to_string()),
+        scope: LiveManagerVoiceConsentScope {
+            read_call_context: request
+                .and_then(|request| request.read_call_context)
+                .unwrap_or(true),
+            read_source_context: request
+                .and_then(|request| request.read_source_context)
+                .unwrap_or(true),
+            expose_context_outside_call: request
+                .and_then(|request| request.expose_context_outside_call)
+                .unwrap_or(false),
+            mutate_tasks_or_sessions: request
+                .and_then(|request| request.mutate_tasks_or_sessions)
+                .unwrap_or(false),
+            launch_or_stop_agents: request
+                .and_then(|request| request.launch_or_stop_agents)
+                .unwrap_or(false),
+            use_screen_or_channel_context: request
+                .and_then(|request| request.use_screen_or_channel_context)
+                .unwrap_or(false),
+        },
+        standing_authorizations: request
+            .map(|request| request.standing_authorizations.clone())
+            .unwrap_or_default(),
+        required_confirmations,
+    }
+}
+
+fn source_context_summary(
+    item: &VoiceSourceContextRequest,
+    scope: &LiveManagerVoiceConsentScope,
+) -> LiveManagerVoiceSourceContextSummary {
+    let needs_consent = item.requires_screen_or_channel_consent.unwrap_or(false);
+    let redacted = needs_consent && !scope.use_screen_or_channel_context;
+    LiveManagerVoiceSourceContextSummary {
+        key: item.key.clone(),
+        source: item.source.clone().unwrap_or_else(|| "request".to_string()),
+        summary: if redacted {
+            "redacted: consent required".to_string()
+        } else {
+            item.summary.clone().unwrap_or_default()
+        },
+        resource_uri: item.resource_uri.clone(),
+        redacted,
+    }
+}
+
+fn redacted_text(value: Option<String>, allowed: bool) -> Option<String> {
+    match (value, allowed) {
+        (Some(value), true) => Some(value),
+        (Some(_), false) => Some("redacted: consent required".to_string()),
+        (None, _) => None,
+    }
+}
+
+fn bounded_optional_id(value: Option<String>) -> Option<String> {
+    value.map(bounded_id)
+}
+
+fn bounded_id(value: String) -> String {
+    truncate_chars(value, CONTEXT_ID_MAX_CHARS)
+}
+
+fn bounded_optional_summary(value: Option<String>) -> Option<String> {
+    value.map(bounded_summary)
+}
+
+fn bounded_summary(value: String) -> String {
+    truncate_chars(value, CONTEXT_SUMMARY_MAX_CHARS)
+}
+
+fn bounded_optional_resource_uri(value: Option<String>) -> Option<String> {
+    value.map(bounded_resource_uri)
+}
+
+fn bounded_resource_uri(value: String) -> String {
+    truncate_chars(value, CONTEXT_RESOURCE_URI_MAX_CHARS)
+}
+
+fn truncate_chars(value: String, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        truncated
+    } else {
+        value
+    }
+}
+
+fn source_focus(source: &LiveManagerVoiceCallSource) -> ContextFocus {
+    match source {
+        LiveManagerVoiceCallSource::WebUi {
+            workspace_id,
+            project_id,
+            task_id,
+            session_id,
+            ..
+        } => ContextFocus {
+            workspace_id: workspace_id.clone(),
+            project_id: project_id.clone(),
+            task_id: task_id.clone(),
+            session_id: session_id.clone(),
+        },
+        _ => ContextFocus::default(),
+    }
+}
+
+fn surface_resources(
+    source: &LiveManagerVoiceCallSource,
+    consent: &LiveManagerVoiceConsentPolicy,
+    captured_at: &str,
+) -> Vec<ContextSnapshotResource> {
+    match source {
+        LiveManagerVoiceCallSource::WebUi {
+            route,
+            selected_text_summary,
+            focused_artifact_uri,
+            ..
+        } => vec![context_resource(ContextResourceInput {
+            kind: "surface",
+            resource_uri: format!("ah://webui/routes{}", route_resource_path(route)),
+            summary: selected_text_summary
+                .clone()
+                .unwrap_or_else(|| "Current WebUI route context".to_string()),
+            source: "webui",
+            collected_via: focused_artifact_uri.as_deref().unwrap_or("request-metadata"),
+            captured_at,
+            redacted: false,
+            redaction_reason: None,
+            update_permission: Some("read-only".to_string()),
+        })],
+        LiveManagerVoiceCallSource::DesktopPushToTalk {
+            app_name,
+            window_title,
+            screen_context_summary,
+        }
+        | LiveManagerVoiceCallSource::DesktopHoldToTalk {
+            app_name,
+            window_title,
+            screen_context_summary,
+        } => vec![desktop_resource(
+            app_name,
+            window_title,
+            screen_context_summary,
+            consent,
+            captured_at,
+        )],
+        LiveManagerVoiceCallSource::AlwaysOnLeaderWake {
+            app_name,
+            window_title,
+            screen_context_summary,
+            ..
+        } => vec![desktop_resource(
+            app_name,
+            window_title,
+            screen_context_summary,
+            consent,
+            captured_at,
+        )],
+        _ => Vec::new(),
+    }
+}
+
+fn channel_resources(
+    source: &LiveManagerVoiceCallSource,
+    consent: &LiveManagerVoiceConsentPolicy,
+    captured_at: &str,
+) -> Vec<ContextSnapshotResource> {
+    match source {
+        LiveManagerVoiceCallSource::Telegram {
+            chat_id,
+            thread_id,
+            recent_thread_summary,
+            ..
+        } => {
+            let redacted = !consent.scope.use_screen_or_channel_context;
+            vec![context_resource(ContextResourceInput {
+                kind: "channel",
+                resource_uri: format!(
+                    "ah://channels/telegram/{}/threads/{}",
+                    chat_id,
+                    thread_id.as_deref().unwrap_or("default")
+                ),
+                summary: recent_thread_summary
+                    .clone()
+                    .unwrap_or_else(|| "Telegram origin metadata".to_string()),
+                source: "telegram",
+                collected_via: "channel-adapter",
+                captured_at,
+                redacted,
+                redaction_reason: redacted
+                    .then(|| "channel history consent not granted".to_string()),
+                update_permission: Some("read-only".to_string()),
+            })]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn desktop_resource(
+    app_name: &Option<String>,
+    window_title: &Option<String>,
+    screen_context_summary: &Option<String>,
+    consent: &LiveManagerVoiceConsentPolicy,
+    captured_at: &str,
+) -> ContextSnapshotResource {
+    let redacted = !consent.scope.use_screen_or_channel_context;
+    context_resource(ContextResourceInput {
+        kind: "surface",
+        resource_uri: format!(
+            "ah://desktop/windows/{}",
+            app_name.as_deref().unwrap_or("unknown")
+        ),
+        summary: screen_context_summary
+            .clone()
+            .or_else(|| window_title.clone())
+            .unwrap_or_else(|| "Desktop window metadata".to_string()),
+        source: "desktop",
+        collected_via: "start-call-metadata",
+        captured_at,
+        redacted,
+        redaction_reason: redacted.then(|| "screen/window consent not granted".to_string()),
+        update_permission: Some("read-only".to_string()),
+    })
+}
+
+fn context_file_resource(
+    task_id: &str,
+    file: &ContextFile,
+    captured_at: &str,
+) -> ContextSnapshotResource {
+    context_resource(ContextResourceInput {
+        kind: "context-file",
+        resource_uri: format!("ah://tasks/{task_id}/context-files/{}", file.name),
+        summary: if file.purpose.is_empty() {
+            format!("Context file {}", file.name)
+        } else {
+            file.purpose.clone()
+        },
+        source: "memory",
+        collected_via: "context-file-registry",
+        captured_at,
+        redacted: false,
+        redaction_reason: None,
+        update_permission: Some(if file.editable {
+            if file.append_only {
+                "append".to_string()
+            } else {
+                "write".to_string()
+            }
+        } else {
+            "read-only".to_string()
+        }),
+    })
+}
+
+fn context_resource(input: ContextResourceInput<'_>) -> ContextSnapshotResource {
+    ContextSnapshotResource {
+        kind: input.kind.to_string(),
+        resource_uri: bounded_resource_uri(input.resource_uri),
+        summary: bounded_summary(input.summary),
+        provenance: ContextSnapshotProvenance {
+            source: input.source.to_string(),
+            collected_via: input.collected_via.to_string(),
+        },
+        freshness: freshness(input.captured_at),
+        redaction: redaction(input.redacted, input.redaction_reason),
+        update_permission: input.update_permission,
+    }
+}
+
+fn freshness(captured_at: &str) -> ContextSnapshotFreshness {
+    ContextSnapshotFreshness {
+        captured_at: captured_at.to_string(),
+        stale: false,
+    }
+}
+
+fn redaction(redacted: bool, reason: Option<String>) -> ContextSnapshotRedaction {
+    ContextSnapshotRedaction { redacted, reason }
+}
+
+fn route_resource_path(route: &str) -> String {
+    if route.starts_with('/') {
+        route.to_string()
+    } else {
+        format!("/{route}")
+    }
 }
 
 fn build_voice_call_pipeline() -> ServerResult<(
@@ -908,6 +2029,18 @@ fn voice_call_source_label(source: &VoiceCallSource) -> &str {
         VoiceCallSource::Slack => "slack",
         VoiceCallSource::Telegram => "telegram",
         VoiceCallSource::Other(source) => source.as_str(),
+    }
+}
+
+fn live_voice_source_label(source: &LiveManagerVoiceCallSource) -> &str {
+    match source {
+        LiveManagerVoiceCallSource::WebUi { .. } => "webUi",
+        LiveManagerVoiceCallSource::Telegram { .. } => "telegram",
+        LiveManagerVoiceCallSource::DesktopPushToTalk { .. } => "desktopPushToTalk",
+        LiveManagerVoiceCallSource::DesktopHoldToTalk { .. } => "desktopHoldToTalk",
+        LiveManagerVoiceCallSource::AlwaysOnLeaderWake { .. } => "alwaysOn",
+        LiveManagerVoiceCallSource::WebRtcBridge { .. } => "webRtcBridge",
+        LiveManagerVoiceCallSource::Other { label } => label.as_str(),
     }
 }
 
