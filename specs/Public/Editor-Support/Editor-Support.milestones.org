@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M49-M52 are complete. Keep M34/M35/M37/M38 as superseded historical retarget evidence only; run the full pre-commit sweep again after the local GTK pkg-config environment is repaired.
-  :last_updated: 2026-05-18
-  :current_milestone: M49-M52 complete
-  :executive_summary: M0-M52 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback, and retirement of the OS-level editor live-retarget workflow. The implementation plan has pivoted from OS-level live retarget to BranchFS protocol providers for writable branch heads, with immutable snapshot/base/import previews and sandbox-retarget retained only as a retired API returning migration guidance.
+  :next_steps: M53 is complete. Keep M34/M35/M37/M38 as superseded historical retarget evidence only; run the full pre-commit sweep again after the local GTK pkg-config environment is repaired.
+  :last_updated: 2026-05-19
+  :current_milestone: M53 complete
+  :executive_summary: M0-M53 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback, retirement of the OS-level editor live-retarget workflow, and AHR-backed local materialization proof for native Git/editor tooling. Remote branch URLs now prefer daemon import to a local real path when full tool parity is needed, with BranchFS protocol remaining the virtual/fallback path.
   :END:
 
 * Introduction
@@ -44,15 +44,19 @@
   black-box editor scenario before a user-visible milestone is marked complete.
 
   *Dependency graph (high level).* M0–M3 are foundation; every editor depends on
-  them. Cross-machine sharing (M28–M33, M39–M40) remains the content-addressed
-  substrate for remote branches. The 2026-05-18 editor protocol research
+  them. Cross-machine sharing (M28–M33, M39–M40, M53) remains the
+  content-addressed substrate for remote branches. The 2026-05-18 editor protocol research
   supersedes the live-retarget track: VS Code, Emacs, and Vim/Neovim all have
   read/write remote or virtual filesystem mechanisms, so the plan now builds a
   read/write BranchFS layer instead of an OS-level retarget feature. M34/M35
   remain historical feasibility probes; M37/M38 remain degraded implementation
   evidence to remove. The active pivot track is M49-M52: mutating BranchFS REST,
   VS Code provider/workspace support, Emacs/Vim read-write protocol handlers,
-  and retirement of the retarget endpoints/config/tests.
+  and retirement of the retarget endpoints/config/tests. M53 layers AHR-backed
+  daemon export/import on top so remote branch URLs can resolve to a local real
+  path for full native Git/editor tooling when a full snapshot payload is
+  available; BranchFS protocol remains the fallback for virtual, lazy, or
+  no-materialization cases.
 
   #+begin_example
   Foundation (M0-M3)
@@ -76,7 +80,8 @@
         │       ├──── REST blob/manifest endpoints + lazy fetch (M29-M30)
         │       ├──── Editor URL handling (M31)
         │       ├──── AHR slim mode (M32) + full mode (M33)
-        │       └──── Rendezvous + capability tokens (M39-M40)
+        │       ├──── Rendezvous + capability tokens (M39-M40)
+        │       └──── AHR-backed local materialization/native Git proof (M53)
         │
         ├──── BranchFS protocol pivot
         │       ├──── Mutating REST API + generated clients (M49)
@@ -3132,3 +3137,64 @@
       file: workspace
       description: =just test-rust=, =just lint-rust=, editor WDIO/PTY suites touched by M50-M52, and =prek run= pass with no ignored/weakened BranchFS tests
       status: partially passed 2026-05-18. Passed: =cargo fmt -p ah-rest-api-contract -p ah-rest-server -p ide-e2e-harness -p ide-e2e-emacs -p ide-e2e-vim -p ah-rest-client -p ah-cli=, =yarn --cwd ide-plugins/vscode run typecheck=, =AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/protocol-branch-workspace.e2e.ts=, =TMPDIR=$PWD/.tmp/t just test-rust-package ah-rest-server --test editor_retarget_deprecation=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-harness --test no_retarget_calls=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-harness --test rest_api e2e_rest_sandbox_diff_two_branches=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-emacs --test sandboxed_retarget=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-vim --test sandboxed_retarget=, =TMPDIR=$PWD/.tmp/t just lint-rust=, =git diff --check=, and =git diff --cached --check=. =git config= setup printed a recurring non-fatal lock warning for =/home/zahary/blocksense/agent-harbor/main/.git/config= during =just= invocations. =prek run --files $(git diff --cached --name-only)= ran after staging; eslint, cspell, markdownlint, cargo fmt, SPDX, milestone lint, and related non-Rust hooks passed, but the =clippy= hook failed on the existing GTK pkg-config environment gap: missing =gdk-pixbuf-2.0.pc=, =cairo.pc=, =gdk-3.0.pc=, and =pango.pc=.
+
+** M53: AHR-backed local materialization/native Git proof
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M29 M30 M31 M33 M49 M50 M51
+   :END:
+
+   Add a daemon-brokered path for turning a branch or snapshot into a
+   snapshot-carrying AHR, then importing that AHR into another daemon as a
+   local materialized filesystem path. This is the proof point for remote branch
+   URLs preferring daemon import to a real local path when users need full native
+   Git/editor/tooling behavior. The BranchFS protocol providers remain the
+   fallback for virtual workspaces, lazy remote previews, and cases where local
+   materialization is not requested or not practical.
+
+*** Goal
+
+    - The source daemon exposes =GET /api/v1/agentfs/branches/<id>/ahr= and
+      =GET /api/v1/agentfs/snapshots/<id>/ahr=.
+    - =includeSnapshot=full= returns =application/vnd.ah.ahr= with a
+      =SNAPSHOT_MANIFEST=, carried =SNAPSHOT_BLOB= records, and
+      =SNAPSHOT_INDEX= using the existing AHR payload machinery.
+    - =includeSnapshot=slim= is explicit. If the daemon cannot compute a VCS
+      delta for the source, it must reject with a clear not-implemented response
+      rather than pretending the export is full or silently omitting blobs.
+    - Rust and TypeScript REST clients expose download helpers so editor and
+      executor brokers can fetch the AHR without shelling out to
+      =ah agent record export=.
+    - A full exported AHR imported into a second daemon produces a returned
+      mount path that contains =.git= metadata and supports normal
+      =git log= / =git status= inspection while the source daemon is offline.
+
+*** Implementation guidance
+
+    - Reuse =SnapshotPayloadWriter=, =SNAPSHOT_MANIFEST=,
+      =SNAPSHOT_BLOB=, =SNAPSHOT_INDEX=, CAS blob reads, and existing
+      manifest generation. Do not introduce another archive/container format.
+    - Set useful response headers: content type/length, manifest hash, source
+      kind/id, snapshot id, include-snapshot mode, and carried blob/byte counts.
+    - Keep share-token authorization aligned with manifest/blob sharing:
+      a branch/snapshot share token authorizes exporting that branch/snapshot's
+      manifest and carried full-snapshot blobs.
+    - Prefer daemon import/materialization for remote branch URL flows when
+      native editor/Git tooling needs an ordinary local path. Continue to use
+      BranchFS protocol URIs for previews, virtual workspaces, read-only imports,
+      or environments where FUSE/local mounting is unavailable.
+
+*** Verification
+
+    - test_name: e2e_ahr_export_import_materializes_native_git_repo
+      file: crates/ah-rest-server/tests/complete_editor_support_m53_ahr_materialization.rs
+      description: Create a real Git repo workspace, commit a base file, dirty the working tree, create AgentFS snapshot/branch data on a source daemon, export a full AHR through the new REST endpoint, assert every non-directory manifest blob and =.git= metadata are present in the AHR payload, verify =includeSnapshot=slim= is rejected as not implemented, stop the source daemon, import into a second daemon through existing =/agentfs/imports/ahr=, read through the returned mount path, and prove =git log= and =git status= work from that local path.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t just test-rust-package ah-rest-server --test complete_editor_support_m53_ahr_materialization=; one nextest test passed. The test used real source/receiver REST daemons, exported branch and snapshot AHRs through the Rust REST client, parsed both AHR payloads, asserted every unique non-directory manifest blob was carried, asserted =.git/HEAD=, =.git/index=, and =.git/objects/*= were present and carried, stopped the source daemon before import, imported into the receiver, read the dirty file from the returned mount path, and ran =git log= plus =GIT_OPTIONAL_LOCKS=0 git status= from that path.
+    - test_name: rust_rest_client_agentfs_ahr_download
+      file: crates/ah-rest-server/tests/complete_editor_support_m53_ahr_materialization.rs
+      description: The E2E uses the Rust REST client =download_agentfs_branch_ahr= and =download_agentfs_snapshot_ahr= helpers against real daemon endpoints.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t just test-rust-package ah-rest-server --test complete_editor_support_m53_ahr_materialization=.
+    - test_name: vitest_agentfs_ahr_export_downloads
+      file: js-libs/rest-client/tests/agentfs-ahr-export.test.ts
+      description: TypeScript REST client encodes branch/snapshot AHR download URLs and preserves response metadata headers against a local HTTP server.
+      status: passed 2026-05-19 with =yarn --cwd js-libs/rest-client test:run tests/agentfs-ahr-export.test.ts=; 1 file and 1 test passed.

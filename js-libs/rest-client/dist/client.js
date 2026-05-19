@@ -29,6 +29,7 @@
  * ```
  */
 import { ApiClientError } from './errors.js';
+const AHR_CONTENT_TYPE = 'application/vnd.ah.ahr';
 const AHR_FRAMES_CONTENT_TYPE = 'application/vnd.ah.ahr-frames';
 const HEADER_LAST_EVENT_SEQ = 'X-AH-Last-Event-Seq';
 const HEADER_FRAME_COUNT = 'X-AH-Frame-Count';
@@ -86,6 +87,16 @@ function agentFsManifestQueryParams(query) {
     }
     if (query?.cursor) {
         params.set('cursor', query.cursor);
+    }
+    if (query?.token) {
+        params.set('token', query.token);
+    }
+    return params;
+}
+function agentFsAhrExportQueryParams(query) {
+    const params = new URLSearchParams();
+    if (query?.includeSnapshot) {
+        params.set('includeSnapshot', query.includeSnapshot);
     }
     if (query?.token) {
         params.set('token', query.token);
@@ -1668,6 +1679,66 @@ export class ApiClient {
         const params = agentFsManifestQueryParams(query);
         const suffix = params.toString();
         return this.request(`/agentfs/snapshots/${encodeURIComponent(id)}/manifest${suffix ? `?${suffix}` : ''}`);
+    }
+    /**
+     * Downloads a branch-head snapshot-carrying AHR from the daemon.
+     */
+    async downloadAgentFsBranchAhr(id, query) {
+        const params = agentFsAhrExportQueryParams(query);
+        const suffix = params.toString();
+        return this.downloadAgentFsAhr(`/agentfs/branches/${encodeURIComponent(id)}/ahr${suffix ? `?${suffix}` : ''}`);
+    }
+    /**
+     * Downloads a snapshot-carrying AHR from the daemon.
+     */
+    async downloadAgentFsSnapshotAhr(id, query) {
+        const params = agentFsAhrExportQueryParams(query);
+        const suffix = params.toString();
+        return this.downloadAgentFsAhr(`/agentfs/snapshots/${encodeURIComponent(id)}/ahr${suffix ? `?${suffix}` : ''}`);
+    }
+    async downloadAgentFsAhr(path) {
+        const response = await this.fetchFn(`${this.baseUrl}${path}`, {
+            headers: { ...this.headers, Accept: AHR_CONTENT_TYPE },
+        });
+        if (!response.ok) {
+            throw await ApiClientError.fromResponse(response);
+        }
+        const document = {
+            blob: await response.blob(),
+            status: response.status,
+            headers: response.headers,
+        };
+        const contentType = response.headers.get('content-type');
+        if (contentType)
+            document.contentType = contentType;
+        const contentLength = parseOptionalInteger(response.headers.get('content-length'));
+        if (contentLength !== undefined)
+            document.contentLength = contentLength;
+        const etag = response.headers.get('etag');
+        if (etag)
+            document.etag = etag;
+        const sourceKind = response.headers.get('x-ah-agentfs-source-kind');
+        if (sourceKind)
+            document.sourceKind = sourceKind;
+        const sourceId = response.headers.get('x-ah-agentfs-source-id');
+        if (sourceId)
+            document.sourceId = sourceId;
+        const snapshotId = response.headers.get('x-ah-agentfs-snapshot-id');
+        if (snapshotId)
+            document.snapshotId = snapshotId;
+        const manifestHash = response.headers.get('x-ah-agentfs-manifest-hash');
+        if (manifestHash)
+            document.manifestHash = manifestHash;
+        const includeSnapshot = response.headers.get('x-ah-agentfs-include-snapshot');
+        if (includeSnapshot)
+            document.includeSnapshot = includeSnapshot;
+        const carriedBlobs = parseOptionalInteger(response.headers.get('x-ah-agentfs-carried-blobs'));
+        if (carriedBlobs !== undefined)
+            document.carriedBlobs = carriedBlobs;
+        const carriedBytes = parseOptionalInteger(response.headers.get('x-ah-agentfs-carried-bytes'));
+        if (carriedBytes !== undefined)
+            document.carriedBytes = carriedBytes;
+        return document;
     }
     /**
      * Prefetches blobs for an imported AgentFS branch into the local CAS.

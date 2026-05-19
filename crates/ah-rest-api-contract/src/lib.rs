@@ -247,6 +247,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             AgentFsManifestEntryKind,
             AgentFsManifestEntry,
             AgentFsManifestResponse,
+            AgentFsAhrIncludeSnapshot,
+            AgentFsAhrExportQuery,
             AgentFsMaterializationStatus,
             AgentFsFetchStatus,
             AgentFsBranchStatusResponse,

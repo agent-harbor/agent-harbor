@@ -4,15 +4,16 @@
 //! AgentFS cross-machine sync REST endpoints.
 
 use crate::{
+    agentfs_snapshots::AgentFsAhrExport,
     error::{ServerError, ServerResult},
     state::AppState,
 };
 use ah_recorder::AhrSnapshotPayloadReader;
 use ah_rest_api_contract::{
-    AgentFsBranchStatusResponse, AgentFsManifestQuery, AgentFsManifestResponse,
-    AgentFsPrefetchRequest, AgentFsPrefetchResponse, CreateAgentFsImportRequest,
-    CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse,
-    DeleteAgentFsImportResponse, DeleteAgentFsShareResponse,
+    AgentFsAhrExportQuery, AgentFsBranchStatusResponse, AgentFsManifestQuery,
+    AgentFsManifestResponse, AgentFsPrefetchRequest, AgentFsPrefetchResponse,
+    CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest,
+    CreateAgentFsShareResponse, DeleteAgentFsImportResponse, DeleteAgentFsShareResponse,
 };
 use axum::{
     Json,
@@ -27,6 +28,8 @@ use axum::{
 };
 use serde::Deserialize;
 use url::Url;
+
+const AHR_CONTENT_TYPE: &str = "application/vnd.ah.ahr";
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AgentFsBlobQuery {
@@ -94,6 +97,46 @@ pub async fn snapshot_manifest(
         state.agentfs_snapshots.authorize_share_manifest(&token, "snapshot", &id)?;
     }
     manifest_response(state.agentfs_snapshots.snapshot_manifest(&id, &query)?)
+}
+
+pub async fn branch_ahr(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AgentFsAhrExportQuery>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+        state.agentfs_snapshots.authorize_share_manifest(&token, "branch", &id)?;
+    }
+    let include_snapshot = query.include_snapshot_mode();
+    let snapshots = state.agentfs_snapshots.clone();
+    let export =
+        tokio::task::spawn_blocking(move || snapshots.export_branch_ahr(&id, include_snapshot))
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("AgentFS branch AHR export failed: {err}"))
+            })??;
+    ahr_response(export)
+}
+
+pub async fn snapshot_ahr(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AgentFsAhrExportQuery>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+        state.agentfs_snapshots.authorize_share_manifest(&token, "snapshot", &id)?;
+    }
+    let include_snapshot = query.include_snapshot_mode();
+    let snapshots = state.agentfs_snapshots.clone();
+    let export =
+        tokio::task::spawn_blocking(move || snapshots.export_snapshot_ahr(&id, include_snapshot))
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("AgentFS snapshot AHR export failed: {err}"))
+            })??;
+    ahr_response(export)
 }
 
 pub async fn branch_status(
@@ -194,6 +237,53 @@ fn manifest_response(manifest: AgentFsManifestResponse) -> ServerResult<Response
             .map_err(|err| ServerError::Internal(format!("invalid AgentFS ETag: {err}")))?,
     );
     Ok(response)
+}
+
+fn ahr_response(export: AgentFsAhrExport) -> ServerResult<Response> {
+    let content_length = export.bytes.len();
+    let mut response = Body::from(export.bytes).into_response();
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(AHR_CONTENT_TYPE));
+    headers.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&content_length.to_string()).map_err(|err| {
+            ServerError::Internal(format!("invalid AgentFS AHR content length: {err}"))
+        })?,
+    );
+    headers.insert(
+        ETAG,
+        HeaderValue::from_str(&export.manifest_hash)
+            .map_err(|err| ServerError::Internal(format!("invalid AgentFS AHR ETag: {err}")))?,
+    );
+    insert_header(headers, "x-ah-agentfs-source-kind", &export.source_kind)?;
+    insert_header(headers, "x-ah-agentfs-source-id", &export.source_id)?;
+    insert_header(headers, "x-ah-agentfs-snapshot-id", &export.snapshot_id)?;
+    insert_header(headers, "x-ah-agentfs-manifest-hash", &export.manifest_hash)?;
+    insert_header(
+        headers,
+        "x-ah-agentfs-include-snapshot",
+        export.include_snapshot.as_str(),
+    )?;
+    insert_header(
+        headers,
+        "x-ah-agentfs-carried-blobs",
+        &export.carried_blobs.to_string(),
+    )?;
+    insert_header(
+        headers,
+        "x-ah-agentfs-carried-bytes",
+        &export.carried_bytes.to_string(),
+    )?;
+    Ok(response)
+}
+
+fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) -> ServerResult<()> {
+    headers.insert(
+        HeaderName::from_static(name),
+        HeaderValue::from_str(value)
+            .map_err(|err| ServerError::Internal(format!("invalid AgentFS AHR header: {err}")))?,
+    );
+    Ok(())
 }
 
 fn capability_token(

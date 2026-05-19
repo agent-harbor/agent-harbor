@@ -387,8 +387,16 @@ impl Server {
                 get(handlers::agentfs::branch_manifest),
             )
             .route(
+                "/agentfs/branches/:id/ahr",
+                get(handlers::agentfs::branch_ahr),
+            )
+            .route(
                 "/agentfs/snapshots/:id/manifest",
                 get(handlers::agentfs::snapshot_manifest),
+            )
+            .route(
+                "/agentfs/snapshots/:id/ahr",
+                get(handlers::agentfs::snapshot_ahr),
             )
             .route(
                 "/agentfs/branches/:id/status",

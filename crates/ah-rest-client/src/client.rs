@@ -18,6 +18,7 @@ use crate::auth::AuthConfig;
 use crate::error::{RestClientError, RestClientResult};
 use crate::sse::SessionEventStream;
 
+const AHR_CONTENT_TYPE: &str = "application/vnd.ah.ahr";
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
 const HEADER_LAST_EVENT_SEQ: &str = "X-AH-Last-Event-Seq";
 const HEADER_FRAME_COUNT: &str = "X-AH-Frame-Count";
@@ -65,6 +66,23 @@ pub struct AgentFsBlobDocument {
 pub struct AgentFsManifestDocument {
     pub manifest: AgentFsManifestResponse,
     pub etag: Option<String>,
+}
+
+/// Snapshot-carrying AgentFS AHR bytes returned by export endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentFsAhrDocument {
+    pub bytes: Vec<u8>,
+    pub status: StatusCode,
+    pub content_type: Option<String>,
+    pub content_length: Option<u64>,
+    pub etag: Option<String>,
+    pub source_kind: Option<String>,
+    pub source_id: Option<String>,
+    pub snapshot_id: Option<String>,
+    pub manifest_hash: Option<String>,
+    pub include_snapshot: Option<String>,
+    pub carried_blobs: Option<usize>,
+    pub carried_bytes: Option<u64>,
 }
 
 /// Raw session snapshot file bytes returned by `GET /api/v1/sessions/{id}/files/content/{path}`.
@@ -355,6 +373,26 @@ impl RestClient {
         let url =
             self.agentfs_manifest_url(&format!("/api/v1/agentfs/snapshots/{id}/manifest"), query)?;
         self.get_agentfs_manifest(url.as_ref()).await
+    }
+
+    /// Download a branch-head snapshot-carrying AHR from the daemon.
+    pub async fn download_agentfs_branch_ahr(
+        &self,
+        id: &str,
+        query: Option<&AgentFsAhrExportQuery>,
+    ) -> RestClientResult<AgentFsAhrDocument> {
+        let url = self.agentfs_ahr_url(&format!("/api/v1/agentfs/branches/{id}/ahr"), query)?;
+        self.get_agentfs_ahr(url.as_ref()).await
+    }
+
+    /// Download a snapshot-carrying AHR from the daemon.
+    pub async fn download_agentfs_snapshot_ahr(
+        &self,
+        id: &str,
+        query: Option<&AgentFsAhrExportQuery>,
+    ) -> RestClientResult<AgentFsAhrDocument> {
+        let url = self.agentfs_ahr_url(&format!("/api/v1/agentfs/snapshots/{id}/ahr"), query)?;
+        self.get_agentfs_ahr(url.as_ref()).await
     }
 
     /// Fetch local materialization/fetch status for a branch.
@@ -1466,6 +1504,21 @@ impl RestClient {
         Ok(url)
     }
 
+    fn agentfs_ahr_url(
+        &self,
+        path: &str,
+        query: Option<&AgentFsAhrExportQuery>,
+    ) -> RestClientResult<Url> {
+        let mut url = self.base_url.join(path)?;
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+        Ok(url)
+    }
+
     async fn get_agentfs_manifest(&self, url: &str) -> RestClientResult<AgentFsManifestDocument> {
         let mut request = self.http_client.get(url);
         let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
@@ -1482,6 +1535,38 @@ impl RestClient {
         Ok(AgentFsManifestDocument {
             manifest,
             etag: header_to_string(&headers, ETAG.as_str()),
+        })
+    }
+
+    async fn get_agentfs_ahr(&self, url: &str) -> RestClientResult<AgentFsAhrDocument> {
+        let mut request = self.http_client.get(url).header("Accept", AHR_CONTENT_TYPE);
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        request = request.headers(auth_headers);
+
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await?.to_vec();
+        Ok(AgentFsAhrDocument {
+            bytes,
+            status,
+            content_type: header_to_string(&headers, CONTENT_TYPE.as_str()),
+            content_length: header_to_string(&headers, CONTENT_LENGTH.as_str())
+                .and_then(|value| value.parse().ok()),
+            etag: header_to_string(&headers, ETAG.as_str()),
+            source_kind: header_to_string(&headers, "X-AH-AgentFS-Source-Kind"),
+            source_id: header_to_string(&headers, "X-AH-AgentFS-Source-Id"),
+            snapshot_id: header_to_string(&headers, "X-AH-AgentFS-Snapshot-Id"),
+            manifest_hash: header_to_string(&headers, "X-AH-AgentFS-Manifest-Hash"),
+            include_snapshot: header_to_string(&headers, "X-AH-AgentFS-Include-Snapshot"),
+            carried_blobs: header_to_string(&headers, "X-AH-AgentFS-Carried-Blobs")
+                .and_then(|value| value.parse().ok()),
+            carried_bytes: header_to_string(&headers, "X-AH-AgentFS-Carried-Bytes")
+                .and_then(|value| value.parse().ok()),
         })
     }
 

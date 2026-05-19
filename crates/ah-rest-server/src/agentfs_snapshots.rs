@@ -13,19 +13,19 @@ use agentfs_core::{
     FsCore, FsError, MaterializationMode, SnapshotId,
     config::{BackstoreMode, OverlayConfig},
 };
-use ah_recorder::AhrSnapshotPayload;
+use ah_recorder::{AhrSnapshotPayload, SnapshotBlobPayload, SnapshotPayloadWriter};
 use ah_rest_api_contract::{
-    AgentFsBranchDiffResponse, AgentFsBranchInfo, AgentFsBranchReference,
-    AgentFsBranchStatusResponse, AgentFsFetchStatus, AgentFsImportErrorEvidence,
-    AgentFsImportEvidence, AgentFsManifestEntry, AgentFsManifestEntryKind, AgentFsManifestQuery,
-    AgentFsManifestResponse, AgentFsMaterializationStatus, AgentFsPrefetchRequest,
-    AgentFsPrefetchResponse, AgentFsVerifiedBlobEvidence, BranchFsHeadMetadata,
-    BranchFsMutationResponse, CreateAgentFsImportRequest, CreateAgentFsImportResponse,
-    CreateAgentFsShareRequest, CreateAgentFsShareResponse, DeleteAgentFsBranchResponse,
-    DeleteAgentFsImportResponse, DeleteAgentFsShareResponse, DeleteSnapshotResponse,
-    ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSnapshotsQuery,
-    ListSnapshotsResponse, SnapshotDiffFileStat, SnapshotDiffResponse, SnapshotMetadata,
-    SnapshotReference,
+    AgentFsAhrIncludeSnapshot, AgentFsBranchDiffResponse, AgentFsBranchInfo,
+    AgentFsBranchReference, AgentFsBranchStatusResponse, AgentFsFetchStatus,
+    AgentFsImportErrorEvidence, AgentFsImportEvidence, AgentFsManifestEntry,
+    AgentFsManifestEntryKind, AgentFsManifestQuery, AgentFsManifestResponse,
+    AgentFsMaterializationStatus, AgentFsPrefetchRequest, AgentFsPrefetchResponse,
+    AgentFsVerifiedBlobEvidence, BranchFsHeadMetadata, BranchFsMutationResponse,
+    CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest,
+    CreateAgentFsShareResponse, DeleteAgentFsBranchResponse, DeleteAgentFsImportResponse,
+    DeleteAgentFsShareResponse, DeleteSnapshotResponse, ListAgentFsBranchesQuery,
+    ListAgentFsBranchesResponse, ListSnapshotsQuery, ListSnapshotsResponse, SnapshotDiffFileStat,
+    SnapshotDiffResponse, SnapshotMetadata, SnapshotReference,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{TimeZone, Utc};
@@ -78,6 +78,19 @@ pub struct AgentFsBlobContent {
     pub algorithm: String,
     pub hash: String,
     pub bytes: Vec<u8>,
+}
+
+/// A snapshot-carrying AHR export plus HTTP response metadata.
+#[derive(Debug, Clone)]
+pub struct AgentFsAhrExport {
+    pub bytes: Vec<u8>,
+    pub source_kind: String,
+    pub source_id: String,
+    pub snapshot_id: String,
+    pub manifest_hash: String,
+    pub include_snapshot: AgentFsAhrIncludeSnapshot,
+    pub carried_blobs: usize,
+    pub carried_bytes: u64,
 }
 
 /// Production abstraction used by REST handlers.
@@ -145,6 +158,16 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         &self,
         payload: AhrSnapshotPayload,
     ) -> ServerResult<CreateAgentFsImportResponse>;
+    fn export_branch_ahr(
+        &self,
+        id: &str,
+        include_snapshot: AgentFsAhrIncludeSnapshot,
+    ) -> ServerResult<AgentFsAhrExport>;
+    fn export_snapshot_ahr(
+        &self,
+        id: &str,
+        include_snapshot: AgentFsAhrIncludeSnapshot,
+    ) -> ServerResult<AgentFsAhrExport>;
     fn delete_import(&self, import_id: &str) -> ServerResult<DeleteAgentFsImportResponse>;
     fn prefetch_branch(
         &self,
@@ -767,6 +790,91 @@ impl AgentFsSnapshotService {
             entries,
             total_entries,
             next_cursor,
+        })
+    }
+
+    fn export_ahr_for_manifest(
+        &self,
+        manifest: AgentFsManifestResponse,
+        include_snapshot: AgentFsAhrIncludeSnapshot,
+    ) -> ServerResult<AgentFsAhrExport> {
+        if include_snapshot == AgentFsAhrIncludeSnapshot::Slim {
+            return Err(ServerError::NotImplemented(
+                "AgentFS AHR export includeSnapshot=slim".to_string(),
+            ));
+        }
+        if manifest.algorithm != "b3" {
+            return Err(ServerError::BadRequest(format!(
+                "unsupported AgentFS manifest algorithm '{}'",
+                manifest.algorithm
+            )));
+        }
+
+        let mut unique_blobs = BTreeMap::<String, u64>::new();
+        for entry in manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+        {
+            unique_blobs.entry(entry.hash.clone()).or_insert(entry.size);
+        }
+
+        let tmp_dir = self.storage_root.join("tmp");
+        fs::create_dir_all(&tmp_dir).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to create AgentFS AHR temp directory: {err}"
+            ))
+        })?;
+        let temp = tempfile::NamedTempFile::new_in(&tmp_dir).map_err(|err| {
+            ServerError::Internal(format!("failed to create AgentFS AHR export file: {err}"))
+        })?;
+        let mut writer = SnapshotPayloadWriter::create(temp.path()).map_err(|err| {
+            ServerError::Internal(format!("failed to start AgentFS AHR export: {err}"))
+        })?;
+        writer.append_manifest(&manifest).map_err(|err| {
+            ServerError::Internal(format!("failed to append AgentFS manifest to AHR: {err}"))
+        })?;
+
+        let mut carried_blobs = 0usize;
+        let mut carried_bytes = 0u64;
+        for (hash, expected_size) in &unique_blobs {
+            let bytes = self.cas.read_blob(hash).map_err(|err| map_cas_read_error(err, hash))?;
+            if bytes.len() as u64 != *expected_size {
+                return Err(ServerError::Internal(format!(
+                    "AgentFS CAS blob '{}' has {} bytes, manifest expected {}",
+                    hash,
+                    bytes.len(),
+                    expected_size
+                )));
+            }
+            writer
+                .append_blob(SnapshotBlobPayload {
+                    algorithm: manifest.algorithm.clone(),
+                    hash: hash.clone(),
+                    bytes,
+                })
+                .map_err(|err| {
+                    ServerError::Internal(format!("failed to append AgentFS blob to AHR: {err}"))
+                })?;
+            carried_blobs = carried_blobs.saturating_add(1);
+            carried_bytes = carried_bytes.saturating_add(*expected_size);
+        }
+        writer.finish().map_err(|err| {
+            ServerError::Internal(format!("failed to finalize AgentFS AHR export: {err}"))
+        })?;
+        let bytes = fs::read(temp.path()).map_err(|err| {
+            ServerError::Internal(format!("failed to read AgentFS AHR export file: {err}"))
+        })?;
+
+        Ok(AgentFsAhrExport {
+            bytes,
+            source_kind: manifest.source_kind,
+            source_id: manifest.source_id,
+            snapshot_id: manifest.snapshot_id,
+            manifest_hash: manifest.manifest_hash,
+            include_snapshot,
+            carried_blobs,
+            carried_bytes,
         })
     }
 
@@ -1812,6 +1920,24 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             mount_path: mount_path.to_string_lossy().to_string(),
             source_url,
         })
+    }
+
+    fn export_branch_ahr(
+        &self,
+        id: &str,
+        include_snapshot: AgentFsAhrIncludeSnapshot,
+    ) -> ServerResult<AgentFsAhrExport> {
+        let manifest = self.branch_manifest(id, &AgentFsManifestQuery::default())?;
+        self.export_ahr_for_manifest(manifest, include_snapshot)
+    }
+
+    fn export_snapshot_ahr(
+        &self,
+        id: &str,
+        include_snapshot: AgentFsAhrIncludeSnapshot,
+    ) -> ServerResult<AgentFsAhrExport> {
+        let manifest = self.snapshot_manifest(id, &AgentFsManifestQuery::default())?;
+        self.export_ahr_for_manifest(manifest, include_snapshot)
     }
 
     fn delete_import(&self, import_id: &str) -> ServerResult<DeleteAgentFsImportResponse> {

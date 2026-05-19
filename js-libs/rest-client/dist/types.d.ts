@@ -3803,6 +3803,26 @@ export interface AgentFsBlobDocument {
     hash?: string;
     headers: Headers;
 }
+export type AgentFsAhrIncludeSnapshot = 'full' | 'slim';
+export interface AgentFsAhrExportQuery {
+    includeSnapshot?: AgentFsAhrIncludeSnapshot;
+    token?: string;
+}
+export interface AgentFsAhrDocument {
+    blob: Blob;
+    status: number;
+    contentType?: string;
+    contentLength?: number;
+    etag?: string;
+    sourceKind?: string;
+    sourceId?: string;
+    snapshotId?: string;
+    manifestHash?: string;
+    includeSnapshot?: AgentFsAhrIncludeSnapshot | string;
+    carriedBlobs?: number;
+    carriedBytes?: number;
+    headers: Headers;
+}
 export interface BranchFsMoveRequest {
     from: string;
     to: string;

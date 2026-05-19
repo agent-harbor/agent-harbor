@@ -4998,6 +4998,48 @@ pub struct AgentFsManifestQuery {
     pub token: Option<String>,
 }
 
+/// Snapshot payload mode for AgentFS AHR export endpoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum AgentFsAhrIncludeSnapshot {
+    /// Carry every non-directory blob from the manifest.
+    #[default]
+    Full,
+    /// Carry only the VCS dirty delta. Servers may reject this mode when they
+    /// cannot compute the source workspace's VCS delta.
+    Slim,
+}
+
+impl AgentFsAhrIncludeSnapshot {
+    /// Stable query/header value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Slim => "slim",
+        }
+    }
+}
+
+/// Query parameters for `GET /api/v1/agentfs/{branches|snapshots}/{id}/ahr`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFsAhrExportQuery {
+    /// Snapshot payload mode. Defaults to `full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snapshot: Option<AgentFsAhrIncludeSnapshot>,
+    /// Short-lived capability token for public share access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl AgentFsAhrExportQuery {
+    pub fn include_snapshot_mode(&self) -> AgentFsAhrIncludeSnapshot {
+        self.include_snapshot.unwrap_or_default()
+    }
+}
+
 /// Filesystem object kind returned by AgentFS sync manifests.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
