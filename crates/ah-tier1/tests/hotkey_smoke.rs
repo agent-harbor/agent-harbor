@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::mpsc,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -9,9 +13,10 @@ use std::{
 use ah_core::task_manager::TaskLaunchParams;
 use ah_domain_types::AgentSoftware;
 use ah_tier1::{
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, HIDE_ANIMATION_DURATION, LauncherAnimationPhase,
-    LauncherController, LauncherMode, SHOW_ANIMATION_DURATION, Tier1LaunchClient,
-    default_launcher_font_family, launcher_visual_config,
+    AudioEntryCommand, AudioEntryController, AudioEntryEvent, DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH, DesktopScreenContextMode, HIDE_ANIMATION_DURATION,
+    LauncherAnimationPhase, LauncherController, LauncherMode, SHOW_ANIMATION_DURATION,
+    Tier1LaunchClient, TrayAudioState, default_launcher_font_family, launcher_visual_config,
 };
 use slint::platform::{Key, WindowEvent};
 
@@ -50,6 +55,31 @@ impl Tier1LaunchClient for MockLaunchClient {
         self.params.lock().expect("params mutex").push(params);
         let result = self.result.clone();
         Box::pin(async move { result })
+    }
+}
+
+struct TestLog {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-tier1");
+        fs::create_dir_all(&dir).expect("create test log directory");
+        let path = dir.join(format!("{}-{}.log", name, std::process::id()));
+        let file = fs::File::create(&path).expect("create test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+        self.file.flush().expect("flush test log");
+    }
+
+    fn hint(&self) -> String {
+        let size = fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+        format!("log={} size={}B", self.path.display(), size)
     }
 }
 
@@ -227,6 +257,105 @@ fn visual_config_uses_logical_size_and_system_font_family() {
         controller.launcher_font_family_for_test(),
         default_launcher_font_family()
     );
+}
+
+#[test]
+fn desktop_disclosure_ui_syncs_audio_events_and_stop_command_callback() {
+    i_slint_backend_testing::init_no_event_loop();
+    let mut log =
+        TestLog::new("desktop_disclosure_ui_syncs_audio_events_and_stop_command_callback");
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    let (command_tx, command_rx) = mpsc::channel();
+    controller
+        .set_audio_controller_for_test(AudioEntryController::from_sender_for_test(command_tx));
+
+    controller.apply_audio_entry_event_for_test(AudioEntryEvent::State(TrayAudioState::Capturing));
+    controller.apply_audio_entry_event_for_test(AudioEntryEvent::Error(
+        "microphone permission denied".to_owned(),
+    ));
+    controller
+        .apply_audio_entry_event_for_test(AudioEntryEvent::State(TrayAudioState::Transmitting));
+    controller.apply_audio_entry_event_for_test(AudioEntryEvent::State(TrayAudioState::Sent));
+    let wav_path = PathBuf::from("/tmp/ah-tier1-ui-disclosure.wav");
+    controller.apply_audio_entry_event_for_test(AudioEntryEvent::Sent {
+        wav_path: wav_path.clone(),
+    });
+    let disclosure = controller.desktop_disclosure_for_test();
+    log.record(format!("after_audio_events={disclosure:?}"));
+    assert_eq!(disclosure.0, "Hold-to-talk", "{}", log.hint());
+    assert_eq!(disclosure.1, "sent", "{}", log.hint());
+    assert!(
+        disclosure.4.iter().any(|(label, _)| label == "Artifact retained"),
+        "{}",
+        log.hint()
+    );
+    assert!(
+        disclosure.4.iter().any(|(label, detail)| label == "Audio error"
+            && detail.contains("microphone permission denied")),
+        "{}",
+        log.hint()
+    );
+    assert!(
+        disclosure.5.iter().any(|(id, delete_eligible)| id
+            == &format!("audio:{}", wav_path.display())
+            && *delete_eligible),
+        "{}",
+        log.hint()
+    );
+
+    controller.invoke_desktop_stop_audio_for_test();
+    assert_eq!(
+        command_rx.recv_timeout(Duration::from_secs(1)).expect("stop command"),
+        AudioEntryCommand::StopAudioCapture,
+        "{}",
+        log.hint()
+    );
+    let stopped = controller.desktop_disclosure_for_test();
+    log.record(format!("after_stop={stopped:?}"));
+    assert_eq!(stopped.0, "Audio off", "{}", log.hint());
+    assert_eq!(stopped.1, "idle", "{}", log.hint());
+}
+
+#[test]
+fn desktop_disclosure_ui_syncs_screen_stop_and_artifact_delete_callbacks() {
+    i_slint_backend_testing::init_no_event_loop();
+    let mut log =
+        TestLog::new("desktop_disclosure_ui_syncs_screen_stop_and_artifact_delete_callbacks");
+    let controller = LauncherController::new_for_test().expect("create launcher");
+
+    controller.set_desktop_screen_context_for_test(
+        DesktopScreenContextMode::VisionSummary,
+        "Firefox - Agent Harbor dashboard",
+    );
+    controller.add_desktop_capture_artifact_for_test(
+        "screen:vision",
+        "vision summary",
+        "Dashboard summary",
+        true,
+    );
+    let disclosed = controller.desktop_disclosure_for_test();
+    log.record(format!("disclosed={disclosed:?}"));
+    assert_eq!(disclosed.2, "Vision summary", "{}", log.hint());
+    assert_eq!(
+        disclosed.3,
+        "Firefox - Agent Harbor dashboard",
+        "{}",
+        log.hint()
+    );
+    assert_eq!(
+        disclosed.5,
+        vec![("screen:vision".to_owned(), true)],
+        "{}",
+        log.hint()
+    );
+
+    controller.invoke_desktop_delete_artifact_for_test("screen:vision");
+    controller.invoke_desktop_stop_screen_context_for_test();
+    let cleared = controller.desktop_disclosure_for_test();
+    log.record(format!("cleared={cleared:?}"));
+    assert_eq!(cleared.2, "Screen off", "{}", log.hint());
+    assert_eq!(cleared.3, "", "{}", log.hint());
+    assert!(cleared.5.is_empty(), "{}", log.hint());
 }
 
 #[test]

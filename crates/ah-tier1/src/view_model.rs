@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,6 +18,10 @@ use ah_workflows::{
     WorkflowCommand, WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator,
 };
 use futures::StreamExt;
+
+use crate::{audio::AudioEntryEvent, tray::TrayAudioState};
+
+const MAX_DESKTOP_CAPTURE_EVENTS: usize = 4;
 
 /// Static agent metadata consumed by the launcher selector view-model.
 ///
@@ -353,6 +358,129 @@ pub struct VoiceLocalBackendOptionView {
     pub status_label: String,
 }
 
+/// User-visible desktop microphone capture mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopAudioCaptureMode {
+    Off,
+    PushToTalk,
+    HoldToTalk,
+    CallActive,
+    AlwaysOnLeader,
+}
+
+impl DesktopAudioCaptureMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Audio off",
+            Self::PushToTalk => "Push-to-talk",
+            Self::HoldToTalk => "Hold-to-talk",
+            Self::CallActive => "Call active",
+            Self::AlwaysOnLeader => "Always-on leader",
+        }
+    }
+}
+
+/// User-visible desktop microphone activity state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopAudioCaptureState {
+    Idle,
+    Active,
+    Processing,
+    Transmitting,
+    Sent,
+    Cancelled,
+    Failure,
+}
+
+impl DesktopAudioCaptureState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Active => "active",
+            Self::Processing => "processing",
+            Self::Transmitting => "transmitting",
+            Self::Sent => "sent",
+            Self::Cancelled => "cancelled",
+            Self::Failure => "failed",
+        }
+    }
+
+    pub fn tone(self) -> &'static str {
+        match self {
+            Self::Active | Self::Processing | Self::Transmitting => "warning",
+            Self::Sent => "success",
+            Self::Failure => "error",
+            Self::Idle | Self::Cancelled => "neutral",
+        }
+    }
+}
+
+/// User-visible desktop screen/window context mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopScreenContextMode {
+    Off,
+    MetadataOnly,
+    ScreenshotOcr,
+    VisionSummary,
+}
+
+impl DesktopScreenContextMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Screen off",
+            Self::MetadataOnly => "Metadata only",
+            Self::ScreenshotOcr => "Screenshot/OCR",
+            Self::VisionSummary => "Vision summary",
+        }
+    }
+}
+
+/// Render-ready recent capture event row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopCaptureEventView {
+    pub label: String,
+    pub detail: String,
+    pub tone: String,
+}
+
+/// Render-ready retained capture artifact row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopCaptureArtifactView {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+    pub retention_label: String,
+    pub delete_eligible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesktopCaptureArtifact {
+    id: String,
+    label: String,
+    detail: String,
+    path: Option<PathBuf>,
+    retention: DesktopCaptureArtifactRetention,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopCaptureArtifactRetention {
+    DeleteAllowed,
+    PolicyRetained,
+}
+
+impl DesktopCaptureArtifactRetention {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DeleteAllowed => "delete allowed",
+            Self::PolicyRetained => "retained by policy",
+        }
+    }
+
+    fn delete_eligible(self) -> bool {
+        matches!(self, Self::DeleteAllowed)
+    }
+}
+
 /// Static browser profile metadata for web-chat launches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserProfileDefinition {
@@ -624,6 +752,12 @@ pub struct LauncherViewModel {
     highlighted_agent: usize,
     highlighted_chat_service: usize,
     selected_voice_backend_id: String,
+    desktop_audio_mode: DesktopAudioCaptureMode,
+    desktop_audio_state: DesktopAudioCaptureState,
+    desktop_screen_context_mode: DesktopScreenContextMode,
+    desktop_context_target_label: String,
+    desktop_capture_events: VecDeque<DesktopCaptureEventView>,
+    desktop_capture_artifacts: Vec<DesktopCaptureArtifact>,
     selected_repo_id: String,
     selected_branch_id: String,
     selected_browser_profile_id: String,
@@ -831,6 +965,12 @@ impl LauncherViewModel {
             highlighted_agent: 0,
             highlighted_chat_service: 0,
             selected_voice_backend_id,
+            desktop_audio_mode: DesktopAudioCaptureMode::Off,
+            desktop_audio_state: DesktopAudioCaptureState::Idle,
+            desktop_screen_context_mode: DesktopScreenContextMode::Off,
+            desktop_context_target_label: String::new(),
+            desktop_capture_events: VecDeque::new(),
+            desktop_capture_artifacts: Vec::new(),
             selected_repo_id,
             selected_branch_id,
             selected_browser_profile_id,
@@ -879,6 +1019,12 @@ impl LauncherViewModel {
             .find(|backend| backend.availability == VoiceLocalBackendAvailability::Available)
             .map(|backend| backend.id.clone())
             .unwrap_or_default();
+        self.desktop_audio_mode = DesktopAudioCaptureMode::Off;
+        self.desktop_audio_state = DesktopAudioCaptureState::Idle;
+        self.desktop_screen_context_mode = DesktopScreenContextMode::Off;
+        self.desktop_context_target_label.clear();
+        self.desktop_capture_events.clear();
+        self.desktop_capture_artifacts.clear();
         self.selected_repo_id = self.repos.first().map(|repo| repo.id.clone()).unwrap_or_default();
         self.selected_branch_id = self
             .repos
@@ -1286,6 +1432,288 @@ impl LauncherViewModel {
             .iter()
             .find(|backend| backend.id == self.selected_voice_backend_id)
             .is_some_and(|backend| backend.availability != VoiceLocalBackendAvailability::Available)
+    }
+
+    pub fn desktop_audio_mode(&self) -> DesktopAudioCaptureMode {
+        self.desktop_audio_mode
+    }
+
+    pub fn desktop_audio_state(&self) -> DesktopAudioCaptureState {
+        self.desktop_audio_state
+    }
+
+    pub fn desktop_audio_stop_enabled(&self) -> bool {
+        self.desktop_audio_mode != DesktopAudioCaptureMode::Off
+            || matches!(
+                self.desktop_audio_state,
+                DesktopAudioCaptureState::Active
+                    | DesktopAudioCaptureState::Processing
+                    | DesktopAudioCaptureState::Transmitting
+                    | DesktopAudioCaptureState::Failure
+            )
+    }
+
+    pub fn desktop_screen_context_mode(&self) -> DesktopScreenContextMode {
+        self.desktop_screen_context_mode
+    }
+
+    pub fn desktop_screen_context_stop_enabled(&self) -> bool {
+        self.desktop_screen_context_mode != DesktopScreenContextMode::Off
+    }
+
+    pub fn desktop_context_target_label(&self) -> &str {
+        &self.desktop_context_target_label
+    }
+
+    pub fn desktop_capture_events(&self) -> Vec<DesktopCaptureEventView> {
+        self.desktop_capture_events.iter().cloned().collect()
+    }
+
+    pub fn desktop_capture_artifacts(&self) -> Vec<DesktopCaptureArtifactView> {
+        self.desktop_capture_artifacts
+            .iter()
+            .map(|artifact| DesktopCaptureArtifactView {
+                id: artifact.id.clone(),
+                label: artifact.label.clone(),
+                detail: artifact.detail.clone(),
+                retention_label: artifact.retention.label().to_owned(),
+                delete_eligible: artifact.retention.delete_eligible(),
+            })
+            .collect()
+    }
+
+    pub fn apply_audio_entry_event(&mut self, event: &AudioEntryEvent) {
+        match event {
+            AudioEntryEvent::State(state) => self.apply_tray_audio_state(*state),
+            AudioEntryEvent::Error(error) => {
+                self.desktop_audio_state = DesktopAudioCaptureState::Failure;
+                self.push_desktop_capture_event(
+                    "Audio error",
+                    trim_for_disclosure(error, 72),
+                    "error",
+                );
+            }
+            AudioEntryEvent::Sent { wav_path } => {
+                let label = wav_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("voice capture")
+                    .to_owned();
+                self.upsert_desktop_capture_artifact(DesktopCaptureArtifact {
+                    id: format!("audio:{}", wav_path.display()),
+                    label,
+                    detail: "Saved microphone WAV".to_owned(),
+                    path: Some(wav_path.clone()),
+                    retention: DesktopCaptureArtifactRetention::DeleteAllowed,
+                });
+                self.push_desktop_capture_event(
+                    "Artifact retained",
+                    "Microphone WAV saved in local cache",
+                    "success",
+                );
+            }
+        }
+    }
+
+    pub fn stop_desktop_audio_capture(&mut self) {
+        self.desktop_audio_mode = DesktopAudioCaptureMode::Off;
+        self.desktop_audio_state = DesktopAudioCaptureState::Idle;
+        self.push_desktop_capture_event("Audio stopped", "Microphone capture is off", "neutral");
+    }
+
+    #[doc(hidden)]
+    pub fn set_desktop_audio_capture_for_visual_capture(
+        &mut self,
+        mode: DesktopAudioCaptureMode,
+        state: DesktopAudioCaptureState,
+    ) {
+        self.desktop_audio_mode = mode;
+        self.desktop_audio_state = state;
+        self.push_desktop_capture_event(mode.label(), state.label(), state.tone());
+    }
+
+    #[doc(hidden)]
+    pub fn set_desktop_screen_context_for_visual_capture(
+        &mut self,
+        mode: DesktopScreenContextMode,
+        target_label: impl Into<String>,
+    ) {
+        self.desktop_screen_context_mode = mode;
+        self.desktop_context_target_label = target_label.into();
+        let detail = if self.desktop_context_target_label.trim().is_empty() {
+            "No app/window/screen target included".to_owned()
+        } else {
+            format!("Target: {}", self.desktop_context_target_label)
+        };
+        self.push_desktop_capture_event(mode.label(), detail, "warning");
+    }
+
+    pub fn stop_desktop_screen_context(&mut self) {
+        self.desktop_screen_context_mode = DesktopScreenContextMode::Off;
+        self.desktop_context_target_label.clear();
+        self.push_desktop_capture_event(
+            "Screen stopped",
+            "Screen/window context is off",
+            "neutral",
+        );
+    }
+
+    #[doc(hidden)]
+    pub fn add_desktop_capture_artifact_for_visual_capture(
+        &mut self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        delete_eligible: bool,
+    ) {
+        self.upsert_desktop_capture_artifact(DesktopCaptureArtifact {
+            id: id.into(),
+            label: label.into(),
+            detail: detail.into(),
+            path: None,
+            retention: if delete_eligible {
+                DesktopCaptureArtifactRetention::DeleteAllowed
+            } else {
+                DesktopCaptureArtifactRetention::PolicyRetained
+            },
+        });
+    }
+
+    pub fn delete_desktop_capture_artifact(&mut self, artifact_id: &str) -> bool {
+        let Some(index) = self
+            .desktop_capture_artifacts
+            .iter()
+            .position(|artifact| artifact.id == artifact_id)
+        else {
+            return false;
+        };
+        if !self.desktop_capture_artifacts[index].retention.delete_eligible() {
+            self.push_desktop_capture_event(
+                "Delete blocked",
+                "Artifact retained by policy",
+                "warning",
+            );
+            return false;
+        }
+
+        let artifact = self.desktop_capture_artifacts.remove(index);
+        if let Some(path) = artifact.path.clone() {
+            if path.exists() {
+                if let Err(err) = fs::remove_file(&path) {
+                    self.push_desktop_capture_event(
+                        "Delete failed",
+                        format!("{}: {err}", path.display()),
+                        "error",
+                    );
+                    self.desktop_capture_artifacts.insert(index, artifact);
+                    return false;
+                }
+            }
+        }
+
+        self.push_desktop_capture_event("Artifact deleted", artifact.label, "neutral");
+        true
+    }
+
+    fn apply_tray_audio_state(&mut self, state: TrayAudioState) {
+        match state {
+            TrayAudioState::Idle => {
+                self.desktop_audio_mode = DesktopAudioCaptureMode::Off;
+                self.desktop_audio_state = DesktopAudioCaptureState::Idle;
+                self.push_desktop_capture_event(
+                    "Audio idle",
+                    "Microphone capture is off",
+                    "neutral",
+                );
+            }
+            TrayAudioState::ListeningEnabled => {
+                self.desktop_audio_mode = DesktopAudioCaptureMode::AlwaysOnLeader;
+                self.desktop_audio_state = DesktopAudioCaptureState::Active;
+                self.push_desktop_capture_event(
+                    "Leader listening",
+                    "Always-on leader mode is active",
+                    "warning",
+                );
+            }
+            TrayAudioState::Capturing => {
+                if self.desktop_audio_mode == DesktopAudioCaptureMode::Off {
+                    self.desktop_audio_mode = DesktopAudioCaptureMode::HoldToTalk;
+                }
+                self.desktop_audio_state = DesktopAudioCaptureState::Active;
+                self.push_desktop_capture_event(
+                    "Audio capture",
+                    "Microphone is recording",
+                    "warning",
+                );
+            }
+            TrayAudioState::Processing => {
+                self.desktop_audio_state = DesktopAudioCaptureState::Processing;
+                self.push_desktop_capture_event(
+                    "Audio processing",
+                    "Captured audio is being prepared",
+                    "warning",
+                );
+            }
+            TrayAudioState::Transmitting => {
+                self.desktop_audio_state = DesktopAudioCaptureState::Transmitting;
+                self.push_desktop_capture_event(
+                    "Audio transmitting",
+                    "Voice prompt is being sent",
+                    "warning",
+                );
+            }
+            TrayAudioState::Sent => {
+                self.desktop_audio_state = DesktopAudioCaptureState::Sent;
+                self.push_desktop_capture_event(
+                    "Audio sent",
+                    "Voice prompt was handed off",
+                    "success",
+                );
+            }
+            TrayAudioState::Cancelled => {
+                self.desktop_audio_mode = DesktopAudioCaptureMode::Off;
+                self.desktop_audio_state = DesktopAudioCaptureState::Cancelled;
+                self.push_desktop_capture_event(
+                    "Audio cancelled",
+                    "Microphone capture was cancelled",
+                    "neutral",
+                );
+            }
+            TrayAudioState::Failed => {
+                self.desktop_audio_state = DesktopAudioCaptureState::Failure;
+                self.push_desktop_capture_event(
+                    "Audio failed",
+                    "Microphone capture failed",
+                    "error",
+                );
+            }
+        }
+    }
+
+    fn push_desktop_capture_event(
+        &mut self,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        tone: impl Into<String>,
+    ) {
+        self.desktop_capture_events.push_front(DesktopCaptureEventView {
+            label: label.into(),
+            detail: detail.into(),
+            tone: tone.into(),
+        });
+        while self.desktop_capture_events.len() > MAX_DESKTOP_CAPTURE_EVENTS {
+            self.desktop_capture_events.pop_back();
+        }
+    }
+
+    fn upsert_desktop_capture_artifact(&mut self, artifact: DesktopCaptureArtifact) {
+        if let Some(existing) =
+            self.desktop_capture_artifacts.iter_mut().find(|item| item.id == artifact.id)
+        {
+            *existing = artifact;
+        } else {
+            self.desktop_capture_artifacts.insert(0, artifact);
+        }
     }
 
     pub fn browser_profile_options(&self) -> Vec<SelectorOptionView> {
@@ -2039,6 +2467,17 @@ fn voice_backend_detail(availability: &ah_voice::BackendAvailability) -> String 
     }
 }
 
+fn trim_for_disclosure(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+
+    let mut result: String = trimmed.chars().take(max_chars.saturating_sub(3)).collect();
+    result.push_str("...");
+    result
+}
+
 fn chat_service_detail_for_availability(
     service_id: &str,
     availability: ChatServiceAvailability,
@@ -2278,6 +2717,33 @@ fn next_task_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs::File, io::Write};
+
+    struct TestLog {
+        path: PathBuf,
+        file: File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-tier1");
+            fs::create_dir_all(&dir).expect("create test log directory");
+            let path = dir.join(format!("{}-{}.log", name, std::process::id()));
+            let file = File::create(&path).expect("create test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+            self.file.flush().expect("flush test log");
+        }
+
+        fn hint(&self) -> String {
+            let size = fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            format!("log={} size={}B", self.path.display(), size)
+        }
+    }
 
     #[test]
     fn agent_filter_navigation_and_count_adjustment_are_stateful() {
@@ -2533,6 +2999,166 @@ kind = "fixture"
             "ggml-tiny.bin present",
         );
         assert!(!model.voice_backend_degraded());
+    }
+
+    #[test]
+    fn desktop_audio_disclosure_tracks_audio_events_and_retained_wav_artifact() {
+        let mut log =
+            TestLog::new("desktop_audio_disclosure_tracks_audio_events_and_retained_wav_artifact");
+        let mut model = LauncherViewModel::fixture();
+        let wav_path = PathBuf::from("/tmp/ah-tier1-disclosure-test.wav");
+
+        model.apply_audio_entry_event(&AudioEntryEvent::State(TrayAudioState::Capturing));
+        model.apply_audio_entry_event(&AudioEntryEvent::State(TrayAudioState::Processing));
+        model.apply_audio_entry_event(&AudioEntryEvent::State(TrayAudioState::Transmitting));
+        model.apply_audio_entry_event(&AudioEntryEvent::State(TrayAudioState::Sent));
+        model.apply_audio_entry_event(&AudioEntryEvent::Sent {
+            wav_path: wav_path.clone(),
+        });
+        log.record(format!(
+            "mode={:?} state={:?} events={:?} artifacts={:?}",
+            model.desktop_audio_mode(),
+            model.desktop_audio_state(),
+            model.desktop_capture_events(),
+            model.desktop_capture_artifacts()
+        ));
+
+        assert_eq!(
+            model.desktop_audio_mode(),
+            DesktopAudioCaptureMode::HoldToTalk,
+            "{}",
+            log.hint()
+        );
+        assert_eq!(
+            model.desktop_audio_state(),
+            DesktopAudioCaptureState::Sent,
+            "{}",
+            log.hint()
+        );
+        assert!(
+            model
+                .desktop_capture_events()
+                .iter()
+                .any(|event| event.label == "Artifact retained"),
+            "{}",
+            log.hint()
+        );
+        assert_eq!(
+            model.desktop_capture_artifacts(),
+            vec![DesktopCaptureArtifactView {
+                id: format!("audio:{}", wav_path.display()),
+                label: "ah-tier1-disclosure-test.wav".to_owned(),
+                detail: "Saved microphone WAV".to_owned(),
+                retention_label: "delete allowed".to_owned(),
+                delete_eligible: true,
+            }],
+            "{}",
+            log.hint()
+        );
+    }
+
+    #[test]
+    fn desktop_stop_actions_clear_audio_and_screen_context_disclosure() {
+        let mut log =
+            TestLog::new("desktop_stop_actions_clear_audio_and_screen_context_disclosure");
+        let mut model = LauncherViewModel::fixture();
+
+        model.apply_audio_entry_event(&AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
+        model.set_desktop_screen_context_for_visual_capture(
+            DesktopScreenContextMode::ScreenshotOcr,
+            "Code - crates/ah-tier1/src/lib.rs",
+        );
+        model.stop_desktop_audio_capture();
+        model.stop_desktop_screen_context();
+        log.record(format!(
+            "audio={:?}/{:?} screen={:?} target={:?} events={:?}",
+            model.desktop_audio_mode(),
+            model.desktop_audio_state(),
+            model.desktop_screen_context_mode(),
+            model.desktop_context_target_label(),
+            model.desktop_capture_events()
+        ));
+
+        assert_eq!(
+            model.desktop_audio_mode(),
+            DesktopAudioCaptureMode::Off,
+            "{}",
+            log.hint()
+        );
+        assert_eq!(
+            model.desktop_audio_state(),
+            DesktopAudioCaptureState::Idle,
+            "{}",
+            log.hint()
+        );
+        assert_eq!(
+            model.desktop_screen_context_mode(),
+            DesktopScreenContextMode::Off,
+            "{}",
+            log.hint()
+        );
+        assert_eq!(model.desktop_context_target_label(), "", "{}", log.hint());
+        assert!(
+            model
+                .desktop_capture_events()
+                .iter()
+                .any(|event| event.label == "Screen stopped"),
+            "{}",
+            log.hint()
+        );
+    }
+
+    #[test]
+    fn desktop_artifact_delete_respects_retention_policy() {
+        let mut log = TestLog::new("desktop_artifact_delete_respects_retention_policy");
+        let mut model = LauncherViewModel::fixture();
+        model.add_desktop_capture_artifact_for_visual_capture(
+            "screen:summary",
+            "vision summary",
+            "Current screen summary",
+            false,
+        );
+        model.add_desktop_capture_artifact_for_visual_capture(
+            "screen:ocr",
+            "screen OCR",
+            "OCR text",
+            true,
+        );
+
+        assert!(
+            !model.delete_desktop_capture_artifact("screen:summary"),
+            "{}",
+            log.hint()
+        );
+        assert!(
+            model.delete_desktop_capture_artifact("screen:ocr"),
+            "{}",
+            log.hint()
+        );
+        log.record(format!(
+            "artifacts={:?} events={:?}",
+            model.desktop_capture_artifacts(),
+            model.desktop_capture_events()
+        ));
+
+        assert_eq!(
+            model
+                .desktop_capture_artifacts()
+                .iter()
+                .map(|artifact| artifact.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["screen:summary"],
+            "{}",
+            log.hint()
+        );
+        assert!(
+            model
+                .desktop_capture_events()
+                .iter()
+                .any(|event| event.label == "Delete blocked"),
+            "{}",
+            log.hint()
+        );
     }
 
     #[test]

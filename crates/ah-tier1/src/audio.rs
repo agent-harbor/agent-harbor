@@ -122,6 +122,7 @@ pub enum AudioEntryCommand {
     HoldToTalkPressed,
     HoldToTalkReleased,
     HoldToTalkCancelled,
+    StopAudioCapture,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,7 +214,7 @@ pub fn idle_voice_handoff_command(wav_path: &Path, required_leader: Option<&str>
 #[derive(Clone)]
 pub struct AudioEntryController {
     tx: mpsc::Sender<AudioEntryCommand>,
-    _thread: Arc<thread::JoinHandle<()>>,
+    _thread: Option<Arc<thread::JoinHandle<()>>>,
 }
 
 impl AudioEntryController {
@@ -229,8 +230,13 @@ impl AudioEntryController {
             .expect("spawn Tier-1 audio entry loop");
         Self {
             tx,
-            _thread: Arc::new(handle),
+            _thread: Some(Arc::new(handle)),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn from_sender_for_test(tx: mpsc::Sender<AudioEntryCommand>) -> Self {
+        Self { tx, _thread: None }
     }
 
     pub fn send(&self, command: AudioEntryCommand) {
@@ -295,6 +301,18 @@ fn run_audio_entry_loop(
                             event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
                     }
                 }
+            }
+            AudioEntryCommand::StopAudioCapture => {
+                if let Some(capture) = active.take() {
+                    capture.stop.store(true, Ordering::SeqCst);
+                    let _ = capture.worker.join();
+                    let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Cancelled));
+                }
+                if let Some(capture) = always_on_stop.take() {
+                    capture.stop.store(true, Ordering::SeqCst);
+                    let _ = capture.worker.join();
+                }
+                let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Idle));
             }
         }
     }

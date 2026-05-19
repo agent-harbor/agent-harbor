@@ -24,6 +24,65 @@ Tracks implementation progress for
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
 
+## Post-L10 VMC5 Desktop Disclosure Surface Slice
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added model-backed Tier-1 desktop disclosure state for microphone capture
+  mode/state, screen-context mode, current app/window/screen target labels,
+  recent capture events, and retained capture artifacts.
+- Wired real `AudioEntryEvent::State`, `AudioEntryEvent::Error`, and
+  `AudioEntryEvent::Sent` events into the launcher model while preserving the
+  existing tray audio overlay updates.
+- Added a compact Slint disclosure surface to the 800x600 launcher with
+  separate stop controls for microphone capture and screen context, recent event
+  rows, and retained artifact delete controls.
+- Added an audio stop command that cancels active hold-to-talk capture and stops
+  the always-on leader listener. The UI stop action sends this command when the
+  runtime audio controller is bound.
+- Added screen-context stop and artifact-delete actions in the model/UI. Screen
+  capture itself remains future backend work; this slice discloses and clears
+  state without pretending that screenshot/OCR or vision capture is already
+  connected.
+- Added deterministic Tier-1 tests for model state transitions, audio-event UI
+  sync, stop actions, screen-context disclosure, and retention-policy delete
+  eligibility.
+
+Remaining:
+
+- Connect the screen/window metadata, screenshot/OCR, and vision-summary modes
+  to a real desktop capture backend and platform permission flow.
+- Feed actual active app/window/screen names into the disclosure model instead
+  of the current test/visual-capture injection path.
+- Extend artifact retention policy from this local delete-eligibility model to
+  the shared voice artifact policy once the cross-surface policy storage is in
+  place.
+
+Verification commands:
+
+- `cargo fmt --package ah-tier1`: passed.
+- `cargo fmt --package ah-tier1 --check`: passed.
+- `just test-rust-package ah-tier1 desktop_audio_disclosure_tracks_audio_events_and_retained_wav_artifact`:
+  passed; 1 test passed, 66 skipped by filter.
+- `just test-rust-package ah-tier1 desktop_disclosure_ui_syncs_audio_events_and_stop_command_callback`:
+  passed; 1 test passed, 66 skipped by filter.
+- `just test-rust-package ah-tier1 desktop_stop_actions_clear_audio_and_screen_context_disclosure`:
+  passed; 1 test passed, 66 skipped by filter.
+- `just test-rust-package ah-tier1 desktop_artifact_delete_respects_retention_policy`:
+  passed; 1 test passed, 66 skipped by filter.
+- `just test-rust-package ah-tier1 desktop_disclosure_ui_syncs_screen_stop_and_artifact_delete_callbacks`:
+  passed; 1 test passed, 66 skipped by filter.
+- `just test-rust-package ah-tier1`: passed; 67 tests passed, 0 skipped.
+  Re-run after the review fix also passed with 67 tests passed, 0 skipped.
+- `prek run --files crates/ah-tier1/src/view_model.rs crates/ah-tier1/src/audio.rs crates/ah-tier1/src/lib.rs crates/ah-tier1/ui/launcher.slint crates/ah-tier1/tests/hotkey_smoke.rs specs/Public/Voice-Local-Backends.status.md`:
+  first failed on `clippy::type_complexity` for the hidden launcher disclosure
+  test tuple; fixed by factoring the return type into
+  `DesktopDisclosureSnapshotForTest`. The same run then passed clippy, cspell,
+  Markdown linting, prettier, and cargo fmt, but failed the `spdx-addlicense`
+  hook because that hook checks for unstaged diffs after running addlicense.
+
 ## Post-L10 Persistent Voice Call Clarification
 
 Completed on 2026-05-19.

@@ -73,8 +73,10 @@ pub use view_model::{
     AgentOptionView, AutocompleteKind, AutocompleteOptionView, AutocompleteSnapshot,
     BranchDefinition, BrowserProfileDefinition, ChatOptions, ChatResultHandling,
     ChatServiceAvailability, ChatServiceDefinition, ChatServiceOptionView, ChatServiceRunStatus,
-    FileAutocompleteDefinition, LaunchParamsValidationError, LauncherMode, LauncherViewModel,
-    PromptEnterResult, RepoDefinition, SelectedAgentView, SelectorOptionView, ValidationState,
+    DesktopAudioCaptureMode, DesktopAudioCaptureState, DesktopCaptureArtifactView,
+    DesktopCaptureEventView, DesktopScreenContextMode, FileAutocompleteDefinition,
+    LaunchParamsValidationError, LauncherMode, LauncherViewModel, PromptEnterResult,
+    RepoDefinition, SelectedAgentView, SelectorOptionView, ValidationState,
     VoiceLocalBackendAvailability, VoiceLocalBackendDefinition, VoiceLocalBackendOptionView,
     WorkflowAutocompleteDefinition,
 };
@@ -596,7 +598,18 @@ pub struct LauncherController {
     view_model: Arc<Mutex<LauncherViewModel>>,
     animation: Arc<Mutex<LauncherAnimationController>>,
     visible: Arc<AtomicBool>,
+    audio_controller: Arc<Mutex<Option<AudioEntryController>>>,
 }
+
+#[doc(hidden)]
+pub type DesktopDisclosureSnapshotForTest = (
+    String,
+    String,
+    String,
+    String,
+    Vec<(String, String)>,
+    Vec<(String, bool)>,
+);
 
 impl LauncherController {
     /// Create the hidden 800x600 launcher window and install local dismissal
@@ -636,6 +649,7 @@ impl LauncherController {
 
         let visible = Arc::new(AtomicBool::new(false));
         let animation = Arc::new(Mutex::new(LauncherAnimationController::new()));
+        let audio_controller: Arc<Mutex<Option<AudioEntryController>>> = Arc::new(Mutex::new(None));
         let window = ui.window();
 
         let weak_for_hide = ui.as_weak();
@@ -1101,11 +1115,48 @@ impl LauncherController {
             }
         });
 
+        let weak_for_stop_audio = ui.as_weak();
+        let view_model_for_stop_audio = Arc::clone(&view_model);
+        let audio_controller_for_stop = Arc::clone(&audio_controller);
+        ui.on_desktop_stop_audio(move || {
+            if let Some(controller) = audio_controller_for_stop
+                .lock()
+                .expect("audio controller mutex poisoned")
+                .clone()
+            {
+                controller.send(AudioEntryCommand::StopAudioCapture);
+            }
+            lock_view_model(&view_model_for_stop_audio).stop_desktop_audio_capture();
+            if let Some(ui) = weak_for_stop_audio.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_stop_audio));
+            }
+        });
+
+        let weak_for_stop_screen = ui.as_weak();
+        let view_model_for_stop_screen = Arc::clone(&view_model);
+        ui.on_desktop_stop_screen_context(move || {
+            lock_view_model(&view_model_for_stop_screen).stop_desktop_screen_context();
+            if let Some(ui) = weak_for_stop_screen.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_stop_screen));
+            }
+        });
+
+        let weak_for_delete_artifact = ui.as_weak();
+        let view_model_for_delete_artifact = Arc::clone(&view_model);
+        ui.on_desktop_delete_artifact(move |artifact_id| {
+            lock_view_model(&view_model_for_delete_artifact)
+                .delete_desktop_capture_artifact(artifact_id.as_str());
+            if let Some(ui) = weak_for_delete_artifact.upgrade() {
+                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_delete_artifact));
+            }
+        });
+
         Ok(Self {
             ui,
             view_model,
             animation,
             visible,
+            audio_controller,
         })
     }
 
@@ -1481,6 +1532,92 @@ impl LauncherController {
         self.ui.get_submitting()
     }
 
+    #[doc(hidden)]
+    pub fn set_audio_controller_for_test(&self, audio_controller: AudioEntryController) {
+        *self.audio_controller.lock().expect("audio controller mutex poisoned") =
+            Some(audio_controller);
+    }
+
+    fn set_audio_controller(&self, audio_controller: AudioEntryController) {
+        *self.audio_controller.lock().expect("audio controller mutex poisoned") =
+            Some(audio_controller);
+    }
+
+    #[doc(hidden)]
+    pub fn apply_audio_entry_event_for_test(&self, event: AudioEntryEvent) {
+        {
+            let mut view_model = lock_view_model(&self.view_model);
+            view_model.apply_audio_entry_event(&event);
+            sync_view_model_to_ui(&self.ui, &view_model);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set_desktop_screen_context_for_test(
+        &self,
+        mode: DesktopScreenContextMode,
+        target_label: &str,
+    ) {
+        {
+            let mut view_model = lock_view_model(&self.view_model);
+            view_model.set_desktop_screen_context_for_visual_capture(mode, target_label);
+            sync_view_model_to_ui(&self.ui, &view_model);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn add_desktop_capture_artifact_for_test(
+        &self,
+        id: &str,
+        label: &str,
+        detail: &str,
+        delete_eligible: bool,
+    ) {
+        {
+            let mut view_model = lock_view_model(&self.view_model);
+            view_model.add_desktop_capture_artifact_for_visual_capture(
+                id,
+                label,
+                detail,
+                delete_eligible,
+            );
+            sync_view_model_to_ui(&self.ui, &view_model);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_desktop_stop_audio_for_test(&self) {
+        self.ui.invoke_desktop_stop_audio();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_desktop_stop_screen_context_for_test(&self) {
+        self.ui.invoke_desktop_stop_screen_context();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_desktop_delete_artifact_for_test(&self, artifact_id: &str) {
+        self.ui.invoke_desktop_delete_artifact(artifact_id.into());
+    }
+
+    #[doc(hidden)]
+    pub fn desktop_disclosure_for_test(&self) -> DesktopDisclosureSnapshotForTest {
+        (
+            self.ui.get_desktop_audio_mode_label().to_string(),
+            self.ui.get_desktop_audio_state_label().to_string(),
+            self.ui.get_desktop_screen_mode_label().to_string(),
+            self.ui.get_desktop_context_target_label().to_string(),
+            collect_model(self.ui.get_desktop_capture_events())
+                .into_iter()
+                .map(|event| (event.label.to_string(), event.detail.to_string()))
+                .collect(),
+            collect_model(self.ui.get_desktop_capture_artifacts())
+                .into_iter()
+                .map(|artifact| (artifact.id.to_string(), artifact.delete_eligible))
+                .collect(),
+        )
+    }
+
     fn weak(&self) -> slint::Weak<LauncherWindow> {
         self.ui.as_weak()
     }
@@ -1572,6 +1709,27 @@ fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
     ui.set_chat_result_handling_label(chat.result_handling.label().into());
     ui.set_chat_capability_summary(view_model.chat_capability_summary().into());
     ui.set_chat_fanout_summary(view_model.chat_fanout_summary().into());
+    ui.set_desktop_audio_mode_label(view_model.desktop_audio_mode().label().into());
+    ui.set_desktop_audio_state_label(view_model.desktop_audio_state().label().into());
+    ui.set_desktop_audio_state_tone(view_model.desktop_audio_state().tone().into());
+    ui.set_desktop_audio_stop_enabled(view_model.desktop_audio_stop_enabled());
+    ui.set_desktop_screen_mode_label(view_model.desktop_screen_context_mode().label().into());
+    ui.set_desktop_context_target_label(view_model.desktop_context_target_label().into());
+    ui.set_desktop_screen_stop_enabled(view_model.desktop_screen_context_stop_enabled());
+    ui.set_desktop_capture_events(to_model(
+        view_model
+            .desktop_capture_events()
+            .into_iter()
+            .map(to_desktop_capture_event_row)
+            .collect(),
+    ));
+    ui.set_desktop_capture_artifacts(to_model(
+        view_model
+            .desktop_capture_artifacts()
+            .into_iter()
+            .map(to_desktop_capture_artifact_row)
+            .collect(),
+    ));
     ui.set_submission_error(view_model.launch_error().unwrap_or_default().into());
     ui.set_submission_notice(view_model.launch_notice().unwrap_or_default().into());
     ui.set_submission_notice_tone(view_model.launch_notice_tone().into());
@@ -1807,6 +1965,26 @@ fn to_chat_service_row(option: ChatServiceOptionView) -> ChatServiceRow {
     }
 }
 
+fn to_desktop_capture_event_row(event: DesktopCaptureEventView) -> DesktopCaptureEventRow {
+    DesktopCaptureEventRow {
+        label: shared(event.label),
+        detail: shared(event.detail),
+        tone: shared(event.tone),
+    }
+}
+
+fn to_desktop_capture_artifact_row(
+    artifact: DesktopCaptureArtifactView,
+) -> DesktopCaptureArtifactRow {
+    DesktopCaptureArtifactRow {
+        id: shared(artifact.id),
+        label: shared(artifact.label),
+        detail: shared(artifact.detail),
+        retention_label: shared(artifact.retention_label),
+        delete_eligible: artifact.delete_eligible,
+    }
+}
+
 fn shared(value: String) -> SharedString {
     value.into()
 }
@@ -2028,7 +2206,13 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         audio_event_tx,
         Arc::new(AhCliAudioCommandRunner::from_env()),
     );
-    let _audio_event_thread = spawn_audio_event_dispatcher(audio_event_rx, audio_state_tx.clone());
+    controller.set_audio_controller(audio_controller.clone());
+    let _audio_event_thread = spawn_audio_event_dispatcher(
+        audio_event_rx,
+        audio_state_tx.clone(),
+        controller.weak(),
+        controller.view_model_state(),
+    );
 
     let _hotkeys = RegisteredLauncherShortcuts::new(
         config.coding_hotkey()?,
@@ -2573,14 +2757,16 @@ fn spawn_tray_action_dispatcher(
 fn spawn_audio_event_dispatcher(
     rx: mpsc::Receiver<AudioEntryEvent>,
     tray_state_tx: mpsc::Sender<TrayAudioState>,
+    launcher: slint::Weak<LauncherWindow>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("ah-tier1-audio-events".to_owned())
         .spawn(move || {
             while let Ok(event) = rx.recv() {
-                match event {
+                match &event {
                     AudioEntryEvent::State(state) => {
-                        let _ = tray_state_tx.send(state);
+                        let _ = tray_state_tx.send(*state);
                         write_diagnostic(format_args!("ah-tier1 audio: state={}", state.label()));
                     }
                     AudioEntryEvent::Error(error) => {
@@ -2593,6 +2779,15 @@ fn spawn_audio_event_dispatcher(
                         ));
                     }
                 }
+                let launcher = launcher.clone();
+                let view_model = Arc::clone(&view_model);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = launcher.upgrade() {
+                        let mut view_model = lock_view_model(&view_model);
+                        view_model.apply_audio_entry_event(&event);
+                        sync_view_model_to_ui(&ui, &view_model);
+                    }
+                });
             }
         })
         .expect("spawn Tier-1 audio event dispatcher")

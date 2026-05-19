@@ -115,6 +115,20 @@ export struct ChatServiceRow {
     highlighted: bool,
 }
 
+export struct DesktopCaptureEventRow {
+    label: string,
+    detail: string,
+    tone: string,
+}
+
+export struct DesktopCaptureArtifactRow {
+    id: string,
+    label: string,
+    detail: string,
+    retention-label: string,
+    delete-eligible: bool,
+}
+
 component SectionLabel inherits Text {
     font-size: 13px;
     font-weight: 700;
@@ -739,6 +753,9 @@ export component LauncherWindow inherits Window {
     callback chat-streaming-changed(bool);
     callback chat-timeout-adjust(int);
     callback chat-cycle-result-handling();
+    callback desktop-stop-audio();
+    callback desktop-stop-screen-context();
+    callback desktop-delete-artifact(string);
 
     in-out property <string> prompt-text;
     in-out property <string> agent-filter;
@@ -776,6 +793,15 @@ export component LauncherWindow inherits Window {
     in property <string> chat-result-handling-label;
     in property <string> chat-capability-summary;
     in property <string> chat-fanout-summary;
+    in property <string> desktop-audio-mode-label;
+    in property <string> desktop-audio-state-label;
+    in property <string> desktop-audio-state-tone;
+    in property <bool> desktop-audio-stop-enabled;
+    in property <string> desktop-screen-mode-label;
+    in property <string> desktop-context-target-label;
+    in property <bool> desktop-screen-stop-enabled;
+    in property <[DesktopCaptureEventRow]> desktop-capture-events;
+    in property <[DesktopCaptureArtifactRow]> desktop-capture-artifacts;
     in property <string> submission-error;
     in property <string> submission-notice;
     in property <string> submission-notice-tone;
@@ -974,7 +1000,191 @@ export component LauncherWindow inherits Window {
             }
 
             FieldChrome {
-                height: root.has-status-banner ? 92px : 104px;
+                height: 76px;
+
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 10px;
+
+                    VerticalLayout {
+                        width: 210px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 6px;
+
+                            StatusBadge {
+                                width: 94px;
+                                text: root.desktop-audio-state-label;
+                                tone: root.desktop-audio-state-tone;
+                            }
+
+                            Text {
+                                text: root.desktop-audio-mode-label;
+                                color: Tokens.primary-text;
+                                font-size: 12px;
+                                font-weight: 800;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+
+                        OptionButton {
+                            height: 28px;
+                            label: "";
+                            value: "Stop audio";
+                            action: "";
+                            enabled: root.desktop-audio-stop-enabled;
+                            clicked => {
+                                root.desktop-stop-audio();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        width: 226px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 6px;
+
+                            StatusBadge {
+                                width: 102px;
+                                text: root.desktop-screen-mode-label;
+                                tone: root.desktop-screen-stop-enabled ? "warning" : "neutral";
+                            }
+
+                            Text {
+                                text: root.desktop-context-target-label == "" ? "No desktop target" : root.desktop-context-target-label;
+                                color: root.desktop-context-target-label == "" ? Tokens.muted-text : Tokens.primary-text;
+                                font-size: 12px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+
+                        OptionButton {
+                            height: 28px;
+                            label: "";
+                            value: "Stop screen";
+                            action: "";
+                            enabled: root.desktop-screen-stop-enabled;
+                            clicked => {
+                                root.desktop-stop-screen-context();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+
+                        for event in root.desktop-capture-events: Rectangle {
+                            height: 14px;
+                            background: Tokens.transparent;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                Text {
+                                    width: 84px;
+                                    text: event.label;
+                                    color: event.tone == "error" ? Tokens.error-text : event.tone == "warning" ? Tokens.warning-text : event.tone == "success" ? Tokens.success-text : Tokens.secondary-text;
+                                    font-size: 10px;
+                                    font-weight: 800;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: event.detail;
+                                    color: Tokens.tertiary-text;
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        width: 132px;
+                        spacing: 4px;
+
+                        for artifact in root.desktop-capture-artifacts: Rectangle {
+                            height: 32px;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Tokens.border-muted;
+                            background: Tokens.control-bg;
+
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 5px;
+                                spacing: 4px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+
+                                    Text {
+                                        text: artifact.label;
+                                        color: Tokens.primary-text;
+                                        font-size: 10px;
+                                        font-weight: 800;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: artifact.retention-label;
+                                        color: artifact.delete-eligible ? Tokens.secondary-text : Tokens.warning-text;
+                                        font-size: 9px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 34px;
+                                    height: 22px;
+                                    border-radius: 4px;
+                                    border-width: 1px;
+                                    border-color: artifact.delete-eligible ? Tokens.error-border : Tokens.disabled-border;
+                                    background: Tokens.modal-bg;
+                                    opacity: artifact.delete-eligible ? 1.0 : 0.45;
+
+                                    Text {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        text: "Del";
+                                        color: artifact.delete-eligible ? Tokens.error-soft-text : Tokens.muted-text;
+                                        font-size: 10px;
+                                        font-weight: 800;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    delete_touch := TouchArea {
+                                        clicked => {
+                                            if (artifact.delete-eligible) {
+                                                root.desktop-delete-artifact(artifact.id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            FieldChrome {
+                height: root.has-status-banner ? 70px : 80px;
                 opacity: root.submitting ? 0.65 : 1.0;
 
                 prompt := DarkTextArea {
@@ -1015,7 +1225,7 @@ export component LauncherWindow inherits Window {
 
                 Text {
                     x: 18px;
-                    y: 46px;
+                    y: 34px;
                     width: parent.width - 36px;
                     height: 20px;
                     text: root.autocomplete-visible ? root.autocomplete-ghost-text : "";
@@ -1027,7 +1237,7 @@ export component LauncherWindow inherits Window {
                 Rectangle {
                     visible: root.autocomplete-visible;
                     x: 12px;
-                    y: 72px;
+                    y: 58px;
                     width: parent.width - 24px;
                     height: 78px;
                     border-radius: 6px;
@@ -1086,7 +1296,7 @@ export component LauncherWindow inherits Window {
 
             HorizontalLayout {
                 visible: root.launcher-mode == "coding";
-                height: root.launcher-mode == "coding" ? (root.has-status-banner ? 104px : 112px) : 0px;
+                height: root.launcher-mode == "coding" ? 104px : 0px;
                 spacing: 14px;
                 opacity: root.submitting ? 0.65 : 1.0;
 
@@ -1099,7 +1309,7 @@ export component LauncherWindow inherits Window {
                     }
 
                     FieldChrome {
-                        height: root.has-status-banner ? 82px : 86px;
+                        height: 82px;
 
                         repo_selector_focus := FocusScope {
                             x: 0px;
@@ -1148,7 +1358,7 @@ export component LauncherWindow inherits Window {
                     }
 
                     FieldChrome {
-                        height: root.has-status-banner ? 82px : 86px;
+                        height: 82px;
 
                         branch_selector_focus := FocusScope {
                             x: 0px;
@@ -1191,7 +1401,7 @@ export component LauncherWindow inherits Window {
 
             VerticalLayout {
                 visible: root.launcher-mode == "coding";
-                height: root.launcher-mode == "coding" ? (root.has-status-banner ? 206px : 216px) : 0px;
+                height: root.launcher-mode == "coding" ? 178px : 0px;
                 spacing: 8px;
                 opacity: root.submitting ? 0.65 : 1.0;
 
@@ -1214,7 +1424,7 @@ export component LauncherWindow inherits Window {
                 }
 
                 FieldChrome {
-                    height: root.has-status-banner ? 180px : 190px;
+                    height: 152px;
 
                     VerticalLayout {
                         padding: 10px;
@@ -1275,10 +1485,10 @@ export component LauncherWindow inherits Window {
                         }
 
                         VerticalLayout {
-                            spacing: root.has-status-banner ? 4px : 5px;
+                            spacing: 4px;
 
                             for agent in root.agent-rows: Rectangle {
-                                height: root.has-status-banner ? 18px : 20px;
+                                height: 17px;
                                 border-radius: 5px;
                                 background: agent.highlighted ? Tokens.highlighted-row-bg : Tokens.control-bg;
                                 border-width: agent.highlighted ? 1px : 0px;
@@ -1323,7 +1533,7 @@ export component LauncherWindow inherits Window {
 
             HorizontalLayout {
                 visible: root.launcher-mode == "chat";
-                height: root.launcher-mode == "chat" ? (root.has-status-banner ? 302px : 330px) : 0px;
+                height: root.launcher-mode == "chat" ? 248px : 0px;
                 spacing: 14px;
                 opacity: root.submitting ? 0.65 : 1.0;
 
@@ -1351,7 +1561,7 @@ export component LauncherWindow inherits Window {
                     }
 
                     FieldChrome {
-                        height: root.has-status-banner ? 276px : 304px;
+                        height: 222px;
 
                         chat_service_selector_focus := FocusScope {
                             x: 0px;
@@ -1410,7 +1620,7 @@ export component LauncherWindow inherits Window {
                     }
 
                     FieldChrome {
-                        height: root.has-status-banner ? 276px : 304px;
+                        height: 222px;
 
                         VerticalLayout {
                             padding: 8px;
