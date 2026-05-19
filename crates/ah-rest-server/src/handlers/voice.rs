@@ -4,7 +4,8 @@
 //! Voice transcription endpoints for editor integrations.
 
 use ah_voice::{
-    AudioRecorder, DomainErrorCorrector, LiveManagerVoiceBackendLocation,
+    AudioRecorder, DomainErrorCorrector, LiveManagerVoiceAssistantReportStatus,
+    LiveManagerVoiceAssistantReportSummary, LiveManagerVoiceBackendLocation,
     LiveManagerVoiceBackendSelection, LiveManagerVoiceCallContext, LiveManagerVoiceCallLifecycle,
     LiveManagerVoiceCallSource, LiveManagerVoiceChannelIdentity, LiveManagerVoiceConsentPolicy,
     LiveManagerVoiceConsentScope, LiveManagerVoiceParticipant, LiveManagerVoicePrompt,
@@ -93,6 +94,8 @@ pub struct VoiceCallStartRequest {
     pub desktop: Option<VoiceDesktopContextRequest>,
     #[serde(default)]
     pub source_context: Vec<VoiceSourceContextRequest>,
+    #[serde(default)]
+    pub assistant_reports: Vec<VoiceAssistantReportRequest>,
     pub consent: Option<VoiceConsentRequest>,
     pub threshold: Option<f32>,
     pub silence_ms: Option<u32>,
@@ -180,6 +183,17 @@ pub struct VoiceSourceContextRequest {
     pub summary: Option<String>,
     pub resource_uri: Option<String>,
     pub requires_screen_or_channel_consent: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceAssistantReportRequest {
+    pub assistant_id: String,
+    pub objective: String,
+    pub status: LiveManagerVoiceAssistantReportStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub blockers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -658,7 +672,6 @@ pub async fn start_voice_call(
     let timeout_policy = voice_call_timeout_policy(&request)?;
     let (pipeline, vad_backend) = build_voice_call_pipeline()?;
     let pipeline_capabilities = pipeline.capabilities();
-    let responder = build_voice_call_responder(&state, &request)?;
     let call_id = uuid::Uuid::new_v4().to_string();
     let source_label = voice_call_source_label(&source).to_string();
     let prompt_context = live_prompt_context_from_start_request(
@@ -683,6 +696,9 @@ pub async fn start_voice_call(
             supports_reasoning_controls: false,
         },
     );
+    let prompt =
+        assemble_live_manager_voice_prompt(&bounded_prompt_context(prompt_context.clone()));
+    let responder = build_voice_call_responder(&state, &request, Some(prompt.text))?;
     let session = VoiceCallSession::new(
         call_id.clone(),
         pipeline,
@@ -1197,6 +1213,22 @@ fn bounded_prompt_context(
         })
         .collect();
     context.assistant_reports.truncate(CONTEXT_SOURCE_ITEMS_MAX);
+    context.assistant_reports = context
+        .assistant_reports
+        .into_iter()
+        .map(|report| LiveManagerVoiceAssistantReportSummary {
+            assistant_id: bounded_id(report.assistant_id),
+            objective: bounded_summary(report.objective),
+            status: report.status,
+            summary: bounded_summary(report.summary),
+            blockers: report
+                .blockers
+                .into_iter()
+                .take(CONTEXT_SOURCE_ITEMS_MAX)
+                .map(bounded_summary)
+                .collect(),
+        })
+        .collect();
     context
 }
 
@@ -1342,7 +1374,19 @@ fn live_prompt_context_from_start_request(
             .iter()
             .map(|item| source_context_summary(item, &consent.scope))
             .collect(),
-        assistant_reports: Vec::new(),
+        assistant_reports: request.assistant_reports.iter().map(assistant_report_summary).collect(),
+    }
+}
+
+fn assistant_report_summary(
+    report: &VoiceAssistantReportRequest,
+) -> LiveManagerVoiceAssistantReportSummary {
+    LiveManagerVoiceAssistantReportSummary {
+        assistant_id: report.assistant_id.clone(),
+        objective: report.objective.clone(),
+        status: report.status,
+        summary: report.summary.clone(),
+        blockers: report.blockers.clone(),
     }
 }
 
@@ -1842,6 +1886,7 @@ fn build_voice_call_pipeline() -> ServerResult<(
 fn build_voice_call_responder(
     state: &AppState,
     request: &VoiceCallStartRequest,
+    system_prompt: Option<String>,
 ) -> ServerResult<Box<dyn VoiceCallResponder>> {
     if let Some(replies) = &request.scripted_replies {
         if replies.is_empty() {
@@ -1893,6 +1938,7 @@ fn build_voice_call_responder(
         model: provider
             .and_then(|provider| provider.model.clone())
             .unwrap_or_else(|| "claude-3-5-sonnet-20241022".to_string()),
+        system_prompt,
         messages: Vec::new(),
         assistant_end_phrases: request.assistant_end_phrases.clone().unwrap_or_else(|| {
             vec![
@@ -1908,6 +1954,7 @@ struct LlmVoiceCallResponder {
     base_url: String,
     api_key: String,
     model: String,
+    system_prompt: Option<String>,
     messages: Vec<Value>,
     assistant_end_phrases: Vec<String>,
 }
@@ -1931,6 +1978,7 @@ impl VoiceCallResponder for LlmVoiceCallResponder {
             .header("x-api-key", &self.api_key)
             .json(&json!({
                 "model": self.model,
+                "system": self.system_prompt,
                 "max_tokens": 512,
                 "stream": false,
                 "messages": self.messages.clone(),

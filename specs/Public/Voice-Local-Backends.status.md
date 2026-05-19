@@ -4,7 +4,7 @@ status: Complete
 last_updated: 2026-05-19
 ---
 
-<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip hotplug Lessac addlicense unskipped Nemotron nemotron Parakeet parakeet Kokoro kokoro Kitten kitten -->
+<!-- cspell:words fontconfig AgentFS WebUI WebRTC webrtc Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip hotplug Lessac addlicense unskipped Nemotron nemotron Parakeet parakeet Kokoro kokoro Kitten kitten -->
 
 # Voice Local Backends Status
 
@@ -23,6 +23,61 @@ Tracks implementation progress for
 - [x] L8 - Benchmark Harness
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
+
+## Post-L10 VMC6 Deterministic Synthetic Audio Call Slice
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Wired the persistent REST voice-call LLM responder to send the assembled
+  bounded live-manager voice prompt as the Anthropic `system` prompt. Scripted
+  responders remain unchanged, and stored call metadata still keeps the
+  live-manager prompt context for `/voice/calls/{callId}/context`.
+- Added `assistantReports` support to `VoiceCallStartRequest`, mapping request
+  entries to `LiveManagerVoiceAssistantReportSummary` and applying the same
+  prompt-context item limits and string bounds used for source context.
+- Added deterministic REST integration coverage for a WebRTC/WebUI call using
+  fixture ASR/VAD/TTS plus a local Anthropic-shaped capture server. The test
+  proves assistant audio is emitted and the captured LLM request includes the
+  response contract, source/task context, assistant report finding, and
+  consent/privacy clauses in the `system` prompt.
+- Added deterministic Telegram call coverage proving origin metadata is carried
+  into the live call context while recent thread/channel history and
+  consent-gated source context are redacted without channel-history consent.
+- Added deterministic desktop always-on coverage proving the leader phrase
+  starts the call, desktop app context is disclosed, screen/window details are
+  redacted without explicit activation, and a spoken hang-up phrase ends the
+  session with `userRequested`.
+- Added deterministic manager-thinking coverage linked to a live call id:
+  reports persist to durable context and memory files, denied interventions are
+  audited without consent, and explicitly consented interventions are audited
+  and linked back to the call.
+
+Remaining:
+
+- The manager-thinking intervention endpoint records and audits explicitly
+  consented mutating interventions, but it does not yet apply an actual task
+  pause through the task lifecycle API. The VMC6 test asserts the durable audit
+  and call linkage honestly instead of pretending the task mutation was
+  executed.
+- The real-model unified E2E remains complementary coverage for the local audio
+  loop. It was not run for this deterministic synthetic call slice.
+
+Changed files for this slice:
+
+- `crates/ah-rest-server/src/handlers/voice.rs`
+- `crates/ah-rest-server/tests/voice.rs`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands:
+
+- `cargo fmt -p ah-rest-server --check`: passed.
+- `just test-rust-single vmc6`: passed with 4 tests passed, 0 ignored.
+- `just test-rust-package ah-rest-server voice`: passed with 13 tests passed.
+- `git diff --check`: passed.
+- `prek run --files crates/ah-rest-server/src/handlers/voice.rs crates/ah-rest-server/tests/voice.rs specs/Public/Voice-Local-Backends.status.md`:
+  passed after staging the intended VMC6 Rust and status files.
 
 ## Post-L10 VMC5 Desktop Disclosure Surface Slice
 
