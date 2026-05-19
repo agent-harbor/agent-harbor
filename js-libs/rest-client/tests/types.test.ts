@@ -30,6 +30,7 @@ import type {
   SessionErrorEvent,
   OutputMetrics,
   PipelineStage,
+  VoiceTtsBackendsResponse,
 } from '../src/types.js';
 import {
   isStatusEvent,
@@ -1031,5 +1032,50 @@ describe('test_typescript_types_match_rust_contract', () => {
     expect('sessionId' in event).toBe(true);
     expect('message' in event).toBe(true);
     expect('ts' in event).toBe(true);
+  });
+});
+
+describe('Voice TTS backend types', () => {
+  it('models configured TTS engine availability and voices', () => {
+    const response: VoiceTtsBackendsResponse = {
+      configSource: 'env:AH_VOICE_REST_CONFIG',
+      defaultTtsEngineId: 'fixture-tts',
+      engines: [
+        {
+          id: 'fixture-tts',
+          label: 'Fixture TTS',
+          availability: 'available',
+          requiresModel: false,
+          deterministic: true,
+          voices: [
+            {
+              id: 'fixture-voice',
+              label: 'Fixture Voice',
+              availability: 'available',
+            },
+          ],
+        },
+        {
+          id: 'piper',
+          label: 'Piper',
+          availability: 'unavailable',
+          reason: 'piper model path is not configured',
+          requiresModel: true,
+          deterministic: true,
+          voices: [
+            {
+              id: 'piper-model',
+              label: 'Piper Model',
+              availability: 'unavailable',
+              reason: 'piper model path is not configured',
+            },
+          ],
+        },
+      ],
+    };
+
+    expect(response.engines.map(engine => engine.id)).toEqual(['fixture-tts', 'piper']);
+    expect(response.engines[1]?.availability).toBe('unavailable');
+    expect(response.engines[1]?.voices[0]?.reason).toContain('piper model');
   });
 });

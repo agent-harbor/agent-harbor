@@ -3,14 +3,24 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createSignal, For, Show, type JSX } from 'solid-js';
+import {
+  createEffect,
+  createMemo,
+  createResource,
+  createSignal,
+  For,
+  Show,
+  type JSX,
+} from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import { VoicePanel } from '~/components/task-details/VoicePanel';
 import type { AssistantFinding, TranscriptSegment } from '~/components/task-details/VoicePanel';
+import { apiClient, type VoiceTtsBackendsResponse } from '~/lib/api';
 import type {
   VoiceAudioMode,
   VoiceCallConnectionState,
   VoiceScreenContextMode,
+  VoiceTtsEngine,
 } from '~/viewmodel/voice-vm';
 
 const TABS = [
@@ -22,6 +32,49 @@ const TABS = [
 ] as const;
 
 type TabId = (typeof TABS)[number]['id'];
+
+function fallbackTtsBackends(reason: string): VoiceTtsBackendsResponse {
+  return {
+    configSource: 'webui-fallback',
+    defaultTtsEngineId: 'fixture-tts',
+    engines: [
+      {
+        id: 'fixture-tts',
+        label: 'Fixture TTS',
+        availability: 'unavailable',
+        reason,
+        requiresModel: false,
+        deterministic: true,
+        voices: [
+          {
+            id: 'fixture-voice',
+            label: 'Fixture Voice',
+            availability: 'unavailable',
+            reason,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function mapTtsBackendsToVoiceEngines(response: VoiceTtsBackendsResponse): VoiceTtsEngine[] {
+  return response.engines.map(engine => {
+    const mapped: VoiceTtsEngine = {
+      id: engine.id,
+      label: engine.label,
+      availability: engine.availability,
+      voices: engine.voices.map(voice => ({
+        id: voice.id,
+        label: voice.label,
+      })),
+    };
+    if (engine.reason) {
+      mapped.reason = engine.reason;
+    }
+    return mapped;
+  });
+}
 
 export default function Settings(props: { initialTab?: TabId }) {
   const [activeTab, setActiveTab] = createSignal<TabId>(props.initialTab ?? 'general');
@@ -81,12 +134,13 @@ function VoiceSettings() {
   const [status, setStatus] = createSignal<VoiceCallConnectionState>('idle');
   const [audioMode, setAudioMode] = createSignal<VoiceAudioMode>('push-to-talk');
   const [screenMode, setScreenMode] = createSignal<VoiceScreenContextMode>('off');
-  const [ttsEngine, setTtsEngine] = createSignal('piper');
-  const [ttsVoice, setTtsVoice] = createSignal('lessac');
+  const [ttsEngine, setTtsEngine] = createSignal<string | null>(null);
+  const [ttsVoice, setTtsVoice] = createSignal<string | null>(null);
   const [leaderPhrase, setLeaderPhrase] = createSignal('Harbor');
   const [wakePhrase, setWakePhrase] = createSignal('please');
   const [micPermission, setMicPermission] = createSignal<'prompt' | 'granted'>('prompt');
   const [screenPermission, setScreenPermission] = createSignal<'prompt' | 'granted'>('prompt');
+  const [ttsBackends] = createResource(() => apiClient.getVoiceTtsBackends());
 
   const transcript: TranscriptSegment[] = [
     {
@@ -109,24 +163,41 @@ function VoiceSettings() {
       timestamp: 6,
     },
   ];
-  const ttsEngines = [
-    {
-      id: 'piper',
-      label: 'Piper',
-      availability: 'available' as const,
-      voices: [
-        { id: 'lessac', label: 'Lessac' },
-        { id: 'amy', label: 'Amy' },
-      ],
-    },
-    {
-      id: 'kokoro',
-      label: 'Kokoro',
-      availability: 'unavailable' as const,
-      reason: 'model not provisioned',
-      voices: [{ id: 'af-heart', label: 'AF Heart' }],
-    },
-  ];
+  const ttsEngines = createMemo(() =>
+    mapTtsBackendsToVoiceEngines(
+      ttsBackends() ??
+        fallbackTtsBackends(
+          ttsBackends.error
+            ? 'Configured voice engines could not be loaded'
+            : 'Loading configured voice engines',
+        ),
+    ),
+  );
+
+  createEffect(() => {
+    const response = ttsBackends();
+    if (!response) {
+      return;
+    }
+    const engines = mapTtsBackendsToVoiceEngines(response);
+    const selectedEngine = engines.find(engine => engine.id === ttsEngine());
+    const nextEngine =
+      selectedEngine ??
+      engines.find(engine => engine.id === response.defaultTtsEngineId) ??
+      engines.find(engine => engine.availability === 'available') ??
+      engines[0];
+    if (!nextEngine) {
+      return;
+    }
+    if (ttsEngine() !== nextEngine.id) {
+      setTtsEngine(nextEngine.id);
+    }
+    const nextVoice =
+      nextEngine.voices.find(voice => voice.id === ttsVoice()) ?? nextEngine.voices[0];
+    if (nextVoice && ttsVoice() !== nextVoice.id) {
+      setTtsVoice(nextVoice.id);
+    }
+  });
 
   return (
     <div class="max-w-4xl space-y-6" data-testid="voice-settings-tab">
@@ -144,7 +215,7 @@ function VoiceSettings() {
         microphonePermission={micPermission()}
         screenContextPermission={screenPermission()}
         screenContextMode={screenMode()}
-        ttsEngines={ttsEngines}
+        ttsEngines={ttsEngines()}
         selectedTtsEngineId={ttsEngine()}
         selectedTtsVoiceId={ttsVoice()}
         leaderPhrase={leaderPhrase()}
@@ -174,7 +245,8 @@ function VoiceSettings() {
         onInterruptPlayback={() => setStatus('interrupted')}
         onTtsEngineChange={engineId => {
           setTtsEngine(engineId);
-          setTtsVoice(engineId === 'piper' ? 'lessac' : 'af-heart');
+          const engine = ttsEngines().find(engine => engine.id === engineId);
+          setTtsVoice(engine?.voices[0]?.id ?? null);
         }}
         onTtsVoiceChange={setTtsVoice}
         onLeaderPhraseChange={setLeaderPhrase}

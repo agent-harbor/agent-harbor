@@ -66,6 +66,12 @@ impl EnvVarGuard {
         std::env::set_var(key, value);
         Self { key, previous }
     }
+
+    fn unset(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
 }
 
 impl Drop for EnvVarGuard {
@@ -101,6 +107,114 @@ impl CapturedLlmServer {
         self.handle.abort();
         let _ = self.handle.await;
     }
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_tts_backends_report_configured_engines_and_unavailable_paths() -> anyhow::Result<()>
+{
+    let mut log = TestLog::new("tts-backends-configured");
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice.toml");
+    fs::write(
+        &config_path,
+        r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_tts = "fixture-tts"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+
+[[voice.backends.tts]]
+id = "fixture-tts"
+kind = "fixture"
+
+[[voice.backends.tts]]
+id = "piper"
+kind = "local"
+runtime = "/definitely/missing/piper"
+model = "/definitely/missing/piper-model.onnx"
+voice = "missing-piper-model"
+"#,
+    )?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let response: Value = client
+        .get(format!("{}/api/v1/voice/tts/backends", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("response={response}"));
+
+    assert_eq!(response["configSource"], "env:AH_VOICE_REST_CONFIG");
+    assert_eq!(response["defaultTtsEngineId"], "fixture-tts");
+    let engines = response["engines"].as_array().expect("engines array");
+    let fixture = engines
+        .iter()
+        .find(|engine| engine["id"] == "fixture-tts")
+        .expect("fixture engine reported");
+    assert_eq!(fixture["availability"], "available");
+    assert_eq!(fixture["voices"][0]["id"], "fixture-voice");
+    assert_eq!(fixture["voices"][0]["availability"], "available");
+
+    let piper = engines
+        .iter()
+        .find(|engine| engine["id"] == "piper")
+        .expect("piper engine reported");
+    assert_eq!(piper["availability"], "unavailable");
+    assert!(
+        piper["reason"].as_str().expect("piper unavailable reason").contains("piper"),
+        "piper reason should explain unavailable runtime, log={}",
+        log.path.display()
+    );
+    assert_eq!(piper["voices"][0]["id"], "missing-piper-model");
+    assert_eq!(piper["voices"][0]["availability"], "unavailable");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_tts_backends_fall_back_to_fixture_defaults_without_runtime_config()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("tts-backends-fixture-default");
+    let _config_guard = EnvVarGuard::unset("AH_VOICE_REST_CONFIG");
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let response: Value = client
+        .get(format!("{}/api/v1/voice/tts/backends", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("response={response}"));
+
+    assert_eq!(response["configSource"], "fixture-default");
+    assert_eq!(response["defaultTtsEngineId"], "fixture-tts");
+    assert!(
+        response["engines"]
+            .as_array()
+            .expect("engines array")
+            .iter()
+            .any(|engine| engine["id"] == "fixture-tts" && engine["availability"] == "available"),
+        "fixture fallback should expose available fixture TTS, log={}",
+        log.path.display()
+    );
+
+    server.stop().await;
+    Ok(())
 }
 
 #[tokio::test]

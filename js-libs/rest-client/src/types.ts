@@ -2495,6 +2495,59 @@ export interface VoiceTranscript {
   segments: VoiceTranscriptSegment[];
 }
 
+/**
+ * Runtime availability for a configured TTS backend or voice.
+ */
+export type VoiceTtsAvailability = 'available' | 'unavailable';
+
+/**
+ * A configured TTS voice exposed by a synthesis backend.
+ */
+export interface VoiceTtsVoice {
+  /** Stable voice identifier to pass back to voice-call requests */
+  id: string;
+  /** Human-readable voice label */
+  label: string;
+  /** Optional BCP-47-ish language tag or backend language identifier */
+  language?: string;
+  /** Runtime availability without synthesizing audio */
+  availability: VoiceTtsAvailability;
+  /** Unavailability reason when the voice/backend is degraded */
+  reason?: string;
+}
+
+/**
+ * A configured TTS backend with health and voice metadata.
+ */
+export interface VoiceTtsEngine {
+  /** Stable backend identifier */
+  id: string;
+  /** Human-readable backend label */
+  label: string;
+  /** Runtime availability without touching audio devices */
+  availability: VoiceTtsAvailability;
+  /** Unavailability reason when the backend is degraded */
+  reason?: string;
+  /** Whether the backend requires local model files */
+  requiresModel: boolean;
+  /** Whether synthesis output is deterministic for the same input */
+  deterministic: boolean;
+  /** Configured voices for this backend */
+  voices: VoiceTtsVoice[];
+}
+
+/**
+ * Configured TTS backends for voice output selection.
+ */
+export interface VoiceTtsBackendsResponse {
+  /** Source used to build this report, e.g. env:AH_VOICE_REST_CONFIG */
+  configSource: string;
+  /** Configured default TTS backend, when present in the response */
+  defaultTtsEngineId: string | null;
+  /** Configured TTS backends in stable server order */
+  engines: VoiceTtsEngine[];
+}
+
 // =============================================================================
 // Configuration Management Types
 // =============================================================================

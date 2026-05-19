@@ -339,6 +339,10 @@ export type {
   VoiceSession,
   VoiceTranscriptSegment,
   VoiceTranscript,
+  VoiceTtsAvailability,
+  VoiceTtsVoice,
+  VoiceTtsEngine,
+  VoiceTtsBackendsResponse,
   // Configuration management types
   ConfigSource,
   ConfigType,

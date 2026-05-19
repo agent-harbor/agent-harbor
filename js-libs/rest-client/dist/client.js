@@ -2236,6 +2236,14 @@ export class ApiClient {
     async getVoiceTranscript(sessionId) {
         return this.request(`/sessions/${sessionId}/voice/transcript`);
     }
+    /**
+     * Gets configured TTS backends and voices for voice output selection.
+     *
+     * @returns TTS backend health and voice metadata
+     */
+    async getVoiceTtsBackends() {
+        return this.request('/voice/tts/backends');
+    }
     // ===========================================================================
     // Configuration Management Operations
     // ===========================================================================

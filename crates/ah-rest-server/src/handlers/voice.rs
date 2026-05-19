@@ -263,6 +263,46 @@ pub struct TranscriptionResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VoiceTtsBackendsResponse {
+    pub config_source: String,
+    pub default_tts_engine_id: Option<String>,
+    pub engines: Vec<VoiceTtsEngineResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceTtsEngineResponse {
+    pub id: String,
+    pub label: String,
+    pub availability: VoiceTtsAvailabilityResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub requires_model: bool,
+    pub deterministic: bool,
+    pub voices: Vec<VoiceTtsVoiceResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceTtsVoiceResponse {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub availability: VoiceTtsAvailabilityResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceTtsAvailabilityResponse {
+    Available,
+    Unavailable,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AlwaysOnStartResponse {
     pub stream_id: String,
     pub threshold: f32,
@@ -826,6 +866,10 @@ pub async fn get_voice_call_context(
     build_context_snapshot(&state, metadata.prompt_context, Some(call_id))
         .await
         .map(Json)
+}
+
+pub async fn get_tts_backends() -> ServerResult<Json<VoiceTtsBackendsResponse>> {
+    Ok(Json(tts_backends_response()?))
 }
 
 pub async fn get_manager_context_snapshot(
@@ -1854,6 +1898,118 @@ fn route_resource_path(route: &str) -> String {
     } else {
         format!("/{route}")
     }
+}
+
+fn tts_backends_response() -> ServerResult<VoiceTtsBackendsResponse> {
+    let (config, config_source) = load_tts_voice_config()?;
+    let registry = VoiceBackendRegistry::tts_from_config(&config)
+        .map_err(|err| ServerError::NotImplemented(err.to_string()))?;
+    let mut engines = Vec::new();
+
+    for backend in registry.tts_backends() {
+        let capabilities = backend.capabilities();
+        let (availability, reason) = tts_availability_response(&backend.availability());
+        let voices = backend
+            .voices()
+            .into_iter()
+            .map(|voice| {
+                let voice_id = voice.voice_id.unwrap_or(voice.name);
+                let (availability, reason) = tts_availability_response(&voice.availability);
+                VoiceTtsVoiceResponse {
+                    label: voice_label(&voice_id),
+                    id: voice_id,
+                    language: voice.language,
+                    availability,
+                    reason,
+                }
+            })
+            .collect();
+
+        engines.push(VoiceTtsEngineResponse {
+            id: capabilities.backend_id.clone(),
+            label: backend_label(&capabilities.backend_id),
+            availability,
+            reason,
+            requires_model: capabilities.requires_model,
+            deterministic: capabilities.deterministic,
+            voices,
+        });
+    }
+
+    let default_tts_engine_id = config
+        .pipeline
+        .default_tts
+        .filter(|default_id| engines.iter().any(|engine| engine.id == *default_id));
+
+    Ok(VoiceTtsBackendsResponse {
+        config_source,
+        default_tts_engine_id,
+        engines,
+    })
+}
+
+fn load_tts_voice_config() -> ServerResult<(ah_voice::VoiceConfig, String)> {
+    let Some(config_path) = std::env::var_os(VOICE_REST_CONFIG_ENV).map(std::path::PathBuf::from)
+    else {
+        return Ok((
+            ah_voice::VoiceConfig::fixture_defaults(),
+            "fixture-default".to_string(),
+        ));
+    };
+    let config_text = std::fs::read_to_string(&config_path)
+        .map_err(|err| ServerError::BadRequest(format!("failed to read voice config: {err}")))?;
+    let config = ah_voice::VoiceConfig::from_toml_str(&config_text)
+        .map_err(|err| ServerError::BadRequest(format!("invalid voice config: {err}")))?;
+    Ok((config, format!("env:{VOICE_REST_CONFIG_ENV}")))
+}
+
+fn tts_availability_response(
+    availability: &ah_voice::BackendAvailability,
+) -> (VoiceTtsAvailabilityResponse, Option<String>) {
+    match availability {
+        ah_voice::BackendAvailability::Available => (VoiceTtsAvailabilityResponse::Available, None),
+        ah_voice::BackendAvailability::Unavailable { reason } => (
+            VoiceTtsAvailabilityResponse::Unavailable,
+            Some(reason.clone()),
+        ),
+    }
+}
+
+fn backend_label(backend_id: &str) -> String {
+    match backend_id {
+        "fixture-tts" => "Fixture TTS".to_string(),
+        "system-tts" => "System TTS".to_string(),
+        "piper" => "Piper".to_string(),
+        "sherpa-onnx-tts" => "Sherpa ONNX TTS".to_string(),
+        "kokoro" => "Kokoro".to_string(),
+        "kitten" => "Kitten".to_string(),
+        other => title_label(other),
+    }
+}
+
+fn voice_label(voice_id: &str) -> String {
+    title_label(voice_id)
+}
+
+fn title_label(id: &str) -> String {
+    id.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| match part {
+            "tts" => "TTS".to_string(),
+            "onnx" => "ONNX".to_string(),
+            "af" => "AF".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => {
+                        first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+                    }
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn build_voice_call_pipeline() -> ServerResult<(

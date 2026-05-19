@@ -24,6 +24,55 @@ Tracks implementation progress for
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
 
+## Post-L10 WebUI Configured TTS Selection Slice
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added `GET /api/v1/voice/tts/backends`, which reads
+  `AH_VOICE_REST_CONFIG` when present and reports configured TTS engines,
+  runtime availability/degraded reason, and voices through the existing
+  TTS-only voice registry path. When no runtime config is present, the endpoint
+  returns the deterministic fixture TTS default.
+- The endpoint intentionally does not build the persistent voice-call pipeline,
+  instantiate ASR/VAD models, synthesize audio, or touch microphone/audio
+  devices.
+- Added typed REST client support and updated the WebUI settings voice tab to
+  fetch TTS engine data via `apiClient`. The tab keeps local, non-persisted
+  engine/voice selection state and uses a deterministic fixture fallback only
+  while loading or after fetch failure.
+- Added focused REST and WebUI tests that prove configured engines are surfaced
+  and unavailable backends remain visibly degraded.
+
+Not yet persisted:
+
+- WebUI voice preferences are still local component state. The selected TTS
+  engine, selected voice, audio mode, leader phrase, wake phrase, and screen
+  context mode are not saved to user/workspace configuration yet.
+
+Changed files for this slice:
+
+- `crates/ah-rest-server/src/handlers/voice.rs`
+- `crates/ah-rest-server/src/server.rs`
+- `crates/ah-rest-server/tests/voice.rs`
+- `js-libs/rest-client/src/client.ts`
+- `js-libs/rest-client/src/index.ts`
+- `js-libs/rest-client/src/types.ts`
+- `js-libs/rest-client/dist/client.d.ts`
+- `js-libs/rest-client/dist/client.d.ts.map`
+- `js-libs/rest-client/dist/client.js`
+- `js-libs/rest-client/dist/client.js.map`
+- `js-libs/rest-client/dist/index.d.ts`
+- `js-libs/rest-client/dist/index.d.ts.map`
+- `js-libs/rest-client/dist/index.js.map`
+- `js-libs/rest-client/dist/types.d.ts`
+- `js-libs/rest-client/dist/types.d.ts.map`
+- `js-libs/rest-client/tests/types.test.ts`
+- `webui/app/src/routes/(app)/settings.tsx`
+- `webui/app/src/routes/(app)/__tests__/settings.test.tsx`
+- `specs/Public/Voice-Local-Backends.status.md`
+
 ## Post-L10 VMC6 Deterministic Synthetic Audio Call Slice
 
 Completed on 2026-05-19.
