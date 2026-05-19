@@ -18,6 +18,7 @@ pub mod correction;
 pub mod fixtures;
 pub mod leader;
 pub mod manager_call;
+pub mod manager_voice;
 pub mod metrics;
 pub mod model_manager;
 pub mod pipeline;
@@ -71,6 +72,18 @@ pub use leader::{
 };
 pub use manager_call::{
     ManagerAudioCallOptions, MockManagerCallScript, TaskDraft, run_mock_manager_audio_call,
+};
+pub use manager_voice::{
+    LiveManagerVoiceAssistantReportStatus, LiveManagerVoiceAssistantReportSummary,
+    LiveManagerVoiceBackendLocation, LiveManagerVoiceBackendSelection, LiveManagerVoiceCallContext,
+    LiveManagerVoiceCallEndReason, LiveManagerVoiceCallLifecycle,
+    LiveManagerVoiceCallLifecycleState, LiveManagerVoiceCallSource, LiveManagerVoiceCallState,
+    LiveManagerVoiceChannelIdentity, LiveManagerVoiceConsentPolicy, LiveManagerVoiceConsentScope,
+    LiveManagerVoiceParticipant, LiveManagerVoicePrompt, LiveManagerVoicePromptContext,
+    LiveManagerVoicePromptSnapshot, LiveManagerVoiceSourceContextSummary,
+    LiveManagerVoiceTranscriptSpeaker, LiveManagerVoiceTranscriptState,
+    LiveManagerVoiceTranscriptTurn, LiveManagerVoiceTtsPlaybackState,
+    assemble_live_manager_voice_prompt,
 };
 pub use metrics::{
     DomainTermRecoveryEntry, DomainTermRecoveryMetrics, ErrorRateMetrics, LatencyMetrics,
