@@ -5150,6 +5150,19 @@ pub struct AgentFsBranchStatusResponse {
     pub import: Option<AgentFsImportEvidence>,
 }
 
+/// Materialization strategy for `POST /api/v1/agentfs/imports`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentFsImportMaterializationMode {
+    /// Import the remote manifest now and fetch verified blobs lazily on read.
+    #[default]
+    Lazy,
+    /// Download the source daemon's full snapshot-carrying AHR and import all
+    /// manifest blobs into the receiver before returning the mount path.
+    FullAhr,
+}
+
 /// Request for `POST /api/v1/agentfs/imports`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -5158,6 +5171,10 @@ pub struct CreateAgentFsImportRequest {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Optional materialization mode. Omitted requests preserve the original
+    /// lazy manifest/blob-fetch behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialization_mode: Option<AgentFsImportMaterializationMode>,
 }
 
 /// Response for `POST /api/v1/agentfs/imports`.

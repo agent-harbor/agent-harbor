@@ -268,6 +268,7 @@ export type {
   // AgentFS branch types
   ListAgentFsBranchesQuery,
   CreateAgentFsBranchRequest,
+  AgentFsImportMaterializationMode,
   CreateAgentFsImportRequest,
   CreateAgentFsImportResponse,
   CreateAgentFsShareRequest,

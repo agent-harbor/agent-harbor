@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M53 is complete. Keep M34/M35/M37/M38 as superseded historical retarget evidence only; run the full pre-commit sweep again after the local GTK pkg-config environment is repaired.
+  :next_steps: M54 is complete. Keep M34/M35/M37/M38 as superseded historical retarget evidence only; run the full pre-commit sweep again after the local GTK pkg-config environment is repaired.
   :last_updated: 2026-05-19
-  :current_milestone: M53 complete
-  :executive_summary: M0-M53 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback, retirement of the OS-level editor live-retarget workflow, and AHR-backed local materialization proof for native Git/editor tooling. Remote branch URLs now prefer daemon import to a local real path when full tool parity is needed, with BranchFS protocol remaining the virtual/fallback path.
+  :current_milestone: M54 complete
+  :executive_summary: M0-M54 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback, retirement of the OS-level editor live-retarget workflow, AHR-backed local materialization proof for native Git/editor tooling, and receiver-side full-AHR pull import for remote AgentFS URLs. Remote branch URLs now prefer daemon import to a local real path when full tool parity is needed, with BranchFS protocol and lazy import remaining the virtual/fallback paths.
   :END:
 
 * Introduction
@@ -55,8 +55,10 @@
   and retirement of the retarget endpoints/config/tests. M53 layers AHR-backed
   daemon export/import on top so remote branch URLs can resolve to a local real
   path for full native Git/editor tooling when a full snapshot payload is
-  available; BranchFS protocol remains the fallback for virtual, lazy, or
-  no-materialization cases.
+  available. M54 completes the receiver side by letting =POST /agentfs/imports=
+  pull that full AHR directly from the source daemon before returning the local
+  mount path; BranchFS protocol and lazy import remain the fallback for virtual,
+  lazy, or no-materialization cases.
 
   #+begin_example
   Foundation (M0-M3)
@@ -81,7 +83,8 @@
         │       ├──── Editor URL handling (M31)
         │       ├──── AHR slim mode (M32) + full mode (M33)
         │       ├──── Rendezvous + capability tokens (M39-M40)
-        │       └──── AHR-backed local materialization/native Git proof (M53)
+        │       ├──── AHR-backed local materialization/native Git proof (M53)
+        │       └──── Receiver-side full-AHR pull import (M54)
         │
         ├──── BranchFS protocol pivot
         │       ├──── Mutating REST API + generated clients (M49)
@@ -3198,3 +3201,74 @@
       file: js-libs/rest-client/tests/agentfs-ahr-export.test.ts
       description: TypeScript REST client encodes branch/snapshot AHR download URLs and preserves response metadata headers against a local HTTP server.
       status: passed 2026-05-19 with =yarn --cwd js-libs/rest-client test:run tests/agentfs-ahr-export.test.ts=; 1 file and 1 test passed.
+
+** M54: Receiver-side AHR pull import for remote AgentFS URLs
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M53
+   :END:
+
+   Extend =POST /api/v1/agentfs/imports= so a receiver daemon can broker the
+   full-AHR download/import for a remote =agent-harbor://fs/branch/<id>?host=...=
+   or =agent-harbor://fs/snapshot/<id>?host=...= URL. Editors can ask only the
+   local daemon for a path and do not need to download or parse AHR payloads
+   themselves. The existing lazy manifest/blob import remains the default.
+
+*** Goal
+
+    - =CreateAgentFsImportRequest= accepts an optional
+      =materializationMode= field with =lazy= and =full-ahr= values.
+    - Omitting =materializationMode= preserves the M30 lazy behavior: import the
+      source manifest now and fetch verified blobs from the source daemon on
+      first read or prefetch.
+    - =materializationMode: "full-ahr"= resolves the same host, rendezvous,
+      token, bearer-auth, and proxy headers as lazy import, then fetches
+      =/api/v1/agentfs/{branches|snapshots}/<id>/ahr?includeSnapshot=full=.
+    - The receiver parses the returned AHR with =AhrSnapshotPayloadReader=,
+      verifies and stores all carried blobs in the local CAS, returns a local
+      mount path, and does not require the source daemon after import.
+    - Import status/evidence lets tests prove the returned path came from a
+      full AHR import rather than remote lazy blob fetch: fetch/materialization
+      are complete, snapshot index evidence is present, and source blob request
+      evidence stays at zero after source shutdown and workspace/Git reads.
+
+*** Deliverables
+
+    - [X] Optional request-mode contract in Rust and TypeScript clients.
+    - [X] Receiver daemon full-AHR pull/import mode on =POST /agentfs/imports=.
+    - [X] Focused integration test with two real REST daemons, a real Git repo
+      source workspace with committed history plus dirty/untracked working tree
+      state, source shutdown after import, native =git log= / =git status=
+      checks from the returned mount path, and no lazy source blob fetch
+      evidence.
+
+*** Verification
+
+    - test_name: e2e_agentfs_import_full_ahr_materialization
+      file: crates/ah-rest-server/tests/complete_editor_support_m54_receiver_ahr_import.rs
+      description: Receiver calls =POST /agentfs/imports= with =materializationMode: "full-ahr"= for a remote branch URL, source daemon is stopped immediately after import, returned mount path exposes dirty working tree plus =.git= metadata, native Git commands work, and import status shows complete local fetch/materialization with snapshot-index evidence and zero source blob requests.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_agentfs_import_full_ahr_materialization=; one nextest test passed. The test started source and receiver REST daemons, imported a remote branch URL through =POST /agentfs/imports= with =materializationMode: "full-ahr"=, stopped the source daemon before reading the returned mount path, verified dirty working tree contents and =.git= metadata, ran =git log= and =GIT_OPTIONAL_LOCKS=0 git status= from the mount, and asserted complete local fetch/materialization with snapshot-index evidence and zero source blob requests.
+    - test_name: e2e_ahr_export_import_materializes_native_git_repo
+      file: crates/ah-rest-server/tests/complete_editor_support_m53_ahr_materialization.rs
+      description: M53 source-side export and offline AHR upload import regression.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ahr_export_import_materializes_native_git_repo= after preserving exact AHR response metadata through the HTTP compression layer with =Content-Encoding: identity=.
+    - test_name: e2e_agentfs_import_lazy_fetch
+      file: crates/ah-rest-server/tests/complete_editor_support_m30_agentfs_import.rs
+      description: M30 default lazy import regression proves omitted =materializationMode= still lazy-fetches remote blobs.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_agentfs_import_lazy_fetch=; one nextest test passed and verified default import still fetches the first blob lazily from the source and serves the second read from receiver-local CAS.
+    - test_name: import_fetch_request_applies_auth_and_proxy_headers_for_ahr_fetches
+      file: crates/ah-rest-server/src/agentfs_snapshots.rs
+      description: Focused regression proving the shared import fetch request builder applies bearer auth, source-host, and proxy-mode headers to AHR fetch request builders as well as lazy manifest/blob fetches.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single import_fetch_request_applies_auth_and_proxy_headers_for_ahr_fetches=; one nextest test passed.
+    - test_name: vitest_agentfs_import_request_mode
+      file: js-libs/rest-client/tests/agentfs-import.test.ts
+      description: TypeScript REST client sends =materializationMode: "full-ahr"= in =createAgentFsImport= JSON.
+      status: passed 2026-05-19 with =yarn --cwd js-libs/rest-client test:run tests/agentfs-import.test.ts tests/agentfs-ahr-export.test.ts=; two Vitest files and two tests passed.
+    - check_name: rest_client_typecheck
+      file: js-libs/rest-client
+      description: TypeScript rest-client typecheck after adding the import materialization mode type.
+      status: passed 2026-05-19 with =yarn --cwd js-libs/rest-client typecheck=.
+    - check_name: formatting_and_diff
+      file: repository
+      description: Formatting and whitespace checks for the M54 patch.
+      status: passed 2026-05-19 with =cargo fmt --all=, =just fmt-rust-check=, =yarn prettier --check js-libs/rest-client/src/types.ts js-libs/rest-client/src/index.ts js-libs/rest-client/tests/agentfs-import.test.ts=, =git diff --check=, =just lint-rust=, and staged =prek run --files ...= for the M54 files.

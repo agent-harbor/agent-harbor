@@ -13,12 +13,14 @@ use agentfs_core::{
     FsCore, FsError, MaterializationMode, SnapshotId,
     config::{BackstoreMode, OverlayConfig},
 };
-use ah_recorder::{AhrSnapshotPayload, SnapshotBlobPayload, SnapshotPayloadWriter};
+use ah_recorder::{
+    AhrSnapshotPayload, AhrSnapshotPayloadReader, SnapshotBlobPayload, SnapshotPayloadWriter,
+};
 use ah_rest_api_contract::{
     AgentFsAhrIncludeSnapshot, AgentFsBranchDiffResponse, AgentFsBranchInfo,
     AgentFsBranchReference, AgentFsBranchStatusResponse, AgentFsFetchStatus,
-    AgentFsImportErrorEvidence, AgentFsImportEvidence, AgentFsManifestEntry,
-    AgentFsManifestEntryKind, AgentFsManifestQuery, AgentFsManifestResponse,
+    AgentFsImportErrorEvidence, AgentFsImportEvidence, AgentFsImportMaterializationMode,
+    AgentFsManifestEntry, AgentFsManifestEntryKind, AgentFsManifestQuery, AgentFsManifestResponse,
     AgentFsMaterializationStatus, AgentFsPrefetchRequest, AgentFsPrefetchResponse,
     AgentFsVerifiedBlobEvidence, BranchFsHeadMetadata, BranchFsMutationResponse,
     CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest,
@@ -1772,154 +1774,35 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         &self,
         request: CreateAgentFsImportRequest,
     ) -> ServerResult<CreateAgentFsImportResponse> {
-        let spec = parse_import_url(&request.url, self.rendezvous_url.as_ref())?;
-        let token = request.token.or(spec.token);
-        let manifest = fetch_source_manifest(
-            &spec.source_base_url,
-            &spec.source_kind,
-            &spec.source_id,
-            &token,
-            spec.source_host_id.as_deref(),
-            spec.proxy_mode.as_deref(),
-        )?;
-        let import_id = Uuid::new_v4().to_string();
-        let mount_path = self.import_mount_path(&import_id);
-        remove_dir_all_if_exists(mount_path.parent().unwrap_or(&mount_path))?;
-        fs::create_dir_all(&mount_path).map_err(|err| {
-            ServerError::Internal(format!(
-                "failed to create AgentFS import mount '{}': {err}",
-                mount_path.display()
-            ))
-        })?;
-
-        let runtime = Arc::new(ImportedBranchRuntime::new(ImportedBranchRuntimeConfig {
-            import_id: import_id.clone(),
-            branch_id: spec.local_branch_id.clone(),
-            source_base_url: spec.source_base_url,
-            ahr_offline_source: false,
+        let CreateAgentFsImportRequest {
+            url,
             token,
-            source_host_id: spec.source_host_id.clone(),
-            proxy_mode: spec.proxy_mode.clone(),
-            manifest,
-            cas: self.cas.clone(),
-        })?);
-        let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
-        let imported = ImportedBranch {
-            import_id: import_id.clone(),
-            branch_id: spec.local_branch_id.clone(),
-            mount_path: mount_path.clone(),
-            runtime,
-            _mount_session: mount_session,
-        };
-
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
-        state.imports_by_branch.insert(spec.local_branch_id.clone(), import_id.clone());
-        state.imports.insert(import_id.clone(), imported);
-
-        Ok(CreateAgentFsImportResponse {
-            import_id,
-            branch_id: spec.local_branch_id,
-            mount_path: mount_path.to_string_lossy().to_string(),
-            source_url: request.url,
-        })
+            materialization_mode,
+        } = request;
+        let mode = materialization_mode.unwrap_or_default();
+        let spec = parse_import_url(&url, self.rendezvous_url.as_ref())?;
+        let token = token.or_else(|| spec.token.clone());
+        match mode {
+            AgentFsImportMaterializationMode::Lazy => self.create_lazy_import(url, spec, token),
+            AgentFsImportMaterializationMode::FullAhr => {
+                self.create_full_ahr_import(url, spec, token)
+            }
+        }
     }
 
     fn create_import_from_ahr_payload(
         &self,
         payload: AhrSnapshotPayload,
     ) -> ServerResult<CreateAgentFsImportResponse> {
-        for blob in payload.blobs.values() {
-            if blob.algorithm != "b3" {
-                return Err(ServerError::BadRequest(format!(
-                    "unsupported AHR snapshot blob algorithm '{}'",
-                    blob.algorithm
-                )));
-            }
-            let write = self
-                .cas
-                .write_blob(
-                    &blob.bytes,
-                    BlobOrigin::Imported {
-                        imported_at: SystemTime::now(),
-                    },
-                )
-                .map_err(|err| {
-                    ServerError::Internal(format!("failed to store AHR snapshot blob: {err}"))
-                })?;
-            if write.hash != blob.hash {
-                return Err(ServerError::BadRequest(format!(
-                    "AHR snapshot blob '{}' failed verification: computed {}",
-                    blob.hash, write.hash
-                )));
-            }
-        }
-
-        let import_id = Uuid::new_v4().to_string();
-        for hash in payload.blobs.keys() {
-            self.cas.pin_blob(hash, &import_id).map_err(|err| {
-                ServerError::Internal(format!("failed to pin AHR snapshot blob: {err}"))
-            })?;
-        }
-
-        let branch_id = if payload.manifest.source_kind == "branch" {
-            payload.manifest.source_id.clone()
-        } else {
-            format!("snapshot-{}", payload.manifest.snapshot_id)
-        };
+        let branch_id = branch_id_for_ahr_payload(&payload);
         let source_url = format!("agent-harbor://fs/ahr/{}", payload.manifest.manifest_hash);
-        let source_base_url = Url::parse("http://127.0.0.1:9").map_err(|err| {
-            ServerError::Internal(format!("failed to construct offline AHR source URL: {err}"))
-        })?;
-        let read_evidence = payload.read_evidence.clone();
-        let mount_path = self.import_mount_path(&import_id);
-        remove_dir_all_if_exists(mount_path.parent().unwrap_or(&mount_path))?;
-        fs::create_dir_all(&mount_path).map_err(|err| {
-            ServerError::Internal(format!(
-                "failed to create AgentFS AHR import mount '{}': {err}",
-                mount_path.display()
-            ))
-        })?;
-
-        let runtime = Arc::new(ImportedBranchRuntime::new(ImportedBranchRuntimeConfig {
-            import_id: import_id.clone(),
-            branch_id: branch_id.clone(),
-            source_base_url,
-            ahr_offline_source: true,
-            token: None,
-            source_host_id: None,
-            proxy_mode: None,
-            manifest: payload.manifest,
-            cas: self.cas.clone(),
-        })?);
-        runtime.set_snapshot_index_evidence(
-            read_evidence.index_entries,
-            read_evidence.indexed_blob_reads,
-        );
-        let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
-        let imported = ImportedBranch {
-            import_id: import_id.clone(),
-            branch_id: branch_id.clone(),
-            mount_path: mount_path.clone(),
-            runtime,
-            _mount_session: mount_session,
-        };
-
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
-        state.imports_by_branch.insert(branch_id.clone(), import_id.clone());
-        state.imports.insert(import_id.clone(), imported);
-
-        Ok(CreateAgentFsImportResponse {
-            import_id,
+        let source_base_url = offline_ahr_source_url()?;
+        self.create_import_from_ahr_payload_internal(
+            payload,
             branch_id,
-            mount_path: mount_path.to_string_lossy().to_string(),
             source_url,
-        })
+            source_base_url,
+        )
     }
 
     fn export_branch_ahr(
@@ -2115,6 +1998,233 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
     }
 }
 
+impl AgentFsSnapshotService {
+    fn create_lazy_import(
+        &self,
+        source_url: String,
+        spec: ParsedImportUrl,
+        token: Option<String>,
+    ) -> ServerResult<CreateAgentFsImportResponse> {
+        let manifest = fetch_source_manifest(
+            &spec.source_base_url,
+            &spec.source_kind,
+            &spec.source_id,
+            &token,
+            spec.source_host_id.as_deref(),
+            spec.proxy_mode.as_deref(),
+        )?;
+        let import_id = Uuid::new_v4().to_string();
+        let mount_path = self.import_mount_path(&import_id);
+        remove_dir_all_if_exists(mount_path.parent().unwrap_or(&mount_path))?;
+        fs::create_dir_all(&mount_path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to create AgentFS import mount '{}': {err}",
+                mount_path.display()
+            ))
+        })?;
+
+        let runtime = Arc::new(ImportedBranchRuntime::new(ImportedBranchRuntimeConfig {
+            import_id: import_id.clone(),
+            branch_id: spec.local_branch_id.clone(),
+            source_base_url: spec.source_base_url,
+            ahr_offline_source: false,
+            token,
+            source_host_id: spec.source_host_id.clone(),
+            proxy_mode: spec.proxy_mode.clone(),
+            manifest,
+            cas: self.cas.clone(),
+        })?);
+        let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
+        let imported = ImportedBranch {
+            import_id: import_id.clone(),
+            branch_id: spec.local_branch_id.clone(),
+            mount_path: mount_path.clone(),
+            runtime,
+            _mount_session: mount_session,
+        };
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        state.imports_by_branch.insert(spec.local_branch_id.clone(), import_id.clone());
+        state.imports.insert(import_id.clone(), imported);
+
+        Ok(CreateAgentFsImportResponse {
+            import_id,
+            branch_id: spec.local_branch_id,
+            mount_path: mount_path.to_string_lossy().to_string(),
+            source_url,
+        })
+    }
+
+    fn create_full_ahr_import(
+        &self,
+        source_url: String,
+        spec: ParsedImportUrl,
+        token: Option<String>,
+    ) -> ServerResult<CreateAgentFsImportResponse> {
+        let payload = self.fetch_source_ahr_payload(&spec, &token)?;
+        validate_full_ahr_payload(&payload)?;
+        self.create_import_from_ahr_payload_internal(
+            payload,
+            spec.local_branch_id,
+            source_url,
+            spec.source_base_url,
+        )
+    }
+
+    fn create_import_from_ahr_payload_internal(
+        &self,
+        payload: AhrSnapshotPayload,
+        branch_id: String,
+        source_url: String,
+        source_base_url: Url,
+    ) -> ServerResult<CreateAgentFsImportResponse> {
+        for blob in payload.blobs.values() {
+            if blob.algorithm != "b3" {
+                return Err(ServerError::BadRequest(format!(
+                    "unsupported AHR snapshot blob algorithm '{}'",
+                    blob.algorithm
+                )));
+            }
+            let write = self
+                .cas
+                .write_blob(
+                    &blob.bytes,
+                    BlobOrigin::Imported {
+                        imported_at: SystemTime::now(),
+                    },
+                )
+                .map_err(|err| {
+                    ServerError::Internal(format!("failed to store AHR snapshot blob: {err}"))
+                })?;
+            if write.hash != blob.hash {
+                return Err(ServerError::BadRequest(format!(
+                    "AHR snapshot blob '{}' failed verification: computed {}",
+                    blob.hash, write.hash
+                )));
+            }
+        }
+
+        let import_id = Uuid::new_v4().to_string();
+        for hash in payload.blobs.keys() {
+            self.cas.pin_blob(hash, &import_id).map_err(|err| {
+                ServerError::Internal(format!("failed to pin AHR snapshot blob: {err}"))
+            })?;
+        }
+
+        let read_evidence = payload.read_evidence.clone();
+        let mount_path = self.import_mount_path(&import_id);
+        remove_dir_all_if_exists(mount_path.parent().unwrap_or(&mount_path))?;
+        fs::create_dir_all(&mount_path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to create AgentFS AHR import mount '{}': {err}",
+                mount_path.display()
+            ))
+        })?;
+
+        let runtime = Arc::new(ImportedBranchRuntime::new(ImportedBranchRuntimeConfig {
+            import_id: import_id.clone(),
+            branch_id: branch_id.clone(),
+            source_base_url,
+            ahr_offline_source: true,
+            token: None,
+            source_host_id: None,
+            proxy_mode: None,
+            manifest: payload.manifest,
+            cas: self.cas.clone(),
+        })?);
+        runtime.set_snapshot_index_evidence(
+            read_evidence.index_entries,
+            read_evidence.indexed_blob_reads,
+        );
+        let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
+        let imported = ImportedBranch {
+            import_id: import_id.clone(),
+            branch_id: branch_id.clone(),
+            mount_path: mount_path.clone(),
+            runtime,
+            _mount_session: mount_session,
+        };
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        state.imports_by_branch.insert(branch_id.clone(), import_id.clone());
+        state.imports.insert(import_id.clone(), imported);
+
+        Ok(CreateAgentFsImportResponse {
+            import_id,
+            branch_id,
+            mount_path: mount_path.to_string_lossy().to_string(),
+            source_url,
+        })
+    }
+
+    fn fetch_source_ahr_payload(
+        &self,
+        spec: &ParsedImportUrl,
+        token: &Option<String>,
+    ) -> ServerResult<AhrSnapshotPayload> {
+        let mut url =
+            spec.source_base_url.join(&spec.source_kind.ahr_path(&spec.source_id)).map_err(
+                |err| ServerError::BadRequest(format!("invalid AgentFS source AHR URL: {err}")),
+            )?;
+        url.query_pairs_mut()
+            .append_pair("includeSnapshot", AgentFsAhrIncludeSnapshot::Full.as_str());
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|err| {
+                ServerError::Internal(format!("failed to create AgentFS AHR import client: {err}"))
+            })?;
+        let request = import_fetch_request(
+            client.get(url).header("Accept", "application/vnd.ah.ahr"),
+            token.as_deref(),
+            spec.source_host_id.as_deref(),
+            spec.proxy_mode.as_deref(),
+        );
+        let response = request.send().map_err(|err| {
+            ServerError::Internal(format!("failed to fetch AgentFS source AHR: {err:?}"))
+        })?;
+        if !response.status().is_success() {
+            return Err(ServerError::Internal(format!(
+                "AgentFS source AHR fetch failed with status {}",
+                response.status()
+            )));
+        }
+        let bytes = response.bytes().map_err(|err| {
+            ServerError::Internal(format!("failed to read AgentFS source AHR response: {err}"))
+        })?;
+
+        let tmp_dir = self.storage_root.join("tmp");
+        fs::create_dir_all(&tmp_dir).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to create AgentFS AHR import temp directory: {err}"
+            ))
+        })?;
+        let temp = tempfile::NamedTempFile::new_in(&tmp_dir).map_err(|err| {
+            ServerError::Internal(format!("failed to create AgentFS AHR import file: {err}"))
+        })?;
+        fs::write(temp.path(), &bytes).map_err(|err| {
+            ServerError::Internal(format!("failed to stage AgentFS source AHR payload: {err}"))
+        })?;
+        AhrSnapshotPayloadReader::new(temp.path())
+            .read_payload()
+            .map_err(|err| {
+                ServerError::Internal(format!("failed to read AgentFS source AHR payload: {err}"))
+            })?
+            .ok_or_else(|| {
+                ServerError::Internal(
+                    "AgentFS source AHR does not contain a SNAPSHOT_MANIFEST payload".to_string(),
+                )
+            })
+    }
+}
+
 #[derive(Debug)]
 struct ParsedImportUrl {
     source_kind: ImportSourceKind,
@@ -2138,6 +2248,47 @@ impl ImportSourceKind {
             Self::Branch => format!("/api/v1/agentfs/branches/{source_id}/manifest"),
             Self::Snapshot => format!("/api/v1/agentfs/snapshots/{source_id}/manifest"),
         }
+    }
+
+    fn ahr_path(self, source_id: &str) -> String {
+        match self {
+            Self::Branch => format!("/api/v1/agentfs/branches/{source_id}/ahr"),
+            Self::Snapshot => format!("/api/v1/agentfs/snapshots/{source_id}/ahr"),
+        }
+    }
+}
+
+fn branch_id_for_ahr_payload(payload: &AhrSnapshotPayload) -> String {
+    if payload.manifest.source_kind == "branch" {
+        payload.manifest.source_id.clone()
+    } else {
+        format!("snapshot-{}", payload.manifest.snapshot_id)
+    }
+}
+
+fn offline_ahr_source_url() -> ServerResult<Url> {
+    Url::parse("http://127.0.0.1:9").map_err(|err| {
+        ServerError::Internal(format!("failed to construct offline AHR source URL: {err}"))
+    })
+}
+
+fn validate_full_ahr_payload(payload: &AhrSnapshotPayload) -> ServerResult<()> {
+    let missing = payload
+        .manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+        .filter(|entry| !payload.blobs.contains_key(&entry.hash))
+        .map(|entry| format!("{} ({})", entry.path, entry.hash))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(ServerError::Internal(format!(
+            "AgentFS source full AHR omitted {} manifest blob(s): {}",
+            missing.len(),
+            missing.join(", ")
+        )))
     }
 }
 
@@ -4783,5 +4934,34 @@ mod tests {
         assert_eq!(resolved.token.as_deref(), Some("direct-token"));
         assert_eq!(resolved.source_host_id, None);
         assert_eq!(resolved.proxy_mode, None);
+    }
+
+    #[test]
+    fn import_fetch_request_applies_auth_and_proxy_headers_for_ahr_fetches() {
+        let client = reqwest::blocking::Client::new();
+        let request = import_fetch_request(
+            client.get("https://proxy.example.com/api/v1/agentfs/branches/branch-1/ahr"),
+            Some("capability-token"),
+            Some("source-host.example"),
+            Some("relay"),
+        )
+        .build()
+        .expect("request builder should succeed");
+
+        let headers = request.headers();
+        assert_eq!(
+            headers
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer capability-token")
+        );
+        assert_eq!(
+            headers.get("X-Agent-Harbor-Source-Host").and_then(|value| value.to_str().ok()),
+            Some("source-host.example")
+        );
+        assert_eq!(
+            headers.get("X-Agent-Harbor-Proxy-Mode").and_then(|value| value.to_str().ok()),
+            Some("relay")
+        );
     }
 }

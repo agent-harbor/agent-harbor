@@ -49,7 +49,7 @@ Every editor extension implements, at minimum, the following surface — derived
 - **Protocol-backed BranchFS views**. Editors also expose branches through host-native virtual-file mechanisms: VS Code `FileSystemProvider` URIs, Emacs file-name handlers / TRAMP-style virtual names, and Vim/Neovim `BufReadCmd` / `BufWriteCmd` handlers plus a daemon-backed directory browser. The BranchFS provider is read/write for mutable branch heads and read-only for immutable snapshots/base revisions or branches opened with read-only tokens. This is the primary way for an editor instance that is not launched inside a branch to inspect and, when permitted, edit local or imported remote Agent Harbor branches.
 - **Daemon-emitted change manifest**. The daemon's `sandbox-diff` endpoint returns a per-file diff between branch heads and remains the canonical refresh signal. The retired `sandbox-retarget` endpoint now returns `410 Gone`; editor work must use BranchFS provider events and `sandbox-diff` instead of OS-level process retargeting. The manifest is _not_ derived from OS-level FS notifications, which are inadequate for this purpose (see [Why an out-of-band manifest](#why-an-out-of-band-manifest)).
 - **Terminal-multiplexer adapter**. For editors that live inside a terminal (Vim, Emacs in `-nw` mode, terminal Neovim), the "open this task in a new editor instance" gesture is routed through the existing [Mux trait + AH adapter](../Terminal-Multiplexers/TUI-Multiplexers-Overview.md). The extension does not spawn terminals itself; it asks the AH multiplexer layer to create a window/tab/pane at the new branch path and launch the editor there.
-- **Cross-machine URLs**. `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs identify branches and snapshots with content-verifiable identifiers that work across machines. Local imports, lazy blob fetch, and the optional AHR-carrying modes (slim VCS-delta and full snapshot) are defined in the [Cross-Machine Branch Sharing spec](../AgentFS/Cross-Machine-Branch-Sharing.md). Each editor extension registers `agent-harbor://fs/...` as a handler. When a remote branch URL needs full native Git/editor/tooling behavior, the daemon should prefer importing a full snapshot-carrying AHR into a local real path; BranchFS protocol URIs remain the fallback for virtual workspaces, lazy previews, read-only imports, and no-materialization cases.
+- **Cross-machine URLs**. `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs identify branches and snapshots with content-verifiable identifiers that work across machines. Local imports, lazy blob fetch, and the optional AHR-carrying modes (slim VCS-delta and full snapshot) are defined in the [Cross-Machine Branch Sharing spec](../AgentFS/Cross-Machine-Branch-Sharing.md). Each editor extension registers `agent-harbor://fs/...` as a handler. When a remote branch URL needs full native Git/editor/tooling behavior, the daemon should call `POST /api/v1/agentfs/imports` with `materializationMode: "full-ahr"` so the receiver daemon pulls the source's full snapshot-carrying AHR and returns a local real path. BranchFS protocol URIs and the default lazy import remain the fallback for virtual workspaces, lazy previews, read-only imports, and no-materialization cases.
 
 ## Protocol-backed branch filesystem research
 
@@ -63,12 +63,13 @@ The 2026-05-18 editor research found enough read/write virtual-filesystem preced
 
 This does not make virtual workspaces identical to local workspaces. The rule is:
 local branch path when the user needs full tool/process parity. For remote
-branches, the daemon should first try AHR-backed import/materialization to
-produce that path when a full payload is available; BranchFS protocol URI remains
-the fallback when the branch is intentionally virtual, lazily previewed,
-read-only, or the current editor was not opened inside the branch. That is still
-a better product model than trying to move an arbitrary editor process into a
-new namespace after launch.
+branches, the daemon should first try receiver-side AHR pull import with
+`materializationMode: "full-ahr"` to produce that path when a full payload is
+available; BranchFS protocol URI and lazy import remain the fallback when the
+branch is intentionally virtual, lazily previewed, read-only, or the current
+editor was not opened inside the branch. That is still a better product model
+than trying to move an arbitrary editor process into a new namespace after
+launch.
 
 ## Branch diff manifest and legacy retarget endpoint
 

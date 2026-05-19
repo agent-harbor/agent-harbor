@@ -154,6 +154,7 @@ async fn e2e_branchfs_remote_write_capability() -> anyhow::Result<()> {
         .create_agentfs_import(&CreateAgentFsImportRequest {
             url: share.url.clone(),
             token: None,
+            materialization_mode: None,
         })
         .await?;
 

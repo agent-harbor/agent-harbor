@@ -286,6 +286,7 @@ async fn e2e_cli_branch_share() -> Result<()> {
         .create_agentfs_import(&CreateAgentFsImportRequest {
             url: share_url.clone(),
             token: None,
+            materialization_mode: None,
         })
         .await
         .context("importing CLI share URL into second daemon")?;
@@ -320,6 +321,7 @@ async fn e2e_cli_branch_share() -> Result<()> {
         .create_agentfs_import(&CreateAgentFsImportRequest {
             url: expiring_url.trim().to_string(),
             token: None,
+            materialization_mode: None,
         })
         .await;
     assert!(

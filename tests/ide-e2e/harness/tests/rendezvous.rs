@@ -129,6 +129,7 @@ async fn e2e_rendezvous_resolves_host() -> Result<()> {
         .create_agentfs_import(&CreateAgentFsImportRequest {
             url: import_url.clone(),
             token: None,
+            materialization_mode: None,
         })
         .await
         .with_context(|| format!("importing via rendezvous URL {import_url}"))?;

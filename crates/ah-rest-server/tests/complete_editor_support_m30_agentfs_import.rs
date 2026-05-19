@@ -346,6 +346,7 @@ async fn import_branch(
                 urlencoding::encode(source_base_url)
             ),
             token: None,
+            materialization_mode: None,
         })
         .await
         .map_err(Into::into)
@@ -363,6 +364,7 @@ async fn import_snapshot(
                 urlencoding::encode(source_base_url)
             ),
             token: None,
+            materialization_mode: None,
         })
         .await
         .map_err(Into::into)

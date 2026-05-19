@@ -252,6 +252,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             AgentFsMaterializationStatus,
             AgentFsFetchStatus,
             AgentFsBranchStatusResponse,
+            AgentFsImportMaterializationMode,
             CreateAgentFsImportRequest,
             CreateAgentFsImportResponse,
             DeleteAgentFsImportResponse,

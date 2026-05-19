@@ -4453,6 +4453,8 @@ export interface AgentFsImportEvidence {
   manifestHash: string;
   sourceBlobRequests: number;
   localBlobHits: number;
+  snapshotIndexEntries?: number;
+  snapshotIndexBlobReads?: number;
   verifiedBlobs: AgentFsVerifiedBlobEvidence[];
   errors: AgentFsImportErrorEvidence[];
 }
@@ -4483,9 +4485,12 @@ export interface AgentFsPrefetchResponse {
   alreadyLocalBlobs: number;
 }
 
+export type AgentFsImportMaterializationMode = 'lazy' | 'full-ahr';
+
 export interface CreateAgentFsImportRequest {
   url: string;
   token?: string;
+  materializationMode?: AgentFsImportMaterializationMode;
 }
 
 export interface CreateAgentFsImportResponse {

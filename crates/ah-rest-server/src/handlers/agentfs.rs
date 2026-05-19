@@ -22,7 +22,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderName, HeaderValue,
-        header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG},
+        header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG},
     },
     response::{IntoResponse, Response},
 };
@@ -244,6 +244,7 @@ fn ahr_response(export: AgentFsAhrExport) -> ServerResult<Response> {
     let mut response = Body::from(export.bytes).into_response();
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(AHR_CONTENT_TYPE));
+    headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
     headers.insert(
         CONTENT_LENGTH,
         HeaderValue::from_str(&content_length.to_string()).map_err(|err| {
