@@ -2306,6 +2306,20 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
 
+    struct FailingTranscriptionProvider;
+
+    impl ah_voice::transcription::TranscriptionProvider for FailingTranscriptionProvider {
+        fn backend_id(&self) -> &str {
+            "failing-transcription-provider"
+        }
+
+        fn transcribe(&self, _wav_data: &[u8]) -> ah_voice::Result<String> {
+            Err(ah_voice::VoiceError::Transcription(
+                "fixture ASR backend unavailable".to_owned(),
+            ))
+        }
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
@@ -2313,6 +2327,12 @@ mod tests {
 
     impl EnvVarGuard {
         fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn set_str(key: &'static str, value: &str) -> Self {
             let previous = std::env::var_os(key);
             std::env::set_var(key, value);
             Self { key, previous }
@@ -2439,6 +2459,9 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn voice_prompt_file_transcript_is_launched_task_content_with_mock_manager() {
+        let ah_home_dir = reset_ah_home().expect("reset AH_HOME for voice launch test");
+        let (_temp_home, repo_dir, _remote_dir) =
+            setup_git_repo_integration().expect("setup voice launch git repo");
         let temp_dir = TempDir::new().unwrap();
         let audio_path = temp_dir.path().join("voice-prompt-launch.wav");
         let wav_data = ah_voice::AudioRecorder::encode_wav(&[0.0; 1_600], 16_000)
@@ -2463,56 +2486,114 @@ mod tests {
                 "Harbor, please launch the transcribed task",
             )),
         );
+        let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
         args.voice_required_leader = Some("Harbor, please".to_string());
+        args.branch = Some("voice-prompt-launch-test".to_string());
+        args.non_interactive = true;
+        args.push_to_remote = Some("false".to_string());
+        args.assume_yes = true;
 
-        let prompt_content = args
-            .get_prompt_content()
+        args.run(
+            None,
+            Some(repo_dir.path().to_string_lossy().to_string()),
+            crate::tui::FsSnapshotsType::Disable,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "voice prompt file should launch through TaskCreateArgs::run: {err:#}; log={}",
+                log_path.display()
+            )
+        });
+
+        let db = Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant)
+            .list()
             .await
-            .expect("voice prompt file should transcribe through compatibility provider")
-            .expect("voice prompt content is present");
-        let processed_prompt = TaskCreateArgs::process_prompt(&prompt_content, "#");
-        assert_eq!(processed_prompt, "launch the transcribed task");
-
-        let manager = MockRestClient::with_delay(0);
-        let params = TaskLaunchParams::builder()
-            .starting_point(StartingPoint::RepositoryBranch {
-                repository: temp_dir.path().to_string_lossy().to_string(),
-                branch: "main".to_string(),
-            })
-            .working_copy_mode(WorkingCopyMode::InPlace)
-            .description(processed_prompt.clone())
-            .agents(vec![AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "default".to_string(),
-                count: 1,
-                settings: HashMap::new(),
-                display_name: None,
-                acp_stdio_launch_command: None,
-            }])
-            .agent_type(AgentSoftware::Codex)
-            .task_id("voice-prompt-launch-test".to_string())
-            .build()
-            .expect("build mock launch params from transcribed voice prompt");
-        let result = manager.launch_task(params).await;
-        assert!(
-            matches!(result, TaskLaunchResult::Success { .. }),
-            "mock manager should accept transcribed prompt launch, log={}",
-            log_path.display()
-        );
-
-        let launched = manager.get_launched_tasks().await;
-        assert_eq!(launched.len(), 1, "log={}", log_path.display());
+            .expect("list voice launch sessions");
+        assert_eq!(sessions.len(), 1, "log={}", log_path.display());
+        let task_record = ah_local_db::TaskLaunchParamsStore::new(db.pool(), &tenant)
+            .get_by_session(&sessions[0].id)
+            .await
+            .expect("read voice launch task params")
+            .expect("voice launch task params exist");
         assert_eq!(
-            launched[0].title,
-            processed_prompt,
+            task_record.prompt,
+            "launch the transcribed task",
             "log={}",
             log_path.display()
         );
+        drop(ah_home_dir);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn voice_prompt_file_transcription_failure_does_not_route_to_manager() {
+        let ah_home_dir = reset_ah_home().expect("reset AH_HOME for voice failure test");
+        let (_temp_home, repo_dir, _remote_dir) =
+            setup_git_repo_integration().expect("setup voice failure git repo");
+        let temp_dir = TempDir::new().unwrap();
+        let audio_path = temp_dir.path().join("voice-prompt-transcription-failure.wav");
+        let wav_data = ah_voice::AudioRecorder::encode_wav(&[0.0; 1_600], 16_000)
+            .expect("encode transcription failure test WAV");
+        fs::write(&audio_path, wav_data).expect("write transcription failure test WAV");
+
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir).expect("create task test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "voice_prompt_file_transcription_failure_does_not_route_to_manager-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        fs::write(&log_path, format!("audio_path={}\n", audio_path.display()))
+            .expect("write task test log");
+
+        let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
+            std::sync::Arc::new(FailingTranscriptionProvider),
+        );
+        let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
+        let mut args = base_task_args();
+        args.voice_prompt_file = Some(audio_path);
+        args.voice_required_leader = Some("Harbor, please".to_string());
+        args.branch = Some("voice-prompt-transcription-failure-test".to_string());
+        args.non_interactive = true;
+        args.push_to_remote = Some("false".to_string());
+        args.assume_yes = true;
+
+        let err = args
+            .run(
+                None,
+                Some(repo_dir.path().to_string_lossy().to_string()),
+                crate::tui::FsSnapshotsType::Disable,
+            )
+            .await
+            .expect_err("transcription failure must abort before launch routing");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Transcription failed")
+                && message.contains("fixture ASR backend unavailable"),
+            "unexpected transcription error: {message}; log={}",
+            log_path.display()
+        );
+        let db = Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        assert_eq!(
+            ah_local_db::SessionStore::new(db.pool(), &tenant)
+                .list()
+                .await
+                .expect("list sessions after transcription failure")
+                .len(),
+            0,
+            "routing must not create a session after transcription failure; log={}",
+            log_path.display()
+        );
+        drop(ah_home_dir);
     }
 
     #[tokio::test]

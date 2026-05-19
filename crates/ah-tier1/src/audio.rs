@@ -884,6 +884,7 @@ fn validate_non_empty(label: &str, value: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::fs::{self, File};
     use std::io::Write;
     use std::process::ExitStatus;
@@ -992,14 +993,22 @@ mod tests {
 
     struct RecordingCommandRunner {
         calls: Mutex<Vec<(PathBuf, Option<String>)>>,
-        status: ExitStatus,
+        outcomes: Mutex<VecDeque<RunnerOutcome>>,
+        default_outcome: RunnerOutcome,
+    }
+
+    #[derive(Clone)]
+    enum RunnerOutcome {
+        Exit(ExitStatus),
+        CommandError(String),
     }
 
     impl Default for RecordingCommandRunner {
         fn default() -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
-                status: success_status(),
+                outcomes: Mutex::new(VecDeque::new()),
+                default_outcome: RunnerOutcome::Exit(success_status()),
             }
         }
     }
@@ -1008,22 +1017,53 @@ mod tests {
         fn failing() -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
-                status: failure_status(),
+                outcomes: Mutex::new(VecDeque::new()),
+                default_outcome: RunnerOutcome::Exit(failure_status()),
+            }
+        }
+
+        fn with_outcomes(outcomes: impl IntoIterator<Item = RunnerOutcome>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                outcomes: Mutex::new(outcomes.into_iter().collect()),
+                default_outcome: RunnerOutcome::Exit(success_status()),
             }
         }
 
         fn calls(&self) -> Vec<(PathBuf, Option<String>)> {
             self.calls.lock().expect("runner calls lock").clone()
         }
+
+        fn record_call(
+            &self,
+            wav_path: &Path,
+            leader_phrase: Option<&str>,
+        ) -> anyhow::Result<ExitStatus> {
+            assert!(
+                wav_path.exists(),
+                "runner invoked after capture artifact was removed: {}",
+                wav_path.display()
+            );
+            self.calls
+                .lock()
+                .expect("runner calls lock")
+                .push((wav_path.to_path_buf(), leader_phrase.map(str::to_owned)));
+            match self
+                .outcomes
+                .lock()
+                .expect("runner outcomes lock")
+                .pop_front()
+                .unwrap_or_else(|| self.default_outcome.clone())
+            {
+                RunnerOutcome::Exit(status) => Ok(status),
+                RunnerOutcome::CommandError(message) => Err(anyhow!(message)),
+            }
+        }
     }
 
     impl AudioCommandRunner for RecordingCommandRunner {
         fn run_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<ExitStatus> {
-            self.calls
-                .lock()
-                .expect("runner calls lock")
-                .push((wav_path.to_path_buf(), None));
-            Ok(self.status)
+            self.record_call(wav_path, None)
         }
 
         fn run_voice_prompt_file_with_required_leader(
@@ -1031,11 +1071,7 @@ mod tests {
             wav_path: &Path,
             leader_phrase: &str,
         ) -> anyhow::Result<ExitStatus> {
-            self.calls
-                .lock()
-                .expect("runner calls lock")
-                .push((wav_path.to_path_buf(), Some(leader_phrase.to_string())));
-            Ok(self.status)
+            self.record_call(wav_path, Some(leader_phrase))
         }
     }
 
@@ -1216,6 +1252,17 @@ mod tests {
                 AudioEntryEvent::Error(_) | AudioEntryEvent::Sent { .. } => None,
             })
             .collect()
+    }
+
+    fn wait_until(label: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if done() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {label}");
     }
 
     #[cfg(unix)]
@@ -1415,6 +1462,16 @@ mod tests {
         assert_eq!(capture.calls(), 1);
         assert_eq!(runner.calls().len(), 1);
         assert_eq!(runner.calls()[0].1, None);
+        let sent_path = events
+            .iter()
+            .find_map(|event| match event {
+                AudioEntryEvent::Sent { wav_path } => Some(wav_path.clone()),
+                AudioEntryEvent::State(_) | AudioEntryEvent::Error(_) => None,
+            })
+            .expect("sent event carries capture artifact path");
+        wait_until("successful capture artifact discard", || {
+            !sent_path.exists()
+        });
     }
 
     #[test]
@@ -1546,13 +1603,20 @@ mod tests {
 
         assert_eq!(capture.calls(), 1);
         assert_eq!(runner.calls().len(), 0);
+        assert_eq!(
+            states(&events),
+            vec![TrayAudioState::Capturing, TrayAudioState::Cancelled]
+        );
+        assert!(!events.iter().any(|event| matches!(event, AudioEntryEvent::Sent { .. })));
     }
 
     #[test]
-    fn controller_capture_backend_error_reports_failed_without_runner() {
+    fn controller_microphone_denied_reports_failed_without_runner_or_artifact() {
         let mut log =
-            TestLog::new("controller_capture_backend_error_reports_failed_without_runner");
-        let capture = Arc::new(RecordingAudioCapture::failing("fixture capture failure"));
+            TestLog::new("controller_microphone_denied_reports_failed_without_runner_or_artifact");
+        let capture = Arc::new(RecordingAudioCapture::failing(
+            "microphone permission denied by desktop portal",
+        ));
         let runner = Arc::new(RecordingCommandRunner::default());
         let (event_tx, event_rx) = mpsc::channel();
         let controller = AudioEntryController::spawn_with_capture(
@@ -1564,8 +1628,8 @@ mod tests {
 
         controller.send(AudioEntryCommand::HoldToTalkPressed);
         let mut events = wait_for_state(&event_rx, TrayAudioState::Failed);
-        events.extend(wait_for_event(&event_rx, "capture backend error", |event| {
-            matches!(event, AudioEntryEvent::Error(error) if error == "fixture capture failure")
+        events.extend(wait_for_event(&event_rx, "microphone denied error", |event| {
+            matches!(event, AudioEntryEvent::Error(error) if error.contains("microphone permission denied"))
         }));
         controller.send(AudioEntryCommand::HoldToTalkReleased);
         log.write(format!("error_events={events:?}"));
@@ -1576,6 +1640,76 @@ mod tests {
         );
         assert_eq!(capture.calls(), 1);
         assert_eq!(runner.calls().len(), 0);
+        assert!(!events.iter().any(|event| matches!(event, AudioEntryEvent::Sent { .. })));
+    }
+
+    #[test]
+    fn controller_daemon_route_failure_retains_failed_artifact_and_next_retry_discards_success() {
+        let mut log = TestLog::new(
+            "controller_daemon_route_failure_retains_failed_artifact_and_next_retry_discards_success",
+        );
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::with_outcomes([
+            RunnerOutcome::CommandError(
+                "failed to connect to daemon control socket for voice task routing".to_owned(),
+            ),
+            RunnerOutcome::Exit(success_status()),
+        ]));
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture(
+            test_voice_config(false),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Capturing);
+        controller.send(AudioEntryCommand::HoldToTalkReleased);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Failed));
+        events.extend(wait_for_event(&event_rx, "daemon route failure", |event| {
+            matches!(event, AudioEntryEvent::Error(error) if error.contains("daemon control socket"))
+        }));
+        let first_artifact = runner
+            .calls()
+            .first()
+            .map(|(path, _)| path.clone())
+            .expect("failed route attempt calls runner with artifact");
+        assert!(
+            first_artifact.exists(),
+            "failed route artifact must remain retryable at {}",
+            first_artifact.display()
+        );
+
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Capturing));
+        controller.send(AudioEntryCommand::HoldToTalkReleased);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Sent));
+        events.extend(wait_for_event(&event_rx, "retry sent artifact", |event| {
+            matches!(event, AudioEntryEvent::Sent { .. })
+        }));
+        log.write(format!("retry_events={events:?}"));
+
+        let calls = runner.calls();
+        assert_eq!(capture.calls(), 2);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, None);
+        assert_eq!(calls[1].1, None);
+        assert!(calls[0].0.exists());
+        wait_until("successful retry artifact discard", || !calls[1].0.exists());
+        assert_eq!(
+            states(&events),
+            vec![
+                TrayAudioState::Capturing,
+                TrayAudioState::Processing,
+                TrayAudioState::Transmitting,
+                TrayAudioState::Failed,
+                TrayAudioState::Capturing,
+                TrayAudioState::Processing,
+                TrayAudioState::Transmitting,
+                TrayAudioState::Sent,
+            ]
+        );
     }
 
     #[test]

@@ -1296,10 +1296,29 @@ Acceptance checklist (M12i):
       +0 FDs, and 0.0000% CPU; always-on +5,545,984 bytes RSS, +3 threads,
       +0 FDs, and 2.0000% CPU. See
       [Linux-Desktop-Audio-Entry.md](../Research/Linux-Desktop-Audio-Entry.md).
-- [ ] L9g Regression coverage includes the manager-routing success path, empty
+- [x] L9g Regression coverage includes the manager-routing success path, empty
       or silent capture, microphone-denied failure, transcription failure,
       daemon startup/routing failure, and retry/discard behavior without ignored
-      or weakened tests.
+      or weakened tests. **Completed 2026-05-19:** strengthened the existing
+      Tier-1 controller and `ah task --voice-prompt-file` tests instead of
+      adding shallow duplicates. Coverage now proves: successful hold-to-talk
+      handoff reaches the shared CLI runner and discards the capture artifact
+      under `save_audio=false`; empty capture emits `Cancelled` and never calls
+      the runner; microphone-denied capture emits `Failed` and never produces a
+      send artifact; CLI transcription failure aborts before any manager launch;
+      daemon/control-socket routing failure emits `Failed`, retains the failed
+      WAV for retry, and a subsequent retry invokes the runner exactly once more
+      and discards the successful retry artifact. The voice task success and
+      transcription-failure tests now drive `TaskCreateArgs::run` so the
+      transcribed prompt is verified in the persisted launch record and
+      transcription errors are verified before any session/launch record is
+      created. Added/run:
+      `audio::tests::controller_daemon_route_failure_retains_failed_artifact_and_next_retry_discards_success`,
+      `audio::tests::controller_microphone_denied_reports_failed_without_runner_or_artifact`,
+      strengthened `audio::tests::controller_press_release_sends_audible_capture_through_runner`,
+      strengthened `audio::tests::controller_empty_capture_cancelled_without_manager_send`,
+      `task::tests::voice_prompt_file_transcription_failure_does_not_route_to_manager`,
+      and existing `task::tests::voice_prompt_file_transcript_is_launched_task_content_with_mock_manager`.
 
 #### M13 — Migrate consumers to the daemon-mediated flow
 
