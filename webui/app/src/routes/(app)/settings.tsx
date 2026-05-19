@@ -32,6 +32,7 @@ import {
   type VoiceCaptureChunk,
   type VoiceCaptureController,
 } from '~/lib/voice/audio-capture';
+import { createAssistantAudioPlayback } from '~/lib/voice/assistant-audio-playback';
 import type {
   VoiceAudioMode,
   VoiceCallConnectionState,
@@ -272,6 +273,7 @@ function VoiceSettings() {
   const [userPreferences] = createResource(() => apiClient.getUserPreferences());
   const [ttsBackends] = createResource(() => apiClient.getVoiceTtsBackends());
   let activeCaptureController: VoiceCaptureController | null = null;
+  const assistantAudioPlayback = createAssistantAudioPlayback();
   let nextVoiceChunkSequence = 0;
   let chunkUploadQueue: Promise<VoiceCallChunkResponse | undefined> = Promise.resolve(undefined);
   const ttsEngines = createMemo(() =>
@@ -378,7 +380,7 @@ function VoiceSettings() {
     });
   };
 
-  const appendVoiceCallEventsToTranscript = (events: readonly VoiceCallEventResponse[]) => {
+  const handleVoiceCallEvents = (events: readonly VoiceCallEventResponse[]) => {
     const transcriptSegments: TranscriptSegment[] = [];
     for (const event of events) {
       if (event.type === 'userTurn') {
@@ -392,6 +394,7 @@ function VoiceSettings() {
         }
         setStatus(event.userRequestedEnd ? 'ended' : 'thinking');
       } else if (event.type === 'assistantAudio') {
+        void assistantAudioPlayback.play(event).catch(() => undefined);
         if (event.text.trim().length > 0) {
           transcriptSegments.push({
             speaker: 'agent',
@@ -426,7 +429,7 @@ function VoiceSettings() {
           last,
         });
         nextVoiceChunkSequence = Math.max(nextVoiceChunkSequence, response.nextSequence);
-        appendVoiceCallEventsToTranscript(response.events);
+        handleVoiceCallEvents(response.events);
         updateCallStateFromChunkResponse(response, response.closed ? 'ended' : status());
         return response;
       });
@@ -559,6 +562,7 @@ function VoiceSettings() {
   };
 
   const stopVoiceCall = async () => {
+    assistantAudioPlayback.stop();
     const activeCallId = callState().callId;
     if (!activeCallId || callState().closed) {
       const controller = activeCaptureController;
@@ -595,7 +599,7 @@ function VoiceSettings() {
       }
       attemptedFinalize = true;
       const response = await apiClient.finalizeVoiceCall(activeCallId);
-      appendVoiceCallEventsToTranscript(response.events);
+      handleVoiceCallEvents(response.events);
       setStatus('ended');
       setCallState(callStateFromFinalizeResponse(response, 'ended'));
     } catch {
@@ -610,6 +614,15 @@ function VoiceSettings() {
         terminalReason: 'finalize failed',
       });
     }
+  };
+
+  const interruptAssistantPlayback = () => {
+    assistantAudioPlayback.stop();
+    setStatus('interrupted');
+    setCallState({
+      ...callState(),
+      connectionState: 'interrupted',
+    });
   };
 
   createEffect(() => {
@@ -715,6 +728,7 @@ function VoiceSettings() {
     const controller = activeCaptureController;
     activeCaptureController = null;
     void controller?.stop();
+    assistantAudioPlayback.dispose();
   });
 
   return (
@@ -759,7 +773,7 @@ function VoiceSettings() {
           setScreenMode('off');
           updateVoicePreferences({ screen_context_mode: 'off' });
         }}
-        onInterruptPlayback={() => setStatus('interrupted')}
+        onInterruptPlayback={interruptAssistantPlayback}
         onTtsEngineChange={engineId => {
           const engine = ttsEngines().find(engine => engine.id === engineId);
           if (!engine) {

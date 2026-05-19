@@ -64,8 +64,51 @@ Remaining gaps:
 
 - This is REST WAV chunk streaming from the browser, not a WebRTC transport.
   WebRTC media transport remains pending.
-- Low-latency assistant audio playback, barge-in, and interrupt propagation are
+- Browser playback for assistant audio returned by REST was completed in the
+  follow-up WebUI assistant audio playback slice below. Low-latency WebRTC
+  audio output streaming, true barge-in, and manager interrupt propagation are
   still pending.
+- Transport-specific Telegram and Slack voice/call adapters remain pending.
+
+## Post-L10 WebUI Assistant Audio Playback Slice
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added a WebUI assistant-audio playback helper that decodes real
+  `assistantAudio` REST event payloads (`audioBase64` plus `contentType`),
+  plays them through browser `Audio` object URLs, queues playback requests
+  deterministically, and revokes object URLs on completion, stop, or disposal.
+- The helper treats missing payloads and unsupported browser media/object-URL
+  APIs as no-op playback results, so playback failures do not break an active
+  persistent manager call.
+- Wired the settings voice tab to play assistant audio returned in REST chunk
+  and finalize response `events` while continuing to render returned event text
+  into the transcript.
+- Stop call and component cleanup now stop assistant playback and release
+  playback resources. The existing interrupt action now stops current assistant
+  playback and moves the UI to an interrupted state without stopping microphone
+  capture or closing the REST call.
+- Added focused unit coverage for the playback helper and settings route
+  coverage for start/chunk/finalize assistant-audio playback, interruption, stop
+  cleanup, and playback failure isolation.
+
+Changed files for this slice:
+
+- `webui/app/src/lib/voice/assistant-audio-playback.ts`
+- `webui/app/src/lib/voice/__tests__/assistant-audio-playback.test.ts`
+- `webui/app/src/routes/(app)/settings.tsx`
+- `webui/app/src/routes/(app)/__tests__/settings.test.tsx`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Remaining gaps:
+
+- This is playback of complete audio payloads returned by REST responses, not
+  low-latency WebRTC audio-output streaming.
+- Interrupt currently stops local browser playback only; true barge-in,
+  upstream manager interruption, and communication-channel adapters remain
+  pending.
 - Transport-specific Telegram and Slack voice/call adapters remain pending.
 
 ## Post-L10 WebUI Persistent Voice Call Controls Slice

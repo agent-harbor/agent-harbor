@@ -14,6 +14,9 @@ const startVoiceCall = vi.hoisted(() => vi.fn());
 const pushVoiceCallChunk = vi.hoisted(() => vi.fn());
 const finalizeVoiceCall = vi.hoisted(() => vi.fn());
 const startBrowserVoiceCapture = vi.hoisted(() => vi.fn());
+const playAssistantAudio = vi.hoisted(() => vi.fn());
+const stopAssistantAudioPlayback = vi.hoisted(() => vi.fn());
+const disposeAssistantAudioPlayback = vi.hoisted(() => vi.fn());
 
 interface MockCaptureChunk {
   audioBase64: string;
@@ -47,6 +50,14 @@ vi.mock('~/lib/voice/audio-capture', () => ({
   startBrowserVoiceCapture,
 }));
 
+vi.mock('~/lib/voice/assistant-audio-playback', () => ({
+  createAssistantAudioPlayback: () => ({
+    play: playAssistantAudio,
+    stop: stopAssistantAudioPlayback,
+    dispose: disposeAssistantAudioPlayback,
+  }),
+}));
+
 import Settings from '../settings';
 
 describe('Settings voice surface', () => {
@@ -64,6 +75,7 @@ describe('Settings voice surface', () => {
       maxDurationMs: 600000,
       maxAudioBytes: 10485760,
     });
+    playAssistantAudio.mockResolvedValue(true);
     pushVoiceCallChunk.mockImplementation(
       (
         callId: string,
@@ -340,6 +352,7 @@ describe('Settings voice surface', () => {
     expect(screen.getByTestId('permission-microphone').textContent).toContain('Microphone granted');
 
     await fireEvent.click(screen.getByTestId('stop-audio-button'));
+    expect(stopAssistantAudioPlayback).toHaveBeenCalledTimes(1);
     await waitFor(() => {
       expect(finalizeVoiceCall).toHaveBeenCalledWith('call-webui-settings');
     });
@@ -446,7 +459,168 @@ describe('Settings voice surface', () => {
     expect(screen.getByTestId('transcript-history').textContent).toContain(
       'Current task summary is ready.',
     );
+    expect(playAssistantAudio).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'assistantAudio',
+        audioBase64: 'UklGRg==',
+        contentType: 'audio/wav',
+      }),
+    );
     expect(screen.getByTestId('voice-call-state').textContent).toContain('next chunk 2');
+  });
+
+  it('plays assistant audio returned by finalize responses', async () => {
+    finalizeVoiceCall.mockResolvedValue({
+      callId: 'call-webui-settings',
+      closed: true,
+      nextSequence: 0,
+      completedTurns: 1,
+      terminalReason: 'clientClosed',
+      events: [
+        {
+          type: 'assistantAudio',
+          turnIndex: 1,
+          text: 'Call closed.',
+          audioBase64: 'UklGRkZJTkFM',
+          contentType: 'audio/wav',
+          audioBytes: 96,
+          audioBlake3: 'final-assistant-hash',
+          sampleRateHz: 16000,
+          durationMs: 200,
+          artifactIds: [],
+        },
+        { type: 'ended', reason: 'clientClosed', completedTurns: 1 },
+      ],
+    });
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await fireEvent.click(screen.getByTestId('start-audio-button'));
+    await waitFor(() => {
+      expect(startBrowserVoiceCapture).toHaveBeenCalledTimes(1);
+    });
+    expect(playAssistantAudio).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByTestId('stop-audio-button'));
+
+    await waitFor(() => {
+      expect(playAssistantAudio).toHaveBeenCalledWith(
+        expect.objectContaining({
+          audioBase64: 'UklGRkZJTkFM',
+          contentType: 'audio/wav',
+        }),
+      );
+    });
+    expect(stopAssistantAudioPlayback).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('transcript-history').textContent).toContain('Call closed.');
+  });
+
+  it('interrupts assistant playback without stopping microphone capture or the call', async () => {
+    pushVoiceCallChunk.mockResolvedValue({
+      callId: 'call-webui-settings',
+      accepted: true,
+      last: false,
+      nextSequence: 1,
+      audioBytes: 44,
+      audioBlake3: 'chunk-0',
+      closed: false,
+      events: [
+        {
+          type: 'assistantAudio',
+          turnIndex: 0,
+          text: 'Interruptible reply.',
+          audioBase64: 'UklGRg==',
+          contentType: 'audio/wav',
+          audioBytes: 128,
+          audioBlake3: 'assistant-hash',
+          sampleRateHz: 16000,
+          durationMs: 300,
+          artifactIds: [],
+        },
+      ],
+    });
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await fireEvent.click(screen.getByTestId('start-audio-button'));
+    await waitFor(() => {
+      expect(startBrowserVoiceCapture).toHaveBeenCalledTimes(1);
+    });
+    latestCaptureOptions?.onChunk({
+      audioBase64: 'UklGRiQAAAA=',
+      contentType: 'audio/wav',
+      sampleRateHz: 16000,
+      sampleCount: 16000,
+    });
+    await waitFor(() => {
+      expect(playAssistantAudio).toHaveBeenCalledTimes(1);
+    });
+
+    await fireEvent.click(screen.getByTestId('interrupt-playback-button'));
+
+    expect(stopAssistantAudioPlayback).toHaveBeenCalledTimes(1);
+    expect(stopCapture).not.toHaveBeenCalled();
+    expect(finalizeVoiceCall).not.toHaveBeenCalled();
+    expect(screen.getByTestId('voice-call-state').textContent).toContain('Interrupted');
+  });
+
+  it('keeps the call active when assistant audio playback rejects', async () => {
+    playAssistantAudio.mockRejectedValue(new Error('autoplay blocked'));
+    pushVoiceCallChunk.mockResolvedValue({
+      callId: 'call-webui-settings',
+      accepted: true,
+      last: false,
+      nextSequence: 1,
+      audioBytes: 44,
+      audioBlake3: 'chunk-0',
+      closed: false,
+      events: [
+        {
+          type: 'assistantAudio',
+          turnIndex: 0,
+          text: 'Playback may be blocked.',
+          audioBase64: 'UklGRg==',
+          contentType: 'audio/wav',
+          audioBytes: 128,
+          audioBlake3: 'assistant-hash',
+          sampleRateHz: 16000,
+          durationMs: 300,
+          artifactIds: [],
+        },
+      ],
+    });
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await fireEvent.click(screen.getByTestId('start-audio-button'));
+    await waitFor(() => {
+      expect(startBrowserVoiceCapture).toHaveBeenCalledTimes(1);
+    });
+
+    latestCaptureOptions?.onChunk({
+      audioBase64: 'UklGRiQAAAA=',
+      contentType: 'audio/wav',
+      sampleRateHz: 16000,
+      sampleCount: 16000,
+    });
+
+    await waitFor(() => {
+      expect(playAssistantAudio).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByTestId('voice-call-state').textContent).toContain('call-webui-settings');
+    expect(screen.getByTestId('voice-call-state').textContent).not.toContain('Error');
   });
 
   it('finalizes the opened REST call and shows an error when microphone capture fails', async () => {
