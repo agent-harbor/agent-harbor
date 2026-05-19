@@ -51,18 +51,25 @@ Implemented:
   session with `userRequested`.
 - Added deterministic manager-thinking coverage linked to a live call id:
   reports persist to durable context and memory files, denied interventions are
-  audited without consent, and explicitly consented interventions are audited
-  and linked back to the call.
+  audited without consent, and explicitly consented `pauseTask` interventions
+  are applied through the task pause lifecycle and linked back to the call.
 
 Remaining:
 
-- The manager-thinking intervention endpoint records and audits explicitly
-  consented mutating interventions, but it does not yet apply an actual task
-  pause through the task lifecycle API. The VMC6 test asserts the durable audit
-  and call linkage honestly instead of pretending the task mutation was
-  executed.
 - The real-model unified E2E remains complementary coverage for the local audio
   loop. It was not run for this deterministic synthetic call slice.
+
+Follow-up:
+
+- Added first supported manager-thinking mutating intervention:
+  consented, non-dry-run `pauseTask` requests targeting `ah://tasks/{task_id}`
+  now reuse the existing task pause lifecycle. The endpoint rejects
+  query/fragment/nested task targets and only treats consent as authorization
+  when the intervention declares that consent is required. The VMC6 regression
+  test seeds a running task session, proves denied, dry-run, malformed-target,
+  and consent-flag-without-consent-requirement attempts do not mutate it, then
+  proves explicit consent pauses the session and keeps the intervention audit
+  linked to the live call.
 
 Changed files for this slice:
 

@@ -5,12 +5,13 @@
 
 use crate::{
     error::{ServerError, ServerResult},
+    handlers::tasks::pause_task_lifecycle,
     state::{
         AppState, ManagerThinkingAssistant, ManagerThinkingIntervention, ManagerThinkingReport,
     },
 };
 use ah_local_db::{TaskId, TaskStore, TenantContext};
-use ah_rest_api_contract::ContextFile;
+use ah_rest_api_contract::{ContextFile, TaskControlStatus};
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -279,6 +280,7 @@ pub async fn post_thinking_report(
 }
 
 pub async fn post_thinking_intervention(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(assistant_id): Path<String>,
     Json(request): Json<ThinkingAssistantInterventionRequest>,
@@ -290,11 +292,12 @@ pub async fn post_thinking_intervention(
     let now = now_ms();
     let safe_read_only = assistant.read_only && is_read_only_action(&request.action);
     let standing_authorized = has_standing_authorization(&assistant, &request);
+    let explicit_consent = request.requires_consent && request.consent_granted;
     let consent_basis = if request.dry_run {
         "dry-run".to_string()
     } else if safe_read_only {
         "read-only".to_string()
-    } else if request.requires_consent && request.consent_granted {
+    } else if explicit_consent {
         "explicit-consent".to_string()
     } else if standing_authorized {
         "standing-authorization".to_string()
@@ -303,7 +306,7 @@ pub async fn post_thinking_intervention(
     };
     let allowed = request.dry_run
         || safe_read_only
-        || request.consent_granted
+        || explicit_consent
         || (!request.requires_consent
             && assistant.read_only
             && is_read_only_action(&request.action))
@@ -315,7 +318,18 @@ pub async fn post_thinking_intervention(
     } else {
         Some("mutating intervention is outside this assistant's authorization".to_string())
     };
-    let applied = allowed && safe_read_only && !request.dry_run;
+    let mut applied = allowed && safe_read_only && !request.dry_run;
+    let mut post_audit_error = None;
+    if allowed && !request.dry_run {
+        match apply_supported_intervention(&tenant_ctx, &state, &assistant, &request).await {
+            Ok(was_applied) => {
+                applied = applied || was_applied;
+            }
+            Err(err) => {
+                post_audit_error = Some(err);
+            }
+        }
+    }
     let intervention = ManagerThinkingIntervention {
         intervention_id: uuid::Uuid::new_v4().to_string(),
         attempted_at_ms: now,
@@ -341,10 +355,73 @@ pub async fn post_thinking_intervention(
     if let Some(reason) = denial_reason {
         return Err(ServerError::Forbidden(reason));
     }
+    if let Some(err) = post_audit_error {
+        return Err(err);
+    }
     Ok(Json(InterventionAttemptResponse {
         assistant: assistant_response(&assistant, now),
         intervention: intervention_response(&intervention),
     }))
+}
+
+async fn apply_supported_intervention(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    assistant: &ManagerThinkingAssistant,
+    request: &ThinkingAssistantInterventionRequest,
+) -> ServerResult<bool> {
+    if request.action != "pauseTask" {
+        return Ok(false);
+    }
+
+    let task_id = resolve_pause_task_target(assistant, &request.target_uri)?;
+    let (http_status, response) =
+        pause_task_lifecycle(tenant_ctx.clone(), state.clone(), task_id.clone()).await?;
+    if !http_status.is_success()
+        || response.status == TaskControlStatus::Partial
+        || !response.failed_sessions.is_empty()
+    {
+        let failed_sessions = response
+            .failed_sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ServerError::Internal(format!(
+            "pauseTask lifecycle failed for task {task_id}: status {:?}, HTTP {http_status}, failed sessions [{}]",
+            response.status, failed_sessions
+        )));
+    }
+
+    Ok(true)
+}
+
+fn resolve_pause_task_target(
+    assistant: &ManagerThinkingAssistant,
+    target_uri: &str,
+) -> ServerResult<String> {
+    let Some(task_id) = target_uri.strip_prefix("ah://tasks/") else {
+        return Err(ServerError::BadRequest(
+            "pauseTask targetUri must be ah://tasks/{task_id}".to_string(),
+        ));
+    };
+    if task_id.is_empty()
+        || task_id != task_id.trim()
+        || task_id.chars().any(|ch| matches!(ch, '/' | '?' | '#'))
+    {
+        return Err(ServerError::BadRequest(
+            "pauseTask targetUri must be ah://tasks/{task_id}".to_string(),
+        ));
+    }
+    if let Some(assistant_task_id) = assistant.task_id.as_deref() {
+        if !assistant_task_id.is_empty() && task_id != assistant_task_id {
+            return Err(ServerError::BadRequest(
+                "pauseTask targetUri must match this assistant's taskId".to_string(),
+            ));
+        }
+    }
+
+    Ok(task_id.to_string())
 }
 
 async fn persist_report_entry(

@@ -1281,6 +1281,16 @@ async fn task_lifecycle_fanout(
     ))
 }
 
+pub(crate) async fn pause_task_lifecycle(
+    tenant_ctx: TenantContext,
+    state: AppState,
+    task_id: String,
+) -> ServerResult<(StatusCode, TaskControlResponse)> {
+    let (status, Json(response)) =
+        task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Pause).await?;
+    Ok((status, response))
+}
+
 /// Pause a task.
 ///
 /// POST /api/v1/tasks/{task_id}/pause
@@ -1290,7 +1300,8 @@ pub async fn pause_task(
     Path(task_id): Path<String>,
     Json(_request): Json<PauseTaskRequest>,
 ) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
-    task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Pause).await
+    let (status, response) = pause_task_lifecycle(tenant_ctx, state, task_id).await?;
+    Ok((status, Json(response)))
 }
 
 /// Resume a task.

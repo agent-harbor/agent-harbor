@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    collections::HashMap,
     fs::{self, File, metadata},
     io::Write,
     path::PathBuf,
@@ -9,7 +10,12 @@ use std::{
     time::Duration,
 };
 
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{CreateTaskParams, TaskId, TaskStore, TenantContext, TenantId};
+use ah_rest_api_contract::{
+    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    SessionStatus,
+};
 use ah_rest_server::{Server, ServerConfig, dependencies::DefaultServerDependencies};
 use base64::Engine;
 use reqwest::StatusCode;
@@ -870,8 +876,9 @@ async fn vmc6_manager_thinking_reports_and_interventions_are_linked_to_call() ->
     let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
     let workspace = tempfile::tempdir()?;
     let task_id = format!("task-{}", Uuid::new_v4());
-    let server =
-        start_server_with_task(&task_id, workspace.path().to_string_lossy().as_ref()).await?;
+    let (server, session_id) =
+        start_server_with_running_task(&task_id, workspace.path().to_string_lossy().as_ref())
+            .await?;
     let client = reqwest::Client::new();
 
     let started: Value = client
@@ -971,6 +978,150 @@ async fn vmc6_manager_thinking_reports_and_interventions_are_linked_to_call() ->
     log.record(format!("denied_status={}", denied.status()));
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
+    let sessions_after_denied: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/sessions",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("sessions_after_denied={sessions_after_denied}"));
+    assert_eq!(sessions_after_denied["total"], 1);
+    assert_eq!(sessions_after_denied["sessions"][0]["id"], session_id);
+    assert_eq!(sessions_after_denied["sessions"][0]["status"], "running");
+
+    let dry_run: Value = client
+        .post(format!(
+            "{}/api/v1/manager/thinking-assistants/{assistant_id}/interventions",
+            server.base_url
+        ))
+        .json(&json!({
+            "action": "pauseTask",
+            "targetUri": format!("ah://tasks/{task_id}"),
+            "rationale": "Preview the pause before mutating state.",
+            "riskLevel": "medium",
+            "requiresConsent": true,
+            "consentGranted": true,
+            "dryRun": true
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("dry_run={dry_run}"));
+    assert_eq!(dry_run["intervention"]["allowed"], true);
+    assert_eq!(dry_run["intervention"]["applied"], false);
+    assert_eq!(dry_run["intervention"]["consentBasis"], "dry-run");
+
+    let sessions_after_dry_run: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/sessions",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("sessions_after_dry_run={sessions_after_dry_run}"));
+    assert_eq!(sessions_after_dry_run["total"], 1);
+    assert_eq!(sessions_after_dry_run["sessions"][0]["id"], session_id);
+    assert_eq!(sessions_after_dry_run["sessions"][0]["status"], "running");
+
+    let dishonest_consent = client
+        .post(format!(
+            "{}/api/v1/manager/thinking-assistants/{assistant_id}/interventions",
+            server.base_url
+        ))
+        .json(&json!({
+            "action": "pauseTask",
+            "targetUri": format!("ah://tasks/{task_id}"),
+            "rationale": "Consent flag without a consent-required request must not authorize mutation.",
+            "riskLevel": "medium",
+            "requiresConsent": false,
+            "consentGranted": true,
+            "dryRun": false
+        }))
+        .send()
+        .await?;
+    log.record(format!(
+        "dishonest_consent_status={}",
+        dishonest_consent.status()
+    ));
+    assert_eq!(dishonest_consent.status(), StatusCode::FORBIDDEN);
+
+    let sessions_after_dishonest_consent: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/sessions",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!(
+        "sessions_after_dishonest_consent={sessions_after_dishonest_consent}"
+    ));
+    assert_eq!(sessions_after_dishonest_consent["total"], 1);
+    assert_eq!(
+        sessions_after_dishonest_consent["sessions"][0]["id"],
+        session_id
+    );
+    assert_eq!(
+        sessions_after_dishonest_consent["sessions"][0]["status"],
+        "running"
+    );
+
+    let overbroad_target = client
+        .post(format!(
+            "{}/api/v1/manager/thinking-assistants/{assistant_id}/interventions",
+            server.base_url
+        ))
+        .json(&json!({
+            "action": "pauseTask",
+            "targetUri": format!("ah://tasks/{task_id}?scope=sessions"),
+            "rationale": "Target parsing must reject query-bearing task URIs.",
+            "riskLevel": "medium",
+            "requiresConsent": true,
+            "consentGranted": true,
+            "dryRun": false
+        }))
+        .send()
+        .await?;
+    log.record(format!(
+        "overbroad_target_status={}",
+        overbroad_target.status()
+    ));
+    assert_eq!(overbroad_target.status(), StatusCode::BAD_REQUEST);
+
+    let sessions_after_overbroad_target: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/sessions",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!(
+        "sessions_after_overbroad_target={sessions_after_overbroad_target}"
+    ));
+    assert_eq!(sessions_after_overbroad_target["total"], 1);
+    assert_eq!(
+        sessions_after_overbroad_target["sessions"][0]["id"],
+        session_id
+    );
+    assert_eq!(
+        sessions_after_overbroad_target["sessions"][0]["status"],
+        "running"
+    );
+
     let allowed: Value = client
         .post(format!(
             "{}/api/v1/manager/thinking-assistants/{assistant_id}/interventions",
@@ -993,11 +1144,27 @@ async fn vmc6_manager_thinking_reports_and_interventions_are_linked_to_call() ->
     log.record(format!("allowed={allowed}"));
     assert_eq!(allowed["assistant"]["callId"], call_id);
     assert_eq!(allowed["intervention"]["allowed"], true);
+    assert_eq!(allowed["intervention"]["applied"], true);
     assert_eq!(allowed["intervention"]["consentBasis"], "explicit-consent");
     assert_eq!(
         allowed["intervention"]["targetUri"],
         format!("ah://tasks/{task_id}")
     );
+
+    let sessions_after_pause: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/sessions",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("sessions_after_pause={sessions_after_pause}"));
+    assert_eq!(sessions_after_pause["total"], 1);
+    assert_eq!(sessions_after_pause["sessions"][0]["id"], session_id);
+    assert_eq!(sessions_after_pause["sessions"][0]["status"], "paused");
 
     let fetched: Value = client
         .get(format!(
@@ -1012,14 +1179,28 @@ async fn vmc6_manager_thinking_reports_and_interventions_are_linked_to_call() ->
     log.record(format!("audit={fetched}"));
     assert_eq!(fetched["callId"], call_id);
     let audit = fetched["interventions"].as_array().unwrap();
-    assert_eq!(audit.len(), 2);
+    assert_eq!(audit.len(), 5);
     assert_eq!(audit[0]["allowed"], false);
+    assert_eq!(audit[0]["applied"], false);
     assert_eq!(
         audit[0]["denialReason"],
         "intervention requires consent and no matching consent was granted"
     );
     assert_eq!(audit[1]["allowed"], true);
-    assert_eq!(audit[1]["consentBasis"], "explicit-consent");
+    assert_eq!(audit[1]["applied"], false);
+    assert_eq!(audit[1]["consentBasis"], "dry-run");
+    assert_eq!(audit[2]["allowed"], false);
+    assert_eq!(audit[2]["applied"], false);
+    assert_eq!(
+        audit[2]["denialReason"],
+        "mutating intervention is outside this assistant's authorization"
+    );
+    assert_eq!(audit[3]["allowed"], true);
+    assert_eq!(audit[3]["applied"], false);
+    assert_eq!(audit[3]["consentBasis"], "explicit-consent");
+    assert_eq!(audit[4]["allowed"], true);
+    assert_eq!(audit[4]["applied"], true);
+    assert_eq!(audit[4]["consentBasis"], "explicit-consent");
 
     let context_log = std::fs::read_to_string(workspace.path().join(".ah/vmc6-thinking.md"))?;
     assert!(context_log.contains(call_id));
@@ -1760,10 +1941,10 @@ async fn start_server() -> anyhow::Result<RunningServer> {
     Ok(RunningServer { base_url, handle })
 }
 
-async fn start_server_with_task(
+async fn start_server_with_running_task(
     task_id: &str,
     workspace_path: &str,
-) -> anyhow::Result<RunningServer> {
+) -> anyhow::Result<(RunningServer, String)> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         enable_cors: true,
@@ -1772,6 +1953,7 @@ async fn start_server_with_task(
     let deps = DefaultServerDependencies::new(config.clone()).await?;
     let state = deps.into_state();
     seed_task(&state, task_id, workspace_path).await?;
+    let session_id = seed_running_session(&state, task_id, workspace_path).await?;
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let addr = bound.local_addr();
@@ -1780,7 +1962,7 @@ async fn start_server_with_task(
         bound.serve().await.expect("server should run");
     });
     wait_for_health(&base_url).await;
-    Ok(RunningServer { base_url, handle })
+    Ok((RunningServer { base_url, handle }, session_id))
 }
 
 async fn seed_task(
@@ -1800,6 +1982,82 @@ async fn seed_task(
         })
         .await?;
     Ok(())
+}
+
+async fn seed_running_session(
+    state: &ah_rest_server::state::AppState,
+    task_id: &str,
+    workspace_path: &str,
+) -> anyhow::Result<String> {
+    let session_id = state
+        .session_store
+        .create_session(&seed_session_request(workspace_path))
+        .await?
+        .pop()
+        .expect("seed session id");
+    let tenant_ctx = TenantContext::new(
+        TenantId::new("00000000-0000-0000-0000-000000000000").expect("default tenant"),
+    );
+    let db_sessions = ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx);
+    let mut record = db_sessions.get(&session_id).await?.expect("session record");
+    record.task_id = Some(task_id.to_string());
+    record.status = SessionStatus::Running.to_string();
+    db_sessions.update(&record).await?;
+
+    let mut internal =
+        state.session_store.get_session(&session_id).await?.expect("internal session");
+    internal.session.status = SessionStatus::Running;
+    state.session_store.update_session(&session_id, &internal).await?;
+
+    Ok(session_id)
+}
+
+fn seed_session_request(workspace_path: &str) -> CreateTaskRequest {
+    CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: "VMC6 manager thinking running session".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace_path.to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
 }
 
 async fn start_capture_llm_server() -> anyhow::Result<CapturedLlmServer> {
