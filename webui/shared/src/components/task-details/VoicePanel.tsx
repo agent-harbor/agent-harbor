@@ -100,7 +100,9 @@ export interface VoicePanelProps {
   onRequestScreenContextPermission?: () => void;
   /** Invoked when screen context mode is selected */
   onScreenContextModeChange?: (mode: VoiceScreenContextMode) => void;
-  /** Invoked when audio capture should stop */
+  /** Invoked when a persistent voice call should start */
+  onStartAudio?: () => void;
+  /** Invoked when the active persistent voice call should stop */
   onStopAudio?: () => void;
   /** Invoked when screen context capture should stop */
   onStopScreenContext?: () => void;
@@ -422,12 +424,21 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           <div class="mt-3 flex flex-wrap gap-2">
             <button
               type="button"
+              class="rounded-md border border-brand-primary/50 bg-brand-primary/10 px-3 py-1.5 text-xs font-semibold text-primary hover:border-brand-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={captureActive() || callState().canHangUp}
+              data-testid="start-audio-button"
+              onClick={() => props.onStartAudio?.()}
+            >
+              Start call
+            </button>
+            <button
+              type="button"
               class="rounded-md border border-bdr bg-surface-hover px-3 py-1.5 text-xs font-semibold text-primary hover:border-rose-400/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
               disabled={!captureActive() && !callState().canHangUp}
               data-testid="stop-audio-button"
               onClick={() => props.onStopAudio?.()}
             >
-              Stop audio
+              Stop call
             </button>
             <Show when={callState().canInterrupt || connectionStatus() === 'assistant-speaking'}>
               <button

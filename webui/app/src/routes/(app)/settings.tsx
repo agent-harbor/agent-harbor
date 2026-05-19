@@ -14,11 +14,18 @@ import {
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import { VoicePanel } from '~/components/task-details/VoicePanel';
-import type { AssistantFinding, TranscriptSegment } from '~/components/task-details/VoicePanel';
-import { apiClient, type UserVoicePreferences, type VoiceTtsBackendsResponse } from '~/lib/api';
+import {
+  apiClient,
+  type UserVoicePreferences,
+  type VoiceCallFinalizeResponse,
+  type VoiceCallStartRequest,
+  type VoiceCallStartResponse,
+  type VoiceTtsBackendsResponse,
+} from '~/lib/api';
 import type {
   VoiceAudioMode,
   VoiceCallConnectionState,
+  VoiceCallState,
   VoiceScreenContextMode,
   VoiceTtsEngine,
 } from '~/viewmodel/voice-vm';
@@ -50,6 +57,10 @@ function isVoiceScreenContextMode(value: unknown): value is VoiceScreenContextMo
 function optionalNonEmpty(value: string): string | undefined {
   const trimmed = value.trim();
   return trimmed.length > 0 ? value : undefined;
+}
+
+function voiceSourceForAudioMode(mode: VoiceAudioMode): 'alwaysOn' | 'webRtcBridge' {
+  return mode === 'always-on' ? 'alwaysOn' : 'webRtcBridge';
 }
 
 function fallbackTtsBackends(reason: string): VoiceTtsBackendsResponse {
@@ -211,30 +222,16 @@ function VoiceSettings() {
   const [screenPermission, setScreenPermission] = createSignal<'prompt' | 'granted'>('prompt');
   const [preferencesApplied, setPreferencesApplied] = createSignal(false);
   const [ttsPreferencesApplied, setTtsPreferencesApplied] = createSignal(false);
+  const [callState, setCallState] = createSignal<VoiceCallState>({
+    callId: null,
+    connectionState: 'idle',
+    sourceLabel: 'WebUI settings',
+    nextSequence: 0,
+    completedTurns: 0,
+    closed: true,
+  });
   const [userPreferences] = createResource(() => apiClient.getUserPreferences());
   const [ttsBackends] = createResource(() => apiClient.getVoiceTtsBackends());
-
-  const transcript: TranscriptSegment[] = [
-    {
-      speaker: 'user',
-      text: 'Harbor, please check the active task state.',
-      timestamp: 0,
-    },
-    {
-      speaker: 'agent',
-      text: 'I am checking task context and keeping the live response short.',
-      timestamp: 4,
-    },
-  ];
-  const findings: AssistantFinding[] = [
-    {
-      id: 'task-context',
-      assistant: 'Task context assistant',
-      summary: 'Active project and session metadata are available to the manager call.',
-      status: 'reported',
-      timestamp: 6,
-    },
-  ];
   const ttsEngines = createMemo(() =>
     mapTtsBackendsToVoiceEngines(
       ttsBackends() ??
@@ -287,6 +284,150 @@ function VoiceSettings() {
     });
   };
 
+  const callStateFromStartResponse = (
+    response: VoiceCallStartResponse,
+    connectionState: VoiceCallConnectionState,
+  ): VoiceCallState => {
+    const state: VoiceCallState = {
+      callId: response.callId,
+      connectionState,
+      sourceLabel: response.source,
+      nextSequence: response.nextSequence,
+      completedTurns: response.completedTurns,
+      closed: response.closed,
+    };
+    if (response.terminalReason) {
+      state.terminalReason = response.terminalReason;
+    }
+    return state;
+  };
+
+  const callStateFromFinalizeResponse = (
+    response: VoiceCallFinalizeResponse,
+    connectionState: VoiceCallConnectionState,
+  ): VoiceCallState => {
+    const state: VoiceCallState = {
+      callId: response.callId,
+      connectionState,
+      sourceLabel: callState().sourceLabel,
+      nextSequence: response.nextSequence,
+      completedTurns: response.completedTurns,
+      closed: response.closed,
+    };
+    if (response.terminalReason) {
+      state.terminalReason = response.terminalReason;
+    }
+    return state;
+  };
+
+  const buildVoiceCallStartRequest = (): VoiceCallStartRequest => {
+    const mode = audioMode();
+    const request: VoiceCallStartRequest = {
+      source: voiceSourceForAudioMode(mode),
+      requireLeaderOnFirstTurn: mode === 'always-on',
+      webUi: {
+        route: '/settings',
+      },
+      sourceContext: [
+        {
+          key: 'webui.route',
+          source: 'webUi',
+          summary: 'Settings voice tab',
+          resourceUri: 'ah://webui/settings',
+          requiresScreenOrChannelConsent: false,
+        },
+        {
+          key: 'webui.audioMode',
+          source: 'webUi',
+          summary: mode,
+          requiresScreenOrChannelConsent: false,
+        },
+      ],
+      consent: {
+        policyId: 'webui-settings-voice',
+        readCallContext: true,
+        readSourceContext: true,
+        exposeContextOutsideCall: false,
+        mutateTasksOrSessions: false,
+        launchOrStopAgents: false,
+        useScreenOrChannelContext: screenMode() !== 'off',
+      },
+    };
+    const voiceId = ttsVoice();
+    const leader = optionalNonEmpty(leaderPhrase());
+    const wake = optionalNonEmpty(wakePhrase());
+    if (voiceId) {
+      request.ttsVoice = voiceId;
+    }
+    if (leader) {
+      request.leader = leader;
+    }
+    if (wake) {
+      request.leaderSuffix = wake;
+    }
+    return request;
+  };
+
+  const startVoiceCall = async () => {
+    if (callState().callId && !callState().closed) {
+      return;
+    }
+    setStatus('connecting');
+    setCallState({
+      callId: null,
+      connectionState: 'connecting',
+      sourceLabel: 'WebUI settings',
+      nextSequence: 0,
+      completedTurns: 0,
+      closed: false,
+    });
+    try {
+      const response = await apiClient.startVoiceCall(buildVoiceCallStartRequest());
+      setStatus('listening');
+      setCallState(callStateFromStartResponse(response, 'listening'));
+    } catch {
+      setStatus('error');
+      setCallState({
+        callId: null,
+        connectionState: 'error',
+        sourceLabel: 'WebUI settings',
+        nextSequence: 0,
+        completedTurns: 0,
+        closed: true,
+        terminalReason: 'start failed',
+      });
+    }
+  };
+
+  const stopVoiceCall = async () => {
+    const activeCallId = callState().callId;
+    if (!activeCallId || callState().closed) {
+      setStatus('idle');
+      setCallState({
+        callId: null,
+        connectionState: 'idle',
+        sourceLabel: 'WebUI settings',
+        nextSequence: 0,
+        completedTurns: 0,
+        closed: true,
+      });
+      return;
+    }
+    try {
+      const response = await apiClient.finalizeVoiceCall(activeCallId);
+      setStatus('ended');
+      setCallState(callStateFromFinalizeResponse(response, 'ended'));
+    } catch {
+      setStatus('error');
+      setCallState({
+        ...callState(),
+        connectionState: 'error',
+        closed: true,
+        terminalReason: 'finalize failed',
+      });
+    }
+  };
+
   createEffect(() => {
     if (preferencesApplied()) {
       return;
@@ -303,7 +444,6 @@ function VoiceSettings() {
 
     if (isVoiceAudioMode(voicePreferences.audio_mode)) {
       setAudioMode(voicePreferences.audio_mode);
-      setStatus(voicePreferences.audio_mode === 'always-on' ? 'listening' : 'idle');
     }
     if (isVoiceScreenContextMode(voicePreferences.screen_context_mode)) {
       setScreenMode(voicePreferences.screen_context_mode);
@@ -395,10 +535,7 @@ function VoiceSettings() {
       </div>
       <VoicePanel
         status={status()}
-        duration={status() === 'idle' ? 0 : 28}
-        transcription={status() === 'listening' ? 'Checking the active task...' : undefined}
-        transcript={transcript}
-        assistantFindings={findings}
+        duration={0}
         audioMode={audioMode()}
         microphonePermission={micPermission()}
         screenContextPermission={screenPermission()}
@@ -408,17 +545,9 @@ function VoiceSettings() {
         selectedTtsVoiceId={ttsVoice()}
         leaderPhrase={leaderPhrase()}
         wakePhrase={wakePhrase()}
-        callState={{
-          callId: status() === 'idle' ? null : 'settings-preview-call',
-          connectionState: status() === 'idle' ? 'idle' : status(),
-          sourceLabel: 'WebUI settings',
-          nextSequence: status() === 'idle' ? 0 : 4,
-          completedTurns: status() === 'idle' ? 0 : 2,
-          closed: status() === 'idle',
-        }}
+        callState={callState()}
         onAudioModeChange={mode => {
           setAudioMode(mode);
-          setStatus(mode === 'always-on' ? 'listening' : 'idle');
           updateVoicePreferences({
             audio_mode: mode,
             always_on_enabled: mode === 'always-on',
@@ -433,7 +562,8 @@ function VoiceSettings() {
           }
           updateVoicePreferences({ screen_context_mode: mode });
         }}
-        onStopAudio={() => setStatus('idle')}
+        onStartAudio={() => void startVoiceCall()}
+        onStopAudio={() => void stopVoiceCall()}
         onStopScreenContext={() => {
           setScreenMode('off');
           updateVoicePreferences({ screen_context_mode: 'off' });

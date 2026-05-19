@@ -24,6 +24,29 @@ Tracks implementation progress for
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
 
+## Post-L10 WebUI Persistent Voice Call Controls Slice
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added typed REST client support for persistent voice-call start, JSON WAV
+  chunk push, reconnect, and finalize endpoints.
+- Updated the WebUI settings voice tab with an explicit start/stop control that
+  opens and closes REST persistent call sessions using the current saved voice
+  preferences: selected TTS voice, leader/wake phrase, WebUI audio mode/source,
+  first-turn leader enforcement only for always-on mode, and settings-route
+  WebUI source context.
+- The settings call-state display is now backed by REST start/finalize
+  responses. No microphone chunks are sent from the WebUI yet, and transcript or
+  assistant-audio content is not presented as live media output.
+
+Remaining gaps:
+
+- Real browser microphone capture, WAV chunk streaming, and WebRTC transport are
+  still pending. The WebUI can open/close persistent REST call sessions with
+  preferences, but it does not yet stream audio into those sessions.
+
 ## Post-L10 WebUI Voice Preferences Persistence Slice
 
 Completed on 2026-05-19.

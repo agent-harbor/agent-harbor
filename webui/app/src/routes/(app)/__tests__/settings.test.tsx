@@ -10,12 +10,16 @@ import { MetaProvider } from '@solidjs/meta';
 const getUserPreferences = vi.hoisted(() => vi.fn());
 const updateUserPreferences = vi.hoisted(() => vi.fn());
 const getVoiceTtsBackends = vi.hoisted(() => vi.fn());
+const startVoiceCall = vi.hoisted(() => vi.fn());
+const finalizeVoiceCall = vi.hoisted(() => vi.fn());
 
 vi.mock('~/lib/api', () => ({
   apiClient: {
     getUserPreferences,
     updateUserPreferences,
     getVoiceTtsBackends,
+    startVoiceCall,
+    finalizeVoiceCall,
   },
 }));
 
@@ -25,6 +29,25 @@ describe('Settings voice surface', () => {
   beforeEach(() => {
     getUserPreferences.mockResolvedValue({});
     updateUserPreferences.mockResolvedValue({});
+    startVoiceCall.mockResolvedValue({
+      callId: 'call-webui-settings',
+      source: 'webRtcBridge',
+      nextSequence: 0,
+      completedTurns: 0,
+      closed: false,
+      terminalReason: null,
+      idleTimeoutMs: 30000,
+      maxDurationMs: 600000,
+      maxAudioBytes: 10485760,
+    });
+    finalizeVoiceCall.mockResolvedValue({
+      callId: 'call-webui-settings',
+      closed: true,
+      nextSequence: 0,
+      completedTurns: 0,
+      terminalReason: 'clientClosed',
+      events: [{ type: 'ended', reason: 'clientClosed', completedTurns: 0 }],
+    });
     getVoiceTtsBackends.mockResolvedValue({
       configSource: 'env:AH_VOICE_REST_CONFIG',
       defaultTtsEngineId: 'fixture-tts',
@@ -205,5 +228,114 @@ describe('Settings voice surface', () => {
     });
     expect(screen.getByTestId('tts-voice-select')).toHaveValue('fixture-voice');
     expect(updateUserPreferences).not.toHaveBeenCalled();
+  });
+
+  it('starts and stops a WebUI push/hold voice call with persisted preferences', async () => {
+    getUserPreferences.mockResolvedValue({
+      voice_preferences: {
+        audio_mode: 'hold-to-talk',
+        tts_engine_id: 'fixture-tts',
+        tts_voice_id: 'fixture-voice',
+        leader_phrase: 'Harbor',
+        wake_phrase: 'please',
+        screen_context_mode: 'metadata',
+        always_on_enabled: false,
+      },
+    });
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('audio-mode-hold-to-talk')).toHaveAttribute('aria-pressed', 'true');
+    });
+    await fireEvent.click(screen.getByTestId('start-audio-button'));
+
+    await waitFor(() => {
+      expect(startVoiceCall).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: 'webRtcBridge',
+          ttsVoice: 'fixture-voice',
+          leader: 'Harbor',
+          leaderSuffix: 'please',
+          requireLeaderOnFirstTurn: false,
+          webUi: { route: '/settings' },
+          sourceContext: expect.arrayContaining([
+            expect.objectContaining({
+              key: 'webui.route',
+              source: 'webUi',
+              resourceUri: 'ah://webui/settings',
+            }),
+            expect.objectContaining({
+              key: 'webui.audioMode',
+              source: 'webUi',
+              summary: 'hold-to-talk',
+            }),
+          ]),
+        }),
+      );
+    });
+    expect(screen.getByTestId('voice-call-state').textContent).toContain('call-webui-settings');
+    expect(screen.getByTestId('permission-microphone').textContent).toContain(
+      'Microphone needs permission',
+    );
+
+    await fireEvent.click(screen.getByTestId('stop-audio-button'));
+    await waitFor(() => {
+      expect(finalizeVoiceCall).toHaveBeenCalledWith('call-webui-settings');
+    });
+  });
+
+  it('starts an always-on voice call with leader enforcement and saved TTS voice', async () => {
+    startVoiceCall.mockResolvedValue({
+      callId: 'call-always-on-settings',
+      source: 'alwaysOn',
+      nextSequence: 0,
+      completedTurns: 0,
+      closed: false,
+      terminalReason: null,
+      idleTimeoutMs: 30000,
+      maxDurationMs: 600000,
+      maxAudioBytes: 10485760,
+    });
+    getUserPreferences.mockResolvedValue({
+      voice_preferences: {
+        audio_mode: 'always-on',
+        tts_engine_id: 'fixture-tts',
+        tts_voice_id: 'fixture-voice',
+        leader_phrase: 'Artemis',
+        wake_phrase: 'now',
+        screen_context_mode: 'off',
+        always_on_enabled: true,
+      },
+    });
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('audio-mode-always-on')).toHaveAttribute('aria-pressed', 'true');
+    });
+    await fireEvent.click(screen.getByTestId('start-audio-button'));
+
+    await waitFor(() => {
+      expect(startVoiceCall).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: 'alwaysOn',
+          ttsVoice: 'fixture-voice',
+          leader: 'Artemis',
+          leaderSuffix: 'now',
+          requireLeaderOnFirstTurn: true,
+          webUi: { route: '/settings' },
+        }),
+      );
+    });
+    expect(screen.getByTestId('voice-call-state').textContent).toContain('alwaysOn');
   });
 });

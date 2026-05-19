@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBranchStatusResponse, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTtsBackendsResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBranchStatusResponse, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceCallChunkJsonRequest, VoiceCallChunkResponse, VoiceCallFinalizeResponse, VoiceCallReconnectResponse, VoiceCallStartRequest, VoiceCallStartResponse, VoiceTtsBackendsResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Checks if the code is running in an Electron renderer process.
  *
@@ -1250,6 +1250,38 @@ export declare class ApiClient {
      * @returns TTS backend health and voice metadata
      */
     getVoiceTtsBackends(): Promise<VoiceTtsBackendsResponse>;
+    /**
+     * Opens a persistent voice-call session.
+     *
+     * @param data - Call source, preferences, and source-context metadata
+     * @returns Server-backed call identity and sequencing state
+     */
+    startVoiceCall(data: VoiceCallStartRequest): Promise<VoiceCallStartResponse>;
+    /**
+     * Pushes a WAV audio chunk into a persistent voice-call session.
+     *
+     * This JSON helper sends base64-encoded WAV bytes. Raw WAV uploads can be
+     * added later without changing the persistent-call response contract.
+     *
+     * @param callId - Persistent voice-call id returned by startVoiceCall
+     * @param data - Base64 WAV chunk payload and sequencing metadata
+     * @returns Accepted chunk state and any emitted voice-call events
+     */
+    pushVoiceCallChunk(callId: string, data: VoiceCallChunkJsonRequest): Promise<VoiceCallChunkResponse>;
+    /**
+     * Reconnects to an existing persistent voice-call session.
+     *
+     * @param callId - Persistent voice-call id
+     * @returns Current call state and buffered events
+     */
+    reconnectVoiceCall(callId: string): Promise<VoiceCallReconnectResponse>;
+    /**
+     * Finalizes a persistent voice-call session.
+     *
+     * @param callId - Persistent voice-call id
+     * @returns Final call state and terminal events
+     */
+    finalizeVoiceCall(callId: string): Promise<VoiceCallFinalizeResponse>;
     /**
      * Lists configuration entries, optionally filtered by scope.
      *

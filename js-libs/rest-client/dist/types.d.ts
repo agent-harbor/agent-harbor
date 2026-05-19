@@ -2241,6 +2241,189 @@ export interface VoiceTtsBackendsResponse {
     engines: VoiceTtsEngine[];
 }
 /**
+ * External source opening a persistent voice-call session.
+ */
+export type VoiceCallSource = 'alwaysOn' | 'webRtcBridge' | 'slack' | 'telegram' | (string & {});
+export interface VoiceParticipantContextRequest {
+    userId?: string;
+    displayName?: string;
+}
+export interface VoiceChannelContextRequest {
+    channelId?: string;
+    threadId?: string;
+    displayName?: string;
+}
+export interface VoiceWebUiContextRequest {
+    route?: string;
+    selectedTextSummary?: string;
+    focusedArtifactUri?: string;
+}
+export interface VoiceTelegramContextRequest {
+    chatId?: string;
+    threadId?: string;
+    userId?: string;
+    username?: string;
+    recentThreadSummary?: string;
+}
+export interface VoiceChannelAdapterContextRequest {
+    channelId?: string;
+    threadId?: string;
+    userId?: string;
+    username?: string;
+    recentThreadSummary?: string;
+}
+export interface VoiceDesktopContextRequest {
+    appName?: string;
+    windowTitle?: string;
+    screenContextSummary?: string;
+}
+export interface VoiceSourceContextRequest {
+    key: string;
+    source?: string;
+    summary?: string;
+    resourceUri?: string;
+    requiresScreenOrChannelConsent?: boolean;
+}
+export type VoiceAssistantReportStatus = 'running' | 'blocked' | 'completed' | 'failed';
+export interface VoiceAssistantReportRequest {
+    assistantId: string;
+    objective: string;
+    status: VoiceAssistantReportStatus;
+    summary: string;
+    blockers?: string[];
+}
+export interface VoiceConsentRequest {
+    policyId?: string;
+    readCallContext?: boolean;
+    readSourceContext?: boolean;
+    exposeContextOutsideCall?: boolean;
+    mutateTasksOrSessions?: boolean;
+    launchOrStopAgents?: boolean;
+    useScreenOrChannelContext?: boolean;
+    standingAuthorizations?: string[];
+    requiredConfirmations?: string[];
+}
+export interface VoiceCallLlmProviderRequest {
+    apiStyle?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    model?: string;
+}
+/**
+ * Request body for opening a persistent voice-call session.
+ */
+export interface VoiceCallStartRequest {
+    source?: VoiceCallSource;
+    locale?: string;
+    participant?: VoiceParticipantContextRequest;
+    channel?: VoiceChannelContextRequest;
+    workspaceId?: string;
+    projectId?: string;
+    taskId?: string;
+    sessionId?: string;
+    webUi?: VoiceWebUiContextRequest;
+    telegram?: VoiceTelegramContextRequest;
+    slack?: VoiceChannelAdapterContextRequest;
+    desktop?: VoiceDesktopContextRequest;
+    sourceContext?: VoiceSourceContextRequest[];
+    assistantReports?: VoiceAssistantReportRequest[];
+    consent?: VoiceConsentRequest;
+    threshold?: number;
+    silenceMs?: number;
+    preRollMs?: number;
+    postRollMs?: number;
+    minSpeechMs?: number;
+    maxSegmentMs?: number;
+    requireLeaderOnFirstTurn?: boolean;
+    leader?: string;
+    leaderSuffix?: string;
+    ttsVoice?: string;
+    ttsSampleRateHz?: number;
+    assistantEndPhrases?: string[];
+    scriptedReplies?: string[];
+    llmProvider?: VoiceCallLlmProviderRequest;
+    idleTimeoutMs?: number;
+    maxDurationMs?: number;
+}
+export interface VoiceCallStartResponse {
+    callId: string;
+    source: string;
+    nextSequence: number;
+    completedTurns: number;
+    closed: boolean;
+    terminalReason: string | null;
+    idleTimeoutMs: number;
+    maxDurationMs: number;
+    maxAudioBytes: number;
+}
+export interface VoiceCallChunkJsonRequest {
+    audioBase64: string;
+    contentType?: string;
+    sequence?: number;
+    last?: boolean;
+}
+export interface VoiceCallReconnectResponse {
+    callId: string;
+    nextSequence: number;
+    completedTurns: number;
+    closed: boolean;
+    terminalReason: string | null;
+    idleTimeoutMs: number;
+    maxDurationMs: number;
+    idleElapsedMs: number;
+    durationElapsedMs: number;
+    events: VoiceCallEventResponse[];
+}
+export interface VoiceCallChunkResponse {
+    callId: string;
+    accepted: boolean;
+    last: boolean;
+    nextSequence: number;
+    audioBytes: number;
+    audioBlake3: string;
+    closed: boolean;
+    events: VoiceCallEventResponse[];
+}
+export interface VoiceCallFinalizeResponse {
+    callId: string;
+    closed: boolean;
+    nextSequence: number;
+    completedTurns: number;
+    terminalReason: string | null;
+    events: VoiceCallEventResponse[];
+}
+export type VoiceCallEventResponse = VoiceCallUserTurnEventResponse | VoiceCallAssistantAudioEventResponse | VoiceCallEndedEventResponse;
+export interface VoiceCallUserTurnEventResponse {
+    type: 'userTurn';
+    turnIndex: number;
+    source: string;
+    transcript: string;
+    correctedTranscript: string;
+    commandText: string;
+    audioBytes: number;
+    audioBlake3: string;
+    sampleRateHz: number;
+    userRequestedEnd: boolean;
+    artifactIds: string[];
+}
+export interface VoiceCallAssistantAudioEventResponse {
+    type: 'assistantAudio';
+    turnIndex: number;
+    text: string;
+    audioBase64: string;
+    contentType: string;
+    audioBytes: number;
+    audioBlake3: string;
+    sampleRateHz: number;
+    durationMs: number;
+    artifactIds: string[];
+}
+export interface VoiceCallEndedEventResponse {
+    type: 'ended';
+    reason: string;
+    completedTurns: number;
+}
+/**
  * Source scope of a configuration value.
  */
 export type ConfigSource = 'default' | 'system' | 'user' | 'repo' | 'env';

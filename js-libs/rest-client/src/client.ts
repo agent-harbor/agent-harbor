@@ -178,6 +178,12 @@ import type {
   DesktopSession,
   AccessibilityNode,
   VoiceSession,
+  VoiceCallChunkJsonRequest,
+  VoiceCallChunkResponse,
+  VoiceCallFinalizeResponse,
+  VoiceCallReconnectResponse,
+  VoiceCallStartRequest,
+  VoiceCallStartResponse,
   VoiceTtsBackendsResponse,
   VoiceTranscript,
   ConfigEntry,
@@ -2797,6 +2803,63 @@ export class ApiClient {
    */
   async getVoiceTtsBackends(): Promise<VoiceTtsBackendsResponse> {
     return this.request('/voice/tts/backends');
+  }
+
+  /**
+   * Opens a persistent voice-call session.
+   *
+   * @param data - Call source, preferences, and source-context metadata
+   * @returns Server-backed call identity and sequencing state
+   */
+  async startVoiceCall(data: VoiceCallStartRequest): Promise<VoiceCallStartResponse> {
+    return this.request('/voice/calls', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Pushes a WAV audio chunk into a persistent voice-call session.
+   *
+   * This JSON helper sends base64-encoded WAV bytes. Raw WAV uploads can be
+   * added later without changing the persistent-call response contract.
+   *
+   * @param callId - Persistent voice-call id returned by startVoiceCall
+   * @param data - Base64 WAV chunk payload and sequencing metadata
+   * @returns Accepted chunk state and any emitted voice-call events
+   */
+  async pushVoiceCallChunk(
+    callId: string,
+    data: VoiceCallChunkJsonRequest,
+  ): Promise<VoiceCallChunkResponse> {
+    return this.request(`/voice/calls/${encodeURIComponent(callId)}/chunks`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Reconnects to an existing persistent voice-call session.
+   *
+   * @param callId - Persistent voice-call id
+   * @returns Current call state and buffered events
+   */
+  async reconnectVoiceCall(callId: string): Promise<VoiceCallReconnectResponse> {
+    return this.request(`/voice/calls/${encodeURIComponent(callId)}/reconnect`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Finalizes a persistent voice-call session.
+   *
+   * @param callId - Persistent voice-call id
+   * @returns Final call state and terminal events
+   */
+  async finalizeVoiceCall(callId: string): Promise<VoiceCallFinalizeResponse> {
+    return this.request(`/voice/calls/${encodeURIComponent(callId)}`, {
+      method: 'DELETE',
+    });
   }
 
   // ===========================================================================

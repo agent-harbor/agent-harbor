@@ -158,6 +158,29 @@ describe('VoicePanel VMC5 controls', () => {
     expect(onStopAudio).toHaveBeenCalledTimes(1);
   });
 
+  it('renders an explicit start call action without treating mode selection as active capture', async () => {
+    const onStartAudio = vi.fn();
+
+    render(() => (
+      <VoicePanel
+        status="idle"
+        duration={0}
+        audioMode="hold-to-talk"
+        ttsEngines={ttsEngines}
+        selectedTtsEngineId="piper"
+        selectedTtsVoiceId="lessac"
+        onStartAudio={onStartAudio}
+      />
+    ));
+
+    expect(screen.getByTestId('audio-mode-hold-to-talk')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('voice-call-state').textContent).toContain('No active call');
+    expect(screen.getByTestId('stop-audio-button')).toBeDisabled();
+
+    await fireEvent.click(screen.getByTestId('start-audio-button'));
+    expect(onStartAudio).toHaveBeenCalledTimes(1);
+  });
+
   it('maps legacy status values at the component boundary', () => {
     render(() => (
       <VoicePanel
