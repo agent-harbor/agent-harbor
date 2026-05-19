@@ -3,7 +3,7 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ah_fs_snapshots_daemon::client::AgentfsFuseStatusData;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use fs_snapshots_test_harness::agentfs::{self, Transport};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -282,12 +282,15 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
         }
     };
 
-    if !harness.daemon_socket_exists() {
+    let daemon_guard = harness
+        .ensure_daemon_running()
+        .with_context(|| "failed to start AgentFS FUSE daemon for provider matrix")?;
+    if !daemon_guard.log_path().as_os_str().is_empty() {
         info!(
             socket = %harness.socket_path().display(),
-            "AgentFS FUSE daemon socket not found; treating provider-matrix as unsupported"
+            log = %daemon_guard.log_path().display(),
+            "AgentFS FUSE daemon started for provider matrix"
         );
-        return Ok(());
     }
 
     let specs = agentfs::parse_backstore_matrix();

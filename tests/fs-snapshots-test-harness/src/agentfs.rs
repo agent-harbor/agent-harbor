@@ -24,12 +24,14 @@ use tracing::info;
 use anyhow::{Context, Result, anyhow};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::process::{Child, Command, Stdio};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ah_fs_snapshots_daemon::client::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
-    AgentfsHostFsBackstore, AgentfsRamDiskBackstore, DaemonClient, get_default_mount_point,
-    get_default_socket_path,
+    AgentfsHostFsBackstore, AgentfsRamDiskBackstore, DaemonClient, get_default_fuse_runtime_dir,
+    get_default_mount_point, get_default_socket_path,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use uuid::Uuid;
@@ -145,6 +147,33 @@ pub struct FuseHarness {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+pub struct FuseDaemonGuard {
+    child: Option<Child>,
+    socket_path: PathBuf,
+    log_path: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl FuseDaemonGuard {
+    pub fn log_path(&self) -> &Path {
+        &self.log_path
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for FuseDaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let client = DaemonClient::with_socket_path(&self.socket_path);
+            let _ = client.unmount_agentfs_fuse();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FuseHarness {
     pub fn new() -> Result<Self> {
         let socket_path = std::env::var_os(ENV_SOCKET_PATH)
@@ -164,29 +193,142 @@ impl FuseHarness {
         })
     }
 
-    /// Return true if the AgentFS snapshots daemon socket exists.
-    ///
-    /// The harness can run in environments where the daemon is not available
-    /// (e.g. most developer machines and CI runners). In those cases, AgentFS
-    /// FUSE scenarios should be treated as unsupported rather than hard-failing.
-    ///
-    /// An auto-spawned, unprivileged daemon (dropped by the
-    /// `acp-client-runs-scenario` overlay-test bootstrap) cannot perform
-    /// FUSE mount management — that needs the privileged daemon started by
-    /// `just start-ah-fs-snapshots-daemon`. We detect the auto-spawn marker
-    /// file beside the socket and treat the daemon as unavailable in that
-    /// case, so the FUSE matrix test stays a clean skip rather than
-    /// hard-failing on a mount it can't perform.
+    /// Return true when the AgentFS snapshots daemon responds to a ping.
     pub fn daemon_socket_exists(&self) -> bool {
-        if !self.client.socket_exists() {
-            return false;
+        self.client.ping().is_ok()
+    }
+
+    pub fn ensure_daemon_running(&self) -> Result<FuseDaemonGuard> {
+        if self.daemon_socket_exists() {
+            return Ok(FuseDaemonGuard {
+                child: None,
+                socket_path: self.socket_path.clone(),
+                log_path: PathBuf::new(),
+            });
         }
-        if let Some(parent) = self.socket_path.parent() {
-            if parent.join(".auto-spawned-by-test-harness").exists() {
-                return false;
+
+        if self.socket_path.exists() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+
+        let socket_dir = self
+            .socket_path
+            .parent()
+            .ok_or_else(|| anyhow!("daemon socket path has no parent"))?;
+        create_dir_resilient(socket_dir).with_context(|| {
+            format!(
+                "failed to create AgentFS daemon socket dir {}",
+                socket_dir.display()
+            )
+        })?;
+
+        let base_runtime_dir = std::env::var_os("AGENTFS_FUSE_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(get_default_fuse_runtime_dir()));
+        let runtime_dir = base_runtime_dir.join(format!("agentfs-fuse-runtime-{}", Uuid::new_v4()));
+        create_dir_resilient(&runtime_dir).with_context(|| {
+            format!(
+                "failed to create AgentFS FUSE runtime dir {}",
+                runtime_dir.display()
+            )
+        })?;
+
+        let base_log_dir = std::env::var_os("AH_FS_SNAPSHOTS_LOG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| socket_dir.join("logs"));
+        let log_dir = base_log_dir.join(format!("agentfs-fuse-daemon-{}", Uuid::new_v4()));
+        create_dir_resilient(&log_dir).with_context(|| {
+            format!(
+                "failed to create AgentFS daemon log dir {}",
+                log_dir.display()
+            )
+        })?;
+        let log_path = log_dir.join("stdout-stderr.log");
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .with_context(|| format!("failed to create daemon log {}", log_path.display()))?;
+        let log_file_for_stderr = log_file
+            .try_clone()
+            .with_context(|| format!("failed to duplicate daemon log {}", log_path.display()))?;
+
+        let daemon_bin = workspace_target_binary("ah-fs-snapshots-daemon");
+        if !daemon_bin.exists() {
+            anyhow::bail!(
+                "AgentFS snapshots daemon binary not found at {}. Run `cargo build --package ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon` first.",
+                daemon_bin.display()
+            );
+        }
+        let host_bin = std::env::var_os("AGENTFS_FUSE_HOST_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_target_binary("agentfs-fuse-host"));
+        if !host_bin.exists() {
+            anyhow::bail!(
+                "AgentFS FUSE host binary not found at {}. Run `./scripts/build-fuse-test-binaries.sh` first.",
+                host_bin.display()
+            );
+        }
+
+        let mut child = Command::new(&daemon_bin)
+            .arg("--socket-path")
+            .arg(&self.socket_path)
+            .arg("--log-dir")
+            .arg(&log_dir)
+            .arg("--log-level")
+            .arg("debug")
+            .env("AGENTFS_FUSE_RUNTIME_DIR", &runtime_dir)
+            .env("AGENTFS_FUSE_HOST_BIN", &host_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_file_for_stderr))
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "failed to spawn AgentFS snapshots daemon {}",
+                    daemon_bin.display()
+                )
+            })?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut last_error = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().with_context(|| {
+                format!(
+                    "failed to poll AgentFS snapshots daemon {}",
+                    daemon_bin.display()
+                )
+            })? {
+                anyhow::bail!(
+                    "AgentFS snapshots daemon exited during startup with status {:?}; log: {}",
+                    status.code(),
+                    log_path.display()
+                );
+            }
+
+            match self.client.ping() {
+                Ok(()) => {
+                    return Ok(FuseDaemonGuard {
+                        child: Some(child),
+                        socket_path: self.socket_path.clone(),
+                        log_path,
+                    });
+                }
+                Err(err) => {
+                    last_error = Some(err.to_string());
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             }
         }
-        true
+
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!(
+            "AgentFS snapshots daemon did not become responsive at {} within 15s; last error: {}; log: {}",
+            self.socket_path.display(),
+            last_error.unwrap_or_else(|| "no ping attempted".to_string()),
+            log_path.display()
+        );
     }
 
     pub fn mount_point(&self) -> &Path {
@@ -212,10 +354,9 @@ impl FuseHarness {
         }
 
         // `allow_other` requires `user_allow_other` to be set in `/etc/fuse.conf`.
-        // On Linux, `allow_other` is needed because the sandbox creates a user namespace
-        // with UID remapping, and without `allow_other` the FUSE kernel module rejects
-        // access from the remapped UID. Default to enabled on Linux, disabled elsewhere.
-        let default_allow_other = cfg!(target_os = "linux");
+        // Keep the default single-user so ordinary developer machines and CI runners
+        // do not fail only because that host-level option is unavailable.
+        let default_allow_other = false;
         let allow_other = std::env::var("AGENTFS_FUSE_ALLOW_OTHER")
             .ok()
             .map(|value| {
@@ -404,6 +545,27 @@ impl FuseHarness {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn default_mount_point() -> PathBuf {
     PathBuf::from(get_default_mount_point())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn workspace_target_binary(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for candidate in [
+                exe_dir.join(name),
+                exe_dir
+                    .parent()
+                    .map(|profile_dir| profile_dir.join(name))
+                    .unwrap_or_else(|| exe_dir.join(name)),
+            ] {
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    PathBuf::from("target").join("debug").join(name)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
