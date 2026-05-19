@@ -785,7 +785,15 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     // This test only verifies sandbox network isolation, not filesystem isolation.
     // On Windows, the sandbox path adds process-spawning overhead (ConPTY, ACP session,
     // Job Object creation), so allow more time for events to arrive.
-    let event_timeout = if cfg!(windows) { 90 } else { 15 };
+    //
+    // Under heavy `just test-rust` parallel load, the curl-driven probe and
+    // its sandboxed tool-result fan-out (REST executor -> task SSE ->
+    // harness aggregator) can take well over 15 s even on Linux. The
+    // earlier value left no margin and intermittently captured the event
+    // sequence before the `ToolResult` arrived; the assertion then saw an
+    // empty `tool_outputs` and falsely concluded that network isolation
+    // wasn't verified. 60 s matches other heavy REST-API matrix tests.
+    let event_timeout = if cfg!(windows) { 90 } else { 60 };
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
         .working_copy_mode("in_place")

@@ -232,9 +232,12 @@ mod tests {
             .await
             .expect("notify should enqueue");
 
-        // Use a generous timeout to avoid flaky failures under CI load. The notification
-        // must traverse: mpsc → drain loop → SDK conn.notify → io_task → outgoing_loop → broadcast.
-        let payload = timeout(Duration::from_secs(5), rx.recv())
+        // The notification must traverse:
+        //   mpsc → drain loop → SDK conn.notify → io_task → outgoing_loop → broadcast.
+        // 5 s used to be "generous" but workspace-wide `just test-rust` parallel
+        // load can stretch this pipeline far beyond that. 30 s gives ample
+        // headroom while still bounding misconfiguration.
+        let payload = timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("payload available")
             .expect("value present");

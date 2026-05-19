@@ -1244,7 +1244,11 @@ mod tests {
 
             // Wait for the socket to become responsive.  Bound deadline keeps
             // a misconfigured environment from hanging the test indefinitely.
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            // 30 s gives the `wezterm-mux-server` headroom under the
+            // workspace-wide `just test-rust` parallel-compile load (the
+            // daemon is competing with hundreds of cargo+linker processes
+            // for CPU and the prior 10 s window left no margin).
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
             let mut ready = false;
             while std::time::Instant::now() < deadline {
                 if std::path::Path::new(&socket_path).exists() {
@@ -1266,7 +1270,7 @@ mod tests {
                     socket_dir: Some(socket_dir.clone()),
                 });
                 return Err(anyhow::anyhow!(
-                    "wezterm-mux-server did not become ready on {} within 10s",
+                    "wezterm-mux-server did not become ready on {} within 30s",
                     socket_path
                 ));
             }
