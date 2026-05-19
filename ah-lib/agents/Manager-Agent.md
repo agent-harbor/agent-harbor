@@ -1,7 +1,7 @@
 ---
 title: Manager Agent
 status: Draft
-last_updated: 2026-03-17
+last_updated: 2026-05-19
 ---
 
 # Manager Agent
@@ -231,6 +231,28 @@ Routing notes:
 - The `instructions` file is the canonical inbox; it is registered as a `taskContextFiles` entry at task creation and exposed by the daemon (see [Long-Horizon Task Execution §Context Files API](Long-Horizon-Task-Execution.md#context-files-api)). It is `appendOnly: true` so the daemon enforces the append semantics.
 - The WebUI does not poll the Manager directly. Instructions accumulate in the inbox and are picked up on the next scheduled heartbeat, on task-completion triggers, on feedback responses, or on demand when the user manually re-runs the Manager (e.g. via the CLI). The "next iteration" guarantee is the contract.
 - For users who prefer chat-style channels over the WebUI, the same inbox can be appended to from Slack, Telegram, voice transcription, or the CLI — the surface differs, the routing does not.
+
+## Voice Call Mode
+
+Voice call mode is a special live interface to the Manager Agent, not a separate
+manager personality. The voice path described in
+[Voice Channel](Voice-Channel.md#real-time-manager-call-orchestration) uses a
+latency-optimized live responder for spoken turns plus background **manager
+thinking assistants** for exploration, context gathering, and safe intervention
+planning.
+
+The live responder inherits the Manager Agent's workspace scope, memory model,
+communication-channel access, and orchestration boundaries, but its prompt is
+optimized for brief real-time speech. It should answer quickly, delegate deeper
+work to thinking assistants, and report assistant findings back to the user in
+short spoken updates or through the active WebUI/channel surface.
+
+Thinking assistants use the same external-state discipline as normal Manager
+sessions: they read Agent Harbor ground truth through REST/MCP-style resources,
+update existing context-file and Agent Memory records, and leave durable notes
+for later Manager sessions. They may inspect and intervene in active projects,
+tasks, and sessions only through the existing orchestration APIs and only within
+the user's consent and safety boundaries.
 
 ## Configuration
 

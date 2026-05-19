@@ -6,6 +6,8 @@ last_updated: 2026-05-19
 
 # Voice Channel
 
+<!-- cspell:words ASR TTS VAD WebRTC WebSockets MCP getUserMedia getDisplayMedia sideband orchestrator-workers -->
+
 ## Summary
 
 The Voice Channel is a [Communication Channel](Communication-Channels.md) implementation that enables spoken interaction with Agent Harbor. It supports two modes: real-time conversation for interactive work and async voice memos for hands-free task submission and status consumption. The key innovation is domain-vocabulary error correction, which uses the [Semantic Index](Semantic-Index.md) to rescue project-specific terms from garbled ASR transcriptions — turning "agent office" back into "AgentFS" and "a seep bridge" into "ACP bridge".
@@ -137,6 +139,10 @@ Supported call origins all feed the same call-session core:
   support voice calls or voice-message streams.
 - **Agent Harbor WebRTC bridge**: browser or native UI clients stream microphone
   audio to Harbor and receive synthesized assistant audio over the same call.
+- **WebUI**: push-to-talk, hold-to-talk, and explicitly enabled always-on audio
+  modes all bind to the same call-session contract.
+- **Desktop push/hold-to-talk**: native desktop capture uses the same call core
+  while exposing platform-specific capture indicators.
 - **Always-on desktop input**: the leader phrase starts a call, the desktop
   process keeps listening while the call is active, and the call ends by policy
   or Manager Agent decision.
@@ -195,6 +201,295 @@ This bridge is not the final WebRTC transport. It is the production server-side
 primitive that WebRTC, channel adapters, and desktop always-on capture can feed
 without each transport reimplementing ASR, VAD, TTS, leader stripping, or call
 end policy.
+
+### Real-Time Manager Call Orchestration
+
+Manager calls use a two-layer agent shape:
+
+1. **Live Manager Responder**: a latency-optimized voice agent that owns the
+   spoken turn, call state, interruptions, and user-facing answer.
+2. **Manager Thinking Assistants**: background sub-agents that gather context,
+   update memory/context files, inspect active Harbor state, and report concise
+   findings back to the live responder.
+
+This follows the voice-agent guidance that browser/client voice agents should
+prefer WebRTC where possible, while server-side integrations can use WebSockets
+or equivalent streaming transports. It also follows the guidance that live voice
+agents should stay focused, receive critical information in the prompt, and use
+handoffs or specialized agents for work outside the immediate conversation
+([OpenAI Voice agents](https://platform.openai.com/docs/guides/voice-agents)).
+The same design matches the orchestrator-workers pattern for complex work whose
+subtasks are not fully known upfront
+([Anthropic Building Effective Agents](https://www.anthropic.com/engineering/building-effective-agents))
+and the lead-agent/subagent research pattern where subagents gather filtered
+findings for a lead agent to synthesize
+([Anthropic multi-agent research system](https://www.anthropic.com/engineering/built-multi-agent-research-system)).
+
+The live responder must optimize for conversational responsiveness:
+
+- Use the fastest available voice backend that satisfies the user's configured
+  local/cloud preference.
+- Prefer local ASR/TTS backends when configured; browser/web-interface backends
+  and optional official API backends remain fully supported.
+- Keep spoken answers brief unless the user explicitly asks for detail.
+- Disable or minimize deep reasoning for the live responder where the selected
+  model/backend exposes that control.
+- Ask a clarifying question or propose the next step when the request is
+  ambiguous, interrupted, or deviates from the current plan
+  ([Microsoft conversation design](https://learn.microsoft.com/en-us/power-platform/well-architected/experience-optimization/conversation-design)).
+- Immediately acknowledge long-running work and delegate exploration to thinking
+  assistants instead of blocking the voice turn.
+- Treat barge-in/interruption as normal: stop or duck TTS playback, capture the
+  user's new utterance, and update the call state without losing the assistant
+  work already in progress.
+
+When an official realtime API is used, the server should prefer a sideband
+control channel so Agent Harbor can monitor the session, update instructions,
+and answer tool calls while the client owns microphone and speaker media
+([OpenAI server-side controls](https://platform.openai.com/docs/guides/realtime-server-controls)).
+Realtime prompt updates should use clear bullet instructions, examples,
+precision around tool use, short speech guidance, and VAD/session update
+configuration
+([OpenAI Realtime prompting](https://platform.openai.com/docs/guides/realtime-models-prompting)).
+
+#### Live Responder Prompt Contract
+
+Every live-manager call assembles a special voice-mode prompt. It is distinct
+from the normal Manager Agent prompt because the spoken turn must finish quickly.
+The prompt must contain:
+
+- Active call id, source, user identity/channel identity, locale, configured
+  consent policy, and audio/TTS backend ids.
+- The current task/project/session/page/channel snapshot summary, so the first
+  answer does not require a tool call for critical context.
+- A brief-response contract: answer in one or two short spoken paragraphs by
+  default, avoid reading logs/code/tables aloud, and say when details will be
+  placed in the UI or context file.
+- A delegation contract: assign any exploration, repository inspection, active
+  task review, or context gathering to manager thinking assistants.
+- A safety contract: ask before mutating tasks/sessions/projects, launching
+  agents, stopping active work, or exposing captured screen/channel context
+  outside the current call.
+- An interruption contract: accept mid-answer corrections, update the current
+  goal, and do not continue stale speech after barge-in.
+
+Prompt assembly is testable output, not hidden glue. The implementation must
+provide deterministic prompt snapshots for fixture call contexts and must verify
+that brief-response, delegation, consent, and source-context clauses are present.
+
+#### Manager Thinking Assistant Contract
+
+Thinking assistants are background Manager Agent workers scoped to a live call.
+They do not speak to the user directly unless the live responder explicitly
+forwards a finding. Each assistant receives a narrow objective, tool permissions,
+deadline, and reporting cadence.
+
+Assistant responsibilities:
+
+- Maintain or update a call-specific to-do/context file through existing Context
+  File and Agent Memory mechanisms.
+- Report frequently to the live responder with short, ranked findings and
+  blockers.
+- Read ground truth from Harbor tools and environment state rather than relying
+  on stale prompt assumptions.
+- Pause and ask the live responder for human feedback when consent is required
+  or a blocker cannot be resolved safely.
+- Leave durable notes for the next Manager session when the call ends.
+
+The assistant tool surface should look like MCP concepts even when implemented
+over Agent Harbor REST first: resources provide context by stable URI with
+annotations, prompts are user-controlled reusable templates, and tools are
+model-controlled operations whose invocation stays visible for user trust
+([MCP resources](https://modelcontextprotocol.io/docs/concepts/resources),
+[MCP prompts](https://modelcontextprotocol.io/docs/concepts/prompts),
+[MCP tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)).
+
+Assistants must be able to discover:
+
+- Active workspaces, projects, tasks, sessions, agents, and pending feedback.
+- Current communication-channel context, including Slack/Telegram/Discord origin,
+  thread/call ids, message ids, user/channel metadata, and recent transcript
+  summary when policy allows it.
+- WebUI page context: current route, selected workspace/project/task/session,
+  visible panel, focused artifact, and selected text or file references.
+- Desktop context: active app/window title, capture mode, screen/window snapshot
+  references, and user-approved OCR/vision summaries.
+- Voice call context: current transcript, partial utterance, VAD state, TTS
+  playback state, selected ASR/TTS engines, and call lifecycle events.
+- Future eye-tracking signals: gaze target, dwell time, and attention shifts,
+  only after an explicit opt-in capability and disclosure surface exists.
+
+Assistants may intervene in active projects, tasks, and sessions through
+existing Agent Harbor orchestration APIs only inside consent boundaries:
+
+- Read-only discovery is allowed when the call/source policy grants it.
+- Mutating actions require explicit user consent unless the user configured a
+  narrow standing authorization.
+- Destructive or hard-to-reverse actions require a confirmation turn with the
+  action target, expected effect, and rollback limits.
+- All interventions are audit logged with the call id, assistant id, tool/API
+  surface, request, result, and consent basis.
+
+#### Source-Specific Context Snapshot APIs
+
+The persistent call API may reuse existing REST endpoints where sufficient.
+Where existing APIs cannot provide an atomic, policy-filtered snapshot, the
+voice-manager implementation must add endpoints equivalent to:
+
+```text
+GET /api/v1/voice/calls/{callId}/context
+GET /api/v1/manager/context-snapshot?source={source}&workspaceId={workspaceId}
+POST /api/v1/manager/thinking-assistants
+POST /api/v1/manager/thinking-assistants/{assistantId}/reports
+POST /api/v1/manager/thinking-assistants/{assistantId}/interventions
+```
+
+The snapshot response must include stable resource URIs for context objects
+rather than inlining unbounded content. Each item includes provenance, freshness,
+redaction status, and whether it came from WebUI, desktop, channel adapter,
+REST, MCP-style resource, or memory/context-file storage.
+
+Required snapshot fields:
+
+- `call`: call id, source, lifecycle state, participant/channel identity, and
+  backend ids.
+- `workspace`: workspace id, active project ids, recent Manager heartbeat state.
+- `project`: current project/task/session focus, pending feedback, blockers, and
+  recent activity.
+- `surface`: WebUI route/selection or desktop app/window/screen-context handles.
+- `channel`: Telegram/Slack/etc origin metadata and recent thread/call summary.
+- `memory`: relevant memory/context-file resource URIs and update permissions.
+- `consent`: allowed capture scopes, standing authorizations, and actions that
+  require explicit confirmation.
+
+### WebUI And Desktop Voice Surfaces
+
+The WebUI must expose:
+
+- Push-to-talk and hold-to-talk controls that clearly show recording state.
+- An explicitly enabled always-on audio mode with leader/wake configuration.
+- TTS engine and voice selection, including local engines, browser/web-interface
+  engines, and optional official API engines.
+- Call state: idle, connecting, listening, user speaking, thinking, assistant
+  speaking, interrupted, reconnecting, ended, and error.
+- Transcript and assistant-report surfaces that separate live spoken content
+  from background assistant findings.
+- Consent prompts for mutating interventions and for using page/channel/desktop
+  context outside read-only summaries.
+
+Browser microphone capture must use secure contexts and explicit user
+permission as required by `getUserMedia`
+([MDN getUserMedia](https://developer.mozilla.org/docs/Web/API/MediaDevices/getUserMedia)).
+Screen/window context capture must use a separate user activation and cannot
+assume persistent permission
+([MDN getDisplayMedia](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getDisplayMedia)).
+
+Desktop surfaces must disclose:
+
+- Active microphone capture and whether audio is push-to-talk, hold-to-talk,
+  call-active, or always-on leader mode.
+- Whether screen/window context capture is off, metadata-only, screenshot/OCR,
+  or vision-summary mode.
+- Which app/window/screen is currently included, when applicable.
+- A one-click stop action for audio capture and a separate one-click stop action
+  for screen-context capture.
+- Recent capture events and retained artifacts, with delete controls governed by
+  the artifact-retention policy.
+
+### Real-Time Manager Call Acceptance Criteria
+
+Milestone VMC1 - Prompt And Call-State Foundation:
+
+- Implement deterministic prompt assembly for live-manager voice mode.
+- Add call-state models for source, lifecycle, backend ids, consent scope,
+  transcript, TTS playback, and assistant-report summary.
+- Tests:
+  - Prompt snapshot tests cover WebUI, Telegram, desktop push-to-talk, and
+    always-on leader wake sources.
+  - Prompt tests assert brief-response, low/deep-reasoning controls where
+    supported, delegation, interruption, and consent clauses.
+  - Call-state serialization tests cover reconnect, interruption, and end
+    reasons.
+
+Milestone VMC2 - Context Snapshot REST Surface:
+
+- Add or reuse REST endpoints that produce atomic, policy-filtered call context
+  snapshots with stable resource URIs.
+- Add MCP-style resource/prompt/tool descriptors for the same context and
+  intervention surfaces when the MCP server layer is available.
+- Tests:
+  - REST integration tests cover active projects, tasks, sessions, current
+    channel context, WebUI page context, Telegram origin metadata, desktop
+    screen/window metadata, and redacted unavailable fields.
+  - Permission tests prove screen/window context and channel history are omitted
+    without consent.
+  - Contract tests verify resource URIs, freshness, provenance, and redaction
+    metadata.
+
+Milestone VMC3 - Thinking Assistants:
+
+- Launch manager thinking assistants from live calls with narrow objectives,
+  deadlines, and report cadence.
+- Persist assistant to-do/context updates through existing context-file/memory
+  mechanisms.
+- Allow read-only discovery by default and gated interventions through existing
+  orchestration APIs.
+- Tests:
+  - Assistant lifecycle tests cover spawn, periodic report, context-file update,
+    blocker escalation, and call-end summary.
+  - Intervention tests cover consent required, consent granted, standing
+    authorization, denied action, and audit log emission.
+  - Failure tests cover assistant timeout and stale report handling without
+    blocking the live responder.
+
+Milestone VMC4 - Persistent Streaming Call Behavior:
+
+- Keep one call session alive across multiple user turns from WebRTC,
+  WebSockets/server-side bridges, Telegram/Slack/etc adapters, WebUI, desktop
+  push/hold-to-talk, and always-on leader mode.
+- Support barge-in, reconnect, idle timeout, maximum duration, and explicit hang
+  up.
+- Tests:
+  - Streaming REST/WebSocket fixture tests cover chunk ordering, duplicate
+    chunks, reconnect, and terminal events.
+  - Persistent-call regression tests prove follow-up utterances after leader wake
+    do not need the leader phrase.
+  - Local ASR/TTS and browser/official-backend fixture tests prove backend
+    selection does not change call semantics.
+
+Milestone VMC5 - WebUI And Desktop Surfaces:
+
+- Add WebUI controls for push-to-talk, hold-to-talk, always-on audio mode, TTS
+  engine/voice selection, transcript, assistant findings, and call state.
+- Add desktop disclosure surfaces for active microphone capture and
+  screen-context capture.
+- Tests:
+  - WebUI component/integration tests cover audio mode controls, call-state
+    transitions, TTS selection, permission prompts, and interruption UI.
+  - Desktop UI tests cover capture indicators, screen-context disclosure, stop
+    actions, and artifact-retention controls.
+  - Accessibility tests cover keyboard operation and visible state changes.
+
+Milestone VMC6 - End-To-End Synthetic Audio Calls:
+
+- Build deterministic synthetic audio scenarios for live manager calls.
+- Exercise the full path from audio chunks through ASR, domain correction, live
+  responder prompt, thinking assistant report, optional intervention consent,
+  TTS output, and durable context-file/memory update.
+- Tests:
+  - E2E WebUI call: push-to-talk asks about current task, thinking assistant
+    gathers project state, live responder answers briefly, and TTS emits audio.
+  - E2E Telegram call: voice stream carries Telegram origin metadata and
+    redacts channel history without consent.
+  - E2E desktop call: always-on leader starts the call, desktop context is
+    disclosed, screen capture requires explicit activation, and hang-up ends the
+    session.
+  - E2E intervention: assistant proposes pausing a task, live responder asks for
+    consent, user approves, orchestration API applies the change, and the audit
+    log links it to the call.
+
+This section is a planning contract. It does not claim that the real-time
+Manager call implementation is complete.
 
 ### Async Voice Memos
 
