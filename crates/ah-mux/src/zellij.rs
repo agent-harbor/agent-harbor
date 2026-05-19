@@ -18,7 +18,15 @@ use crate::utils::{TimedCommandError, command_output_with_timeout};
 
 const ZELLIJ_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 const ZELLIJ_SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const ZELLIJ_SESSION_READY_TIMEOUT: Duration = Duration::from_secs(6);
+// Headroom for `attach --create-background` to materialise its initial
+// pane and for `list-sessions`/`dump-layout` to observe the new session.
+// Under workspace-wide `just test-rust` parallel-test load (cargo+linker
+// pressure), the previous 6 s deadline expired before zellij finished
+// provisioning, leaving `count_panes_in_session` returning 0 and
+// `list_windows` returning an empty list. 30 s gives ample margin
+// without changing happy-path latency (the helpers poll on a 150 ms
+// interval and exit as soon as the layout is plausible).
+const ZELLIJ_SESSION_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const ZELLIJ_SESSION_READY_INTERVAL: Duration = Duration::from_millis(150);
 #[cfg(test)]
 const ZELLIJ_LAYOUT_DUMP_TIMEOUT: Duration = Duration::from_secs(8);

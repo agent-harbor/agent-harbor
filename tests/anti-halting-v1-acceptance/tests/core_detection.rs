@@ -140,9 +140,12 @@ fn test_cd1_fixture_confidence_levels() {
         // Fixtures signal "READY" just before the blocking call, so a
         // brief stabilization period prevents false-negative classification.
         // Under heavy parallel test load the scheduler can delay the
-        // post-READY blocking-syscall entry; 250ms gives the kernel enough
-        // time to settle even under high contention.
-        std::thread::sleep(Duration::from_millis(250));
+        // post-READY blocking-syscall entry well past 250 ms (observed on
+        // `hang_busyloop_sleep` returning the "????" category when the
+        // process hadn't reached its busy-loop yet), so we now wait 1 s.
+        // The fixture child is killed immediately after classification, so
+        // the extra wall time only counts on the unlikely failing path.
+        std::thread::sleep(Duration::from_secs(1));
 
         // Run the classifier
         let classifier = ah_hang_diag::LinuxClassifier::new();

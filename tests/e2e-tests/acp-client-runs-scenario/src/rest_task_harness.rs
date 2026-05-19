@@ -699,8 +699,16 @@ impl RestTaskHarness {
         let timeout_duration = self.timeout;
         // Grace period to collect remaining events after terminal state.
         // Events from multiple sources (recorder, ACP session) may arrive out of order,
-        // with ToolResult events arriving after Status(Completed).
-        let grace_period = Duration::from_millis(200);
+        // with ToolResult events arriving after Status(Completed). Under heavy
+        // workspace-wide `just test-rust` parallel load the sandboxed tool's
+        // result can take seconds to bubble up through the sandbox supervisor
+        // and the recorder pipeline -- the previous 200 ms window dropped
+        // those late results and broke assertions like
+        // `test_rest_api_sandbox_network_isolated`'s
+        // "Got tool outputs: []".  5 s leaves the loop fast on the happy path
+        // (where there are no more events) while giving genuine late
+        // arrivals room to land.
+        let grace_period = Duration::from_secs(5);
         let mut terminal_seen = false;
         // Maximum events to collect after terminal state to prevent infinite loop
         let max_post_terminal_events = 50;
