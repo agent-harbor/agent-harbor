@@ -779,6 +779,13 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Handle exposed by [`NotificationSocketServer`] for graceful shutdown
+/// from outside the task that owns `server.run()`.
+struct NotificationSocketServerShutdown {
+    shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    client_tracker: TaskTracker,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_raw_tls_mitm_launch(
     origins: Vec<SocketAddr>,
@@ -854,6 +861,16 @@ async fn run_raw_tls_mitm_launch(
     let capture_path = out_dir.join("captures.ndjson");
     let capture_task = tokio::spawn(write_capture_log(capture_rx, capture_path));
     let plaintext_dir = out_dir.join("plaintext");
+    // Track the notification socket's per-client handlers so we can drain
+    // them after the MITM handlers have all flushed `event_tx.send(...)`.
+    // The handlers loop on `event_rx.recv().await` and write to the unix
+    // socket; without an explicit drain step they may exit (via runtime
+    // drop) with the last `LlmRequest` event still queued in the broadcast
+    // buffer, never written to the recorder.
+    let mut notification_server_handle: Option<(
+        NotificationSocketServerShutdown,
+        tokio::task::JoinHandle<()>,
+    )> = None;
     let notification_event_tx = if let Some(socket_path) = notification_socket {
         tracing::info!(
             "Starting raw MITM launch notification socket at {:?}",
@@ -861,11 +878,16 @@ async fn run_raw_tls_mitm_launch(
         );
         let server = NotificationSocketServer::bind(&socket_path).await?;
         let event_tx = server.event_sender();
-        tokio::spawn(async move {
+        let shutdown_handle = NotificationSocketServerShutdown {
+            shutdown_flag: server.shutdown_flag(),
+            client_tracker: server.client_tracker(),
+        };
+        let join = tokio::spawn(async move {
             if let Err(e) = server.run().await {
                 tracing::error!("Notification socket server error: {}", e);
             }
         });
+        notification_server_handle = Some((shutdown_handle, join));
         Some(event_tx)
     } else {
         None
@@ -989,10 +1011,19 @@ async fn run_raw_tls_mitm_launch(
     redirector.inject(&mut child);
 
     let status = child.status().await?;
-    // Drain any in-flight MITM connection handlers before tearing down the
-    // tokio runtime. A handler that is still parsing the response and pushing
-    // an `LlmRequest` event to `event_tx` would otherwise be killed by the
-    // imminent runtime drop, losing the final inference event.
+    // Graceful shutdown sequence:
+    //
+    // 1. Drain in-flight MITM connection handlers so each one finishes
+    //    parsing its response and `event_tx.send(...)`-ing the resulting
+    //    `LlmRequest` into the notification socket's broadcast buffer.
+    // 2. Signal the notification socket server to shut down and drain its
+    //    per-client handlers; each handler keeps reading from the
+    //    broadcast buffer until empty before exiting, so the event from
+    //    step (1) is guaranteed to be written to the recorder's socket.
+    // 3. Only then abort the accept loops and drop the runtime.
+    //
+    // Without this, the trailing `LlmRequest` event for whichever response
+    // the helper completed last is silently lost on runtime drop.
     mitm_connection_tracker.close();
     if let Err(error) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -1004,6 +1035,23 @@ async fn run_raw_tls_mitm_launch(
             %error,
             "raw TLS MITM connection drain timed out; pending exchanges may be lost"
         );
+    }
+    if let Some((shutdown_handle, server_join)) = notification_server_handle {
+        shutdown_handle.shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        shutdown_handle.client_tracker.close();
+        if let Err(error) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            shutdown_handle.client_tracker.wait(),
+        )
+        .await
+        {
+            tracing::warn!(
+                %error,
+                "notification socket client drain timed out; queued events may be lost"
+            );
+        }
+        server_join.abort();
+        let _ = server_join.await;
     }
     proxy_task.abort();
     let _ = proxy_task.await;

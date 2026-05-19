@@ -65,6 +65,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
 /// Expected event notification sent from proxy to listeners.
@@ -361,6 +362,11 @@ pub struct NotificationSocketServer {
     event_tx: broadcast::Sender<ExpectedEventRequest>,
     /// Shutdown flag for graceful termination
     shutdown: Arc<AtomicBool>,
+    /// Tracks per-client handler tasks so callers can drain them after
+    /// signalling shutdown. Without this, a handler that has not yet
+    /// flushed a queued `LlmRequest` event to the socket is killed when
+    /// the tokio runtime is dropped.
+    client_tracker: TaskTracker,
     /// Path to the socket file (for Unix cleanup)
     #[cfg(unix)]
     socket_path: std::path::PathBuf,
@@ -412,9 +418,26 @@ impl NotificationSocketServer {
             listener,
             event_tx,
             shutdown,
+            client_tracker: TaskTracker::new(),
             #[cfg(unix)]
             socket_path: socket_path.to_path_buf(),
         })
+    }
+
+    /// Get a handle to the per-client task tracker so callers can drain
+    /// in-flight connection handlers after signalling shutdown.
+    ///
+    /// Typical shutdown sequence:
+    ///
+    /// 1. Make sure every producer has finished calling `event_tx.send(...)`.
+    /// 2. Call [`Self::shutdown`] to stop accepting new connections and to
+    ///    instruct existing handlers to drain remaining broadcast events.
+    /// 3. `tracker.close()` then `tracker.wait()` (with a timeout) here, to
+    ///    block until every handler has written its queued bytes to the
+    ///    client socket.
+    /// 4. Abort the accept loop and let the tokio runtime drop.
+    pub fn client_tracker(&self) -> TaskTracker {
+        self.client_tracker.clone()
     }
 
     /// Get a sender for publishing events to connected clients.
@@ -453,7 +476,7 @@ impl NotificationSocketServer {
                             let event_rx = self.event_tx.subscribe();
                             let shutdown = self.shutdown.clone();
 
-                            tokio::spawn(async move {
+                            self.client_tracker.spawn(async move {
                                 if let Err(e) = handle_client_connection(stream, event_rx, shutdown).await {
                                     // Don't log connection reset as error - it's normal when client disconnects
                                     if e.kind() != io::ErrorKind::ConnectionReset {
@@ -489,12 +512,25 @@ impl NotificationSocketServer {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
     }
+
+    /// Get a clone of the shutdown flag, so external callers can request
+    /// graceful shutdown even after `run()` has consumed `self`.
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        self.shutdown.clone()
+    }
 }
 
 /// Handle a single client connection.
 ///
 /// Receives events from the broadcast channel and forwards them to the client
 /// using length-prefixed SSZ encoding. Optionally waits for acknowledgments.
+///
+/// On graceful shutdown (`shutdown` flag set by a caller after every
+/// producer has finished calling `event_tx.send(...)`), the handler still
+/// drains any events currently queued in the broadcast buffer via
+/// `try_recv` before returning. Without this drain, a `LlmRequest` event
+/// that was placed in the broadcast buffer at the last moment by an
+/// in-flight MITM handler would be lost when the tokio runtime is dropped.
 async fn handle_client_connection(
     stream: ah_ipc::BoxedIpcStream,
     mut event_rx: broadcast::Receiver<ExpectedEventRequest>,
@@ -502,38 +538,74 @@ async fn handle_client_connection(
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
 
+    let send_request = async |stream: &mut ah_ipc::BoxedIpcStream,
+                              request: ExpectedEventRequest|
+           -> io::Result<()> {
+        let request_bytes = request.as_ssz_bytes();
+        let request_len = request_bytes.len() as u32;
+        stream.write_all(&request_len.to_le_bytes()).await?;
+        stream.write_all(&request_bytes).await?;
+        stream.flush().await?;
+        Ok(())
+    };
+
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
 
-        // Wait for a request to send
-        let request = match event_rx.recv().await {
-            Ok(request) => request,
-            Err(broadcast::error::RecvError::Lagged(count)) => {
-                // Client is too slow, skip missed events
-                warn!("Notification client lagged, missed {} events", count);
+        // Wait for a request to send. Use a short timeout so we observe
+        // the shutdown flag promptly (the flag is set after all producers
+        // have stopped, and we then drain the broadcast buffer below).
+        let request = tokio::select! {
+            biased;
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
                 continue;
             }
-            Err(broadcast::error::RecvError::Closed) => {
-                // Channel closed, server is shutting down
-                break;
-            }
+            recv = event_rx.recv() => match recv {
+                Ok(request) => request,
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    // Client is too slow, skip missed events
+                    warn!("Notification client lagged, missed {} events", count);
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    // Channel closed, server is shutting down
+                    break;
+                }
+            },
         };
 
-        // Encode to SSZ
-        let request_bytes = request.as_ssz_bytes();
-        let request_len = request_bytes.len() as u32;
-
-        // Send length-prefixed message
-        let stream = reader.get_mut();
-        stream.write_all(&request_len.to_le_bytes()).await?;
-        stream.write_all(&request_bytes).await?;
-        stream.flush().await?;
+        send_request(reader.get_mut(), request).await?;
 
         // Optionally read acknowledgment (non-blocking with timeout)
         // For now, we use fire-and-forget semantics for performance
         // A full implementation would wait for acks with timeout
+    }
+
+    // After shutdown, drain any events that producers placed into the
+    // broadcast buffer just before we stopped looping. `try_recv` does
+    // not block and returns `Empty` once the buffer is exhausted.
+    loop {
+        match event_rx.try_recv() {
+            Ok(request) => {
+                if let Err(e) = send_request(reader.get_mut(), request).await {
+                    if e.kind() != io::ErrorKind::ConnectionReset {
+                        warn!("Failed to flush queued notification on shutdown: {}", e);
+                    }
+                    break;
+                }
+            }
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(broadcast::error::TryRecvError::Lagged(count)) => {
+                warn!(
+                    "Notification client lagged on drain, missed {} events",
+                    count
+                );
+                continue;
+            }
+            Err(broadcast::error::TryRecvError::Closed) => break,
+        }
     }
 
     Ok(())
