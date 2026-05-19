@@ -53,6 +53,8 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(acp-client-runs-scenario)",
     "binary(/native_tui/)",
     "binary(/^(matrix_harness_parity|opencode_native_tui)$/)",
+    "package(ide-e2e-emacs) & binary(multiplexer_dispatch)",
+    "package(ide-e2e-vim) & binary(vim9_fallback)",
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)",
 ];
 
@@ -326,6 +328,14 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
             "package(acp-client-runs-scenario)",
             "binary(/^(matrix_harness_parity|opencode_native_tui)$/)",
         ],
+    },
+    CoveredPtySource {
+        path: "tests/ide-e2e/emacs/tests/multiplexer_dispatch.rs",
+        filter_fragments: &["package(ide-e2e-emacs) & binary(multiplexer_dispatch)"],
+    },
+    CoveredPtySource {
+        path: "tests/ide-e2e/vim/tests/support/vim9_host.rs",
+        filter_fragments: &["package(ide-e2e-vim) & binary(vim9_fallback)"],
     },
 ];
 
