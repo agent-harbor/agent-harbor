@@ -9,23 +9,34 @@ import {
   createResource,
   createSignal,
   For,
+  onCleanup,
   Show,
   type JSX,
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
-import { VoicePanel } from '~/components/task-details/VoicePanel';
+import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import {
   apiClient,
+  type VoiceCallChunkResponse,
+  type VoiceCallEventResponse,
   type UserVoicePreferences,
   type VoiceCallFinalizeResponse,
   type VoiceCallStartRequest,
   type VoiceCallStartResponse,
   type VoiceTtsBackendsResponse,
 } from '~/lib/api';
+import {
+  startBrowserVoiceCapture,
+  VoiceCaptureUnavailableError,
+  WAV_CONTENT_TYPE,
+  type VoiceCaptureChunk,
+  type VoiceCaptureController,
+} from '~/lib/voice/audio-capture';
 import type {
   VoiceAudioMode,
   VoiceCallConnectionState,
   VoiceCallState,
+  VoicePermissionState,
   VoiceScreenContextMode,
   VoiceTtsEngine,
 } from '~/viewmodel/voice-vm';
@@ -61,6 +72,33 @@ function optionalNonEmpty(value: string): string | undefined {
 
 function voiceSourceForAudioMode(mode: VoiceAudioMode): 'alwaysOn' | 'webRtcBridge' {
   return mode === 'always-on' ? 'alwaysOn' : 'webRtcBridge';
+}
+
+function microphonePermissionFromCaptureError(error: unknown): 'denied' | 'unavailable' {
+  if (error instanceof VoiceCaptureUnavailableError) {
+    return 'unavailable';
+  }
+  if (typeof DOMException !== 'undefined' && error instanceof DOMException) {
+    return error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError'
+      ? 'denied'
+      : 'unavailable';
+  }
+  return 'unavailable';
+}
+
+function completedTurnsFromEvents(
+  events: readonly VoiceCallEventResponse[],
+  currentCompletedTurns: number,
+): number {
+  return events.reduce((completedTurns, event) => {
+    if (event.type === 'userTurn' || event.type === 'assistantAudio') {
+      return Math.max(completedTurns, event.turnIndex + 1);
+    }
+    if (event.type === 'ended') {
+      return Math.max(completedTurns, event.completedTurns);
+    }
+    return completedTurns;
+  }, currentCompletedTurns);
 }
 
 function fallbackTtsBackends(reason: string): VoiceTtsBackendsResponse {
@@ -218,8 +256,9 @@ function VoiceSettings() {
   const [ttsVoice, setTtsVoice] = createSignal<string | null>(null);
   const [leaderPhrase, setLeaderPhrase] = createSignal('Harbor');
   const [wakePhrase, setWakePhrase] = createSignal('please');
-  const [micPermission, setMicPermission] = createSignal<'prompt' | 'granted'>('prompt');
+  const [micPermission, setMicPermission] = createSignal<VoicePermissionState>('prompt');
   const [screenPermission, setScreenPermission] = createSignal<'prompt' | 'granted'>('prompt');
+  const [transcript, setTranscript] = createSignal<TranscriptSegment[]>([]);
   const [preferencesApplied, setPreferencesApplied] = createSignal(false);
   const [ttsPreferencesApplied, setTtsPreferencesApplied] = createSignal(false);
   const [callState, setCallState] = createSignal<VoiceCallState>({
@@ -232,6 +271,9 @@ function VoiceSettings() {
   });
   const [userPreferences] = createResource(() => apiClient.getUserPreferences());
   const [ttsBackends] = createResource(() => apiClient.getVoiceTtsBackends());
+  let activeCaptureController: VoiceCaptureController | null = null;
+  let nextVoiceChunkSequence = 0;
+  let chunkUploadQueue: Promise<VoiceCallChunkResponse | undefined> = Promise.resolve(undefined);
   const ttsEngines = createMemo(() =>
     mapTtsBackendsToVoiceEngines(
       ttsBackends() ??
@@ -320,6 +362,86 @@ function VoiceSettings() {
     return state;
   };
 
+  const updateCallStateFromChunkResponse = (
+    response: VoiceCallChunkResponse,
+    connectionState: VoiceCallConnectionState,
+  ) => {
+    const ended = response.events.find(event => event.type === 'ended');
+    setCallState({
+      callId: response.callId,
+      connectionState,
+      sourceLabel: callState().sourceLabel,
+      nextSequence: response.nextSequence,
+      completedTurns: completedTurnsFromEvents(response.events, callState().completedTurns),
+      closed: response.closed,
+      ...(ended ? { terminalReason: ended.reason } : {}),
+    });
+  };
+
+  const appendVoiceCallEventsToTranscript = (events: readonly VoiceCallEventResponse[]) => {
+    const transcriptSegments: TranscriptSegment[] = [];
+    for (const event of events) {
+      if (event.type === 'userTurn') {
+        const text = event.correctedTranscript || event.transcript || event.commandText;
+        if (text.trim().length > 0) {
+          transcriptSegments.push({
+            speaker: 'user',
+            text,
+            timestamp: event.turnIndex,
+          });
+        }
+        setStatus(event.userRequestedEnd ? 'ended' : 'thinking');
+      } else if (event.type === 'assistantAudio') {
+        if (event.text.trim().length > 0) {
+          transcriptSegments.push({
+            speaker: 'agent',
+            text: event.text,
+            timestamp: event.turnIndex,
+          });
+        }
+        setStatus('assistant-speaking');
+      } else if (event.type === 'ended') {
+        setStatus('ended');
+      }
+    }
+    if (transcriptSegments.length > 0) {
+      setTranscript(existing => [...existing, ...transcriptSegments]);
+    }
+  };
+
+  const pushVoiceChunk = (
+    callId: string,
+    chunk: VoiceCaptureChunk,
+    last: boolean,
+  ): Promise<VoiceCallChunkResponse> => {
+    const upload = chunkUploadQueue
+      .catch(() => undefined)
+      .then(async () => {
+        const sequence = nextVoiceChunkSequence;
+        nextVoiceChunkSequence += 1;
+        const response = await apiClient.pushVoiceCallChunk(callId, {
+          audioBase64: chunk.audioBase64,
+          contentType: WAV_CONTENT_TYPE,
+          sequence,
+          last,
+        });
+        nextVoiceChunkSequence = Math.max(nextVoiceChunkSequence, response.nextSequence);
+        appendVoiceCallEventsToTranscript(response.events);
+        updateCallStateFromChunkResponse(response, response.closed ? 'ended' : status());
+        return response;
+      });
+    chunkUploadQueue = upload;
+    void upload.catch(() => {
+      setStatus('error');
+      setCallState({
+        ...callState(),
+        connectionState: 'error',
+        terminalReason: 'chunk upload failed',
+      });
+    });
+    return upload;
+  };
+
   const buildVoiceCallStartRequest = (): VoiceCallStartRequest => {
     const mode = audioMode();
     const request: VoiceCallStartRequest = {
@@ -340,6 +462,12 @@ function VoiceSettings() {
           key: 'webui.audioMode',
           source: 'webUi',
           summary: mode,
+          requiresScreenOrChannelConsent: false,
+        },
+        {
+          key: 'webui.audioTransport',
+          source: 'webUi',
+          summary: 'rest-wav-chunks',
           requiresScreenOrChannelConsent: false,
         },
       ],
@@ -373,6 +501,8 @@ function VoiceSettings() {
       return;
     }
     setStatus('connecting');
+    setTranscript([]);
+    chunkUploadQueue = Promise.resolve(undefined);
     setCallState({
       callId: null,
       connectionState: 'connecting',
@@ -383,8 +513,37 @@ function VoiceSettings() {
     });
     try {
       const response = await apiClient.startVoiceCall(buildVoiceCallStartRequest());
-      setStatus('listening');
-      setCallState(callStateFromStartResponse(response, 'listening'));
+      nextVoiceChunkSequence = response.nextSequence;
+      setCallState(callStateFromStartResponse(response, 'connecting'));
+      try {
+        activeCaptureController = await startBrowserVoiceCapture({
+          onCaptureState: captureState => {
+            setMicPermission('granted');
+            setStatus(captureState);
+            setCallState({
+              ...callState(),
+              connectionState: captureState,
+            });
+          },
+          onChunk: chunk => {
+            setStatus('user-speaking');
+            void pushVoiceChunk(response.callId, chunk, false);
+          },
+        });
+        setMicPermission('granted');
+        setStatus('listening');
+        setCallState(callStateFromStartResponse(response, 'listening'));
+      } catch (captureError) {
+        activeCaptureController = null;
+        setMicPermission(microphonePermissionFromCaptureError(captureError));
+        await apiClient.finalizeVoiceCall(response.callId).catch(() => undefined);
+        setStatus('error');
+        setCallState({
+          ...callStateFromStartResponse(response, 'error'),
+          closed: true,
+          terminalReason: 'microphone capture failed',
+        });
+      }
     } catch {
       setStatus('error');
       setCallState({
@@ -402,6 +561,9 @@ function VoiceSettings() {
   const stopVoiceCall = async () => {
     const activeCallId = callState().callId;
     if (!activeCallId || callState().closed) {
+      const controller = activeCaptureController;
+      activeCaptureController = null;
+      await controller?.stop().catch(() => null);
       setStatus('idle');
       setCallState({
         callId: null,
@@ -413,11 +575,33 @@ function VoiceSettings() {
       });
       return;
     }
+    let attemptedFinalize = false;
     try {
+      const controller = activeCaptureController;
+      activeCaptureController = null;
+      const finalChunk = await controller?.stop().catch(() => null);
+      if (finalChunk) {
+        const finalChunkResponse = await pushVoiceChunk(activeCallId, finalChunk, true);
+        if (finalChunkResponse.closed) {
+          setStatus('ended');
+          return;
+        }
+      } else {
+        await chunkUploadQueue.catch(() => undefined);
+        if (callState().closed) {
+          setStatus('ended');
+          return;
+        }
+      }
+      attemptedFinalize = true;
       const response = await apiClient.finalizeVoiceCall(activeCallId);
+      appendVoiceCallEventsToTranscript(response.events);
       setStatus('ended');
       setCallState(callStateFromFinalizeResponse(response, 'ended'));
     } catch {
+      if (!attemptedFinalize && !callState().closed) {
+        await apiClient.finalizeVoiceCall(activeCallId).catch(() => undefined);
+      }
       setStatus('error');
       setCallState({
         ...callState(),
@@ -527,6 +711,12 @@ function VoiceSettings() {
     }
   });
 
+  onCleanup(() => {
+    const controller = activeCaptureController;
+    activeCaptureController = null;
+    void controller?.stop();
+  });
+
   return (
     <div class="max-w-4xl space-y-6" data-testid="voice-settings-tab">
       <div>
@@ -546,6 +736,7 @@ function VoiceSettings() {
         leaderPhrase={leaderPhrase()}
         wakePhrase={wakePhrase()}
         callState={callState()}
+        transcript={transcript()}
         onAudioModeChange={mode => {
           setAudioMode(mode);
           updateVoicePreferences({

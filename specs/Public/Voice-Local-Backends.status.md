@@ -24,6 +24,50 @@ Tracks implementation progress for
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
 
+## Post-L10 WebUI Browser REST Chunk Streaming Slice
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added a WebUI browser audio module that requests microphone access only after
+  the user explicitly starts a settings voice call, captures mono PCM through
+  Web Audio APIs, and emits bounded base64 PCM WAV chunks for the persistent
+  REST voice-call endpoint.
+- Added a pure mono PCM16 WAV encoder with unit coverage for RIFF/WAVE headers,
+  data length, sample-rate fields, and sample clipping.
+- Wired the settings voice tab to open the REST call first, start browser
+  capture second, stream each completed WAV chunk through
+  `POST /api/v1/voice/calls/{callId}/chunks`, flush a final buffered `last`
+  chunk on stop, release browser audio resources, and finalize the call exactly
+  once through either that terminal chunk response or the existing call finalize
+  endpoint when there is no final buffered chunk.
+- If browser capture fails after the REST call opens, the WebUI now finalizes
+  the just-opened call and shows an error state instead of leaking the session.
+- The settings transcript is populated only from returned REST `userTurn` and
+  `assistantAudio` event text. Assistant audio playback is not implemented in
+  this slice; receiving assistant-audio metadata from REST is surfaced as call
+  state/transcript text only.
+- Added focused WebUI tests with a mocked capture controller covering explicit
+  start gating, chunk sequencing and payloads, returned event rendering, capture
+  failure cleanup, and stop/finalization behavior.
+
+Changed files for this slice:
+
+- `webui/app/src/lib/voice/audio-capture.ts`
+- `webui/app/src/lib/voice/__tests__/audio-capture.test.ts`
+- `webui/app/src/routes/(app)/settings.tsx`
+- `webui/app/src/routes/(app)/__tests__/settings.test.tsx`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Remaining gaps:
+
+- This is REST WAV chunk streaming from the browser, not a WebRTC transport.
+  WebRTC media transport remains pending.
+- Low-latency assistant audio playback, barge-in, and interrupt propagation are
+  still pending.
+- Transport-specific Telegram and Slack voice/call adapters remain pending.
+
 ## Post-L10 WebUI Persistent Voice Call Controls Slice
 
 Completed on 2026-05-19.
@@ -43,9 +87,10 @@ Implemented:
 
 Remaining gaps:
 
-- Real browser microphone capture, WAV chunk streaming, and WebRTC transport are
-  still pending. The WebUI can open/close persistent REST call sessions with
-  preferences, but it does not yet stream audio into those sessions.
+- Browser microphone capture and REST WAV chunk streaming were completed in the
+  follow-up WebUI browser REST chunk streaming slice above. WebRTC transport,
+  low-latency audio playback/barge-in, and transport-specific Slack/Telegram
+  adapters remain pending.
 
 ## Post-L10 WebUI Voice Preferences Persistence Slice
 

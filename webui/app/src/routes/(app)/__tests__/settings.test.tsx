@@ -11,7 +11,24 @@ const getUserPreferences = vi.hoisted(() => vi.fn());
 const updateUserPreferences = vi.hoisted(() => vi.fn());
 const getVoiceTtsBackends = vi.hoisted(() => vi.fn());
 const startVoiceCall = vi.hoisted(() => vi.fn());
+const pushVoiceCallChunk = vi.hoisted(() => vi.fn());
 const finalizeVoiceCall = vi.hoisted(() => vi.fn());
+const startBrowserVoiceCapture = vi.hoisted(() => vi.fn());
+
+interface MockCaptureChunk {
+  audioBase64: string;
+  contentType: 'audio/wav';
+  sampleRateHz: number;
+  sampleCount: number;
+}
+
+interface MockCaptureOptions {
+  onChunk: (chunk: MockCaptureChunk) => void;
+  onCaptureState?: (state: 'listening' | 'user-speaking') => void;
+}
+
+let latestCaptureOptions: MockCaptureOptions | null = null;
+let stopCapture: ReturnType<typeof vi.fn>;
 
 vi.mock('~/lib/api', () => ({
   apiClient: {
@@ -19,8 +36,15 @@ vi.mock('~/lib/api', () => ({
     updateUserPreferences,
     getVoiceTtsBackends,
     startVoiceCall,
+    pushVoiceCallChunk,
     finalizeVoiceCall,
   },
+}));
+
+vi.mock('~/lib/voice/audio-capture', () => ({
+  WAV_CONTENT_TYPE: 'audio/wav',
+  VoiceCaptureUnavailableError: class VoiceCaptureUnavailableError extends Error {},
+  startBrowserVoiceCapture,
 }));
 
 import Settings from '../settings';
@@ -40,6 +64,27 @@ describe('Settings voice surface', () => {
       maxDurationMs: 600000,
       maxAudioBytes: 10485760,
     });
+    pushVoiceCallChunk.mockImplementation(
+      (
+        callId: string,
+        request: {
+          sequence?: number;
+          last?: boolean;
+          audioBase64: string;
+          contentType?: string;
+        },
+      ) =>
+        Promise.resolve({
+          callId,
+          accepted: true,
+          last: request.last ?? false,
+          nextSequence: (request.sequence ?? 0) + 1,
+          audioBytes: 44,
+          audioBlake3: 'chunk-hash',
+          closed: false,
+          events: [],
+        }),
+    );
     finalizeVoiceCall.mockResolvedValue({
       callId: 'call-webui-settings',
       closed: true,
@@ -95,6 +140,12 @@ describe('Settings voice surface', () => {
           ],
         },
       ],
+    });
+    latestCaptureOptions = null;
+    stopCapture = vi.fn().mockResolvedValue(null);
+    startBrowserVoiceCapture.mockImplementation((options: MockCaptureOptions) => {
+      latestCaptureOptions = options;
+      return Promise.resolve({ stop: stopCapture });
     });
   });
 
@@ -252,6 +303,7 @@ describe('Settings voice surface', () => {
     await waitFor(() => {
       expect(screen.getByTestId('audio-mode-hold-to-talk')).toHaveAttribute('aria-pressed', 'true');
     });
+    expect(startBrowserVoiceCapture).not.toHaveBeenCalled();
     await fireEvent.click(screen.getByTestId('start-audio-button'));
 
     await waitFor(() => {
@@ -274,19 +326,211 @@ describe('Settings voice surface', () => {
               source: 'webUi',
               summary: 'hold-to-talk',
             }),
+            expect.objectContaining({
+              key: 'webui.audioTransport',
+              source: 'webUi',
+              summary: 'rest-wav-chunks',
+            }),
           ]),
         }),
       );
     });
+    expect(startBrowserVoiceCapture).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('voice-call-state').textContent).toContain('call-webui-settings');
-    expect(screen.getByTestId('permission-microphone').textContent).toContain(
-      'Microphone needs permission',
-    );
+    expect(screen.getByTestId('permission-microphone').textContent).toContain('Microphone granted');
 
     await fireEvent.click(screen.getByTestId('stop-audio-button'));
     await waitFor(() => {
       expect(finalizeVoiceCall).toHaveBeenCalledWith('call-webui-settings');
     });
+    expect(stopCapture).toHaveBeenCalledTimes(1);
+  });
+
+  it('streams microphone WAV chunks with incrementing REST sequences and appends server events', async () => {
+    pushVoiceCallChunk.mockImplementation(
+      (
+        callId: string,
+        request: {
+          sequence?: number;
+          last?: boolean;
+          audioBase64: string;
+          contentType?: string;
+        },
+      ) =>
+        Promise.resolve({
+          callId,
+          accepted: true,
+          last: request.last ?? false,
+          nextSequence: (request.sequence ?? 0) + 1,
+          audioBytes: 44,
+          audioBlake3: `chunk-${request.sequence ?? 0}`,
+          closed: false,
+          events:
+            request.sequence === 0
+              ? [
+                  {
+                    type: 'userTurn',
+                    turnIndex: 0,
+                    source: 'webRtcBridge',
+                    transcript: 'show the current task',
+                    correctedTranscript: 'show the current task',
+                    commandText: 'show the current task',
+                    audioBytes: 44,
+                    audioBlake3: 'user-hash',
+                    sampleRateHz: 16000,
+                    userRequestedEnd: false,
+                    artifactIds: [],
+                  },
+                  {
+                    type: 'assistantAudio',
+                    turnIndex: 0,
+                    text: 'Current task summary is ready.',
+                    audioBase64: 'UklGRg==',
+                    contentType: 'audio/wav',
+                    audioBytes: 128,
+                    audioBlake3: 'assistant-hash',
+                    sampleRateHz: 16000,
+                    durationMs: 300,
+                    artifactIds: ['voice-artifact-1'],
+                  },
+                ]
+              : [],
+        }),
+    );
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await fireEvent.click(screen.getByTestId('start-audio-button'));
+    await waitFor(() => {
+      expect(startBrowserVoiceCapture).toHaveBeenCalledTimes(1);
+    });
+
+    latestCaptureOptions?.onCaptureState?.('user-speaking');
+    latestCaptureOptions?.onChunk({
+      audioBase64: 'UklGRiQAAAA=',
+      contentType: 'audio/wav',
+      sampleRateHz: 16000,
+      sampleCount: 16000,
+    });
+    latestCaptureOptions?.onChunk({
+      audioBase64: 'UklGRjAAAAA=',
+      contentType: 'audio/wav',
+      sampleRateHz: 16000,
+      sampleCount: 16000,
+    });
+
+    await waitFor(() => {
+      expect(pushVoiceCallChunk).toHaveBeenCalledTimes(2);
+    });
+    expect(pushVoiceCallChunk).toHaveBeenNthCalledWith(1, 'call-webui-settings', {
+      audioBase64: 'UklGRiQAAAA=',
+      contentType: 'audio/wav',
+      sequence: 0,
+      last: false,
+    });
+    expect(pushVoiceCallChunk).toHaveBeenNthCalledWith(2, 'call-webui-settings', {
+      audioBase64: 'UklGRjAAAAA=',
+      contentType: 'audio/wav',
+      sequence: 1,
+      last: false,
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('transcript-history').textContent).toContain(
+        'show the current task',
+      );
+    });
+    expect(screen.getByTestId('transcript-history').textContent).toContain(
+      'Current task summary is ready.',
+    );
+    expect(screen.getByTestId('voice-call-state').textContent).toContain('next chunk 2');
+  });
+
+  it('finalizes the opened REST call and shows an error when microphone capture fails', async () => {
+    startBrowserVoiceCapture.mockRejectedValue(new DOMException('denied', 'NotAllowedError'));
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await fireEvent.click(screen.getByTestId('start-audio-button'));
+
+    await waitFor(() => {
+      expect(startVoiceCall).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(finalizeVoiceCall).toHaveBeenCalledWith('call-webui-settings');
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('voice-call-state').textContent).toContain('Error');
+    });
+    expect(screen.getByTestId('voice-call-state').textContent).toContain(
+      'microphone capture failed',
+    );
+    expect(screen.getByTestId('permission-microphone').textContent).toContain('Microphone blocked');
+  });
+
+  it('sends a final buffered WAV chunk and does not double-finalize when it closes the call', async () => {
+    stopCapture.mockResolvedValue({
+      audioBase64: 'UklGRkZJTkFM',
+      contentType: 'audio/wav',
+      sampleRateHz: 16000,
+      sampleCount: 2400,
+    });
+    pushVoiceCallChunk.mockImplementation(
+      (
+        callId: string,
+        request: {
+          sequence?: number;
+          last?: boolean;
+          audioBase64: string;
+          contentType?: string;
+        },
+      ) =>
+        Promise.resolve({
+          callId,
+          accepted: true,
+          last: request.last ?? false,
+          nextSequence: (request.sequence ?? 0) + 1,
+          audioBytes: 44,
+          audioBlake3: 'final-chunk-hash',
+          closed: true,
+          events: [{ type: 'ended', reason: 'clientClosed', completedTurns: 0 }],
+        }),
+    );
+
+    render(() => (
+      <MetaProvider>
+        <Settings initialTab="voice" />
+      </MetaProvider>
+    ));
+
+    await fireEvent.click(screen.getByTestId('start-audio-button'));
+    await waitFor(() => {
+      expect(startBrowserVoiceCapture).toHaveBeenCalledTimes(1);
+    });
+    await fireEvent.click(screen.getByTestId('stop-audio-button'));
+
+    await waitFor(() => {
+      expect(stopCapture).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(pushVoiceCallChunk).toHaveBeenCalledWith('call-webui-settings', {
+        audioBase64: 'UklGRkZJTkFM',
+        contentType: 'audio/wav',
+        sequence: 0,
+        last: true,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('voice-call-state').textContent).toContain('Ended');
+    });
+    expect(finalizeVoiceCall).not.toHaveBeenCalled();
   });
 
   it('starts an always-on voice call with leader enforcement and saved TTS voice', async () => {
