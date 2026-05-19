@@ -1281,7 +1281,7 @@ mod tests {
     /// Helper to count panes in a Zellij session using dump-layout
     fn count_panes_in_session(session_name: &str) -> Option<usize> {
         let deadline = Instant::now() + ZELLIJ_SESSION_READY_TIMEOUT;
-        let mut output = None;
+        let mut last_count: Option<usize> = None;
 
         while Instant::now() < deadline {
             let mut command = zellij_command();
@@ -1292,8 +1292,22 @@ mod tests {
                 ZELLIJ_LAYOUT_DUMP_TIMEOUT,
             ) {
                 Ok(candidate) if candidate.status.success() => {
-                    output = Some(candidate);
-                    break;
+                    let layout_str = String::from_utf8_lossy(&candidate.stdout);
+                    // Count occurrences of "pane" in the KDL layout output
+                    // This is a simple heuristic - each pane block in KDL contains "pane"
+                    let pane_count = layout_str.matches("pane").count();
+                    last_count = Some(pane_count);
+                    // A live zellij session always has at least one pane. If
+                    // `dump-layout` succeeded but reported zero, the session
+                    // is still initialising under load -- retry until either
+                    // the count becomes plausible or the deadline expires.
+                    if pane_count > 0 {
+                        return Some(pane_count);
+                    }
+                    debug!(
+                        session_name,
+                        "zellij dump-layout returned no panes yet; session still initialising"
+                    );
                 }
                 Ok(candidate) => {
                     debug!(
@@ -1315,13 +1329,7 @@ mod tests {
             thread::sleep(ZELLIJ_SESSION_READY_INTERVAL);
         }
 
-        let output = output?;
-
-        let layout_str = String::from_utf8_lossy(&output.stdout);
-        // Count occurrences of "pane" in the KDL layout output
-        // This is a simple heuristic - each pane block in KDL contains "pane"
-        let pane_count = layout_str.matches("pane").count();
-        Some(pane_count)
+        last_count
     }
 
     /// Helper to kill the Zellij session and clean up the isolated socket dir.
