@@ -210,7 +210,7 @@
                      (if (eq (agent-harbor-uri--get "kind" route) 'fs-branch)
                          "branch"
                        "snapshot")))
-         (import (agent-harbor-rest-create-agentfs-import source-url token))
+         (import (agent-harbor-rest-create-agentfs-import source-url token nil "full-ahr"))
          (import-id (or (agent-harbor-uri--get "importId" import)
                         (agent-harbor-uri--get "import_id" import)))
          (branch-id (or (agent-harbor-uri--get "branchId" import)

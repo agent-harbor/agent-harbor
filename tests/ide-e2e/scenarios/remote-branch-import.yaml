@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 name: remote-branch-import
-description: Editor opens a remote agent-harbor branch URL and verifies lazy import metadata.
+description: Editor opens a remote agent-harbor branch URL and verifies full-AHR local materialization.
 tags: [ide-e2e, editor-support-m2, remote-import, branch-url]
 
 repo:

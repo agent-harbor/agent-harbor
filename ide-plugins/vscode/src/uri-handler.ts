@@ -5,6 +5,7 @@
 
 import type {
   AgentFsBranchInfo,
+  CreateAgentFsImportRequest,
   CreateAgentFsImportResponse,
   TaskSessionInfo,
 } from '@agent-harbor/rest-client';
@@ -385,8 +386,13 @@ export class AgentHarborUriHandler implements vscode.UriHandler, vscode.Disposab
   ): Promise<AhUriOpenResult> {
     const label = fsRouteLabel(route);
     const sourceUrl = importSourceUrl(route, client.baseUrl);
-    const request =
-      route.token === undefined ? { url: sourceUrl } : { url: sourceUrl, token: route.token };
+    const request: CreateAgentFsImportRequest = {
+      url: sourceUrl,
+      materializationMode: 'full-ahr',
+    };
+    if (route.token !== undefined) {
+      request.token = route.token;
+    }
     this.lastImportStatus = {
       state: 'fetching',
       label: `Fetching ${label}...`,

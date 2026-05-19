@@ -509,6 +509,9 @@ function M.create_agentfs_import(base_url, source_url, token, opts)
   if token then
     body.token = token
   end
+  if opts and opts.materialization_mode then
+    body.materializationMode = opts.materialization_mode
+  end
   return M.post_json(M.api_base_url(base_url) .. "/agentfs/imports", body, opts)
 end
 

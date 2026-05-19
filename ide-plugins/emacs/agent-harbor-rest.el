@@ -301,14 +301,19 @@
                      "/snapshots/" (url-hexify-string snapshot-id))))
     (agent-harbor-rest-get-json url)))
 
-(defun agent-harbor-rest-create-agentfs-import (source-url &optional token base-url)
-  "Import AgentFS SOURCE-URL through daemon BASE-URL with optional TOKEN."
+(defun agent-harbor-rest-create-agentfs-import (source-url &optional token base-url materialization-mode)
+  "Import AgentFS SOURCE-URL through daemon BASE-URL.
+
+TOKEN carries an optional share bearer token.  MATERIALIZATION-MODE is optional;
+omitting it preserves the daemon's default lazy import behavior."
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
                      "/agentfs/imports"))
         (payload `((url . ,source-url))))
     (when token
       (setq payload (append payload `((token . ,token)))))
+    (when materialization-mode
+      (setq payload (append payload `((materializationMode . ,materialization-mode)))))
     (agent-harbor-rest-json-request "POST" url payload)))
 
 (defun agent-harbor-rest-create-agentfs-share (identifier scope ttl &optional base-url)

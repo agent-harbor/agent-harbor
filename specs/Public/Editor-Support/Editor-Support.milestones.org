@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M54 is complete. Keep M34/M35/M37/M38 as superseded historical retarget evidence only; run the full pre-commit sweep again after the local GTK pkg-config environment is repaired.
+  :next_steps: M55 is complete. Keep M34/M35/M37/M38 as superseded historical retarget evidence only; run the full pre-commit sweep again after the local GTK pkg-config environment is repaired.
   :last_updated: 2026-05-19
-  :current_milestone: M54 complete
-  :executive_summary: M0-M54 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback, retirement of the OS-level editor live-retarget workflow, AHR-backed local materialization proof for native Git/editor tooling, and receiver-side full-AHR pull import for remote AgentFS URLs. Remote branch URLs now prefer daemon import to a local real path when full tool parity is needed, with BranchFS protocol and lazy import remaining the virtual/fallback paths.
+  :current_milestone: M55 complete
+  :executive_summary: M0-M55 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback, retirement of the OS-level editor live-retarget workflow, AHR-backed local materialization proof for native Git/editor tooling, receiver-side full-AHR pull import for remote AgentFS URLs, and editor URI handlers that request full-AHR materialization before opening a real local mount path. Remote branch URLs now prefer daemon import to a local real path when full tool parity is needed, with BranchFS protocol and lazy import remaining the virtual/fallback paths.
   :END:
 
 * Introduction
@@ -57,8 +57,9 @@
   path for full native Git/editor tooling when a full snapshot payload is
   available. M54 completes the receiver side by letting =POST /agentfs/imports=
   pull that full AHR directly from the source daemon before returning the local
-  mount path; BranchFS protocol and lazy import remain the fallback for virtual,
-  lazy, or no-materialization cases.
+  mount path. M55 wires the editor URI handlers to request that full-AHR mode
+  when they will open a real local path; BranchFS protocol and lazy import
+  remain the fallback for virtual, lazy, or no-materialization cases.
 
   #+begin_example
   Foundation (M0-M3)
@@ -3272,3 +3273,77 @@
       file: repository
       description: Formatting and whitespace checks for the M54 patch.
       status: passed 2026-05-19 with =cargo fmt --all=, =just fmt-rust-check=, =yarn prettier --check js-libs/rest-client/src/types.ts js-libs/rest-client/src/index.ts js-libs/rest-client/tests/agentfs-import.test.ts=, =git diff --check=, =just lint-rust=, and staged =prek run --files ...= for the M54 files.
+
+** M55: Editor URI full-AHR materialization
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M31 M53 M54
+   :END:
+
+   Connect the editor-level =agent-harbor://fs/...= URI handlers to M54's
+   receiver-side full-AHR import mode. When an editor URI flow is going to open
+   a normal local mount path for a remote branch or snapshot URL, it must call
+   =POST /api/v1/agentfs/imports= with =materializationMode: "full-ahr"= so the
+   returned path carries the source workspace, =.git= metadata, and working tree
+   state without depending on lazy blob fetches from the source daemon.
+
+*** Goal
+
+    - VS Code, Emacs, and Neovim URI handlers request
+      =materializationMode: "full-ahr"= for =agent-harbor://fs/branch/...= and
+      =agent-harbor://fs/snapshot/...= routes that open the returned real mount
+      path.
+    - Lower-level REST helpers keep lazy import as the default when callers omit
+      the materialization mode, preserving BranchFS previews, virtual
+      workspaces, explicit lazy import tests, and no-materialization flows.
+    - Editor remote-import E2Es create a real source Git workspace with
+      committed history, dirty tracked content, and untracked working tree
+      context; open the remote URL through the editor URI handler; then prove
+      native =git log= and =git status= work from the receiver mount path.
+    - After the source daemon is stopped, editor/file reads through the already
+      opened receiver mount still succeed, and import evidence shows zero source
+      blob requests with full-AHR snapshot-index evidence.
+
+*** Implementation guidance
+
+    - Thread an optional materialization mode parameter only through the REST
+      helper layers. Do not change the daemon default: omitted
+      =materializationMode= must still mean lazy import.
+    - Keep the mode decision at the URI handler boundary, where the editor knows
+      it is opening the returned local mount path. BranchFS protocol providers
+      and lower-level import helpers must remain usable for virtual/lazy cases.
+    - The regression tests should fail on old lazy behavior: they must assert
+      native Git history/status from the mount, successful file reads after
+      source shutdown, =materialization.state=complete=, and
+      =import.sourceBlobRequests=0=.
+
+*** Verification
+
+    - test_name: e2e_vscode_remote_branch_import
+      file: ide-plugins/vscode/test/wdio/specs/scenarios/remote-branch-import.e2e.ts
+      description: VS Code opens a remote =agent-harbor://fs/branch/<id>?host=<loopback>= URL through the URI handler, receives a local full-AHR mount path, verifies dirty tracked file contents plus =.git= metadata, runs native =git log= and =git status= at the mount, stops the source daemon, reads files through the mount while offline, and asserts complete materialization with zero source blob requests.
+      status: passed 2026-05-19 with =TMPDIR=/home/zahary/blocksense/agent-harbor/2/.tmp/t WEBDRIVER_CACHE_DIR=/home/zahary/blocksense/agent-harbor/2/.tmp/t PREK_HOME=/home/zahary/blocksense/agent-harbor/2/.tmp/prek-home AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=/home/zahary/blocksense/agent-harbor/2/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/remote-branch-import.e2e.ts= from =ide-plugins/vscode= after =yarn --cwd ide-plugins/vscode run build:extension=; one WDIO spec passed. An initial run before rebuilding =dist/extension.js= failed with lazy-import evidence, confirming the test rejects the old behavior.
+    - test_name: scenario_emacs_remote_branch_import
+      file: tests/ide-e2e/emacs/tests/scenario_remote_import.rs
+      description: Emacs opens the remote branch URL through =agent-harbor-uri-open=, receives a local full-AHR mount path, verifies dirty tracked content, stops the source daemon, reads carried files through Emacs while offline, runs native Git history/status at the mount, and asserts zero source blob requests plus full-AHR snapshot-index evidence.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-emacs --test scenario_remote_import=; one nextest test passed.
+    - test_name: scenario_neovim_remote_branch_import
+      file: tests/ide-e2e/vim/tests/scenario_remote_import.rs
+      description: Neovim opens the remote branch URL through =:AgentHarborGoto=, =:tcd= roots the local full-AHR mount path, verifies dirty tracked content, stops the source daemon, reads carried files while offline, runs native Git history/status at the mount, and asserts zero source blob requests plus full-AHR snapshot-index evidence.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-vim --test scenario_remote_import=; one nextest test passed.
+    - check_name: vscode_typecheck
+      file: ide-plugins/vscode
+      description: VS Code extension and WDIO TypeScript typecheck after passing the full-AHR import request through the URI handler.
+      status: passed 2026-05-19 with =yarn --cwd ide-plugins/vscode run typecheck=.
+    - check_name: formatting
+      file: repository
+      description: Formatter pass for touched Rust and TypeScript files.
+      status: passed 2026-05-19 with =cargo fmt -p ide-e2e-emacs -p ide-e2e-vim=, =cargo fmt --check -p ide-e2e-emacs -p ide-e2e-vim=, =yarn prettier --write ide-plugins/vscode/src/uri-handler.ts ide-plugins/vscode/test/wdio/specs/scenarios/remote-branch-import.e2e.ts=, and =git diff --check=.
+    - check_name: rust_lint
+      file: repository
+      description: Workspace Rust lint after the editor URI handler and E2E updates.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust=.
+    - check_name: full_rust_suite
+      file: repository
+      description: Full workspace Rust suite was attempted after focused M55 checks.
+      status: failed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust=; summary was 12,944 passed, 35 failed, 5 timed out, 67 nextest skipped, with failures in unrelated CLI parity, ACP/session, provider-environment, retarget-probe, and other non-M55 suites. Focused M55 editor URI tests passed separately.

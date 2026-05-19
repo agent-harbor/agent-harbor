@@ -6,12 +6,17 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile as execFileCallback } from 'node:child_process';
+import { promisify } from 'node:util';
 
 import { browser, expect } from '@wdio/globals';
 
 import { writeEvidence } from '../../helpers/artifacts';
 import { startRealDaemon, stopDaemonPid, type DaemonHarness } from '../../helpers/daemon';
 import { waitFor } from '../../helpers/scenario';
+
+const execFile = promisify(execFileCallback);
+const DIRTY_REMOTE_TEXT = 'remote branch import ok\nsource=full-ahr\nworking-tree=dirty\n';
 
 interface SnapshotMetadata {
   id: string;
@@ -68,14 +73,44 @@ async function fetchJson<T>(baseUrl: string, pathname: string, init?: RequestIni
 }
 
 async function createSourceWorkspace(): Promise<string> {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ah-vscode-m31-source-'));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ah-vscode-m55-source-'));
   await fs.mkdir(path.join(root, 'imports'), { recursive: true });
-  await fs.writeFile(
-    path.join(root, 'imports', 'remote.txt'),
-    'remote branch import ok\nsource=loopback\n',
-  );
-  await fs.writeFile(path.join(root, 'imports', 'offline.txt'), 'requires source daemon\n');
+  await fs.writeFile(path.join(root, 'imports', 'remote.txt'), 'committed remote import base\n');
+  await fs.writeFile(path.join(root, 'imports', 'offline.txt'), 'offline full-ahr carried file\n');
+  await git(root, ['init', '-b', 'main']).catch(async () => {
+    await git(root, ['init']);
+    await git(root, ['checkout', '-b', 'main']);
+  });
+  await git(root, ['config', 'user.name', 'Agent Harbor']);
+  await git(root, ['config', 'user.email', 'agent-harbor@example.test']);
+  await git(root, ['add', 'imports/remote.txt', 'imports/offline.txt']);
+  await git(root, ['commit', '-m', 'base import history']);
+  await fs.writeFile(path.join(root, 'imports', 'remote.txt'), DIRTY_REMOTE_TEXT);
+  await fs.writeFile(path.join(root, 'notes.md'), 'untracked editor context\n');
   return root;
+}
+
+async function git(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFile('git', ['-C', cwd, ...args]);
+  return stdout;
+}
+
+async function gitCapture(cwd: string, args: string[]): Promise<string> {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ah-vscode-m55-git-home-'));
+  try {
+    const { stdout } = await execFile('git', ['-c', `safe.directory=${cwd}`, '-C', cwd, ...args], {
+      env: {
+        ...process.env,
+        GIT_OPTIONAL_LOCKS: '0',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'),
+        HOME: home,
+      },
+    });
+    return stdout;
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
 }
 
 async function createRemoteBranch(source: DaemonHarness): Promise<{
@@ -87,12 +122,12 @@ async function createRemoteBranch(source: DaemonHarness): Promise<{
   const snapshot = await fetchJson<SnapshotMetadata>(source.baseUrl, '/api/v1/snapshots', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ workspacePath: workspace, name: 'm31-vscode-source' }),
+    body: JSON.stringify({ workspacePath: workspace, name: 'm55-vscode-source' }),
   });
   const branch = await fetchJson<AgentFsBranchInfo>(source.baseUrl, '/api/v1/branches', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ fromSnapshot: snapshot.id, name: 'm31-vscode-remote' }),
+    body: JSON.stringify({ fromSnapshot: snapshot.id, name: 'm55-vscode-remote' }),
   });
   const manifest = await fetchJson<AgentFsManifestResponse>(
     source.baseUrl,
@@ -134,7 +169,7 @@ describe('Agent Harbor VS Code remote branch import URI', () => {
 
   it('e2e_vscode_remote_branch_import', async function () {
     this.timeout(120_000);
-    sourceRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ah-vscode-m31-daemon-'));
+    sourceRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ah-vscode-m55-daemon-'));
     source = await startRealDaemon(sourceRoot);
     const remote = await createRemoteBranch(source);
     const url = `agent-harbor://fs/branch/${encodeURIComponent(remote.branch.id)}?host=${encodeURIComponent(source.baseUrl)}`;
@@ -164,25 +199,50 @@ describe('Agent Harbor VS Code remote branch import URI', () => {
 
     const remoteEntry = remote.manifest.entries.find(entry => entry.path === 'imports/remote.txt');
     expect(remoteEntry?.kind).toBe('file');
+    expect(await fs.readFile(path.join(mountPath, '.git', 'HEAD'), 'utf8')).toContain('main');
     const remoteText = await fs.readFile(path.join(mountPath, 'imports', 'remote.txt'), 'utf8');
-    expect(remoteText).toBe(
-      await fs.readFile(path.join(remote.workspace, 'imports', 'remote.txt'), 'utf8'),
+    expect(remoteText).toBe(DIRTY_REMOTE_TEXT);
+    const logOutput = await gitCapture(mountPath, ['log', '--oneline', '--', 'imports/remote.txt']);
+    expect(logOutput).toContain('base import history');
+    const gitStatus = await gitCapture(mountPath, [
+      'status',
+      '--porcelain=v1',
+      '--untracked-files=all',
+    ]);
+    expect(gitStatus.split('\n')).toContain(' M imports/remote.txt');
+    expect(gitStatus.split('\n')).toContain('?? notes.md');
+
+    await stopDaemonPid(source.child.pid);
+    source = undefined;
+    expect(await fs.readFile(path.join(mountPath, 'imports', 'offline.txt'), 'utf8')).toBe(
+      'offline full-ahr carried file\n',
+    );
+    expect(await fs.readFile(path.join(mountPath, 'imports', 'remote.txt'), 'utf8')).toBe(
+      DIRTY_REMOTE_TEXT,
     );
     const status = await fetchJson<{
-      import?: { sourceBlobRequests: number; verifiedBlobs: { hash: string }[] };
+      materialization?: { state?: string };
+      fetch?: { state?: string; blobsFetched?: number; blobsTotal?: number };
+      import?: {
+        sourceBlobRequests: number;
+        localBlobHits: number;
+        snapshotIndexEntries: number;
+        snapshotIndexBlobReads: number;
+        errors?: unknown[];
+      };
     }>(
       process.env['AH_VSCODE_E2E_BASE_URL']!,
       `/api/v1/agentfs/branches/${encodeURIComponent(remote.branch.id)}/status`,
     );
-    expect(status.import?.sourceBlobRequests).toBeGreaterThanOrEqual(1);
-    expect(status.import?.verifiedBlobs.some(blob => blob.hash === remoteEntry?.hash)).toBe(true);
-
-    await stopDaemonPid(source.child.pid);
-    source = undefined;
-    await expect(openViaVSCodeUriHandler(url)).rejects.toThrow(/source manifest|fetch/i);
-    const failed = await uriState();
-    expect(failed.lastError).toMatch(/source manifest|fetch/i);
-    expect(failed.lastImportStatus?.state).toBe('error');
+    expect(remoteEntry?.kind).toBe('file');
+    expect(status.materialization?.state).toBe('complete');
+    expect(status.fetch?.state).toBe('complete');
+    expect(status.fetch?.blobsFetched).toBe(status.fetch?.blobsTotal);
+    expect(status.import?.sourceBlobRequests).toBe(0);
+    expect(status.import?.localBlobHits).toBeGreaterThan(0);
+    expect(status.import?.snapshotIndexEntries).toBeGreaterThan(0);
+    expect(status.import?.snapshotIndexBlobReads).toBe(status.import?.snapshotIndexEntries);
+    expect(status.import?.errors ?? []).toEqual([]);
 
     await writeEvidence('e2e_vscode_remote_branch_import', {
       url,
@@ -190,8 +250,9 @@ describe('Agent Harbor VS Code remote branch import URI', () => {
       manifest: remote.manifest,
       mountPath,
       importedRead: remoteText,
+      gitLog: logOutput,
+      gitStatus,
       status,
-      failedUriState: failed,
     });
   });
 });

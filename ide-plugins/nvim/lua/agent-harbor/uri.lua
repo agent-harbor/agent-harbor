@@ -232,7 +232,10 @@ local function import_fs_route(route)
     label = "Fetching " .. (route.kind == "fs-branch" and "branch" or "snapshot") .. "...",
     sourceUrl = source_url,
   }
-  local imported = rest.create_agentfs_import(daemon.endpoint, source_url, route.token, { timeout_ms = 15000 })
+  local imported = rest.create_agentfs_import(daemon.endpoint, source_url, route.token, {
+    timeout_ms = 15000,
+    materialization_mode = "full-ahr",
+  })
   local mount_path = get(imported, "mountPath") or get(imported, "mount_path")
   local import_id = get(imported, "importId") or get(imported, "import_id")
   local branch_id_value = get(imported, "branchId") or get(imported, "branch_id")

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio as StdStdio;
+use std::process::{Command as StdCommand, Stdio as StdStdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ide_e2e_harness::ScenarioHarness;
@@ -13,6 +13,7 @@ use tokio::process::Command;
 
 const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
 const JSON_END: &str = "\nAH_JSON_END";
+const DIRTY_REMOTE_TEXT: &str = "remote branch import ok\nsource=full-ahr\nworking-tree=dirty\n";
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
@@ -62,48 +63,111 @@ async fn scenario_emacs_remote_branch_import() -> Result<()> {
         state["result"]["branchId"].as_str(),
         Some(remote.branch_id.as_str())
     );
-    assert_eq!(
-        state["readText"].as_str(),
-        Some("remote branch import ok\nsource=loopback\n"),
-        "Emacs should read through the imported mount: {state}"
-    );
-    assert!(
-        state["status"]["import"]["verifiedBlobs"]
-            .as_array()
-            .context("verifiedBlobs should be an array")?
-            .iter()
-            .any(|blob| blob["hash"].as_str() == Some(remote.remote_hash.as_str())),
-        "lazy-fetch evidence should include the read blob hash: {state}, remote={remote:?}"
-    );
-    assert!(
-        state["status"]["import"]["sourceBlobRequests"].as_u64().unwrap_or_default() >= 1,
-        "read should fetch at least one source blob: {state}"
-    );
-    assert!(Path::new(mount_path).join("imports/offline.txt").exists());
+    assert_eq!(state["readText"].as_str(), Some(DIRTY_REMOTE_TEXT));
+    assert!(Path::new(mount_path).join(".git/HEAD").is_file());
 
     source.shutdown().await?;
-    let offline = run_emacs_json(
+    let offline_read = run_emacs_json(
         &receiver,
         &format!(
             r#"
 (progn
   (require 'agent-harbor-e2e)
-  (require 'agent-harbor-uri)
-  (condition-case err
-      (agent-harbor-uri-open {url_json})
-    (error (setq agent-harbor-uri-last-error (error-message-string err))))
-  (agent-harbor-e2e-print-json
-   `((lastError . ,agent-harbor-uri-last-error))))
+  (let ((remote-text (with-temp-buffer
+                       (insert-file-contents (expand-file-name "imports/remote.txt" {mount_path_json}))
+                       (buffer-string)))
+        (offline-text (with-temp-buffer
+                        (insert-file-contents (expand-file-name "imports/offline.txt" {mount_path_json}))
+                        (buffer-string))))
+    (agent-harbor-e2e-print-json
+     `((remoteText . ,remote-text)
+       (offlineText . ,offline-text)))))
 "#,
-            url_json = serde_json::to_string(&import_url)?,
+            mount_path_json = serde_json::to_string(mount_path)?,
         ),
     )
     .await?;
+    assert_eq!(offline_read["remoteText"].as_str(), Some(DIRTY_REMOTE_TEXT));
+    assert_eq!(
+        offline_read["offlineText"].as_str(),
+        Some("offline full-ahr carried file\n")
+    );
+
+    let git_home = prepare_git_home("emacs")?;
+    let log_output = run_git_capture(
+        Path::new(mount_path),
+        &["log", "--oneline", "--", "imports/remote.txt"],
+        &git_home,
+    )?;
     assert!(
-        offline["lastError"]
-            .as_str()
-            .is_some_and(|err| err.contains("source manifest") || err.contains("fetch")),
-        "source-daemon-offline error should be surfaced clearly: {offline}"
+        log_output.contains("base import history"),
+        "native git log should inspect imported history, got {log_output:?}"
+    );
+    let status_output = run_git_capture(
+        Path::new(mount_path),
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+        &git_home,
+    )?;
+    assert!(
+        status_output.lines().any(|line| line == " M imports/remote.txt"),
+        "native git status should report dirty tracked file, got {status_output:?}"
+    );
+    assert!(
+        status_output.lines().any(|line| line == "?? notes.md"),
+        "native git status should report untracked file, got {status_output:?}"
+    );
+
+    let receiver_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("building receiver REST client")?;
+    let status = get_json(
+        &receiver_client,
+        receiver.daemon_base_url(),
+        &format!(
+            "/api/v1/agentfs/branches/{}/status",
+            url_escape(&remote.branch_id)
+        ),
+    )
+    .await?;
+    assert_eq!(
+        status["materialization"]["state"].as_str(),
+        Some("complete"),
+        "full-AHR import should be materialized: {status}"
+    );
+    assert_eq!(
+        status["fetch"]["state"].as_str(),
+        Some("complete"),
+        "all full-AHR blobs should be local: {status}"
+    );
+    assert_eq!(
+        status["fetch"]["blobsFetched"].as_u64(),
+        status["fetch"]["blobsTotal"].as_u64(),
+        "full-AHR fetch status should be complete: {status}"
+    );
+    assert_eq!(
+        status["import"]["sourceBlobRequests"].as_u64(),
+        Some(0),
+        "full-AHR editor import must not lazy-fetch source blobs: {status}"
+    );
+    assert!(
+        status["import"]["localBlobHits"].as_u64().unwrap_or_default() > 0,
+        "offline reads should be receiver-local blob hits: {status}"
+    );
+    assert!(
+        status["import"]["snapshotIndexEntries"].as_u64().unwrap_or_default() > 0,
+        "full-AHR import should expose snapshot index evidence: {status}"
+    );
+    assert_eq!(
+        status["import"]["snapshotIndexBlobReads"].as_u64(),
+        status["import"]["snapshotIndexEntries"].as_u64(),
+        "snapshot index reads should match entries: {status}"
+    );
+    assert_eq!(
+        status["import"]["errors"].as_array().map(Vec::len),
+        Some(0),
+        "full-AHR editor import should not record lazy fetch errors: {status}"
     );
 
     receiver.shutdown().await?;
@@ -113,7 +177,6 @@ async fn scenario_emacs_remote_branch_import() -> Result<()> {
 #[derive(Debug)]
 struct RemoteBranch {
     branch_id: String,
-    remote_hash: String,
 }
 
 async fn create_remote_branch(base_url: &str, name: &str) -> Result<RemoteBranch> {
@@ -127,14 +190,14 @@ async fn create_remote_branch(base_url: &str, name: &str) -> Result<RemoteBranch
         &client,
         base_url,
         "/api/v1/snapshots",
-        json!({"workspacePath": workspace, "name": format!("m31-{name}-source")}),
+        json!({"workspacePath": workspace, "name": format!("m55-{name}-source")}),
     )
     .await?;
     let branch: Value = post_json(
         &client,
         base_url,
         "/api/v1/branches",
-        json!({"fromSnapshot": snapshot["id"], "name": format!("m31-{name}-remote")}),
+        json!({"fromSnapshot": snapshot["id"], "name": format!("m55-{name}-remote")}),
     )
     .await?;
     let branch_id = branch["id"].as_str().context("branch response should include id")?.to_string();
@@ -147,18 +210,15 @@ async fn create_remote_branch(base_url: &str, name: &str) -> Result<RemoteBranch
         ),
     )
     .await?;
-    let remote_hash = manifest["entries"]
-        .as_array()
-        .context("manifest entries should be an array")?
-        .iter()
-        .find(|entry| entry["path"].as_str() == Some("imports/remote.txt"))
-        .and_then(|entry| entry["hash"].as_str())
-        .context("manifest should include imports/remote.txt hash")?
-        .to_string();
-    Ok(RemoteBranch {
-        branch_id,
-        remote_hash,
-    })
+    assert!(
+        manifest["entries"]
+            .as_array()
+            .context("manifest entries should be an array")?
+            .iter()
+            .any(|entry| entry["path"].as_str() == Some(".git/HEAD")),
+        "manifest should include .git metadata: {manifest}"
+    );
+    Ok(RemoteBranch { branch_id })
 }
 
 async fn post_json(
@@ -245,20 +305,97 @@ fn prepare_source_workspace(name: &str) -> Result<String> {
         .or_else(|_| std::env::var("UID").map(|uid| format!("/run/user/{uid}")))
         .unwrap_or_else(|_| "/dev/shm".to_string());
     let workspace = PathBuf::from(runtime_dir).join("ah3").join(format!(
-        "m31-emacs-{name}-{}",
-        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        "m55-emacs-{name}-{}-{}",
+        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
     ));
     std::fs::create_dir_all(workspace.join("imports"))
         .with_context(|| format!("creating {}", workspace.display()))?;
     std::fs::write(
         workspace.join("imports").join("remote.txt"),
-        "remote branch import ok\nsource=loopback\n",
+        "committed remote import base\n",
     )?;
     std::fs::write(
         workspace.join("imports").join("offline.txt"),
-        "requires source daemon\n",
+        "offline full-ahr carried file\n",
     )?;
+    if run_git(&workspace, &["init", "-b", "main"]).is_err() {
+        run_git(&workspace, &["init"])?;
+        run_git(&workspace, &["checkout", "-b", "main"])?;
+    }
+    run_git(&workspace, &["config", "user.name", "Agent Harbor"])?;
+    run_git(
+        &workspace,
+        &["config", "user.email", "agent-harbor@example.test"],
+    )?;
+    run_git(
+        &workspace,
+        &["add", "imports/remote.txt", "imports/offline.txt"],
+    )?;
+    run_git(&workspace, &["commit", "-m", "base import history"])?;
+    std::fs::write(
+        workspace.join("imports").join("remote.txt"),
+        DIRTY_REMOTE_TEXT,
+    )?;
+    std::fs::write(workspace.join("notes.md"), "untracked editor context\n")?;
     Ok(workspace.to_string_lossy().into_owned())
+}
+
+fn prepare_git_home(name: &str) -> Result<PathBuf> {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .or_else(|_| std::env::var("UID").map(|uid| format!("/run/user/{uid}")))
+        .unwrap_or_else(|_| "/dev/shm".to_string());
+    let home = PathBuf::from(runtime_dir).join("ah3").join(format!(
+        "m55-emacs-git-home-{name}-{}-{}",
+        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
+    Ok(home)
+}
+
+fn run_git(workspace: &Path, args: &[&str]) -> Result<()> {
+    let output = StdCommand::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .output()
+        .with_context(|| format!("running git {args:?} in {}", workspace.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    bail!(
+        "git {:?} failed in {}: stdout={} stderr={}",
+        args,
+        workspace.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_git_capture(workspace: &Path, args: &[&str], home: &Path) -> Result<String> {
+    let output = StdCommand::new("git")
+        .arg("-c")
+        .arg(format!("safe.directory={}", workspace.display()))
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+        .env("HOME", home)
+        .output()
+        .with_context(|| format!("running git {args:?} in {}", workspace.display()))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+    }
+    bail!(
+        "git {:?} failed in {}: stdout={} stderr={}",
+        args,
+        workspace.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn configure_short_socket_dir() -> Result<()> {

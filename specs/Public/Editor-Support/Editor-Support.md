@@ -158,16 +158,16 @@ This is materially higher fidelity than a hand-rolled per-test event-injection m
 
 **Shared scenario library.** Scenario YAML files live at `tests/ide-e2e/scenarios/` and are referenced by all three editor test suites. Adding a scenario benefits every editor; a scenario that catches a regression in one editor automatically guards the other two. Sample scenarios in scope for the MVP:
 
-| Scenario                                   | What it exercises                                                                                                                  |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `single-task-impl-then-review.yaml`        | Manager → Implementer → Coordinator → Reviewer → Supervisor pipeline; editor renders the full activity timeline + modified files.  |
-| `feedback-request-immediate-response.yaml` | Supervisor issues a feedback request; user responds via the editor's reply input; supervisor incorporates the response.            |
-| `feedback-request-delayed-response.yaml`   | Same, but the test stalls before responding; verifies the editor's pending-input visual state.                                     |
-| `presence-change-mid-task.yaml`            | User's active channel switches mid-task (Slack → Telegram); editor's _Notifications routed to:_ header indicator updates.          |
-| `two-milestone-with-fleet.yaml`            | Two milestones, three enrolled executors, fleet commands dispatched; editor's modified-files list spans both branches' edits.      |
-| `branch-switch-with-change-manifest.yaml`  | User switches focused task; editor's graceful-refresh sequence runs against a daemon-emitted change manifest.                      |
-| `cross-task-preview.yaml`                  | User opens a file from a non-focused task; editor's `agentfs://` provider serves the read.                                         |
-| `remote-branch-import.yaml`                | User opens an `agent-harbor://fs/branch/<bid>?host=…` URL; daemon performs the lazy import; editor opens the resulting mount path. |
+| Scenario                                   | What it exercises                                                                                                                           |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `single-task-impl-then-review.yaml`        | Manager → Implementer → Coordinator → Reviewer → Supervisor pipeline; editor renders the full activity timeline + modified files.           |
+| `feedback-request-immediate-response.yaml` | Supervisor issues a feedback request; user responds via the editor's reply input; supervisor incorporates the response.                     |
+| `feedback-request-delayed-response.yaml`   | Same, but the test stalls before responding; verifies the editor's pending-input visual state.                                              |
+| `presence-change-mid-task.yaml`            | User's active channel switches mid-task (Slack → Telegram); editor's _Notifications routed to:_ header indicator updates.                   |
+| `two-milestone-with-fleet.yaml`            | Two milestones, three enrolled executors, fleet commands dispatched; editor's modified-files list spans both branches' edits.               |
+| `branch-switch-with-change-manifest.yaml`  | User switches focused task; editor's graceful-refresh sequence runs against a daemon-emitted change manifest.                               |
+| `cross-task-preview.yaml`                  | User opens a file from a non-focused task; editor's `agentfs://` provider serves the read.                                                  |
+| `remote-branch-import.yaml`                | User opens an `agent-harbor://fs/branch/<bid>?host=…` URL; daemon performs full-AHR materialization; editor opens the resulting mount path. |
 
 ### Layer 3 — Scenario-driven end-to-end against a real LLM (slow) [status:proposed]
 
