@@ -416,6 +416,124 @@ impl VoiceCallStore {
     }
 }
 
+/// Bounded in-memory store for manager thinking assistants launched from live calls.
+#[derive(Default)]
+pub struct ManagerThinkingAssistantStore {
+    inner: RwLock<HashMap<String, ManagerThinkingAssistant>>,
+}
+
+impl ManagerThinkingAssistantStore {
+    /// Maximum number of assistants retained in memory at once.
+    pub const MAX_ASSISTANTS: usize = 128;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn insert(
+        &self,
+        mut assistant: ManagerThinkingAssistant,
+    ) -> Result<ManagerThinkingAssistant, String> {
+        let mut guard = self.inner.write().await;
+        if guard.len() >= Self::MAX_ASSISTANTS {
+            return Err(format!(
+                "too many manager thinking assistants; maximum is {}",
+                Self::MAX_ASSISTANTS
+            ));
+        }
+        assistant.updated_at_ms = assistant.created_at_ms;
+        guard.insert(assistant.assistant_id.clone(), assistant.clone());
+        Ok(assistant)
+    }
+
+    pub async fn get(&self, assistant_id: &str) -> Option<ManagerThinkingAssistant> {
+        let guard = self.inner.read().await;
+        guard.get(assistant_id).cloned()
+    }
+
+    pub async fn append_report(
+        &self,
+        assistant_id: &str,
+        report: ManagerThinkingReport,
+        now_ms: i64,
+    ) -> Option<ManagerThinkingAssistant> {
+        let mut guard = self.inner.write().await;
+        let assistant = guard.get_mut(assistant_id)?;
+        assistant.status = report.status.clone();
+        assistant.last_report_at_ms = Some(report.reported_at_ms);
+        assistant.updated_at_ms = now_ms;
+        assistant.reports.push(report);
+        Some(assistant.clone())
+    }
+
+    pub async fn append_intervention(
+        &self,
+        assistant_id: &str,
+        intervention: ManagerThinkingIntervention,
+        now_ms: i64,
+    ) -> Option<ManagerThinkingAssistant> {
+        let mut guard = self.inner.write().await;
+        let assistant = guard.get_mut(assistant_id)?;
+        assistant.updated_at_ms = now_ms;
+        assistant.interventions.push(intervention);
+        Some(assistant.clone())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ManagerThinkingAssistant {
+    pub assistant_id: String,
+    pub call_id: String,
+    pub task_id: Option<String>,
+    pub source: String,
+    pub objective: String,
+    pub deadline_ms: u64,
+    pub report_cadence_ms: u64,
+    pub context_file_name: Option<String>,
+    pub memory_filename: Option<String>,
+    pub context_resource_uris: Vec<String>,
+    pub read_only: bool,
+    pub tool_permissions: Vec<String>,
+    pub resource_permissions: Vec<String>,
+    pub consent_scope: Vec<String>,
+    pub standing_authorizations: Vec<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub last_report_at_ms: Option<i64>,
+    pub status: String,
+    pub reports: Vec<ManagerThinkingReport>,
+    pub interventions: Vec<ManagerThinkingIntervention>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ManagerThinkingReport {
+    pub report_id: String,
+    pub reported_at_ms: i64,
+    pub status: String,
+    pub summary: String,
+    pub ranked_findings: Vec<String>,
+    pub blockers: Vec<String>,
+    pub next_actions: Vec<String>,
+    pub persisted_resource_uris: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ManagerThinkingIntervention {
+    pub intervention_id: String,
+    pub attempted_at_ms: i64,
+    pub action: String,
+    pub target_uri: String,
+    pub rationale: String,
+    pub risk_level: String,
+    pub requires_consent: bool,
+    pub consent_granted: bool,
+    pub dry_run: bool,
+    pub consent_basis: String,
+    pub allowed: bool,
+    pub applied: bool,
+    pub denial_reason: Option<String>,
+}
+
 /// Shared server state
 #[derive(Clone)]
 pub struct AppState {
@@ -507,4 +625,7 @@ pub struct AppState {
 
     /// Bounded store for persistent voice-call bridge sessions.
     pub voice_calls: Arc<VoiceCallStore>,
+
+    /// Bounded store for manager thinking assistants spawned by live calls.
+    pub manager_thinking_assistants: Arc<ManagerThinkingAssistantStore>,
 }

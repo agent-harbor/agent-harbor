@@ -228,6 +228,9 @@ impl DefaultServerDependencies {
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
+            manager_thinking_assistants: Arc::new(
+                crate::state::ManagerThinkingAssistantStore::new(),
+            ),
         };
 
         Ok(Self {

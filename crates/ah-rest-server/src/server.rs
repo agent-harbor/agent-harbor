@@ -205,6 +205,22 @@ impl Server {
                 "/manager/context-snapshot",
                 get(handlers::voice::get_manager_context_snapshot),
             )
+            .route(
+                "/manager/thinking-assistants",
+                post(handlers::manager_thinking::spawn_thinking_assistant),
+            )
+            .route(
+                "/manager/thinking-assistants/:assistant_id",
+                get(handlers::manager_thinking::get_thinking_assistant),
+            )
+            .route(
+                "/manager/thinking-assistants/:assistant_id/reports",
+                post(handlers::manager_thinking::post_thinking_report),
+            )
+            .route(
+                "/manager/thinking-assistants/:assistant_id/interventions",
+                post(handlers::manager_thinking::post_thinking_intervention),
+            )
             // Manager-facing TaskOrchestrationSDK discovery
             .route("/sdk", get(handlers::sdk::discover_sdk))
             // Task management

@@ -113,6 +113,9 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
+        manager_thinking_assistants: Arc::new(
+            ah_rest_server::state::ManagerThinkingAssistantStore::new(),
+        ),
     };
 
     let server = Server::with_state(config, state).await?;
