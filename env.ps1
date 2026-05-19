@@ -463,25 +463,41 @@ function Convert-WindowsPathsInCommandToPosix {
 }
 
 function Resolve-BashCommand {
-  $bash = Get-Command bash.exe -ErrorAction SilentlyContinue
-  if ($bash) {
-    return $bash.Source
-  }
-
+  # Prefer Git Bash before falling back to anything PATH offers. On modern
+  # Windows installs, `Get-Command bash.exe` very often resolves to the WSL
+  # launcher at `C:\Windows\System32\bash.exe` (registered as an App
+  # Execution Alias). If WSL has no installed distribution that launcher
+  # exits with "Windows Subsystem for Linux has no installed distributions",
+  # which would silently break every recipe in this dev env that relies on
+  # POSIX tools (`rm -rf`, `cp`, etc.) routed through bash.
   $git = Get-Command git.exe -ErrorAction SilentlyContinue
-  if (-not $git) {
-    return $null
+  if ($git) {
+    $gitCmdDir = Split-Path -Parent $git.Source
+    $gitRoot = Split-Path -Parent $gitCmdDir
+    foreach ($candidate in @(
+      (Join-Path $gitRoot "bin\bash.exe"),
+      (Join-Path $gitRoot "usr\bin\bash.exe")
+    )) {
+      if (Test-Path $candidate) {
+        return $candidate
+      }
+    }
   }
 
-  $gitCmdDir = Split-Path -Parent $git.Source
-  $gitRoot = Split-Path -Parent $gitCmdDir
-  foreach ($candidate in @(
-    (Join-Path $gitRoot "bin\bash.exe"),
-    (Join-Path $gitRoot "usr\bin\bash.exe")
-  )) {
-    if (Test-Path $candidate) {
-      return $candidate
+  # Fall back to PATH lookup, but skip the WSL launcher even if it is the
+  # first bash.exe encountered — using it would route every command into a
+  # broken WSL and surface "no installed distributions" instead of running
+  # the recipe.
+  $systemRoot = $env:SystemRoot
+  if ([string]::IsNullOrWhiteSpace($systemRoot)) {
+    $systemRoot = "C:\Windows"
+  }
+  $wslBash = (Join-Path $systemRoot "System32\bash.exe")
+  foreach ($candidate in (Get-Command bash.exe -All -ErrorAction SilentlyContinue)) {
+    if ([string]::Equals($candidate.Source, $wslBash, [System.StringComparison]::OrdinalIgnoreCase)) {
+      continue
     }
+    return $candidate.Source
   }
 
   return $null
