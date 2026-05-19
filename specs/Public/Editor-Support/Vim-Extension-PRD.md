@@ -245,6 +245,15 @@ ordinary `:edit` / `:write` flows, and netrw provides remote directory browsing.
 Agent Harbor should follow that model with `agent-harbor://...` handlers rather
 than trying to retarget an OS-level workspace path.
 
+When the M36 decision record says Model B, it is using historical milestone
+terminology for live in-window retarget, not the BranchFS protocol buffers
+below. macOS does not support Model B because it has no per-process FS-view
+primitive for an arbitrary user-launched editor. See the
+[M36 decision record](Editor-Support.milestones.org), the Linux characterization
+report [Retarget-Behavior-Linux](../AgentFS/Retarget-Behavior-Linux.md), and
+the Windows characterization report
+[Retarget-Behavior-Windows](../AgentFS/Retarget-Behavior-Windows.md). The sandboxed-Neovim power-user mode is therefore Linux/Windows-only. It is distinct from the BranchFS handler path.
+
 The plugin supports two branch locations:
 
 - **Real branch path**: when the daemon reports a mounted branch path, switching

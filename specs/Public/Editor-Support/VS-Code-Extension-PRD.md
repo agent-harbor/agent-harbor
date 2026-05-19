@@ -288,6 +288,15 @@ and Windows `ProcessDeviceMap` work is retained only as historical research and
 as code to remove or deprecate; the extension must not make `sandbox-retarget`
 part of the normal focus-task flow.
 
+When the M36 decision record says Model B, it is using historical milestone
+terminology for live in-window retarget, not the BranchFS protocol workspace
+below. macOS does not support Model B because it has no per-process FS-view
+primitive for an arbitrary user-launched editor. See the
+[M36 decision record](Editor-Support.milestones.org), the Linux characterization
+report [Retarget-Behavior-Linux](../AgentFS/Retarget-Behavior-Linux.md), and
+the Windows characterization report
+[Retarget-Behavior-Windows](../AgentFS/Retarget-Behavior-Windows.md). The macOS task-focus command does not call daemon live retarget.
+
 ### BranchFS provider [status:proposed]
 
 The current implementation registers `agentfs` with `isReadonly: true` and
