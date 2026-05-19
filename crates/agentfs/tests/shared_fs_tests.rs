@@ -28,7 +28,7 @@ use agentfs::modes::{FSKitMode, FuseMode, InterposeMode, WinFspMode};
 use agentfs::{AgentFsError, AgentFsMode};
 use ci_skip_tracker::skip_void;
 use rstest::rstest;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -108,10 +108,6 @@ macro_rules! require_test_helper {
 /// Counter for generating unique test subdirectory names within a pre-existing mount.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Well-known path for the pre-existing FUSE test filesystem.
-/// Created by `just create-test-filesystems` (persistent agentfs-fuse-host process).
-const PREEXISTING_FUSE_MOUNT: &str = ".cache/agent-harbor/fuse_mount";
-
 /// Well-known path for the pre-existing FSKit InMemory test filesystem.
 /// Created by `just create-test-filesystems` and persisted across test runs.
 const PREEXISTING_FSKIT_MOUNT: &str = ".cache/agent-harbor/fskit_mount";
@@ -123,23 +119,22 @@ const PREEXISTING_FSKIT_MOUNT: &str = ".cache/agent-harbor/fskit_mount";
 /// staying small enough for many concurrent sparse test images.
 const BUMP_ALLOCATOR_TEST_DEVICE_SIZE_MB: u32 = 512;
 
-/// Check if a pre-existing mount is available at the given relative path under `$HOME`.
+/// Check if a pre-existing mount is available at the given absolute mount point.
 ///
-/// Returns the mount point path if `~/<relative_path>` exists, is an actual
+/// Returns the mount point path if `mount_point` exists, is an actual
 /// mount (verified via the `mount` command output), and is functionally healthy
 /// (can create, read back, and remove a probe file).
-fn try_preexisting_mount_at(relative_path: &str) -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let mount_point = home.join(relative_path);
+fn try_preexisting_mount_at(mount_point: &Path) -> Option<PathBuf> {
     if !mount_point.exists() {
         return None;
     }
 
-    // Verify it's actually mounted (not just an empty directory)
+    // Verify it's actually mounted (not just an empty directory). Match the
+    // parsed mount target exactly so a stale mount whose path merely shares a
+    // prefix with this worktree's mount point cannot satisfy the check.
     let output = std::process::Command::new("mount").output().ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mount_str = mount_point.to_str()?;
-    if !stdout.contains(mount_str) {
+    if !mount_output_contains_mount_point(&stdout, mount_point) {
         return None;
     }
 
@@ -168,7 +163,80 @@ fn try_preexisting_mount_at(relative_path: &str) -> Option<PathBuf> {
         return None;
     }
 
-    Some(mount_point)
+    Some(mount_point.to_path_buf())
+}
+
+fn mount_output_contains_mount_point(output: &str, mount_point: &Path) -> bool {
+    let Some(mount_str) = mount_point.to_str() else {
+        return false;
+    };
+    output.lines().filter_map(mount_line_target).any(|target| target == mount_str)
+}
+
+fn mount_line_target(line: &str) -> Option<&str> {
+    let (_, after_on) = line.split_once(" on ")?;
+    if let Some((target, _)) = after_on.split_once(" type ") {
+        return Some(target);
+    }
+    if let Some((target, _)) = after_on.split_once(" (") {
+        return Some(target);
+    }
+    None
+}
+
+#[cfg(test)]
+mod mount_output_tests {
+    use super::*;
+
+    #[test]
+    fn linux_mount_output_matches_exact_target() {
+        let output = "\
+agentfs on /run/user/1000/agentfs-agent-harbor-abc123 type fuse.agentfs (rw,nosuid,nodev)\n\
+agentfs on /run/user/1000/agentfs-agent-harbor-abc123-stale type fuse.agentfs (rw,nosuid,nodev)\n";
+
+        assert!(mount_output_contains_mount_point(
+            output,
+            Path::new("/run/user/1000/agentfs-agent-harbor-abc123")
+        ));
+        assert!(!mount_output_contains_mount_point(
+            output,
+            Path::new("/run/user/1000/agentfs-agent-harbor")
+        ));
+    }
+
+    #[test]
+    fn macos_mount_output_matches_exact_target() {
+        let output = "\
+agentfs@local on /tmp/agentfs-fuse-agent-harbor-abc123 (macfuse, local, nodev, nosuid)\n\
+agentfs@local on /tmp/agentfs-fuse-agent-harbor-abc123-old (macfuse, local, nodev, nosuid)\n";
+
+        assert!(mount_output_contains_mount_point(
+            output,
+            Path::new("/tmp/agentfs-fuse-agent-harbor-abc123")
+        ));
+        assert!(!mount_output_contains_mount_point(
+            output,
+            Path::new("/tmp/agentfs-fuse-agent-harbor")
+        ));
+    }
+}
+
+fn preexisting_fuse_mount_point() -> PathBuf {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        PathBuf::from(ah_fs_snapshots_daemon::client::get_default_mount_point())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/"))
+            .join(".cache/agent-harbor/fuse_mount")
+    }
+}
+
+fn preexisting_fskit_mount_point() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(PREEXISTING_FSKIT_MOUNT))
 }
 
 /// Create an isolated subdirectory within the pre-existing mount for a test.
@@ -227,24 +295,23 @@ struct TestSetup {
 impl TestSetup {
     /// Set up a test environment for the given transport.
     ///
-    /// For FUSE and FSKit InMemory, prefers the pre-existing mount from
-    /// `just create-test-filesystems` (~0ms) over creating a fresh mount
-    /// (~5-10s per mount). FSKit BumpAllocator tests intentionally use a fresh
-    /// mount because bump allocations are not reclaimed when per-test
-    /// subdirectories are deleted; sharing one persistent bump mount makes
-    /// concurrent or repeated full-suite runs fail with ENOSPC.
+    /// FUSE prefers the worktree-specific pre-existing mount when one is
+    /// available, then falls back to a fresh mount from the current test binary.
+    /// FSKit InMemory still requires the pre-existing mount from
+    /// `just create-test-filesystems`; FSKit BumpAllocator tests intentionally
+    /// use a fresh mount because bump allocations are not reclaimed when
+    /// per-test subdirectories are deleted.
     async fn new(transport: Transport, backstore: BackstoreConfig) -> Result<Self, AgentFsError> {
-        // For FUSE and FSKit InMemory, require the pre-existing mount from
-        // `just create-test-filesystems`.
-        // Creating fresh mounts per-test is too slow (~5-10s each) and leaks macFUSE devices
-        // on test failure (teardown is skipped on panic), exhausting the 64-slot limit.
+        // Use the same worktree-isolated FUSE path as the daemon code. Falling
+        // back to a fresh FUSE mount prevents a stale global mount from another
+        // worktree from satisfying the test.
         let preexisting_path = match (&transport, &backstore) {
-            (Transport::Fuse, BackstoreConfig::InMemory) => Some(PREEXISTING_FUSE_MOUNT),
-            (Transport::FSKit, BackstoreConfig::InMemory) => Some(PREEXISTING_FSKIT_MOUNT),
+            (Transport::Fuse, BackstoreConfig::InMemory) => Some(preexisting_fuse_mount_point()),
+            (Transport::FSKit, BackstoreConfig::InMemory) => preexisting_fskit_mount_point(),
             _ => None,
         };
         if let Some(mount_path) = preexisting_path {
-            if let Some(mount_point) = try_preexisting_mount_at(mount_path) {
+            if let Some(mount_point) = try_preexisting_mount_at(&mount_path) {
                 let subdir = create_test_subdir(&mount_point)?;
                 return Ok(Self {
                     working_dir: subdir,
@@ -252,11 +319,14 @@ impl TestSetup {
                     is_subdir: true,
                 });
             }
-            return Err(AgentFsError::CommandFailed(format!(
-                "pre-existing {} mount not found at ~/{mount_path}. \
-                 Run `just create-test-filesystems` to set up test mounts",
-                transport,
-            )));
+            if transport != Transport::Fuse {
+                return Err(AgentFsError::CommandFailed(format!(
+                    "pre-existing {} mount not found at {}. \
+                     Run `just create-test-filesystems` to set up test mounts",
+                    transport,
+                    mount_path.display()
+                )));
+            }
         }
 
         let mode = create_mode(transport);
@@ -458,8 +528,10 @@ async fn setup_mode_with_backstore(
 //
 // Each test is parametrized over Transport::{Interpose, Fuse, FSKit, WinFsp} using rstest.
 //
-// FUSE and FSKit InMemory tests reuse the pre-existing mount from
-// `just create-test-filesystems`, with each test getting its own subdirectory.
+// FUSE tests reuse a worktree-specific pre-existing mount when available, then
+// fall back to a fresh current-worktree mount. FSKit InMemory tests reuse the
+// pre-existing mount from `just create-test-filesystems`, with each test
+// getting its own subdirectory.
 // FSKit BumpAllocator tests use fresh mounts because the allocator does not
 // reclaim deleted test data. These run in parallel via nextest.
 //
