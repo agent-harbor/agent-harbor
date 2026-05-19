@@ -91,16 +91,28 @@ fn find_dll_in_root(root: &Path, profile: &str) -> Option<PathBuf> {
 }
 
 fn locate_shim_dll(profile: &str) -> PathBuf {
-    // Always invoke cargo build first — it's a no-op when the shim source
-    // hasn't changed, but it ensures we never inject a stale DLL after the
-    // shim's source has been modified. Skipping this caused a regression
-    // where the DLL injected at test time still contained the
-    // pre-`is_sandboxed_path` `check_access` from before the kernel-object
-    // path filter landed, so the loader still aborted with
-    // STATUS_DLL_INIT_FAILED on `NtCreateFile(\Device\KsecDD)`.
-    ensure_shim_built();
-
+    // The shim DLL is expected to be present, built either by
+    // `build-rust-test-binaries` (the standard `just test-rust` workflow)
+    // or by an explicit `cargo build -p ah-sandbox-interpose-shim`. We
+    // intentionally do NOT invoke cargo here unconditionally because
+    // nextest fan-out makes ~100 parallel test processes pile up on the
+    // workspace lock — each invocation that should be a 200 ms no-op
+    // serialises into the next, multiplying per-test latency by ~50× even
+    // though no actual build work is needed. (This crate measured 53 s on
+    // every test when ensure_shim_built() was hit eagerly from every
+    // process.) `ensure_shim_built()` is still called as a fallback when
+    // the DLL is genuinely missing on disk; that one-time build happens at
+    // most once per parallel batch because of the `Once` guard inside.
     let roots = target_search_roots();
+
+    for root in &roots {
+        if let Some(path) = find_dll_in_root(root, profile) {
+            return path;
+        }
+    }
+
+    // Fallback: DLL not present on any root. Build it once, then re-scan.
+    ensure_shim_built();
 
     for root in &roots {
         if let Some(path) = find_dll_in_root(root, profile) {
@@ -134,13 +146,19 @@ fn find_binary_in_root(root: &Path, profile: &str, name: &str) -> Option<PathBuf
 }
 
 fn locate_helper_binary(profile: &str) -> PathBuf {
-    // Same staleness rationale as `locate_shim_dll`: cargo's incremental
-    // rebuild is fast when nothing changed, but if we skip it the test
-    // launches an outdated helper binary that does not reflect recent
-    // source changes.
-    ensure_helper_built();
-
+    // Same rationale as `locate_shim_dll`: avoid invoking cargo from every
+    // parallel test process. The helper binary is built by
+    // `build-rust-test-binaries`; only fall back to a build invocation when
+    // the artifact is genuinely missing.
     let roots = target_search_roots();
+
+    for root in &roots {
+        if let Some(path) = find_binary_in_root(root, profile, "sandbox_test_helper") {
+            return path;
+        }
+    }
+
+    ensure_helper_built();
 
     for root in &roots {
         if let Some(path) = find_binary_in_root(root, profile, "sandbox_test_helper") {
