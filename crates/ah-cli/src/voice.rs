@@ -10,6 +10,7 @@ use ah_voice::recorder::AudioRecorder;
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Args)]
 pub struct VoiceArgs {
@@ -66,6 +67,55 @@ pub enum VoiceCommands {
         /// Skip speech-oriented content adaptation
         #[arg(long)]
         no_adapt: bool,
+
+        /// Text to synthesize
+        text: Vec<String>,
+    },
+    /// Synthesize text into WAV audio and play it locally
+    Say {
+        /// TTS backend id
+        #[arg(long, default_value = "fixture-tts")]
+        backend: String,
+
+        /// Text file to synthesize instead of positional text
+        #[arg(long, value_name = "FILE")]
+        file: Option<PathBuf>,
+
+        /// Output WAV path. Defaults to .ah/voice-artifacts/synth-*.wav
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+
+        /// Artifact directory used when --output is not supplied
+        #[arg(long, value_name = "DIR")]
+        artifact_dir: Option<PathBuf>,
+
+        /// Voice id/name for backends that support voice selection
+        #[arg(long)]
+        voice: Option<String>,
+
+        /// Output sample rate hint for fixture TTS
+        #[arg(long)]
+        sample_rate_hz: Option<u32>,
+
+        /// Runtime command path for system-tts or piper
+        #[arg(long, value_name = "PATH")]
+        runtime: Option<PathBuf>,
+
+        /// Piper model path when --backend piper is used
+        #[arg(long, value_name = "FILE")]
+        model_path: Option<PathBuf>,
+
+        /// Skip speech-oriented content adaptation
+        #[arg(long)]
+        no_adapt: bool,
+
+        /// Do not play audio after synthesis
+        #[arg(long)]
+        no_play: bool,
+
+        /// Explicit playback command. The generated WAV path is appended.
+        #[arg(long, value_name = "COMMAND")]
+        player_command: Option<String>,
 
         /// Text to synthesize
         text: Vec<String>,
@@ -142,6 +192,31 @@ pub enum VoiceCommands {
         /// Voice config TOML path. Defaults to fixture voice config.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+    },
+    /// Generate one TTS WAV sample per configured backend
+    Samples {
+        /// Voice config TOML path. Defaults to configs/voice/local-models.toml.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+
+        /// Directory for generated WAV files and the JSON report.
+        #[arg(long, value_name = "DIR")]
+        output_dir: Option<PathBuf>,
+
+        /// JSON report output path. Defaults to <output-dir>/voice-samples.json.
+        #[arg(long = "json-report", value_name = "FILE")]
+        json_report: Option<PathBuf>,
+
+        /// Text to synthesize for each backend.
+        #[arg(
+            long,
+            default_value = "Agent Harbor local voice sample for comparing text to speech engines."
+        )]
+        text: String,
+
+        /// Skip speech-oriented content adaptation
+        #[arg(long)]
+        no_adapt: bool,
     },
     /// Run repeatable local backend benchmark suites
     Bench {
@@ -241,6 +316,39 @@ pub async fn run(args: &VoiceArgs, repo_root: &std::path::Path) -> anyhow::Resul
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
+        VoiceCommands::Say {
+            backend,
+            file,
+            output,
+            artifact_dir,
+            voice,
+            sample_rate_hz,
+            runtime,
+            model_path,
+            no_adapt,
+            no_play,
+            player_command,
+            text,
+        } => {
+            let report = run_say(SayRequest {
+                backend,
+                file: file.as_deref(),
+                output: output.as_deref(),
+                artifact_dir: artifact_dir.as_deref(),
+                voice: voice.clone(),
+                sample_rate_hz: *sample_rate_hz,
+                runtime: runtime.clone(),
+                model_path: model_path.clone(),
+                adapt_content: !no_adapt,
+                play: !no_play,
+                player_command: player_command.as_deref(),
+                text,
+                repo_root,
+            })
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         VoiceCommands::Vad {
             file,
             backend,
@@ -270,6 +378,25 @@ pub async fn run(args: &VoiceArgs, repo_root: &std::path::Path) -> anyhow::Resul
                 "{}",
                 serde_json::to_string_pretty(&VoicesReport { voices })?
             );
+            Ok(())
+        }
+        VoiceCommands::Samples {
+            config,
+            output_dir,
+            json_report,
+            text,
+            no_adapt,
+        } => {
+            let report = run_samples(SamplesRequest {
+                config: config.as_deref(),
+                output_dir: output_dir.as_deref(),
+                json: json_report.as_deref(),
+                text,
+                adapt_content: !no_adapt,
+                repo_root,
+            })
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         VoiceCommands::Bench {
@@ -388,6 +515,22 @@ struct SynthesizeRequest<'a> {
     repo_root: &'a Path,
 }
 
+struct SayRequest<'a> {
+    backend: &'a str,
+    file: Option<&'a Path>,
+    output: Option<&'a Path>,
+    artifact_dir: Option<&'a Path>,
+    voice: Option<String>,
+    sample_rate_hz: Option<u32>,
+    runtime: Option<PathBuf>,
+    model_path: Option<PathBuf>,
+    adapt_content: bool,
+    play: bool,
+    player_command: Option<&'a str>,
+    text: &'a [String],
+    repo_root: &'a Path,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct SynthesizeReport {
     backend_id: String,
@@ -402,8 +545,62 @@ struct SynthesizeReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SayReport {
+    synthesis: SynthesizeReport,
+    playback: Option<PlaybackReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct PlaybackReport {
+    command: Vec<String>,
+    exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct VoicesReport {
     voices: Vec<ah_voice::TtsVoiceInfo>,
+}
+
+struct SamplesRequest<'a> {
+    config: Option<&'a Path>,
+    output_dir: Option<&'a Path>,
+    json: Option<&'a Path>,
+    text: &'a str,
+    adapt_content: bool,
+    repo_root: &'a Path,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SamplesReport {
+    config_path: PathBuf,
+    output_dir: PathBuf,
+    json_path: PathBuf,
+    generated: usize,
+    skipped: usize,
+    samples: Vec<SampleReportEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum SampleReportEntry {
+    Generated {
+        backend_id: String,
+        voice: Option<String>,
+        output_path: PathBuf,
+        bytes: usize,
+        sample_rate_hz: u32,
+        duration_ms: u64,
+    },
+    Skipped {
+        backend_id: String,
+        voice: Option<String>,
+        availability: ah_voice::BackendAvailability,
+    },
+    Failed {
+        backend_id: String,
+        voice: Option<String>,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -679,6 +876,229 @@ async fn run_synthesize(request: SynthesizeRequest<'_>) -> anyhow::Result<Synthe
     })
 }
 
+async fn run_say(request: SayRequest<'_>) -> anyhow::Result<SayReport> {
+    let synthesis = run_synthesize(SynthesizeRequest {
+        backend: request.backend,
+        file: request.file,
+        output: request.output,
+        artifact_dir: request.artifact_dir,
+        voice: request.voice,
+        sample_rate_hz: request.sample_rate_hz,
+        runtime: request.runtime,
+        model_path: request.model_path,
+        adapt_content: request.adapt_content,
+        text: request.text,
+        repo_root: request.repo_root,
+    })
+    .await?;
+    let playback = if request.play {
+        Some(play_wav(&synthesis.output_path, request.player_command)?)
+    } else {
+        None
+    };
+    Ok(SayReport {
+        synthesis,
+        playback,
+    })
+}
+
+async fn run_samples(request: SamplesRequest<'_>) -> anyhow::Result<SamplesReport> {
+    let config_path = request
+        .config
+        .map(PathBuf::from)
+        .unwrap_or_else(|| request.repo_root.join("configs/voice/local-models.toml"));
+    let config_text = std::fs::read_to_string(&config_path)?;
+    let config = ah_voice::VoiceConfig::from_toml_str(&config_text)?;
+    let registry = ah_voice::VoiceBackendRegistry::tts_from_config(&config)?;
+    let output_dir = request
+        .output_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| request.repo_root.join(".ah/voice-samples"));
+    let json_path = request
+        .json
+        .map(PathBuf::from)
+        .unwrap_or_else(|| output_dir.join("voice-samples.json"));
+    std::fs::create_dir_all(&output_dir)?;
+
+    let adaptation = if request.adapt_content {
+        ah_voice::adapt_tts_content(request.text)
+    } else {
+        ah_voice::ContentAdaptation {
+            text: request.text.to_string(),
+            rules_applied: Vec::new(),
+        }
+    };
+    let mut samples = Vec::new();
+
+    for definition in &config.backends.tts {
+        let backend_id = definition.id.clone();
+        let voice = definition.voice.clone();
+        let Some(backend) = registry.tts(&backend_id) else {
+            samples.push(SampleReportEntry::Failed {
+                backend_id,
+                voice,
+                error: "configured TTS backend was not registered".to_string(),
+            });
+            continue;
+        };
+        let availability = backend.availability();
+        if !availability.is_available() {
+            samples.push(SampleReportEntry::Skipped {
+                backend_id,
+                voice,
+                availability,
+            });
+            continue;
+        }
+
+        match backend
+            .synthesize(
+                &adaptation.text,
+                ah_voice::backend::TtsOptions {
+                    voice: voice.clone(),
+                    sample_rate_hz: definition.sample_rate_hz,
+                },
+            )
+            .await
+        {
+            Ok(audio) => {
+                let output_path =
+                    output_dir.join(format!("{}.wav", sanitize_filename_component(&backend_id)));
+                match ah_voice::persist_synthesis_artifact(
+                    &audio,
+                    &output_path,
+                    request.text,
+                    &adaptation.text,
+                    voice.clone(),
+                ) {
+                    Ok(artifact) => samples.push(SampleReportEntry::Generated {
+                        backend_id: artifact.backend_id,
+                        voice: artifact.voice,
+                        output_path: artifact.path,
+                        bytes: artifact.bytes,
+                        sample_rate_hz: artifact.sample_rate_hz,
+                        duration_ms: artifact.duration_ms,
+                    }),
+                    Err(error) => samples.push(SampleReportEntry::Failed {
+                        backend_id,
+                        voice,
+                        error: error.to_string(),
+                    }),
+                }
+            }
+            Err(error) => samples.push(SampleReportEntry::Failed {
+                backend_id,
+                voice,
+                error: error.to_string(),
+            }),
+        }
+    }
+
+    let generated = samples
+        .iter()
+        .filter(|entry| matches!(entry, SampleReportEntry::Generated { .. }))
+        .count();
+    let skipped = samples
+        .iter()
+        .filter(|entry| matches!(entry, SampleReportEntry::Skipped { .. }))
+        .count();
+    let report = SamplesReport {
+        config_path,
+        output_dir,
+        json_path,
+        generated,
+        skipped,
+        samples,
+    };
+    if let Some(parent) = report.json_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&report.json_path, serde_json::to_vec_pretty(&report)?)?;
+    Ok(report)
+}
+
+fn play_wav(path: &Path, explicit_command: Option<&str>) -> anyhow::Result<PlaybackReport> {
+    let command = explicit_command
+        .map(parse_player_command)
+        .transpose()?
+        .or_else(detect_player_command)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "No local audio player found. Install one of pw-play, paplay, aplay, ffplay, or afplay, or pass --player-command"
+            )
+        })?;
+    if command.is_empty() {
+        anyhow::bail!("--player-command must not be empty");
+    }
+
+    let mut process = Command::new(&command[0]);
+    process.args(&command[1..]).arg(path);
+    let command_display = display_command(&command);
+    let status = process.status().map_err(|error| {
+        anyhow::anyhow!("failed to run audio player '{command_display}': {error}")
+    })?;
+    if !status.success() {
+        anyhow::bail!("audio player '{command_display}' failed with status {status}");
+    }
+    Ok(PlaybackReport {
+        command: command
+            .into_iter()
+            .map(|part| part.to_string_lossy().into_owned())
+            .chain(std::iter::once(path.display().to_string()))
+            .collect(),
+        exit_code: status.code(),
+    })
+}
+
+fn display_command(command: &[std::ffi::OsString]) -> String {
+    command.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join(" ")
+}
+
+fn parse_player_command(command: &str) -> anyhow::Result<Vec<std::ffi::OsString>> {
+    shell_words::split(command)
+        .map(|parts| parts.into_iter().map(Into::into).collect())
+        .map_err(|error| anyhow::anyhow!("failed to parse --player-command: {error}"))
+}
+
+fn detect_player_command() -> Option<Vec<std::ffi::OsString>> {
+    for candidate in ["pw-play", "paplay", "aplay"] {
+        if let Ok(path) = which::which(candidate) {
+            return Some(vec![path.into_os_string()]);
+        }
+    }
+    if let Ok(path) = which::which("ffplay") {
+        return Some(vec![
+            path.into_os_string(),
+            "-nodisp".into(),
+            "-autoexit".into(),
+            "-loglevel".into(),
+            "error".into(),
+        ]);
+    }
+    if let Ok(path) = which::which("afplay") {
+        return Some(vec![path.into_os_string()]);
+    }
+    None
+}
+
+fn sanitize_filename_component(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "backend".to_string()
+    } else {
+        sanitized
+    }
+}
+
 fn configured_tts_voices(
     config_path: Option<&Path>,
 ) -> anyhow::Result<Vec<ah_voice::TtsVoiceInfo>> {
@@ -894,6 +1314,93 @@ mod tests {
         assert_eq!(output.as_deref(), Some(Path::new("reply.wav")));
         assert_eq!(voice.as_deref(), Some("fixture-voice"));
         assert_eq!(text, ["Run", "AgentFS", "tests"]);
+    }
+
+    #[test]
+    fn parses_voice_say_playback_flags() {
+        let log = TestLog::new("parses_voice_say_playback_flags");
+        let cli = Cli::try_parse_from([
+            "ah",
+            "voice",
+            "say",
+            "--backend",
+            "fixture-tts",
+            "--output",
+            "reply.wav",
+            "--voice",
+            "fixture-voice",
+            "--sample-rate-hz",
+            "22050",
+            "--player-command",
+            "true",
+            "Hello",
+            "from",
+            "voice",
+        ])
+        .expect("parse ah voice say flags");
+
+        let Commands::Voice(args) = cli.command else {
+            panic!("expected voice command, log={}", log.path.display());
+        };
+        let VoiceCommands::Say {
+            backend,
+            output,
+            voice,
+            sample_rate_hz,
+            player_command,
+            text,
+            ..
+        } = args.command
+        else {
+            panic!("expected say subcommand, log={}", log.path.display());
+        };
+
+        assert_eq!(backend, "fixture-tts");
+        assert_eq!(output.as_deref(), Some(Path::new("reply.wav")));
+        assert_eq!(voice.as_deref(), Some("fixture-voice"));
+        assert_eq!(sample_rate_hz, Some(22_050));
+        assert_eq!(player_command.as_deref(), Some("true"));
+        assert_eq!(text, ["Hello", "from", "voice"]);
+    }
+
+    #[test]
+    fn parses_voice_samples_flags() {
+        let log = TestLog::new("parses_voice_samples_flags");
+        let cli = Cli::try_parse_from([
+            "ah",
+            "voice",
+            "samples",
+            "--config",
+            "voice.toml",
+            "--output-dir",
+            "samples-out",
+            "--json-report",
+            "samples.json",
+            "--text",
+            "sample text",
+            "--no-adapt",
+        ])
+        .expect("parse ah voice samples flags");
+
+        let Commands::Voice(args) = cli.command else {
+            panic!("expected voice command, log={}", log.path.display());
+        };
+        let VoiceCommands::Samples {
+            config,
+            output_dir,
+            json_report,
+            text,
+            no_adapt,
+        } = args.command
+        else {
+            panic!("expected samples subcommand, log={}", log.path.display());
+        };
+
+        assert_eq!(config.as_deref(), Some(Path::new("voice.toml")));
+        assert_eq!(output_dir.as_deref(), Some(Path::new("samples-out")));
+        assert_eq!(json_report.as_deref(), Some(Path::new("samples.json")));
+        assert_eq!(text, "sample text");
+        assert!(no_adapt);
     }
 
     #[test]
@@ -1230,5 +1737,138 @@ voice = "missing-piper-model"
         assert_eq!(report.output_path, output_path);
         assert_eq!(sample_rate_hz, 16_000);
         assert!(!samples.is_empty());
+    }
+
+    #[tokio::test]
+    async fn voice_say_fixture_tts_can_skip_or_fake_playback() {
+        let mut log = TestLog::new("voice_say_fixture_tts_can_skip_or_fake_playback");
+        let temp_dir = tempfile::tempdir().expect("create say temp dir");
+        let no_play_output = temp_dir.path().join("say-no-play.wav");
+        let played_output = temp_dir.path().join("say-played.wav");
+
+        let no_play = run_say(SayRequest {
+            backend: ah_voice::fixtures::FIXTURE_TTS_ID,
+            file: None,
+            output: Some(&no_play_output),
+            artifact_dir: None,
+            voice: Some("fixture-voice".to_string()),
+            sample_rate_hz: Some(16_000),
+            runtime: None,
+            model_path: None,
+            adapt_content: true,
+            play: false,
+            player_command: None,
+            text: &["Automated".to_string(), "voice".to_string()],
+            repo_root: temp_dir.path(),
+        })
+        .await
+        .expect("fixture say without playback");
+        assert!(no_play.playback.is_none());
+
+        let played = run_say(SayRequest {
+            backend: ah_voice::fixtures::FIXTURE_TTS_ID,
+            file: None,
+            output: Some(&played_output),
+            artifact_dir: None,
+            voice: Some("fixture-voice".to_string()),
+            sample_rate_hz: Some(16_000),
+            runtime: None,
+            model_path: None,
+            adapt_content: true,
+            play: true,
+            player_command: Some("true"),
+            text: &["Automated".to_string(), "voice".to_string()],
+            repo_root: temp_dir.path(),
+        })
+        .await
+        .expect("fixture say with fake player");
+        log.record(format!("no_play={no_play:?} played={played:?}"));
+
+        let playback = played.playback.expect("fake player playback report");
+        assert_eq!(playback.exit_code, Some(0));
+        assert!(
+            playback
+                .command
+                .last()
+                .is_some_and(|arg| arg == &played_output.display().to_string()),
+            "playback should append synthesized WAV path, log={}",
+            log.path.display()
+        );
+        assert!(std::fs::metadata(no_play_output).expect("no-play wav exists").len() > 0);
+        assert!(std::fs::metadata(played_output).expect("played wav exists").len() > 0);
+    }
+
+    #[tokio::test]
+    async fn voice_samples_generates_fixture_and_skips_unavailable_backend() {
+        let mut log = TestLog::new("voice_samples_generates_fixture_and_skips_unavailable_backend");
+        let temp_dir = tempfile::tempdir().expect("create samples temp dir");
+        let config_path = temp_dir.path().join("voice.toml");
+        let output_dir = temp_dir.path().join("samples");
+        std::fs::write(
+            &config_path,
+            r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_tts = "fixture-tts"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+
+[[voice.backends.tts]]
+id = "fixture-tts"
+kind = "fixture"
+voice = "fixture-voice"
+sample_rate_hz = 16000
+
+[[voice.backends.tts]]
+id = "piper"
+kind = "local"
+runtime = "/definitely/missing/piper"
+model = "/definitely/missing/piper-model.onnx"
+voice = "missing-piper-model"
+"#,
+        )
+        .expect("write voice sample config");
+
+        let report = run_samples(SamplesRequest {
+            config: Some(&config_path),
+            output_dir: Some(&output_dir),
+            json: None,
+            text: "Generate a practical local voice sample.",
+            adapt_content: true,
+            repo_root: temp_dir.path(),
+        })
+        .await
+        .expect("generate voice samples with skipped backend");
+        log.record(format!("report={report:?}"));
+
+        assert_eq!(report.generated, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.json_path, output_dir.join("voice-samples.json"));
+        assert!(output_dir.join("fixture-tts.wav").exists());
+        assert!(report.samples.iter().any(|entry| matches!(
+            entry,
+            SampleReportEntry::Generated {
+                backend_id,
+                voice,
+                ..
+            } if backend_id == ah_voice::fixtures::FIXTURE_TTS_ID
+                && voice.as_deref() == Some("fixture-voice")
+        )));
+        assert!(report.samples.iter().any(|entry| matches!(
+            entry,
+            SampleReportEntry::Skipped {
+                backend_id,
+                availability,
+                ..
+            } if backend_id == ah_voice::PIPER_TTS_ID && !availability.is_available()
+        )));
+        let json = std::fs::read_to_string(&report.json_path).expect("read sample report");
+        assert!(json.contains("\"generated\": 1"));
+        assert!(json.contains("\"skipped\": 1"));
     }
 }

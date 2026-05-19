@@ -48,6 +48,28 @@ command that fixes it.
 
 The checked-in runtime config is `configs/voice/local-models.toml`.
 
+## Samples and Playback
+
+Synthesize and play a sentence with the default fixture backend:
+
+```sh
+ah voice say "Agent Harbor voice playback is ready."
+```
+
+For local models, pass the same backend/runtime/model/voice options as
+`ah voice synthesize`. Use `--no-play` for automation, or
+`--player-command` to select an explicit local audio player command.
+
+Generate one WAV sample per configured TTS backend:
+
+```sh
+just voice-samples
+```
+
+The target reads `configs/voice/local-models.toml`, writes WAV files under
+`.ah/voice-samples`, and records a JSON report that marks unavailable backends
+as skipped instead of failing the whole run.
+
 ## Sources
 
 - Whisper GGML models are pinned from `ggerganov/whisper.cpp` on Hugging Face.

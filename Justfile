@@ -1058,6 +1058,10 @@ test-rust-package pkg *args: clean-ci-skipped-tests
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
 
+# Generate sample WAVs for configured local TTS backends.
+voice-samples config="configs/voice/local-models.toml" output-dir=".ah/voice-samples" *args:
+    cargo run -p ah-cli --bin ah -- voice samples --config "{{root-dir}}/{{config}}" --output-dir "{{root-dir}}/{{output-dir}}" {{args}}
+
 # Run the real local TTS-to-ASR loop against provisioned Piper and Whisper models.
 test-voice-local-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile real-loop
