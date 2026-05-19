@@ -1255,12 +1255,19 @@ Acceptance checklist (M12i):
       `ah task --voice-prompt-file`; always-on uses the new
       `--voice-required-leader` CLI guard instead of Tier-1 ASR or intent
       parsing.
-- [ ] L9d Always-on mode detects `<leader>, please ...`, strips the activation
+- [x] L9d Always-on mode detects `<leader>, please ...`, strips the activation
       phrase from the submitted content, bounds capture by silence/max duration,
       and is privacy-visible in tray/menu state while enabled and while active.
-      **Linux progress 2026-05-18:** leader stripping/rejection is implemented
-      in the `ah task` voice path and always-on is opt-in, but the Linux loop is
-      still fixed-window rather than VAD-backed silence/end-of-transmission.
+      **Linux/Tier-1 2026-05-19:** always-on now keeps the microphone listener
+      in `ListeningEnabled` and captures each utterance through streaming
+      threshold VAD, closing on configured silence or `max_capture_duration`
+      instead of a fixed window. Non-empty utterances still hand off as
+      `ah task --voice-prompt-file ... --voice-required-leader <leader phrase>`;
+      leader detection, rejection, stripping, transcription, correction, and
+      manager routing remain delegated to the shared `ah task` voice path by
+      design. Added no-hardware coverage for VAD silence/max bounds, silent
+      no-runner loops, configured leader handoff plus rejection return to
+      listening, and prompt listener stop.
 - [x] L9e Tray rendering has model-backed states for idle, listening-enabled,
       capturing, processing, transmitting, sent, cancelled, and failed. Automated
       rendering tests prove the audio overlay is non-empty, distinguishable from

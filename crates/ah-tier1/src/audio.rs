@@ -21,7 +21,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ah_voice::AudioDeviceSelection;
+use ah_voice::{AudioDeviceSelection, VadOptions};
+#[cfg(test)]
+use ah_voice::{ThresholdVadBackend, VadBackend, VadStreamChunk};
 use anyhow::{Context, anyhow};
 
 use crate::tray::TrayAudioState;
@@ -172,6 +174,13 @@ trait DesktopAudioCapture: Send + Sync {
         max_duration: Duration,
         stop_requested: &(dyn Fn() -> bool + Send + Sync),
     ) -> anyhow::Result<Vec<u8>>;
+
+    fn record_vad_segment_until_stopped(
+        &self,
+        selection: &AudioDeviceSelection,
+        vad_options: VadOptions,
+        stop_requested: &(dyn Fn() -> bool + Send + Sync),
+    ) -> anyhow::Result<Option<Vec<u8>>>;
 }
 
 type BeforeHandoffHook = Arc<dyn Fn() + Send + Sync>;
@@ -188,6 +197,17 @@ impl DesktopAudioCapture for RealDesktopAudioCapture {
     ) -> anyhow::Result<Vec<u8>> {
         ah_voice::AudioRecorder::new()
             .record_selected_until_stopped(selection, max_duration, stop_requested)
+            .map_err(Into::into)
+    }
+
+    fn record_vad_segment_until_stopped(
+        &self,
+        selection: &AudioDeviceSelection,
+        vad_options: VadOptions,
+        stop_requested: &(dyn Fn() -> bool + Send + Sync),
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        ah_voice::AudioRecorder::new()
+            .record_selected_vad_segment_until_stopped(selection, vad_options, stop_requested)
             .map_err(Into::into)
     }
 }
@@ -641,25 +661,22 @@ fn spawn_always_on_listener_with_capture(
     thread::Builder::new()
         .name("ah-tier1-always-on-audio".to_owned())
         .spawn(move || {
-            let capture_window = config
-                .silence_timeout
-                .saturating_add(Duration::from_secs(3))
-                .max(Duration::from_secs(3))
-                .min(config.max_capture_duration);
+            let vad_options = always_on_vad_options(&config);
             let leader_phrase = config.leader_phrase();
             while !stop.load(Ordering::SeqCst) {
                 let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
                 let stop_requested = || stop.load(Ordering::SeqCst);
-                let wav_data = match capture.record_until_stopped(
+                let wav_data = match capture.record_vad_segment_until_stopped(
                     &config.microphone_device,
-                    capture_window,
+                    vad_options.clone(),
                     &stop_requested,
                 ) {
-                    Ok(wav_data) => wav_data,
+                    Ok(Some(wav_data)) => wav_data,
+                    Ok(None) => continue,
                     Err(err) => {
                         let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
                         let _ = event_tx.send(AudioEntryEvent::Error(format!("{err}")));
-                        thread::sleep(Duration::from_secs(2));
+                        sleep_until_stop_or_timeout(&stop, Duration::from_secs(2));
                         continue;
                     }
                 };
@@ -701,6 +718,58 @@ fn spawn_always_on_listener_with_capture(
             }
         })
         .expect("spawn Tier-1 always-on audio worker")
+}
+
+fn sleep_until_stop_or_timeout(stop: &AtomicBool, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !stop.load(Ordering::SeqCst) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        thread::sleep(deadline.saturating_duration_since(now).min(Duration::from_millis(25)));
+    }
+}
+
+fn always_on_vad_options(config: &VoiceDesktopConfig) -> VadOptions {
+    VadOptions {
+        threshold: 0.01,
+        min_speech_ms: 80,
+        pre_roll_ms: 0,
+        post_roll_ms: 0,
+        silence_timeout_ms: duration_ms_u64(config.silence_timeout),
+        max_segment_ms: duration_ms_u64(config.max_capture_duration),
+    }
+}
+
+#[cfg(test)]
+fn vad_bounded_wav_from_sample_chunks(
+    sample_rate_hz: u32,
+    vad_options: VadOptions,
+    chunks: impl IntoIterator<Item = Vec<f32>>,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let backend = ThresholdVadBackend::default();
+    let mut stream = backend.start_stream(sample_rate_hz, vad_options)?;
+    let mut sequence = 0;
+    for samples in chunks {
+        let output = stream.push_chunk(VadStreamChunk {
+            samples,
+            sample_rate_hz,
+            sequence,
+            end_of_input: false,
+        })?;
+        sequence = output.next_sequence;
+        if let Some(segment) = output.closed_segments.into_iter().next() {
+            return ah_voice::AudioRecorder::encode_wav(&segment.samples, segment.sample_rate_hz)
+                .map(Some)
+                .map_err(Into::into);
+        }
+    }
+    Ok(None)
+}
+
+fn duration_ms_u64(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).max(1)
 }
 
 pub fn wav_data_is_effectively_empty_or_silent(wav_data: &[u8]) -> bool {
@@ -894,14 +963,55 @@ mod tests {
             }
             Ok(self.wav_data.clone())
         }
+
+        fn record_vad_segment_until_stopped(
+            &self,
+            selection: &AudioDeviceSelection,
+            _vad_options: VadOptions,
+            stop_requested: &(dyn Fn() -> bool + Send + Sync),
+        ) -> anyhow::Result<Option<Vec<u8>>> {
+            self.selections.lock().expect("selections lock").push(selection.clone());
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_until_stop || (self.block_after_first_call && call > 0) {
+                while !stop_requested() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if let Some(error) = &self.error {
+                return Err(anyhow!(error.clone()));
+            }
+            if self.block_until_stop || (self.block_after_first_call && call > 0) {
+                return Ok(None);
+            }
+            if wav_data_is_effectively_empty_or_silent(&self.wav_data) {
+                return Ok(None);
+            }
+            Ok(Some(self.wav_data.clone()))
+        }
     }
 
-    #[derive(Default)]
     struct RecordingCommandRunner {
         calls: Mutex<Vec<(PathBuf, Option<String>)>>,
+        status: ExitStatus,
+    }
+
+    impl Default for RecordingCommandRunner {
+        fn default() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                status: success_status(),
+            }
+        }
     }
 
     impl RecordingCommandRunner {
+        fn failing() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                status: failure_status(),
+            }
+        }
+
         fn calls(&self) -> Vec<(PathBuf, Option<String>)> {
             self.calls.lock().expect("runner calls lock").clone()
         }
@@ -913,7 +1023,7 @@ mod tests {
                 .lock()
                 .expect("runner calls lock")
                 .push((wav_path.to_path_buf(), None));
-            Ok(success_status())
+            Ok(self.status)
         }
 
         fn run_voice_prompt_file_with_required_leader(
@@ -925,7 +1035,7 @@ mod tests {
                 .lock()
                 .expect("runner calls lock")
                 .push((wav_path.to_path_buf(), Some(leader_phrase.to_string())));
-            Ok(success_status())
+            Ok(self.status)
         }
     }
 
@@ -1114,10 +1224,22 @@ mod tests {
         ExitStatus::from_raw(0)
     }
 
+    #[cfg(unix)]
+    fn failure_status() -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(1 << 8)
+    }
+
     #[cfg(windows)]
     fn success_status() -> ExitStatus {
         use std::os::windows::process::ExitStatusExt;
         ExitStatus::from_raw(0)
+    }
+
+    #[cfg(windows)]
+    fn failure_status() -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(1)
     }
 
     #[test]
@@ -1165,6 +1287,64 @@ mod tests {
             always_on_memory_reservation_bytes(&enabled),
             4 * 16_000 * std::mem::size_of::<f32>()
         );
+    }
+
+    #[test]
+    fn vad_bounded_capture_closes_on_silence_before_max_and_preserves_utterance_audio() {
+        let mut log = TestLog::new(
+            "vad_bounded_capture_closes_on_silence_before_max_and_preserves_utterance_audio",
+        );
+        let wav = vad_bounded_wav_from_sample_chunks(
+            1_000,
+            VadOptions {
+                threshold: 0.10,
+                min_speech_ms: 1,
+                pre_roll_ms: 0,
+                post_roll_ms: 0,
+                silence_timeout_ms: 40,
+                max_segment_ms: 1_000,
+            },
+            [vec![0.0; 50], vec![0.2; 120], vec![0.0; 40], vec![0.2; 120]],
+        )
+        .expect("VAD-bounded helper succeeds")
+        .expect("speech segment closes");
+        let (samples, sample_rate) = ah_voice::AudioRecorder::decode_wav(&wav).expect("decode wav");
+        log.write(format!(
+            "sample_rate={sample_rate} samples={} peak={:?}",
+            samples.len(),
+            samples.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+        ));
+
+        assert_eq!(sample_rate, 1_000);
+        assert_eq!(samples.len(), 120, "log={}", log.path.display());
+        assert!(samples.iter().all(|sample| sample.abs() > 0.10));
+    }
+
+    #[test]
+    fn vad_bounded_capture_closes_continuous_speech_at_max_duration() {
+        let mut log = TestLog::new("vad_bounded_capture_closes_continuous_speech_at_max_duration");
+        let wav = vad_bounded_wav_from_sample_chunks(
+            1_000,
+            VadOptions {
+                threshold: 0.10,
+                min_speech_ms: 1,
+                pre_roll_ms: 0,
+                post_roll_ms: 0,
+                silence_timeout_ms: 500,
+                max_segment_ms: 75,
+            },
+            [vec![0.2; 160]],
+        )
+        .expect("VAD-bounded helper succeeds")
+        .expect("speech segment closes at max duration");
+        let (samples, sample_rate) = ah_voice::AudioRecorder::decode_wav(&wav).expect("decode wav");
+        log.write(format!(
+            "sample_rate={sample_rate} samples={}",
+            samples.len()
+        ));
+
+        assert_eq!(sample_rate, 1_000);
+        assert_eq!(samples.len(), 75, "log={}", log.path.display());
     }
 
     #[test]
@@ -1545,5 +1725,106 @@ mod tests {
             runner.calls().first().and_then(|(_, leader)| leader.as_deref()),
             Some("Harbor, please")
         );
+    }
+
+    #[test]
+    fn always_on_silent_capture_returns_to_listening_without_runner() {
+        let mut log = TestLog::new("always_on_silent_capture_returns_to_listening_without_runner");
+        let capture = Arc::new(RecordingAudioCapture::new(empty_wav()).block_after_first_call());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = spawn_always_on_listener_with_capture(
+            test_voice_config(true),
+            stop.clone(),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        let mut events = wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        log.write(format!("silent_always_on_events={events:?}"));
+
+        assert!(capture.calls() >= 1);
+        assert_eq!(runner.calls().len(), 0);
+        assert!(states(&events).iter().all(|state| *state == TrayAudioState::ListeningEnabled));
+    }
+
+    #[test]
+    fn always_on_leader_rejection_passes_configured_phrase_and_returns_to_listening() {
+        let mut log = TestLog::new(
+            "always_on_leader_rejection_passes_configured_phrase_and_returns_to_listening",
+        );
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_after_first_call());
+        let runner = Arc::new(RecordingCommandRunner::failing());
+        let (event_tx, event_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let config = VoiceDesktopConfig {
+            always_on_enabled: true,
+            leader: "Jarvis".to_string(),
+            leader_suffix: "please".to_string(),
+            save_audio: false,
+            ..test_voice_config(true)
+        };
+        let worker = spawn_always_on_listener_with_capture(
+            config,
+            stop.clone(),
+            event_tx,
+            runner.clone(),
+            capture,
+        );
+
+        let mut events = wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Transmitting));
+        events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        log.write(format!("leader_rejection_events={events:?}"));
+
+        assert_eq!(runner.calls().len(), 1);
+        assert_eq!(runner.calls()[0].1.as_deref(), Some("Jarvis, please"));
+        assert_eq!(
+            states(&events),
+            vec![
+                TrayAudioState::ListeningEnabled,
+                TrayAudioState::Processing,
+                TrayAudioState::Transmitting,
+                TrayAudioState::ListeningEnabled,
+            ]
+        );
+    }
+
+    #[test]
+    fn always_on_stop_exits_listener_promptly() {
+        let mut log = TestLog::new("always_on_stop_exits_listener_promptly");
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = spawn_always_on_listener_with_capture(
+            test_voice_config(true),
+            stop.clone(),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        let events = wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
+        let started = std::time::Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        let elapsed = started.elapsed();
+        log.write(format!("stop_events={events:?} elapsed={elapsed:?}"));
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "always-on listener did not stop promptly; elapsed={elapsed:?}, log={}",
+            log.path.display()
+        );
+        assert_eq!(runner.calls().len(), 0);
+        assert_eq!(capture.calls(), 1);
     }
 }

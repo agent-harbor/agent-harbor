@@ -3,7 +3,9 @@
 
 //! Audio recording using cpal.
 
+use crate::backend::{VadBackend, VadOptions, VadStreamChunk};
 use crate::capture::{AudioDeviceSelection, selected_cpal_input_device};
+use crate::vad::ThresholdVadBackend;
 use crate::{Result, VoiceError};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
@@ -78,6 +80,33 @@ impl AudioRecorder {
 
         let device = selected_cpal_input_device(selection)?;
         self.record_cpal_device_until_stopped(device, max_duration, stop_requested)
+    }
+
+    /// Record audio from the selected input device until streaming VAD closes
+    /// the first speech segment or `stop_requested` returns true.
+    ///
+    /// The returned WAV contains only the VAD-closed segment audio, resampled to
+    /// the recorder's 16 kHz mono target. Continuous speech is bounded by
+    /// `options.max_segment_ms`; silence after speech is bounded by
+    /// `options.silence_timeout_ms`. If no speech segment closes before stop,
+    /// returns `Ok(None)`.
+    pub fn record_selected_vad_segment_until_stopped<F>(
+        &self,
+        selection: &AudioDeviceSelection,
+        options: VadOptions,
+        stop_requested: F,
+    ) -> Result<Option<Vec<u8>>>
+    where
+        F: Fn() -> bool,
+    {
+        let device = selected_cpal_input_device(selection)?;
+        let (samples, input_sample_rate) =
+            self.record_vad_segment_from_device_until_stopped(device, options, stop_requested)?;
+        let Some(samples) = samples else {
+            return Ok(None);
+        };
+        let samples = resample_linear_mono(&samples, input_sample_rate, self.sample_rate);
+        Self::encode_wav(&samples, self.sample_rate).map(Some)
     }
 
     pub(crate) fn record_cpal_device_until_stopped<F>(
@@ -240,6 +269,140 @@ impl AudioRecorder {
         Ok((samples, input_sample_rate))
     }
 
+    fn record_vad_segment_from_device_until_stopped<F>(
+        &self,
+        device: cpal::Device,
+        options: VadOptions,
+        stop_requested: F,
+    ) -> Result<(Option<Vec<f32>>, u32)>
+    where
+        F: Fn() -> bool,
+    {
+        use cpal::traits::{DeviceTrait, StreamTrait};
+        use cpal::{FromSample, Sample, SizedSample};
+
+        debug!(device = ?device.description(), "Using input device for VAD-bounded recording");
+
+        let supported_config = device.default_input_config().map_err(|e| {
+            VoiceError::Recording(format!("Failed to read default input config: {e}"))
+        })?;
+        let sample_format = supported_config.sample_format();
+        let input_sample_rate = supported_config.sample_rate();
+        let channels = usize::from(supported_config.channels()).max(1);
+        let config = supported_config.config();
+
+        let pending_samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_samples_clone = pending_samples.clone();
+
+        fn build_stream<T>(
+            device: &cpal::Device,
+            config: &cpal::StreamConfig,
+            channels: usize,
+            samples: Arc<Mutex<Vec<f32>>>,
+        ) -> Result<cpal::Stream>
+        where
+            T: Sample + SizedSample + Send + 'static,
+            f32: FromSample<T>,
+        {
+            use cpal::traits::DeviceTrait;
+
+            device
+                .build_input_stream(
+                    config,
+                    move |data: &[T], _: &cpal::InputCallbackInfo| {
+                        append_downmixed_samples_unbounded(data, channels, &samples);
+                    },
+                    |err| {
+                        tracing::error!("Audio stream error: {err}");
+                    },
+                    None,
+                )
+                .map_err(|e| VoiceError::Recording(format!("Failed to build input stream: {e}")))
+        }
+
+        let stream = match sample_format {
+            cpal::SampleFormat::I8 => {
+                build_stream::<i8>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::I16 => {
+                build_stream::<i16>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::I24 => {
+                build_stream::<cpal::I24>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::I32 => {
+                build_stream::<i32>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::I64 => {
+                build_stream::<i64>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::U8 => {
+                build_stream::<u8>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::U16 => {
+                build_stream::<u16>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::U24 => {
+                build_stream::<cpal::U24>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::U32 => {
+                build_stream::<u32>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::U64 => {
+                build_stream::<u64>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::F32 => {
+                build_stream::<f32>(&device, &config, channels, pending_samples_clone)
+            }
+            cpal::SampleFormat::F64 => {
+                build_stream::<f64>(&device, &config, channels, pending_samples_clone)
+            }
+            format if format.is_dsd() => Err(VoiceError::Recording(format!(
+                "Unsupported DSD input sample format: {format}"
+            ))),
+            format => Err(VoiceError::Recording(format!(
+                "Unsupported input sample format: {format}"
+            ))),
+        }?;
+
+        let mut vad_stream =
+            ThresholdVadBackend::default().start_stream(input_sample_rate, options)?;
+        stream
+            .play()
+            .map_err(|e| VoiceError::Recording(format!("Failed to start stream: {e}")))?;
+
+        let mut sequence = 0;
+        while !stop_requested() {
+            let samples = {
+                let mut pending = pending_samples.lock().unwrap();
+                std::mem::take(&mut *pending)
+            };
+            if !samples.is_empty() {
+                let output = vad_stream.push_chunk(VadStreamChunk {
+                    samples,
+                    sample_rate_hz: input_sample_rate,
+                    sequence,
+                    end_of_input: false,
+                })?;
+                sequence = output.next_sequence;
+                if let Some(segment) = output.closed_segments.into_iter().next() {
+                    drop(stream);
+                    debug!(
+                        samples = segment.samples.len(),
+                        input_sample_rate,
+                        reason = ?segment.reason,
+                        "VAD-bounded recording complete"
+                    );
+                    return Ok((Some(segment.samples), input_sample_rate));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        drop(stream);
+        Ok((None, input_sample_rate))
+    }
+
     /// Encode f32 samples as WAV data in memory.
     pub fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
         let spec = hound::WavSpec {
@@ -316,6 +479,22 @@ fn append_downmixed_samples<T>(
         if buf.len() >= total_samples {
             break;
         }
+        let mono = frame.iter().copied().map(<f32 as cpal::Sample>::from_sample).sum::<f32>()
+            / frame.len().max(1) as f32;
+        buf.push(mono.clamp(-1.0, 1.0));
+    }
+}
+
+fn append_downmixed_samples_unbounded<T>(
+    input: &[T],
+    channels: usize,
+    samples: &Arc<Mutex<Vec<f32>>>,
+) where
+    T: cpal::Sample + Copy,
+    f32: cpal::FromSample<T>,
+{
+    let mut buf = samples.lock().unwrap();
+    for frame in input.chunks(channels.max(1)) {
         let mono = frame.iter().copied().map(<f32 as cpal::Sample>::from_sample).sum::<f32>()
             / frame.len().max(1) as f32;
         buf.push(mono.clamp(-1.0, 1.0));
