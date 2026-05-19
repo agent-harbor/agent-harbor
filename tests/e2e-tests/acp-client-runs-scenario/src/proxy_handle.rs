@@ -117,8 +117,33 @@ impl ProxyHandle {
             );
             discovered_port
         } else {
+            // When the port is fixed we never read the proxy's stdout, but the
+            // pipe is still buffered by the OS. Drain it to keep the proxy from
+            // blocking on its writes when it produces a lot of log output.
+            if let Some(stdout) = child.stdout.take() {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stdout).lines();
+                    while let Ok(Some(line)) = reader.next_line().await {
+                        debug!("proxy stdout: {}", line);
+                    }
+                });
+            }
             port
         };
+
+        // Drain stderr so the proxy never blocks on a full stderr pipe. Without
+        // this the proxy hangs after writing ~64 KB of debug output (which adds
+        // up quickly under RUST_LOG=debug), and downstream requests never get a
+        // response. Match agent_handle's behavior and forward each line to
+        // tracing for diagnostics.
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    debug!("proxy stderr: {}", line);
+                }
+            });
+        }
 
         let inner = Arc::new(Mutex::new(ProxyHandleInner {
             child: Some(child),
@@ -137,6 +162,8 @@ impl ProxyHandle {
     ///
     /// Scans each line for [`PORT_ANNOUNCEMENT_PREFIX`] and parses the port number.
     /// This is robust against other log lines appearing before the announcement.
+    /// After finding the port, the remaining stdout output is drained on a
+    /// background task so the proxy never blocks on a full pipe.
     async fn discover_port(stdout: tokio::process::ChildStdout) -> Result<u16> {
         let mut reader = BufReader::new(stdout).lines();
 
@@ -148,6 +175,11 @@ impl ProxyHandle {
                     .trim()
                     .parse()
                     .with_context(|| format!("Failed to parse port from: {}", line))?;
+                tokio::spawn(async move {
+                    while let Ok(Some(line)) = reader.next_line().await {
+                        debug!("proxy stdout: {}", line);
+                    }
+                });
                 return Ok(port);
             }
         }
