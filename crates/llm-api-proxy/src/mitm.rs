@@ -50,6 +50,7 @@ use tokio_tungstenite::{
         protocol::Role,
     },
 };
+use tokio_util::task::TaskTracker;
 
 use crate::notification_socket::{ExpectedEventData, ExpectedEventRequest, LlmApiCallData};
 
@@ -91,6 +92,15 @@ pub struct TlsMitmConfig {
     /// per-exchange request/response header files and exact body bytes for
     /// manual inspection under stable numbered filenames.
     pub plaintext_dir: Option<PathBuf>,
+    /// Optional task tracker that owns the per-connection MITM handler
+    /// tasks. The caller can `tracker.close()` + `tracker.wait()` after
+    /// aborting the accept loop to drain any in-flight TLS exchanges,
+    /// guaranteeing that the response-side `event_tx.send(...)` and
+    /// `capture_tx.send(...)` finish before the process exits. Without a
+    /// tracker, the per-connection tasks are spawned bare onto the tokio
+    /// runtime and are killed mid-flight when the runtime is dropped,
+    /// silently losing the trailing `LlmRequest` event.
+    pub task_tracker: Option<TaskTracker>,
 }
 
 /// Metadata captured for a completed MITM exchange.
@@ -134,6 +144,7 @@ pub struct TlsMitmProxy {
     expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
     completed_tools: Arc<Mutex<HashSet<String>>>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
+    task_tracker: Option<TaskTracker>,
 }
 
 impl TlsMitmProxy {
@@ -197,6 +208,7 @@ impl TlsMitmProxy {
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
             completed_tools: Arc::new(Mutex::new(HashSet::new())),
             plaintext_recorder,
+            task_tracker: config.task_tracker,
         })
     }
 
@@ -220,7 +232,7 @@ impl TlsMitmProxy {
                 plaintext_recorder: self.plaintext_recorder.clone(),
             };
 
-            tokio::spawn(async move {
+            let connection_task = async move {
                 match acceptor.accept(stream).await {
                     Ok(mut tls_stream) => {
                         let alpn_protocol =
@@ -243,7 +255,16 @@ impl TlsMitmProxy {
                         tracing::warn!(%peer_addr, %error, "raw TLS MITM handshake failed");
                     }
                 }
-            });
+            };
+
+            match &self.task_tracker {
+                Some(tracker) => {
+                    tracker.spawn(connection_task);
+                }
+                None => {
+                    tokio::spawn(connection_task);
+                }
+            }
         }
     }
 }

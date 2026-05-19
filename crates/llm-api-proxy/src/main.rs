@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
+use tokio_util::task::TaskTracker;
 use tower_http::cors::CorsLayer;
 use tracing_subscriber::EnvFilter;
 
@@ -870,6 +871,14 @@ async fn run_raw_tls_mitm_launch(
         None
     };
 
+    // Track every per-connection MITM handler so we can drain them when the
+    // child exits. Without this, the `event_tx.send(LlmRequest)` performed on
+    // the response side of `handle_tls_connection` is killed mid-flight when
+    // the tokio runtime is dropped, and the trailing inference event for the
+    // last in-flight request never reaches the notification socket -- which
+    // surfaces as `transparent_request_capture_ahr_matrix_records_llm_requests`
+    // intermittently observing zero LLM events for one of the matrix cases.
+    let mitm_connection_tracker = TaskTracker::new();
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
@@ -879,6 +888,7 @@ async fn run_raw_tls_mitm_launch(
         capture_tx: Some(capture_tx.clone()),
         event_tx: notification_event_tx,
         plaintext_dir: Some(plaintext_dir.clone()),
+        task_tracker: Some(mitm_connection_tracker.clone()),
     })
     .await?;
     let mitm_addr = proxy.local_addr()?;
@@ -979,6 +989,22 @@ async fn run_raw_tls_mitm_launch(
     redirector.inject(&mut child);
 
     let status = child.status().await?;
+    // Drain any in-flight MITM connection handlers before tearing down the
+    // tokio runtime. A handler that is still parsing the response and pushing
+    // an `LlmRequest` event to `event_tx` would otherwise be killed by the
+    // imminent runtime drop, losing the final inference event.
+    mitm_connection_tracker.close();
+    if let Err(error) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        mitm_connection_tracker.wait(),
+    )
+    .await
+    {
+        tracing::warn!(
+            %error,
+            "raw TLS MITM connection drain timed out; pending exchanges may be lost"
+        );
+    }
     proxy_task.abort();
     let _ = proxy_task.await;
     drop(capture_tx);
@@ -1302,6 +1328,7 @@ async fn run_raw_tls_mitm(
         capture_tx: None,
         event_tx: notification_event_tx,
         plaintext_dir: None,
+        task_tracker: None,
     })
     .await?;
     let actual_addr = proxy.local_addr()?;

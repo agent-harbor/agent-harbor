@@ -72,6 +72,7 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
         plaintext_dir: None,
+        task_tracker: None,
     })
     .await
     .expect("bind mitm");
@@ -185,6 +186,7 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
         plaintext_dir: None,
+        task_tracker: None,
     })
     .await
     .expect("bind mitm");
@@ -309,6 +311,7 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         capture_tx: Some(capture_tx),
         event_tx: None,
         plaintext_dir: None,
+        task_tracker: None,
     })
     .await
     .expect("bind mitm");
@@ -397,6 +400,7 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         capture_tx: Some(capture_tx),
         event_tx: None,
         plaintext_dir: None,
+        task_tracker: None,
     })
     .await
     .expect("bind mitm");

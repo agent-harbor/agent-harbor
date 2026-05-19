@@ -87,6 +87,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
         plaintext_dir: None,
+        task_tracker: None,
     })
     .await
     .expect("bind mitm");
