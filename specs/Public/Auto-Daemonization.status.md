@@ -1231,14 +1231,23 @@ Acceptance checklist (M12i):
       `id:<device-id>`, and `name:<device-name>` forms. Hold-to-talk and
       always-on capture pass the configured selection into `ah-voice`
       selected-device recording, so the option is not parse-only.
-- [ ] L9b Hold-to-talk registers independently of the coding/web-chat shortcuts,
+- [x] L9b Hold-to-talk registers independently of the coding/web-chat shortcuts,
       starts capture on key-down, stops on key-up, rejects duplicate/conflicting
       shortcuts, and has automated tests for key-down/key-up/cancel/error paths.
-      **Linux progress 2026-05-18:** X11 uses `global-hotkey`; Wayland uses the
+      **Linux/Tier-1 complete 2026-05-19:** X11 uses `global-hotkey`; Wayland uses the
       <!-- cspell:disable-next-line -->
       XDG GlobalShortcuts portal through `ashpd`; duplicate shortcut rejection
-      is implemented and unit-tested. Key-down/key-up/cancel/error path tests
-      still need a no-device capture harness before this can be checked off.
+      is implemented and unit-tested. The no-device controller harness injects a
+      fake desktop capture backend into `AudioEntryController` and covers
+      press/release handoff through `ah task --voice-prompt-file`, duplicate
+      active press rejection, cancel without manager send, empty capture without
+      manager send, backend error without manager send, and always-on return to
+      `ListeningEnabled` after release/cancel. Existing shortcut registration
+      and trigger-format tests cover the Linux global-shortcut boundary; these
+      tests do not claim real platform event injection beyond that boundary.
+      Added/run: `audio::tests::controller_*`,
+      `tests::rejects_duplicate_*`, `tests::formats_default_hotkey_for_kwin`,
+      and `tests::formats_default_hotkeys_for_xdg_global_shortcuts_portal`.
 - [x] L9c The send path reuses a shared `ah task --voice-input` /
       `--voice-prompt-file` implementation boundary. Review must reject any
       duplicated transcription, correction, or intent parser inside Tier-1.

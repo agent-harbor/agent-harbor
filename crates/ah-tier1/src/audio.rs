@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -174,6 +174,8 @@ trait DesktopAudioCapture: Send + Sync {
     ) -> anyhow::Result<Vec<u8>>;
 }
 
+type BeforeHandoffHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Debug, Default)]
 struct RealDesktopAudioCapture;
 
@@ -259,6 +261,7 @@ pub fn idle_voice_handoff_command(wav_path: &Path, required_leader: Option<&str>
 #[derive(Clone)]
 pub struct AudioEntryController {
     tx: mpsc::Sender<AudioEntryCommand>,
+    active_hold_to_talk: Arc<Mutex<Option<CaptureControl>>>,
     _thread: Option<Arc<thread::JoinHandle<()>>>,
 }
 
@@ -268,23 +271,84 @@ impl AudioEntryController {
         event_tx: mpsc::Sender<AudioEntryEvent>,
         runner: Arc<dyn AudioCommandRunner>,
     ) -> Self {
+        Self::spawn_with_capture(config, event_tx, runner, Arc::new(RealDesktopAudioCapture))
+    }
+
+    fn spawn_with_capture(
+        config: VoiceDesktopConfig,
+        event_tx: mpsc::Sender<AudioEntryEvent>,
+        runner: Arc<dyn AudioCommandRunner>,
+        capture: Arc<dyn DesktopAudioCapture>,
+    ) -> Self {
+        Self::spawn_with_capture_and_hook(config, event_tx, runner, capture, None)
+    }
+
+    fn spawn_with_capture_and_hook(
+        config: VoiceDesktopConfig,
+        event_tx: mpsc::Sender<AudioEntryEvent>,
+        runner: Arc<dyn AudioCommandRunner>,
+        capture: Arc<dyn DesktopAudioCapture>,
+        before_handoff: Option<BeforeHandoffHook>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let active_hold_to_talk = Arc::new(Mutex::new(None));
         let handle = thread::Builder::new()
             .name("ah-tier1-audio-entry".to_owned())
-            .spawn(move || run_audio_entry_loop(config, rx, event_tx, runner))
+            .spawn({
+                let active_hold_to_talk = Arc::clone(&active_hold_to_talk);
+                move || {
+                    run_audio_entry_loop(
+                        config,
+                        rx,
+                        event_tx,
+                        runner,
+                        capture,
+                        active_hold_to_talk,
+                        before_handoff,
+                    )
+                }
+            })
             .expect("spawn Tier-1 audio entry loop");
         Self {
             tx,
+            active_hold_to_talk,
             _thread: Some(Arc::new(handle)),
         }
     }
 
     #[doc(hidden)]
     pub fn from_sender_for_test(tx: mpsc::Sender<AudioEntryCommand>) -> Self {
-        Self { tx, _thread: None }
+        Self {
+            tx,
+            active_hold_to_talk: Arc::new(Mutex::new(None)),
+            _thread: None,
+        }
     }
 
     pub fn send(&self, command: AudioEntryCommand) {
+        match command {
+            AudioEntryCommand::HoldToTalkReleased => {
+                if let Some(control) = self
+                    .active_hold_to_talk
+                    .lock()
+                    .expect("active hold-to-talk mutex poisoned")
+                    .as_ref()
+                {
+                    control.request_stop();
+                }
+            }
+            AudioEntryCommand::HoldToTalkCancelled | AudioEntryCommand::StopAudioCapture => {
+                if let Some(control) = self
+                    .active_hold_to_talk
+                    .lock()
+                    .expect("active hold-to-talk mutex poisoned")
+                    .as_ref()
+                {
+                    control.request_cancel();
+                }
+            }
+            AudioEntryCommand::HoldToTalkPressed => {}
+        }
         let _ = self.tx.send(command);
     }
 }
@@ -294,19 +358,23 @@ fn run_audio_entry_loop(
     rx: mpsc::Receiver<AudioEntryCommand>,
     event_tx: mpsc::Sender<AudioEntryEvent>,
     runner: Arc<dyn AudioCommandRunner>,
+    capture: Arc<dyn DesktopAudioCapture>,
+    active_hold_to_talk: Arc<Mutex<Option<CaptureControl>>>,
+    before_handoff: Option<BeforeHandoffHook>,
 ) {
     let mut active: Option<ActiveCapture> = None;
     let mut always_on_stop = None;
     if config.always_on_enabled {
         let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = spawn_always_on_listener(
+        let control = CaptureControl::new();
+        let worker = spawn_always_on_listener_with_capture(
             config.clone(),
-            Arc::clone(&stop),
+            Arc::clone(&control.stop),
             event_tx.clone(),
             Arc::clone(&runner),
+            Arc::clone(&capture),
         );
-        always_on_stop = Some(ActiveCapture { stop, worker });
+        always_on_stop = Some(ActiveCapture { control, worker });
     }
 
     while let Ok(command) = rx.recv() {
@@ -317,19 +385,24 @@ fn run_audio_entry_loop(
                 ));
             }
             AudioEntryCommand::HoldToTalkPressed => {
-                let stop = Arc::new(AtomicBool::new(false));
-                let worker = spawn_hold_to_talk_capture(
+                let control = CaptureControl::new();
+                *active_hold_to_talk.lock().expect("active hold-to-talk mutex poisoned") =
+                    Some(control.clone());
+                let worker = spawn_hold_to_talk_capture_with_control(
                     config.clone(),
-                    Arc::clone(&stop),
+                    control.clone(),
                     event_tx.clone(),
                     Arc::clone(&runner),
+                    Arc::clone(&capture),
+                    before_handoff.clone(),
                 );
-                active = Some(ActiveCapture { stop, worker });
+                active = Some(ActiveCapture { control, worker });
             }
             AudioEntryCommand::HoldToTalkReleased => {
                 if let Some(capture) = active.take() {
-                    capture.stop.store(true, Ordering::SeqCst);
+                    capture.control.request_stop();
                     let _ = capture.worker.join();
+                    clear_active_capture(&active_hold_to_talk, &capture.control);
                     if config.always_on_enabled {
                         let _ =
                             event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
@@ -338,8 +411,9 @@ fn run_audio_entry_loop(
             }
             AudioEntryCommand::HoldToTalkCancelled => {
                 if let Some(capture) = active.take() {
-                    capture.stop.store(true, Ordering::SeqCst);
+                    capture.control.request_cancel();
                     let _ = capture.worker.join();
+                    clear_active_capture(&active_hold_to_talk, &capture.control);
                     let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Cancelled));
                     if config.always_on_enabled {
                         let _ =
@@ -349,12 +423,13 @@ fn run_audio_entry_loop(
             }
             AudioEntryCommand::StopAudioCapture => {
                 if let Some(capture) = active.take() {
-                    capture.stop.store(true, Ordering::SeqCst);
+                    capture.control.request_cancel();
                     let _ = capture.worker.join();
+                    clear_active_capture(&active_hold_to_talk, &capture.control);
                     let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Cancelled));
                 }
                 if let Some(capture) = always_on_stop.take() {
-                    capture.stop.store(true, Ordering::SeqCst);
+                    capture.control.request_stop();
                     let _ = capture.worker.join();
                 }
                 let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Idle));
@@ -363,31 +438,95 @@ fn run_audio_entry_loop(
     }
 
     if let Some(capture) = always_on_stop.take() {
-        capture.stop.store(true, Ordering::SeqCst);
+        capture.control.request_stop();
         let _ = capture.worker.join();
     }
 }
 
 struct ActiveCapture {
-    stop: Arc<AtomicBool>,
+    control: CaptureControl,
     worker: thread::JoinHandle<()>,
 }
 
-fn spawn_hold_to_talk_capture(
-    config: VoiceDesktopConfig,
+#[derive(Clone)]
+struct CaptureControl {
     stop: Arc<AtomicBool>,
-    event_tx: mpsc::Sender<AudioEntryEvent>,
-    runner: Arc<dyn AudioCommandRunner>,
-) -> thread::JoinHandle<()> {
-    spawn_hold_to_talk_capture_with_capture(
-        config,
-        stop,
-        event_tx,
-        runner,
-        Arc::new(RealDesktopAudioCapture),
-    )
+    handoff: Arc<Mutex<CaptureHandoffState>>,
 }
 
+#[derive(Debug, Default)]
+struct CaptureHandoffState {
+    status: CaptureHandoffStatus,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum CaptureHandoffStatus {
+    #[default]
+    Pending,
+    Cancelled,
+    Started,
+}
+
+impl CaptureControl {
+    fn new() -> Self {
+        Self::with_stop(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn with_stop(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop,
+            handoff: Arc::new(Mutex::new(CaptureHandoffState::default())),
+        }
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn request_cancel(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let mut handoff = self.handoff.lock().expect("capture handoff mutex poisoned");
+        if handoff.status == CaptureHandoffStatus::Pending {
+            handoff.status = CaptureHandoffStatus::Cancelled;
+        }
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.handoff.lock().expect("capture handoff mutex poisoned").status
+            == CaptureHandoffStatus::Cancelled
+    }
+
+    fn try_begin_handoff(&self) -> bool {
+        let mut handoff = self.handoff.lock().expect("capture handoff mutex poisoned");
+        match handoff.status {
+            CaptureHandoffStatus::Pending => {
+                handoff.status = CaptureHandoffStatus::Started;
+                true
+            }
+            CaptureHandoffStatus::Cancelled | CaptureHandoffStatus::Started => false,
+        }
+    }
+
+    fn same_capture(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.handoff, &other.handoff)
+    }
+}
+
+fn clear_active_capture(
+    active_hold_to_talk: &Arc<Mutex<Option<CaptureControl>>>,
+    completed: &CaptureControl,
+) {
+    let mut active = active_hold_to_talk.lock().expect("active hold-to-talk mutex poisoned");
+    if active.as_ref().is_some_and(|control| control.same_capture(completed)) {
+        *active = None;
+    }
+}
+
+#[cfg(test)]
 fn spawn_hold_to_talk_capture_with_capture(
     config: VoiceDesktopConfig,
     stop: Arc<AtomicBool>,
@@ -395,16 +534,37 @@ fn spawn_hold_to_talk_capture_with_capture(
     runner: Arc<dyn AudioCommandRunner>,
     capture: Arc<dyn DesktopAudioCapture>,
 ) -> thread::JoinHandle<()> {
+    spawn_hold_to_talk_capture_with_control(
+        config,
+        CaptureControl::with_stop(stop),
+        event_tx,
+        runner,
+        capture,
+        None,
+    )
+}
+
+fn spawn_hold_to_talk_capture_with_control(
+    config: VoiceDesktopConfig,
+    control: CaptureControl,
+    event_tx: mpsc::Sender<AudioEntryEvent>,
+    runner: Arc<dyn AudioCommandRunner>,
+    capture: Arc<dyn DesktopAudioCapture>,
+    before_handoff: Option<BeforeHandoffHook>,
+) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("ah-tier1-hold-to-talk".to_owned())
         .spawn(move || {
             let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Capturing));
-            let stop_requested = || stop.load(Ordering::SeqCst);
+            let stop_requested = || control.stop_requested();
             let capture_result = capture.record_until_stopped(
                 &config.microphone_device,
                 config.max_capture_duration,
                 &stop_requested,
             );
+            if control.is_cancelled() {
+                return;
+            }
             let wav_data = match capture_result {
                 Ok(wav_data) => wav_data,
                 Err(err) => {
@@ -421,8 +581,14 @@ fn spawn_hold_to_talk_capture_with_capture(
                 ));
                 return;
             }
+            if control.is_cancelled() {
+                return;
+            }
 
             let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Processing));
+            if control.is_cancelled() {
+                return;
+            }
             let wav_path = match write_capture_file(&wav_data) {
                 Ok(path) => path,
                 Err(err) => {
@@ -431,6 +597,13 @@ fn spawn_hold_to_talk_capture_with_capture(
                     return;
                 }
             };
+            if let Some(hook) = before_handoff.as_ref() {
+                hook();
+            }
+            if !control.try_begin_handoff() {
+                let _ = fs::remove_file(&wav_path);
+                return;
+            }
 
             let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Transmitting));
             match runner.run_voice_prompt_file(&wav_path) {
@@ -456,21 +629,6 @@ fn spawn_hold_to_talk_capture_with_capture(
             }
         })
         .expect("spawn Tier-1 hold-to-talk worker")
-}
-
-fn spawn_always_on_listener(
-    config: VoiceDesktopConfig,
-    stop: Arc<AtomicBool>,
-    event_tx: mpsc::Sender<AudioEntryEvent>,
-    runner: Arc<dyn AudioCommandRunner>,
-) -> thread::JoinHandle<()> {
-    spawn_always_on_listener_with_capture(
-        config,
-        stop,
-        event_tx,
-        runner,
-        Arc::new(RealDesktopAudioCapture),
-    )
 }
 
 fn spawn_always_on_listener_with_capture(
@@ -657,14 +815,18 @@ fn validate_non_empty(label: &str, value: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
+    use std::io::Write;
     use std::process::ExitStatus;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
 
     struct RecordingAudioCapture {
         wav_data: Vec<u8>,
+        error: Option<String>,
         selections: Mutex<Vec<AudioDeviceSelection>>,
         calls: AtomicUsize,
+        block_until_stop: bool,
         block_after_first_call: bool,
     }
 
@@ -672,15 +834,37 @@ mod tests {
         fn new(wav_data: Vec<u8>) -> Self {
             Self {
                 wav_data,
+                error: None,
                 selections: Mutex::new(Vec::new()),
                 calls: AtomicUsize::new(0),
+                block_until_stop: false,
                 block_after_first_call: false,
             }
+        }
+
+        fn failing(message: &str) -> Self {
+            Self {
+                wav_data: Vec::new(),
+                error: Some(message.to_owned()),
+                selections: Mutex::new(Vec::new()),
+                calls: AtomicUsize::new(0),
+                block_until_stop: false,
+                block_after_first_call: false,
+            }
+        }
+
+        fn block_until_stop(mut self) -> Self {
+            self.block_until_stop = true;
+            self
         }
 
         fn block_after_first_call(mut self) -> Self {
             self.block_after_first_call = true;
             self
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
         }
 
         fn selections(&self) -> Vec<AudioDeviceSelection> {
@@ -697,10 +881,15 @@ mod tests {
         ) -> anyhow::Result<Vec<u8>> {
             self.selections.lock().expect("selections lock").push(selection.clone());
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.block_after_first_call && call > 0 {
+            if self.block_until_stop || (self.block_after_first_call && call > 0) {
                 while !stop_requested() {
                     thread::sleep(Duration::from_millis(5));
                 }
+            }
+            if let Some(error) = &self.error {
+                return Err(anyhow!(error.clone()));
+            }
+            if self.block_after_first_call && call > 0 {
                 return ah_voice::AudioRecorder::encode_wav(&[], 16_000).map_err(Into::into);
             }
             Ok(self.wav_data.clone())
@@ -738,6 +927,185 @@ mod tests {
                 .push((wav_path.to_path_buf(), Some(leader_phrase.to_string())));
             Ok(success_status())
         }
+    }
+
+    struct TestLog {
+        file: File,
+        path: PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-tier1-audio");
+            fs::create_dir_all(&dir).expect("create Tier-1 audio test log directory");
+            let timestamp =
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let path = dir.join(format!("{test_name}-{timestamp}.log"));
+            let mut file = File::create(&path).expect("create Tier-1 audio test log");
+            writeln!(file, "test={test_name}").expect("write Tier-1 audio test log header");
+            Self { file, path }
+        }
+
+        fn write(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write Tier-1 audio test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct HandoffGate {
+        reached: (Mutex<bool>, Condvar),
+        proceed: (Mutex<bool>, Condvar),
+    }
+
+    impl HandoffGate {
+        fn pause_at_handoff(&self) {
+            let (reached_lock, reached_cvar) = &self.reached;
+            *reached_lock.lock().expect("handoff reached mutex") = true;
+            reached_cvar.notify_all();
+
+            let (proceed_lock, proceed_cvar) = &self.proceed;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut proceed = proceed_lock.lock().expect("handoff proceed mutex");
+            while !*proceed {
+                let now = std::time::Instant::now();
+                assert!(now < deadline, "timed out waiting to resume handoff");
+                let (next_proceed, _) = proceed_cvar
+                    .wait_timeout(
+                        proceed,
+                        deadline.saturating_duration_since(now).min(Duration::from_millis(50)),
+                    )
+                    .expect("handoff proceed condvar");
+                proceed = next_proceed;
+            }
+        }
+
+        fn wait_until_reached(&self) {
+            let (reached_lock, reached_cvar) = &self.reached;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut reached = reached_lock.lock().expect("handoff reached mutex");
+            while !*reached {
+                let now = std::time::Instant::now();
+                assert!(now < deadline, "timed out waiting for handoff pause");
+                let (next_reached, _) = reached_cvar
+                    .wait_timeout(
+                        reached,
+                        deadline.saturating_duration_since(now).min(Duration::from_millis(50)),
+                    )
+                    .expect("handoff reached condvar");
+                reached = next_reached;
+            }
+        }
+
+        fn resume(&self) {
+            let (proceed_lock, proceed_cvar) = &self.proceed;
+            *proceed_lock.lock().expect("handoff proceed mutex") = true;
+            proceed_cvar.notify_all();
+        }
+    }
+
+    fn audible_wav() -> Vec<u8> {
+        ah_voice::AudioRecorder::encode_wav(&vec![0.02; 16_000], 16_000).expect("audible wav")
+    }
+
+    fn empty_wav() -> Vec<u8> {
+        ah_voice::AudioRecorder::encode_wav(&[], 16_000).expect("empty wav")
+    }
+
+    fn test_voice_config(always_on_enabled: bool) -> VoiceDesktopConfig {
+        VoiceDesktopConfig {
+            always_on_enabled,
+            max_capture_duration: Duration::from_secs(1),
+            save_audio: false,
+            ..VoiceDesktopConfig::default()
+        }
+    }
+
+    fn wait_for_event(
+        rx: &mpsc::Receiver<AudioEntryEvent>,
+        label: &str,
+        mut matches: impl FnMut(&AudioEntryEvent) -> bool,
+    ) -> Vec<AudioEntryEvent> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        loop {
+            let now = std::time::Instant::now();
+            assert!(
+                now < deadline,
+                "timed out waiting for {label}; events={events:?}"
+            );
+            match rx.recv_timeout(
+                deadline.saturating_duration_since(now).min(Duration::from_millis(50)),
+            ) {
+                Ok(event) => {
+                    let matched = matches(&event);
+                    events.push(event);
+                    if matched {
+                        return events;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!(
+                        "audio event channel disconnected while waiting for {label}; events={events:?}"
+                    )
+                }
+            }
+        }
+    }
+
+    fn wait_for_state(
+        rx: &mpsc::Receiver<AudioEntryEvent>,
+        state: TrayAudioState,
+    ) -> Vec<AudioEntryEvent> {
+        wait_for_event(
+            rx,
+            state.label(),
+            |event| matches!(event, AudioEntryEvent::State(actual) if *actual == state),
+        )
+    }
+
+    fn drain_events(
+        rx: &mpsc::Receiver<AudioEntryEvent>,
+        duration: Duration,
+    ) -> Vec<AudioEntryEvent> {
+        let deadline = std::time::Instant::now() + duration;
+        let mut events = Vec::new();
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return events;
+            }
+            match rx.recv_timeout(
+                deadline.saturating_duration_since(now).min(Duration::from_millis(10)),
+            ) {
+                Ok(event) => events.push(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return events,
+            }
+        }
+    }
+
+    fn states(events: &[AudioEntryEvent]) -> Vec<TrayAudioState> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AudioEntryEvent::State(state) => Some(*state),
+                AudioEntryEvent::Error(_) | AudioEntryEvent::Sent { .. } => None,
+            })
+            .collect()
     }
 
     #[cfg(unix)]
@@ -828,6 +1196,276 @@ mod tests {
         .expect_err("ambiguous microphone device selection should be rejected");
 
         assert!(err.to_string().contains(VOICE_MICROPHONE_DEVICE_ENV_VAR));
+    }
+
+    #[test]
+    fn controller_press_release_sends_audible_capture_through_runner() {
+        let mut log = TestLog::new("controller_press_release_sends_audible_capture_through_runner");
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture(
+            test_voice_config(false),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Capturing);
+        assert_eq!(runner.calls().len(), 0);
+        log.write(format!("after_press_events={events:?}"));
+
+        controller.send(AudioEntryCommand::HoldToTalkReleased);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Sent));
+        events.extend(wait_for_event(&event_rx, "sent artifact", |event| {
+            matches!(event, AudioEntryEvent::Sent { .. })
+        }));
+        log.write(format!("after_release_events={events:?}"));
+
+        assert_eq!(
+            states(&events),
+            vec![
+                TrayAudioState::Capturing,
+                TrayAudioState::Processing,
+                TrayAudioState::Transmitting,
+                TrayAudioState::Sent,
+            ]
+        );
+        assert_eq!(capture.calls(), 1);
+        assert_eq!(runner.calls().len(), 1);
+        assert_eq!(runner.calls()[0].1, None);
+    }
+
+    #[test]
+    fn controller_duplicate_press_reports_active_error_without_second_capture() {
+        let mut log =
+            TestLog::new("controller_duplicate_press_reports_active_error_without_second_capture");
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture(
+            test_voice_config(false),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Capturing);
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        events.extend(wait_for_event(&event_rx, "duplicate active error", |event| {
+            matches!(event, AudioEntryEvent::Error(error) if error == "audio capture is already active")
+        }));
+        log.write(format!("duplicate_events={events:?}"));
+
+        controller.send(AudioEntryCommand::HoldToTalkCancelled);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Cancelled));
+        assert_eq!(capture.calls(), 1);
+        assert_eq!(runner.calls().len(), 0);
+    }
+
+    #[test]
+    fn controller_cancel_stops_capture_without_manager_send() {
+        let mut log = TestLog::new("controller_cancel_stops_capture_without_manager_send");
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture(
+            test_voice_config(false),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Capturing);
+        controller.send(AudioEntryCommand::HoldToTalkCancelled);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Cancelled));
+        events.extend(drain_events(&event_rx, Duration::from_millis(50)));
+        log.write(format!("cancel_events={events:?}"));
+
+        assert_eq!(
+            states(&events),
+            vec![TrayAudioState::Capturing, TrayAudioState::Cancelled]
+        );
+        assert_eq!(capture.calls(), 1);
+        assert_eq!(runner.calls().len(), 0);
+        assert!(!events.iter().any(|event| {
+            matches!(
+                event,
+                AudioEntryEvent::State(
+                    TrayAudioState::Processing
+                        | TrayAudioState::Transmitting
+                        | TrayAudioState::Sent
+                ) | AudioEntryEvent::Sent { .. }
+            )
+        }));
+    }
+
+    #[test]
+    fn controller_cancel_after_backend_returns_prevents_handoff() {
+        let mut log = TestLog::new("controller_cancel_after_backend_returns_prevents_handoff");
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let gate = Arc::new(HandoffGate::default());
+        let before_handoff: BeforeHandoffHook = {
+            let gate = Arc::clone(&gate);
+            Arc::new(move || gate.pause_at_handoff())
+        };
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture_and_hook(
+            test_voice_config(false),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+            Some(before_handoff),
+        );
+
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Capturing);
+        controller.send(AudioEntryCommand::HoldToTalkReleased);
+        gate.wait_until_reached();
+        controller.send(AudioEntryCommand::HoldToTalkCancelled);
+        gate.resume();
+        events.extend(drain_events(&event_rx, Duration::from_millis(100)));
+        log.write(format!("post_backend_cancel_events={events:?}"));
+
+        assert_eq!(capture.calls(), 1);
+        assert_eq!(runner.calls().len(), 0);
+        assert!(!events.iter().any(|event| {
+            matches!(
+                event,
+                AudioEntryEvent::State(TrayAudioState::Transmitting | TrayAudioState::Sent)
+                    | AudioEntryEvent::Sent { .. }
+            )
+        }));
+    }
+
+    #[test]
+    fn controller_empty_capture_cancelled_without_manager_send() {
+        let mut log = TestLog::new("controller_empty_capture_cancelled_without_manager_send");
+        let capture = Arc::new(RecordingAudioCapture::new(empty_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture(
+            test_voice_config(false),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Capturing);
+        controller.send(AudioEntryCommand::HoldToTalkReleased);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Cancelled));
+        events.extend(wait_for_event(&event_rx, "empty capture error", |event| {
+            matches!(event, AudioEntryEvent::Error(error) if error == "audio capture was empty or silent")
+        }));
+        log.write(format!("empty_capture_events={events:?}"));
+
+        assert_eq!(capture.calls(), 1);
+        assert_eq!(runner.calls().len(), 0);
+    }
+
+    #[test]
+    fn controller_capture_backend_error_reports_failed_without_runner() {
+        let mut log =
+            TestLog::new("controller_capture_backend_error_reports_failed_without_runner");
+        let capture = Arc::new(RecordingAudioCapture::failing("fixture capture failure"));
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture(
+            test_voice_config(false),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Failed);
+        events.extend(wait_for_event(&event_rx, "capture backend error", |event| {
+            matches!(event, AudioEntryEvent::Error(error) if error == "fixture capture failure")
+        }));
+        controller.send(AudioEntryCommand::HoldToTalkReleased);
+        log.write(format!("error_events={events:?}"));
+
+        assert_eq!(
+            states(&events),
+            vec![TrayAudioState::Capturing, TrayAudioState::Failed]
+        );
+        assert_eq!(capture.calls(), 1);
+        assert_eq!(runner.calls().len(), 0);
+    }
+
+    #[test]
+    fn controller_always_on_release_returns_to_listening_enabled() {
+        let mut log = TestLog::new("controller_always_on_release_returns_to_listening_enabled");
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture(
+            test_voice_config(true),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        let mut events = wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Capturing));
+        controller.send(AudioEntryCommand::HoldToTalkReleased);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Sent));
+        events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
+        log.write(format!("always_on_release_events={events:?}"));
+
+        assert_eq!(runner.calls().len(), 1);
+        assert!(states(&events).ends_with(&[
+            TrayAudioState::Processing,
+            TrayAudioState::Transmitting,
+            TrayAudioState::Sent,
+            TrayAudioState::ListeningEnabled,
+        ]));
+
+        controller.send(AudioEntryCommand::StopAudioCapture);
+        let _ = wait_for_state(&event_rx, TrayAudioState::Idle);
+    }
+
+    #[test]
+    fn controller_always_on_cancel_returns_to_listening_enabled_without_runner() {
+        let mut log =
+            TestLog::new("controller_always_on_cancel_returns_to_listening_enabled_without_runner");
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture(
+            test_voice_config(true),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        let mut events = wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
+        controller.send(AudioEntryCommand::HoldToTalkPressed);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Capturing));
+        controller.send(AudioEntryCommand::HoldToTalkCancelled);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Cancelled));
+        events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
+        log.write(format!("always_on_cancel_events={events:?}"));
+
+        assert!(states(&events).starts_with(&[TrayAudioState::ListeningEnabled]));
+        assert!(states(&events).windows(3).any(|window| {
+            window
+                == [
+                    TrayAudioState::Capturing,
+                    TrayAudioState::Cancelled,
+                    TrayAudioState::ListeningEnabled,
+                ]
+        }));
+        assert_eq!(runner.calls().len(), 0);
+
+        controller.send(AudioEntryCommand::StopAudioCapture);
+        let _ = wait_for_state(&event_rx, TrayAudioState::Idle);
     }
 
     #[test]
