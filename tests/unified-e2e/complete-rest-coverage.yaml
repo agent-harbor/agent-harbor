@@ -77,6 +77,26 @@ endpoints:
     scenarios: [complete-rest-m8-branch-divergence]
   - endpoint: DELETE /api/v1/branches/{id}
     scenarios: [complete-rest-m8-branch-divergence]
+  - endpoint: GET /api/v1/agentfs/blobs/{algorithm}/{hash}
+    scenarios: [e2e_rest_blob_fetch_verifies_hash, e2e_rest_manifest_round_trip]
+  - endpoint: GET /api/v1/agentfs/branches/{id}/manifest
+    scenarios: [e2e_rest_manifest_round_trip, e2e_rest_manifest_pagination]
+  - endpoint: GET /api/v1/agentfs/snapshots/{id}/manifest
+    scenarios: [e2e_rest_manifest_round_trip, e2e_agentfs_snapshot_import_lazy_fetch]
+  - endpoint: GET /api/v1/agentfs/branches/{id}/status
+    scenarios: [e2e_rest_manifest_round_trip, e2e_agentfs_import_lazy_fetch]
+  - endpoint: POST /api/v1/agentfs/imports
+    scenarios: [e2e_agentfs_import_lazy_fetch, e2e_agentfs_snapshot_import_lazy_fetch]
+  - endpoint: POST /api/v1/agentfs/imports/ahr
+    scenarios: [e2e_ahr_slim_round_trip, e2e_ahr_full_offline_reproduction]
+  - endpoint: DELETE /api/v1/agentfs/imports/{id}
+    scenarios: [e2e_agentfs_import_lazy_fetch, e2e_agentfs_snapshot_import_lazy_fetch]
+  - endpoint: POST /api/v1/agentfs/branches/{id}/prefetch
+    scenarios: [e2e_agentfs_import_prefetch]
+  - endpoint: POST /api/v1/agentfs/share
+    scenarios: [e2e_capability_token_grants_access]
+  - endpoint: DELETE /api/v1/agentfs/share/{id}
+    scenarios: [e2e_capability_token_revocation]
   - endpoint: GET /api/v1/tasks/{id}/milestones
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/tasks/{id}/context-files
@@ -141,6 +161,8 @@ endpoints:
     scenarios: [complete-rest-m12-time-travel-and-branch]
   - endpoint: GET /api/v1/sessions/{id}/recording
     scenarios: [complete-rest-m12-time-travel-and-branch]
+  - endpoint: POST /api/v1/sessions/{id}/checkpoint
+    scenarios: [scenario_emacs_checkpoint, scenario_neovim_agent_harbor_changes_buffer_flow]
   - endpoint: PUT /api/v1/sessions/{id}
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: DELETE /api/v1/sessions/{id}
@@ -170,6 +192,26 @@ endpoints:
     scenarios: [complete-rest-m4-binary-recording-append]
   - endpoint: POST /api/v1/sessions/{id}/recording/finalize
     scenarios: [complete-rest-m4-binary-recording-append]
+  - endpoint: POST /api/v1/sessions/{id}/sandbox-diff
+    scenarios: [e2e_rest_sandbox_diff_two_branches]
+  - endpoint: POST /api/v1/sessions/{id}/sandbox-retarget
+    scenarios: [e2e_rest_sandbox_diff_two_branches, e2e_neovim_sandboxed_retarget]
+  - endpoint: POST /api/v1/sessions/{id}/stash
+    scenarios: [e2e_rest_stash_round_trip]
+  - endpoint: GET /api/v1/sessions/{id}/stash
+    scenarios: [e2e_rest_stash_round_trip]
+  - endpoint: GET /api/v1/voice/tts/backends
+    scenarios:
+      [
+        voice_tts_backends_report_configured_engines_and_unavailable_paths,
+        voice_tts_backends_fall_back_to_fixture_defaults_without_runtime_config,
+      ]
+  - endpoint: POST /api/v1/voice/tts/preview
+    scenarios:
+      [
+        voice_tts_preview_synthesizes_fixture_wav_without_audio_hardware,
+        voice_tts_preview_rejects_unavailable_backend_and_too_long_text,
+      ]
   - endpoint: POST /api/v1/voice/transcriptions
     scenarios: [editor-support-m27-voice-input]
   - endpoint: POST /api/v1/voice/transcriptions/json
@@ -180,6 +222,53 @@ endpoints:
     scenarios: [editor-support-m27-voice-input]
   - endpoint: DELETE /api/v1/voice/always-on/{stream_id}
     scenarios: [editor-support-m27-voice-input]
+  - endpoint: POST /api/v1/voice/calls
+    scenarios:
+      [
+        voice_call_bridge_streams_turns_and_returns_assistant_audio,
+        vmc6_webrtc_call_sends_live_manager_prompt_to_llm_and_returns_audio,
+      ]
+  - endpoint: POST /api/v1/voice/calls/{call_id}/chunks
+    scenarios:
+      [
+        voice_call_bridge_streams_turns_and_returns_assistant_audio,
+        voice_call_chunk_ordering_rejects_duplicate_without_duplicate_turns,
+        voice_call_follow_up_after_always_on_leader_wake_does_not_need_leader_phrase,
+      ]
+  - endpoint: POST /api/v1/voice/calls/{call_id}/reconnect
+    scenarios:
+      [
+        voice_call_reconnect_returns_current_sequence_and_preserves_call,
+        voice_call_idle_timeout_closes_and_removes_call,
+      ]
+  - endpoint: GET /api/v1/voice/calls/{call_id}/context
+    scenarios:
+      [
+        voice_call_context_snapshot_exposes_telegram_call_prompt_and_contract,
+        vmc6_telegram_call_redacts_channel_history_without_consent,
+      ]
+  - endpoint: DELETE /api/v1/voice/calls/{call_id}
+    scenarios:
+      [
+        voice_call_bridge_streams_turns_and_returns_assistant_audio,
+        voice_call_context_snapshot_exposes_telegram_call_prompt_and_contract,
+      ]
+  - endpoint: GET /api/v1/editor/windows
+    scenarios:
+      [
+        e2e_editor_support_m8_window_broker_focus_event,
+        e2e_editor_support_m8_window_registration_updates_and_validates,
+      ]
+  - endpoint: PUT /api/v1/editor/windows/{id}
+    scenarios:
+      [
+        e2e_editor_support_m8_window_broker_focus_event,
+        e2e_editor_support_m8_window_registration_updates_and_validates,
+      ]
+  - endpoint: GET /api/v1/editor/windows/{id}/events
+    scenarios: [e2e_editor_support_m8_window_broker_focus_event]
+  - endpoint: POST /api/v1/editor/windows/{id}/focus
+    scenarios: [e2e_editor_support_m8_window_broker_focus_event]
   - endpoint: GET /api/v1/agents
     scenarios: [complete-rest-harness-foundation]
   - endpoint: GET /api/v1/runtimes
@@ -206,6 +295,10 @@ endpoints:
     scenarios: [complete-rest-m18-cli-blackbox-against-server]
   - endpoint: GET /api/v1/workspaces/{id}
     scenarios: [complete-rest-m18-cli-blackbox-against-server]
+  - endpoint: POST /api/v1/workspaces/prepare
+    scenarios: [prepare_workspace_inplace_returns_remote_handle]
+  - endpoint: POST /api/v1/workspaces/cleanup
+    scenarios: [cleanup_workspace_empty_token_is_noop]
   - endpoint: GET /api/v1/drafts
     scenarios: [complete-rest-draft-management]
   - endpoint: POST /api/v1/drafts
@@ -232,6 +325,12 @@ endpoints:
     scenarios: [complete-rest-starting-points]
   - endpoint: GET /api/v1/platform/capabilities
     scenarios: [complete-rest-harness-foundation]
+  - endpoint: GET /api/v1/manager/context-snapshot
+    scenarios:
+      [
+        manager_context_snapshot_returns_webui_and_telegram_resource_contract,
+        manager_context_snapshot_redacts_screen_and_channel_without_consent,
+      ]
   - endpoint: GET /api/v1/manager/status
     scenarios:
       [
@@ -276,6 +375,14 @@ endpoints:
       ]
   - endpoint: POST /api/v1/manager/notifications
     scenarios: [complete-rest-m19-planning-loop]
+  - endpoint: POST /api/v1/manager/thinking-assistants
+    scenarios: [vmc6_manager_thinking_reports_and_interventions_are_linked_to_call]
+  - endpoint: GET /api/v1/manager/thinking-assistants/{assistant_id}
+    scenarios: [vmc6_manager_thinking_reports_and_interventions_are_linked_to_call]
+  - endpoint: POST /api/v1/manager/thinking-assistants/{assistant_id}/reports
+    scenarios: [vmc6_manager_thinking_reports_and_interventions_are_linked_to_call]
+  - endpoint: POST /api/v1/manager/thinking-assistants/{assistant_id}/interventions
+    scenarios: [vmc6_manager_thinking_reports_and_interventions_are_linked_to_call]
   - endpoint: GET /api/v1/user/preferences
     scenarios: [complete-rest-harness-foundation]
   - endpoint: PUT /api/v1/user/preferences
