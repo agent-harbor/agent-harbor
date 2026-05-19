@@ -19,9 +19,9 @@ use ah_local_db::Database;
 use ah_rest_api_contract::{ContextFile, EditorWindowFocusEvent, EditorWindowInfo};
 use ah_starting_point::StartingPointProvider;
 use chrono::Utc;
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::{collections::HashMap, time::Instant};
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 /// In-memory registry of task-associated context files declared at task
@@ -326,10 +326,30 @@ pub struct VoiceCallContextMetadata {
     pub prompt_context: ah_voice::LiveManagerVoicePromptContext,
 }
 
+/// Bounded lifetime policy for an active persistent voice call.
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceCallTimeoutPolicy {
+    pub idle_timeout_ms: u64,
+    pub max_duration_ms: u64,
+}
+
+/// Serializable call state plus REST bridge timeout metadata.
+#[derive(Clone, Debug)]
+pub struct VoiceCallBridgeSnapshot {
+    pub state: ah_voice::VoiceCallState,
+    pub idle_timeout_ms: u64,
+    pub max_duration_ms: u64,
+    pub idle_elapsed_ms: u64,
+    pub duration_elapsed_ms: u64,
+}
+
 #[derive(Clone)]
 struct VoiceCallRecord {
     session: SharedRestVoiceCallSession,
     metadata: VoiceCallContextMetadata,
+    policy: VoiceCallTimeoutPolicy,
+    started_at: Instant,
+    last_activity_at: Instant,
 }
 
 /// Bounded in-memory store for persistent voice-call bridge sessions.
@@ -353,6 +373,7 @@ impl VoiceCallStore {
         call_id: String,
         session: RestVoiceCallSession,
         metadata: VoiceCallContextMetadata,
+        policy: VoiceCallTimeoutPolicy,
     ) -> Result<(), String> {
         let mut guard = self.inner.lock().await;
         if guard.len() >= Self::MAX_CALLS {
@@ -366,6 +387,9 @@ impl VoiceCallStore {
             VoiceCallRecord {
                 session: Arc::new(Mutex::new(session)),
                 metadata,
+                policy,
+                started_at: Instant::now(),
+                last_activity_at: Instant::now(),
             },
         );
         Ok(())
@@ -383,25 +407,76 @@ impl VoiceCallStore {
         guard.get(call_id).map(|record| record.metadata.clone())
     }
 
+    /// Return current call state and timeout metadata without mutating the call.
+    pub(crate) async fn snapshot(&self, call_id: &str) -> Option<VoiceCallBridgeSnapshot> {
+        let (session, policy, started_at, last_activity_at) = {
+            let guard = self.inner.lock().await;
+            let record = guard.get(call_id)?;
+            (
+                Arc::clone(&record.session),
+                record.policy,
+                record.started_at,
+                record.last_activity_at,
+            )
+        };
+        let session = session.lock().await;
+        Some(VoiceCallBridgeSnapshot {
+            state: session.state(),
+            idle_timeout_ms: policy.idle_timeout_ms,
+            max_duration_ms: policy.max_duration_ms,
+            idle_elapsed_ms: millis_since(last_activity_at),
+            duration_elapsed_ms: millis_since(started_at),
+        })
+    }
+
+    /// Return active state or close/remove the call if a lifetime policy fired.
+    pub(crate) async fn reconnect(
+        &self,
+        call_id: &str,
+    ) -> Option<ah_voice::Result<(VoiceCallBridgeSnapshot, Vec<ah_voice::VoiceCallEvent>)>> {
+        let expired = self.expired_reason(call_id).await?;
+        if let Some(reason) = expired {
+            let expired_snapshot = self.snapshot(call_id).await?;
+            let session = self.remove(call_id).await?;
+            let mut session = session.lock().await;
+            let events = session.terminate(reason);
+            let snapshot = VoiceCallBridgeSnapshot {
+                state: session.state(),
+                idle_timeout_ms: expired_snapshot.idle_timeout_ms,
+                max_duration_ms: expired_snapshot.max_duration_ms,
+                idle_elapsed_ms: expired_snapshot.idle_elapsed_ms,
+                duration_elapsed_ms: expired_snapshot.duration_elapsed_ms,
+            };
+            return Some(Ok((snapshot, events)));
+        }
+        Some(Ok((self.snapshot(call_id).await?, Vec::new())))
+    }
+
     /// Push one audio chunk into an active call.
     pub(crate) async fn push_chunk(
         &self,
         call_id: &str,
         chunk: ah_voice::VoiceCallAudioChunk,
-    ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, bool)>> {
+    ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, ah_voice::VoiceCallState)>> {
+        if let Some(reason) = self.expired_reason(call_id).await? {
+            return self.terminate(call_id, reason).await;
+        }
         let session = {
             let guard = self.inner.lock().await;
             guard.get(call_id).map(|record| Arc::clone(&record.session))?
         };
         let mut session = session.lock().await;
-        Some(
-            async {
-                let events = session.push_chunk(chunk).await?;
-                let closed = session.is_closed();
-                Ok((events, closed))
-            }
-            .await,
-        )
+        let result = async {
+            let events = session.push_chunk(chunk).await?;
+            let state = session.state();
+            Ok((events, state))
+        }
+        .await;
+        drop(session);
+        if result.as_ref().map(|(_, state)| !state.closed).unwrap_or(false) {
+            self.mark_activity(call_id).await;
+        }
+        Some(result)
     }
 
     /// Remove and finish an active call.
@@ -409,11 +484,55 @@ impl VoiceCallStore {
         &self,
         call_id: &str,
         reason: ah_voice::VoiceCallEndReason,
-    ) -> Option<ah_voice::Result<Vec<ah_voice::VoiceCallEvent>>> {
+    ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, ah_voice::VoiceCallState)>> {
         let session = self.remove(call_id).await?;
         let mut session = session.lock().await;
-        Some(session.finish(reason).await)
+        Some(session.finish(reason).await.map(|events| {
+            let state = session.state();
+            (events, state)
+        }))
     }
+
+    /// Remove and immediately terminate an active call without flushing open audio.
+    async fn terminate(
+        &self,
+        call_id: &str,
+        reason: ah_voice::VoiceCallEndReason,
+    ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, ah_voice::VoiceCallState)>> {
+        let session = self.remove(call_id).await?;
+        let mut session = session.lock().await;
+        let events = session.terminate(reason);
+        let state = session.state();
+        Some(Ok((events, state)))
+    }
+
+    async fn mark_activity(&self, call_id: &str) {
+        let mut guard = self.inner.lock().await;
+        if let Some(record) = guard.get_mut(call_id) {
+            record.last_activity_at = Instant::now();
+        }
+    }
+
+    async fn expired_reason(&self, call_id: &str) -> Option<Option<ah_voice::VoiceCallEndReason>> {
+        let guard = self.inner.lock().await;
+        let record = guard.get(call_id)?;
+        let duration_ms = millis_since(record.started_at);
+        if duration_ms >= record.policy.max_duration_ms {
+            return Some(Some(ah_voice::VoiceCallEndReason::MaxDuration));
+        }
+        let idle_ms = millis_since(record.last_activity_at);
+        if idle_ms >= record.policy.idle_timeout_ms {
+            return Some(Some(ah_voice::VoiceCallEndReason::IdleTimeout));
+        }
+        Some(None)
+    }
+}
+
+fn millis_since(instant: Instant) -> u64 {
+    Instant::now()
+        .saturating_duration_since(instant)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 /// Bounded in-memory store for manager thinking assistants launched from live calls.

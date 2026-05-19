@@ -258,6 +258,8 @@ pub enum LiveManagerVoiceCallEndReason {
     UserRequested,
     AgentCompleted,
     IdleTimeout,
+    MaxDuration,
+    TransportReconnectFailed,
     TransportLost,
     Error,
 }
@@ -268,6 +270,10 @@ impl From<VoiceCallEndReason> for LiveManagerVoiceCallEndReason {
             VoiceCallEndReason::ClientClosed => Self::ClientClosed,
             VoiceCallEndReason::UserRequested => Self::UserRequested,
             VoiceCallEndReason::AgentCompleted => Self::AgentCompleted,
+            VoiceCallEndReason::IdleTimeout => Self::IdleTimeout,
+            VoiceCallEndReason::MaxDuration => Self::MaxDuration,
+            VoiceCallEndReason::TransportReconnectFailed => Self::TransportReconnectFailed,
+            VoiceCallEndReason::TransportLost => Self::TransportLost,
         }
     }
 }

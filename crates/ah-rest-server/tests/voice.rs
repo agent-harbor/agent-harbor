@@ -491,6 +491,382 @@ kind = "fixture"
 
 #[tokio::test]
 #[serial]
+async fn voice_call_chunk_ordering_rejects_duplicate_without_duplicate_turns() -> anyhow::Result<()>
+{
+    let mut log = TestLog::new("persistent-call-ordering");
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice-call.toml");
+    fs::write(
+        &config_path,
+        voice_call_config("Harbor please draft dashboard smoke test"),
+    )?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let started: Value = client
+        .post(format!("{}/api/v1/voice/calls", server.base_url))
+        .json(&json!({
+            "source": "alwaysOn",
+            "threshold": 0.02,
+            "silenceMs": 20,
+            "scriptedReplies": ["First response.", "Second response."]
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let call_id = started["callId"].as_str().expect("call id");
+    assert_eq!(started["nextSequence"], 0);
+
+    client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .header("x-agent-harbor-voice-sequence", "0")
+        .body(wav_bytes(16_000, 1_600, 0.25))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let closed_turn: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .json(&json!({
+            "audioBase64": base64::engine::general_purpose::STANDARD.encode(wav_bytes(16_000, 800, 0.0)),
+            "contentType": "audio/wav",
+            "sequence": 1
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("closed_turn={closed_turn}"));
+    assert_eq!(closed_turn["nextSequence"], 2);
+    assert_eq!(closed_turn["events"].as_array().unwrap().len(), 2);
+
+    let duplicate = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .header("x-agent-harbor-voice-sequence", "1")
+        .body(wav_bytes(16_000, 800, 0.0))
+        .send()
+        .await?;
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+
+    let reconnect: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/reconnect",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("reconnect={reconnect}"));
+    assert_eq!(reconnect["nextSequence"], 2);
+    assert_eq!(reconnect["completedTurns"], 1);
+    assert_eq!(reconnect["closed"], false);
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_call_reconnect_returns_current_sequence_and_preserves_call() -> anyhow::Result<()> {
+    let mut log = TestLog::new("persistent-call-reconnect");
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice-call.toml");
+    fs::write(
+        &config_path,
+        voice_call_config("Harbor please draft dashboard smoke test"),
+    )?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let started: Value = client
+        .post(format!("{}/api/v1/voice/calls", server.base_url))
+        .json(&json!({
+            "source": "alwaysOn",
+            "threshold": 0.02,
+            "silenceMs": 20,
+            "idleTimeoutMs": 10_000,
+            "maxDurationMs": 20_000,
+            "scriptedReplies": ["Still active.", "Second response."]
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let call_id = started["callId"].as_str().expect("call id");
+
+    client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .header("x-agent-harbor-voice-sequence", "0")
+        .body(wav_bytes(16_000, 1_600, 0.25))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let reconnect: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/reconnect",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("reconnect={reconnect}"));
+    assert_eq!(reconnect["nextSequence"], 1);
+    assert_eq!(reconnect["completedTurns"], 0);
+    assert_eq!(reconnect["closed"], false);
+    assert_eq!(reconnect["idleTimeoutMs"], 10_000);
+    assert_eq!(reconnect["maxDurationMs"], 20_000);
+
+    let continued: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .json(&json!({
+            "audioBase64": base64::engine::general_purpose::STANDARD.encode(wav_bytes(16_000, 800, 0.0)),
+            "contentType": "audio/wav",
+            "sequence": 1
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(continued["nextSequence"], 2);
+    assert_eq!(continued["events"].as_array().unwrap().len(), 2);
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_call_follow_up_after_always_on_leader_wake_does_not_need_leader_phrase()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("persistent-call-follow-up-no-leader");
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice-call.toml");
+    fs::write(
+        &config_path,
+        voice_call_sequence_config(&[
+            "Harbor please draft dashboard smoke test",
+            "confirm the dashboard smoke test",
+        ]),
+    )?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let started: Value = client
+        .post(format!("{}/api/v1/voice/calls", server.base_url))
+        .json(&json!({
+            "source": "alwaysOn",
+            "threshold": 0.02,
+            "silenceMs": 20,
+            "scriptedReplies": ["Drafted.", "Confirmed."]
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let call_id = started["callId"].as_str().expect("call id");
+
+    client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .header("x-agent-harbor-voice-sequence", "0")
+        .body(wav_bytes(16_000, 1_600, 0.25))
+        .send()
+        .await?
+        .error_for_status()?;
+    let first_turn: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .json(&json!({
+            "audioBase64": base64::engine::general_purpose::STANDARD.encode(wav_bytes(16_000, 800, 0.0)),
+            "contentType": "audio/wav",
+            "sequence": 1
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("first_turn={first_turn}"));
+    assert_eq!(
+        first_turn["events"][0]["commandText"],
+        "draft dashboard smoke test"
+    );
+
+    client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .header("x-agent-harbor-voice-sequence", "2")
+        .body(wav_bytes(16_000, 1_600, 0.25))
+        .send()
+        .await?
+        .error_for_status()?;
+    let second_turn: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .json(&json!({
+            "audioBase64": base64::engine::general_purpose::STANDARD.encode(wav_bytes(16_000, 800, 0.0)),
+            "contentType": "audio/wav",
+            "sequence": 3
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("second_turn={second_turn}"));
+    assert_eq!(
+        second_turn["events"][0]["commandText"],
+        "confirm the dashboard smoke test"
+    );
+    assert_eq!(second_turn["events"][2]["reason"], "agentCompleted");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_call_idle_timeout_closes_and_removes_call() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice-call.toml");
+    fs::write(&config_path, voice_call_config("Harbor please wait"))?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let started: Value = client
+        .post(format!("{}/api/v1/voice/calls", server.base_url))
+        .json(&json!({
+            "source": "alwaysOn",
+            "idleTimeoutMs": 1,
+            "maxDurationMs": 10_000,
+            "scriptedReplies": ["unused"]
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let call_id = started["callId"].as_str().expect("call id");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let expired: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/reconnect",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(expired["closed"], true);
+    assert_eq!(expired["terminalReason"], "idleTimeout");
+    assert_eq!(expired["events"][0]["reason"], "idleTimeout");
+
+    let missing = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/reconnect",
+            server.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn voice_call_max_duration_closes_on_next_operation() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice-call.toml");
+    fs::write(&config_path, voice_call_config("Harbor please wait"))?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let started: Value = client
+        .post(format!("{}/api/v1/voice/calls", server.base_url))
+        .json(&json!({
+            "source": "alwaysOn",
+            "idleTimeoutMs": 10_000,
+            "maxDurationMs": 1,
+            "scriptedReplies": ["unused"]
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let call_id = started["callId"].as_str().expect("call id");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let expired: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .header("x-agent-harbor-voice-sequence", "0")
+        .body(wav_bytes(16_000, 1_600, 0.25))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(expired["closed"], true);
+    assert_eq!(expired["events"][0]["reason"], "maxDuration");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
 async fn voice_call_context_snapshot_exposes_telegram_call_prompt_and_contract()
 -> anyhow::Result<()> {
     let mut log = TestLog::new("call-context-snapshot");
@@ -879,4 +1255,64 @@ fn wav_bytes(sample_rate: u32, samples: u32, amplitude: f32) -> Vec<u8> {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
     bytes
+}
+
+fn voice_call_config(transcript: &str) -> String {
+    format!(
+        r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_tts = "fixture-tts"
+default_vad = "fixture-vad"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+transcript = "{}"
+
+[[voice.backends.tts]]
+id = "fixture-tts"
+kind = "fixture"
+
+[[voice.backends.vad]]
+id = "fixture-vad"
+kind = "fixture"
+"#,
+        transcript.replace('"', "\\\"")
+    )
+}
+
+fn voice_call_sequence_config(transcripts: &[&str]) -> String {
+    let transcripts = transcripts
+        .iter()
+        .map(|transcript| format!("\"{}\"", transcript.replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_tts = "fixture-tts"
+default_vad = "fixture-vad"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+transcripts = [{transcripts}]
+
+[[voice.backends.tts]]
+id = "fixture-tts"
+kind = "fixture"
+
+[[voice.backends.vad]]
+id = "fixture-vad"
+kind = "fixture"
+"#
+    )
 }

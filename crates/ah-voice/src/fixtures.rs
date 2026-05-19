@@ -14,7 +14,10 @@ use crate::recorder::AudioRecorder;
 use crate::transcript::{Transcript, TranscriptSegment, TranscriptTiming};
 use crate::vad::ThresholdVadBackend;
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
 
 pub const FIXTURE_ASR_ID: &str = "fixture-asr";
 pub const FIXTURE_TTS_ID: &str = "fixture-tts";
@@ -30,6 +33,7 @@ pub struct FixtureAsrBackend {
     id: String,
     default: Transcript,
     transcripts: HashMap<String, Transcript>,
+    queued_transcripts: Arc<Mutex<VecDeque<Transcript>>>,
 }
 
 impl Default for FixtureAsrBackend {
@@ -45,6 +49,27 @@ impl FixtureAsrBackend {
             id: FIXTURE_ASR_ID.to_string(),
             default: fixture_transcript(FIXTURE_ASR_ID, text.into(), None),
             transcripts: HashMap::new(),
+            queued_transcripts: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Create a fixture ASR backend that returns configured transcripts in order
+    /// before falling back to the final transcript.
+    pub fn with_transcript_sequence(transcripts: impl IntoIterator<Item = String>) -> Self {
+        let mut transcripts = transcripts.into_iter().collect::<Vec<_>>();
+        let default = transcripts
+            .last()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_FIXTURE_TRANSCRIPT.to_string());
+        let queued = transcripts
+            .drain(..)
+            .map(|text| fixture_transcript(FIXTURE_ASR_ID, text, None))
+            .collect();
+        Self {
+            id: FIXTURE_ASR_ID.to_string(),
+            default: fixture_transcript(FIXTURE_ASR_ID, default, None),
+            transcripts: HashMap::new(),
+            queued_transcripts: Arc::new(Mutex::new(queued)),
         }
     }
 
@@ -67,6 +92,12 @@ impl FixtureAsrBackend {
             .as_ref()
             .and_then(|fixture_id| self.transcripts.get(fixture_id))
             .cloned()
+            .or_else(|| {
+                self.queued_transcripts
+                    .lock()
+                    .expect("fixture ASR transcript queue lock")
+                    .pop_front()
+            })
             .unwrap_or_else(|| self.default.clone())
             .with_backend_id(self.id.clone());
 

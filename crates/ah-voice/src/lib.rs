@@ -57,7 +57,7 @@ pub use call::{
     ScriptedVoiceCallResponder, VoiceCallAgentReply, VoiceCallAssistantAudioEvent,
     VoiceCallAudioChunk, VoiceCallEndPolicy, VoiceCallEndReason, VoiceCallEndedEvent,
     VoiceCallEvent, VoiceCallOptions, VoiceCallResponder, VoiceCallSession, VoiceCallSource,
-    VoiceCallTurnInput, VoiceCallUserTurnEvent,
+    VoiceCallState, VoiceCallTurnInput, VoiceCallUserTurnEvent,
 };
 pub use capture::{
     AudioCaptureBackend, AudioCaptureDevice, AudioDeviceSelection, CaptureDeviceState,

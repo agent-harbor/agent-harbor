@@ -33,7 +33,8 @@ use ah_rest_api_contract::{ContextFile, FilterQuery};
 use chrono::Utc;
 
 use crate::state::{
-    AppState, VoiceAlwaysOnOptions, VoiceAlwaysOnSession, VoiceCallContextMetadata,
+    AppState, VoiceAlwaysOnOptions, VoiceAlwaysOnSession, VoiceCallBridgeSnapshot,
+    VoiceCallContextMetadata, VoiceCallTimeoutPolicy,
 };
 
 const FIXTURE_TRANSCRIPT_ENV: &str = "AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT";
@@ -45,6 +46,8 @@ const CONTEXT_RESOURCE_URI_MAX_CHARS: usize = 256;
 const CONTEXT_SOURCE_ITEMS_MAX: usize = 16;
 const CONTEXT_RESOURCES_MAX: usize = 64;
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_CALL_IDLE_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_CALL_MAX_DURATION_MS: u64 = 30 * 60_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +108,8 @@ pub struct VoiceCallStartRequest {
     pub assistant_end_phrases: Option<Vec<String>>,
     pub scripted_replies: Option<Vec<String>>,
     pub llm_provider: Option<VoiceCallLlmProviderRequest>,
+    pub idle_timeout_ms: Option<u64>,
+    pub max_duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -322,7 +327,27 @@ pub struct VoiceCallStartResponse {
     pub call_id: String,
     pub source: String,
     pub next_sequence: u64,
+    pub completed_turns: u64,
+    pub closed: bool,
+    pub terminal_reason: Option<String>,
+    pub idle_timeout_ms: u64,
+    pub max_duration_ms: u64,
     pub max_audio_bytes: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceCallReconnectResponse {
+    pub call_id: String,
+    pub next_sequence: u64,
+    pub completed_turns: u64,
+    pub closed: bool,
+    pub terminal_reason: Option<String>,
+    pub idle_timeout_ms: u64,
+    pub max_duration_ms: u64,
+    pub idle_elapsed_ms: u64,
+    pub duration_elapsed_ms: u64,
+    pub events: Vec<VoiceCallEventResponse>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -414,6 +439,7 @@ pub struct VoiceCallChunkResponse {
     pub call_id: String,
     pub accepted: bool,
     pub last: bool,
+    pub next_sequence: u64,
     pub audio_bytes: usize,
     pub audio_blake3: String,
     pub closed: bool,
@@ -425,6 +451,9 @@ pub struct VoiceCallChunkResponse {
 pub struct VoiceCallFinalizeResponse {
     pub call_id: String,
     pub closed: bool,
+    pub next_sequence: u64,
+    pub completed_turns: u64,
+    pub terminal_reason: Option<String>,
     pub events: Vec<VoiceCallEventResponse>,
 }
 
@@ -626,6 +655,7 @@ pub async fn start_voice_call(
         suffix: leader_suffix,
     });
     let vad = vad_options_from_call_request(&request)?;
+    let timeout_policy = voice_call_timeout_policy(&request)?;
     let (pipeline, vad_backend) = build_voice_call_pipeline()?;
     let pipeline_capabilities = pipeline.capabilities();
     let responder = build_voice_call_responder(&state, &request)?;
@@ -678,6 +708,7 @@ pub async fn start_voice_call(
             call_id.clone(),
             session,
             VoiceCallContextMetadata { prompt_context },
+            timeout_policy,
         )
         .await
         .map_err(ServerError::BadRequest)?;
@@ -685,8 +716,26 @@ pub async fn start_voice_call(
         call_id,
         source: source_label,
         next_sequence: 0,
+        completed_turns: 0,
+        closed: false,
+        terminal_reason: None,
+        idle_timeout_ms: timeout_policy.idle_timeout_ms,
+        max_duration_ms: timeout_policy.max_duration_ms,
         max_audio_bytes: MAX_AUDIO_BYTES,
     }))
+}
+
+pub async fn reconnect_voice_call(
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+) -> ServerResult<Json<VoiceCallReconnectResponse>> {
+    let (snapshot, events) = state
+        .voice_calls
+        .reconnect(&call_id)
+        .await
+        .ok_or_else(|| ServerError::NotFound(format!("voice call {call_id} was not found")))?
+        .map_err(voice_pipeline_error)?;
+    Ok(Json(voice_call_reconnect_response(snapshot, events)))
 }
 
 pub async fn push_voice_call_chunk(
@@ -710,17 +759,18 @@ pub async fn push_voice_call_chunk(
         .await
         .ok_or_else(|| ServerError::NotFound(format!("voice call {call_id} was not found")))?
         .map_err(voice_pipeline_error)?;
-    let (events, closed) = result;
-    if closed {
+    let (events, call_state) = result;
+    if call_state.closed {
         let _ = state.voice_calls.remove(&call_id).await;
     }
     Ok(Json(VoiceCallChunkResponse {
         call_id,
         accepted: true,
         last,
+        next_sequence: call_state.next_sequence,
         audio_bytes,
         audio_blake3: audio_hash,
-        closed,
+        closed: call_state.closed,
         events: events.into_iter().map(voice_call_event_response).collect(),
     }))
 }
@@ -729,7 +779,7 @@ pub async fn finalize_voice_call(
     State(state): State<AppState>,
     Path(call_id): Path<String>,
 ) -> ServerResult<Json<VoiceCallFinalizeResponse>> {
-    let events = state
+    let (events, final_state) = state
         .voice_calls
         .finish(&call_id, VoiceCallEndReason::ClientClosed)
         .await
@@ -738,6 +788,12 @@ pub async fn finalize_voice_call(
     Ok(Json(VoiceCallFinalizeResponse {
         call_id,
         closed: true,
+        next_sequence: final_state.next_sequence,
+        completed_turns: final_state.completed_turns,
+        terminal_reason: final_state
+            .terminal_reason
+            .map(voice_call_end_reason_label)
+            .map(str::to_string),
         events: events.into_iter().map(voice_call_event_response).collect(),
     }))
 }
@@ -1998,15 +2054,65 @@ fn voice_call_event_response(event: VoiceCallEvent) -> VoiceCallEventResponse {
             }
         }
         VoiceCallEvent::Ended(event) => VoiceCallEventResponse::Ended {
-            reason: match event.reason {
-                VoiceCallEndReason::ClientClosed => "clientClosed",
-                VoiceCallEndReason::UserRequested => "userRequested",
-                VoiceCallEndReason::AgentCompleted => "agentCompleted",
-            }
-            .to_string(),
+            reason: voice_call_end_reason_label(event.reason).to_string(),
             completed_turns: event.completed_turns,
         },
     }
+}
+
+fn voice_call_reconnect_response(
+    snapshot: VoiceCallBridgeSnapshot,
+    events: Vec<VoiceCallEvent>,
+) -> VoiceCallReconnectResponse {
+    VoiceCallReconnectResponse {
+        call_id: snapshot.state.call_id,
+        next_sequence: snapshot.state.next_sequence,
+        completed_turns: snapshot.state.completed_turns,
+        closed: snapshot.state.closed,
+        terminal_reason: snapshot
+            .state
+            .terminal_reason
+            .map(voice_call_end_reason_label)
+            .map(str::to_string),
+        idle_timeout_ms: snapshot.idle_timeout_ms,
+        max_duration_ms: snapshot.max_duration_ms,
+        idle_elapsed_ms: snapshot.idle_elapsed_ms,
+        duration_elapsed_ms: snapshot.duration_elapsed_ms,
+        events: events.into_iter().map(voice_call_event_response).collect(),
+    }
+}
+
+fn voice_call_end_reason_label(reason: VoiceCallEndReason) -> &'static str {
+    match reason {
+        VoiceCallEndReason::ClientClosed => "clientClosed",
+        VoiceCallEndReason::UserRequested => "userRequested",
+        VoiceCallEndReason::AgentCompleted => "agentCompleted",
+        VoiceCallEndReason::IdleTimeout => "idleTimeout",
+        VoiceCallEndReason::MaxDuration => "maxDuration",
+        VoiceCallEndReason::TransportReconnectFailed => "transportReconnectFailed",
+        VoiceCallEndReason::TransportLost => "transportLost",
+    }
+}
+
+fn voice_call_timeout_policy(
+    request: &VoiceCallStartRequest,
+) -> ServerResult<VoiceCallTimeoutPolicy> {
+    let idle_timeout_ms = request.idle_timeout_ms.unwrap_or(DEFAULT_CALL_IDLE_TIMEOUT_MS);
+    let max_duration_ms = request.max_duration_ms.unwrap_or(DEFAULT_CALL_MAX_DURATION_MS);
+    if idle_timeout_ms == 0 {
+        return Err(ServerError::BadRequest(
+            "idleTimeoutMs must be greater than zero".to_string(),
+        ));
+    }
+    if max_duration_ms == 0 {
+        return Err(ServerError::BadRequest(
+            "maxDurationMs must be greater than zero".to_string(),
+        ));
+    }
+    Ok(VoiceCallTimeoutPolicy {
+        idle_timeout_ms,
+        max_duration_ms,
+    })
 }
 
 fn parse_voice_call_source(source: Option<&str>) -> ServerResult<VoiceCallSource> {

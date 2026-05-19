@@ -174,6 +174,20 @@ pub enum VoiceCallEndReason {
     ClientClosed,
     UserRequested,
     AgentCompleted,
+    IdleTimeout,
+    MaxDuration,
+    TransportReconnectFailed,
+    TransportLost,
+}
+
+/// Stable state snapshot for transport adapters and REST bridges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceCallState {
+    pub call_id: String,
+    pub next_sequence: u64,
+    pub completed_turns: u64,
+    pub closed: bool,
+    pub terminal_reason: Option<VoiceCallEndReason>,
 }
 
 /// Event emitted by a persistent voice call session.
@@ -230,6 +244,7 @@ pub struct VoiceCallSession<R> {
     next_chunk_sequence: u64,
     next_turn_index: u64,
     closed: bool,
+    terminal_reason: Option<VoiceCallEndReason>,
 }
 
 impl<R> VoiceCallSession<R>
@@ -254,6 +269,7 @@ where
             next_chunk_sequence: 0,
             next_turn_index: 1,
             closed: false,
+            terminal_reason: None,
         }
     }
 
@@ -264,6 +280,13 @@ where
             return Err(VoiceError::Recording(format!(
                 "voice call {} is already closed",
                 self.call_id
+            )));
+        }
+        let actual_sequence = chunk.sequence.unwrap_or(self.next_chunk_sequence);
+        if actual_sequence != self.next_chunk_sequence {
+            return Err(VoiceError::Recording(format!(
+                "voice call chunk sequence mismatch: expected {}, got {}",
+                self.next_chunk_sequence, actual_sequence
             )));
         }
 
@@ -281,7 +304,7 @@ where
         let output = stream.push_chunk(VadStreamChunk {
             samples,
             sample_rate_hz,
-            sequence: chunk.sequence.unwrap_or(self.next_chunk_sequence),
+            sequence: actual_sequence,
             end_of_input: chunk.end_of_input,
         })?;
         self.next_chunk_sequence = output.next_sequence;
@@ -307,6 +330,7 @@ where
         };
         if !self.closed {
             self.closed = true;
+            self.terminal_reason = Some(reason);
             events.push(VoiceCallEvent::Ended(VoiceCallEndedEvent {
                 call_id: self.call_id.clone(),
                 reason,
@@ -316,8 +340,48 @@ where
         Ok(events)
     }
 
+    /// Close the call immediately without flushing an open VAD utterance.
+    ///
+    /// Transport adapters use this for terminal conditions such as timeout or
+    /// transport loss, where the externally observed terminal reason must not be
+    /// replaced by a responder-driven end reason from partially received audio.
+    pub fn terminate(&mut self, reason: VoiceCallEndReason) -> Vec<VoiceCallEvent> {
+        if self.closed {
+            return Vec::new();
+        }
+        self.closed = true;
+        self.terminal_reason = Some(reason);
+        vec![VoiceCallEvent::Ended(VoiceCallEndedEvent {
+            call_id: self.call_id.clone(),
+            reason,
+            completed_turns: self.next_turn_index.saturating_sub(1),
+        })]
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    pub fn state(&self) -> VoiceCallState {
+        VoiceCallState {
+            call_id: self.call_id.clone(),
+            next_sequence: self.next_chunk_sequence,
+            completed_turns: self.next_turn_index.saturating_sub(1),
+            closed: self.closed,
+            terminal_reason: self.terminal_reason,
+        }
+    }
+
+    pub fn next_sequence(&self) -> u64 {
+        self.next_chunk_sequence
+    }
+
+    pub fn completed_turns(&self) -> u64 {
+        self.next_turn_index.saturating_sub(1)
+    }
+
+    pub fn terminal_reason(&self) -> Option<VoiceCallEndReason> {
+        self.terminal_reason
     }
 
     fn ensure_vad_stream(&mut self, sample_rate_hz: u32) -> Result<()> {
@@ -416,13 +480,14 @@ where
 
             if user_requested_end || reply.end_call {
                 self.closed = true;
+                self.terminal_reason = Some(if user_requested_end {
+                    VoiceCallEndReason::UserRequested
+                } else {
+                    VoiceCallEndReason::AgentCompleted
+                });
                 events.push(VoiceCallEvent::Ended(VoiceCallEndedEvent {
                     call_id: self.call_id.clone(),
-                    reason: if user_requested_end {
-                        VoiceCallEndReason::UserRequested
-                    } else {
-                        VoiceCallEndReason::AgentCompleted
-                    },
+                    reason: self.terminal_reason.expect("terminal reason set"),
                     completed_turns: self.next_turn_index.saturating_sub(1),
                 }));
             }
@@ -604,6 +669,14 @@ mod tests {
             })
         ));
         assert!(call.is_closed());
+        let state = call.state();
+        assert_eq!(state.next_sequence, 4);
+        assert_eq!(state.completed_turns, 2);
+        assert!(state.closed);
+        assert_eq!(
+            state.terminal_reason,
+            Some(VoiceCallEndReason::AgentCompleted)
+        );
     }
 
     #[tokio::test]
@@ -655,6 +728,131 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn persistent_call_rejects_duplicate_chunk_without_duplicate_turn() {
+        let pipeline = BackendVoicePipeline::new(
+            "call-test",
+            Arc::new(QueuedAsrBackend::new(["Harbor please draft it"])),
+            Some(Arc::new(FixtureTtsBackend::default())),
+            None,
+        );
+        let responder =
+            ScriptedVoiceCallResponder::new([VoiceCallAgentReply::continuing("Drafted.")]);
+        let mut call = VoiceCallSession::new(
+            "call-3",
+            pipeline,
+            Arc::new(FixtureVadBackend::default()),
+            responder,
+            VoiceCallOptions {
+                vad: VadOptions {
+                    threshold: 0.02,
+                    silence_timeout_ms: 20,
+                    ..VadOptions::default()
+                },
+                required_leader_on_first_turn: Some(LeaderPhraseConfig::default()),
+                ..VoiceCallOptions::default()
+            },
+        );
+
+        call.push_chunk(VoiceCallAudioChunk {
+            wav_audio: wav_bytes(1_600, 0.25),
+            sequence: Some(0),
+            end_of_input: false,
+        })
+        .await
+        .expect("voiced");
+        let events = call
+            .push_chunk(VoiceCallAudioChunk {
+                wav_audio: wav_bytes(800, 0.0),
+                sequence: Some(1),
+                end_of_input: false,
+            })
+            .await
+            .expect("silence closes");
+        assert_eq!(events.len(), 2);
+        assert_eq!(call.completed_turns(), 1);
+        assert_eq!(call.next_sequence(), 2);
+
+        let err = call
+            .push_chunk(VoiceCallAudioChunk {
+                wav_audio: wav_bytes(800, 0.0),
+                sequence: Some(1),
+                end_of_input: false,
+            })
+            .await
+            .expect_err("duplicate sequence rejected");
+        assert!(
+            err.to_string().contains("expected 2, got 1"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(call.completed_turns(), 1);
+        assert_eq!(call.next_sequence(), 2);
+    }
+
+    #[tokio::test]
+    async fn persistent_call_terminate_preserves_external_reason_with_open_utterance() {
+        let pipeline = BackendVoicePipeline::new(
+            "call-test",
+            Arc::new(QueuedAsrBackend::new(["Harbor please draft it"])),
+            Some(Arc::new(FixtureTtsBackend::default())),
+            None,
+        );
+        let responder = ScriptedVoiceCallResponder::new([VoiceCallAgentReply::ending("Done.")]);
+        let mut call = VoiceCallSession::new(
+            "call-4",
+            pipeline,
+            Arc::new(FixtureVadBackend::default()),
+            responder,
+            VoiceCallOptions {
+                vad: VadOptions {
+                    threshold: 0.02,
+                    silence_timeout_ms: 20,
+                    ..VadOptions::default()
+                },
+                ..VoiceCallOptions::default()
+            },
+        );
+
+        call.push_chunk(VoiceCallAudioChunk {
+            wav_audio: wav_bytes(1_600, 0.25),
+            sequence: Some(0),
+            end_of_input: false,
+        })
+        .await
+        .expect("voiced");
+        let events = call.terminate(VoiceCallEndReason::IdleTimeout);
+
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            VoiceCallEvent::Ended(VoiceCallEndedEvent {
+                reason: VoiceCallEndReason::IdleTimeout,
+                completed_turns: 0,
+                ..
+            })
+        ));
+        assert_eq!(call.next_sequence(), 1);
+        assert_eq!(call.completed_turns(), 0);
+        assert_eq!(
+            call.terminal_reason(),
+            Some(VoiceCallEndReason::IdleTimeout)
+        );
+    }
+
+    #[test]
+    fn call_end_reason_state_covers_vmc4_terminal_reasons() {
+        let reasons = [
+            VoiceCallEndReason::ClientClosed,
+            VoiceCallEndReason::UserRequested,
+            VoiceCallEndReason::AgentCompleted,
+            VoiceCallEndReason::IdleTimeout,
+            VoiceCallEndReason::MaxDuration,
+            VoiceCallEndReason::TransportReconnectFailed,
+            VoiceCallEndReason::TransportLost,
+        ];
+        assert_eq!(reasons.len(), 7);
     }
 
     fn wav_bytes(samples: usize, amplitude: f32) -> Vec<u8> {

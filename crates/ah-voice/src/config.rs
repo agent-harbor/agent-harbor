@@ -119,6 +119,8 @@ pub struct VoiceBackendDefinition {
     pub voice: Option<String>,
     pub speaker_id: Option<i32>,
     pub transcript: Option<String>,
+    #[serde(default)]
+    pub transcripts: Vec<String>,
     pub service: Option<String>,
     pub browser_profile: Option<String>,
     pub virtual_audio: Option<String>,

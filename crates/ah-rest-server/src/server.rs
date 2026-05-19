@@ -193,6 +193,10 @@ impl Server {
                 get(handlers::voice::get_voice_call_context),
             )
             .route(
+                "/voice/calls/:call_id/reconnect",
+                post(handlers::voice::reconnect_voice_call),
+            )
+            .route(
                 "/voice/calls/:call_id/chunks",
                 post(handlers::voice::push_voice_call_chunk)
                     .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
