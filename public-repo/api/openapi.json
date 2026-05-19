@@ -117,6 +117,33 @@
           }
         }
       },
+      "AgentFsAhrExportQuery": {
+        "type": "object",
+        "description": "Query parameters for `GET /api/v1/agentfs/{branches|snapshots}/{id}/ahr`.",
+        "properties": {
+          "includeSnapshot": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AgentFsAhrIncludeSnapshot"
+              }
+            ],
+            "nullable": true
+          },
+          "token": {
+            "type": "string",
+            "description": "Short-lived capability token for public share access.",
+            "nullable": true
+          }
+        }
+      },
+      "AgentFsAhrIncludeSnapshot": {
+        "type": "string",
+        "description": "Snapshot payload mode for AgentFS AHR export endpoints.",
+        "enum": [
+          "full",
+          "slim"
+        ]
+      },
       "AgentFsBranchDiffResponse": {
         "type": "object",
         "description": "Response for `GET /api/v1/branches/{id}/diff`.",
@@ -242,6 +269,8 @@
           "branchId",
           "headSnapshotId",
           "source",
+          "writable",
+          "mutationMode",
           "materialization",
           "fetch"
         ],
@@ -251,6 +280,11 @@
           },
           "fetch": {
             "$ref": "#/components/schemas/AgentFsFetchStatus"
+          },
+          "forkedFrom": {
+            "type": "string",
+            "description": "Source branch URL/id when this status represents a forked writable import.",
+            "nullable": true
           },
           "headSnapshotId": {
             "type": "string"
@@ -266,8 +300,16 @@
           "materialization": {
             "$ref": "#/components/schemas/AgentFsMaterializationStatus"
           },
+          "mutationMode": {
+            "type": "string",
+            "description": "User-visible mutation mode, e.g. `local-head` or `read-only-import`."
+          },
           "source": {
             "type": "string"
+          },
+          "writable": {
+            "type": "boolean",
+            "description": "True when BranchFS mutation endpoints can advance this branch head."
           }
         }
       },
@@ -396,6 +438,14 @@
             }
           }
         }
+      },
+      "AgentFsImportMaterializationMode": {
+        "type": "string",
+        "description": "Materialization strategy for `POST /api/v1/agentfs/imports`.",
+        "enum": [
+          "lazy",
+          "full-ahr"
+        ]
       },
       "AgentFsManifestEntry": {
         "type": "object",
@@ -911,6 +961,106 @@
           }
         }
       },
+      "BranchFsConflictMetadata": {
+        "type": "object",
+        "description": "Current-vs-expected metadata used in stale BranchFS write failures.",
+        "required": [
+          "branchId",
+          "currentHeadSnapshotId",
+          "currentHeadContentId",
+          "expectedHead"
+        ],
+        "properties": {
+          "branchId": {
+            "type": "string"
+          },
+          "currentHeadContentId": {
+            "type": "string"
+          },
+          "currentHeadSnapshotId": {
+            "type": "string"
+          },
+          "expectedHead": {
+            "type": "string"
+          }
+        }
+      },
+      "BranchFsHeadMetadata": {
+        "type": "object",
+        "description": "Head metadata returned after a BranchFS mutation.",
+        "required": [
+          "previousHeadSnapshotId",
+          "headSnapshotId",
+          "headContentId"
+        ],
+        "properties": {
+          "headContentId": {
+            "type": "string",
+            "description": "New branch head content-addressed id."
+          },
+          "headSnapshotId": {
+            "type": "string",
+            "description": "New branch head snapshot id."
+          },
+          "previousHeadSnapshotId": {
+            "type": "string",
+            "description": "Previous branch head snapshot id."
+          }
+        }
+      },
+      "BranchFsMoveRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/branches/{id}/moves`.",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Existing relative POSIX path in the branch head."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Replace an existing destination file or empty directory."
+          },
+          "to": {
+            "type": "string",
+            "description": "Destination relative POSIX path in the branch head."
+          }
+        }
+      },
+      "BranchFsMutationResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BranchFsHeadMetadata"
+          },
+          {
+            "type": "object",
+            "required": [
+              "branchId",
+              "operation",
+              "path"
+            ],
+            "properties": {
+              "branchId": {
+                "type": "string"
+              },
+              "destinationPath": {
+                "type": "string",
+                "nullable": true
+              },
+              "operation": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "Response body for BranchFS mutation endpoints."
+      },
       "BranchInfo": {
         "type": "object",
         "description": "Branch information for repository branch listing",
@@ -1054,6 +1204,14 @@
           "url"
         ],
         "properties": {
+          "materializationMode": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AgentFsImportMaterializationMode"
+              }
+            ],
+            "nullable": true
+          },
           "token": {
             "type": "string",
             "nullable": true
@@ -4129,7 +4287,7 @@
       },
       "SandboxRetargetRequest": {
         "type": "object",
-        "description": "Request body for the retired `POST /api/v1/sessions/{taskId}/sandbox-retarget` endpoint.\n\nCurrent servers return `410 Gone`; editor integrations should use `sandbox-diff` plus BranchFS provider mutation APIs.",
+        "description": "Request body for the retired `POST /api/v1/sessions/{taskId}/sandbox-retarget` endpoint.\n\nCurrent servers return `410 Gone`; editor integrations should use\n`sandbox-diff` plus BranchFS provider mutation APIs.",
         "required": [
           "editor_pid",
           "current_branch_id"
@@ -4147,7 +4305,7 @@
       },
       "SandboxRetargetResponse": {
         "type": "object",
-        "description": "Response body for the `sandbox-diff` editor-support endpoint.\n\nHistorical `sandbox-retarget` clients no longer receive this shape from current servers because that endpoint returns `410 Gone`.",
+        "description": "Response body for the `sandbox-diff` editor-support endpoint.\n\nHistorical `sandbox-retarget` clients no longer receive this shape from\ncurrent servers because that endpoint returns `410 Gone`.",
         "required": [
           "from_branch",
           "to_branch",

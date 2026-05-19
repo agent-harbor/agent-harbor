@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M55 is complete. Keep M34/M35/M37/M38 as superseded historical retarget evidence only; run the full pre-commit sweep again after the local GTK pkg-config environment is repaired.
+  :next_steps: M56 is complete. Keep M34/M35/M37/M38 as superseded historical retarget evidence only; run the full pre-commit sweep again after the local GTK pkg-config environment is repaired.
   :last_updated: 2026-05-19
-  :current_milestone: M55 complete
-  :executive_summary: M0-M55 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback, retirement of the OS-level editor live-retarget workflow, AHR-backed local materialization proof for native Git/editor tooling, receiver-side full-AHR pull import for remote AgentFS URLs, and editor URI handlers that request full-AHR materialization before opening a real local mount path. Remote branch URLs now prefer daemon import to a local real path when full tool parity is needed, with BranchFS protocol and lazy import remaining the virtual/fallback paths.
+  :current_milestone: M56 complete
+  :executive_summary: M0-M56 establish the editor extension scaffolds, scenario-driven E2E posture, cross-machine sharing, docs, degraded OS-retarget experiments, daemon-side BranchFS mutation API, read/write BranchFS protocol providers for VS Code, Emacs, Neovim, and Vim fallback, retirement of the OS-level editor live-retarget workflow, AHR-backed local materialization proof for native Git/editor tooling, receiver-side full-AHR pull import for remote AgentFS URLs, editor URI handlers that request full-AHR materialization before opening a real local mount path, and synchronized Complete REST/OpenAPI coverage for the AHR REST endpoints. Remote branch URLs now prefer daemon import to a local real path when full tool parity is needed, with BranchFS protocol and lazy import remaining the virtual/fallback paths.
   :END:
 
 * Introduction
@@ -3347,3 +3347,51 @@
       file: repository
       description: Full workspace Rust suite was attempted after focused M55 checks.
       status: failed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust=; summary was 12,944 passed, 35 failed, 5 timed out, 67 nextest skipped, with failures in unrelated CLI parity, ACP/session, provider-environment, retarget-probe, and other non-M55 suites. Focused M55 editor URI tests passed separately.
+
+** M56: AHR REST coverage and OpenAPI publication
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M53 M54 M55
+   :END:
+
+   Close the full-suite verification drift found after the AHR REST endpoints
+   landed: the Complete REST coverage matrix must represent branch AHR export,
+   snapshot AHR export, and direct AHR upload import with real focused
+   scenarios, the matrix must also stay complete for the already-registered
+   AgentFS/editor/workspace routes parsed by the checker, and the tracked public
+   OpenAPI artifact must match =ah_rest_api_contract::openapi_schema()=.
+
+*** Goal
+
+    - =GET /api/v1/agentfs/branches/{id}/ahr=,
+      =GET /api/v1/agentfs/snapshots/{id}/ahr=, and
+      =POST /api/v1/agentfs/imports/ahr= appear in
+      =tests/unified-e2e/complete-rest-coverage.yaml= with mappings to the
+      M53/M33/M32 focused tests that actually exercise them.
+    - The same matrix includes truthful mappings for the other implemented
+      AgentFS/editor/workspace routes surfaced by the full coverage gate, using
+      their existing M8/M29/M30/M40/M49/M52 focused tests.
+    - =public-repo/api/openapi.json= is regenerated from the workspace
+      contract generator and exactly matches
+      =ah_rest_api_contract::openapi_schema()=.
+    - =specs/Public/REST-Service/API.md= lists the AHR export endpoints beside
+      the existing AgentFS manifest/import endpoints.
+
+*** Verification
+
+    - test_name: verify_complete_rest_coverage_matrix
+      file: tests/unified-e2e/complete-rest-coverage.yaml
+      description: Complete REST coverage matrix includes the implemented AHR branch export, snapshot export, and upload import endpoints.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single verify_complete_rest_coverage_matrix=; nextest ran =verify_complete_rest_coverage_matrix= and =verify_complete_rest_coverage_matrix_green= because the filter matches both names, and both passed after the matrix covered all parsed implemented endpoints.
+    - test_name: verify_complete_rest_coverage_matrix_green
+      file: tests/unified-e2e/complete-rest-coverage.yaml
+      description: Final Complete REST green gate still has full implemented endpoint and Task Details feature coverage after adding the AHR mappings.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single verify_complete_rest_coverage_matrix_green=; one nextest test passed.
+    - test_name: test_generated_openapi_output_validates_current_contract_types
+      file: public-repo/api/openapi.json
+      description: Published OpenAPI artifact exactly equals the current generated contract schema.
+      status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single test_generated_openapi_output_validates_current_contract_types=; one nextest test passed, confirming the drift was stale generated JSON rather than missing contract schema registration.
+    - check_name: diff_check
+      file: repository
+      description: Whitespace check for the scoped generated artifact and documentation patch.
+      status: passed 2026-05-19 with =git diff --check=.

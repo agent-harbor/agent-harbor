@@ -419,6 +419,17 @@ async fn e2e_branchfs_readonly_rejections() -> anyhow::Result<()> {
     let problem = response.json::<ProblemDetails>().await?;
     assert!(problem.detail.contains("immutable"));
 
+    let response = http
+        .post(format!(
+            "{}/api/v1/snapshots/{}/directories/new-dir",
+            server.base_url, snapshot_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let problem = response.json::<ProblemDetails>().await?;
+    assert!(problem.detail.contains("immutable"));
+
     let after = client.get_agentfs_snapshot_manifest(&snapshot_id, None).await?;
     assert_eq!(after.manifest.manifest_hash, before.manifest.manifest_hash);
     assert!(after.manifest.entries.iter().any(|entry| {

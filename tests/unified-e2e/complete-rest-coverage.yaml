@@ -73,28 +73,50 @@ endpoints:
     scenarios: [complete-rest-m8-branch-divergence, complete-rest-m9-task-details-snapshot-diff]
   - endpoint: GET /api/v1/branches/{id}/files/{path}
     scenarios: [complete-rest-m8-branch-divergence, complete-rest-m18-cli-blackbox-against-server]
+  - endpoint: POST /api/v1/branches/{id}/directories/{path}
+    scenarios: [e2e_branchfs_tree_mutations]
+  - endpoint: POST /api/v1/branches/{id}/moves
+    scenarios: [e2e_branchfs_tree_mutations]
   - endpoint: GET /api/v1/branches/{id}
     scenarios: [complete-rest-m8-branch-divergence]
   - endpoint: DELETE /api/v1/branches/{id}
     scenarios: [complete-rest-m8-branch-divergence]
+  - endpoint: PUT /api/v1/snapshots/{id}/files/{path}
+    scenarios: [e2e_branchfs_readonly_rejections]
+  - endpoint: POST /api/v1/snapshots/{id}/directories/{path}
+    scenarios: [e2e_branchfs_readonly_rejections]
   - endpoint: GET /api/v1/agentfs/blobs/{algorithm}/{hash}
     scenarios: [e2e_rest_blob_fetch_verifies_hash, e2e_rest_manifest_round_trip]
   - endpoint: GET /api/v1/agentfs/branches/{id}/manifest
     scenarios: [e2e_rest_manifest_round_trip, e2e_rest_manifest_pagination]
+  - endpoint: GET /api/v1/agentfs/branches/{id}/ahr
+    scenarios: [e2e_ahr_export_import_materializes_native_git_repo]
   - endpoint: GET /api/v1/agentfs/snapshots/{id}/manifest
     scenarios: [e2e_rest_manifest_round_trip, e2e_agentfs_snapshot_import_lazy_fetch]
+  - endpoint: GET /api/v1/agentfs/snapshots/{id}/ahr
+    scenarios: [e2e_ahr_export_import_materializes_native_git_repo]
   - endpoint: GET /api/v1/agentfs/branches/{id}/status
     scenarios: [e2e_rest_manifest_round_trip, e2e_agentfs_import_lazy_fetch]
   - endpoint: POST /api/v1/agentfs/imports
-    scenarios: [e2e_agentfs_import_lazy_fetch, e2e_agentfs_snapshot_import_lazy_fetch]
+    scenarios:
+      [
+        e2e_agentfs_import_lazy_fetch,
+        e2e_agentfs_snapshot_import_lazy_fetch,
+        e2e_agentfs_import_full_ahr_materialization,
+      ]
   - endpoint: POST /api/v1/agentfs/imports/ahr
-    scenarios: [e2e_ahr_slim_round_trip, e2e_ahr_full_offline_reproduction]
+    scenarios:
+      [
+        e2e_ahr_export_import_materializes_native_git_repo,
+        e2e_ahr_full_offline_reproduction,
+        e2e_ahr_slim_round_trip,
+      ]
   - endpoint: DELETE /api/v1/agentfs/imports/{id}
     scenarios: [e2e_agentfs_import_lazy_fetch, e2e_agentfs_snapshot_import_lazy_fetch]
   - endpoint: POST /api/v1/agentfs/branches/{id}/prefetch
     scenarios: [e2e_agentfs_import_prefetch]
   - endpoint: POST /api/v1/agentfs/share
-    scenarios: [e2e_capability_token_grants_access]
+    scenarios: [e2e_capability_token_grants_access, e2e_branchfs_remote_write_capability]
   - endpoint: DELETE /api/v1/agentfs/share/{id}
     scenarios: [e2e_capability_token_revocation]
   - endpoint: GET /api/v1/tasks/{id}/milestones
@@ -162,7 +184,12 @@ endpoints:
   - endpoint: GET /api/v1/sessions/{id}/recording
     scenarios: [complete-rest-m12-time-travel-and-branch]
   - endpoint: POST /api/v1/sessions/{id}/checkpoint
-    scenarios: [scenario_emacs_checkpoint, scenario_neovim_agent_harbor_changes_buffer_flow]
+    scenarios:
+      [
+        scenario_emacs_checkpoint,
+        scenario_neovim_agent_harbor_changes_buffer_flow,
+        e2e_vscode_scm_checkpoint,
+      ]
   - endpoint: PUT /api/v1/sessions/{id}
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: DELETE /api/v1/sessions/{id}
@@ -193,9 +220,9 @@ endpoints:
   - endpoint: POST /api/v1/sessions/{id}/recording/finalize
     scenarios: [complete-rest-m4-binary-recording-append]
   - endpoint: POST /api/v1/sessions/{id}/sandbox-diff
-    scenarios: [e2e_rest_sandbox_diff_two_branches]
-  - endpoint: POST /api/v1/sessions/{id}/sandbox-retarget
     scenarios: [e2e_rest_sandbox_diff_two_branches, e2e_neovim_sandboxed_retarget]
+  - endpoint: POST /api/v1/sessions/{id}/sandbox-retarget
+    scenarios: [rest_sandbox_retarget_deprecated, e2e_rest_sandbox_diff_two_branches]
   - endpoint: POST /api/v1/sessions/{id}/stash
     scenarios: [e2e_rest_stash_round_trip]
   - endpoint: GET /api/v1/sessions/{id}/stash
