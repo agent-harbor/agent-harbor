@@ -7,30 +7,32 @@
 //! local streaming ASR. See https://github.com/k2-fsa/sherpa-onnx and the Rust
 //! API docs at https://docs.rs/sherpa-onnx/latest/sherpa_onnx/.
 
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 use crate::backend::AudioFormat;
 use crate::backend::{
     AsrBackend, AsrCapabilities, AsrOptions, AsrStream, AsrStreamOptions, AudioInput,
     BackendAvailability, StreamingAsrBackend,
 };
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 use crate::backend::{AsrStreamEvent, AsrStreamTranscriptEvent};
 use crate::config::VoiceBackendDefinition;
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 use crate::recorder::AudioRecorder;
 use crate::transcript::Transcript;
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 use crate::transcript::TranscriptSegment;
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 use crate::transcript::TranscriptTiming;
 use crate::{Result, VoiceError};
 use async_trait::async_trait;
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
 pub const SHERPA_ONNX_STREAMING_ASR_ID: &str = "sherpa-onnx-streaming";
+pub const NVIDIA_NEMOTRON_STREAMING_ASR_ID: &str = "nvidia-nemotron-speech-streaming";
+pub const NVIDIA_PARAKEET_UNIFIED_STREAMING_ASR_ID: &str = "nvidia-parakeet-unified-streaming";
 
 const DEFAULT_SAMPLE_RATE_HZ: u32 = 16_000;
 const DEFAULT_PROVIDER: &str = "cpu";
@@ -39,6 +41,7 @@ const DEFAULT_DECODING_METHOD: &str = "greedy_search";
 /// Configuration for Sherpa ONNX streaming transducer models.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SherpaOnnxStreamingAsrOptions {
+    pub backend_id: String,
     pub encoder: Option<PathBuf>,
     pub decoder: Option<PathBuf>,
     pub joiner: Option<PathBuf>,
@@ -53,6 +56,7 @@ pub struct SherpaOnnxStreamingAsrOptions {
 impl Default for SherpaOnnxStreamingAsrOptions {
     fn default() -> Self {
         Self {
+            backend_id: SHERPA_ONNX_STREAMING_ASR_ID.to_string(),
             encoder: None,
             decoder: None,
             joiner: None,
@@ -70,6 +74,7 @@ impl SherpaOnnxStreamingAsrOptions {
     /// Parse options from a registry backend definition.
     pub fn from_backend_definition(definition: &VoiceBackendDefinition) -> Self {
         let mut options = Self {
+            backend_id: definition.id.clone(),
             encoder: definition.encoder.clone(),
             decoder: definition.decoder.clone(),
             joiner: definition.joiner.clone(),
@@ -95,14 +100,14 @@ impl SherpaOnnxStreamingAsrOptions {
     }
 
     fn availability(&self) -> BackendAvailability {
-        #[cfg(not(feature = "streaming-sherpa-onnx"))]
+        #[cfg(not(feature = "sherpa-onnx-runtime"))]
         {
             BackendAvailability::Unavailable {
-                reason: "Sherpa ONNX streaming ASR support is disabled; rebuild ah-voice with feature streaming-sherpa-onnx".to_string(),
+                reason: "Sherpa ONNX streaming ASR support is disabled; rebuild ah-voice with feature sherpa-onnx-runtime".to_string(),
             }
         }
 
-        #[cfg(feature = "streaming-sherpa-onnx")]
+        #[cfg(feature = "sherpa-onnx-runtime")]
         {
             for (label, path) in [
                 ("encoder model", self.encoder.as_deref()),
@@ -158,12 +163,12 @@ impl SherpaOnnxStreamingAsrBackend {
 #[async_trait]
 impl AsrBackend for SherpaOnnxStreamingAsrBackend {
     fn id(&self) -> &str {
-        SHERPA_ONNX_STREAMING_ASR_ID
+        &self.options.backend_id
     }
 
     fn capabilities(&self) -> AsrCapabilities {
         AsrCapabilities {
-            backend_id: SHERPA_ONNX_STREAMING_ASR_ID.to_string(),
+            backend_id: self.options.backend_id.clone(),
             languages: self.options.language.iter().cloned().collect(),
             streaming: true,
             segment_timestamps: true,
@@ -206,7 +211,7 @@ impl StreamingAsrBackend for SherpaOnnxStreamingAsrBackend {
         ensure_available(&self.availability())?;
         validate_stream_options(&options)?;
 
-        #[cfg(feature = "streaming-sherpa-onnx")]
+        #[cfg(feature = "sherpa-onnx-runtime")]
         {
             return Ok(Box::new(SherpaOnnxStream::new(
                 self.options.clone(),
@@ -214,7 +219,7 @@ impl StreamingAsrBackend for SherpaOnnxStreamingAsrBackend {
             )?));
         }
 
-        #[cfg(not(feature = "streaming-sherpa-onnx"))]
+        #[cfg(not(feature = "sherpa-onnx-runtime"))]
         {
             let _ = options;
             Err(VoiceError::Model(
@@ -224,7 +229,7 @@ impl StreamingAsrBackend for SherpaOnnxStreamingAsrBackend {
     }
 }
 
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 struct SherpaOnnxStream {
     recognizer: sherpa_onnx::OnlineRecognizer,
     stream: sherpa_onnx::OnlineStream,
@@ -239,7 +244,7 @@ struct SherpaOnnxStream {
     cancelled: bool,
 }
 
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 impl SherpaOnnxStream {
     fn new(
         options: SherpaOnnxStreamingAsrOptions,
@@ -305,7 +310,7 @@ impl SherpaOnnxStream {
                 audio_duration_ms: Some(duration_ms),
                 processing_duration_ms: None,
             },
-            backend_id: SHERPA_ONNX_STREAMING_ASR_ID.to_string(),
+            backend_id: self.options.backend_id.clone(),
         }
     }
 
@@ -343,7 +348,7 @@ impl SherpaOnnxStream {
     }
 }
 
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 #[async_trait]
 impl AsrStream for SherpaOnnxStream {
     async fn push_audio(&mut self, input: AudioInput) -> Result<Vec<AsrStreamEvent>> {
@@ -418,7 +423,7 @@ fn validate_stream_options(options: &AsrStreamOptions) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 fn check_backpressure(
     input: &AudioInput,
     options: &AsrStreamOptions,
@@ -440,12 +445,12 @@ fn check_backpressure(
     Ok(())
 }
 
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 fn decode_audio_input(input: &AudioInput) -> Result<(Vec<f32>, u32)> {
     match input.format {
         AudioFormat::Wav => AudioRecorder::decode_wav(&input.data),
         AudioFormat::PcmF32 => {
-            if input.data.len() % 4 != 0 {
+            if !input.data.len().is_multiple_of(4) {
                 return Err(VoiceError::Recording(
                     "PCM f32 audio length must be a multiple of 4 bytes".to_string(),
                 ));
@@ -461,7 +466,7 @@ fn decode_audio_input(input: &AudioInput) -> Result<(Vec<f32>, u32)> {
             ))
         }
         AudioFormat::PcmI16 => {
-            if input.data.len() % 2 != 0 {
+            if !input.data.len().is_multiple_of(2) {
                 return Err(VoiceError::Recording(
                     "PCM i16 audio length must be a multiple of 2 bytes".to_string(),
                 ));
@@ -482,7 +487,7 @@ fn decode_audio_input(input: &AudioInput) -> Result<(Vec<f32>, u32)> {
     }
 }
 
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 fn path_to_string(path: Option<&Path>) -> Result<Option<String>> {
     path.map(|path| {
         path.to_str().map(ToString::to_string).ok_or_else(|| {
@@ -492,10 +497,19 @@ fn path_to_string(path: Option<&Path>) -> Result<Option<String>> {
     .transpose()
 }
 
-#[cfg(feature = "streaming-sherpa-onnx")]
+#[cfg(feature = "sherpa-onnx-runtime")]
 fn samples_to_duration_ms(samples: usize, sample_rate_hz: u32) -> u64 {
     if sample_rate_hz == 0 {
         return 0;
     }
     ((samples as u128 * 1_000) / u128::from(sample_rate_hz)) as u64
+}
+
+pub fn is_sherpa_onnx_streaming_asr_id(backend_id: &str) -> bool {
+    matches!(
+        backend_id,
+        SHERPA_ONNX_STREAMING_ASR_ID
+            | NVIDIA_NEMOTRON_STREAMING_ASR_ID
+            | NVIDIA_PARAKEET_UNIFIED_STREAMING_ASR_ID
+    )
 }

@@ -7,8 +7,9 @@ use ah_voice::backend::{
 };
 use ah_voice::fixtures::FIXTURE_ASR_ID;
 use ah_voice::{
-    AudioRecorder, FixtureAsrBackend, SHERPA_ONNX_STREAMING_ASR_ID, SherpaOnnxStreamingAsrBackend,
-    SherpaOnnxStreamingAsrOptions, VoiceBackendRegistry, VoiceConfig,
+    AudioRecorder, FixtureAsrBackend, NVIDIA_NEMOTRON_STREAMING_ASR_ID, NVIDIA_PARAKEET_TDT_ASR_ID,
+    SHERPA_ONNX_STREAMING_ASR_ID, SherpaOnnxStreamingAsrBackend, SherpaOnnxStreamingAsrOptions,
+    VoiceBackendRegistry, VoiceConfig,
 };
 use serde_json::json;
 use std::fs::{File, create_dir_all};
@@ -193,16 +194,79 @@ decoding_method = "greedy_search"
     ));
 }
 
-#[tokio::test]
-async fn sherpa_onnx_optional_model_lane_emits_artifact_log_and_metrics() {
-    let mut log = TestLog::new("sherpa_onnx_optional_model_lane_emits_artifact_log_and_metrics");
-    let options = options_from_env().unwrap_or_else(|| SherpaOnnxStreamingAsrOptions {
-        encoder: Some(PathBuf::from("/definitely/missing/sherpa/encoder.onnx")),
-        decoder: Some(PathBuf::from("/definitely/missing/sherpa/decoder.onnx")),
-        joiner: Some(PathBuf::from("/definitely/missing/sherpa/joiner.onnx")),
-        tokens: Some(PathBuf::from("/definitely/missing/sherpa/tokens.txt")),
-        ..SherpaOnnxStreamingAsrOptions::default()
+#[test]
+fn nvidia_asr_profiles_register_with_stable_backend_ids_without_model_downloads() {
+    let mut log = TestLog::new(
+        "nvidia_asr_profiles_register_with_stable_backend_ids_without_model_downloads",
+    );
+    let config = VoiceConfig::from_toml_str(
+        r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "nvidia-nemotron-speech-streaming"
+
+[[voice.backends.asr]]
+id = "nvidia-nemotron-speech-streaming"
+kind = "sherpa-onnx-streaming"
+model = "/definitely/missing/nvidia/nemotron-speech-streaming-en-0.6b-80ms-int8"
+provider = "cpu"
+num_threads = 1
+sample_rate_hz = 16000
+decoding_method = "greedy_search"
+
+[[voice.backends.asr]]
+id = "nvidia-parakeet-tdt"
+kind = "sherpa-onnx-offline-transducer"
+model = "/definitely/missing/nvidia/parakeet-tdt-0.6b-v2-int8"
+model_type = "nemo_transducer"
+provider = "cpu"
+num_threads = 1
+sample_rate_hz = 16000
+decoding_method = "greedy_search"
+"#,
+    )
+    .expect("NVIDIA Sherpa ONNX ASR config parses");
+    let registry = VoiceBackendRegistry::from_config(&config).expect("registry initializes");
+    let nemotron = registry
+        .asr(NVIDIA_NEMOTRON_STREAMING_ASR_ID)
+        .expect("Nemotron streaming ASR is registered");
+    let parakeet = registry
+        .asr(NVIDIA_PARAKEET_TDT_ASR_ID)
+        .expect("Parakeet offline ASR is registered");
+    let report = json!({
+        "nemotron": {
+            "id": nemotron.id(),
+            "capabilities": format!("{:?}", nemotron.capabilities()),
+            "availability": format!("{:?}", nemotron.availability()),
+        },
+        "parakeet": {
+            "id": parakeet.id(),
+            "capabilities": format!("{:?}", parakeet.capabilities()),
+            "availability": format!("{:?}", parakeet.availability()),
+        },
     });
+    log.record(serde_json::to_string_pretty(&report).expect("serialize NVIDIA ASR report"));
+
+    assert_eq!(nemotron.id(), NVIDIA_NEMOTRON_STREAMING_ASR_ID);
+    assert_eq!(parakeet.id(), NVIDIA_PARAKEET_TDT_ASR_ID);
+    assert!(nemotron.capabilities().streaming);
+    assert!(!parakeet.capabilities().streaming);
+    assert!(matches!(
+        nemotron.availability(),
+        BackendAvailability::Unavailable { .. }
+    ));
+    assert!(matches!(
+        parakeet.availability(),
+        BackendAvailability::Unavailable { .. }
+    ));
+}
+
+#[tokio::test]
+async fn sherpa_onnx_provisioned_model_lane_emits_artifact_log_and_metrics() {
+    let mut log = TestLog::new("sherpa_onnx_provisioned_model_lane_emits_artifact_log_and_metrics");
+    let options = provisioned_sherpa_options();
     let backend = SherpaOnnxStreamingAsrBackend::new(options);
     let started_at = std::time::Instant::now();
 
@@ -224,15 +288,15 @@ async fn sherpa_onnx_optional_model_lane_emits_artifact_log_and_metrics() {
         serde_json::to_string_pretty(&metrics).expect("serialize Sherpa lane metrics");
     log.record(metrics_text);
 
-    if all_sherpa_env_paths_present() && cfg!(feature = "streaming-sherpa-onnx") {
+    if provisioned_sherpa_paths_present() && cfg!(feature = "streaming-sherpa-onnx") {
         assert!(
             lane_result.is_ok(),
-            "configured Sherpa model lane should run, result={lane_result:?}"
+            "provisioned Sherpa model lane should run, result={lane_result:?}"
         );
     } else {
         assert!(
             lane_result.is_err(),
-            "default CI lane should be deterministic unavailable without models/network/downloads"
+            "unprovisioned Sherpa lane should be deterministic unavailable without network/downloads"
         );
     }
 }
@@ -253,33 +317,32 @@ async fn run_sherpa_lane_when_available(
     Ok(events.len())
 }
 
-fn options_from_env() -> Option<SherpaOnnxStreamingAsrOptions> {
-    all_sherpa_env_paths_present().then(|| SherpaOnnxStreamingAsrOptions {
-        encoder: Some(PathBuf::from(
-            std::env::var("AH_VOICE_L6_SHERPA_ONNX_ENCODER").expect("checked encoder env"),
-        )),
-        decoder: Some(PathBuf::from(
-            std::env::var("AH_VOICE_L6_SHERPA_ONNX_DECODER").expect("checked decoder env"),
-        )),
-        joiner: Some(PathBuf::from(
-            std::env::var("AH_VOICE_L6_SHERPA_ONNX_JOINER").expect("checked joiner env"),
-        )),
-        tokens: Some(PathBuf::from(
-            std::env::var("AH_VOICE_L6_SHERPA_ONNX_TOKENS").expect("checked tokens env"),
-        )),
+fn provisioned_sherpa_options() -> SherpaOnnxStreamingAsrOptions {
+    let model_dir = provisioned_sherpa_model_dir();
+    SherpaOnnxStreamingAsrOptions {
+        encoder: Some(model_dir.join("encoder.onnx")),
+        decoder: Some(model_dir.join("decoder.onnx")),
+        joiner: Some(model_dir.join("joiner.onnx")),
+        tokens: Some(model_dir.join("tokens.txt")),
         ..SherpaOnnxStreamingAsrOptions::default()
-    })
+    }
 }
 
-fn all_sherpa_env_paths_present() -> bool {
-    [
-        "AH_VOICE_L6_SHERPA_ONNX_ENCODER",
-        "AH_VOICE_L6_SHERPA_ONNX_DECODER",
-        "AH_VOICE_L6_SHERPA_ONNX_JOINER",
-        "AH_VOICE_L6_SHERPA_ONNX_TOKENS",
-    ]
-    .iter()
-    .all(|key| std::env::var_os(key).is_some())
+fn provisioned_sherpa_paths_present() -> bool {
+    let options = provisioned_sherpa_options();
+    options.encoder.as_deref().is_some_and(|path| path.is_file())
+        && options.decoder.as_deref().is_some_and(|path| path.is_file())
+        && options.joiner.as_deref().is_some_and(|path| path.is_file())
+        && options.tokens.as_deref().is_some_and(|path| path.is_file())
+}
+
+fn provisioned_sherpa_model_dir() -> PathBuf {
+    repo_root()
+        .join("resources/voice-models/sherpa/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17")
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 fn silence_wav_input() -> AudioInput {

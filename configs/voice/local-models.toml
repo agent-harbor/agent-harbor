@@ -1,0 +1,88 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "whisper-local"
+default_tts = "piper"
+default_vad = "threshold-vad"
+
+[[voice.backends.asr]]
+id = "whisper-local"
+kind = "local"
+model = "tiny"
+cache_dir = "resources/voice-models/whisper"
+language = "en"
+prompt = "Prefer Agent Harbor voice commands."
+context_hints = ["Harbor", "Agent Harbor", "AgentFS", "dashboard"]
+
+[[voice.backends.asr]]
+id = "sherpa-onnx-streaming"
+kind = "local"
+model = "resources/voice-models/sherpa/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"
+provider = "cpu"
+num_threads = 1
+sample_rate_hz = 16000
+decoding_method = "greedy_search"
+language = "en"
+
+[[voice.backends.asr]]
+id = "nvidia-nemotron-speech-streaming"
+kind = "sherpa-onnx-streaming"
+model = "resources/voice-models/sherpa/nvidia/sherpa-onnx-nemotron-speech-streaming-en-0.6b-80ms-int8-2026-04-25"
+provider = "cpu"
+num_threads = 1
+sample_rate_hz = 16000
+decoding_method = "greedy_search"
+language = "en"
+
+[[voice.backends.asr]]
+id = "nvidia-parakeet-unified-streaming"
+kind = "sherpa-onnx-streaming"
+model = "resources/voice-models/sherpa/nvidia/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-streaming-240ms"
+provider = "cpu"
+num_threads = 1
+sample_rate_hz = 16000
+decoding_method = "greedy_search"
+language = "en"
+
+[[voice.backends.asr]]
+id = "nvidia-parakeet-tdt"
+kind = "sherpa-onnx-offline-transducer"
+model = "resources/voice-models/sherpa/nvidia/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+model_type = "nemo_transducer"
+provider = "cpu"
+num_threads = 1
+sample_rate_hz = 16000
+decoding_method = "greedy_search"
+language = "en"
+
+[[voice.backends.tts]]
+id = "piper"
+kind = "local"
+model = "resources/voice-models/piper/voices/en_US-lessac-medium.onnx"
+voice = "en_US-lessac-medium"
+
+[[voice.backends.tts]]
+id = "kokoro"
+kind = "sherpa-onnx-tts"
+model_family = "kokoro"
+model = "resources/voice-models/sherpa/tts/kokoro-int8-multi-lang-v1_1"
+voice = "af_heart"
+speaker_id = 3
+language = "en"
+
+[[voice.backends.tts]]
+id = "kitten"
+kind = "sherpa-onnx-tts"
+model_family = "kitten"
+model = "resources/voice-models/sherpa/tts/kitten-nano-en-v0_8-int8"
+voice = "expr-voice-2-f"
+speaker_id = 0
+language = "en"
+
+[[voice.backends.vad]]
+id = "threshold-vad"
+kind = "local"

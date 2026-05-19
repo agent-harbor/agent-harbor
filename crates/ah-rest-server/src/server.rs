@@ -187,6 +187,16 @@ impl Server {
                 "/voice/always-on/:stream_id",
                 delete(handlers::voice::finalize_always_on),
             )
+            .route("/voice/calls", post(handlers::voice::start_voice_call))
+            .route(
+                "/voice/calls/:call_id/chunks",
+                post(handlers::voice::push_voice_call_chunk)
+                    .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+            )
+            .route(
+                "/voice/calls/:call_id",
+                delete(handlers::voice::finalize_voice_call),
+            )
             // Manager-facing TaskOrchestrationSDK discovery
             .route("/sdk", get(handlers::sdk::discover_sdk))
             // Task management

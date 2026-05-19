@@ -5,9 +5,7 @@ use ah_voice::backend::{AsrOptions, AudioInput};
 use ah_voice::config::VoiceConfigError;
 use ah_voice::fixtures::FIXTURE_ASR_ID;
 use ah_voice::model_manager::{self, WhisperModel};
-use ah_voice::whisper_local::{
-    WHISPER_LOCAL_BACKEND_ID, WhisperLocalOptions, WhisperLocalProvider,
-};
+use ah_voice::whisper_local::{WHISPER_LOCAL_BACKEND_ID, WhisperLocalOptions};
 use ah_voice::{
     FixtureAsrBackend, FixtureTtsBackend, SyntheticVoiceManifest, VoiceBackendRegistry,
     VoiceConfig, generate_synthetic_voice_fixtures, word_error_rate,
@@ -236,40 +234,4 @@ async fn generated_clean_voice_wav_transcribes_with_configured_fixture_model() {
     ));
     assert_eq!(transcript.text, artifact.text);
     assert_eq!(wer.distance, 0, "log={}", log.path.display());
-}
-
-#[tokio::test]
-async fn real_whisper_slow_lane_is_explicit_opt_in() {
-    let mut log = TestLog::new("real_whisper_slow_lane_is_explicit_opt_in");
-    let Some(model_path) = std::env::var_os("AH_VOICE_L3_REAL_WHISPER_MODEL").map(PathBuf::from)
-    else {
-        log.record(
-            "skipped real Whisper slow lane: set AH_VOICE_L3_REAL_WHISPER_MODEL to a local GGML model path",
-        );
-        return;
-    };
-
-    let wav_data = ah_voice::AudioRecorder::encode_wav(&[0.0; 1_600], 16_000)
-        .expect("encode deterministic slow-lane WAV");
-    let provider = WhisperLocalProvider::new(&model_path)
-        .expect("initialize explicitly configured real Whisper model");
-    let transcript = ah_voice::AsrBackend::transcribe(
-        &provider,
-        AudioInput::wav(wav_data),
-        AsrOptions {
-            language: Some("en".to_string()),
-            prompt: Some("clean silence fixture".to_string()),
-        },
-    )
-    .await
-    .expect("real Whisper transcribes explicit slow-lane WAV");
-
-    log.record(format!(
-        "model={} transcript_len={} segments={}",
-        model_path.display(),
-        transcript.text.len(),
-        transcript.segments.len()
-    ));
-    assert_eq!(transcript.backend_id, WHISPER_LOCAL_BACKEND_ID);
-    assert!(transcript.timing.audio_duration_ms.is_some());
 }

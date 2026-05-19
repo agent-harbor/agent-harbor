@@ -4,9 +4,10 @@
 use ah_voice::backend::{BackendAvailability, TtsBackend, TtsOptions};
 use ah_voice::fixtures::{FIXTURE_ASR_ID, FIXTURE_TTS_ID};
 use ah_voice::{
-    AudioRecorder, ContentAdaptationRule, FixtureTtsBackend, PIPER_TTS_ID, PiperTtsBackend,
-    SYSTEM_TTS_ID, SystemTtsBackend, VoiceBackendRegistry, VoiceConfig, adapt_tts_content,
-    default_synthesis_artifact_path, persist_synthesis_artifact,
+    AudioRecorder, ContentAdaptationRule, FixtureTtsBackend, KITTEN_TTS_ID, KOKORO_TTS_ID,
+    PIPER_TTS_ID, PiperTtsBackend, SHERPA_ONNX_TTS_ID, SYSTEM_TTS_ID, SystemTtsBackend,
+    VoiceBackendRegistry, VoiceConfig, adapt_tts_content, default_synthesis_artifact_path,
+    persist_synthesis_artifact,
 };
 use std::fs::{File, create_dir_all};
 use std::io::Write;
@@ -375,6 +376,77 @@ model = "/definitely/missing/model.onnx"
         "registry should report unavailable TTS at runtime instead of failing config, log={}",
         log.path.display()
     );
+}
+
+#[test]
+fn competing_sherpa_tts_profiles_register_without_model_downloads() {
+    let mut log = TestLog::new("competing_sherpa_tts_profiles_register_without_model_downloads");
+    let config = VoiceConfig::from_toml_str(
+        r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_tts = "kokoro"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+
+[[voice.backends.tts]]
+id = "sherpa-onnx-tts"
+kind = "sherpa-onnx-tts"
+model_family = "kokoro"
+model = "/definitely/missing/tts/kokoro-int8-multi-lang-v1_1"
+voice = "af_heart"
+speaker_id = 3
+language = "en"
+
+[[voice.backends.tts]]
+id = "kokoro"
+kind = "sherpa-onnx-tts"
+model_family = "kokoro"
+model = "/definitely/missing/tts/kokoro-int8-multi-lang-v1_1"
+voice = "af_heart"
+speaker_id = 3
+language = "en"
+
+[[voice.backends.tts]]
+id = "kitten"
+kind = "sherpa-onnx-tts"
+model_family = "kitten"
+model = "/definitely/missing/tts/kitten-nano-en-v0_8-int8"
+voice = "expr-voice-2-f"
+speaker_id = 0
+language = "en"
+"#,
+    )
+    .expect("Sherpa ONNX TTS config parses");
+    let registry = VoiceBackendRegistry::from_config(&config).expect("registry initializes");
+    let generic = registry.tts(SHERPA_ONNX_TTS_ID).expect("generic Sherpa TTS registered");
+    let kokoro = registry.tts(KOKORO_TTS_ID).expect("Kokoro TTS registered");
+    let kitten = registry.tts(KITTEN_TTS_ID).expect("Kitten TTS registered");
+    log.record(format!(
+        "generic={:?} kokoro={:?} kitten={:?}",
+        generic.voices(),
+        kokoro.voices(),
+        kitten.voices()
+    ));
+
+    assert_eq!(generic.id(), SHERPA_ONNX_TTS_ID);
+    assert_eq!(kokoro.id(), KOKORO_TTS_ID);
+    assert_eq!(kitten.id(), KITTEN_TTS_ID);
+    assert_eq!(kokoro.capabilities().voices, vec!["af_heart"]);
+    assert_eq!(kitten.capabilities().voices, vec!["expr-voice-2-f"]);
+    assert!(matches!(
+        kokoro.availability(),
+        BackendAvailability::Unavailable { .. }
+    ));
+    assert!(matches!(
+        kitten.availability(),
+        BackendAvailability::Unavailable { .. }
+    ));
 }
 
 fn assert_adaptation_golden(

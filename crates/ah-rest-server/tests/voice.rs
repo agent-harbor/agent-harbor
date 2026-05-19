@@ -363,6 +363,132 @@ kind = "fixture"
     Ok(())
 }
 
+#[tokio::test]
+#[serial]
+async fn voice_call_bridge_streams_turns_and_returns_assistant_audio() -> anyhow::Result<()> {
+    let mut log = TestLog::new("persistent-call-bridge");
+    let temp_dir = tempfile::tempdir()?;
+    let config_path = temp_dir.path().join("voice-call.toml");
+    let artifact_dir = temp_dir.path().join("call-artifacts");
+    fs::write(
+        &config_path,
+        r#"
+[voice]
+enabled = true
+
+[voice.pipeline]
+default_asr = "fixture-asr"
+default_tts = "fixture-tts"
+default_vad = "fixture-vad"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+transcript = "Harbor please draft dashboard smoke test"
+
+[[voice.backends.tts]]
+id = "fixture-tts"
+kind = "fixture"
+
+[[voice.backends.vad]]
+id = "fixture-vad"
+kind = "fixture"
+"#,
+    )?;
+    let _config_guard = EnvVarGuard::set("AH_VOICE_REST_CONFIG", &config_path);
+    let _artifact_guard = EnvVarGuard::set("AH_VOICE_REST_ARTIFACT_DIR", &artifact_dir);
+    let server = start_server().await?;
+    let client = reqwest::Client::new();
+
+    let started: Value = client
+        .post(format!("{}/api/v1/voice/calls", server.base_url))
+        .json(&json!({
+            "source": "alwaysOn",
+            "threshold": 0.02,
+            "silenceMs": 20,
+            "scriptedReplies": ["Confirmed. Starting the dashboard smoke test task."]
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("started={started}"));
+    let call_id = started["callId"].as_str().expect("call id");
+    assert_eq!(started["source"], "alwaysOn");
+
+    let voiced = wav_bytes(16_000, 1_600, 0.25);
+    let first: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .header("content-type", "audio/wav")
+        .header("x-agent-harbor-voice-sequence", "0")
+        .body(voiced)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("first={first}"));
+    assert_eq!(first["accepted"], true);
+    assert_eq!(first["closed"], false);
+    assert_eq!(first["events"].as_array().unwrap().len(), 0);
+
+    let silence = wav_bytes(16_000, 800, 0.0);
+    let second: Value = client
+        .post(format!(
+            "{}/api/v1/voice/calls/{call_id}/chunks",
+            server.base_url
+        ))
+        .json(&json!({
+            "audioBase64": base64::engine::general_purpose::STANDARD.encode(&silence),
+            "contentType": "audio/wav",
+            "sequence": 1
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("second={second}"));
+    assert_eq!(second["accepted"], true);
+    assert_eq!(second["closed"], true);
+    let events = second["events"].as_array().expect("events");
+    assert_eq!(
+        events.len(),
+        3,
+        "expected user, assistant, ended events: {second}"
+    );
+    assert_eq!(events[0]["type"], "userTurn");
+    assert_eq!(events[0]["source"], "alwaysOn");
+    assert_eq!(events[0]["commandText"], "draft dashboard smoke test");
+    assert_eq!(events[1]["type"], "assistantAudio");
+    assert_eq!(
+        events[1]["text"],
+        "Confirmed. Starting the dashboard smoke test task."
+    );
+    assert!(events[1]["audioBytes"].as_u64().unwrap() > 44);
+    assert_eq!(events[1]["contentType"], "audio/wav");
+    assert_eq!(events[2]["type"], "ended");
+    assert_eq!(events[2]["reason"], "agentCompleted");
+    assert!(
+        artifact_dir.read_dir()?.next().is_some(),
+        "expected call artifacts, log={}",
+        log.path.display()
+    );
+
+    let missing = client
+        .delete(format!("{}/api/v1/voice/calls/{call_id}", server.base_url))
+        .send()
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    server.stop().await;
+    Ok(())
+}
+
 async fn start_server() -> anyhow::Result<RunningServer> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,

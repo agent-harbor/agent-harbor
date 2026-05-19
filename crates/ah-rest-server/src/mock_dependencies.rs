@@ -276,6 +276,7 @@ impl MockServerDependencies {
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
+            voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
         };
 
         Ok(Self {
@@ -1483,6 +1484,7 @@ impl RealAgentDependencies {
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
+            voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
         };
 
         Ok(Self {

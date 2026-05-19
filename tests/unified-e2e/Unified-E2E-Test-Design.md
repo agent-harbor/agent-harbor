@@ -79,6 +79,38 @@ the `LlmMockServer`. The control flows transitively:
 This means: the test sends ONE prompt, and the entire multi-agent multi-milestone
 pipeline is driven by the scenario file. The test only observes and verifies.
 
+### Voice Audio Dialogue Variant
+
+The `voice-audio-dialogue` scenario applies the same principle to conversational
+audio channels. The mock LLM remains the decision source for assistant replies,
+while the harness drives and verifies the persistent audio call edges:
+
+1. Synthesize user speech with the provisioned local Piper voice.
+2. Open a REST persistent voice call backed by local Whisper ASR, threshold VAD,
+   Piper TTS, and the `LlmMockServer` as the call responder.
+3. Push user WAV chunks and silence chunks into the same call id across multiple
+   turns.
+4. Assert that the call emits `userTurn` events with recognized command text,
+   `assistantAudio` events containing synthesized WAV audio, and an `ended`
+   event when the scenario-defined assistant completion fires.
+5. Transcribe the captured assistant audio with local Whisper and assert both a
+   bounded word error rate and required scenario terms.
+6. Feed the next synthesized user turn over the same call, preserving the
+   conversation history inside the REST call responder.
+
+This is a transport-level HTTP chunk bridge test for the server-side persistent
+call primitive. It does not require an OS audio sink, speaker loopback device, or
+WebRTC media stack, but it does exercise the production call core, REST bridge,
+local ASR/TTS backends, mock-LLM responder path, and assistant-audio capture.
+Evidence is written to
+`voice-audio-dialogue-evidence.json` and includes captured user/assistant WAV paths,
+BLAKE3 hashes, transcripts, and transcript error scores.
+
+The remaining production target is to place real WebRTC and communication-channel
+media bridges in front of the same REST/core behavior. Those bridges should stream
+microphone audio to the call session and play or forward assistant-audio events
+without changing ASR, VAD, TTS, leader stripping, or call end policy.
+
 ### What production code does (driven by the `LlmMockServer`)
 
 1. The server receives the task with `taskExecutor: "agent-harbor"` and launches

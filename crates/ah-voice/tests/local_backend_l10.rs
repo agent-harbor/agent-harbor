@@ -311,26 +311,28 @@ fn fake_capture_backend_reports_no_permission_unavailable_and_hotplug() {
 }
 
 #[test]
-fn platform_audio_diagnostic_is_explicit_opt_in_and_structured() {
-    let mut log = TestLog::new("platform_audio_diagnostic_is_explicit_opt_in_and_structured");
-    let original = std::env::var("AH_VOICE_REAL_DEVICE_DIAGNOSTIC").ok();
-    std::env::remove_var("AH_VOICE_REAL_DEVICE_DIAGNOSTIC");
+fn platform_audio_diagnostic_runs_without_env_gate_and_reports_structured_status() {
+    let mut log = TestLog::new(
+        "platform_audio_diagnostic_runs_without_env_gate_and_reports_structured_status",
+    );
     let report = run_platform_audio_diagnostic();
-    match original {
-        Some(value) => std::env::set_var("AH_VOICE_REAL_DEVICE_DIAGNOSTIC", value),
-        None => std::env::remove_var("AH_VOICE_REAL_DEVICE_DIAGNOSTIC"),
-    }
     log.record(serde_json::to_string_pretty(&report).expect("serialize platform diagnostic"));
 
-    assert!(!report.opt_in);
-    assert!(!report.available);
-    assert!(report.devices.is_empty());
-    assert!(
-        report
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("AH_VOICE_REAL_DEVICE_DIAGNOSTIC=1"))
-    );
+    assert!(report.opt_in);
+    assert!(!report.platform.is_empty());
+    if report.available {
+        assert!(!report.devices.is_empty(), "log={}", log.path.display());
+    } else {
+        assert!(
+            report.reason.is_some()
+                || report
+                    .devices
+                    .iter()
+                    .all(|device| device.state != ah_voice::CaptureDeviceState::Available),
+            "unavailable diagnostic should include an error or no available devices, log={}",
+            log.path.display()
+        );
+    }
 }
 
 fn speech_wav_input() -> AudioInput {

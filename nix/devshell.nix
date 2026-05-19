@@ -163,6 +163,8 @@
           pkgs.mitmproxy
           # ALSA audio library (required by alsa-sys crate for whisper/voice features)
           pkgs.alsa-lib
+          # Piper CLI for local TTS integration tests and NixOS-compatible runtime use.
+          pkgs.piper-tts
           # Native libraries linked by Slint's Skia renderer for the Tier-1 launcher.
           pkgs.fontconfig
           pkgs.fontconfig.dev

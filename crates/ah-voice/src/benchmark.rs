@@ -19,7 +19,13 @@ use crate::metrics::{
 };
 use crate::pipeline::BackendVoicePipeline;
 use crate::recorder::AudioRecorder;
-use crate::sherpa_onnx_streaming::{SHERPA_ONNX_STREAMING_ASR_ID, SherpaOnnxStreamingAsrBackend};
+use crate::sherpa_onnx_offline::{
+    SherpaOnnxOfflineTransducerAsrBackend, is_sherpa_onnx_offline_transducer_asr_id,
+};
+use crate::sherpa_onnx_streaming::{
+    SherpaOnnxStreamingAsrBackend, is_sherpa_onnx_streaming_asr_id,
+};
+use crate::sherpa_onnx_tts::{SherpaOnnxTtsBackend, is_sherpa_onnx_tts_id};
 use crate::tts::{PIPER_TTS_ID, PiperTtsBackend, SYSTEM_TTS_ID, SystemTtsBackend};
 use crate::vad::{ONNX_VAD_ID, OnnxVadBackend, THRESHOLD_VAD_ID, ThresholdVadBackend};
 use crate::whisper_local::{WHISPER_LOCAL_BACKEND_ID, WhisperLocalOptions, WhisperLocalProvider};
@@ -981,8 +987,11 @@ fn build_asr_target(definition: &VoiceBackendDefinition) -> AsrTarget {
                 },
             }
         }
-        SHERPA_ONNX_STREAMING_ASR_ID => AsrTarget::Available(Arc::new(
+        id if is_sherpa_onnx_streaming_asr_id(id) => AsrTarget::Available(Arc::new(
             SherpaOnnxStreamingAsrBackend::from_backend_definition(definition),
+        )),
+        id if is_sherpa_onnx_offline_transducer_asr_id(id) => AsrTarget::Available(Arc::new(
+            SherpaOnnxOfflineTransducerAsrBackend::from_backend_definition(definition),
         )),
         other => AsrTarget::Unavailable {
             backend_id: other.to_string(),
@@ -1000,6 +1009,9 @@ fn build_tts_target(definition: &VoiceBackendDefinition) -> TtsTarget {
         PIPER_TTS_ID => TtsTarget::Available(Arc::new(PiperTtsBackend::from_backend_definition(
             definition,
         ))),
+        id if is_sherpa_onnx_tts_id(id) => TtsTarget::Available(Arc::new(
+            SherpaOnnxTtsBackend::from_backend_definition(definition),
+        )),
         other => TtsTarget::Unavailable {
             backend_id: other.to_string(),
             reason: format!("unsupported TTS backend id '{other}'"),

@@ -9,6 +9,7 @@
 pub mod artifacts;
 pub mod backend;
 pub mod benchmark;
+pub mod call;
 pub mod capture;
 pub mod channel;
 pub mod config;
@@ -25,7 +26,9 @@ pub mod real_corpus;
 pub mod recorder;
 pub mod registry;
 pub mod resource_budget;
+pub mod sherpa_onnx_offline;
 pub mod sherpa_onnx_streaming;
+pub mod sherpa_onnx_tts;
 pub mod synthetic;
 pub mod transcript;
 pub mod transcription;
@@ -48,6 +51,12 @@ pub use benchmark::{
     SystemBenchmarkResourceSampler, VoiceBenchmarkCase, VoiceBenchmarkConfig,
     VoiceBenchmarkOptions, VoiceBenchmarkReport, VoiceBenchmarkRunReport, VoiceBenchmarkSuite,
     run_voice_benchmark, run_voice_benchmark_with_sampler,
+};
+pub use call::{
+    ScriptedVoiceCallResponder, VoiceCallAgentReply, VoiceCallAssistantAudioEvent,
+    VoiceCallAudioChunk, VoiceCallEndPolicy, VoiceCallEndReason, VoiceCallEndedEvent,
+    VoiceCallEvent, VoiceCallOptions, VoiceCallResponder, VoiceCallSession, VoiceCallSource,
+    VoiceCallTurnInput, VoiceCallUserTurnEvent,
 };
 pub use capture::{
     AudioCaptureBackend, AudioCaptureDevice, AudioDeviceSelection, CaptureDeviceState,
@@ -80,8 +89,16 @@ pub use resource_budget::{
     VoiceResourceBudgetOptions, VoiceResourceBudgetPhase, VoiceResourceBudgetPhaseReport,
     VoiceResourceBudgetReport, run_voice_resource_budget, run_voice_resource_budget_with_sampler,
 };
+pub use sherpa_onnx_offline::{
+    NVIDIA_PARAKEET_TDT_ASR_ID, SHERPA_ONNX_OFFLINE_TRANSDUCER_ASR_ID,
+    SherpaOnnxOfflineTransducerAsrBackend, SherpaOnnxOfflineTransducerAsrOptions,
+};
 pub use sherpa_onnx_streaming::{
+    NVIDIA_NEMOTRON_STREAMING_ASR_ID, NVIDIA_PARAKEET_UNIFIED_STREAMING_ASR_ID,
     SHERPA_ONNX_STREAMING_ASR_ID, SherpaOnnxStreamingAsrBackend, SherpaOnnxStreamingAsrOptions,
+};
+pub use sherpa_onnx_tts::{
+    KITTEN_TTS_ID, KOKORO_TTS_ID, SHERPA_ONNX_TTS_ID, SherpaOnnxTtsBackend, SherpaOnnxTtsOptions,
 };
 pub use synthetic::{
     FixtureArtifactEvidence, FixtureRunEvidence, SyntheticVoiceManifest, SyntheticVoicePhrase,

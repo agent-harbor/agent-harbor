@@ -1,0 +1,29 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: voice-audio-dialogue
+description: Mock-LLM-driven voice dialogue scenario with captured assistant audio.
+tags: [e2e, unified, voice, audio-input, audio-output, dialogue]
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'dashboard smoke test'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will draft a dashboard smoke test. Please confirm.'
+
+  - userInputs:
+      - relativeTime: 0
+        input: 'dashboard smoke test'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Confirmed. Starting the dashboard smoke test task.'

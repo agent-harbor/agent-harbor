@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-05-18
+last_updated: 2026-05-19
 ---
 
 # Voice Channel
@@ -123,6 +123,78 @@ Interactive, bidirectional voice communication with the Manager Agent. Suited fo
 3. Each segment is transcribed, corrected, and sent to the Manager Agent.
 4. Manager Agent responses are synthesized to speech and played back.
 5. Session ends on user command or silence timeout.
+
+### Persistent Voice Call Contract
+
+The real-time path is a persistent voice call, not a sequence of independent
+voice memos. A caller opens one call session, streams audio chunks whenever the
+user speaks, receives assistant audio events on the same logical session, and
+keeps the session alive until either the user or the Manager Agent ends it.
+
+Supported call origins all feed the same call-session core:
+
+- **Communication channels**: Slack, Telegram, Discord, or other adapters that
+  support voice calls or voice-message streams.
+- **Agent Harbor WebRTC bridge**: browser or native UI clients stream microphone
+  audio to Harbor and receive synthesized assistant audio over the same call.
+- **Always-on desktop input**: the leader phrase starts a call, the desktop
+  process keeps listening while the call is active, and the call ends by policy
+  or Manager Agent decision.
+
+The transport contract is:
+
+1. `open_call(source, context)` allocates a stable call id and binds it to the
+   Manager Agent conversation state.
+2. `push_audio_chunk(call_id, sequence, audio)` appends microphone audio to the
+   call. Chunks are sequence-checked and sample-rate-stable within the call.
+3. Streaming VAD closes utterances as soon as speech is followed by configured
+   silence or max-duration limits.
+4. Each closed utterance is sent through the shared voice pipeline: ASR, domain
+   correction, first-turn leader stripping when required, artifact policy, and
+   Manager Agent routing.
+5. The Manager Agent's text reply is passed through the configured TTS backend
+   and emitted as an assistant-audio event for the transport to play, upload, or
+   forward.
+6. The session emits an explicit terminal event with `user_requested`,
+   `agent_completed`, `client_closed`, or later `idle_timeout` /
+   `transport_lost` style reasons.
+
+Always-on conversation start/end rules:
+
+- Outside a call, always-on mode only forwards audio when the configured
+  `<leader>, <suffix> ...` phrase is accepted.
+- The first accepted utterance starts a persistent call; the leader phrase is
+  activation metadata and is stripped before Manager Agent delivery.
+- Once the call is active, follow-up utterances do not need the leader phrase.
+- The call remains active until an end phrase such as "end call", "hang up",
+  "goodbye", or "that's all" is detected, the Manager Agent marks the
+  conversation complete, or a configured idle/maximum-duration policy fires.
+- Every origin uses the same ASR/TTS backends and artifact-retention policy, so
+  a Telegram call, WebRTC call, and always-on desktop call produce comparable
+  transcripts, audio artifacts, and Manager Agent messages.
+
+Initial implementation lives in `ah_voice::VoiceCallSession`. It is deliberately
+transport-neutral: adapters push WAV chunks into the session and consume
+`UserTurn`, `AssistantAudio`, and `Ended` events. WebRTC, Slack/Telegram voice
+adapters, and the desktop always-on listener should be thin bridges around this
+session rather than separate voice pipelines.
+
+The REST server now exposes an HTTP chunk bridge for this contract:
+
+- `POST /api/v1/voice/calls` opens a persistent call session. The request selects
+  the call source, VAD policy, optional first-turn leader phrase behavior,
+  configured TTS voice/sample rate, assistant end phrases, and either a scripted
+  responder for deterministic tests or an Anthropic-compatible LLM proxy URL.
+- `POST /api/v1/voice/calls/{callId}/chunks` accepts WAV chunks as raw
+  `audio/wav` or JSON base64. Responses include any completed `userTurn`,
+  `assistantAudio`, and `ended` events emitted by the call core.
+- `DELETE /api/v1/voice/calls/{callId}` closes an active call and returns any
+  final events.
+
+This bridge is not the final WebRTC transport. It is the production server-side
+primitive that WebRTC, channel adapters, and desktop always-on capture can feed
+without each transport reimplementing ASR, VAD, TTS, leader stripping, or call
+end policy.
 
 ### Async Voice Memos
 

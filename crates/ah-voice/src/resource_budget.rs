@@ -27,7 +27,13 @@ use crate::manager_call::{
 use crate::pipeline::BackendVoicePipeline;
 use crate::recorder::AudioRecorder;
 use crate::registry::VoiceBackendRegistry;
-use crate::sherpa_onnx_streaming::{SHERPA_ONNX_STREAMING_ASR_ID, SherpaOnnxStreamingAsrBackend};
+use crate::sherpa_onnx_offline::{
+    SherpaOnnxOfflineTransducerAsrBackend, is_sherpa_onnx_offline_transducer_asr_id,
+};
+use crate::sherpa_onnx_streaming::{
+    SherpaOnnxStreamingAsrBackend, is_sherpa_onnx_streaming_asr_id,
+};
+use crate::sherpa_onnx_tts::{SherpaOnnxTtsBackend, is_sherpa_onnx_tts_id};
 use crate::tts::{PIPER_TTS_ID, PiperTtsBackend, SYSTEM_TTS_ID, SystemTtsBackend};
 use crate::vad::{ONNX_VAD_ID, OnnxVadBackend, THRESHOLD_VAD_ID};
 use crate::whisper_local::{WHISPER_LOCAL_BACKEND_ID, WhisperLocalOptions};
@@ -382,8 +388,20 @@ fn asr_health(definition: &VoiceBackendDefinition, selected: bool) -> VoiceBacke
                 false,
             )
         }
-        SHERPA_ONNX_STREAMING_ASR_ID => {
+        id if is_sherpa_onnx_streaming_asr_id(id) => {
             let backend = SherpaOnnxStreamingAsrBackend::from_backend_definition(definition);
+            health(
+                VoiceBackendHealthRole::Asr,
+                definition,
+                selected,
+                backend.availability(),
+                true,
+                false,
+            )
+        }
+        id if is_sherpa_onnx_offline_transducer_asr_id(id) => {
+            let backend =
+                SherpaOnnxOfflineTransducerAsrBackend::from_backend_definition(definition);
             health(
                 VoiceBackendHealthRole::Asr,
                 definition,
@@ -436,6 +454,17 @@ fn tts_health(definition: &VoiceBackendDefinition, selected: bool) -> VoiceBacke
                 backend.availability(),
                 true,
                 true,
+            )
+        }
+        id if is_sherpa_onnx_tts_id(id) => {
+            let backend = SherpaOnnxTtsBackend::from_backend_definition(definition);
+            health(
+                VoiceBackendHealthRole::Tts,
+                definition,
+                selected,
+                backend.availability(),
+                true,
+                false,
             )
         }
         _ => health(

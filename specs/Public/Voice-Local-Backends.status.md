@@ -1,10 +1,10 @@
 ---
 title: Voice Local Backends Status
 status: Complete
-last_updated: 2026-05-18
+last_updated: 2026-05-19
 ---
 
-<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip hotplug -->
+<!-- cspell:words fontconfig AgentFS WebUI Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip hotplug Lessac addlicense unskipped Nemotron nemotron Parakeet parakeet Kokoro kokoro Kitten kitten -->
 
 # Voice Local Backends Status
 
@@ -23,6 +23,221 @@ Tracks implementation progress for
 - [x] L8 - Benchmark Harness
 - [x] L9 - Resource Budget And Tier-1 Integration
 - [x] L10 - Production Hardening
+
+## Post-L10 Persistent Voice Call Clarification
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added `ah_voice::VoiceCallSession`, a transport-neutral persistent voice call
+  core. A call session accepts ordered WAV chunks, keeps a streaming VAD session
+  open, closes utterances on silence/max-duration policy, transcribes each
+  utterance through the shared voice pipeline, sends recognized turns to a
+  pluggable Manager Agent responder, synthesizes assistant replies through the
+  configured TTS backend, and emits ordered `UserTurn`, `AssistantAudio`, and
+  `Ended` events.
+- Added explicit call source metadata for always-on desktop input, the future
+  WebRTC bridge, Slack, Telegram, and custom channel bridges.
+- Added first-turn leader phrase support for always-on calls: the leader phrase
+  starts the persistent call and is stripped before Manager Agent delivery;
+  follow-up turns do not require the leader phrase.
+- Added end-of-conversation policy support for user phrases such as "end call",
+  "hang up", "goodbye", and "that's all", plus Manager Agent controlled
+  completion through `VoiceCallAgentReply::ending`.
+- Added deterministic unit coverage proving that a persistent call streams
+  multiple user turns to the responder, returns synthesized assistant audio for
+  each turn, strips the first-turn leader phrase, preserves call source metadata,
+  and closes on either Manager Agent completion or user end phrase.
+- Updated [Voice Channel](Voice-Channel.md) and the unified E2E design document
+  to make the persistent-call contract explicit and to distinguish it from the
+  current harness-level audio capture E2E.
+
+Changed files for the clarification:
+
+- `crates/ah-voice/src/call.rs`
+- `crates/ah-voice/src/lib.rs`
+- `specs/Public/Voice-Channel.md`
+- `specs/Public/Voice-Local-Backends.status.md`
+- `tests/unified-e2e/Unified-E2E-Test-Design.md`
+
+Verification commands run for the clarification:
+
+- `scripts/run-test-suite.sh bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="/home/zahary/blocksense/agent-harbor/3" CARGO_PROFILE_DEV_DEBUG=0 cargo nextest run -p ah-voice --profile single -E "test(/persistent_call/)"'`
+  - Result: passed; 2 tests passed, 0 ignored. Nextest reported 88 skipped
+    because the command intentionally filtered to the new persistent-call tests.
+- `cargo fmt --package ah-voice --check`
+  - Result: passed.
+- `scripts/run-test-suite.sh cargo clippy -p ah-voice --all-features -- -D warnings`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: passed; 90 tests passed, 0 skipped.
+- `SKIP=clippy prek run --files crates/ah-voice/src/call.rs crates/ah-voice/src/lib.rs crates/ah-voice/src/sherpa_onnx_streaming.rs specs/Public/Voice-Channel.md specs/Public/Voice-Local-Backends.status.md tests/unified-e2e/Unified-E2E-Test-Design.md`
+  - Result: non-clippy hooks passed except the existing SPDX fail-on-change
+    hook, which reported the current unstaged Rust diffs even though the files
+    already contain SPDX headers. Package-level `ah-voice --all-features`
+    clippy was used for that clarification pass; the later REST bridge
+    verification includes a full `prek run clippy --all-files` pass.
+
+## Post-L10 Persistent Voice Call REST Bridge
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added a bounded REST voice-call session store to `ah-rest-server` and wired it
+  into server state.
+- Added `POST /api/v1/voice/calls`,
+  `POST /api/v1/voice/calls/{callId}/chunks`, and
+  `DELETE /api/v1/voice/calls/{callId}`.
+- The chunk endpoint accepts raw WAV uploads or JSON base64 WAV chunks, pushes
+  them into `ah_voice::VoiceCallSession`, and returns camelCase REST events for
+  completed user turns, assistant audio, and call termination.
+- Added deterministic scripted-responder support for REST tests and an
+  Anthropic-compatible LLM proxy responder so the persistent call can use the
+  unified mock LLM server or a future browser-backed LLM proxy without changing
+  the call core.
+- Reworked the `voice-audio-dialogue` unified E2E from a manual
+  transcribe/LLM/synthesize harness into a persistent REST call test. The test
+  synthesizes user audio with Piper, feeds multiple turns into one call id,
+  lets the REST call responder query the mock LLM, captures REST-generated
+  assistant WAV audio, and transcribes the captured audio with local Whisper.
+- The real-model unified E2E disables first-turn leader enforcement because
+  Whisper tiny can drop the synthetic "Harbor please" leader words. The
+  deterministic REST bridge test still verifies always-on leader stripping and
+  default always-on calls remain leader-required unless explicitly configured
+  otherwise.
+
+Changed files for the REST bridge:
+
+- `crates/ah-rest-server/src/dependencies.rs`
+- `crates/ah-rest-server/src/handlers/voice.rs`
+- `crates/ah-rest-server/src/mock_dependencies.rs`
+- `crates/ah-rest-server/src/server.rs`
+- `crates/ah-rest-server/src/state.rs`
+- `crates/ah-rest-server/tests/voice.rs`
+- `specs/Public/Voice-Channel.md`
+- `specs/Public/Voice-Local-Backends.status.md`
+- `tests/unified-e2e/Unified-E2E-Test-Design.md`
+- `tests/unified-e2e/tests/voice_audio_channels.rs`
+
+Verification commands run for the REST bridge:
+
+- `just test-rust-package ah-rest-server voice_call_bridge_streams_turns_and_returns_assistant_audio`
+  - Result: passed; 1 test passed, 474 skipped by the explicit filter.
+- `just test-unified-voice-audio e2e_mock_llm_voice_dialogue_captures_and_transcribes_agent_audio`
+  - Result: passed; 1 real local-model persistent-call E2E passed, 0 skipped.
+- `scripts/run-test-suite.sh cargo clippy -p ah-rest-server --test voice -- -D warnings`
+  - Result: passed.
+- `scripts/run-test-suite.sh cargo clippy -p unified-e2e --features local-voice-models --test voice_audio_channels -- -D warnings`
+  - Result: passed.
+- `scripts/run-test-suite.sh cargo clippy -p ah-voice --all-features -- -D warnings`
+  - Result: passed.
+- `prek run clippy --all-files`
+  - Result: passed.
+- `cargo fmt --package ah-rest-server --package ah-voice --package unified-e2e --check`
+  - Result: passed.
+- `git diff --check`
+  - Result: passed.
+
+Remaining integration work:
+
+- Wire concrete media transports in front of the REST/core call primitive:
+  Slack/Telegram call or voice-message adapters, the Agent Harbor WebRTC bridge,
+  and the desktop always-on listener.
+- Add transport-specific E2E once those bridges exist. The current unified E2E
+  validates the persistent HTTP chunk bridge and real local audio models, but it
+  intentionally does not require a WebRTC media stack or OS speaker loopback.
+
+## Post-L10 Clippy Cleanup
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Fixed the full pre-commit clippy hook failure that remained after the
+  real-model provisioning work. The prior `ah-tier1` `fontconfig.pc` lookup
+  failure no longer reproduces in the dev shell, and the next actual clippy
+  finding was corrected in the Sherpa ONNX L6 test helper by removing a
+  `let_and_return` pattern without reintroducing temporary lifetime issues.
+
+Changed files for the cleanup:
+
+- `crates/ah-voice/tests/local_backend_l6.rs`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run for the cleanup:
+
+- `prek run clippy --all-files`
+  - Result: passed.
+- `scripts/run-test-suite.sh cargo clippy -p ah-voice --all-features -- -D warnings`
+  - Result: passed.
+- `cargo fmt --package ah-voice --package ah-rest-server --package unified-e2e --check`
+  - Result: passed.
+- `git diff --check`
+  - Result: passed.
+
+## Post-L10 Real-Model Provisioning Correction
+
+Completed on 2026-05-18.
+
+Implemented:
+
+- Removed the remaining environment-variable gates for real local model tests
+  and platform audio diagnostics.
+- Added `scripts/provision-voice-local-models.py` to download and validate the
+  pinned Whisper, Piper voice, and Sherpa ONNX assets in
+  `resources/voice-models`.
+- Added `configs/voice/local-models.toml` as the checked-in runtime config for
+  provisioned local ASR/TTS/VAD backends.
+- Added `just voice-models` and `just test-voice-local-models`; the latter
+  provisions the real-loop cache and runs a Piper TTS to local Whisper ASR
+  recognition regression without ignored tests or environment-variable skips.
+- Added `pkgs.piper-tts` to the Linux dev shell so the test lane uses a
+  Nix-compatible Piper runtime instead of a generic dynamically linked Linux
+  archive.
+
+Changed files for the correction:
+
+- `Justfile`
+- `configs/voice/local-models.toml`
+- `crates/ah-voice/Cargo.toml`
+- `crates/ah-voice/src/capture.rs`
+- `crates/ah-voice/src/model_manager.rs`
+- `crates/ah-voice/src/whisper_local.rs`
+- `crates/ah-voice/tests/local_backend_l3.rs`
+- `crates/ah-voice/tests/local_backend_l6.rs`
+- `crates/ah-voice/tests/local_backend_l10.rs`
+- `crates/ah-voice/tests/local_backend_real_models.rs`
+- `docs/Voice-Local-Models.md`
+- `nix/devshell.nix`
+- `scripts/provision-voice-local-models.py`
+- `specs/Public/Voice-Local-Backends.milestones.md`
+- `specs/Public/Voice-Local-Backends.status.md`
+
+Verification commands run for the correction:
+
+- `python3 -m py_compile scripts/provision-voice-local-models.py`
+  - Result: passed.
+- `python3 scripts/provision-voice-local-models.py --profile local-backends`
+  - Result: passed; downloaded and validated Whisper tiny/base, Piper Lessac
+    medium, and Sherpa Zipformer assets in `resources/voice-models`.
+- `python3 scripts/provision-voice-local-models.py --profile local-backends --check`
+  - Result: passed.
+- `just test-voice-local-models`
+  - Result: passed; 2 model-backed tests ran, 2 passed, 0 ignored. Nextest
+    reported 88 skipped because the target intentionally filters to the
+    real-model regression lane.
+- `cargo fmt --package ah-voice --check`
+  - Result: passed.
+- `just test-rust-package ah-voice`
+  - Result: passed; 88 tests passed, 0 skipped.
+- `just lint-rust`
+  - Result: passed.
+- `SKIP=clippy,spdx-addlicense prek run --files ...`
+  - Result: passed for the changed files. The unskipped file-scoped hook run hit
+    the existing `ah-tier1` fontconfig/pkg-config clippy hook failure and the
+    known SPDX fail-on-change behavior on unstaged edits.
 
 ## L1 Completion Notes
 
@@ -219,9 +434,10 @@ Implemented:
   compatibility.
 - Preserved `ah task --voice-prompt-file` compatibility and added mock task
   manager coverage proving the transcribed prompt becomes launched task content.
-- Kept default coverage free of microphone, network, downloads, and real local
-  model requirements; the real Whisper slow lane is explicit opt-in through
-  `AH_VOICE_L3_REAL_WHISPER_MODEL`.
+- Kept default coverage free of microphone and runtime network access. Real
+  Whisper model coverage now uses the provisioned `resources/voice-models`
+  cache via `scripts/provision-voice-local-models.py` and
+  `just test-voice-local-models`, without an environment-variable skip gate.
 
 Changed files for L3:
 
@@ -527,11 +743,11 @@ Implemented:
   `sample_rate_hz`, and `decoding_method`. A `model` directory can also fill
   normalized `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, and `tokens.txt`
   paths.
-- Added an opt-in model-backed integration lane keyed by
-  `AH_VOICE_L6_SHERPA_ONNX_ENCODER`, `AH_VOICE_L6_SHERPA_ONNX_DECODER`,
-  `AH_VOICE_L6_SHERPA_ONNX_JOINER`, and `AH_VOICE_L6_SHERPA_ONNX_TOKENS`.
-  Default CI writes artifact logs/metrics and deterministically reports the
-  lane unavailable without model files.
+- Added a provisioned model-backed integration lane keyed by the checked-in
+  `resources/voice-models/sherpa/...` cache layout created by
+  `scripts/provision-voice-local-models.py`. Default CI writes artifact
+  logs/metrics and deterministically reports the lane unavailable without model
+  files; provisioned runs do not depend on environment variables.
 
 Dependency/license check:
 
@@ -542,7 +758,8 @@ Dependency/license check:
   `bzip2 v0.4.4` and `bzip2-sys v0.1.13+1.0.8`, both `MIT/Apache-2.0`.
 - The Sherpa sys build can download native runtime archives unless
   `SHERPA_ONNX_LIB_DIR` or `SHERPA_ONNX_ARCHIVE_DIR` is provided. Runtime/model
-  files remain explicit opt-in and are not required by default CI tests.
+  files are now provisioned through `scripts/provision-voice-local-models.py`
+  when running the model-backed lane and are not required by default CI tests.
 
 Changed files for L6:
 
@@ -602,7 +819,7 @@ Independent review verification on 2026-05-18:
   hardware, network access at test runtime, downloads at test runtime, or real
   streaming ASR model files.
 - Hardened `crates/ah-voice/Cargo.toml` with an explicit comment that
-  `streaming-sherpa-onnx` is opt-in and that compiling it may download native
+  `streaming-sherpa-onnx` is feature-gated and that compiling it may download native
   Sherpa ONNX archives unless `SHERPA_ONNX_LIB_DIR` or
   `SHERPA_ONNX_ARCHIVE_DIR` points at local artifacts.
 - Verified local dependency metadata from the cargo registry:
@@ -1000,13 +1217,12 @@ Implemented:
   size, source URL, and a download command.
 - Added a capture-device abstraction with fake capture backend coverage for
   unavailable devices, permission denial, and hotplug/removal behavior. Real
-  platform device diagnostics are explicit opt-in through
-  `AH_VOICE_REAL_DEVICE_DIAGNOSTIC=1` and otherwise return structured
-  unavailable data.
+  platform device diagnostics now run whenever requested and return structured
+  availability/error data without an environment-variable gate.
 - Added Linux-first platform diagnostic plumbing through `cpal` device
   enumeration while keeping default CI fixture/fake-backed. macOS and Windows
-  follow the same structured opt-in diagnostic path but were not exercised by
-  this Linux implementation run.
+  follow the same structured diagnostic shape but were not exercised by this
+  Linux implementation run.
 - Added `tests/fixtures/voice/real/` with a small hand-curated command corpus
   seed manifest covering microphone noise, accents, pauses, clipping, room
   echo, and awkward project-term pronunciation. The checked-in corpus is
@@ -1079,9 +1295,9 @@ Notes:
 - Default L10 tests do not require a real microphone, audio hardware, network
   access, downloads, real ASR/TTS/VAD model files, or checked-in private human
   recordings.
-- Platform real-device diagnostics are present but opt-in. On hosts with real
-  devices, run with `AH_VOICE_REAL_DEVICE_DIAGNOSTIC=1`; default CI reports a
-  structured unavailable diagnostic instead of ignoring the test.
+- Platform real-device diagnostics are present and no longer hidden behind an
+  environment variable. Hosts without available devices still report structured
+  unavailable diagnostics instead of ignoring the test.
 - The real-spoken corpus seed satisfies the metadata/integrity/reporting part
   of L10 without misrepresenting synthetic or missing audio as human-spoken.
   Adding actual consented WAV recordings remains a production corpus expansion
@@ -1094,3 +1310,68 @@ Notes:
   hardening scope.
 - Expand the L10 seed corpus with consented human-spoken WAV recordings and
   checksums when repository-appropriate recordings are available.
+
+## NVIDIA ASR And Competing TTS Profiles
+
+Completed on 2026-05-19.
+
+Implemented:
+
+- Added first-class ASR backend ids for NVIDIA-family Sherpa ONNX exports:
+  `nvidia-nemotron-speech-streaming`, `nvidia-parakeet-unified-streaming`, and
+  `nvidia-parakeet-tdt`.
+- Added a Sherpa ONNX offline transducer ASR backend for Parakeet TDT-style
+  models while preserving the existing streaming Sherpa backend for Nemotron and
+  streaming Parakeet exports.
+- Added a reusable Sherpa ONNX local TTS backend and model-profile ids for
+  `kokoro`, `kitten`, and generic `sherpa-onnx-tts` configurations.
+- Extended `configs/voice/local-models.toml` with optional NVIDIA ASR and
+  Kokoro/Kitten TTS entries. They are configured but not selected as defaults.
+- Extended `scripts/provision-voice-local-models.py` with pinned optional
+  profiles:
+  - `nvidia-asr`: Nemotron Speech streaming 80 ms int8, Parakeet unified
+    streaming 240 ms int8, and Parakeet TDT v2 int8.
+  - `competing-tts`: Kokoro int8 multilingual v1.1 and Kitten nano v0.8 int8.
+- Kept the large NVIDIA archives out of the default `local-backends` profile so
+  normal local setup and CI are not forced to download hundreds of MB of models.
+
+Verification commands run:
+
+- `cargo check -p ah-voice`
+  - Result: passed.
+- `cargo check -p ah-voice --all-features`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `just test-rust-single nvidia_asr_profiles_register_with_stable_backend_ids_without_model_downloads`
+  - Result: passed, 1 test, 0 ignored.
+- `just test-rust-single competing_sherpa_tts_profiles_register_without_model_downloads`
+  - Result: passed, 1 test, 0 ignored.
+- `just test-rust-package ah-voice`
+  - Result: passed, 92 tests, 0 skipped.
+- `./scripts/run-test-suite.sh cargo nextest run -p ah-voice --features sherpa-onnx-runtime --profile single -E 'test(/nvidia_asr_profiles_register_with_stable_backend_ids_without_model_downloads|competing_sherpa_tts_profiles_register_without_model_downloads/)'`
+  - Result: passed, 2 tests, 0 ignored.
+- `./scripts/run-test-suite.sh cargo clippy -p ah-voice --all-features -- -D warnings`
+  - Result: passed.
+- `python3 -m py_compile scripts/provision-voice-local-models.py`
+  - Result: passed.
+- `python3 scripts/provision-voice-local-models.py --help`
+  - Result: passed and listed the new `nvidia-asr` and `competing-tts`
+    profiles.
+- `just lint-rust`
+  - Result: passed. Cargo reported the existing future-incompatibility warning
+    for `sqlx-postgres v0.8.0`.
+- `prek run`
+  - Result: passed, but all hooks were skipped because `prek` stashed the
+    current unstaged working-tree changes and no staged files were present.
+- `prek run cspell --files specs/Public/Voice-Local-Backends.status.md docs/Voice-Local-Models.md`
+  - Result: passed.
+
+Notes:
+
+- The new automated tests deliberately verify registry/config/availability
+  behavior without downloading large model archives. Real-model ASR/TTS quality
+  comparison should be run explicitly with the optional provisioner profiles.
+- The mandatory real local speech loop remains Piper TTS to Whisper ASR. The
+  current test matrix covers all registered backend families at the contract and
+  availability layers, but it does not yet run every optional large model in a
+  real audio loop by default.

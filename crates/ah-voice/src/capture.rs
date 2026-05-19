@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Capture device discovery, selection, and opt-in platform diagnostics.
+//! Capture device discovery, selection, and platform diagnostics.
 
 use crate::backend::AudioInput;
 use crate::recorder::AudioRecorder;
@@ -108,43 +108,32 @@ impl AudioCaptureBackend for FakeAudioCaptureBackend {
     }
 }
 
-/// Opt-in platform diagnostic result. Default CI should not touch real devices.
+/// Platform diagnostic result for capture device discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformAudioDiagnostic {
     pub platform: String,
+    /// Kept for wire compatibility with early diagnostic reports. Real device
+    /// enumeration now runs whenever this diagnostic is requested.
     pub opt_in: bool,
     pub available: bool,
     pub devices: Vec<AudioCaptureDevice>,
     pub reason: Option<String>,
 }
 
-/// Run a real-device diagnostic only when `AH_VOICE_REAL_DEVICE_DIAGNOSTIC=1`.
+/// Run a real-device diagnostic and return structured availability details.
 pub fn run_platform_audio_diagnostic() -> PlatformAudioDiagnostic {
     let platform = std::env::consts::OS.to_string();
-    let opt_in = std::env::var("AH_VOICE_REAL_DEVICE_DIAGNOSTIC").ok().as_deref() == Some("1");
-    if !opt_in {
-        return PlatformAudioDiagnostic {
-            platform,
-            opt_in,
-            available: false,
-            devices: Vec::new(),
-            reason: Some(
-                "set AH_VOICE_REAL_DEVICE_DIAGNOSTIC=1 to query real capture devices".to_string(),
-            ),
-        };
-    }
-
     match list_cpal_input_devices() {
         Ok(devices) => PlatformAudioDiagnostic {
             available: devices.iter().any(|device| device.state == CaptureDeviceState::Available),
             devices,
             platform,
-            opt_in,
+            opt_in: true,
             reason: None,
         },
         Err(err) => PlatformAudioDiagnostic {
             platform,
-            opt_in,
+            opt_in: true,
             available: false,
             devices: Vec::new(),
             reason: Some(err.to_string()),

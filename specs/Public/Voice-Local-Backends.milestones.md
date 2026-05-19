@@ -36,7 +36,7 @@ Estimated implementation effort:
   report.
 - **Production-ready local stack**: 6-10 engineer-weeks.
   Adds neural VAD, streaming ASR, stronger model management, Tier-1 budget
-  validation, REST/CLI/UI integration, and opt-in model-backed CI lanes.
+  validation, REST/CLI/UI integration, and provisioned model-backed CI lanes.
 - **Ongoing maintenance**: provider/model updates, benchmark corpus expansion,
   and platform-specific audio validation.
 
@@ -116,8 +116,10 @@ Required tests:
 
 - Unit tests for model manifest, cache path, missing model errors, and option
   parsing.
-- Integration test using a generated clean voice WAV and a configured fixture
-  model or explicitly skipped-by-default slow lane.
+- Integration test using generated clean voice audio and either configured
+  fixture models in default CI or the provisioned real-model lane in
+  `just test-voice-local-models`; no ignored tests or environment-variable skip
+  gates.
 - CLI test for `ah voice transcribe --backend whisper-local --file ...`.
 - `ah task --voice-prompt-file` integration test using mock task manager and
   verifying the transcribed prompt is the launched task content.
@@ -188,7 +190,8 @@ Required tests:
 - Fixture streaming ASR backend contract tests.
 - Backpressure and cancellation tests.
 - Partial/final transcript ordering tests.
-- Optional model-backed integration lane with explicit artifact logs and metrics.
+- Provisioned model-backed integration lane with explicit artifact logs and
+  metrics.
 
 ## Milestone L7 - End-To-End Local Voice Pipeline
 
@@ -293,5 +296,6 @@ Local backend support is complete when:
 - Benchmarks produce JSON and Markdown evidence for every configured backend.
 - The default Tier-1 resident daemon still stays within the existing memory
   budget when voice is idle.
-- All slow/model-backed tests are available through explicit test targets, while
-  the default CI path still has meaningful fixture-backed integration coverage.
+- All slow/model-backed tests are available through explicit provisioning test
+  targets, while the default CI path still has meaningful fixture-backed
+  integration coverage.

@@ -1054,6 +1054,15 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
 test-rust-package pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
+# Download and validate local voice model caches.
+voice-models *args:
+    python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
+
+# Run the real local TTS-to-ASR loop against provisioned Piper and Whisper models.
+test-voice-local-models *args:
+    python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile real-loop
+    "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-voice --features local-whisper --profile single -E "test(/provisioned_real_loop_model_cache_is_complete|local_piper_tts_audio_is_recognized_by_local_whisper/)" {{args}}'
+
 # Run TUI in-process harness tests (fast, parallelizable)
 # Exercises the render→hit-test→click cycle via DashboardTestHarness
 test-tui-harness *args: build-rust-test-binaries
@@ -5630,6 +5639,11 @@ computer-use-linux-substrate:
 # Run the unified E2E test
 test-unified-e2e *args:
     AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e {{args}}
+
+# Run the mock-LLM-driven voice dialogue E2E against provisioned local models.
+test-unified-voice-audio *args:
+    python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile real-loop
+    AH_UNIFIED_E2E=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p unified-e2e --features local-voice-models --test voice_audio_channels --profile single {{args}}'
 
 # Run the Complete REST focused E2E harness suite
 test-complete-rest-e2e *args:

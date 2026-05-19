@@ -8,6 +8,9 @@ edition = "2021"
 license = "AGPL-3.0-only"
 publish = false
 
+[features]
+local-voice-models = ["ah-voice/local-whisper"]
+
 [dependencies]
 ah-core = { workspace = true }
 ah-rest-server = { workspace = true }
@@ -35,6 +38,10 @@ ah-local-db = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
+ah-voice = { workspace = true, default-features = false }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+serial_test = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 

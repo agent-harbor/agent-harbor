@@ -156,6 +156,7 @@ impl WhisperLocalProvider {
         model_path: &Path,
         model_metadata: Option<&'static WhisperModelMetadata>,
     ) -> Result<Self> {
+        whisper_rs::install_logging_hooks();
         if let Some(metadata) = model_metadata {
             verify_model_checksum(model_path, metadata)?;
         }

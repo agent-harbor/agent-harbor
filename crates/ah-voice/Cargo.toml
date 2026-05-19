@@ -42,8 +42,8 @@ workspace = true
 optional = true
 features = ["multipart"]
 
-# Opt-in only: compiling this feature runs sherpa-onnx-sys, whose build script
-# may download native Sherpa ONNX archives unless SHERPA_ONNX_LIB_DIR or
+# Feature-gated: compiling this feature runs sherpa-onnx-sys, whose build
+# script may download native Sherpa ONNX archives unless SHERPA_ONNX_LIB_DIR or
 # SHERPA_ONNX_ARCHIVE_DIR points at local artifacts.
 [dependencies.sherpa-onnx]
 version = "1.13.2"
@@ -62,7 +62,8 @@ cloud-whisper = ["dep:reqwest"]
 communication-channel = ["dep:ah-core"]
 semantic-index = ["dep:ah-semantic-index"]
 neural-vad-onnx = ["dep:ort"]
-streaming-sherpa-onnx = ["dep:sherpa-onnx"]
+sherpa-onnx-runtime = ["dep:sherpa-onnx"]
+streaming-sherpa-onnx = ["sherpa-onnx-runtime"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

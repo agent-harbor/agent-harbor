@@ -22,7 +22,7 @@ use chrono::Utc;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
 
 /// In-memory registry of task-associated context files declared at task
 /// creation time via `CreateTaskRequest.taskContextFiles`.
@@ -316,6 +316,81 @@ pub struct VoiceAlwaysOnSessionSnapshot {
     pub closed_segments: usize,
 }
 
+pub(crate) type RestVoiceCallSession =
+    ah_voice::VoiceCallSession<Box<dyn ah_voice::VoiceCallResponder>>;
+type SharedRestVoiceCallSession = Arc<Mutex<RestVoiceCallSession>>;
+
+/// Bounded in-memory store for persistent voice-call bridge sessions.
+#[derive(Default)]
+pub struct VoiceCallStore {
+    inner: Mutex<HashMap<String, SharedRestVoiceCallSession>>,
+}
+
+impl VoiceCallStore {
+    /// Maximum number of concurrently tracked voice-call bridge sessions.
+    pub const MAX_CALLS: usize = 32;
+
+    /// Create a new empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a new call session. Returns an error when the bounded store is full.
+    pub(crate) async fn insert(
+        &self,
+        call_id: String,
+        session: RestVoiceCallSession,
+    ) -> Result<(), String> {
+        let mut guard = self.inner.lock().await;
+        if guard.len() >= Self::MAX_CALLS {
+            return Err(format!(
+                "too many voice call sessions; maximum is {}",
+                Self::MAX_CALLS
+            ));
+        }
+        guard.insert(call_id, Arc::new(Mutex::new(session)));
+        Ok(())
+    }
+
+    /// Remove and return one call session.
+    pub(crate) async fn remove(&self, call_id: &str) -> Option<SharedRestVoiceCallSession> {
+        let mut guard = self.inner.lock().await;
+        guard.remove(call_id)
+    }
+
+    /// Push one audio chunk into an active call.
+    pub(crate) async fn push_chunk(
+        &self,
+        call_id: &str,
+        chunk: ah_voice::VoiceCallAudioChunk,
+    ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, bool)>> {
+        let session = {
+            let guard = self.inner.lock().await;
+            guard.get(call_id).cloned()?
+        };
+        let mut session = session.lock().await;
+        Some(
+            async {
+                let events = session.push_chunk(chunk).await?;
+                let closed = session.is_closed();
+                Ok((events, closed))
+            }
+            .await,
+        )
+    }
+
+    /// Remove and finish an active call.
+    pub(crate) async fn finish(
+        &self,
+        call_id: &str,
+        reason: ah_voice::VoiceCallEndReason,
+    ) -> Option<ah_voice::Result<Vec<ah_voice::VoiceCallEvent>>> {
+        let session = self.remove(call_id).await?;
+        let mut session = session.lock().await;
+        Some(session.finish(reason).await)
+    }
+}
+
 /// Shared server state
 #[derive(Clone)]
 pub struct AppState {
@@ -404,4 +479,7 @@ pub struct AppState {
 
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,
+
+    /// Bounded store for persistent voice-call bridge sessions.
+    pub voice_calls: Arc<VoiceCallStore>,
 }

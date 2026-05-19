@@ -119,6 +119,7 @@ impl PassthroughRecorderTestHarness {
             sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
             voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
+            voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

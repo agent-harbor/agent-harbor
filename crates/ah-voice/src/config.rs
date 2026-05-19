@@ -5,7 +5,14 @@
 
 use crate::fixtures::{FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID};
 use crate::privacy::VoicePrivacyConfig;
-use crate::sherpa_onnx_streaming::SHERPA_ONNX_STREAMING_ASR_ID;
+use crate::sherpa_onnx_offline::{
+    NVIDIA_PARAKEET_TDT_ASR_ID, SHERPA_ONNX_OFFLINE_TRANSDUCER_ASR_ID,
+};
+use crate::sherpa_onnx_streaming::{
+    NVIDIA_NEMOTRON_STREAMING_ASR_ID, NVIDIA_PARAKEET_UNIFIED_STREAMING_ASR_ID,
+    SHERPA_ONNX_STREAMING_ASR_ID,
+};
+use crate::sherpa_onnx_tts::{KITTEN_TTS_ID, KOKORO_TTS_ID, SHERPA_ONNX_TTS_ID};
 use crate::tts::{PIPER_TTS_ID, SYSTEM_TTS_ID};
 use crate::vad::{ONNX_VAD_ID, THRESHOLD_VAD_ID};
 use crate::whisper_local::WHISPER_LOCAL_BACKEND_ID;
@@ -94,15 +101,23 @@ pub struct VoiceBackendDefinition {
     #[serde(default)]
     pub context_hints: Vec<String>,
     pub runtime: Option<String>,
+    pub model_type: Option<String>,
+    pub model_family: Option<String>,
     pub encoder: Option<PathBuf>,
     pub decoder: Option<PathBuf>,
     pub joiner: Option<PathBuf>,
+    pub vocoder: Option<PathBuf>,
+    pub voices: Option<PathBuf>,
+    pub lexicon: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub dict_dir: Option<PathBuf>,
     pub tokens: Option<PathBuf>,
     pub provider: Option<String>,
     pub num_threads: Option<usize>,
     pub sample_rate_hz: Option<u32>,
     pub decoding_method: Option<String>,
     pub voice: Option<String>,
+    pub speaker_id: Option<i32>,
     pub transcript: Option<String>,
     pub service: Option<String>,
     pub browser_profile: Option<String>,
@@ -214,13 +229,27 @@ fn validate_backend(
 pub fn is_supported_asr_backend_id(backend_id: &str) -> bool {
     matches!(
         backend_id,
-        FIXTURE_ASR_ID | WHISPER_LOCAL_BACKEND_ID | SHERPA_ONNX_STREAMING_ASR_ID
+        FIXTURE_ASR_ID
+            | WHISPER_LOCAL_BACKEND_ID
+            | SHERPA_ONNX_STREAMING_ASR_ID
+            | NVIDIA_NEMOTRON_STREAMING_ASR_ID
+            | NVIDIA_PARAKEET_UNIFIED_STREAMING_ASR_ID
+            | SHERPA_ONNX_OFFLINE_TRANSDUCER_ASR_ID
+            | NVIDIA_PARAKEET_TDT_ASR_ID
     )
 }
 
 /// Return whether a TTS backend id is available in the default build.
 pub fn is_supported_tts_backend_id(backend_id: &str) -> bool {
-    matches!(backend_id, FIXTURE_TTS_ID | SYSTEM_TTS_ID | PIPER_TTS_ID)
+    matches!(
+        backend_id,
+        FIXTURE_TTS_ID
+            | SYSTEM_TTS_ID
+            | PIPER_TTS_ID
+            | SHERPA_ONNX_TTS_ID
+            | KOKORO_TTS_ID
+            | KITTEN_TTS_ID
+    )
 }
 
 /// Return whether a VAD backend id is available in the default build.

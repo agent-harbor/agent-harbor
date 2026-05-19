@@ -184,11 +184,6 @@ pub fn model_metadata(model: WhisperModel) -> Option<&'static WhisperModelMetada
 
 /// Get the default cache directory for Whisper models.
 pub fn model_cache_dir() -> PathBuf {
-    // Use $AH_WHISPER_MODEL_DIR if set, otherwise fall back to platform cache dir
-    if let Ok(dir) = std::env::var("AH_WHISPER_MODEL_DIR") {
-        return PathBuf::from(dir);
-    }
-
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("ah/whisper-models")
@@ -335,30 +330,15 @@ mod tests {
     }
 
     #[test]
-    fn test_model_cache_dir_env_override() {
-        let original = std::env::var("AH_WHISPER_MODEL_DIR").ok();
-        std::env::set_var("AH_WHISPER_MODEL_DIR", "/tmp/test-whisper");
-        assert_eq!(model_cache_dir(), PathBuf::from("/tmp/test-whisper"));
-
-        // Restore
-        match original {
-            Some(val) => std::env::set_var("AH_WHISPER_MODEL_DIR", val),
-            None => std::env::remove_var("AH_WHISPER_MODEL_DIR"),
-        }
-    }
-
-    #[test]
     fn test_cached_model_path_missing() {
-        // Point to a directory that won't have models
-        std::env::set_var("AH_WHISPER_MODEL_DIR", "/tmp/ah-voice-test-nonexistent");
-        assert!(cached_model_path(WhisperModel::Tiny).is_none());
-        std::env::remove_var("AH_WHISPER_MODEL_DIR");
+        let temp_dir = tempfile::tempdir().expect("create empty model cache");
+        assert!(cached_model_path_in(WhisperModel::Tiny, temp_dir.path()).is_none());
     }
 
     #[test]
     fn test_ensure_model_missing_gives_instructions() {
-        std::env::set_var("AH_WHISPER_MODEL_DIR", "/tmp/ah-voice-test-nonexistent-2");
-        let err = ensure_model(WhisperModel::Tiny).unwrap_err();
+        let temp_dir = tempfile::tempdir().expect("create empty model cache");
+        let err = ensure_model_in(WhisperModel::Tiny, temp_dir.path()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("curl"),
@@ -368,16 +348,13 @@ mod tests {
             msg.contains("ggml-tiny.bin"),
             "Error should mention model file: {msg}"
         );
-        std::env::remove_var("AH_WHISPER_MODEL_DIR");
     }
 
     #[test]
     fn test_model_path() {
-        std::env::set_var("AH_WHISPER_MODEL_DIR", "/tmp/test-model-path");
         assert_eq!(
-            model_path(WhisperModel::Tiny),
+            model_path_in(WhisperModel::Tiny, "/tmp/test-model-path"),
             PathBuf::from("/tmp/test-model-path/ggml-tiny.bin")
         );
-        std::env::remove_var("AH_WHISPER_MODEL_DIR");
     }
 }
