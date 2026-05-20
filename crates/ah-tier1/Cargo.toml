@@ -68,6 +68,14 @@ tokio = { workspace = true, features = [
 pkg-config = { workspace = true }
 slint-build = { workspace = true }
 
+# objc 0.2 macros emit `#[cfg_attr(feature = "cargo-clippy", ...)]` (legacy
+# convention from before clippy switched to `cfg(clippy)`). Declare the
+# feature here so the macro expansion doesn't trip `unexpected_cfgs`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+  'cfg(feature, values("cargo-clippy"))',
+] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
 libc = { workspace = true }

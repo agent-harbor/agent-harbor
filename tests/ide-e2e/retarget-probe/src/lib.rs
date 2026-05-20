@@ -1010,6 +1010,7 @@ fn error_codes(preflight: &PreflightReport) -> Vec<ErrorCodeObservation> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn kernel_release() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|value| value.trim().to_string())

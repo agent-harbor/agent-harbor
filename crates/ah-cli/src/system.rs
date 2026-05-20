@@ -165,6 +165,7 @@ impl SystemCommands {
 /// Result of one prerequisite check.  `ok` is true when the check passed
 /// (the prerequisite is satisfied); `detail` is a short, actionable
 /// description shown to the user regardless of outcome.
+#[cfg(target_os = "linux")]
 struct CheckResult {
     label: &'static str,
     ok: bool,

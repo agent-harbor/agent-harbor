@@ -196,6 +196,9 @@ fn open_window(
 }
 
 fn open_bare_terminal(cwd: &Path, title: &str, command_line: &str) -> Result<()> {
+    // `title` is used only by the Linux/Unix terminal branch below.
+    #[cfg(target_os = "macos")]
+    let _ = title;
     #[cfg(target_os = "macos")]
     {
         let script = format!(

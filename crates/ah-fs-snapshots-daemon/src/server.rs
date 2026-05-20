@@ -321,7 +321,7 @@ async fn handle_client(
         "Handling new client connection"
     );
 
-    use nix::sys::socket::{ControlMessageOwned, MsgFlags, getsockopt, recvmsg, sockopt};
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
     use std::io::IoSliceMut;
     use std::os::unix::io::AsRawFd;
 
@@ -330,31 +330,40 @@ async fn handle_client(
     // requesting user — without this, the daemon's systemd unit (which
     // strips SUDO_USER) leaves clones owned by root, and the sandbox's
     // user namespace sees them as `nobody` and blocks writes.
-    let peer_cred: Option<PeerCred> = match getsockopt(&socket, sockopt::PeerCredentials) {
-        Ok(cred) => {
-            debug!(
-                operation = "handle_client_peer_cred",
-                session_id = %session_id,
-                peer_uid = cred.uid(),
-                peer_gid = cred.gid(),
-                peer_pid = cred.pid(),
-                "Captured peer credentials from socket"
-            );
-            Some(PeerCred {
-                uid: cred.uid(),
-                gid: cred.gid(),
-            })
-        }
-        Err(e) => {
-            warn!(
-                operation = "handle_client_peer_cred_failed",
-                session_id = %session_id,
-                error = %e,
-                "Failed to read peer credentials; privileged ops will fall back to SUDO_USER env"
-            );
-            None
+    //
+    // SO_PEERCRED is Linux-only. On macOS the privileged-ops paths that
+    // use this (btrfs clone) don't apply, so leave peer_cred as None.
+    #[cfg(target_os = "linux")]
+    let peer_cred: Option<PeerCred> = {
+        use nix::sys::socket::{getsockopt, sockopt};
+        match getsockopt(&socket, sockopt::PeerCredentials) {
+            Ok(cred) => {
+                debug!(
+                    operation = "handle_client_peer_cred",
+                    session_id = %session_id,
+                    peer_uid = cred.uid(),
+                    peer_gid = cred.gid(),
+                    peer_pid = cred.pid(),
+                    "Captured peer credentials from socket"
+                );
+                Some(PeerCred {
+                    uid: cred.uid(),
+                    gid: cred.gid(),
+                })
+            }
+            Err(e) => {
+                warn!(
+                    operation = "handle_client_peer_cred_failed",
+                    session_id = %session_id,
+                    error = %e,
+                    "Failed to read peer credentials; privileged ops will fall back to SUDO_USER env"
+                );
+                None
+            }
         }
     };
+    #[cfg(not(target_os = "linux"))]
+    let peer_cred: Option<PeerCred> = None;
 
     let mut raw_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
     let mut initial_bytes: Vec<u8> = Vec::new();

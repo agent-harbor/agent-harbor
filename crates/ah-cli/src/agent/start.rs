@@ -483,8 +483,9 @@ pub fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn default_allow_kvm() -> bool {
-    cfg!(target_os = "linux") && Path::new("/dev/kvm").exists()
+    Path::new("/dev/kvm").exists()
 }
 
 /// Resolve the effective starting point from `ah agent start` CLI flags.

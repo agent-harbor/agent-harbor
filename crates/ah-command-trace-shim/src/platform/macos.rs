@@ -16,6 +16,7 @@ use tracing::info;
 
 // Kept for the historical macOS tests that probe the decision rules
 // directly. New callers should use `core::compute_init_decisions`.
+#[allow(dead_code)]
 const DISABLE_AUTO_PROPAGATION_ENV: &str = ENV_DISABLE_AUTO_PROPAGATION;
 const HIDE_PRELOAD_ENV: &str = ENV_HIDE_PRELOAD;
 const HIDE_PRELOAD_SKIP_COUNT_ENV: &str = ENV_HIDE_PRELOAD_SKIP_COUNT;
@@ -93,6 +94,7 @@ fn preload_hide_debug_log_path() -> Option<String> {
         .map(|outdir| format!("{outdir}/native-connect-redirect.log"))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn should_enable_auto_propagation(
     disable_flag_present: bool,
     preload_hide_skip_count: usize,

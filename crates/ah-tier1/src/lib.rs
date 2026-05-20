@@ -13,10 +13,9 @@ use std::{
     env,
     ffi::OsString,
     future::Future,
-    io::{BufRead, BufReader},
     path::PathBuf,
     pin::Pin,
-    process::{Child, Command, Stdio},
+    process::Command,
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -26,14 +25,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+use std::{
+    io::{BufRead, BufReader},
+    process::{Child, Stdio},
+};
+
 use ah_core::task_manager::{TaskLaunchParams, TaskLaunchResult, TaskManager};
 use anyhow::{Context, anyhow};
 #[cfg(target_os = "linux")]
 use futures::StreamExt;
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{Code, HotKey, Modifiers},
-};
+#[cfg(target_os = "linux")]
+use global_hotkey::hotkey::{Code, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 mod animation;
@@ -4005,7 +4009,8 @@ impl Drop for RegisteredHotKey {
 }
 
 enum MeasurementHotKey {
-    GlobalHotKey(RegisteredHotKey),
+    // Field held purely for its Drop side effect (unregisters the hotkey).
+    GlobalHotKey(#[allow(dead_code)] RegisteredHotKey),
     #[cfg(target_os = "linux")]
     KwinWayland(KwinWaylandMeasurementHotKey),
 }
@@ -4521,6 +4526,7 @@ mod native_window {
     use objc::{
         msg_send,
         runtime::{NO, Object},
+        sel, sel_impl,
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -4546,10 +4552,9 @@ mod native_window {
     }
 
     pub fn configure_launcher_window(window: &slint::Window) -> anyhow::Result<()> {
-        let handle = window
-            .window_handle()
-            .window_handle()
-            .context("failed to read Slint raw window handle")?;
+        let slint_handle = window.window_handle();
+        let handle =
+            slint_handle.window_handle().context("failed to read Slint raw window handle")?;
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
             return Err(anyhow!(
                 "expected AppKit raw window handle for macOS launcher window"

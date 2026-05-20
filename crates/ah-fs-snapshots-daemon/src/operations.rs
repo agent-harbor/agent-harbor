@@ -272,14 +272,27 @@ async fn sync_source_before_snapshot(source: &str) {
     };
     let mp_for_task = mountpoint.clone();
     let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let file = std::fs::File::open(&mp_for_task)?;
-        // syncfs() syncs all writes on the filesystem containing the fd.
-        let rc = unsafe { libc::syncfs(file.as_raw_fd()) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let file = std::fs::File::open(&mp_for_task)?;
+            // syncfs() syncs all writes on the filesystem containing the fd.
+            let rc = unsafe { libc::syncfs(file.as_raw_fd()) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            // syncfs(2) is Linux-only. Other platforms fall through to the
+            // global sync(2) below by reporting an error here.
+            let _ = &mp_for_task;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "syncfs is Linux-only",
+            ))
+        }
     })
     .await;
     match result {
