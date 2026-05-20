@@ -160,10 +160,11 @@ in aggregate execution. On 2026-05-20:
 `scripts/probe_agent_fault_matrix.py` is a thin runner over the same transparent credential-reload
 probe. It defaults to the active agent set and HTTP 429, 500, and 505, then emits JSON rows with
 `client_inference_retry_detected`, `inference_attempts_after_fault`, and credential-reread fields.
-Use it for broad smoke coverage, then rerun individual rows with provider-specific fault payloads
-when a status is payload-sensitive. The lower-level probe now marks every captured backend attempt
-with `is_inference` so future summaries can separate true model-call retries from telemetry or setup
-requests that happen after the injected fault.
+Pass `--output <path>` to persist the JSON summary. Use it for broad smoke coverage, then rerun
+individual rows with provider-specific fault payloads when a status is payload-sensitive. The
+lower-level probe now marks every captured backend attempt with `is_inference` so future summaries
+can separate true model-call retries from telemetry or setup requests that happen after the injected
+fault.
 
 Current results:
 
@@ -177,6 +178,19 @@ Current results:
 | 2026-05-20 | Goose `1.28.0`                    | `~/.config/goose/secrets.yaml`       | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every retry reused the primary bearer fingerprint.                  | Cached in memory.                           |
 | 2026-05-20 | Cursor Agent `2026.04.08-a41fba1` | `~/.config/cursor/auth.json`         | HTTP 500             | 24 backend hits; after the `RunSSE` fault and auth-file rewrite, the retry and follow-up requests reused the primary bearer fingerprint. | Cached in memory.                           |
 | 2026-05-20 | GitHub Copilot CLI `1.0.40`       | `GITHUB_ASKPASS` helper backing file | HTTP 500             | After a GitHub-like `/models` fault and token-file rewrite, the `/models` retry reused the primary bearer fingerprint.                   | Cached in memory.                           |
+
+Generic HTTP 505 matrix results:
+
+| Date       | Command                                               | Agent        | Post-fault inference retry | Credential reread result                                           |
+| ---------- | ----------------------------------------------------- | ------------ | -------------------------- | ------------------------------------------------------------------ |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Codex CLI    | Yes, 12 attempts           | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Claude Code  | Yes, 2 attempts            | Dynamic reread after one stale retry; alternate seen on attempt 4. |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Qwen Code    | Yes, 3 attempts            | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Gemini CLI   | Yes, 1 attempt             | Static process credential; primary key reused.                     |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | OpenCode     | Yes, 1 attempt             | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Goose        | Yes, 3 attempts            | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Cursor Agent | Yes, 1 attempt             | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Copilot CLI  | Yes, 1 attempt             | No reread; primary bearer reused; child timed out.                 |
 
 Codex command:
 
