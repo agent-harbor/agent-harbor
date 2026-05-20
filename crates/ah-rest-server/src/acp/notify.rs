@@ -9,8 +9,10 @@ use agent_client_protocol::{
     ClientRequest, Error, Id, MessageHandler, StreamMessage, StreamMessageContent,
     StreamMessageDirection,
 };
-use futures::io::{empty, sink};
+use futures::io::{AsyncRead, sink};
 use serde_json::{Value, json};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::LocalSet;
 
@@ -42,8 +44,11 @@ impl Notifier {
                 let local = LocalSet::new();
                 local
                     .run_until(async move {
-                        // Incoming stream never yields; we only use the notify path.
-                        let pending = empty();
+                        // Incoming stream never yields or EOFs; we only use the
+                        // notify path. Using an EOF reader lets the SDK IO task
+                        // exit before queued notifications are encoded under
+                        // scheduler contention.
+                        let pending = PendingRead;
                         let sink = sink();
                         let (conn, io_task) =
                             AgentSideConnection::new(NullAgent, sink, pending, |fut| {
@@ -183,6 +188,18 @@ fn id_to_value(id: &Id) -> Value {
         Id::Null => Value::Null,
         Id::Number(n) => json!(n),
         Id::Str(s) => Value::String(s.clone()),
+    }
+}
+
+struct PendingRead;
+
+impl AsyncRead for PendingRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Pending
     }
 }
 

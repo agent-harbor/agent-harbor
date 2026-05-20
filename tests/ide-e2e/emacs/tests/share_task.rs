@@ -92,11 +92,13 @@ async fn scenario_emacs_share_task() -> Result<()> {
          (read-text (with-temp-buffer
                       (insert-file-contents (expand-file-name "imports/remote.txt" mount-path))
                       (buffer-string)))
-         (status (agent-harbor-rest-branch-status-raw branch-id)))
+         (status (agent-harbor-rest-branch-status-raw branch-id))
+         (manifest (agent-harbor-rest-agentfs-branch-manifest branch-id)))
     (agent-harbor-e2e-print-json
      `((result . ,result)
        (readText . ,read-text)
-       (status . ,status)))))
+       (status . ,status)
+       (manifest . ,manifest)))))
 "#,
             url_json = serde_json::to_string(share_url)?,
         ),
@@ -108,13 +110,37 @@ async fn scenario_emacs_share_task() -> Result<()> {
         Some("remote branch import ok\nsource=loopback\n"),
         "opening the share URL on the second daemon should import the snapshot: {imported}"
     );
+    let manifest_entries = imported["manifest"]["entries"]
+        .as_array()
+        .with_context(|| format!("manifest entries should be an array: {imported}"))?;
     assert!(
-        imported["status"]["import"]["verifiedBlobs"]
-            .as_array()
-            .context("verifiedBlobs should be an array")?
+        manifest_entries
             .iter()
-            .any(|blob| blob["hash"].as_str() == Some(remote.remote_hash.as_str())),
-        "imported file hashes should match the shared branch: {imported}, remote={remote:?}"
+            .any(|entry| entry["path"].as_str() == Some("imports/remote.txt")
+                && entry["hash"].as_str() == Some(remote.remote_hash.as_str())),
+        "imported manifest should preserve the shared file hash: {imported}, remote={remote:?}"
+    );
+    let import = &imported["status"]["import"];
+    assert!(
+        import.is_object(),
+        "full-AHR share import should expose import evidence: {imported}"
+    );
+    assert_eq!(
+        import["sourceBlobRequests"].as_u64(),
+        Some(0),
+        "full-AHR share import must not lazy-fetch source blobs: {imported}"
+    );
+    assert!(
+        import["localBlobHits"].as_u64().unwrap_or_default() > 0,
+        "full-AHR share import should serve reads from receiver-local carried blobs: {imported}"
+    );
+    assert!(
+        import["snapshotIndexEntries"].as_u64().unwrap_or_default() > 0,
+        "full-AHR share import should expose snapshot index evidence: {imported}"
+    );
+    assert!(
+        import["errors"].is_null() || import["errors"].as_array().is_some_and(Vec::is_empty),
+        "full-AHR share import should not record lazy fetch errors: {imported}"
     );
 
     receiver.shutdown().await?;

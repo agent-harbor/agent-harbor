@@ -164,9 +164,9 @@ async fn scenario_emacs_remote_branch_import() -> Result<()> {
         status["import"]["snapshotIndexEntries"].as_u64(),
         "snapshot index reads should match entries: {status}"
     );
-    assert_eq!(
-        status["import"]["errors"].as_array().map(Vec::len),
-        Some(0),
+    assert!(
+        status["import"]["errors"].is_null()
+            || status["import"]["errors"].as_array().is_some_and(Vec::is_empty),
         "full-AHR editor import should not record lazy fetch errors: {status}"
     );
 

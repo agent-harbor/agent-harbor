@@ -634,19 +634,18 @@ fn install_emacs_spacemacs(plan: &EmacsInstallPlan) -> Result<()> {
 }
 
 fn run_emacs_package_install(plan: &EmacsInstallPlan) -> Result<()> {
+    let archive_name = plan.melpa_channel.archive_name();
+    let archive_location = escape_elisp_string(&emacs_package_archive_location(&plan.melpa_url)?);
     let expression = format!(
         r#"(progn
   (require 'package)
   (setq package-check-signature nil)
-  (add-to-list 'package-archives '("{}" . "{}") t)
+  (setq package-archives '(("{}" . "{}")))
   (package-initialize)
   (package-refresh-contents)
   (unless (package-installed-p '{})
     (package-install '{})))"#,
-        plan.melpa_channel.archive_name(),
-        emacs_package_archive_location(&plan.melpa_url)?,
-        EMACS_PACKAGE_NAME,
-        EMACS_PACKAGE_NAME
+        archive_name, archive_location, EMACS_PACKAGE_NAME, EMACS_PACKAGE_NAME
     );
     let output = Command::new(&plan.emacs_binary)
         .arg("--quick")
