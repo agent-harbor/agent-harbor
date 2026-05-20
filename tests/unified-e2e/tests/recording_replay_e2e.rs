@@ -105,12 +105,6 @@ fn ensure_recording_replay_ah_binary() -> PathBuf {
 // SSE helpers (same as ultimate_e2e)
 // =============================================================================
 
-fn bytes_field_to_string(value: &serde_json::Value) -> Option<String> {
-    let arr = value.as_array()?;
-    let bytes: Vec<u8> = arr.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).collect();
-    Some(String::from_utf8_lossy(&bytes).to_string())
-}
-
 async fn read_sse_events(http: &reqwest::Client, events_url: &str) -> String {
     let sse_result =
         tokio::time::timeout(Duration::from_secs(2), http.get(events_url).send()).await;
@@ -1386,6 +1380,7 @@ async fn test_extended_pipeline_recording() {
     // marker on non-root session streams.
     let mut session_ids: Vec<String> = initial_session_ids.clone();
     let mut session_event_counts: HashMap<String, usize> = HashMap::new();
+    let mut session_statuses: HashMap<String, String> = HashMap::new();
     let mut found_development_complete = false;
     let start_time = Instant::now();
     let deadline = start_time + Duration::from_secs(120);
@@ -1407,6 +1402,10 @@ async fn test_extended_pipeline_recording() {
                                 session_ids.push(id.to_string());
                                 debug!("Discovered session: {}", id);
                             }
+                            if let Some(status) = item["status"].as_str() {
+                                session_statuses
+                                    .insert(id.to_string(), status.to_ascii_lowercase());
+                            }
                         }
                     }
                 }
@@ -1426,8 +1425,13 @@ async fn test_extended_pipeline_recording() {
         }
 
         let enough_sessions = session_ids.len() >= MIN_EXPECTED_SESSIONS;
-        let signature = session_poll_signature(&session_ids, &session_event_counts);
-        if found_development_complete && enough_sessions {
+        let startup_session_completed = matches!(
+            session_statuses.get(&startup_session_id).map(String::as_str),
+            Some("completed")
+        );
+        let signature =
+            session_poll_signature(&session_ids, &session_event_counts, &session_statuses);
+        if found_development_complete && enough_sessions && startup_session_completed {
             if last_poll_signature.as_deref() == Some(signature.as_str()) {
                 let stable_from = stable_since.get_or_insert_with(Instant::now);
                 if stable_from.elapsed() >= SESSION_QUIET_PERIOD {
@@ -1442,9 +1446,10 @@ async fn test_extended_pipeline_recording() {
         last_poll_signature = Some(signature);
 
         info!(
-            "Phase 1: Polling... sessions={}, development_complete={}, stable_for_ms={}, remaining={:.0}s",
+            "Phase 1: Polling... sessions={}, development_complete={}, startup_completed={}, stable_for_ms={}, remaining={:.0}s",
             session_ids.len(),
             found_development_complete,
+            startup_session_completed,
             stable_since.map(|since| since.elapsed().as_millis()).unwrap_or(0),
             (deadline - Instant::now()).as_secs_f64()
         );
@@ -1459,9 +1464,26 @@ async fn test_extended_pipeline_recording() {
     );
 
     assert!(
+        session_ids.len() >= MIN_EXPECTED_SESSIONS,
+        "Expected at least {MIN_EXPECTED_SESSIONS} sessions before replay shutdown, got {}. Sessions: {:?}, statuses: {:?}",
+        session_ids.len(),
+        session_ids,
+        session_statuses
+    );
+
+    assert!(
+        matches!(
+            session_statuses.get(&startup_session_id).map(String::as_str),
+            Some("completed")
+        ),
+        "Startup session {startup_session_id} did not complete before replay shutdown. Statuses: {:?}",
+        session_statuses
+    );
+
+    assert!(
         found_development_complete,
-        "DEVELOPMENT_COMPLETE not found after 120s. Sessions: {:?}",
-        session_ids
+        "DEVELOPMENT_COMPLETE not found after 120s. Sessions: {:?}, events: {:?}, statuses: {:?}",
+        session_ids, session_event_counts, session_statuses
     );
 
     // Phase 2: Stop and verify
