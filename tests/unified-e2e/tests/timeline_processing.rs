@@ -196,16 +196,21 @@ fn test_multi_phase_scenario_parses() {
     let scenario: Scenario = serde_yaml::from_str(MULTI_PHASE_LOOP_SCENARIO)
         .expect("Failed to parse multi-phase-loop scenario");
 
-    // All 5 roles must be present in server.roles
+    // The scenario assigns each milestone its own deterministic mock role so
+    // the loop driver cannot accidentally reuse stale responses across phases.
     let server = scenario.server.as_ref().expect("server config should be present");
     let roles = server.roles.as_ref().expect("roles should be present");
 
     let expected_roles = [
         "manager_agent",
-        "implementation",
-        "coordinator",
-        "reviewer_code_quality",
-        "supervisor",
+        "implementation_m0",
+        "implementation_m1",
+        "coordinator_m0",
+        "coordinator_m1",
+        "reviewer_code_quality_m0",
+        "reviewer_code_quality_m1",
+        "supervisor_m0",
+        "supervisor_m1",
     ];
     for role_name in &expected_roles {
         assert!(
@@ -213,7 +218,11 @@ fn test_multi_phase_scenario_parses() {
             "Missing role in server.roles: {role_name}"
         );
     }
-    assert_eq!(roles.len(), 5, "Should have exactly 5 roles");
+    assert_eq!(
+        roles.len(),
+        expected_roles.len(),
+        "Should have exactly one configured mock role per expected role"
+    );
 
     // Every role should use anthropic API style
     for (name, cfg) in roles {
@@ -224,7 +233,7 @@ fn test_multi_phase_scenario_parses() {
         );
     }
 
-    // Timeline should have role-tagged events for all 5 roles
+    // Timeline should have role-tagged events for every configured role.
     let role_tagged: std::collections::HashSet<&str> =
         scenario.timeline.iter().filter_map(|t| t.role.as_deref()).collect();
     for role_name in &expected_roles {
