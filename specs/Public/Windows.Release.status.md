@@ -9,7 +9,7 @@
 
 - [x] W1. Windows development environment bootstrap
 - [x] W2. Native build toolchain
-- [ ] W3. Windows packaging (CLI, AgentFS, Electron)
+- [x] W3. Windows packaging (CLI, AgentFS, Electron)
 - [ ] W4. End-to-end validation (automated + manual)
 
 ## W1. Windows development environment bootstrap
@@ -52,11 +52,13 @@ unnecessary since native Windows builds work and CI can use Windows runners.
 
 ## W3. Windows packaging (CLI, AgentFS, Electron)
 
-**Status:** Nearly complete — installer config, verification contract, and the
-native CLI build all work. `ah.exe`, `llm-api-proxy.exe`,
-`agentfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` build for
-`x86_64-pc-windows-msvc` via `just build-cli-windows-x64`. Only the tag-push
-CI release job remains.
+**Status:** Done — the native CLI build, the NSIS + MSI installers, the
+verification contract, and the tag-push CI release job all work.
+`ah.exe`, `llm-api-proxy.exe`, `agentfs-winfsp-host.exe`, and
+`ah_sandbox_interpose_shim.dll` build for `x86_64-pc-windows-msvc` via
+`just build-cli-windows-x64`; `just build-electron-windows-nsis` produces
+a 103 MB `Agent Harbor Setup <version>.exe` with the full CLI payload
+bundled under `resources/cli/`.
 
 **Deliverables:**
 
@@ -86,9 +88,11 @@ CI release job remains.
       — 9 tests that lock in `electron-builder.yml`, `installer.nsh`,
       `customSign.cjs`, and Justfile contract; also validates the
       `win-unpacked/resources/cli/` payload when a real build exists)
-- [ ] CI workflow `build-windows` job in `.github/workflows/release.yml`
-      (tag-push job — currently only PR-time `build-electron-windows` exists
-      in `.github/workflows/ci.yml`; release pipeline still TODO)
+- [x] CI workflow `build-windows` job in `.github/workflows/release.yml`
+      (tag-push job: bootstraps the DIY env, builds NSIS + MSI installers,
+      post-signs with Azure Artifact Signing when the secret is configured,
+      uploads `electron-windows-x64`; wired into `publish` and
+      `dry-run-summary`)
 - [x] `ah.exe` actually compiles for `x86_64-pc-windows-msvc`
       (`ah-daemon`'s control-plane RPC was ported from `tokio::net::UnixStream`
       to the cross-platform `ah-ipc` crate — Unix domain sockets on unix,

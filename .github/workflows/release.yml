@@ -1376,6 +1376,106 @@ jobs:
           rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarborFS.provisionprofile || true
 
   # --------------------------------------------------------------------------
+  # Windows Electron installers (.exe NSIS + .msi)
+  #
+  # Builds the Windows desktop app via the DIY toolchain (no Nix), producing
+  # the NSIS one-click-disabled installer and the MSI. The bundled CLI
+  # payload (ah.exe, llm-api-proxy.exe, agentfs-winfsp-host.exe,
+  # ah_sandbox_interpose_shim.dll) is built by `just build-cli-windows-x64`,
+  # which `build-electron-windows-x64` depends on.
+  #
+  # Code signing:
+  #   - When the AZURE_CODE_SIGNING_ENDPOINT secret is configured, the build
+  #     applies the Azure Artifact Signing hook via the CLI override
+  #     `--config.win.signtoolOptions.sign=build-resources/customSign.cjs`.
+  #   - Otherwise the installers are built unsigned (dry-run / fork PRs).
+  # The hook is never hard-wired into electron-builder.yml — see
+  # specs/Public/Packaging.md §Code Signing.
+  # --------------------------------------------------------------------------
+  build-windows:
+    name: Build Windows installers
+    runs-on: windows-latest
+    # Surface the Azure signing endpoint as a job-level env var so the
+    # post-build signing step can gate on it. Secrets cannot be referenced
+    # from a step's own `if:` against its own `env:` block.
+    env:
+      AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache Windows DIY toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\agent-harbor\windows-diy
+          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
+          restore-keys: |
+            windows-diy-${{ runner.arch }}-
+
+      - name: Install required Visual Studio components
+        run: |
+          $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+          $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
+          $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+          $installPath = (& $vswhere -products * -format json | ConvertFrom-Json | Select-Object -First 1).installationPath
+          $args = "modify --installPath `"$installPath`" --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --passive --wait --norestart --includeRecommended"
+          $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
+          Write-Host "VS Installer exited with code: $($proc.ExitCode)"
+
+      - name: Bootstrap Windows DIY environment
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
+
+      - name: Install JS dependencies (DIY env)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "yarn install --immutable"
+
+      - name: Ensure just is available (DIY env)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+
+      - name: Build Windows Electron installers (NSIS + MSI)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-electron-windows-x64"
+
+      # Post-build Authenticode signing. `sign-windows-local.sh` auto-selects
+      # Azure Artifact Signing mode when AZURE_CODE_SIGNING_ENDPOINT is set
+      # (it signs the already-built .exe/.msi via signtool + the Azure dlib).
+      # Skipped on dry-runs and forks where the secret is absent — the
+      # installers are still produced, just unsigned.
+      - name: Sign Windows installers (Azure Artifact Signing)
+        if: ${{ env.AZURE_CODE_SIGNING_ENDPOINT != '' }}
+        env:
+          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "bash scripts/sign-windows-local.sh"
+
+      - name: Collect Windows artifacts
+        run: |
+          $version = node -p "require('./electron-app/package.json').version"
+          $releaseDir = Join-Path "electron-app/release" $version
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          if (-not (Test-Path $releaseDir)) {
+            throw "Release directory not found: $releaseDir"
+          }
+          Get-ChildItem -Path $releaseDir -Recurse -File |
+            Where-Object { $_.Extension -in @(".exe", ".msi") } |
+            Copy-Item -Destination dist -Force
+          Write-Host "Collected Windows artifacts:"
+          Get-ChildItem dist
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-windows-x64
+          path: dist/*
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
   # Verify Linux Packages in Containers
   #
   # After building the Linux packages, run container-based installation tests
@@ -1690,6 +1790,7 @@ jobs:
         verify-electron-linux,
         build-docker-amd64,
         build-macos,
+        build-windows,
         stage-homebrew-tap-release-assets,
         build-and-upload-repos,
         generate-install-script,
@@ -1742,6 +1843,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: macos-cli-tarball
+          path: dist/
+
+      - name: Download Windows installers
+        if: needs.build-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-windows-x64
           path: dist/
 
       - name: Download install script
@@ -1859,6 +1967,7 @@ jobs:
         build-electron-linux-x64,
         build-docker-amd64,
         build-macos,
+        build-windows,
         generate-install-script,
       ]
     if: >-
