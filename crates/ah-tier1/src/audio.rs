@@ -385,7 +385,6 @@ fn run_audio_entry_loop(
     let mut active: Option<ActiveCapture> = None;
     let mut always_on_stop = None;
     if config.always_on_enabled {
-        let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
         let control = CaptureControl::new();
         let worker = spawn_always_on_listener_with_capture(
             config.clone(),
