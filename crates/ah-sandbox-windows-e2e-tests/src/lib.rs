@@ -10,48 +10,14 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Once;
 
-/// Build the sandbox interpose shim DLL if it hasn't been built already.
-fn ensure_shim_built() {
-    static BUILD_ONCE: Once = Once::new();
-    BUILD_ONCE.call_once(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let status = Command::new(cargo)
-            .args(["build", "-p", "ah-sandbox-interpose-shim"])
-            .status()
-            .unwrap_or_else(|e| {
-                panic!("failed to invoke cargo build for ah-sandbox-interpose-shim: {e}")
-            });
-        if !status.success() {
-            panic!("failed to build ah-sandbox-interpose-shim");
-        }
-    });
-}
-
-/// Build the sandbox test helper binary if it hasn't been built already.
-fn ensure_helper_built() {
-    static BUILD_ONCE: Once = Once::new();
-    BUILD_ONCE.call_once(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let status = Command::new(cargo)
-            .args([
-                "build",
-                "-p",
-                "ah-sandbox-windows-e2e-tests",
-                "--bin",
-                "sandbox_test_helper",
-            ])
-            .status()
-            .unwrap_or_else(|e| {
-                panic!("failed to invoke cargo build for sandbox_test_helper: {e}")
-            });
-        if !status.success() {
-            panic!("failed to build sandbox_test_helper");
-        }
-    });
-}
+/// Guidance printed when a required build artifact is missing. Tests in this
+/// repo never invoke `cargo` themselves — every artifact is produced up front
+/// by the `build-rust-test-binaries` dependency of the `just test-*` recipes
+/// (see `CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS` in the Justfile). A missing
+/// artifact therefore means the test was run outside that flow.
+const BUILD_HINT: &str = "run `just build-rust-test-binaries` (or `just test-rust`) first \
+     — the test suite never builds artifacts itself";
 
 fn target_search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -91,18 +57,10 @@ fn find_dll_in_root(root: &Path, profile: &str) -> Option<PathBuf> {
 }
 
 fn locate_shim_dll(profile: &str) -> PathBuf {
-    // The shim DLL is expected to be present, built either by
-    // `build-rust-test-binaries` (the standard `just test-rust` workflow)
-    // or by an explicit `cargo build -p ah-sandbox-interpose-shim`. We
-    // intentionally do NOT invoke cargo here unconditionally because
-    // nextest fan-out makes ~100 parallel test processes pile up on the
-    // workspace lock — each invocation that should be a 200 ms no-op
-    // serialises into the next, multiplying per-test latency by ~50× even
-    // though no actual build work is needed. (This crate measured 53 s on
-    // every test when ensure_shim_built() was hit eagerly from every
-    // process.) `ensure_shim_built()` is still called as a fallback when
-    // the DLL is genuinely missing on disk; that one-time build happens at
-    // most once per parallel batch because of the `Once` guard inside.
+    // The shim DLL must already exist on disk: `ah-sandbox-interpose-shim`
+    // is built up front by `build-rust-test-binaries`. Tests never invoke
+    // cargo themselves — doing so from ~100 parallel nextest processes
+    // would serialise every invocation on the workspace lock.
     let roots = target_search_roots();
 
     for root in &roots {
@@ -111,18 +69,8 @@ fn locate_shim_dll(profile: &str) -> PathBuf {
         }
     }
 
-    // Fallback: DLL not present on any root. Build it once, then re-scan.
-    ensure_shim_built();
-
-    for root in &roots {
-        if let Some(path) = find_dll_in_root(root, profile) {
-            return path;
-        }
-    }
-
     panic!(
-        "unable to locate ah_sandbox_interpose_shim.dll for profile '{}' in target roots {:?}",
-        profile, roots
+        "unable to locate ah_sandbox_interpose_shim.dll for profile '{profile}' in target roots {roots:?}; {BUILD_HINT}"
     );
 }
 
@@ -146,10 +94,9 @@ fn find_binary_in_root(root: &Path, profile: &str, name: &str) -> Option<PathBuf
 }
 
 fn locate_helper_binary(profile: &str) -> PathBuf {
-    // Same rationale as `locate_shim_dll`: avoid invoking cargo from every
-    // parallel test process. The helper binary is built by
-    // `build-rust-test-binaries`; only fall back to a build invocation when
-    // the artifact is genuinely missing.
+    // The `sandbox_test_helper` binary must already exist on disk; it is
+    // built up front by `build-rust-test-binaries` (via the
+    // `-p ah-sandbox-windows-e2e-tests` entry). Tests never invoke cargo.
     let roots = target_search_roots();
 
     for root in &roots {
@@ -158,17 +105,8 @@ fn locate_helper_binary(profile: &str) -> PathBuf {
         }
     }
 
-    ensure_helper_built();
-
-    for root in &roots {
-        if let Some(path) = find_binary_in_root(root, profile, "sandbox_test_helper") {
-            return path;
-        }
-    }
-
     panic!(
-        "unable to locate sandbox_test_helper binary for profile '{}' in target roots {:?}",
-        profile, roots
+        "unable to locate sandbox_test_helper binary for profile '{profile}' in target roots {roots:?}; {BUILD_HINT}"
     );
 }
 
