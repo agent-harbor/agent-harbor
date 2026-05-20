@@ -276,6 +276,9 @@ anthropic-ai-sdk = "0.2"
 anyhow = "1.0"
 async-openai = "0.29"
 async-trait = "0.1"
+# Path canonicalization without the Windows `\\?\` verbatim prefix, so
+# resume tests encode project paths exactly as the agent CLIs see their cwd.
+dunce = "1.0"
 futures = "0.3"
 
 # Time handling

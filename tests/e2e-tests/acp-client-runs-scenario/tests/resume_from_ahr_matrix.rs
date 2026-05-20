@@ -136,14 +136,13 @@ async fn wait_for_child_output(
 }
 
 /// Locate the mock-agent binary.
+///
+/// Uses the shared `workspace_binaries` resolver so the platform-correct
+/// executable name (`mock-agent` vs `mock-agent.exe`) and both `debug` and
+/// `release` target directories are honored.
 fn find_mock_agent_binary() -> Option<PathBuf> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent()?.parent()?.parent()?;
-    let debug_bin = repo_root.join("target/debug/mock-agent");
-    if debug_bin.exists() {
-        return Some(debug_bin);
-    }
-    which::which("mock-agent").ok()
+    acp_client_runs_scenario::workspace_binaries::find_target_binary("mock-agent")
+        .or_else(|| which::which("mock-agent").ok())
 }
 
 /// Assert that the mock-agent binary is built. Built by `just build-rust`
@@ -916,8 +915,13 @@ fn write_claude_jsonl(path: &Path, entries: &[ClaudeSessionEntry]) -> Result<()>
 /// The transcript must use the canonical cwd in both the JSONL `cwd` fields
 /// and the `$HOME/.claude/projects/<encoded-path>` directory, otherwise
 /// `claude --resume <id>` reports that the conversation does not exist.
+///
+/// On Windows, `std::fs::canonicalize` returns an extended-length `\\?\`
+/// verbatim path, but Node/Claude Code reports `process.cwd()` without that
+/// prefix. `dunce::canonicalize` returns the non-verbatim form, so the
+/// transcript directory key matches the cwd the agent actually encodes.
 fn claude_code_project_path(project_dir: &Path) -> PathBuf {
-    std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf())
+    dunce::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf())
 }
 
 /// Encode a project path exactly like Claude Code's transcript directory key.
@@ -1330,7 +1334,13 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
         .arg("--print")
         .arg("--dangerously-skip-permissions")
         .arg("Continue from where you left off")
+        // Claude Code resolves `~/.claude` from `HOME` on Unix but from
+        // `USERPROFILE` on Windows. The transcript was seeded under
+        // `<resume_home>/.claude/projects/...`, so both must point at the
+        // per-test home or `claude --resume` looks under the real user
+        // profile and reports "No conversation found with session ID".
         .env("HOME", &resume_home)
+        .env("USERPROFILE", &resume_home)
         .env("ANTHROPIC_BASE_URL", &base_url)
         .env("ANTHROPIC_API_KEY", "test-ahr-resume-key")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
@@ -1550,7 +1560,15 @@ async fn resume_from_ahr_codex() -> Result<()> {
         .arg("test-model")
         .arg(&resume_session_id)
         .arg("Continue from where you left off")
+        // Codex resolves `~/.codex` from `HOME` on Unix but from
+        // `USERPROFILE` on Windows, and honors `CODEX_HOME` directly on
+        // every platform. The rollout file was seeded under
+        // `<resume_home>/.codex/sessions/...`, so all three must point at
+        // the per-test home or `codex resume` looks under the real user
+        // profile and reports "no rollout found for thread id".
         .env("HOME", &resume_home)
+        .env("USERPROFILE", &resume_home)
+        .env("CODEX_HOME", resume_home.join(".codex"))
         .env("OPENAI_BASE_URL", &base_url)
         .env("OPENAI_API_BASE", &base_url)
         .env("CODEX_API_BASE", &base_url)

@@ -216,7 +216,10 @@ impl AgentLauncher {
         let mut cmd = Command::new(self.resolve_agent_binary(AgentType::OpenCode)?);
         cmd.arg("acp")
             .arg("--print-logs")
+            // OpenCode resolves its data/config dirs from `HOME` on Unix and
+            // `USERPROFILE` on Windows; set both for cross-platform isolation.
             .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir)
             .current_dir(&self.working_dir);
         for (key, value) in config_gen::opencode_test_env(&config_path) {
             cmd.env(key, value);
@@ -273,13 +276,19 @@ impl AgentLauncher {
         // Set environment variables
         // - CODEX_API_KEY: Enables API key mode (checked by load_auth() in codex-core)
         // - OPENAI_BASE_URL: Overrides OpenAI endpoint to point to our proxy
-        // - HOME: Prevents Codex from using cached auth tokens from ~/.codex/auth.json
+        // - HOME / USERPROFILE / CODEX_HOME: Isolate Codex's config + auth +
+        //   rollout state in the per-test working directory. Codex resolves
+        //   `~/.codex` from `HOME` on Unix but from `USERPROFILE` on Windows,
+        //   and honors `CODEX_HOME` directly on every platform. Setting all
+        //   three keeps the agent hermetic regardless of platform.
         cmd.env("OPENAI_BASE_URL", &base_url)
             .env("OPENAI_API_BASE", &base_url)
             .env("CODEX_API_BASE", &base_url)
             .env("OPENAI_API_KEY", &api_key)
             .env("CODEX_API_KEY", &api_key)
-            .env("HOME", &self.working_dir);
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir)
+            .env("CODEX_HOME", self.working_dir.join(".codex"));
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -338,7 +347,12 @@ impl AgentLauncher {
             // and the first prompt response takes ~120 s instead of ~2 s.
             // matrix_thinking only runs ClaudeCode + MockAgent and has no
             // such contention, which is why it passes uninstrumented.
-            .env("HOME", &self.working_dir);
+            //
+            // Claude Code resolves `~/.claude` from `HOME` on Unix but from
+            // `USERPROFILE` on Windows, so both must point at the per-test
+            // working directory for state isolation to actually hold.
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir);
 
         // Defensive override for the Nix dev-shell's claude-agent-acp wrapper.
         // nixpkgs's wrapper tries to inject CLAUDE_CODE_EXECUTABLE via
@@ -409,7 +423,12 @@ impl AgentLauncher {
         cmd.env("GOOSE_PROVIDER", "openai")
             .env("GOOSE_MODEL", "gpt-4o")
             .env("OPENAI_HOST", &host)
-            .env("OPENAI_API_KEY", &api_key);
+            .env("OPENAI_API_KEY", &api_key)
+            // Goose resolves its config/data dirs from `HOME` on Unix and
+            // `USERPROFILE` on Windows; set both so the agent's state stays
+            // isolated in the per-test working directory.
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -514,7 +533,10 @@ impl AgentLauncher {
         cmd.arg("acp")
             .arg("--print-logs")
             .env("OPENCODE_SESSION_FILE", session_file_path)
+            // OpenCode resolves its data/config dirs from `HOME` on Unix and
+            // `USERPROFILE` on Windows; set both for cross-platform isolation.
             .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir)
             .current_dir(&self.working_dir);
         for (key, value) in config_gen::opencode_test_env(&config_path) {
             cmd.env(key, value);
@@ -567,13 +589,17 @@ impl AgentLauncher {
         // Add rollout file argument for resume mode
         cmd.arg("--rollout-file").arg(session_file_path);
 
-        // Set environment variables
+        // Set environment variables. HOME / USERPROFILE / CODEX_HOME isolate
+        // Codex state in the per-test directory across all platforms (Codex
+        // resolves `~/.codex` from `USERPROFILE` on Windows, `HOME` on Unix).
         cmd.env("OPENAI_BASE_URL", &base_url)
             .env("OPENAI_API_BASE", &base_url)
             .env("CODEX_API_BASE", &base_url)
             .env("OPENAI_API_KEY", &api_key)
             .env("CODEX_API_KEY", &api_key)
-            .env("HOME", &self.working_dir);
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir)
+            .env("CODEX_HOME", self.working_dir.join(".codex"));
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -615,8 +641,13 @@ impl AgentLauncher {
         // Add resume flag with session file path
         cmd.arg("--resume-from").arg(session_file_path);
 
-        // Set environment variables
-        cmd.env("ANTHROPIC_BASE_URL", &base_url).env("ANTHROPIC_API_KEY", &api_key);
+        // Set environment variables. HOME / USERPROFILE isolate Claude's
+        // `~/.claude` state in the per-test directory (Claude resolves it
+        // from `USERPROFILE` on Windows, `HOME` on Unix).
+        cmd.env("ANTHROPIC_BASE_URL", &base_url)
+            .env("ANTHROPIC_API_KEY", &api_key)
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -654,12 +685,16 @@ impl AgentLauncher {
             cmd.arg(arg);
         }
 
-        // Set environment variables for Goose's OpenAI provider and session file
+        // Set environment variables for Goose's OpenAI provider and session file.
+        // HOME / USERPROFILE isolate Goose's config/data dirs in the per-test
+        // directory (Goose resolves them from `USERPROFILE` on Windows).
         cmd.env("GOOSE_PROVIDER", "openai")
             .env("GOOSE_MODEL", "gpt-4o")
             .env("OPENAI_HOST", &host)
             .env("OPENAI_API_KEY", &api_key)
-            .env("GOOSE_SESSION_FILE", session_file_path);
+            .env("GOOSE_SESSION_FILE", session_file_path)
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
