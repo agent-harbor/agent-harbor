@@ -82,7 +82,7 @@ CI release job remains.
       electron-builder.yml — provider works cross-platform; NSIS/MSI
       auto-update use the same release assets)
 - [x] Installer contract tests
-      (`crates/ah-sandbox-windows-e2e-tests/tests/installer_contract_tests.rs`
+      (`crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs`
       — 9 tests that lock in `electron-builder.yml`, `installer.nsh`,
       `customSign.cjs`, and Justfile contract; also validates the
       `win-unpacked/resources/cli/` payload when a real build exists)
@@ -100,7 +100,7 @@ CI release job remains.
 
 - [x] `just sign-windows-local` builds and signs installer locally
 - [x] `just verify-windows-signing` confirms valid Authenticode signature
-- [x] `cargo test -p ah-sandbox-windows-e2e-tests --test installer_contract_tests`
+- [x] `cargo test -p ah-sandbox-windows-e2e-tests --test windows_packaging_contract_tests`
       passes (9/9)
 - [ ] CI produces signed Windows artifacts on tag push
 
