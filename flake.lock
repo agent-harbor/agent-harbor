@@ -216,28 +216,6 @@
         "type": "github"
       }
     },
-    "codetracer-python-recorder": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "dir": "nix",
-        "lastModified": 1774625049,
-        "narHash": "sha256-7S3yMMtRlup2wuG+eyAhBeiqPAGG9HvsTKKoKpoLpPg=",
-        "owner": "metacraft-labs",
-        "repo": "codetracer-python-recorder",
-        "rev": "2c4c70ecc953a2cb8630f0bda2adf15fd4d5c0c2",
-        "type": "github"
-      },
-      "original": {
-        "dir": "nix",
-        "owner": "metacraft-labs",
-        "repo": "codetracer-python-recorder",
-        "type": "github"
-      }
-    },
     "crane": {
       "locked": {
         "lastModified": 1773857772,
@@ -2040,7 +2018,6 @@
     "root": {
       "inputs": {
         "bundlers": "bundlers",
-        "codetracer-python-recorder": "codetracer-python-recorder",
         "flake-parts": [
           "nixos-modules",
           "flake-parts"

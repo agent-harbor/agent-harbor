@@ -127,10 +127,6 @@
       url = "github:pjd/pjdfstest";
       flake = false;
     };
-    codetracer-python-recorder = {
-      url = "github:metacraft-labs/codetracer-python-recorder?dir=nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     osx-kvm = {
       url = "github:kholia/OSX-KVM";
       flake = false;

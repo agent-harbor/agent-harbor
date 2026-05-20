@@ -75,11 +75,7 @@
         '';
       };
 
-      emacsWithEditorSupportPackages = pkgs.emacsPackages.emacsWithPackages (
-        epkgs: with epkgs; [
-          magit
-        ]
-      );
+      emacsWithEditorSupportPackages = pkgs.emacs;
 
       # Claude Code with Playwright MCP pre-configured for browser automation
       # This wrapper sets up the Playwright MCP with nix-provided chromium browser
@@ -266,11 +262,11 @@
             pkgs.codex
             claude-with-playwright
             pkgs.github-copilot-cli
-            pkgs.crush
             pkgs.amp
             claude-code-acp-package
             pkgs.codex-acp
           ]
+          ++ pkgs.lib.optional (!isDarwin) pkgs.crush
           ++ pkgs.lib.optionals (system != "aarch64-linux") [
             pkgs.windsurf
           ];
@@ -334,7 +330,7 @@
 
         # Cross-platform video tools for testing and recording
         videoTools = [
-          pkgs.ffmpeg-full # Video recording/streaming (includes x11grab for X11 capture)
+          (if isDarwin then pkgs.ffmpeg else pkgs.ffmpeg-full) # Video recording/streaming; Linux keeps x11grab support for X11 capture.
           pkgs.mpv # Video player for live streaming
         ];
 

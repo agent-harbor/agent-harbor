@@ -32,9 +32,6 @@
       xcodegen-cached = if isDarwin then nixpkgs-cached.xcodegen else pkgs.xcodegen;
       mpv-cached = if isDarwin then nixpkgs-cached.mpv else pkgs.mpv;
 
-      # CodeTracer Python recorder package
-      inherit (inputs'.codetracer-python-recorder.packages) codetracer-python-recorder;
-
       # Import package sets from package-sets/
       inherit (config.legacyPackages)
         # From rust-toolchain.nix
@@ -90,7 +87,6 @@
           rustToolchainNightly
           pythonEnv
           pythonUv
-          codetracer-python-recorder
           pkgs.just
           pkgs.nodejs # for npx-based docson helper
           pkgs.yarn-berry # Yarn PnP package manager
@@ -124,7 +120,6 @@
           pkgs.postgresql_16 # PostgreSQL server and client tools
 
           # Identity provider testing services (M3: Vault, M6: SPIRE)
-          pkgs.vault # HashiCorp Vault for PKI secrets engine tests
           pkgs.spire # SPIFFE Runtime Environment for SVID provisioning
 
           # ASCII art tools for logo conversion
@@ -141,6 +136,9 @@
           # The whisper-rs crate uses bindgen which needs libclang to generate
           # Rust FFI bindings from whisper.cpp C headers.
           pkgs.llvmPackages.libclang
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.vault # HashiCorp Vault for PKI secrets engine tests
         ];
 
       # Linux-specific packages
@@ -245,7 +243,7 @@
         if isDarwin then
           # Use cached mpv on Darwin to avoid building Swift
           [
-            pkgs.ffmpeg-full
+            pkgs.ffmpeg
             mpv-cached
           ]
         else
@@ -254,8 +252,7 @@
       # Core development packages — used by the lean devShell (.#lean).
       # Excludes terminal emulators, text editors, video tools, and GUI test
       # tools for faster shell startup. Some tests may fail in this environment.
-      corePackages =
-        commonPackages ++ linuxPackages ++ darwinPackages ++ [ self'.packages.ah-status-lint ];
+      corePackages = commonPackages ++ linuxPackages ++ darwinPackages;
 
       # All packages combined — used by the default devShell.
       # Includes terminal test tools (editors, emulators, multiplexers),

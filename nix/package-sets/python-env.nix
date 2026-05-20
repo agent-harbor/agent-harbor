@@ -11,13 +11,9 @@
   perSystem =
     {
       pkgs,
-      inputs',
       ...
     }:
     let
-      # CodeTracer Python recorder package from external flake input
-      inherit (inputs'.codetracer-python-recorder.packages) codetracer-python-recorder;
-
       # Python environment with all required packages for development
       pythonEnv = pkgs.python3.withPackages (ps: [
         ps.pyyaml
@@ -25,7 +21,6 @@
         ps.ptyprocess
         ps.pytest
         ps.pyzmq
-        codetracer-python-recorder
         # YAML automation engine dependencies
         ps.pytesseract # OCR wrapper for Tesseract
         ps.pillow # Image processing for OCR
@@ -35,9 +30,6 @@
     in
     {
       legacyPackages = {
-        # CodeTracer Python recorder (exposed separately for use in packages.nix)
-        inherit codetracer-python-recorder;
-
         # Complete Python environment for the devShell
         inherit pythonEnv;
 

@@ -1657,12 +1657,7 @@ build-tui-test-binaries:
 
 # Build FUSE test binaries (requires FUSE support)
 build-fuse-test-binaries:
-    {{ if os_family() == "windows" {
-         "echo 'Skipping FUSE test binary build on Windows'"
-       } else {
-         "./scripts/build-fuse-test-binaries.sh"
-       }
-    }}
+    {{ if os_family() == "windows" { "echo 'Skipping FUSE test binary build on Windows'" } else { "./scripts/build-fuse-test-binaries.sh" } }}
 
 # Build FUSE host binary (requires FUSE support)
 build-fuse-host:
@@ -1686,13 +1681,7 @@ build-fuse-host:
 # The check itself is read-only — it does not modify anything on the
 # host.  Re-running after a kernel upgrade or `modprobe fuse` is safe.
 user-fuse-setup:
-    {{ if os_family() == "windows" {
-         "echo 'FUSE passthrough is Linux-only; no setup needed on Windows.'"
-       } else {
-         "cargo build --quiet --release -p ah-cli && \
-          target/release/ah system check-fuse-passthrough"
-       }
-    }}
+    {{ if os_family() == "windows" { "echo 'FUSE passthrough is Linux-only; no setup needed on Windows.'" } else { "cargo build --quiet --release -p ah-cli && target/release/ah system check-fuse-passthrough" } }}
 
 # Install a worktree-scoped sudoers drop-in that lets the current user
 # (or, equivalently, an AI coding agent acting on their behalf) restart
@@ -2628,8 +2617,16 @@ electron-generate-icons:
 electron-build-mock-server:
     yarn workspace ah-webui-mock-server run build
 
+# Ensure the commercial platform submodule is present for WebUI routes that
+# import @agent-harbor/platform viewmodels.
+init-platform-submodule:
+    @if [ ! -f platform/package.json ]; then \
+        echo "Initializing platform submodule..."; \
+        git submodule update --init platform; \
+    fi
+
 # Build WebUI in static mode and copy to Electron resources
-electron-build-webui:
+electron-build-webui: init-platform-submodule
     @echo "Building WebUI in CSR mode for Electron (via build-csr.sh)..."
     cd webui/app && bash scripts/build-csr.sh
     @echo "Copying WebUI client bundle to Electron resources..."
@@ -3995,7 +3992,7 @@ VENV_HARBOR := EVALS_VENV_DIR / "harbor"
 
 # LD_LIBRARY_PATH setup for pip packages with native extensions (numpy, pyarrow, etc.)
 # This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded
-EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else { `c++ --print-file-name=libstdc++.so.6 | xargs dirname` }
+EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else if os() == "macos" { "" } else { `c++ --print-file-name=libstdc++.so.6 | xargs dirname` }
 
 # Helper to run Python with proper LD_LIBRARY_PATH for native extensions
 [private]
@@ -5447,6 +5444,7 @@ build-sandbox-tools-darwin:
     @mkdir -p nix-out/sandbox-tools
     @SANDBOX_TOOLS_PATH=$({{nix}} build .#sandbox-tools-portable --print-out-paths --no-link) && \
         echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..." && \
+        chmod -R u+w nix-out/sandbox-tools 2>/dev/null || true && \
         rm -rf nix-out/sandbox-tools/* && \
         cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \
         cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/ 2>/dev/null || mkdir -p nix-out/sandbox-tools/lib
