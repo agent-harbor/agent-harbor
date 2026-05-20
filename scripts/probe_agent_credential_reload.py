@@ -99,12 +99,36 @@ SENSITIVE_PROVIDER_ENV = {
     "QWEN_API_KEY",
 }
 
+ACTIVE_PROBE_AGENTS = (
+    "codex",
+    "claude",
+    "qwen",
+    "gemini",
+    "opencode",
+    "goose",
+    "cursor",
+    "copilot",
+)
+
 DISABLED_PROBE_REASONS = {
+    "amp": (
+        "amp transparent credential reload probe is disabled: "
+        "the installed amp binary is the unrelated amp.rs editor, while the "
+        "current Amp Code distribution is a Bun-compiled @ampcode/cli executable "
+        "that needs a pinned launcher wrapper and capture sentinel before AH can "
+        "safely run no-cost transparent fault experiments."
+    ),
     "crush": (
         "crush transparent credential reload probe is disabled: "
         "the installed Go binary reached the real provider while the current "
         "LD_PRELOAD raw TLS MITM captured no backend attempts. Use this target "
         "only after AH has network-level transparent capture for Go binaries."
+    ),
+    "groq": (
+        "groq transparent credential reload probe is disabled: "
+        "Groq Code CLI is not installed in the current development environment. "
+        "Add a pinned Groq Code binary or package wrapper and a capture sentinel "
+        "before enabling this target."
     ),
     "openhands": (
         "openhands transparent credential reload probe is disabled: "
@@ -114,7 +138,15 @@ DISABLED_PROBE_REASONS = {
         "uvx or packaged OpenHands launch path and a capture sentinel before "
         "enabling this target."
     ),
+    "windsurf": (
+        "windsurf transparent credential reload probe is disabled: "
+        "the installed windsurf binary is the GUI editor/Cascade extension host, "
+        "not a headless no-cost agent prompt harness. Add UI or extension-host "
+        "automation with a capture sentinel before enabling this target."
+    ),
 }
+
+ALL_PROBE_AGENTS = ACTIVE_PROBE_AGENTS + tuple(sorted(DISABLED_PROBE_REASONS))
 
 
 CredentialWriter = Callable[[Path, str], None]
@@ -1436,18 +1468,14 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "agent",
-        choices=[
-            "codex",
-            "claude",
-            "qwen",
-            "gemini",
-            "opencode",
-            "goose",
-            "cursor",
-            "copilot",
-            "crush",
-            "openhands",
-        ],
+        nargs="?",
+        choices=ALL_PROBE_AGENTS,
+        help="Agent probe target. Use --list to show active and fail-closed targets.",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List active and fail-closed probe targets, then exit.",
     )
     parser.add_argument("--agent-binary", help="Path to the agent binary.")
     parser.add_argument("--llm-api-proxy", help="Path to llm-api-proxy.")
@@ -1456,11 +1484,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cwd", default=os.getcwd(), help="Working directory for the child.")
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--fault-status", type=int, default=500)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.list and args.agent is None:
+        parser.error("agent is required unless --list is used")
+    return args
 
 
 def main() -> int:
-    return run_probe(parse_args())
+    args = parse_args()
+    if args.list:
+        print(
+            json.dumps(
+                {
+                    "active": list(ACTIVE_PROBE_AGENTS),
+                    "fail_closed": {
+                        agent: DISABLED_PROBE_REASONS[agent]
+                        for agent in sorted(DISABLED_PROBE_REASONS)
+                    },
+                },
+                indent=2,
+            )
+        )
+        return 0
+    return run_probe(args)
 
 
 if __name__ == "__main__":

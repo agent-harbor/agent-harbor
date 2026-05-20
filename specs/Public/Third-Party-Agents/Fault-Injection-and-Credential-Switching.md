@@ -128,6 +128,7 @@ Future runs should use the `just` wrappers so the same Nix dev-shell path and de
 used consistently:
 
 ```bash
+just probe-agent-credential-reload-list
 just probe-agent-credential-reload <agent> [timeout] [extra probe args...]
 just probe-agent-credential-reload-all [timeout] [extra probe args...]
 ```
@@ -135,13 +136,25 @@ just probe-agent-credential-reload-all [timeout] [extra probe args...]
 The implemented agent names are `codex`, `claude`, `qwen`, `gemini`, `opencode`, `goose`,
 `cursor`, and `copilot`.
 
-`crush` and `openhands` are accepted by the probe script only as fail-closed targets. On
-2026-05-20, the installed Crush Go binary reached the real OpenAI endpoint with the fake probe key
-while AH's current LD_PRELOAD raw TLS MITM captured no backend attempts. Do not include Crush in
-aggregate probe runs until AH has network-level transparent capture for Go binaries. OpenHands is
-source-backed only for now because the relevant runtime spans `openhands-ai`,
-`openhands-agent-server`, and `openhands-sdk`, and no safe no-cost installed-binary harness has been
-created yet.
+`amp`, `crush`, `groq`, `openhands`, and `windsurf` are accepted by the probe script only as
+fail-closed targets. `just probe-agent-credential-reload-list` prints both the active set and the
+fail-closed reasons so future probe runs do not have to rediscover which targets are safe to include
+in aggregate execution. On 2026-05-20:
+
+- The installed Crush Go binary reached the real OpenAI endpoint with the fake probe key while AH's
+  current LD_PRELOAD raw TLS MITM captured no backend attempts. Do not include Crush in aggregate
+  probe runs until AH has network-level transparent capture for Go binaries.
+- Amp Code package inspection found the current `@ampcode/cli` executable, but the installed `amp`
+  on the dev shell is still the unrelated `amp.rs` editor. Amp needs a pinned launcher wrapper and
+  capture sentinel before no-cost transparent fault experiments.
+- Groq Code CLI is source-backed, but no `groq` binary is installed in the current development
+  environment. It needs a pinned local package or binary wrapper before transparent validation.
+- OpenHands is source-backed only for now because the relevant runtime spans `openhands-ai`,
+  `openhands-agent-server`, and `openhands-sdk`, and no safe no-cost installed-binary harness has
+  been created yet.
+- Windsurf is installed as the GUI editor/Cascade extension host, not a headless no-cost agent
+  prompt harness. It needs UI or extension-host automation and a capture sentinel before transparent
+  credential-switch experiments.
 
 Current results:
 
@@ -375,20 +388,21 @@ To make real production faults recoverable, AH still needs:
 
 ## Agent Matrix
 
-| Agent              | Evidence                                                                       | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                                                                | Recommended AH strategy                                                                                                                                                |
-| ------------------ | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Amp Code           | Documentation-backed; local package blocker                                    | Not classified. Official docs identify execute mode and `AMP_API_KEY`, but no transparent fault run has used the correct Amp Code binary yet.                                      | Not classified.                                                                                                                                                                       | Official docs describe `AMP_API_KEY` for non-interactive runs and `~/.local/share/amp/secrets.json` storage. Installed `amp` is the wrong binary.                  | Fix the Nix package/wrapper to install the Amp Code CLI before fault or credential-reread experiments.                                                                 |
-| Claude Code        | Documentation-backed; transparent MITM experiment; source closed               | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | `apiKeyHelper` with zero TTL eventually re-read a switched helper backing file, but the first retry still reused the stale key.                                    | Use proxy-side auth for production faults by default. Dynamic helper switching is viable only after AH observes a fresh-helper retry.                                  |
-| Codex CLI          | Source-backed; installed-binary experiment                                     | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.                                               | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape.             |
-| Goose              | Source-backed; transparent MITM experiment                                     | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | Installed `1.28.0` cached the OpenAI API key loaded from `secrets.yaml` across retries.                                                                            | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                                     |
-| Groq Code CLI      | Source-backed; documentation-backed; binary unavailable locally                | The Groq TypeScript SDK retries connection errors, 408, 409, 429, and >=500 twice by default before surfacing an error.                                                            | 401 is terminal in the agent wrapper; other surfaced errors block on an interactive retry prompt or are added to context if no callback exists.                                       | Source initializes one `Groq` client from `GROQ_API_KEY` or `~/.groq/local-settings.json`; rewrites are not reread during active retries.                          | Proxy-side auth switching. Do not rely on rewriting `.groq/local-settings.json` or environment variables after the first request.                                      |
-| OpenHands          | Source-backed; documentation-backed; binary/probe unavailable locally          | `openhands-sdk` retries LiteLLM connection errors, rate-limit errors, service-unavailable errors, timeouts, internal server errors, and empty responses.                           | Auth/permission errors, bad requests, terminal context errors without condenser recovery, and exhausted retry budget propagate as conversation errors.                                | The active `LLM` object holds a `SecretStr` API key; settings-file rewrites do not mutate active retries. Native `switch_llm` can install a new LLM by `usage_id`. | Use proxy-side auth for transparent production faults. For OpenHands-aware integration, call the native profile/`switch_llm` control path rather than rewriting files. |
-| OpenCode           | Source-backed; installed-binary experiment; transparent MITM                   | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Installed `1.14.35` cached the OpenAI bearer loaded from `auth.json` across an in-flight retry.                                                                    | Treat OpenCode as release-specific, but use proxy-side auth for in-flight credential failures.                                                                         |
-| Gemini CLI         | Source-backed; installed-binary experiment; transparent MITM                   | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API-key mode uses process environment credentials; the installed binary retried with the same `x-goog-api-key` fingerprint.                                        | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.                          |
-| Cursor Agent       | Transparent MITM experiment; installed bundle inspection; source closed        | HTTP 500 on `RunSSE` triggered a retry in the installed `2026.04.08-a41fba1` binary. Broader 429/quota/505 coverage is still pending.                                              | Unknown for subscription limits, auth failures, and quota-shaped 429s until the broader matrix is run.                                                                                | Installed `2026.04.08-a41fba1` cached the bearer token loaded from `~/.config/cursor/auth.json` across the retry.                                                  | Use proxy-side auth switching for in-flight credential faults. Do not rely on rewriting Cursor auth files during an active request.                                    |
-| GitHub Copilot CLI | Documentation-backed; installed-bundle inspection; transparent MITM experiment | GitHub-originated HTTP 500 on `GET /models` triggered a retry in installed `1.0.40`; bundled retry helpers include 500/502/503/504/429 handling on selected request paths.         | Synthetic 500 responses that do not look GitHub-originated halt as proxy/firewall errors. Auth, quota, and model POST fault paths are still pending.                                  | Installed `1.0.40` cached the token loaded through `GITHUB_ASKPASS` across the `/models` retry.                                                                    | Use proxy-side auth switching for active runs. If AH must ask Copilot to retry, synthesize GitHub-like server faults only after capture validation.                    |
-| Crush              | Source-backed; transparent capture blocker                                     | The `fantasy` provider layer reports 408, 409, 429, and 5xx as retryable; Crush wires provider retry callbacks.                                                                    | 401 triggers one credential refresh/re-resolve path and rerun; terminal auth after that, payment/credit failures, and non-retryable provider errors halt.                             | Source re-resolves `$` API-key templates only after 401, not for ordinary 429/5xx retries. Transparent experiment is blocked.                                      | Do not run transparent Crush probes through the current LD_PRELOAD raw TLS path. Use proxy-side auth once network-level capture exists for Go binaries.                |
-| Qwen Code          | Documentation-backed; transparent MITM experiment                              | The installed binary retried HTTP 500 four times in OpenAI-compatible mode. Public settings docs describe indefinite retries for transient 429/529 when enabled.                   | Auth failures such as the default DashScope 401 halt. Other terminal classes need a broader fault matrix.                                                                             | Installed `0.15.6` cached the API key materialized from `~/.qwen/settings.json` across HTTP 500 retries.                                                           | Proxy-side auth switching for API-key mode. Do not rely on rewriting Qwen settings during a running request.                                                           |
+| Agent              | Evidence                                                                       | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                                                                  | Recommended AH strategy                                                                                                                                                |
+| ------------------ | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Amp Code           | Documentation-backed; package-inspected; local package blocker                 | Not classified. The package contains generic fetch/SSE retry helpers, but no transparent fault run has verified the Amp model path.                                                | Not classified. Usage, credit, subscription, and auth faults should be treated as terminal until black-box proof says otherwise.                                                      | Official docs describe `AMP_API_KEY`, `AMP_SETTINGS_FILE`, and settings storage; package inspection shows env-key ingestion, but the installed `amp` is wrong.       | Fail closed until a pinned `@ampcode/cli` launcher exists. Prefer proxy-side auth unless a transparent run proves dynamic reread before retry.                         |
+| Claude Code        | Documentation-backed; transparent MITM experiment; source closed               | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | `apiKeyHelper` with zero TTL eventually re-read a switched helper backing file, but the first retry still reused the stale key.                                      | Use proxy-side auth for production faults by default. Dynamic helper switching is viable only after AH observes a fresh-helper retry.                                  |
+| Codex CLI          | Source-backed; installed-binary experiment                                     | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.                                                 | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape.             |
+| Goose              | Source-backed; transparent MITM experiment                                     | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | Installed `1.28.0` cached the OpenAI API key loaded from `secrets.yaml` across retries.                                                                              | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                                     |
+| Groq Code CLI      | Source-backed; documentation-backed; fail-closed probe target                  | The Groq TypeScript SDK retries connection errors, 408, 409, 429, and >=500 twice by default before surfacing an error.                                                            | 401 is terminal in the agent wrapper; other surfaced errors block on an interactive retry prompt or are added to context if no callback exists.                                       | Source initializes one `Groq` client from `GROQ_API_KEY` or `~/.groq/local-settings.json`; rewrites are not reread during active retries.                            | Proxy-side auth switching. Do not rely on rewriting `.groq/local-settings.json` or environment variables after the first request.                                      |
+| OpenHands          | Source-backed; documentation-backed; binary/probe unavailable locally          | `openhands-sdk` retries LiteLLM connection errors, rate-limit errors, service-unavailable errors, timeouts, internal server errors, and empty responses.                           | Auth/permission errors, bad requests, terminal context errors without condenser recovery, and exhausted retry budget propagate as conversation errors.                                | The active `LLM` object holds a `SecretStr` API key; settings-file rewrites do not mutate active retries. Native `switch_llm` can install a new LLM by `usage_id`.   | Use proxy-side auth for transparent production faults. For OpenHands-aware integration, call the native profile/`switch_llm` control path rather than rewriting files. |
+| OpenCode           | Source-backed; installed-binary experiment; transparent MITM                   | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Installed `1.14.35` cached the OpenAI bearer loaded from `auth.json` across an in-flight retry.                                                                      | Treat OpenCode as release-specific, but use proxy-side auth for in-flight credential failures.                                                                         |
+| Gemini CLI         | Source-backed; installed-binary experiment; transparent MITM                   | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API-key mode uses process environment credentials; the installed binary retried with the same `x-goog-api-key` fingerprint.                                          | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.                          |
+| Cursor Agent       | Transparent MITM experiment; installed bundle inspection; source closed        | HTTP 500 on `RunSSE` triggered a retry in the installed `2026.04.08-a41fba1` binary. Broader 429/quota/505 coverage is still pending.                                              | Unknown for subscription limits, auth failures, and quota-shaped 429s until the broader matrix is run.                                                                                | Installed `2026.04.08-a41fba1` cached the bearer token loaded from `~/.config/cursor/auth.json` across the retry.                                                    | Use proxy-side auth switching for in-flight credential faults. Do not rely on rewriting Cursor auth files during an active request.                                    |
+| GitHub Copilot CLI | Documentation-backed; installed-bundle inspection; transparent MITM experiment | GitHub-originated HTTP 500 on `GET /models` triggered a retry in installed `1.0.40`; bundled retry helpers include 500/502/503/504/429 handling on selected request paths.         | Synthetic 500 responses that do not look GitHub-originated halt as proxy/firewall errors. Auth, quota, and model POST fault paths are still pending.                                  | Installed `1.0.40` cached the token loaded through `GITHUB_ASKPASS` across the `/models` retry.                                                                      | Use proxy-side auth switching for active runs. If AH must ask Copilot to retry, synthesize GitHub-like server faults only after capture validation.                    |
+| Crush              | Source-backed; transparent capture blocker                                     | The `fantasy` provider layer reports 408, 409, 429, and 5xx as retryable; Crush wires provider retry callbacks.                                                                    | 401 triggers one credential refresh/re-resolve path and rerun; terminal auth after that, payment/credit failures, and non-retryable provider errors halt.                             | Source re-resolves `$` API-key templates only after 401, not for ordinary 429/5xx retries. Transparent experiment is blocked.                                        | Do not run transparent Crush probes through the current LD_PRELOAD raw TLS path. Use proxy-side auth once network-level capture exists for Go binaries.                |
+| Windsurf           | Documentation-backed; installed-bundle inspection; fail-closed probe target    | Not classified for Cascade/model faults. The local bundle includes generic SSE reconnect and selected fetch retry helpers, but they are not proven on the model path.              | Not classified. Auth/login failures and quota/plan limits should be treated as terminal until a UI or extension-host experiment proves otherwise.                                     | The extension stores sessions in VS Code secret storage and caches an API key for the bundled agent; secret-change handlers exist, but in-flight reread is unproven. | Use proxy-side auth for local production traffic. Do not assume on-disk or secret-store rewrites affect active Cascade requests until an automated harness proves it.  |
+| Qwen Code          | Documentation-backed; transparent MITM experiment                              | The installed binary retried HTTP 500 four times in OpenAI-compatible mode. Public settings docs describe indefinite retries for transient 429/529 when enabled.                   | Auth failures such as the default DashScope 401 halt. Other terminal classes need a broader fault matrix.                                                                             | Installed `0.15.6` cached the API key materialized from `~/.qwen/settings.json` across HTTP 500 retries.                                                             | Proxy-side auth switching for API-key mode. Do not rely on rewriting Qwen settings during a running request.                                                           |
 
 ## Agent Details
 
@@ -396,20 +410,42 @@ To make real production faults recoverable, AH still needs:
 
 The AH adapter in `crates/ah-agents/src/amp.rs` targets Sourcegraph/Amp Code, not the unrelated
 `amp.rs` terminal editor. Official Amp Code documentation checked on 2026-05-20 says execute mode is
-`amp -x`/`amp --execute`, non-interactive environments can set `AMP_API_KEY`, and credentials are
-stored at `~/.local/share/amp/secrets.json` on Linux/macOS:
-<https://ampcode.com/manual> and <https://ampcode.com/security>.
+`amp -x`/`amp --execute`, `--stream-json`, non-interactive environments can set `AMP_API_KEY`, user
+settings default to `~/.config/amp/settings.json`, and credentials are stored at
+`~/.local/share/amp/secrets.json` on Linux/macOS:
+<https://ampcode.com/manual> and <https://ampcode.com/security>. The CLI also exposes
+`AMP_SETTINGS_FILE` for custom settings-file selection.
 
-The local package is currently wrong for this research. On 2026-05-20, `command -v amp` resolved to
+The installed package is currently wrong for this research. On 2026-05-20, `command -v amp` resolved to
 `/nix/store/6j71sp54r4bmh0ix4yvan2ka7v7jn2h9-amp-0.7.1/bin/amp`, `nix eval` reported the package
 homepage as <https://amp.rs>, and launching it showed `Amp v0.7.1` with the amp.rs editor TUI. That
 binary does not expose Amp Code's documented `--execute` or `AMP_API_KEY` behavior, so any fault
 experiment against it would answer the wrong product.
 
-Required next step: replace the `pkgs.amp` entry in the development tools set with the current Amp
+Package inspection on 2026-05-20 found that Amp is now distributed as `@ampcode/cli`, while the
+old `@sourcegraph/amp` npm package is a temporary alias. The Amp npm migration notice says the CLI
+package now contains a Bun-compiled single-file executable instead of JavaScript sources, and the
+old package names are scheduled for removal on 2026-06-15:
+<https://ampcode.com/news/npm-package-changes>. The inspected `@ampcode/cli-linux-x64`
+`0.0.1779313683-gf89f27` package contained a 113 MB ELF executable. Running that binary under
+`steam-run` printed:
+
+```text
+0.0.1779313683-gf89f27 (released 2026-05-20T21:48:03.000Z, 27m ago)
+```
+
+The packaged executable help confirmed `login`, `usage`, `threads`, `-x`/`--execute`,
+`--stream-json`, `AMP_API_KEY`, `AMP_URL`, `AMP_SETTINGS_FILE`, `AMP_LOG_LEVEL`, and
+`AMP_LOG_FILE`. String inspection found `Authorization: Bearer`, `API key found in environment
+variable, storing...`, settings/secrets paths, and generic fetch/SSE retry helper names. Because the
+distribution is a compiled closed binary, those strings do not prove that Amp's model-request path
+retries a given 429, quota, subscription, or 5xx response, and they do not prove that credentials
+are reread before an in-flight retry.
+
+Required next step: replace the `pkgs.amp` entry in the development tools set with a pinned Amp
 Code CLI package or wrapper, then add a transparent credential-reload probe using the documented
-execute mode and normal Amp authentication path. Until then, Amp Code fault and credential-switching
-behavior is unclassified.
+execute mode and normal Amp authentication path. Until then, `just probe-agent-credential-reload
+amp` fails closed, and Amp Code fault and credential-switching behavior is unclassified.
 
 ### Claude Code
 
@@ -768,6 +804,43 @@ Only consider dynamic credential-file switching for 401/auth-refresh scenarios, 
 shell-template credentials, and only after transparent capture is proven for the exact Crush binary
 and provider path.
 
+### Windsurf
+
+Windsurf is source-closed at the agent layer available in the installed editor bundle. Official
+Cascade documentation checked on 2026-05-20 describes Cascade as Windsurf's agentic assistant and
+documents model selection, code/chat modes, tool calling, queued messages, and plan features:
+<https://docs.windsurf.com/windsurf/cascade/cascade>. It does not document a headless
+no-cost prompt harness comparable to `codex exec`, `claude -p`, or `amp --execute`.
+
+The installed binary checked on 2026-05-20 was the
+`/nix/store/<hash>-windsurf-2.2.17/bin/windsurf` wrapper.
+`windsurf --version` reported editor version `1.110.1`, commit
+`a65d6c4e1fd335336d7a0b601099811667e184ca`, and `x64`. The command-line help is the VS
+Code-family editor interface, not a direct agent prompt interface.
+
+Installed bundle inspection found the relevant local files under
+`/nix/store/<hash>-windsurf-2.2.17/lib/windsurf/resources/app`.
+`product.json` reports `windsurfVersion` `2.2.17`, `codeiumVersion` `1.48.2`, and the same
+`codeiumCommit` as the executable. The bundled extension
+`extensions/windsurf/dist/extension.js` contains an `AuthProvider` that stores sessions in VS Code
+secret storage keys named `windsurf_auth.sessions` and `windsurf_auth.apiServerUrl`, initializes
+cached sessions, listens for secret changes, and restarts the language server when a new session is
+observed. The same bundle updates a `MetadataProvider` API key and authenticates the bundled agent
+with `_meta` fields containing `api_key` and `api_server_url`.
+
+Those secret-change handlers are useful for AH design, but they do not prove in-flight credential
+reread on an active Cascade model request. The bundled code also includes generic SSE reconnect and
+selected fetch retry helpers, including retry handling for some 408, 420, 429, and 5xx paths, but
+the inspected bundle does not prove that those helpers wrap Cascade model calls or subscription
+limit responses.
+
+For AH, Windsurf should be treated as proxy-auth required for local production traffic until a
+specific UI or extension-host harness can generate a no-cost captured Cascade request. The reusable
+probe target `just probe-agent-credential-reload windsurf` fails closed with this explanation.
+Future validation should automate an isolated `--user-data-dir`, install or enable only the
+Windsurf extension under test, seed a VS Code secret-store credential, prove capture with a sentinel
+request, then switch the secret and return a retry-inducing response.
+
 ### Qwen Code
 
 Qwen Code is open-source and supports an OpenAI-compatible mode through `--auth-type openai`,
@@ -825,6 +898,7 @@ Examples of retry-triggering synthetic faults:
 
 | Agent       | Safer retry-triggering shapes                                                                                      | Shapes to avoid for retry translation                                                                  |
 | ----------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| Amp Code    | Not classified. Package inspection found generic retry helpers, but the model path still needs transparent proof.  | Usage, credit, subscription, and auth shapes until a pinned Amp Code harness proves otherwise.         |
 | Claude Code | Temporary 429, 500, 529, timeout, dropped connection, after capture validation.                                    | Usage/session/weekly limit, credit balance, auth/request errors.                                       |
 | Codex CLI   | HTTP 500, HTTP 505, timeout/reset, retryable SSE failure.                                                          | `usage_limit_reached`, unknown surfaced HTTP 429, `server_is_overloaded`.                              |
 | Cursor      | HTTP 500 on `RunSSE` is proven retryable for `2026.04.08-a41fba1`; 505 and temporary 429 still need coverage.      | Subscription/quota/auth shapes are not yet classified.                                                 |
@@ -835,6 +909,7 @@ Examples of retry-triggering synthetic faults:
 | OpenHands   | LiteLLM rate-limit, service-unavailable, internal-server, timeout, connection, and no-response errors.             | 401/403 auth, bad request, unrecoverable context/history, exhausted retry budget.                      |
 | OpenCode    | Non-quota 429, 500, 503, 504, 505, 529.                                                                            | 401, 403, quota 429, invalid-request 4xx.                                                              |
 | Gemini CLI  | 429 with short retry info, 500, 505, retryable quota detail.                                                       | Daily quota, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, 400.                                  |
+| Windsurf    | Not classified for Cascade/model faults; local bundle has generic SSE/fetch retry helpers on selected paths.       | Auth/login failures and quota/plan limits until UI or extension-host validation proves otherwise.      |
 
 ### Proxy-Auth Path
 
@@ -917,6 +992,11 @@ Candidate patterns include:
 - Claude Code error reference: <https://code.claude.com/docs/en/errors>
 - Claude API error reference: <https://platform.claude.com/docs/en/api/errors>
 - Claude Code settings reference: <https://docs.anthropic.com/en/docs/claude-code/settings>
+- Amp manual and security reference: <https://ampcode.com/manual>, <https://ampcode.com/security>
+- Amp npm package migration notice and packages:
+  <https://ampcode.com/news/npm-package-changes>,
+  <https://www.npmjs.com/package/@ampcode/cli>,
+  <https://www.npmjs.com/package/@sourcegraph/amp>
 - Google Vertex AI 429 guidance: <https://docs.cloud.google.com/vertex-ai/generative-ai/docs/provisioned-throughput/error-code-429>
 - Codex CLI source: <https://github.com/openai/codex>
 - Codex retry/error files: <https://github.com/openai/codex/blob/main/codex-rs/protocol/src/error.rs>,
@@ -956,3 +1036,8 @@ Candidate patterns include:
 - Qwen Code source and settings docs: <https://github.com/QwenLM/qwen-code>,
   <https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/settings.md>,
   <https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/model-providers.md>
+- Windsurf Cascade documentation: <https://docs.windsurf.com/windsurf/cascade/cascade>
+- Windsurf installed bundle files checked locally:
+  `/nix/store/<hash>-windsurf-2.2.17/lib/windsurf/resources/app/product.json`,
+  `/nix/store/<hash>-windsurf-2.2.17/lib/windsurf/resources/app/extensions/windsurf/package.json`,
+  `/nix/store/<hash>-windsurf-2.2.17/lib/windsurf/resources/app/extensions/windsurf/dist/extension.js`

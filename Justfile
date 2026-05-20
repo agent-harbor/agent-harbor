@@ -3806,10 +3806,15 @@ test-mitm-gemini mode="ah":
 # Manual no-cost third-party agent credential reload probe.
 # Usage: just probe-agent-credential-reload codex
 #        just probe-agent-credential-reload cursor 120 --fault-status 500
+#        just probe-agent-credential-reload amp
 probe-agent-credential-reload agent timeout="90" *args:
     ./scripts/probe_agent_credential_reload.py "{{agent}}" --timeout "{{timeout}}" {{args}}
 
-# Run all currently implemented credential reload probes.
+# List active and fail-closed credential reload probe targets.
+probe-agent-credential-reload-list:
+    ./scripts/probe_agent_credential_reload.py --list
+
+# Run all currently active credential reload probes.
 probe-agent-credential-reload-all timeout="90" *args:
     for agent in codex claude qwen gemini opencode goose cursor copilot; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done
 
