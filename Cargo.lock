@@ -45,6 +45,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "ci-skip-tracker",
+ "dunce",
  "ethereum_ssz",
  "fs-snapshots-test-harness",
  "fs2",
