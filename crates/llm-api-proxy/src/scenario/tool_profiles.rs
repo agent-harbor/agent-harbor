@@ -963,8 +963,26 @@ impl ToolProfiles {
         keys.iter().find_map(|key| args.get(*key)?.as_str())
     }
 
-    fn python_string_literal(value: &str) -> String {
-        serde_json::to_string(value).expect("serializing a string literal cannot fail")
+    /// A Python expression evaluating to `value`'s raw UTF-8 bytes.
+    ///
+    /// The bytes are embedded as a base64 literal, so the expression contains
+    /// only `[A-Za-z0-9+/=]` plus `base64.b64decode("...")` — never a quote,
+    /// backslash, or newline. That is what keeps the surrounding
+    /// `python3 -c '<code>'` invocation safe to single-quote in *every* shell.
+    /// Codex runs its shell tool through PowerShell on Windows, where the
+    /// POSIX `'\''` quote-escaping sequence is a syntax error; encoding the
+    /// embedded data means the generated command never needs quote escaping at
+    /// all, so one `python3 -c '<code>'` form works under `sh`, `bash`, and
+    /// PowerShell alike.
+    fn python_bytes_expr(value: &str) -> String {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
+        format!("base64.b64decode(\"{encoded}\")")
+    }
+
+    /// Like [`Self::python_bytes_expr`] but decoded to a Python `str`.
+    fn python_text_expr(value: &str) -> String {
+        format!("{}.decode(\"utf-8\")", Self::python_bytes_expr(value))
     }
 
     fn shell_single_quote(value: &str) -> String {
@@ -981,9 +999,9 @@ impl ToolProfiles {
         new_string: &str,
         replace_all: bool,
     ) -> String {
-        let path = Self::python_string_literal(path);
-        let old_string = Self::python_string_literal(old_string);
-        let new_string = Self::python_string_literal(new_string);
+        let path = Self::python_text_expr(path);
+        let old_string = Self::python_text_expr(old_string);
+        let new_string = Self::python_text_expr(new_string);
         let count = if replace_all { "-1" } else { "1" };
 
         // Read and write the file as raw UTF-8 bytes. `Path.read_text` /
@@ -992,45 +1010,48 @@ impl ToolProfiles {
         // line ending and breaks the scenario's exact-content assertions. Byte
         // I/O reproduces the scenario content verbatim on every platform.
         Self::python_command(format!(
-            r#"from pathlib import Path
+            r#"import base64
+from pathlib import Path
 
 path = Path({path})
 old = {old_string}
 new = {new_string}
 text = path.read_bytes().decode("utf-8")
 if old not in text:
-    raise SystemExit(f"old_string not found in {{path}}")
+    raise SystemExit("old_string not found in " + str(path))
 path.write_bytes(text.replace(old, new, {count}).encode("utf-8"))
 "#
         ))
     }
 
     fn python_write_file_command(path: &str, content: &str) -> String {
-        let path = Self::python_string_literal(path);
-        let content = Self::python_string_literal(content);
+        let path = Self::python_text_expr(path);
+        let content = Self::python_bytes_expr(content);
 
         // Write raw UTF-8 bytes rather than `Path.write_text`: text mode on
         // Windows translates `\n` to `\r\n`, so `write_text` would corrupt the
         // line endings and fail the scenario's byte-exact content check.
         Self::python_command(format!(
-            r#"from pathlib import Path
+            r#"import base64
+from pathlib import Path
 
 path = Path({path})
 path.parent.mkdir(parents=True, exist_ok=True)
-path.write_bytes({content}.encode("utf-8"))
+path.write_bytes({content})
 "#
         ))
     }
 
     fn file_exists_command(path: &str) -> String {
-        let path = Self::python_string_literal(path);
+        let path = Self::python_text_expr(path);
 
         Self::python_command(format!(
-            r#"from pathlib import Path
+            r#"import base64
+from pathlib import Path
 
 path = Path({path})
 if not path.exists():
-    raise SystemExit(f"expected edited file does not exist: {{path}}")
+    raise SystemExit("expected edited file does not exist: " + str(path))
 "#
         ))
     }
@@ -2450,6 +2471,22 @@ impl ToolProfiles {
         TOOL_ALIAS_GROUPS.iter().copied().find(|group| group.contains(&name))
     }
 
+    /// Map a native tool name to the canonical name of its capability group.
+    ///
+    /// Aliases for the *same* capability then compare equal regardless of the
+    /// agent build or platform that produced them — `PowerShell`,
+    /// `shell_command`, and `exec_command` all canonicalize to `Bash`;
+    /// `read_file` and `cat` to `Read`. Names with no known alias group are
+    /// returned unchanged. This lets callers (e.g. the session-file agreement
+    /// tests) compare observed tool sequences against profile expectations
+    /// without re-encoding every platform-specific tool rename.
+    pub fn canonical_capability_name(name: &str) -> &str {
+        match Self::alias_group_for(name) {
+            Some(group) => group.first().copied().unwrap_or(name),
+            None => name,
+        }
+    }
+
     /// Reconcile a profile's default native tool name against the tool set the
     /// connected agent actually declared in its incoming request.
     ///
@@ -2643,7 +2680,18 @@ mod tests {
             .expect("Codex editFile should provide exec_command cmd");
         assert!(cmd.starts_with("python3 -c "));
         assert!(!cmd.contains("<<"), "Codex commands must not use heredocs");
-        assert!(cmd.contains("path = Path(\"hello.py\")"));
+        assert!(
+            !cmd.contains("'\\''"),
+            "Codex commands run under PowerShell, which rejects POSIX quote \
+             escaping; the embedded data must be base64-encoded instead: {cmd}"
+        );
+        // The target path is base64-embedded so the command body never needs
+        // shell quote escaping; verify it via the same encoding helper.
+        let expected_path = ToolProfiles::python_text_expr("hello.py");
+        assert!(
+            cmd.contains(&format!("path = Path({expected_path})")),
+            "editFile command should target hello.py: {cmd}"
+        );
         assert!(cmd.contains("text.replace(old, new, 1)"));
         assert!(
             !edit.args.contains_key("file_path"),
