@@ -20,6 +20,32 @@ use llm_api_proxy::{
     },
 };
 
+/// Decode every `base64.b64decode("...")` literal embedded in a generated
+/// `python3 -c` command back to its UTF-8 string.
+///
+/// Codex file-effect commands embed paths and content as base64 so the
+/// single-quoted command body never needs shell quote escaping — it must be
+/// valid under PowerShell as well as POSIX `sh`. Tests therefore assert on the
+/// *decoded* path/content the command operates on, not on a literal substring.
+fn decoded_b64_payloads(cmd: &str) -> Vec<String> {
+    use base64::Engine as _;
+    let marker = "b64decode(\"";
+    let mut out = Vec::new();
+    let mut rest = cmd;
+    while let Some(start) = rest.find(marker) {
+        rest = &rest[start + marker.len()..];
+        let Some(end) = rest.find('"') else { break };
+        let token = &rest[..end];
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(token) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                out.push(text);
+            }
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
 /// Tests Claude tool profiles map runCmd to Bash correctly.
 #[tokio::test]
 async fn test_tool_profiles_claude_mapping() {
@@ -72,15 +98,17 @@ async fn test_tool_profiles_codex_mapping() {
     assert!(tool_call.is_some());
     let call = tool_call.unwrap();
     assert_eq!(call.name, "exec_command");
-    // Template-based mapping produces only a "cmd" arg with substituted values.
+    // The codex writeFile command embeds the path and content as base64
+    // literals; assert on the decoded payloads rather than raw substrings.
     let cmd = call.args["cmd"].as_str().unwrap();
+    let decoded = decoded_b64_payloads(cmd);
     assert!(
-        cmd.contains("test.txt"),
-        "Command should contain the file path"
+        decoded.iter().any(|p| p == "test.txt"),
+        "Command should target the file path; decoded payloads: {decoded:?}"
     );
     assert!(
-        cmd.contains("hello"),
-        "Command should contain the file content"
+        decoded.iter().any(|p| p == "hello"),
+        "Command should write the file content; decoded payloads: {decoded:?}"
     );
     assert!(
         !call.args.contains_key("path") && !call.args.contains_key("text"),
@@ -412,10 +440,17 @@ expect:
 
     let args: serde_json::Value =
         serde_json::from_str(tool_call["function"]["arguments"].as_str().unwrap()).unwrap();
-    // Template-based mapping produces only a "cmd" arg.
+    // The codex writeFile command embeds path/content as base64 literals.
     let cmd = args["cmd"].as_str().unwrap();
-    assert!(cmd.contains("output.txt"));
-    assert!(cmd.contains("Generated content"));
+    let decoded = decoded_b64_payloads(cmd);
+    assert!(
+        decoded.iter().any(|p| p == "output.txt"),
+        "decoded payloads: {decoded:?}"
+    );
+    assert!(
+        decoded.iter().any(|p| p == "Generated content"),
+        "decoded payloads: {decoded:?}"
+    );
     assert!(args.get("path").is_none());
     assert!(args.get("text").is_none());
 }
@@ -634,8 +669,11 @@ expect:
     assert_eq!(content1[2]["name"], "Bash");
     let input = &content1[2]["input"];
     assert!(
-        input["command"].as_str().is_some_and(|command| command.contains("foo.txt")),
-        "agentEdits should map to a valid Claude Bash verification command, got {input:?}"
+        input["command"].as_str().is_some_and(|command| {
+            decoded_b64_payloads(command).iter().any(|p| p == "foo.txt")
+        }),
+        "agentEdits should map to a valid Claude Bash verification command \
+         that targets foo.txt, got {input:?}"
     );
     assert_eq!(input["description"], "Verify edited file exists");
 }
