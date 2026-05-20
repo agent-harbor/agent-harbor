@@ -1331,6 +1331,42 @@ impl AgentFsFuse {
         })
     }
 
+    fn move_descendant_path_mappings(&mut self, old_parent: &[u8], new_parent: &[u8]) {
+        let mut old_prefix = old_parent.to_vec();
+        if !old_prefix.ends_with(b"/") {
+            old_prefix.push(b'/');
+        }
+        let mut new_prefix = new_parent.to_vec();
+        if !new_prefix.ends_with(b"/") {
+            new_prefix.push(b'/');
+        }
+
+        let remaps: Vec<_> = self
+            .paths
+            .iter()
+            .filter_map(|(path, &inode)| {
+                let suffix = path.strip_prefix(old_prefix.as_slice())?;
+                let mut new_path = Vec::with_capacity(new_prefix.len() + suffix.len());
+                new_path.extend_from_slice(&new_prefix);
+                new_path.extend_from_slice(suffix);
+                let was_canonical =
+                    self.inodes.get(&inode).map(|p| p.as_slice() == path).unwrap_or(false);
+                Some((path.clone(), new_path, inode, was_canonical))
+            })
+            .collect();
+
+        for (old_path, _, _, _) in &remaps {
+            self.paths.remove(old_path);
+        }
+        for (_, new_path, inode, was_canonical) in remaps {
+            self.paths.insert(new_path.clone(), inode);
+            if was_canonical {
+                self.inodes.insert(inode, new_path);
+            }
+            self.clear_tombstone(inode);
+        }
+    }
+
     fn purge_by_canonical_path(
         &mut self,
         canonical_path: &[u8],
@@ -4037,6 +4073,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 if let Some(removal) = self.remove_path_mapping(&old_path) {
                     let _inode = self.record_path_for_node(new_path.clone(), removal.node_id);
                 }
+                self.move_descendant_path_mappings(&old_path, &new_path);
 
                 self.invalidate_entry(parent, old_name_bytes);
                 self.invalidate_entry(newparent, new_name_bytes);
@@ -4976,6 +5013,41 @@ mod tests {
         assert_eq!(fuse.attr_ttl, Duration::from_millis(1500));
         assert_eq!(fuse.entry_ttl, Duration::from_millis(2500));
         assert_eq!(fuse.negative_ttl, Duration::from_millis(3500));
+    }
+
+    #[test]
+    fn directory_rename_moves_cached_descendant_paths() {
+        let mut fuse = AgentFsFuse::new(FsConfig::default()).expect("fuse init");
+        let dir_ino = fuse.record_path_for_node(b"/work/atomic_dir_a".to_vec(), 10);
+        let child_ino = fuse.record_path_for_node(b"/work/atomic_dir_a/inner.txt".to_vec(), 11);
+        let hardlinked_ino = fuse.record_path_for_node(b"/outside/original.txt".to_vec(), 12);
+        fuse.record_hardlink_path(b"/work/atomic_dir_a/hardlink.txt".to_vec(), hardlinked_ino);
+
+        fuse.move_descendant_path_mappings(b"/work/atomic_dir_a", b"/work/atomic_dir_b");
+
+        assert_eq!(
+            fuse.inode_to_path(dir_ino),
+            Some(b"/work/atomic_dir_a".as_slice()),
+            "the helper only moves descendants; rename moves the directory mapping separately"
+        );
+        assert_eq!(
+            fuse.paths.get(b"/work/atomic_dir_b/inner.txt".as_slice()),
+            Some(&child_ino)
+        );
+        assert_eq!(
+            fuse.inode_to_path(child_ino),
+            Some(b"/work/atomic_dir_b/inner.txt".as_slice())
+        );
+        assert!(!fuse.paths.contains_key(b"/work/atomic_dir_a/inner.txt".as_slice()));
+        assert_eq!(
+            fuse.paths.get(b"/work/atomic_dir_b/hardlink.txt".as_slice()),
+            Some(&hardlinked_ino)
+        );
+        assert_eq!(
+            fuse.inode_to_path(hardlinked_ino),
+            Some(b"/outside/original.txt".as_slice()),
+            "moving a hard-link path must not steal the inode's canonical path"
+        );
     }
 
     /// Helper to frame SSZ bytes with 4-byte length prefix for control ioctl.
