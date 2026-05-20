@@ -64,6 +64,7 @@ fn echo_response_scenario() -> PathBuf {
 
 fn opencode_acp_command(config_path: &Path, home: &Path) -> String {
     let mut args = vec![format!("HOME={}", home.to_string_lossy())];
+    args.extend(opencode_xdg_env(home));
     args.extend(
         config_gen::opencode_test_env(config_path)
             .into_iter()
@@ -72,7 +73,6 @@ fn opencode_acp_command(config_path: &Path, home: &Path) -> String {
     args.extend([
         "opencode-local".to_string(),
         "acp".to_string(),
-        "--pure".to_string(),
         "--print-logs".to_string(),
     ]);
 
@@ -83,12 +83,25 @@ fn opencode_acp_command(config_path: &Path, home: &Path) -> String {
     .to_command_string()
 }
 
+fn opencode_xdg_env(home: &Path) -> Vec<String> {
+    vec![
+        format!("XDG_CONFIG_HOME={}", home.join(".config").to_string_lossy()),
+        format!(
+            "XDG_DATA_HOME={}",
+            home.join(".local").join("share").to_string_lossy()
+        ),
+        format!(
+            "XDG_STATE_HOME={}",
+            home.join(".local").join("state").to_string_lossy()
+        ),
+    ]
+}
+
 async fn prewarm_opencode(config_path: &Path, home: &Path, cwd: &Path) -> Result<()> {
     tokio::fs::create_dir_all(home).await?;
 
     let mut cmd = Command::new("opencode-local");
     cmd.arg("acp")
-        .arg("--pure")
         .arg("--print-logs")
         .arg("--cwd")
         .arg(cwd)
@@ -101,6 +114,9 @@ async fn prewarm_opencode(config_path: &Path, home: &Path, cwd: &Path) -> Result
     for (key, value) in config_gen::opencode_test_env(config_path) {
         cmd.env(key, value);
     }
+    cmd.env("XDG_CONFIG_HOME", home.join(".config"));
+    cmd.env("XDG_DATA_HOME", home.join(".local").join("share"));
+    cmd.env("XDG_STATE_HOME", home.join(".local").join("state"));
 
     let mut child = cmd.spawn()?;
     let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
@@ -159,6 +175,25 @@ fn test_spawn_mode_helpers() {
     let mock_real = SpawnMode::mock_agent_real(Duration::from_secs(45));
     assert!(mock_real.is_real_agent());
     assert_eq!(mock_real.timeout(), Duration::from_secs(45));
+}
+
+#[test]
+fn test_opencode_acp_command_matches_current_cli_and_isolates_xdg_dirs() {
+    let config_path = PathBuf::from("/tmp/opencode-config.jsonc");
+    let home = PathBuf::from("/tmp/opencode-home");
+    let command = opencode_acp_command(&config_path, &home);
+
+    assert!(command.contains("HOME=/tmp/opencode-home"));
+    assert!(command.contains("XDG_CONFIG_HOME=/tmp/opencode-home/.config"));
+    assert!(command.contains("XDG_DATA_HOME=/tmp/opencode-home/.local/share"));
+    assert!(command.contains("XDG_STATE_HOME=/tmp/opencode-home/.local/state"));
+    assert!(command.contains("OPENCODE_CONFIG=/tmp/opencode-config.jsonc"));
+    assert!(command.contains("opencode-local acp"));
+    assert!(command.contains("--print-logs"));
+    assert!(
+        !command.contains("--pure"),
+        "OpenCode ACP no longer accepts the removed --pure flag"
+    );
 }
 
 /// Test that real agent mode requires a prompt.

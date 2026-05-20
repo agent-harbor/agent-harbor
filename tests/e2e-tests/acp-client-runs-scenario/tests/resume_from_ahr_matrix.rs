@@ -40,7 +40,7 @@
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
-use ah_agents::claude_code::ClaudeSessionEntry;
+use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
@@ -54,6 +54,7 @@ use ah_rest_server::dependencies::DefaultServerDependencies;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::StreamExt;
+use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -483,17 +484,16 @@ fn ahr_events_to_claude_session_entries(
             }
 
             ApiSessionEvent::ToolUse(tu) => {
-                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
+                let ahr_tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
                 let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
-                let tool_args: serde_json::Value =
-                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
-
-                let tool_id = format!(
-                    "toolu_{}",
-                    &Uuid::new_v4().to_string().replace('-', "")[..24]
+                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
+                let (tool_name, tool_id, tool_args) = claude_tool_call_from_ahr(
+                    &ahr_tool_name,
+                    &tool_args_str,
+                    exec_id.as_str(),
+                    cwd,
                 );
 
-                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
                 exec_id_to_tool_id.insert(exec_id, tool_id.clone());
 
                 let parent_uuid = entries.last().map(|e: &ClaudeSessionEntry| e.uuid.clone());
@@ -540,6 +540,155 @@ fn ahr_events_to_claude_session_entries(
     }
 
     entries
+}
+
+fn claude_tool_call_from_ahr(
+    tool_name: &str,
+    tool_args_str: &str,
+    tool_execution_id: &str,
+    cwd: &str,
+) -> (String, String, serde_json::Value) {
+    let parsed_args = serde_json::from_str(tool_args_str).unwrap_or_else(|_| serde_json::json!({}));
+    let scenario_args = json_object_to_yaml_args(&parsed_args);
+    let tool_profiles = ToolProfiles::with_workspace_root(cwd);
+    let stable_id = (!tool_execution_id.is_empty()).then_some(tool_execution_id);
+
+    if let Some(mapped) = tool_profiles.map_tool_call_with_id(
+        AgentSoftware::Claude,
+        tool_name,
+        &scenario_args,
+        stable_id,
+    ) {
+        let args = serde_json::to_value(mapped.args).unwrap_or_else(|_| serde_json::json!({}));
+        return (mapped.name, mapped.id, args);
+    }
+
+    let tool_id = if tool_execution_id.is_empty() {
+        format!(
+            "toolu_{}",
+            &Uuid::new_v4().to_string().replace('-', "")[..24]
+        )
+    } else {
+        tool_execution_id.to_string()
+    };
+    (tool_name.to_string(), tool_id, parsed_args)
+}
+
+fn json_object_to_yaml_args(value: &serde_json::Value) -> HashMap<String, serde_yaml::Value> {
+    value
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(key, value)| {
+                    serde_yaml::to_value(value).ok().map(|yaml| (key.clone(), yaml))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
+    let temp_dir = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = temp_dir.path().join("project");
+    std::fs::create_dir_all(workspace.join("src")).expect("workspace dirs");
+
+    let events = vec![
+        ApiSessionEvent::user_input(
+            "Create a utils module".to_string(),
+            "text",
+            None,
+            None,
+            1,
+        ),
+        ApiSessionEvent::tool_use(
+            "writeFile".to_string(),
+            serde_json::json!({
+                "path": "src/utils.rs",
+                "text": "pub fn format_greeting(name: &str) -> String { format!(\"Hello, {name}!\") }"
+            })
+            .to_string(),
+            "claude-write-utils".to_string(),
+            ah_rest_api_contract::SessionToolStatus::Started,
+            2,
+        ),
+        ApiSessionEvent::tool_result(
+            "writeFile".to_string(),
+            "File written: src/utils.rs".to_string(),
+            "claude-write-utils".to_string(),
+            ah_rest_api_contract::SessionToolStatus::Completed,
+            3,
+        ),
+    ];
+
+    let entries = ahr_events_to_claude_session_entries(
+        &events,
+        "resume-session",
+        &workspace.to_string_lossy(),
+    );
+
+    let tool_entry = entries
+        .iter()
+        .find(|entry| {
+            matches!(
+                &entry.message.content,
+                ClaudeContent::Blocks(blocks)
+                    if matches!(blocks.first(), Some(ClaudeContentBlock::ToolUse { .. }))
+            )
+        })
+        .expect("tool use entry");
+
+    let ClaudeContent::Blocks(blocks) = &tool_entry.message.content else {
+        panic!("expected tool use blocks");
+    };
+    let ClaudeContentBlock::ToolUse { id, name, input } = &blocks[0] else {
+        panic!("expected tool use block");
+    };
+
+    assert_eq!(id, "claude-write-utils");
+    assert_eq!(name, "Write");
+    let expected_path = workspace.join("src/utils.rs").to_string_lossy().into_owned();
+    assert_eq!(
+        input.get("file_path").and_then(serde_json::Value::as_str),
+        Some(expected_path.as_str())
+    );
+    assert!(
+        input
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|content| content.contains("format_greeting"))
+    );
+    assert!(
+        input.get("path").is_none() && input.get("text").is_none(),
+        "scenario arg names must be converted to Claude Code native arg names"
+    );
+
+    let result_entry = entries
+        .iter()
+        .find(|entry| {
+            matches!(
+                &entry.message.content,
+                ClaudeContent::Blocks(blocks)
+                    if matches!(blocks.first(), Some(ClaudeContentBlock::ToolResult { .. }))
+            )
+        })
+        .expect("tool result entry");
+
+    let ClaudeContent::Blocks(blocks) = &result_entry.message.content else {
+        panic!("expected tool result blocks");
+    };
+    let ClaudeContentBlock::ToolResult {
+        tool_use_id,
+        content,
+        ..
+    } = &blocks[0]
+    else {
+        panic!("expected tool result block");
+    };
+
+    assert_eq!(tool_use_id, "claude-write-utils");
+    assert!(content.contains("src/utils.rs"));
 }
 
 /// Write Claude Code session entries as JSONL.

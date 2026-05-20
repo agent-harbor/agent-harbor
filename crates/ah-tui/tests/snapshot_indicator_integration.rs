@@ -1044,7 +1044,8 @@ Snapshots: 1 | Last snapshot at line 42
 fn claude_prompt_waiting_on_welcome(screen: &str) -> bool {
     screen.contains("Claude Code")
         && (screen.contains("Welcome back!") || screen.contains("Tips for getting started"))
-        && prompt_fragment_visible(screen, CLAUDE_SNAPSHOT_TEST_PROMPT)
+        && (prompt_fragment_visible(screen, CLAUDE_SNAPSHOT_TEST_PROMPT)
+            || screen.contains("Create a utils module"))
 }
 
 // ── Agent test configuration ───────────────────────────────────────────

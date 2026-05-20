@@ -956,18 +956,37 @@ fn parse_codex_session_files(paths: &[PathBuf]) -> Result<Vec<SessionFileEvent>>
             ))
     });
 
-    let mut seen_user_messages = HashSet::new();
+    let mut seen_event_keys = HashSet::new();
     Ok(parsed_events
         .into_iter()
         .filter_map(|parsed| match &parsed.event.entry_type {
             SessionEntryType::UserMessage { content } => {
                 if content.trim_start().starts_with("<turn_aborted>") {
                     None
-                } else if seen_user_messages.insert(content.clone()) {
+                } else if seen_event_keys.insert(format!("user:{content}")) {
                     Some(parsed.event)
                 } else {
                     None
                 }
+            }
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id,
+                args,
+            } => {
+                let key = format!(
+                    "tool_use:{}:{}:{}",
+                    tool_name,
+                    tool_id.as_deref().unwrap_or(""),
+                    args
+                );
+                seen_event_keys.insert(key).then_some(parsed.event)
+            }
+            SessionEntryType::ToolResult {
+                tool_id, content, ..
+            } => {
+                let key = format!("tool_result:{tool_id}:{content}");
+                seen_event_keys.insert(key).then_some(parsed.event)
             }
             _ => Some(parsed.event),
         })
@@ -2229,13 +2248,23 @@ fn codex_session_parsing_merges_parent_and_sub_agent_rollouts() {
                 "timestamp": "2026-05-07T02:15:02.000Z",
                 "type": "response_item",
                 "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"cat Cargo.toml\"}",
+                    "call_id": "parent-read"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-05-07T02:15:03.000Z",
+                "type": "response_item",
+                "payload": {
                     "type": "message",
                     "role": "user",
                     "content": [{ "type": "input_text", "text": "sub-agent prompt" }]
                 }
             }),
             serde_json::json!({
-                "timestamp": "2026-05-07T02:15:03.000Z",
+                "timestamp": "2026-05-07T02:15:04.000Z",
                 "type": "response_item",
                 "payload": {
                     "type": "message",

@@ -36,6 +36,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use tracing::{debug, info};
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
 /// Filename of the marker dropped beside an auto-spawned `ah-fs-snapshots-daemon`
 /// socket so other tests can recognize it as an unprivileged daemon (no sudo).
 const TEST_AUTOSPAWN_MARKER_NAME: &str = ".auto-spawned-by-test-harness";
@@ -651,14 +654,22 @@ impl TestFilesystemCapabilities {
             Some(p) => p,
             None => return false,
         };
-        if !std::path::Path::new(&socket_path).exists() {
+        Self::socket_path_looks_privileged(std::path::Path::new(&socket_path))
+    }
+
+    fn socket_path_looks_privileged(socket_path: &std::path::Path) -> bool {
+        if !socket_path.exists() {
             return false;
         }
-        let socket_dir = match std::path::Path::new(&socket_path).parent() {
+        let socket_dir = match socket_path.parent() {
             Some(p) => p,
             None => return false,
         };
-        !socket_dir.join(TEST_AUTOSPAWN_MARKER_NAME).exists()
+        let marker_exists = socket_dir.join(TEST_AUTOSPAWN_MARKER_NAME).exists();
+        let socket_uid = owner_uid(socket_path);
+        let process_uid = daemon_process_uid(socket_path);
+
+        privileged_daemon_available_from_parts(true, marker_exists, socket_uid, process_uid)
     }
 
     /// Check if the Btrfs test mount exists.
@@ -954,6 +965,47 @@ impl TestFilesystemCapabilities {
     }
 }
 
+fn privileged_daemon_available_from_parts(
+    socket_exists: bool,
+    autospawn_marker_exists: bool,
+    socket_owner_uid: Option<u32>,
+    process_owner_uid: Option<u32>,
+) -> bool {
+    if !socket_exists {
+        return false;
+    }
+
+    !autospawn_marker_exists || socket_owner_uid == Some(0) || process_owner_uid == Some(0)
+}
+
+fn owner_uid(path: &std::path::Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        path.metadata().ok().map(|metadata| metadata.uid())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn daemon_process_uid(socket_path: &std::path::Path) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let pid_file = socket_path.with_extension("pid");
+        let pid = std::fs::read_to_string(pid_file).ok()?.trim().parse::<u32>().ok()?;
+        std::fs::metadata(format!("/proc/{pid}")).ok().map(|metadata| metadata.uid())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket_path;
+        None
+    }
+}
+
 impl Default for TestFilesystemCapabilities {
     fn default() -> Self {
         Self::detect()
@@ -1080,6 +1132,36 @@ mod tests {
         assert!(SandboxProfile::NetworkIsolated.to_config().is_some());
         assert!(SandboxProfile::WithNetwork.to_config().is_some());
         assert!(SandboxProfile::WithContainers.to_config().is_some());
+    }
+
+    #[test]
+    fn privileged_daemon_detection_rejects_unprivileged_autospawn_marker() {
+        assert!(!privileged_daemon_available_from_parts(
+            true,
+            true,
+            Some(1000),
+            Some(1000),
+        ));
+    }
+
+    #[test]
+    fn privileged_daemon_detection_accepts_root_socket_with_stale_marker() {
+        assert!(privileged_daemon_available_from_parts(
+            true,
+            true,
+            Some(0),
+            Some(1000),
+        ));
+    }
+
+    #[test]
+    fn privileged_daemon_detection_accepts_root_process_with_stale_marker() {
+        assert!(privileged_daemon_available_from_parts(
+            true,
+            true,
+            Some(1000),
+            Some(0),
+        ));
     }
 
     /// Test transport-specific overlay detection (FSKit and Interpose).

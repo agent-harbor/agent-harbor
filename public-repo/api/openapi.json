@@ -5591,19 +5591,12 @@
           "messageCount",
           "responseSummary",
           "hasToolCalls",
-          "inputTokens",
-          "outputTokens",
           "isSessionTied",
           "timestamp"
         ],
         "properties": {
           "hasToolCalls": {
             "type": "boolean"
-          },
-          "inputTokens": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
           },
           "isSessionTied": {
             "type": "boolean"
@@ -5617,11 +5610,6 @@
             "type": "string",
             "format": "binary"
           },
-          "outputTokens": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
           "responseSummary": {
             "type": "string",
             "format": "binary"
@@ -5630,6 +5618,14 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "usage": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TokenUsage"
+              }
+            ],
+            "nullable": true
           }
         }
       },

@@ -159,6 +159,21 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default idle timeout after the last event
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+
+    dirs.push(root.to_path_buf());
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_session_search_dirs(&path, dirs);
+        }
+    }
+}
+
 /// Native TUI harness implementation.
 ///
 /// This harness tests scenario execution through the agent's native terminal
@@ -787,6 +802,7 @@ impl NativeTuiHarness {
                         "HOME".to_string(),
                         self.working_dir.to_string_lossy().to_string(),
                     )))
+                    .chain(self.opencode_xdg_env())
                     .map(|(key, value)| format!("{key}={}", shell_escape::escape(value.into())))
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -985,15 +1001,9 @@ impl NativeTuiHarness {
         // database and subdirectories for older project-scoped JSON session
         // files.
         let search_dirs: Vec<PathBuf> = if matches!(self.agent_type, AgentType::OpenCode) {
-            // Collect all subdirectories to search
             let mut dirs = vec![session_dir.to_path_buf()];
-            if let Ok(entries) = std::fs::read_dir(session_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        dirs.push(path);
-                    }
-                }
+            for relative in ["storage/session", "sessions"] {
+                collect_session_search_dirs(&session_dir.join(relative), &mut dirs);
             }
             // Sort by modification time (newest first) to find recent sessions faster
             dirs.sort_by(|a, b| {
@@ -1165,6 +1175,23 @@ impl NativeTuiHarness {
         Ok(path)
     }
 
+    fn opencode_xdg_env(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                self.working_dir.join(".config").to_string_lossy().to_string(),
+            ),
+            (
+                "XDG_DATA_HOME".to_string(),
+                self.working_dir.join(".local/share").to_string_lossy().to_string(),
+            ),
+            (
+                "XDG_STATE_HOME".to_string(),
+                self.working_dir.join(".local/state").to_string_lossy().to_string(),
+            ),
+        ]
+    }
+
     /// Send input to the agent via PTY (or via command for OpenCode).
     ///
     /// For most agents, this sends text through the PTY. For OpenCode, we use
@@ -1256,6 +1283,9 @@ impl NativeTuiHarness {
         cmd.arg("run").arg(prompt).current_dir(&self.working_dir);
         cmd.env("HOME", &self.working_dir);
         for (key, value) in config_gen::opencode_test_env(&config_path) {
+            cmd.env(key, value);
+        }
+        for (key, value) in self.opencode_xdg_env() {
             cmd.env(key, value);
         }
 
@@ -1906,6 +1936,52 @@ mod tests {
             assert!(!harness.is_using_recorder());
         }
         assert!(harness.ahr_output_file().is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opencode_session_file_discovery_finds_project_scoped_storage_file() -> Result<()>
+    {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::OpenCode)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+
+        let session_dir = temp_dir.path().join(".local/share/opencode");
+        let project_dir = session_dir.join("storage/session/project-hash");
+        std::fs::create_dir_all(&project_dir)?;
+        let session_file = project_dir.join("ses_current.json");
+        std::fs::write(&session_file, "{}")?;
+
+        let found = harness.find_newest_session_file(&session_dir)?;
+        assert_eq!(found.as_deref(), Some(session_file.as_path()));
+        assert_eq!(
+            harness.opencode_xdg_env(),
+            vec![
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    temp_dir.path().join(".config").to_string_lossy().to_string()
+                ),
+                (
+                    "XDG_DATA_HOME".to_string(),
+                    temp_dir.path().join(".local/share").to_string_lossy().to_string()
+                ),
+                (
+                    "XDG_STATE_HOME".to_string(),
+                    temp_dir.path().join(".local/state").to_string_lossy().to_string()
+                ),
+            ]
+        );
 
         Ok(())
     }
