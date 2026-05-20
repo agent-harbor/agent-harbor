@@ -192,6 +192,24 @@ Generic HTTP 505 matrix results:
 | 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Cursor Agent | Yes, 1 attempt             | No reread; primary bearer reused.                                  |
 | 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Copilot CLI  | Yes, 1 attempt             | No reread; primary bearer reused; child timed out.                 |
 
+Generic HTTP 429 matrix results:
+
+| Date       | Command                                               | Agent        | Post-fault inference retry | Credential reread result                                           |
+| ---------- | ----------------------------------------------------- | ------------ | -------------------------- | ------------------------------------------------------------------ |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Codex CLI    | Yes, 12 attempts           | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Claude Code  | Yes, 2 attempts            | Dynamic reread after one stale retry; alternate seen on attempt 4. |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Qwen Code    | Yes, 3 attempts            | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Gemini CLI   | Yes, 1 attempt             | Static process credential; primary key reused.                     |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | OpenCode     | Yes, 1 attempt             | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Goose        | Yes, 3 attempts            | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Cursor Agent | Yes, 1 attempt             | No reread; primary bearer reused.                                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Copilot CLI  | Yes, 1 attempt             | No reread; primary bearer reused; child timed out.                 |
+
+The 429 table is a generic temporary-rate-limit baseline, not a subscription or quota-limit result.
+Provider-specific payloads such as OpenAI `usage_limit_reached`, Anthropic weekly-limit messages,
+Gemini `QUOTA_EXHAUSTED`, or Copilot quota snapshots still need targeted payload tests because many
+agents branch on error body shape rather than status alone.
+
 Codex command:
 
 ```bash
