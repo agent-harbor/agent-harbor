@@ -21,7 +21,7 @@ use llm_api_proxy::notification_socket::{
     ExpectedEventRequest, NotificationSocketServer, SubAgentBoundaryData,
 };
 use llm_api_proxy::proxy::ProxyResponse;
-use llm_api_proxy::proxy::{ModelMapping, ProviderDefinition};
+use llm_api_proxy::proxy::{ExtendedProviderDefinition, ModelMapping};
 use llm_api_proxy::{ExpectedEventData, LlmApiProxy, ProxyConfig};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -3393,7 +3393,7 @@ async fn handle_prepare_session(
     };
 
     // Parse providers
-    let providers: Vec<ProviderDefinition> = match body.get("providers") {
+    let providers: Vec<ExtendedProviderDefinition> = match body.get("providers") {
         Some(providers_value) => match serde_json::from_value(providers_value.clone()) {
             Ok(providers) => providers,
             Err(e) => {
@@ -3446,7 +3446,7 @@ async fn handle_prepare_session(
 
     // Validate that all model mappings reference valid providers
     let provider_names: std::collections::HashSet<String> =
-        providers.iter().map(|p| p.name.clone()).collect();
+        providers.iter().map(|p| p.provider.name.clone()).collect();
     for mapping in &model_mappings {
         if !provider_names.contains(&mapping.provider) {
             return axum::response::Json(serde_json::json!({
@@ -3469,10 +3469,20 @@ async fn handle_prepare_session(
     }
 
     let proxy_guard = proxy.read().await;
+    let auto_switch_enabled = body
+        .get("auto_switch_enabled")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
 
     // Prepare the session
     match proxy_guard
-        .prepare_session(api_key, providers, model_mappings, default_provider)
+        .prepare_session_extended(
+            api_key,
+            providers,
+            model_mappings,
+            default_provider,
+            auto_switch_enabled,
+        )
         .await
     {
         Ok(session_id) => {

@@ -25,6 +25,65 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+fn header_value_case_insensitive<'a>(
+    headers: &'a HashMap<String, String>,
+    wanted: &str,
+) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
+        .map(|(_, value)| value.as_str())
+}
+
+fn bearer_token_from_headers(headers: &HashMap<String, String>) -> Option<String> {
+    let value = header_value_case_insensitive(headers, "authorization")?;
+    value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+        .map(str::to_string)
+}
+
+fn provider_api_key_from_headers(
+    provider_name: &str,
+    auth_mode: AuthMode,
+    headers: &HashMap<String, String>,
+) -> Option<String> {
+    match auth_mode {
+        AuthMode::OAuthSubscription => bearer_token_from_headers(headers),
+        AuthMode::BrowserBackend => None,
+        AuthMode::ApiKey => {
+            if provider_name.eq_ignore_ascii_case("anthropic") {
+                header_value_case_insensitive(headers, "x-api-key")
+                    .or_else(|| header_value_case_insensitive(headers, "api-key"))
+                    .map(str::to_string)
+                    .or_else(|| bearer_token_from_headers(headers))
+            } else {
+                bearer_token_from_headers(headers)
+                    .or_else(|| {
+                        header_value_case_insensitive(headers, "x-api-key").map(str::to_string)
+                    })
+                    .or_else(|| {
+                        header_value_case_insensitive(headers, "api-key").map(str::to_string)
+                    })
+            }
+        }
+    }
+}
+
+fn provider_with_credential_set(
+    provider: &ProviderInfo,
+    credential: &CredentialSet,
+) -> ProviderInfo {
+    let mut next_provider = provider.clone();
+    next_provider.headers = credential.headers.clone();
+    next_provider.api_key = provider_api_key_from_headers(
+        &next_provider.name,
+        next_provider.auth_mode,
+        &next_provider.headers,
+    );
+    next_provider
+}
+
 /// Provider definition for session preparation API
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct ProviderDefinition {
@@ -196,10 +255,15 @@ impl SessionManager {
 
         for ext_provider in providers {
             let provider_def = ext_provider.provider;
+            let provider_api_key = provider_api_key_from_headers(
+                &provider_def.name,
+                provider_def.auth_mode,
+                &provider_def.headers,
+            );
             let provider_config = ProviderConfig {
                 name: provider_def.name.clone(),
                 base_url: provider_def.base_url,
-                api_key: None, // API keys are handled via headers
+                api_key: provider_api_key,
                 headers: provider_def.headers,
                 models: vec![], // Not needed for session routing
                 weight: 1,
@@ -238,8 +302,13 @@ impl SessionManager {
             auto_switch_enabled,
         };
 
-        // Calculate hash for deduplication
-        let config_hash = self.calculate_config_hash(&session_config);
+        // Calculate hash for deduplication. Credential switching mutates
+        // session state, so those sessions must not share a cached config.
+        let config_hash = if auto_switch_enabled {
+            self.calculate_stateful_session_config_hash(&session_config, &session_id)
+        } else {
+            self.calculate_config_hash(&session_config)
+        };
 
         // Store or update config in cache
         let mut config_cache = self.config_cache.write().await;
@@ -275,6 +344,63 @@ impl SessionManager {
             }
         }
         None
+    }
+
+    /// Advance the active credential for a session provider.
+    ///
+    /// The returned credential set has already been persisted as the current
+    /// credential for subsequent requests in this session.
+    pub async fn switch_to_next_credential(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+    ) -> Option<(CredentialSet, u32)> {
+        let config_hash = {
+            let sessions = self.sessions.read().await;
+            sessions.get(api_key)?.config_hash
+        };
+
+        let mut config_cache = self.config_cache.write().await;
+        let (config, _) = config_cache.get_mut(&config_hash)?;
+
+        let current_index = {
+            let state = config.credential_state.get(provider_name)?;
+            if state.exhausted {
+                return None;
+            }
+            state.current_index
+        };
+
+        let next_credential = config
+            .alternate_credentials
+            .get(provider_name)
+            .and_then(|alternates| alternates.get(current_index))
+            .cloned();
+
+        let state = config.credential_state.get_mut(provider_name)?;
+        match next_credential {
+            Some(credential) => {
+                state.current_index = current_index + 1;
+                state.switch_count += 1;
+                state.exhausted = false;
+                let switch_count = state.switch_count;
+
+                if let Some(provider_config) = config.providers.get_mut(provider_name) {
+                    provider_config.headers = credential.headers.clone();
+                    provider_config.api_key = provider_api_key_from_headers(
+                        &provider_config.name,
+                        provider_config.auth_mode,
+                        &provider_config.headers,
+                    );
+                }
+
+                Some((credential, switch_count))
+            }
+            None => {
+                state.exhausted = true;
+                None
+            }
+        }
     }
 
     /// End a session explicitly
@@ -344,6 +470,20 @@ impl SessionManager {
             provider.base_url.hash(&mut hasher);
             // Don't hash headers as they may contain sensitive data
         }
+        hasher.finish()
+    }
+
+    fn calculate_stateful_session_config_hash(
+        &self,
+        config: &SessionConfig,
+        session_id: &str,
+    ) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        self.calculate_config_hash(config).hash(&mut hasher);
+        session_id.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -860,8 +1000,18 @@ impl LlmApiProxy {
         // Convert request format if needed
         let converted_request = self.convert_request_for_provider(request, &provider).await?;
 
-        // Send request to provider
-        let response = self.send_provider_request(&provider, converted_request).await?;
+        // Send request to provider, switching stored credentials on account
+        // or quota faults when this session provided alternates.
+        let response = if session_config.as_ref().is_some_and(|config| config.auto_switch_enabled) {
+            self.send_provider_request_with_credential_switching(
+                api_key.as_deref(),
+                &provider,
+                converted_request,
+            )
+            .await?
+        } else {
+            self.send_provider_request(&provider, converted_request).await?
+        };
 
         // Convert response back to client's expected format
         let final_response = self.convert_response_for_client(response, request).await?;
@@ -1211,6 +1361,68 @@ impl LlmApiProxy {
             headers: Default::default(), // TODO: capture headers
             sse_data: None,
         })
+    }
+
+    async fn send_provider_request_with_credential_switching(
+        &self,
+        api_key: Option<&str>,
+        provider: &ProviderInfo,
+        request: serde_json::Value,
+    ) -> Result<ProviderResponse> {
+        let Some(api_key) = api_key else {
+            return self.send_provider_request(provider, request).await;
+        };
+
+        let mut active_provider = provider.clone();
+        let mut active_account = "primary".to_string();
+
+        loop {
+            let error = match self.send_provider_request(&active_provider, request.clone()).await {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+
+            let Error::Provider {
+                status, message, ..
+            } = error
+            else {
+                return Err(error);
+            };
+
+            if classify_error(status, &message) != ErrorClassification::CredentialError {
+                return Err(Error::Provider {
+                    provider: active_provider.name,
+                    status,
+                    message,
+                });
+            }
+
+            let Some((credential, switch_count)) = self
+                .session_manager
+                .switch_to_next_credential(api_key, &active_provider.name)
+                .await
+            else {
+                return Err(Error::CredentialsExhausted {
+                    provider: active_provider.name,
+                    message: format!(
+                        "HTTP {} credential fault with no remaining alternate credentials: {}",
+                        status, message
+                    ),
+                });
+            };
+
+            let event = CredentialSwitchEvent {
+                provider: active_provider.name.clone(),
+                from_account: active_account,
+                to_account: credential.account_name.clone(),
+                trigger_status: status,
+                session_switch_count: switch_count,
+            };
+            warn!("{}", event);
+
+            active_account = credential.account_name.clone();
+            active_provider = provider_with_credential_set(&active_provider, &credential);
+        }
     }
 
     /// Send request using OAuth subscription mode credentials.
@@ -2047,6 +2259,205 @@ mod tests {
         assert_eq!(alternates.len(), 2);
         assert_eq!(alternates[0].account_name, "work-account");
         assert_eq!(alternates[1].account_name, "personal-account");
+    }
+
+    fn openai_success_payload() -> serde_json::Value {
+        serde_json::json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4o",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "ok"
+                    },
+                    "finish_reason": "stop"
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "total_tokens": 2
+            }
+        })
+    }
+
+    async fn spawn_switching_provider(
+        fail_all_credentials: bool,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+
+        let seen_authorizations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_seen = seen_authorizations.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let handler_seen = handler_seen.clone();
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    handler_seen.lock().unwrap().push(authorization.clone());
+
+                    if !fail_all_credentials && authorization == "Bearer alt-token" {
+                        (StatusCode::OK, Json(openai_success_payload())).into_response()
+                    } else {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(serde_json::json!({
+                                "error": {
+                                    "message": "subscription quota limit exceeded"
+                                }
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{}/v1", address), seen_authorizations)
+    }
+
+    async fn proxy_with_switching_session(base_url: String) -> (LlmApiProxy, String) {
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
+        let session_api_key = "sk-session-switch-test".to_string();
+
+        proxy
+            .prepare_session_extended(
+                session_api_key.clone(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "openai".to_string(),
+                        base_url,
+                        headers: {
+                            let mut headers = HashMap::new();
+                            headers.insert(
+                                "authorization".to_string(),
+                                "Bearer primary-token".to_string(),
+                            );
+                            headers
+                        },
+                        auth_mode: AuthMode::ApiKey,
+                        browser_backend: None,
+                    },
+                    alternate_credentials: vec![CredentialSet {
+                        account_name: "alt-account".to_string(),
+                        headers: {
+                            let mut headers = HashMap::new();
+                            headers.insert(
+                                "authorization".to_string(),
+                                "Bearer alt-token".to_string(),
+                            );
+                            headers
+                        },
+                        priority: 1,
+                    }],
+                }],
+                vec![ModelMapping {
+                    source_pattern: "gpt".to_string(),
+                    provider: "openai".to_string(),
+                    model: "gpt-4o".to_string(),
+                }],
+                "openai".to_string(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        (proxy, session_api_key)
+    }
+
+    fn switch_test_request(session_api_key: &str) -> ProxyRequest {
+        ProxyRequest {
+            client_format: ApiFormat::OpenAI,
+            mode: ProxyMode::Live,
+            payload: serde_json::json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "hello"
+                    }
+                ]
+            }),
+            headers: {
+                let mut headers = HashMap::new();
+                headers.insert(
+                    "authorization".to_string(),
+                    format!("Bearer {}", session_api_key),
+                );
+                headers
+            },
+            request_id: "switch-test".to_string(),
+            streaming: false,
+        }
+    }
+
+    /// Test: live proxy switches credentials and retries on a credential fault.
+    #[tokio::test]
+    async fn test_live_request_switches_credentials_on_429() {
+        let (base_url, seen_authorizations) = spawn_switching_provider(false).await;
+        let (proxy, session_api_key) = proxy_with_switching_session(base_url).await;
+
+        let response = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.payload["choices"][0]["message"]["content"], "ok");
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer alt-token".to_string()
+            ]
+        );
+
+        let second_response =
+            proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+
+        assert_eq!(second_response.status, 200);
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer alt-token".to_string(),
+                "Bearer alt-token".to_string()
+            ]
+        );
+    }
+
+    /// Test: live proxy returns a clear error after all credentials fail.
+    #[tokio::test]
+    async fn test_live_request_reports_exhausted_credentials() {
+        let (base_url, seen_authorizations) = spawn_switching_provider(true).await;
+        let (proxy, session_api_key) = proxy_with_switching_session(base_url).await;
+
+        let error = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap_err();
+
+        assert!(matches!(error, Error::CredentialsExhausted { .. }));
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer alt-token".to_string()
+            ]
+        );
     }
 
     /// Test: get_next_credential returns alternates in order.

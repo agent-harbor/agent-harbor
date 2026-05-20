@@ -5,6 +5,7 @@
 
 use clap::Args;
 use serde_json::json;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
@@ -28,7 +29,11 @@ use super::account_resolution::{
 };
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
-use ah_agents::{AgentExecutor, AgentLaunchConfig, mcp_config::load_mcp_config_file};
+use ah_agents::{
+    AgentExecutor, AgentLaunchConfig,
+    mcp_config::load_mcp_config_file,
+    traits::{AuthMode as AgentAuthMode, CredentialInfo as AgentCredentialInfo},
+};
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
 use ah_domain_types::AcpLaunchCommand;
@@ -42,6 +47,12 @@ use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
 const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
+
+#[derive(Debug, Clone)]
+struct ProxyCredentialMaterial {
+    account_name: String,
+    credential_info: AgentCredentialInfo,
+}
 
 /// Agent Harbor isolation directory path patterns.
 ///
@@ -935,8 +946,14 @@ impl AgentStartArgs {
 
         // Handle LLM API proxy configuration
         let mut config = if let Some(proxy_url) = &self.llm_api_proxy_url {
-            let session_api_key =
-                self.prepare_proxy_session(proxy_url, agent.as_ref(), agent_software).await?;
+            let session_api_key = self
+                .prepare_proxy_session(
+                    proxy_url,
+                    agent.as_ref(),
+                    agent_software,
+                    &resolved_credentials,
+                )
+                .await?;
             let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
             config = config.api_server(proxy_url.clone());
             config = config.api_key(session_api_key);
@@ -1522,6 +1539,7 @@ impl AgentStartArgs {
         proxy_url: &str,
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
+        resolved_credentials: &ResolvedCredentials,
     ) -> anyhow::Result<String> {
         // Generate or use provided API key for session
         let session_api_key = self.llm_api_key.clone().unwrap_or_else(|| {
@@ -1529,16 +1547,9 @@ impl AgentStartArgs {
             format!("sk-session-{}", uuid::Uuid::new_v4().simple())
         });
 
-        // Get credential info from the agent, which includes auth mode detection
-        let credential_info = agent.get_credential_info().await?;
-        let credential_info = credential_info.ok_or_else(|| {
-            anyhow::anyhow!(
-                "No API credentials found for agent {:?}. Please ensure credentials are available.",
-                agent_software
-            )
-        })?;
-
-        let api_key = &credential_info.token;
+        let (primary_account_name, credential_info, alternate_credentials) = self
+            .proxy_credential_materials(agent, agent_software, resolved_credentials)
+            .await?;
 
         // Determine provider configuration based on agent type
         let (provider_name, base_url, model_mappings) = match agent_software {
@@ -1584,27 +1595,24 @@ impl AgentStartArgs {
             ),
         };
 
-        // Determine auth_mode string for serialization
-        // Note: serde's snake_case converts OAuthSubscription to o_auth_subscription
-        let auth_mode_str = match credential_info.auth_mode {
-            ah_agents::traits::AuthMode::ApiKey => "api_key",
-            ah_agents::traits::AuthMode::OAuthSubscription => "o_auth_subscription",
-        };
-
-        // Build provider headers based on auth mode
-        let mut provider_headers = serde_json::Map::new();
-        provider_headers.insert(
-            "authorization".to_string(),
-            json!(format!("Bearer {}", api_key)),
-        );
-
-        // Add ChatGPT account ID header for subscription mode if available
-        if credential_info.is_oauth() {
-            if let Some(ref account_id) = credential_info.chatgpt_account_id {
-                provider_headers
-                    .insert("chatgpt-account-id".to_string(), json!(account_id.clone()));
-            }
-        }
+        let auth_mode_str = Self::proxy_auth_mode_str(credential_info.auth_mode);
+        let provider_headers = Self::proxy_headers_for_credential(provider_name, &credential_info);
+        let alternate_credentials_json: Vec<serde_json::Value> = alternate_credentials
+            .iter()
+            .enumerate()
+            .map(|(index, credential)| {
+                json!({
+                    "account_name": credential.account_name,
+                    "headers": Self::proxy_headers_for_credential(
+                        provider_name,
+                        &credential.credential_info,
+                    ),
+                    "priority": (index + 1) as u32
+                })
+            })
+            .collect();
+        let alternate_credential_count = alternate_credentials_json.len();
+        let auto_switch_enabled = alternate_credential_count > 0;
 
         // Prepare session with proxy using new API format
         let client = Client::new();
@@ -1617,11 +1625,13 @@ impl AgentStartArgs {
                     "name": provider_name,
                     "base_url": base_url,
                     "headers": provider_headers,
-                    "auth_mode": auth_mode_str
+                    "auth_mode": auth_mode_str,
+                    "alternate_credentials": alternate_credentials_json
                 }
             ],
             "model_mappings": model_mappings,
-            "default_provider": provider_name
+            "default_provider": provider_name,
+            "auto_switch_enabled": auto_switch_enabled
         });
 
         let response = client
@@ -1644,12 +1654,294 @@ impl AgentStartArgs {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to parse proxy response: {}", e))?;
 
-        tracing::info!("Proxy session prepared successfully");
+        tracing::info!(
+            primary_account = %primary_account_name,
+            alternate_credentials = alternate_credential_count,
+            auto_switch_enabled,
+            "Proxy session prepared successfully"
+        );
         if let Some(session_id) = response_body.get("session_id").and_then(|v| v.as_str()) {
             tracing::info!(session_id = %session_id, "Proxy session created");
         }
 
         Ok(session_api_key)
+    }
+
+    async fn proxy_credential_materials(
+        &self,
+        agent: &dyn AgentExecutor,
+        agent_software: AgentSoftware,
+        resolved_credentials: &ResolvedCredentials,
+    ) -> anyhow::Result<(String, AgentCredentialInfo, Vec<ProxyCredentialMaterial>)> {
+        match resolved_credentials {
+            ResolvedCredentials::Account(account) => {
+                let credentials_config = self.load_credentials_config()?;
+                let primary = self
+                    .read_proxy_account_credential_info(&credentials_config, account.as_ref())
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Stored credentials for account '{}' cannot be converted into proxy authentication headers for {:?}",
+                            account.name,
+                            agent_software
+                        )
+                    })?;
+                let alternates =
+                    self.proxy_alternate_credentials(&credentials_config, account.as_ref()).await?;
+                Ok((account.name.clone(), primary, alternates))
+            }
+            ResolvedCredentials::EnvironmentFallback => {
+                let credential_info = agent.get_credential_info().await?;
+                let credential_info = credential_info.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No API credentials found for agent {:?}. Please ensure credentials are available.",
+                        agent_software
+                    )
+                })?;
+                Ok(("environment".to_string(), credential_info, Vec::new()))
+            }
+        }
+    }
+
+    async fn proxy_alternate_credentials(
+        &self,
+        credentials_config: &ah_credentials::CredentialsConfig,
+        primary_account: &ah_credentials::Account,
+    ) -> anyhow::Result<Vec<ProxyCredentialMaterial>> {
+        let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
+        registry
+            .load()
+            .await
+            .context("Failed to load credential registry for proxy alternates")?;
+
+        let mut alternates = Vec::new();
+        for account in registry.active_accounts_for_agent(&primary_account.agent).await {
+            if account.name == primary_account.name && account.agent == primary_account.agent {
+                continue;
+            }
+
+            match self.read_proxy_account_credential_info(credentials_config, &account).await {
+                Ok(Some(credential_info)) => {
+                    alternates.push(ProxyCredentialMaterial {
+                        account_name: account.name,
+                        credential_info,
+                    });
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        account = %account.name,
+                        agent = ?account.agent,
+                        "Skipping stored account because its credential format cannot be used by the proxy"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        account = %account.name,
+                        agent = ?account.agent,
+                        error = %error,
+                        "Skipping stored account because credentials could not be read for proxy switching"
+                    );
+                }
+            }
+        }
+
+        Ok(alternates)
+    }
+
+    async fn read_proxy_account_credential_info(
+        &self,
+        credentials_config: &ah_credentials::CredentialsConfig,
+        account: &ah_credentials::Account,
+    ) -> anyhow::Result<Option<AgentCredentialInfo>> {
+        let credentials =
+            ah_credentials::storage::read_account_credentials(credentials_config, account, None)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to read credentials for stored account '{}'",
+                        account.name
+                    )
+                })?;
+
+        Ok(Self::credential_info_from_stored_credentials(
+            account.agent,
+            &credentials,
+        ))
+    }
+
+    fn credential_info_from_stored_credentials(
+        agent_software: AgentSoftware,
+        credentials: &serde_json::Value,
+    ) -> Option<AgentCredentialInfo> {
+        match agent_software {
+            AgentSoftware::Claude => Self::claude_proxy_credential_info(credentials),
+            AgentSoftware::Codex => Self::codex_proxy_credential_info(credentials),
+            AgentSoftware::Gemini => Self::gemini_proxy_credential_info(credentials),
+            AgentSoftware::Opencode => Self::opencode_proxy_credential_info(credentials),
+            AgentSoftware::Qwen => Self::qwen_proxy_credential_info(credentials),
+            AgentSoftware::CursorCli => Self::cursor_proxy_credential_info(credentials),
+            AgentSoftware::Copilot => Self::copilot_proxy_credential_info(credentials),
+            _ => None,
+        }
+    }
+
+    fn claude_proxy_credential_info(
+        credentials: &serde_json::Value,
+    ) -> Option<AgentCredentialInfo> {
+        if let Some(token) = Self::json_string_at(credentials, &["claudeAiOauth", "accessToken"]) {
+            return Some(AgentCredentialInfo::oauth_subscription(token));
+        }
+
+        let token = Self::json_string_at(credentials, &["api_key"])
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
+            .or_else(|| Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"]))
+            .or_else(|| Self::json_string_at(credentials, &["primaryApiKey"]))?;
+
+        if token.starts_with("sk-ant-oat01-") {
+            Some(AgentCredentialInfo::oauth_subscription(token))
+        } else {
+            Some(AgentCredentialInfo::api_key(token))
+        }
+    }
+
+    fn codex_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
+        if let Some(api_key) = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
+        {
+            return Some(AgentCredentialInfo::api_key(api_key));
+        }
+
+        let auth_mode = Self::json_string_at(credentials, &["auth_mode"]);
+        let access_token = Self::json_string_at(credentials, &["oauth", "access_token"])
+            .or_else(|| Self::json_string_at(credentials, &["tokens", "access_token"]))
+            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
+            .or_else(|| Self::json_string_at(credentials, &["accessToken"]));
+
+        let access_token = access_token?;
+
+        if auth_mode.as_deref() != Some("oauth_subscription") {
+            tracing::warn!(
+                "Stored Codex OAuth credentials without auth_mode=oauth_subscription cannot be exchanged in the proxy; using subscription token directly"
+            );
+        }
+
+        let mut credential = AgentCredentialInfo::oauth_subscription(access_token);
+        if let Some(account_id) = Self::json_string_at(credentials, &["chatgpt_account_id"])
+            .or_else(|| Self::json_string_at(credentials, &["oauth", "chatgpt_account_id"]))
+            .or_else(|| Self::json_string_at(credentials, &["oauth", "account_id"]))
+            .or_else(|| Self::json_string_at(credentials, &["tokens", "chatgpt_account_id"]))
+            .or_else(|| Self::json_string_at(credentials, &["tokens", "account_id"]))
+        {
+            credential = credential.with_chatgpt_account_id(account_id);
+        }
+        Some(credential)
+    }
+
+    fn gemini_proxy_credential_info(
+        credentials: &serde_json::Value,
+    ) -> Option<AgentCredentialInfo> {
+        Self::json_string_at(credentials, &["GEMINI_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["GOOGLE_API_KEY"]))
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
+            .map(AgentCredentialInfo::api_key)
+    }
+
+    fn opencode_proxy_credential_info(
+        credentials: &serde_json::Value,
+    ) -> Option<AgentCredentialInfo> {
+        Self::json_string_at(credentials, &["OPENCODE_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["OPENAI_API_KEY"]))
+            .or_else(|| Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"]))
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
+            .or_else(|| Self::json_string_at(credentials, &["openai", "api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["anthropic", "api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["google", "api_key"]))
+            .map(AgentCredentialInfo::api_key)
+    }
+
+    fn qwen_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
+        Self::json_string_at(credentials, &["OPENAI_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["QWEN_API_KEY"]))
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
+            .or_else(|| Self::json_string_at(credentials, &["security", "auth", "apiKey"]))
+            .map(AgentCredentialInfo::api_key)
+    }
+
+    fn cursor_proxy_credential_info(
+        credentials: &serde_json::Value,
+    ) -> Option<AgentCredentialInfo> {
+        Self::json_string_at(credentials, &["apiKey"])
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["cursorAuth", "apiKey"]))
+            .or_else(|| Self::json_string_at(credentials, &["cursorAuth/apiKey"]))
+            .map(AgentCredentialInfo::api_key)
+    }
+
+    fn copilot_proxy_credential_info(
+        credentials: &serde_json::Value,
+    ) -> Option<AgentCredentialInfo> {
+        Self::json_string_at(credentials, &["oauth_token"])
+            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
+            .or_else(|| Self::json_string_at(credentials, &["github_token"]))
+            .or_else(|| Self::json_string_at(credentials, &["GITHUB_TOKEN"]))
+            .map(AgentCredentialInfo::oauth_subscription)
+    }
+
+    fn json_string_at(credentials: &serde_json::Value, path: &[&str]) -> Option<String> {
+        let mut value = credentials;
+        for segment in path {
+            value = value.get(*segment)?;
+        }
+
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+
+    fn proxy_auth_mode_str(auth_mode: AgentAuthMode) -> &'static str {
+        match auth_mode {
+            AgentAuthMode::ApiKey => "api_key",
+            // Serde's snake_case spelling for OAuthSubscription is
+            // `o_auth_subscription`; this must match llm-api-proxy's AuthMode.
+            AgentAuthMode::OAuthSubscription => "o_auth_subscription",
+        }
+    }
+
+    fn proxy_headers_for_credential(
+        provider_name: &str,
+        credential_info: &AgentCredentialInfo,
+    ) -> HashMap<String, String> {
+        let mut headers = HashMap::new();
+
+        match (provider_name, credential_info.auth_mode) {
+            ("anthropic", AgentAuthMode::ApiKey) => {
+                headers.insert("x-api-key".to_string(), credential_info.token.clone());
+            }
+            ("google", AgentAuthMode::ApiKey) => {
+                headers.insert("x-goog-api-key".to_string(), credential_info.token.clone());
+                headers.insert("x-api-key".to_string(), credential_info.token.clone());
+            }
+            _ => {
+                headers.insert(
+                    "authorization".to_string(),
+                    format!("Bearer {}", credential_info.token),
+                );
+            }
+        }
+
+        if credential_info.is_oauth() {
+            if let Some(account_id) = &credential_info.chatgpt_account_id {
+                headers.insert("chatgpt-account-id".to_string(), account_id.clone());
+            }
+        }
+
+        headers
     }
 
     /// Validate command-line arguments
@@ -4237,6 +4529,74 @@ mod tests {
         assert_eq!(disabled["llm_request_capture"], false);
         assert_eq!(disabled["snapshot_indicators"], false);
         assert_eq!(disabled["event_fusion"], "session-files-only");
+    }
+
+    #[test]
+    fn proxy_credential_info_extracts_codex_subscription_account() {
+        let credentials = serde_json::json!({
+            "auth_mode": "oauth_subscription",
+            "chatgpt_account_id": "acct_123",
+            "oauth": {
+                "access_token": "codex-access-token"
+            }
+        });
+
+        let credential = AgentStartArgs::credential_info_from_stored_credentials(
+            AgentSoftware::Codex,
+            &credentials,
+        )
+        .expect("codex credential should be extracted");
+
+        assert_eq!(credential.token, "codex-access-token");
+        assert_eq!(credential.auth_mode, AgentAuthMode::OAuthSubscription);
+        assert_eq!(credential.chatgpt_account_id.as_deref(), Some("acct_123"));
+
+        let headers = AgentStartArgs::proxy_headers_for_credential("openai", &credential);
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer codex-access-token")
+        );
+        assert_eq!(
+            headers.get("chatgpt-account-id").map(String::as_str),
+            Some("acct_123")
+        );
+    }
+
+    #[test]
+    fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
+        let oauth_credentials = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-test"
+            }
+        });
+        let oauth = AgentStartArgs::credential_info_from_stored_credentials(
+            AgentSoftware::Claude,
+            &oauth_credentials,
+        )
+        .expect("claude oauth credential should be extracted");
+        assert_eq!(oauth.auth_mode, AgentAuthMode::OAuthSubscription);
+        assert_eq!(
+            AgentStartArgs::proxy_headers_for_credential("anthropic", &oauth)
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer sk-ant-oat01-test")
+        );
+
+        let api_key_credentials = serde_json::json!({
+            "ANTHROPIC_API_KEY": "sk-ant-api03-test"
+        });
+        let api_key = AgentStartArgs::credential_info_from_stored_credentials(
+            AgentSoftware::Claude,
+            &api_key_credentials,
+        )
+        .expect("claude api key should be extracted");
+        assert_eq!(api_key.auth_mode, AgentAuthMode::ApiKey);
+        assert_eq!(
+            AgentStartArgs::proxy_headers_for_credential("anthropic", &api_key)
+                .get("x-api-key")
+                .map(String::as_str),
+            Some("sk-ant-api03-test")
+        );
     }
 
     #[test]

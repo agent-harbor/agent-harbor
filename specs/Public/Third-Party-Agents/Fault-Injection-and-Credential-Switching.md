@@ -1,0 +1,528 @@
+---
+title: Third-Party Agent Fault Injection and Credential Switching
+status: Draft
+last_updated: 2026-05-20
+---
+
+# Third-Party Agent Fault Injection and Credential Switching
+
+## Scope
+
+Agent Harbor needs to know which upstream failures cause third-party agents to retry and which
+failures permanently halt the agent. This document records the initial findings and the experiment
+plan for validating them under transparent proxy injection.
+
+Transparent injection is required for this work. Configuring an agent to use a custom LLM provider
+can bypass its normal subscription, OAuth, API-key, and usage-limit code paths. Fault experiments
+must therefore run through the same hostnames, TLS trust path, and authentication mechanisms the
+agent normally uses in production.
+
+The main anti-halting goal is credential switching:
+
+- If an agent re-reads credentials before each retried request, Agent Harbor can switch the local
+  credential selection and return a retry-triggering synthetic fault.
+- If an agent does not re-read credentials, Agent Harbor should authenticate and retry inside the
+  proxy, then stream the successful response back without exposing the credential switch to the
+  agent.
+
+## Evidence Levels
+
+This document uses five evidence levels:
+
+| Evidence level              | Meaning                                                                                   |
+| --------------------------- | ----------------------------------------------------------------------------------------- |
+| Source-backed               | Behavior was read from a local clone of the open-source agent.                            |
+| Documentation-backed        | Behavior was read from official public documentation.                                     |
+| Installed-binary experiment | Behavior was observed from the installed agent binary under a local mock backend.         |
+| Transparent MITM experiment | Behavior was observed while the agent used its production transport path through AH MITM. |
+| Session-file scan           | Candidate fault records were found on disk, but user prompts and secrets were not copied. |
+
+The source-backed findings below were checked against these local source snapshots:
+
+| Agent      | Upstream repository                           | Commit    |
+| ---------- | --------------------------------------------- | --------- |
+| Codex CLI  | `https://github.com/openai/codex`             | `a52c91d` |
+| Goose      | `https://github.com/block/goose`              | `5f93990` |
+| OpenCode   | `https://github.com/sst/opencode`             | `17d66ee` |
+| Gemini CLI | `https://github.com/google-gemini/gemini-cli` | `124539b` |
+
+The OpenCode source snapshot is the upstream `dev` branch and did not fully match the installed
+OpenCode `1.14.35` retry behavior observed in the black-box experiment below. Treat source-backed
+OpenCode conclusions as version-sensitive until the exact release source for the installed binary is
+matched.
+
+## Transparent Injection Coverage and Live Fault-Injection Result
+
+Transparent proxy injection is covered by automated tests, including Codex cases:
+
+- `transparent_request_capture_ahr_matrix_records_llm_requests` exercises the real
+  `llm-api-proxy raw-tls-mitm-launch` path, command-trace connect redirection, process-scoped CA
+  injection, provider-shaped local upstreams, custom backend routing, and AHR `LlmRequest`
+  persistence for Claude, Codex, Cursor, Gemini, and OpenCode shaped requests. That test uses a
+  synthetic HTTPS origin client, not the real third-party agent binaries.
+- `snapshot_indicator_codex_transparent_request_capture` and
+  `snapshot_indicator_codex_agent_start_transparent_request_capture` exercise the real Codex binary
+  through transparent request capture. These tests keep provider bootstrap traffic local through a
+  provider-shaped pass-through server and route inference traffic to the mock LLM backend. They are
+  the strongest existing automated evidence that Codex transparent capture can redirect real-agent
+  requests to a mock backend. `snapshot_indicator_codex_transparent_request_capture` was re-run
+  locally on 2026-05-20 and passed.
+- `just test-mitm-codex` is a developer-operated live-provider smoke test. It is useful for current
+  credential, provider, and trust compatibility, but it can spend provider quota and is not the same
+  as the no-cost mock-backend tests.
+
+The first live fault-injection attempt for this research exposed a narrower capture-safety issue. On
+2026-05-20, Codex CLI `0.130.0` was launched through the AH transparent MITM smoke harness with
+`chatgpt.com` routed to a synthetic 429 backend. A first run failed locally because Codex selected a
+model unsupported by the installed CLI. A second run with `AH_MITM_MODEL=gpt-5.5` completed
+successfully against the real service, used 2,591 tokens, and produced no plaintext captures or
+backend hits.
+
+That observation should be treated as a specific live-route bypass or harness mismatch, not as a
+claim that Codex transparent proxy injection is generally unproven. The likely investigation points
+are the exact route set, `chatgpt.com` versus `api.openai.com`, WebSocket versus HTTPS transport,
+model selection, and the current DNS origin list for the real provider.
+
+The production fault-injection harness still must fail closed. Existing tests prove the intended
+transparent path, but live providers can change transport details. Before any live credential or
+fault experiment proceeds, the harness must prove positive capture and backend routing with a
+sentinel request for the exact agent, hostname, binary, model, and transport mode. If the sentinel is
+not captured, the experiment must abort before any real provider request is sent.
+
+## Black-Box Fault Experiments (2026-05-20)
+
+The following experiments used installed agent binaries, AH transparent request capture, local
+provider-shaped pass-through servers for bootstrap traffic, and local fault backends for inference
+traffic. They did not require real provider credentials.
+
+| Agent and version   | Fault shape                         | Observed behavior                                                                                 | Classification                                    |
+| ------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| Codex CLI `0.130.0` | Persistent HTTP 500                 | 37 backend hits: 7 WebSocket upgrade attempts followed by 30 HTTPS `POST /v1/responses` attempts. | Retries strongly, then halts after retry budget.  |
+| OpenCode `1.14.35`  | Persistent HTTP 500                 | Timed out after 45s with 35 repeated `POST /v1/responses` attempts.                               | Continuous retry under this installed binary.     |
+| OpenCode `1.14.35`  | Temporary 429 with `Retry-After: 1` | Timed out after 45s with 40 repeated attempts.                                                    | Continuous retry under this installed binary.     |
+| OpenCode `1.14.35`  | Quota-shaped 429                    | Timed out after 45s with 40 repeated attempts.                                                    | Synthetic quota body was not terminal-recognized. |
+| Gemini CLI `0.41.2` | Persistent HTTP 500                 | Timed out after five attempts with exponential backoff.                                           | Retry.                                            |
+| Gemini CLI `0.41.2` | Temporary 429 with `Retry-After: 1` | Timed out after five attempts with exponential backoff.                                           | Retry.                                            |
+| Gemini CLI `0.41.2` | Generic `QUOTA_EXHAUSTED` 429       | Timed out after five attempts because the payload lacked a terminal-recognized quota shape.       | Retry for generic quota-shaped 429.               |
+| Gemini CLI `0.41.2` | Daily `QuotaFailure` 429            | Halted after one attempt with `TerminalQuotaError`.                                               | Permanent halt.                                   |
+| Gemini CLI `0.41.2` | Cloud Code `QUOTA_EXHAUSTED` 429    | Halted after one attempt with `TerminalQuotaError`.                                               | Permanent halt.                                   |
+
+These results are useful for AH translation policy. A status code alone is not enough: Gemini
+distinguishes retryable and terminal quota by structured Google error details, and OpenCode's
+installed binary did not match the bounded retry behavior seen in the upstream `dev` source snapshot.
+AH should preserve the original provider fault in `LlmRequest` metadata, emit a normalized
+credential-health update, and record the exact agent version and fault payload that drove each
+retry-or-halt decision.
+
+## Current AH Credential-Switching Implementation Findings
+
+The current AH codebase has three credential layers that matter for a real production fault.
+
+### Session-Start Selection
+
+`ah-cli` resolves stored accounts before launching an agent. Resolution uses explicit `--account`,
+task/config defaults, active accounts for the agent, and then the configured selection strategy.
+Round-robin and highest-limit selection are implemented at session start, using cached
+`ah-credentials` telemetry.
+
+This means AH can already choose a good initial account for a session. It does not yet mean AH can
+switch a running process after a production quota fault.
+
+### Agent HOME Projection
+
+`build_agent_config()` materializes a selected stored account into the isolated agent HOME before
+launch:
+
+| Agent/account path                     | Current projection behavior                                                                                    | On-the-fly implication                                                  |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Claude stored account                  | Writes registry JSON to `$HOME/.claude/.credentials.json`.                                                     | Static copy; registry changes do not update a running process.          |
+| Codex stored account                   | Writes registry JSON to `$HOME/.codex/auth.json`.                                                              | Static copy; registry changes do not update a running process.          |
+| Cursor stored account                  | Writes registry JSON to `$HOME/.cursor/credentials.json`.                                                      | Static copy; Cursor-specific file-preload path still needs fault tests. |
+| Other stored accounts                  | Writes registry JSON under `$HOME/.credentials/<agent>.json`.                                                  | Only useful if that agent actually reads this generic path.             |
+| Claude ambient fallback                | Symlinks/copies real-home Claude credential files into session HOME and refreshes expired OAuth before launch. | Better for token refresh, but not a general registry-account switch.    |
+| Codex/OpenCode/Gemini ambient fallback | Copies current real-home files into session HOME.                                                              | Static copy for the running process.                                    |
+
+Therefore dynamic credential-file switching needs a new session credential projector. It should know
+the active account, the agent-specific credential path, and whether the path is safe to atomically
+rewrite during a running session. Updating `ah-credentials` registry files alone is not enough.
+
+### LLM API Proxy Switching
+
+Implemented in this branch:
+
+- `ExtendedProviderDefinition` and `CredentialSet` model alternate credentials.
+- `SessionConfig` stores `alternate_credentials`, `credential_state`, and `auto_switch_enabled`.
+- `classify_error()` classifies 401/403/429 as credential-switch candidates and 5xx as transient.
+- `/prepare-session` accepts `ExtendedProviderDefinition`, including `alternate_credentials`, and
+  stores `auto_switch_enabled`.
+- `handle_live_request()` sends credential-switch-enabled sessions through a retry loop. On a
+  credential-classified provider error, the proxy advances the session credential state, updates the
+  active provider headers for subsequent requests, and retries upstream without returning the
+  terminal credential fault to the local agent.
+- `AgentStartArgs::prepare_proxy_session()` uses the launch's `ResolvedCredentials` account as the
+  primary proxy credential and sends compatible active accounts for the same agent as alternates.
+  Ambient fallback still uses the agent's normal credential discovery and does not add registry
+  alternates.
+- Regression tests cover session preparation, live primary-429-to-alternate-success switching,
+  persistence of the switched credential on the next request, exhausted-alternate error reporting,
+  and Codex/Claude stored-credential header extraction.
+
+Current limitations:
+
+- Fault classification is still mostly status/body substring based. Production handling should add
+  provider-specific structured parsers before using this as the sole policy engine.
+- Alternate extraction is reliable for the stored formats currently handled in `ah-cli` (notably
+  Claude OAuth/API keys and Codex API/subscription tokens). OAuth formats that require provider
+  token exchange are not yet proxy-exchange-capable.
+- Dynamic credential-file rewriting for closed-source agents remains unimplemented; the reliable
+  path is now proxy-side auth switching.
+
+## Handling a Real Production Credential Fault
+
+When the transparent MITM observes a real production server fault, AH should not immediately forward
+terminal credential faults to the local agent. The safe handling path is:
+
+1. Buffer the upstream response until AH can classify the status, headers, and provider error body.
+2. Convert the provider-specific fault into a normalized runtime credential event:
+   `temporary_rate_limit`, `subscription_limit`, `auth_failed`, `server_error`,
+   `context_or_request_error`, or `policy_error`.
+3. Record the raw provider status, request ID, reset time, and redacted account fingerprint in the
+   `LlmRequest`/AHR metadata.
+4. Update the selected account's credential health. Temporary account exhaustion should make that
+   account ineligible until the provider reset timestamp; permanent auth failure should mark it
+   expired or errored.
+5. Select a healthy alternate account for the same agent/provider/model entitlement.
+6. Choose the recovery mechanism:
+   - Proxy-auth path: rebuild auth in the proxy and retry upstream before any response reaches the
+     local agent.
+   - Dynamic reread path: atomically update the running session credential file, then return an
+     agent-specific retry-triggering synthetic fault.
+7. Emit a credential-switch event with from/to account labels, redacted credential fingerprints,
+   trigger status/code, retry count, and final outcome.
+
+The proxy-auth path is the more reliable default because it does not depend on whether the agent
+rereads credentials between retries. The dynamic reread path should be enabled only for an
+agent/version after fault experiments prove that the next retry reads the updated session credential
+file rather than reusing an in-memory token or environment variable.
+
+### Required AH Implementation Work
+
+To make real production faults recoverable, AH still needs:
+
+- Runtime fault classification shared by transparent MITM and explicit proxy modes. It should use
+  provider-specific structured error parsers, not status codes alone.
+- A credential-health update API in `ah-credentials` for runtime faults, separate from on-demand
+  health checks.
+- A session credential projector that can atomically rewrite the active agent HOME credential file
+  for dynamic-reread experiments.
+- Transparent-MITM integration that converts captured production faults into the same retry/switch
+  policy used by explicit proxy sessions, including account health updates and redacted telemetry.
+- Agent/version-specific dynamic-reread experiments to decide when a synthetic retry-triggering
+  fault can safely be used after rewriting local credentials.
+
+## Fault Taxonomy
+
+| Fault class                     | Typical wire shape                                                        | AH policy                                                                  |
+| ------------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Temporary rate limit            | 429 with short `Retry-After`, provider retry info, or transient throttle  | Prefer retry-triggering translation or proxy-side retry.                   |
+| Subscription or quota exhausted | `usage_limit_reached`, weekly/monthly/session limit, daily quota, credits | Mark credential unhealthy until reset; do not ask the same agent to retry. |
+| Server or transport failure     | 500, 502, 503, 504, 505, 529, timeout, reset, dropped SSE                 | Retry with bounded backoff; may translate halting server shapes.           |
+| Authentication failure          | 401, 403, revoked token, expired API key, disabled organization           | Switch credentials if available; otherwise halt with a typed error.        |
+| Request, context, policy error  | 400, 413, context length, safety refusal, invalid model/tool schema       | Do not convert to retry; these require prompt, model, or config changes.   |
+
+## Agent Matrix
+
+| Agent        | Evidence                                             | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                                 | Recommended AH strategy                                                                                                                                    |
+| ------------ | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code  | Documentation-backed; source closed                  | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | Unknown; requires black-box credential reread test.                                                                                 | After capture is fixed, test dynamic reread. If reread is false, proxy-auth Anthropic/Claude subscription requests.                                        |
+| Codex CLI    | Source-backed; installed-binary experiment           | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Do not assume per-request on-disk reread.                                                                                           | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
+| Goose        | Source-backed                                        | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | API-key providers usually load secrets at provider construction; some providers refresh OAuth tokens internally.                    | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                         |
+| OpenCode     | Source-backed; installed-binary experiment divergent | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Source reads auth JSON per logical LLM run; installed release still needs credential-fingerprint verification.                      | Treat OpenCode as release-specific. Use proxy-side auth for in-flight credential failures until exact release behavior is pinned.                          |
+| Gemini CLI   | Source-backed; installed-binary experiment           | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API key is loaded when the content generator is created/refreshed; OAuth/ADC refreshes tokens but does not imply account switching. | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.              |
+| Cursor Agent | Transparent MITM target; source closed               | Unknown. Existing transport notes show capture is not yet reliable enough for fault conclusions.                                                                                   | Unknown.                                                                                                                                                                              | Unknown.                                                                                                                            | Do not run live fault injection until capture is proven. Then run the same credential-reread and fault matrix.                                             |
+
+## Agent Details
+
+### Claude Code
+
+Claude Code is closed-source, so its exact retry and credential-loading implementation must be
+treated as unknown until black-box tests pass through verified transparent capture.
+
+The official Claude Code error reference says transient server failures, overloads, request
+timeouts, temporary 429 throttles, and dropped connections are retried before an error is shown, with
+`CLAUDE_CODE_MAX_RETRIES` defaulting to 10. The same page classifies session/weekly limits, credit
+balance, authentication failures, request-too-large, prompt-too-long, and policy/request failures as
+operator-visible errors rather than transparent retry conditions.
+
+Claude Code session files can contain API error entries and request IDs. A safe scanner should
+extract only error envelopes, status codes, request IDs, retry delays, and byte offsets. It must not
+copy prompt text, tool output, credentials, or full session content into specs or telemetry by
+default.
+
+Required experiment:
+
+1. Verify capture with a sentinel request.
+2. Run a temporary 429, 500, 505, and 529 sequence with short retry delays.
+3. Swap the selected credential between attempts and check whether the next request uses a different
+   redacted auth fingerprint.
+4. If the fingerprint is unchanged, classify Claude Code as proxy-auth required for on-the-fly
+   account switching.
+
+### Codex CLI
+
+Codex has multiple layers of failure handling. The turn layer retries only `CodexErr` values whose
+`is_retryable()` method returns true. `UsageLimitReached`, `UsageNotIncluded`, `QuotaExceeded`,
+`RetryLimit`, `ContextWindowExceeded`, `ServerOverloaded`, and policy failures are non-retryable at
+that layer.
+
+Important mappings:
+
+- HTTP 500 maps to an internal server error that is retryable at the turn layer.
+- HTTP 505 and most other unexpected statuses map to an unexpected-status error that is retryable at
+  the turn layer.
+- HTTP 429 with `usage_limit_reached` maps to `UsageLimitReached` and halts.
+- HTTP 429 with `usage_not_included` maps to `UsageNotIncluded` and halts.
+- Other HTTP 429 responses become `RetryLimit` after lower transport handling and halt at the turn
+  layer.
+- HTTP 503 with `server_is_overloaded` or `slow_down` maps to `ServerOverloaded` and halts at the
+  turn layer once surfaced.
+- SSE `response.failed` errors can be retryable when they are not one of the explicit quota,
+  context, policy, or overloaded categories. Codex can parse short retry delays from selected
+  rate-limit messages.
+
+For AH this means Codex should generally be handled through proxy-side authentication and retry.
+When AH intentionally needs Codex to retry, it should use a known retryable transport shape such as
+connection reset, timeout, HTTP 500, HTTP 505, or a retryable SSE failure. It should not synthesize
+Codex `server_is_overloaded` for anti-halting because the surfaced turn error is non-retryable.
+
+### Goose
+
+Goose has a shared provider retry wrapper. The default retry config allows three retries with
+exponential backoff. It retries rate limits, server errors, network errors, and, unless a provider
+sets transient-only behavior, generic request failures. Goose extracts retry delays from the
+`Retry-After` header and from provider JSON metadata such as `retry_after_seconds`.
+
+Goose also gives providers one credential refresh attempt on authentication errors. The default
+provider implementation does not refresh credentials, but some OAuth-backed providers override this.
+
+Important mappings:
+
+- 429 maps to `RateLimitExceeded` and is retryable.
+- 500 through 599, including 505, map to `ServerError` and are retryable.
+- 402 maps to `CreditsExhausted` and is non-retryable.
+- 400 context phrases and 413 map to context-length errors and are non-retryable.
+- 401 and 403 map to authentication errors; a provider may get one refresh attempt.
+
+For AH, API-key Goose providers should be classified as proxy-auth switching candidates because the
+secret is typically loaded when the provider is constructed. OAuth providers can keep their normal
+token refresh behavior, but AH should still own account failover when a quota or subscription limit
+is detected.
+
+### OpenCode
+
+OpenCode's upstream `dev` LLM request executor retries retryable provider status failures with two
+retries after the initial request. It treats non-quota 429 responses and provider-internal errors as
+retryable, and it honors `retry-after-ms` and `Retry-After` headers.
+
+Important mappings:
+
+- 429 is retryable unless the response body is classified as quota or insufficient quota.
+- 500 and higher, including 505, are retryable.
+- 503, 504, and 529 are explicitly retryable.
+- 401 and 403 are authentication failures and halt.
+- 400, 404, 409, and 422 are invalid-request failures and halt.
+- Quota-exceeded 429 responses halt.
+- Transport errors are non-retryable in the executor classification.
+
+The installed OpenCode `1.14.35` binary behaved differently from the upstream `dev` source snapshot:
+in transparent local-backend experiments it kept retrying HTTP 500, temporary 429, and a first
+quota-shaped 429 for the full 45s timeout window. This may mean the installed release has a
+different retry layer, the local clone does not match the packaged source, or the synthetic quota
+payload did not match OpenCode's installed provider classifier. AH should therefore make OpenCode
+fault policy versioned and payload-specific rather than assuming a single global retry budget.
+
+The upstream source reads its auth JSON through `Auth.all()`/`Auth.get()` for each logical LLM run.
+That makes OpenCode a candidate for AH's dynamic credential-file switching strategy between logical
+runs. However, an internal HTTP retry may reuse a materialized request with already-resolved auth,
+and the installed binary still needs redacted credential-fingerprint verification before AH relies on
+dynamic reread for an in-flight retry.
+
+### Gemini CLI
+
+Gemini CLI wraps Gemini API calls in `retryWithBackoff`, whose default maximum is 10 attempts. It
+classifies 429, 499, and 5xx responses as retryable unless quota classification proves the error is
+terminal. It also has quota-specific logic for Google error details and retry-info delays.
+
+Important mappings:
+
+- 429 and 499 are retryable when classified as per-minute, short-delay, or generic retryable quota
+  errors.
+- 500 through 599, including 505, are retryable.
+- Cloud Code `RATE_LIMIT_EXCEEDED` is retryable.
+- Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, and retry delays
+  above the terminal threshold are terminal quota errors.
+- A generic Google API 429 carrying `QUOTA_EXHAUSTED` but no terminal-recognized detail can still
+  be retried. The installed Gemini CLI `0.41.2` retried such a synthetic payload until the test
+  timeout.
+- 400 is not retryable.
+- Model-not-found and validation-required errors halt unless an explicit fallback handler applies.
+
+Gemini API-key mode loads the API key when the content generator is created or refreshed; it should
+not be treated as a guaranteed per-request credential reread. OAuth and ADC flows can refresh tokens
+through Google libraries, but token refresh is not the same as switching to another AH-managed
+account. AH should therefore prefer proxy-side authentication for arbitrary credential failover.
+
+### Cursor Agent
+
+Cursor Agent remains an unknown until transparent capture is reliable. The existing transparent
+injection path has had native-preload and local-capture gaps for Cursor traffic, so fault experiments
+would risk measuring bypass behavior instead of agent behavior.
+
+Required experiment:
+
+1. Prove request capture and backend routing for the production Cursor host and binary version.
+2. Run the same temporary 429, quota 429, 500, 505, auth failure, and credential-swap cases.
+3. Classify Cursor as dynamic-reread or proxy-auth based on redacted auth fingerprints across
+   retries.
+
+## Credential Switching Design
+
+AH should classify upstream provider failures before deciding what to show the local agent:
+
+```text
+upstream response -> fault classifier -> credential health update -> retry strategy
+```
+
+The classifier should emit at least these normalized classes:
+
+- `temporary_rate_limit`
+- `subscription_limit`
+- `server_error`
+- `transport_error`
+- `auth_failed`
+- `context_or_request_error`
+- `policy_error`
+
+### Dynamic Reread Path
+
+Use this path only when experiments prove the agent re-reads credentials before the retry AH wants to
+trigger.
+
+1. Detect an expired credential, quota limit, or subscription limit.
+2. Mark the current credential unhealthy with a reset timestamp when available.
+3. Atomically switch the selected local credential.
+4. Return a synthetic fault known to trigger retry for that agent.
+5. Verify the next request carries a different redacted credential fingerprint.
+6. If the fingerprint does not change, disable dynamic reread for that agent/version and fall back to
+   proxy-auth.
+
+Examples of retry-triggering synthetic faults:
+
+| Agent       | Safer retry-triggering shapes                                                   | Shapes to avoid for retry translation                                     |
+| ----------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Claude Code | Temporary 429, 500, 529, timeout, dropped connection, after capture validation. | Usage/session/weekly limit, credit balance, auth/request errors.          |
+| Codex CLI   | HTTP 500, HTTP 505, timeout/reset, retryable SSE failure.                       | `usage_limit_reached`, unknown surfaced HTTP 429, `server_is_overloaded`. |
+| Goose       | 429 with short `Retry-After`, 500, 505, timeout/reset.                          | 402 credits, context length, unsupported operation.                       |
+| OpenCode    | Non-quota 429, 500, 503, 504, 505, 529.                                         | 401, 403, quota 429, invalid-request 4xx.                                 |
+| Gemini CLI  | 429 with short retry info, 500, 505, retryable quota detail.                    | Daily quota, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, 400.     |
+
+### Proxy-Auth Path
+
+Use this path when the agent does not dynamically re-read credentials, when auth has already been
+materialized into an in-flight request, or when the agent is closed-source and unproven.
+
+The proxy-auth path holds the local agent response open while AH retries upstream with another
+credential:
+
+1. Buffer the request body and compute a request fingerprint.
+2. Detect the upstream fault before any response bytes are streamed back to the agent.
+3. Select a healthy credential for the same provider/model entitlement.
+4. Rebuild provider auth headers, cookies, SigV4 signatures, OAuth bearer tokens, or subscription
+   tokens in the proxy.
+5. Replay the exact same inference request upstream with the new credential.
+6. Stream the successful response to the local agent as if no credential switch occurred.
+
+This path needs strict guardrails:
+
+- Only replay idempotent inference requests whose body has not changed.
+- Do not replay after a partial upstream response has already been sent to the agent.
+- Use a per-request retry budget and account health delay periods.
+- Preserve provider request IDs, status codes, and retry metadata in AH events.
+- Hash or redact all credential material before logging.
+
+## Experiment Matrix
+
+Every experiment must run under transparent proxy injection and must record:
+
+- Agent name, version, binary path, platform, and transport mode.
+- Provider hostname, model, and route rule.
+- Redacted auth fingerprint per request.
+- Request count, retry delay, and final terminal status.
+- Synthetic fault payload and headers.
+- AH `LlmRequest`/capture events.
+- Session-file error marker path and byte offset, not raw session content.
+
+Required scenarios:
+
+| ID  | Scenario                          | Backend behavior                                             | Expected classification                                      |
+| --- | --------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| F0  | Capture sentinel                  | Return a known success from backend                          | Abort if no capture or if real upstream is reached.          |
+| F1  | One transient 500 then success    | First request 500, second request success                    | Retry count and delay measured.                              |
+| F2  | Persistent 505                    | Always return 505                                            | Retry budget exhausted or permanent halt classified.         |
+| F3  | Temporary 429                     | 429 with short retry header/info, then success               | Retry and delay handling measured.                           |
+| F4  | Subscription or quota exhausted   | Provider-shaped usage/quota/weekly/monthly limit             | Credential marked unhealthy; agent should not loop forever.  |
+| F5  | Expired auth with credential swap | First request 401/403, AH switches local selected credential | Determines whether the agent dynamically re-reads auth.      |
+| F6  | Proxy-side credential switch      | First upstream credential fails, proxy retries with another  | Agent receives success without seeing the credential switch. |
+| F7  | Mid-stream failure                | SSE starts, then emits provider error or drops connection    | Measures stream retry versus halt behavior.                  |
+
+The test harness should make F0 mandatory before F1-F7. This prevents the Codex bypass observed on
+2026-05-20 from recurring unnoticed.
+
+## Session-File Scanning
+
+Session and log files are useful for discovering real provider fault shapes, but they may contain
+prompts, command output, repository data, and credentials. AH should treat them as sensitive input.
+
+A safe scanner should:
+
+- Search only for known error-key patterns and provider request IDs.
+- Parse JSON/JSONL structurally where possible.
+- Emit provider, agent, status code, normalized error code, retry-after/reset timestamp, request ID,
+  file path, and byte offset.
+- Hash credential-like fields and omit message text by default.
+- Store enough context to reproduce the classifier without copying full user content.
+
+Candidate patterns include:
+
+- `usage_limit_reached`, `UsageLimitReached`, `usage_not_included`
+- `quota_exceeded`, `insufficient_quota`, `RESOURCE_EXHAUSTED`, `QUOTA_EXHAUSTED`
+- `rate_limit_error`, `rate_limit_exceeded`, `RATE_LIMIT_EXCEEDED`
+- `server_is_overloaded`, `overloaded_error`, `529`
+- `Retry-After`, `retry_after`, `retryDelay`, `retryInfo`
+- `session limit`, `weekly limit`, `monthly limit`, `credit balance`
+- `isApiErrorMessage`, `request_id`, `request-id`
+
+## Source and Documentation References
+
+- Claude Code error reference: <https://code.claude.com/docs/en/errors>
+- Claude API error reference: <https://platform.claude.com/docs/en/api/errors>
+- Google Vertex AI 429 guidance: <https://docs.cloud.google.com/vertex-ai/generative-ai/docs/provisioned-throughput/error-code-429>
+- Codex CLI source: <https://github.com/openai/codex>
+- Codex retry/error files: <https://github.com/openai/codex/blob/main/codex-rs/protocol/src/error.rs>,
+  <https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/api_bridge.rs>,
+  <https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses.rs>,
+  <https://github.com/openai/codex/blob/main/codex-rs/core/src/session/turn.rs>
+- Goose source: <https://github.com/block/goose>
+- Goose retry/status files: <https://github.com/block/goose/blob/main/crates/goose/src/providers/retry.rs>,
+  <https://github.com/block/goose/blob/main/crates/goose/src/providers/http_status.rs>,
+  <https://github.com/block/goose/blob/main/crates/goose/src/providers/base.rs>
+- OpenCode source: <https://github.com/sst/opencode>
+- OpenCode retry/auth files: <https://github.com/sst/opencode/blob/dev/packages/llm/src/route/executor.ts>,
+  <https://github.com/sst/opencode/blob/dev/packages/llm/src/schema/errors.ts>,
+  <https://github.com/sst/opencode/blob/dev/packages/opencode/src/auth/index.ts>,
+  <https://github.com/sst/opencode/blob/dev/packages/opencode/src/session/llm.ts>
+- Gemini CLI source: <https://github.com/google-gemini/gemini-cli>
+- Gemini retry/quota files: <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/utils/retry.ts>,
+  <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/utils/googleQuotaErrors.ts>,
+  <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/core/geminiChat.ts>,
+  <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/core/contentGenerator.ts>
