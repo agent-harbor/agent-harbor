@@ -51,6 +51,7 @@ fn kill_process_group(pid: u32) {
 struct IsolatedOpenCode {
     home: PathBuf,
     config_path: PathBuf,
+    config_text: String,
     workspace: PathBuf,
     provider_id: String,
     model_name: String,
@@ -68,12 +69,14 @@ impl IsolatedOpenCode {
         let config_path = root.join(format!("{name}-opencode.jsonc"));
 
         fs::create_dir_all(&home).await?;
+        fs::create_dir_all(home.join(".config")).await?;
         fs::create_dir_all(&workspace).await?;
-        write_opencode_config(&config_path, provider_id, model_name).await?;
+        let config_text = write_opencode_config(&config_path, provider_id, model_name).await?;
 
         Ok(Self {
             home,
             config_path,
+            config_text,
             workspace,
             provider_id: provider_id.to_string(),
             model_name: model_name.to_string(),
@@ -157,8 +160,16 @@ impl IsolatedOpenCode {
         vec![
             ("HOME".to_string(), self.home.to_string_lossy().to_string()),
             (
+                "XDG_CONFIG_HOME".to_string(),
+                self.home.join(".config").to_string_lossy().to_string(),
+            ),
+            (
                 "OPENCODE_CONFIG".to_string(),
                 self.config_path.to_string_lossy().to_string(),
+            ),
+            (
+                "OPENCODE_CONFIG_CONTENT".to_string(),
+                self.config_text.clone(),
             ),
             (
                 "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
@@ -180,7 +191,7 @@ async fn write_opencode_config(
     config_path: &Path,
     provider_id: &str,
     model_name: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let mut provider_models = serde_json::Map::new();
     provider_models.insert(
         model_name.to_string(),
@@ -219,8 +230,8 @@ async fn write_opencode_config(
     });
 
     let config = serde_json::to_string_pretty(&config)?;
-    fs::write(config_path, config).await?;
-    Ok(())
+    fs::write(config_path, &config).await?;
+    Ok(config)
 }
 
 fn quote_shell_arg(value: &str) -> String {
