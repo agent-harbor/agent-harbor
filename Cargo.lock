@@ -1710,6 +1710,7 @@ dependencies = [
  "tracing-subscriber",
  "tui-textarea",
  "vt100",
+ "winapi",
 ]
 
 [[package]]
