@@ -76,6 +76,14 @@
 
 ### Endpoints
 
+#### Health and Version
+
+- `GET /api/v1/healthz` → liveness probe. Returns `200 OK` when the HTTP server is running.
+- `GET /api/v1/readyz` → readiness probe. Returns `200 OK` only when required server dependencies are initialized.
+- `GET /api/v1/version` → build/version metadata for clients and diagnostics.
+- `GET /api/v1/openapi.json` → generated OpenAPI schema for the REST service. `/openapi.json` remains available as a compatibility alias for tools that expect the schema at the server root.
+- `GET /docs/` → Swagger UI for the generated schema.
+
 #### Platform Capabilities
 
 - `GET /api/v1/platform/capabilities`
@@ -463,6 +471,27 @@ The server implements a sophisticated task execution workflow designed for perfo
    - Workspace baselines (clean clone, clean build, dirty capture) are managed as **starting points** with a dedicated lifecycle, storage backend, and cost-based selection policy. See [Session-Starting-Points.md](../Session-Starting-Points.md) for the full design, including the three starting-point types, environment models (ephemeral vs long-lived), and the cost model used to pick among cached baselines.
    - The REST surface for managing starting points lives at `/api/v1/starting-points/*` (see [Starting Points](#starting-points)). On task creation the server resolves an appropriate starting point — either a pre-existing one matching the requested repo + commit + build flavour, or a fresh one created on demand — and provisions the task workspace from it.
    - The cache is global across all repositories managed by the server with per-repository quotas; LRU eviction keeps the cache within configured disk limits. Snapshots are keyed by `(repoUrl, baseCommit, kind)` where `kind` is one of `clean-clone`, `clean-build`, or `dirty` (per [Session-Starting-Points §Starting Point Types](../Session-Starting-Points.md#starting-point-types)).
+
+#### List Tasks
+
+- `GET /api/v1/tasks?status=running&workspace_path=/home/user/project&limit=50&offset=0`
+
+Returns the task records visible to the current tenant. Filters are optional:
+
+- `status`: task status filter.
+- `workspace_path`: prefix filter for workspace paths.
+- `limit`: maximum records to return, 0 to 10000.
+- `offset`: pagination offset.
+
+Response `200 OK`:
+
+```json
+{
+  "tasks": [],
+  "total": 0,
+  "next_page": null
+}
+```
 
 #### Get Task
 
@@ -1530,6 +1559,7 @@ Implemented M7 snapshot endpoints:
 - `GET /api/v1/snapshots/{id}` — return snapshot metadata by local snapshot id or `ah1s:` content id.
 - `DELETE /api/v1/snapshots/{id}` — delete snapshot metadata and persisted snapshot content by local id or `ah1s:` content id.
 - `GET /api/v1/snapshots/{a}/diff?against={b}` — diff two AgentFS snapshots by local id or `ah1s:` content id. This is the fundamental primitive every other snapshot-derived diff endpoint reduces to.
+- `PUT /api/v1/snapshots/{id}/files/{path}`, `DELETE /api/v1/snapshots/{id}/files/{path}`, and `POST /api/v1/snapshots/{id}/directories/{path}` — registered mutation guards that return `403 Forbidden` because snapshots are immutable/read-only resources.
 
 Implemented M8 AgentFS branch endpoints:
 
@@ -1540,7 +1570,7 @@ Implemented M8 AgentFS branch endpoints:
 - `GET /api/v1/branches/{id}/diff` — convenience that computes the diff between the branch's base snapshot and its head. Equivalent to `/snapshots/{base}/diff?against={head}`.
 - `GET /api/v1/branches/{id}/files/{path}` — read file content from the selected branch head snapshot, with path traversal protection and byte `Range` support.
 
-Planned Editor-Support BranchFS mutation endpoints:
+Implemented Editor-Support BranchFS mutation endpoints:
 
 - `PUT /api/v1/branches/{id}/files/{path}` — create or replace a file in the branch head. Request body is raw bytes; `Content-Type` is preserved as metadata when useful. Clients SHOULD send `If-Match: "<head-snapshot-or-manifest-etag>"` or `X-AH-Expected-Head: <snapshot-id>` so stale writes fail with `412 Precondition Failed`.
 - `POST /api/v1/branches/{id}/directories/{path}` — create a directory. Supports idempotent success when the directory already exists and `X-AH-Idempotent: true` is supplied; otherwise existing non-directory paths return `409 Conflict`.
@@ -1568,6 +1598,8 @@ Implemented Editor-Support M29 AgentFS sync endpoints:
 - `POST /api/v1/agentfs/imports/ahr` — import an uploaded AHR file that carries AgentFS snapshot payload records. The server decodes `SNAPSHOT_MANIFEST`, seeds carried `SNAPSHOT_BLOB` payloads into the receiver CAS, registers a read-only import mount, and reports fetch-needed/offline evidence when a slim manifest entry's blob was not carried.
 - `DELETE /api/v1/agentfs/imports/{id}` — remove the local imported mount and release CAS pins for that import.
 - `POST /api/v1/agentfs/branches/{id}/prefetch` — for imported branches, fetch and verify a likely-needed set of blobs. The default set includes non-default-ignored files plus the top 200 most-recent manifest entries; `prefixes`, `globs`, and `limit` may narrow the request.
+- `POST /api/v1/agentfs/share` — issue a loopback share URL/token for a branch or snapshot export.
+- `DELETE /api/v1/agentfs/share/{id}` — revoke a previously issued AgentFS share token.
 
 Implemented M9 session convenience endpoint:
 
@@ -2104,6 +2136,47 @@ Response `200 OK`:
 }
 ```
 
+##### Manager Context and Thinking Assistants
+
+- `GET /api/v1/manager/context-snapshot`
+
+Returns policy-filtered manager context metadata for the current surface. Query
+parameters include `source`, `workspaceId`, `projectId`, `taskId`,
+`sessionId`, WebUI focus fields, Telegram/thread fields, desktop focus fields,
+and consent gates such as `allowScreenContext` and `allowChannelHistory`.
+
+- `POST /api/v1/manager/thinking-assistants`
+- `GET /api/v1/manager/thinking-assistants/{assistantId}`
+- `POST /api/v1/manager/thinking-assistants/{assistantId}/reports`
+- `POST /api/v1/manager/thinking-assistants/{assistantId}/interventions`
+
+Thinking assistants are bounded background helpers for a live manager voice call.
+The spawn request includes `callId`, `objective`, optional `taskId`,
+`deadlineMs`, `reportCadenceMs`, context/memory file names, read-only mode, tool
+permissions, resource permissions, consent scope, and standing authorizations.
+Reports carry short status/findings/blocker summaries and may persist context
+updates. Interventions record consent-aware proposed actions; consented
+`pauseTask` interventions call the task pause lifecycle.
+
+##### Voice Input, TTS, and Calls
+
+- `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
+- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`.
+- `GET /api/v1/voice/tts/backends` — list configured TTS engines, voices, availability, and the default engine.
+- `POST /api/v1/voice/tts/preview` — synthesize a short preview with `backendId`, optional `voiceId`, `text`, and `sampleRateHz`; returns base64 WAV audio plus metadata.
+- `POST /api/v1/voice/always-on` — start a VAD-backed always-on stream and return `streamId` plus sequencing/VAD settings.
+- `POST /api/v1/voice/always-on/{streamId}/chunks` — push WAV chunks as raw bytes or JSON base64; returns accepted sequence, VAD segments, and any transcriptions.
+- `DELETE /api/v1/voice/always-on/{streamId}` — finalize and remove an always-on stream.
+- `POST /api/v1/voice/calls` — start a persistent manager voice call with source/context/consent metadata, VAD options, leader phrase options, TTS options, optional scripted replies, and timeout policy.
+- `GET /api/v1/voice/calls/{callId}/context` — return live call context metadata for manager orchestration.
+- `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
+- `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
+- `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
+
+Voice audio endpoints currently accept WAV input. Chunk uploads support raw WAV
+with sequence headers or JSON base64 payloads. Responses include audio hashes and
+artifact ids so clients can correlate REST turns with persisted voice artifacts.
+
 ##### Manager SDK Notifications
 
 - `POST /api/v1/manager/notifications`
@@ -2363,35 +2436,9 @@ Endpoints for TaskDetails page file browsing and diff viewing:
   Query parameters:
   - The M9 implementation has no query parameters; it returns the session's base-to-head unified diff. Snapshot overrides, file filters, trimmed context, full-file inclusion, split diffs, and HTML diff output remain planned diff-viewer work.
 
-- `GET /api/v1/sessions/{id}/workspace/files?path=src&recursive=true` → Browse workspace file tree.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "path": "src",
-    "type": "directory",
-    "children": [
-      {
-        "path": "src/auth.ts",
-        "type": "file",
-        "size_bytes": 2048,
-        "last_modified": "2025-01-01T12:05:00Z",
-        "is_modified": true
-      },
-      {
-        "path": "src/utils",
-        "type": "directory",
-        "children": [...]
-      }
-    ]
-  }
-  ```
-
-  Query parameters:
-  - `path`: Directory path to list (default: root)
-  - `recursive`: Include subdirectories (default: false)
-  - `modified_only`: Show only files modified during session (default: false)
+Workspace tree browsing is not exposed under `/api/v1/sessions/{id}/workspace/*`.
+Clients should use the snapshot-backed session file endpoints above for task
+details, and repository autocomplete/file-list endpoints for launch-form browsing.
 
 #### Chat Sessions
 
@@ -2543,6 +2590,8 @@ Endpoints for session history navigation, branching, and time-travel functionali
     "snapshotId": "s3"
   }
   ```
+
+- `POST /api/v1/sessions/{id}/checkpoint` → Create a named checkpoint for the session. This records a manual moment and a filesystem snapshot using the same snapshot-backed timeline model as `POST /api/v1/sessions/{id}/moments`.
 
 - `POST /api/v1/sessions/{id}/seek` → Seek session player to a specific timestamp or snapshot for inspection.
 
@@ -2721,43 +2770,12 @@ attachment; filename="session-{id}-recording.json"`,
   - `startTime`: Start time in seconds (default: 0)
   - `endTime`: End time in seconds (default: session duration)
 
-- `GET /api/v1/sessions/{id}/files/{filePath}/content` → Get full file content for diff viewer.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "path": "src/auth.ts",
-    "content": "function authenticate(user) {\n  if (!user) {\n    throw new Error('User required');\n  }\n\n  if (!user.isActive) {\n    throw new Error('User not active');\n  }\n\n  return true;\n}",
-    "encoding": "utf-8",
-    "size_bytes": 2048,
-    "last_modified": "2025-01-01T12:05:00Z",
-    "is_modified": true
-  }
-  ```
-
-- `GET /api/v1/sessions/{id}/workspace/info` → Get workspace summary and metadata.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "id": "ws-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-    "session_id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-    "root_path": "/workspace",
-    "snapshot_provider": "overlay",
-    "size_bytes": 104857600,
-    "file_count": 1247,
-    "created_at": "2025-01-01T11:00:00Z",
-    "mount_path": "/tmp/ah-workspace-01HVZ6K9T1...",
-    "executor_id": "executor-linux-01"
-  }
-  ```
-
-Additional workspace endpoints:
-
-- `GET /api/v1/sessions/{id}/workspace/download` → Download workspace as archive.
-- `POST /api/v1/sessions/{id}/workspace/snapshot` → Create named snapshot of current workspace state.
+The canonical file-content path is
+`GET /api/v1/sessions/{id}/files/content/{filePath}` as documented in
+[File Operations and Diffs](#file-operations-and-diffs). Session-scoped
+workspace info/download/snapshot routes are not registered; clients should use
+`GET /api/v1/sessions/{id}`, the AgentFS snapshot endpoints, and the
+workspace-preparation endpoints below instead.
 
 > **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the user's AH daemon resolves the `agent-harbor://` URL and launches the IDE; in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
 
@@ -3046,7 +3064,7 @@ Accepted event types (minimum set):
 
 - `GET /api/v1/repositories/{id}/autocomplete?q={query}&types={types}&limit={limit}&include_hidden={bool}&current_path={path}` → Unified autocomplete for files, workflows, workspace terms, absolute paths, and commands.
 
-  This endpoint provides context-aware completion for all autocomplete triggers used in the WebUI and TUI interfaces. Designed for real-time autocomplete with sub-50ms latency.
+  This endpoint provides context-aware completion for all autocomplete triggers used in the WebUI and TUI interfaces. It performs repository file/workflow/term lookup, immediate-child filesystem path completion, `$PATH` executable discovery, and known subcommand suggestions.
 
   Query parameters:
   - `q`: Search query string (partial file path, workflow name, command, or term)
@@ -3055,7 +3073,7 @@ Accepted event types (minimum set):
     - `workflows`: Workflow definitions from `.agents/workflows/`
     - `workspace-terms`: Indexed dictionary of workspace terms (for free-text completion)
     - `paths`: OS absolute paths with immediate-children completion (for `/` or `~` trigger)
-    - `commands`: Shell commands and subcommands (for `` ` `` trigger)
+    - `commands`: `$PATH` executables and known subcommands (for `` ` `` trigger)
   - `limit`: Maximum number of results per type (default: 10, max: 50)
   - `include_hidden`: Include hidden files/directories (default: `false` for `paths`, `true` for `files`)
   - `current_path`: Current directory path for resolving relative paths (used with `paths` type)
@@ -3153,7 +3171,7 @@ Accepted event types (minimum set):
   **`commands`** (shell command palette):
   - `command`: Canonical command name (no aliases)
   - `subcommands`: Available subcommands (empty array if none)
-  - `description`: Brief command description
+  - `description`: Optional command description when supplied by a shell or provider; `null` for plain `$PATH` entries and built-in subcommand-table entries
   - `relevanceScore`: Match relevance from 0.0 to 1.0
 
   Matching algorithms by type:
@@ -3176,7 +3194,7 @@ Accepted event types (minimum set):
   - `files`: Incremental refinement with ~30ms debounce, results from cached filesystem scan
   - `workspace-terms`: Instant (in-memory index lookup)
   - `paths`: Immediate children only (no recursive scan), results from OS filesystem API
-  - `commands`: Shell-driven completion with caching, ~30ms debounce
+  - `commands`: PATH executable scan plus built-in subcommand table; clients may cache and debounce requests locally
 
 #### Starting Points
 
@@ -3258,6 +3276,23 @@ The endpoints require a `StartingPointProvider` to be configured on the server; 
 
   Response `400 Bad Request` if the id is not found. Response `501 Not Implemented` without a provider.
 
+#### Workspaces
+
+- `GET /api/v1/workspaces` → List provisioned workspaces. The current handler returns an empty array until the workspace catalog is populated.
+- `GET /api/v1/workspaces/{id}` → Get a workspace by id. The current handler returns `400 Bad Request` when no workspace record exists.
+- `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
+- `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
+
+#### Workspace Delta Application
+
+- `POST /api/v1/delta/apply`
+
+Applies an `ah-workspace-delta` payload inside the target environment. The
+request body contains `workspacePath` and `delta`; the target workspace must be a
+valid VCS repository checked out at the delta's ancestor commit. Response fields
+include `success`, `layersApplied`, `untrackedFilesWritten`,
+`binaryFilesWritten`, optional `error`, and optional `conflictLayer`.
+
 #### Draft Task Management
 
 Drafts allow users to save incomplete task configurations for later completion and persistence across browser sessions.
@@ -3320,8 +3355,9 @@ Drafts allow users to save incomplete task configurations for later completion a
 
 - `DELETE /api/v1/drafts/{id}` → Delete a draft task
 
+- `GET /api/v1/drafts/{id}` → Get a draft task. The current stub returns `400 Bad Request` until draft storage lands.
+
 - Optional helper endpoints used by CLI completions and WebUI forms:
-  - `GET /api/v1/git/refs?url=<git_url>` → Cached branch/ref suggestions for `--target-branch` UX.
   - `GET /api/v1/projects` → List known projects per tenant for filtering.
   - `GET /api/v1/repos?tenantId=<id>&projectId=<id>` → Returns repositories the service has indexed (from historical tasks or explicit imports). Each item includes `id`, `displayName`, `scmProvider`, `remoteUrl`, `defaultBranch`, and `lastUsedAt`, mirroring common REST patterns for repository catalogs.
   - `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository. Returns branch information including names, default branch status, and last commit info.
@@ -3532,12 +3568,13 @@ The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** th
 ### Observability
 
 - Metrics: per‑session counts, durations, success rates.
+- `GET /api/v1/metrics/tokens` streams tray-icon token/activity frames as SSE. It returns `501 Not Implemented` when the daemon has not configured tray metrics.
 - Tracing: provision → run → delivery spans with session id.
 
 ### Versioning and Compatibility
 
 - Semantic API versioning via URL prefix (`/api/v1`).
-- OpenAPI spec served at `/api/v1/openapi.json`.
+- OpenAPI spec served at `/api/v1/openapi.json`; `/openapi.json` is kept as a root-level compatibility alias.
 
 ### Deployment Topologies
 
@@ -3622,10 +3659,10 @@ claims that an endpoint exists.
 | implemented | DELETE /api/v1/branches/{id}                            | ah branch delete <BRANCH_ID>                                                | -                                                                                |
 | implemented | GET /api/v1/branches/{id}/diff                          | ah branch diff <BRANCH_ID>                                                  | -                                                                                |
 | implemented | GET /api/v1/branches/{id}/files/{path}                  | ah branch file <BRANCH_ID> <PATH>                                           | -                                                                                |
-| planned     | PUT /api/v1/branches/{id}/files/{path}                  | ah branch file put <BRANCH_ID> <PATH>                                       | Raw byte write with expected-head/ETag conflict guard                            |
-| planned     | DELETE /api/v1/branches/{id}/files/{path}               | ah branch file delete <BRANCH_ID> <PATH>                                    | Delete file or empty directory with expected-head/ETag conflict guard            |
-| planned     | POST /api/v1/branches/{id}/directories/{path}           | ah branch mkdir <BRANCH_ID> <PATH>                                          | Create directory for editor filesystem providers                                 |
-| planned     | POST /api/v1/branches/{id}/moves                        | ah branch mv <BRANCH_ID> <FROM> <TO>                                        | Rename/move file or directory; optional overwrite flag                           |
+| planned     | PUT /api/v1/branches/{id}/files/{path}                  | ah branch file put <BRANCH_ID> <PATH>                                       | REST endpoint is implemented; CLI write command is not wired in M18              |
+| planned     | DELETE /api/v1/branches/{id}/files/{path}               | ah branch file delete <BRANCH_ID> <PATH>                                    | REST endpoint is implemented; CLI delete command is not wired in M18             |
+| planned     | POST /api/v1/branches/{id}/directories/{path}           | ah branch mkdir <BRANCH_ID> <PATH>                                          | REST endpoint is implemented; CLI mkdir command is not wired in M18              |
+| planned     | POST /api/v1/branches/{id}/moves                        | ah branch mv <BRANCH_ID> <FROM> <TO>                                        | REST endpoint is implemented; CLI move command is not wired in M18               |
 | implemented | GET /api/v1/agentfs/blobs/{algorithm}/{hash}            | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                         |
 | implemented | GET /api/v1/agentfs/branches/{id}/manifest              | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
 | implemented | GET /api/v1/agentfs/snapshots/{id}/manifest             | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
@@ -3770,28 +3807,31 @@ capability surface and the knobs it auto-fills.
 are daemon REST/SSE clients with their own dedicated endpoints — most
 notably:
 
-- `POST /api/v1/sessions/{taskId}/sandbox-retarget` — retired OS-level editor
+- `POST /api/v1/sessions/{id}/sandbox-retarget` — retired OS-level editor
   retarget endpoint. Current servers return `410 Gone` with migration guidance;
   editor clients use BranchFS provider operations plus `sandbox-diff`.
-- `POST /api/v1/sessions/{taskId}/sandbox-diff?from=<branchId>&to=<branchId>` —
+- `POST /api/v1/sessions/{id}/sandbox-diff?from=<branchId>&to=<branchId>` —
   branch-diff manifest for branch focus changes and provider refresh without a
   retarget attempt.
-- `POST /api/v1/sessions/{taskId}/stash?editor_pid=<pid>&path=<path>` —
+- `POST /api/v1/sessions/{id}/stash?editor_pid=<pid>&path=<path>` —
   store raw dirty-buffer bytes under
   `.ah/stash/<task-id>/<sanitized-basename>/<editor_pid>.buf`.
-- `GET /api/v1/sessions/{taskId}/stash?editor_pid=<pid>&path=<path>` —
+- `GET /api/v1/sessions/{id}/stash?editor_pid=<pid>&path=<path>` —
   retrieve the same raw bytes. The `editor_pid` is part of the lookup key, so
   one editor process cannot read another editor process's stashed buffer.
-- `GET /api/v1/branches/{branchId}/files/{path}` plus the planned BranchFS
+- `GET /api/v1/branches/{branchId}/files/{path}` plus the implemented BranchFS
   mutation endpoints under `/api/v1/branches/{branchId}` — file content and
   write/create/delete/rename operations for VS Code's `FileSystemProvider`,
-  Emacs file-name handlers, and Vim/Neovim protocol buffers. The current
-  read endpoint is implemented by the M8 task-management branch surface; the
-  mutation endpoints are planned by Editor-Support BranchFS milestones.
+  Emacs file-name handlers, and Vim/Neovim protocol buffers.
 - The cross-machine sync family at `/api/v1/agentfs/*` — manifests, CAS
   blobs, prefetch, import lifecycle, share-URL issuance. See
   [AgentFS/Cross-Machine-Branch-Sharing.md](../AgentFS/Cross-Machine-Branch-Sharing.md)
   for the full specification.
+- `GET /api/v1/editor/windows`, `PUT /api/v1/editor/windows/{id}`,
+  `GET /api/v1/editor/windows/{id}/events`, and
+  `POST /api/v1/editor/windows/{id}/focus` — editor window registration,
+  listing, focus-event streaming, and focus requests for per-task editor
+  routing.
 
 The editor PRDs live at [Editor-Support/](../Editor-Support/) (VS Code,
 Emacs, Vim/Neovim) and the implementation plan at

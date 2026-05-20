@@ -139,6 +139,7 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // OpenAPI documentation
         || path.starts_with("/docs/")
         || path == "/openapi.json"
+        || path == "/api/v1/openapi.json"
         // Mock control for E2E tests
         || path.starts_with("/__mock__")
 }
@@ -321,6 +322,7 @@ mod tests {
         assert!(is_tenant_exempt_path("/docs/"));
         assert!(is_tenant_exempt_path("/docs/swagger"));
         assert!(is_tenant_exempt_path("/openapi.json"));
+        assert!(is_tenant_exempt_path("/api/v1/openapi.json"));
         // Mock control for E2E tests
         assert!(is_tenant_exempt_path("/__mock__/control"));
 

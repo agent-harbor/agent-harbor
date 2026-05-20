@@ -166,6 +166,7 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
+            .route("/openapi.json", get(handlers::openapi::openapi_spec))
             // Voice transcription for editor integrations
             .route(
                 "/voice/transcriptions",

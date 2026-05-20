@@ -253,6 +253,7 @@ pub async fn auth_middleware(
         || path == "/version"
         || path.starts_with("/docs/")
         || path == "/openapi.json"
+        || path == "/api/v1/openapi.json"
     {
         return Ok(next.run(req).await);
     }

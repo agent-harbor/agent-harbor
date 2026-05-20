@@ -16,6 +16,7 @@ use ah_rest_api_contract::{
 };
 use futures::StreamExt;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 /// Session service for managing session lifecycle
@@ -253,8 +254,8 @@ impl RepositoryService {
         include_workspace_terms: bool,
         include_paths: bool,
         include_commands: bool,
-        _include_hidden: Option<bool>,
-        _current_path: Option<&str>,
+        include_hidden: Option<bool>,
+        current_path: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<AutocompleteResponse> {
         let query_str = query.unwrap_or("");
@@ -279,18 +280,28 @@ impl RepositoryService {
         };
 
         let paths = if include_paths {
-            // SECURITY: Do not read the REST server's host filesystem based on
-            // client-supplied query parameters. Absolute-path completion is only
-            // safe in local (single-user) mode.
-            Some(Vec::new())
+            let current_path = current_path.filter(|path| !path.trim().is_empty());
+            let default_path = if current_path.is_none() {
+                self.repository_root_path(repository_id).await.ok()
+            } else {
+                None
+            };
+            let current_path = current_path.map(PathBuf::from).or(default_path);
+            Some(ah_core::autocomplete::complete_filesystem_paths(
+                query_str,
+                current_path.as_deref(),
+                include_hidden.unwrap_or(false),
+                limit,
+            ))
         } else {
             None
         };
 
         let commands = if include_commands {
-            // SECURITY: Do not enumerate the REST server's `$PATH` executables.
-            // Command discovery is only safe in local (single-user) mode.
-            Some(Vec::new())
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            Some(ah_core::autocomplete::complete_shell_commands(
+                &path_env, query_str, limit,
+            ))
         } else {
             None
         };
@@ -304,6 +315,20 @@ impl RepositoryService {
             paths,
             commands,
         })
+    }
+
+    async fn repository_root_path(&self, repository_id: &str) -> anyhow::Result<PathBuf> {
+        use ah_core::DatabaseManager;
+        let db_manager = DatabaseManager::with_database((*self.database).clone());
+        let repo_record = db_manager
+            .get_repository_by_id(repository_id.parse::<i64>()?)
+            .await
+            .map_err(|e| anyhow::anyhow!("Database error: {}", e))?
+            .ok_or_else(|| anyhow::anyhow!("Repository not found: {}", repository_id))?;
+        let root_path = repo_record
+            .root_path
+            .ok_or_else(|| anyhow::anyhow!("Repository has no root path: {}", repository_id))?;
+        Ok(PathBuf::from(root_path))
     }
 
     /// Internal file search implementation.

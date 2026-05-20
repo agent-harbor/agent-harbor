@@ -2416,7 +2416,6 @@ pub struct AutocompleteCommand {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subcommands: Vec<String>,
     /// Brief command description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Relevance score from 0.0 to 1.0 (higher is better match)
     #[serde(rename = "relevanceScore")]
@@ -5773,6 +5772,22 @@ pub struct UpdatePreferencesRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autocomplete_command_serializes_missing_description_as_null() {
+        let command = AutocompleteCommand {
+            command: "ah-demo".to_string(),
+            subcommands: Vec::new(),
+            description: None,
+            relevance_score: 1.0,
+        };
+
+        let serialized = serde_json::to_value(&command).expect("command should serialize to JSON");
+        assert!(
+            serialized.get("description").is_some_and(|value| value.is_null()),
+            "missing autocomplete command descriptions must serialize as null: {serialized:?}"
+        );
+    }
 
     #[test]
     fn user_preferences_open_ide_preference_roundtrip() {

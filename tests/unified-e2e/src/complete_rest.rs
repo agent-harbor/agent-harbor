@@ -742,6 +742,26 @@ pub fn verify_rest_api_planned_status_annotations(
         )),
     }
 
+    for snippet in FORBIDDEN_API_DOC_SNIPPETS {
+        if content.contains(snippet) {
+            errors.push(format!(
+                "{} contains stale REST API documentation snippet: {}",
+                api_path.display(),
+                snippet
+            ));
+        }
+    }
+
+    for snippet in REQUIRED_API_DOC_SNIPPETS {
+        if !content.contains(snippet) {
+            errors.push(format!(
+                "{} is missing required implemented REST API documentation snippet: {}",
+                api_path.display(),
+                snippet
+            ));
+        }
+    }
+
     for (idx, line) in lines.iter().enumerate() {
         if line.contains("Status: Planned") {
             let section = markdown_section_for_line(&lines, idx);
@@ -809,6 +829,34 @@ pub fn verify_rest_api_planned_status_annotations(
 
     Ok(())
 }
+
+const FORBIDDEN_API_DOC_SNIPPETS: &[&str] = &[
+    "Planned Editor-Support BranchFS mutation endpoints",
+    "/api/v1/sessions/{id}/workspace/files",
+    "/api/v1/sessions/{id}/workspace/info",
+    "/api/v1/sessions/{id}/workspace/download",
+    "/api/v1/sessions/{id}/workspace/snapshot",
+    "/api/v1/sessions/{id}/files/{filePath}/content",
+    "/api/v1/sessions/{taskId}/sandbox-retarget",
+    "/api/v1/sessions/{taskId}/sandbox-diff",
+    "/api/v1/sessions/{taskId}/stash",
+    "/api/v1/git/refs",
+    "`paths` and `commands` are disabled in REST server mode",
+];
+
+const REQUIRED_API_DOC_SNIPPETS: &[&str] = &[
+    "Implemented Editor-Support BranchFS mutation endpoints",
+    "GET /api/v1/openapi.json",
+    "GET /api/v1/manager/context-snapshot",
+    "POST /api/v1/voice/transcriptions",
+    "GET /api/v1/voice/tts/backends",
+    "POST /api/v1/agentfs/share",
+    "GET /api/v1/editor/windows",
+    "POST /api/v1/sessions/{id}/checkpoint",
+    "POST /api/v1/workspaces/prepare",
+    "POST /api/v1/delta/apply",
+    "GET /api/v1/metrics/tokens",
+];
 
 /// Verify that API.md does not contain unresolved uppercase TODO markers.
 pub fn verify_rest_api_no_todo_markers(api_path: &Path) -> Result<()> {

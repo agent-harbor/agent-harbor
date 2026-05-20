@@ -1,20 +1,48 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Security regression tests for repository autocomplete.
-//!
-//! The REST server must never enumerate its own host filesystem or `$PATH`
-//! executables based on untrusted client input. Those completion modes are only
-//! safe in local, single-user deployments (handled by the TUI local backend).
+//! Regression tests for repository autocomplete REST support.
 
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
+use ah_core::DatabaseManager;
 use ah_rest_api_contract::AutocompleteResponse;
 use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
 use reqwest::Client;
+use serial_test::serial;
+use tempfile::TempDir;
 
-async fn spawn_server() -> (String, tokio::task::JoinHandle<()>) {
+struct TestRepo {
+    _tempdir: TempDir,
+    root: PathBuf,
+}
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+async fn spawn_server_with_repo(repo_root: &Path) -> (String, tokio::task::JoinHandle<()>, i64) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
     let addr = listener.local_addr().expect("port");
     drop(listener);
@@ -26,7 +54,11 @@ async fn spawn_server() -> (String, tokio::task::JoinHandle<()>) {
     };
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
-    let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let state = deps.into_state();
+    let repo = ah_repo::VcsRepo::new(repo_root).expect("test repo opens");
+    let db_manager = DatabaseManager::with_database((*state.db).clone());
+    let repo_id = db_manager.get_or_create_repo(&repo).await.expect("register repo");
+    let server = Server::with_state(config, state).await.expect("server");
     let bind = format!("http://{}", addr);
 
     let handle = tokio::spawn(async move {
@@ -34,7 +66,7 @@ async fn spawn_server() -> (String, tokio::task::JoinHandle<()>) {
     });
 
     wait_for_health(&bind).await;
-    (bind, handle)
+    (bind, handle, repo_id)
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -54,56 +86,45 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
-#[tokio::test]
-async fn autocomplete_paths_does_not_expose_server_filesystem() {
-    let (base_url, handle) = spawn_server().await;
-    let client = Client::new();
+fn create_test_repo() -> TestRepo {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("repo");
+    std::fs::create_dir(&root).expect("repo dir");
+    std::fs::create_dir(root.join("src")).expect("src dir");
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("main file");
+    std::fs::write(root.join("visible.txt"), "visible\n").expect("visible file");
+    std::fs::write(root.join(".hidden.txt"), "hidden\n").expect("hidden file");
 
-    // Try a couple of high-signal sensitive directories that should never be
-    // enumerable via the REST API.
-    for q in ["/etc/", "~/.ssh/"] {
-        let mut url =
-            reqwest::Url::parse(&format!("{}/api/v1/repositories/1/autocomplete", base_url))
-                .expect("url");
-        url.query_pairs_mut()
-            .append_pair("q", q)
-            .append_pair("types", "paths")
-            .append_pair("limit", "50");
+    let status = Command::new("git")
+        .arg("init")
+        .arg("--quiet")
+        .current_dir(&root)
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init failed with {status}");
 
-        let resp = client.get(url).send().await.expect("request");
-        assert!(
-            resp.status().is_success(),
-            "unexpected status: {}",
-            resp.status()
-        );
-        let body: AutocompleteResponse = resp.json().await.expect("json");
-
-        assert!(
-            body.paths.is_some(),
-            "expected `paths` field to be present when requested"
-        );
-        assert!(
-            body.paths.unwrap().is_empty(),
-            "REST server must not enumerate host filesystem entries"
-        );
+    TestRepo {
+        _tempdir: tempdir,
+        root,
     }
-
-    handle.abort();
 }
 
 #[tokio::test]
-async fn autocomplete_commands_does_not_expose_server_path_executables() {
-    let (base_url, handle) = spawn_server().await;
+async fn autocomplete_paths_lists_immediate_children() {
+    let repo = create_test_repo();
+    let (base_url, handle, repo_id) = spawn_server_with_repo(&repo.root).await;
     let client = Client::new();
 
-    // If the server enumerated its `$PATH`, this would commonly yield results
-    // like `git`, `grep`, `go`, etc. We require an empty response.
-    let mut url = reqwest::Url::parse(&format!("{}/api/v1/repositories/1/autocomplete", base_url))
-        .expect("url");
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/api/v1/repositories/{repo_id}/autocomplete",
+        base_url
+    ))
+    .expect("url");
+    let path_query = repo.root.join("s").to_string_lossy().to_string();
     url.query_pairs_mut()
-        .append_pair("q", "g")
-        .append_pair("types", "commands")
-        .append_pair("limit", "50");
+        .append_pair("q", &path_query)
+        .append_pair("types", "paths")
+        .append_pair("limit", "10");
 
     let resp = client.get(url).send().await.expect("request");
     assert!(
@@ -112,14 +133,129 @@ async fn autocomplete_commands_does_not_expose_server_path_executables() {
         resp.status()
     );
     let body: AutocompleteResponse = resp.json().await.expect("json");
+    let paths = body.paths.expect("paths field");
 
     assert!(
-        body.commands.is_some(),
-        "expected `commands` field to be present when requested"
+        paths.iter().any(|path| {
+            path.basename == "src" && path.entry_type == "directory" && path.path.ends_with("/src/")
+        }),
+        "expected path completion to include src directory: {paths:?}"
     );
     assert!(
-        body.commands.unwrap().is_empty(),
-        "REST server must not enumerate `$PATH` executables"
+        !paths.iter().any(|path| path.basename == ".hidden.txt"),
+        "hidden entries must stay hidden unless include_hidden=true: {paths:?}"
+    );
+
+    let mut current_path_url = reqwest::Url::parse(&format!(
+        "{}/api/v1/repositories/{repo_id}/autocomplete",
+        base_url
+    ))
+    .expect("url");
+    current_path_url
+        .query_pairs_mut()
+        .append_pair("q", "")
+        .append_pair("types", "paths")
+        .append_pair("current_path", &repo.root.to_string_lossy())
+        .append_pair("limit", "10");
+
+    let resp = client.get(current_path_url).send().await.expect("request");
+    assert!(
+        resp.status().is_success(),
+        "unexpected status: {}",
+        resp.status()
+    );
+    let body: AutocompleteResponse = resp.json().await.expect("json");
+    let paths = body.paths.expect("paths field");
+    assert!(
+        paths.iter().any(|path| path.basename == "visible.txt")
+            && paths.iter().any(|path| path.basename == "src"),
+        "empty q with current_path must list current directory children: {paths:?}"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn autocomplete_commands_lists_path_executables_and_known_subcommands() {
+    let repo = create_test_repo();
+    let bin_dir = tempfile::tempdir().expect("bin tempdir");
+    let command_name = if cfg!(windows) {
+        "ah-rest-autocomplete-demo.cmd"
+    } else {
+        "ah-rest-autocomplete-demo"
+    };
+    let command_path = bin_dir.path().join(command_name);
+    std::fs::write(&command_path, "#!/bin/sh\nexit 0\n").expect("write executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&command_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod executable");
+    }
+
+    let _path_guard = EnvGuard::set("PATH", bin_dir.path());
+    let (base_url, handle, repo_id) = spawn_server_with_repo(&repo.root).await;
+    let client = Client::new();
+
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/api/v1/repositories/{repo_id}/autocomplete",
+        base_url
+    ))
+    .expect("url");
+    url.query_pairs_mut()
+        .append_pair("q", "ah-rest")
+        .append_pair("types", "commands")
+        .append_pair("limit", "10");
+
+    let resp = client.get(url).send().await.expect("request");
+    assert!(
+        resp.status().is_success(),
+        "unexpected status: {}",
+        resp.status()
+    );
+    let body_value: serde_json::Value = resp.json().await.expect("json");
+    let command_values = body_value["commands"].as_array().expect("commands array");
+    let command_value = command_values
+        .iter()
+        .find(|command| command["command"] == command_name)
+        .expect("expected PATH executable completion in JSON response");
+    assert!(
+        command_value
+            .get("description")
+            .is_some_and(|description| description.is_null()),
+        "commands without provider descriptions must expose description: null: {command_value:?}"
+    );
+    let body: AutocompleteResponse =
+        serde_json::from_value(body_value).expect("autocomplete response");
+    let commands = body.commands.expect("commands field");
+    assert!(
+        commands.iter().any(|command| command.command == command_name),
+        "expected PATH executable completion: {commands:?}"
+    );
+
+    let mut subcommand_url = reqwest::Url::parse(&format!(
+        "{}/api/v1/repositories/{repo_id}/autocomplete",
+        base_url
+    ))
+    .expect("url");
+    subcommand_url
+        .query_pairs_mut()
+        .append_pair("q", "git ch")
+        .append_pair("types", "commands")
+        .append_pair("limit", "10");
+
+    let resp = client.get(subcommand_url).send().await.expect("request");
+    assert!(
+        resp.status().is_success(),
+        "unexpected status: {}",
+        resp.status()
+    );
+    let body: AutocompleteResponse = resp.json().await.expect("json");
+    let commands = body.commands.expect("commands field");
+    assert!(
+        commands.iter().any(|command| command.command == "checkout"),
+        "expected known git subcommand completion: {commands:?}"
     );
 
     handle.abort();

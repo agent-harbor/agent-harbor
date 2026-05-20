@@ -13,6 +13,7 @@ pub mod agent_catalog;
 pub mod agent_executor;
 pub mod agent_tasks;
 pub mod audit_manager;
+pub mod autocomplete;
 pub mod branches_enumerator;
 pub mod channel_registry;
 pub mod communication;

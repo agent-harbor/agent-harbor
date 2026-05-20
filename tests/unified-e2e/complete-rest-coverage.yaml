@@ -11,6 +11,8 @@ endpoints:
     scenarios: [complete-rest-health-readiness]
   - endpoint: GET /api/v1/version
     scenarios: [complete-rest-health-readiness]
+  - endpoint: GET /api/v1/openapi.json
+    scenarios: [complete-rest-health-readiness]
   - endpoint: POST /api/v1/tasks
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m3-single-host-fleet-pin]

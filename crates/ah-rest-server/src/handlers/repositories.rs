@@ -98,15 +98,9 @@ pub async fn get_repository_files(
     Ok(Json(response))
 }
 
-/// Unified autocomplete for files, workflows, and workspace terms.
+/// Unified autocomplete for files, workflows, workspace terms, paths, and commands.
 ///
 /// Returns matching results for the requested `types` parameter.
-///
-/// Security note: `paths` and `commands` are **intentionally not implemented**
-/// in the REST service context because they would allow authenticated clients
-/// to enumerate the server's host filesystem and `$PATH`. Those completion
-/// modes are only safe in local, single-user mode (handled by the TUI local
-/// backend).
 #[utoipa::path(
     get,
     path = "/api/v1/repositories/{id}/autocomplete",
@@ -118,7 +112,7 @@ pub async fn get_repository_files(
     params(
         ("id" = String, Path, description = "Repository ID"),
         ("q" = Option<String>, Query, description = "Search query (partial path, name, command, or term)"),
-        ("types" = Option<String>, Query, description = "Comma-separated types: files, workflows, workspace-terms (default: files,workflows). Note: `paths` and `commands` are disabled in REST server mode for security."),
+        ("types" = Option<String>, Query, description = "Comma-separated types: files, workflows, workspace-terms, paths, commands (default: files,workflows)."),
         ("limit" = Option<u32>, Query, description = "Maximum results per type (default: 10, max: 50)"),
         ("include_hidden" = Option<bool>, Query, description = "Include hidden files/directories (default: false for paths, true for files)"),
         ("current_path" = Option<String>, Query, description = "Current directory path for resolving relative paths (used with paths type)")
