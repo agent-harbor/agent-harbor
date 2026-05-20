@@ -45,6 +45,7 @@ The source-backed findings below were checked against these local source snapsho
 | Goose      | `https://github.com/block/goose`              | `5f93990` |
 | OpenCode   | `https://github.com/sst/opencode`             | `17d66ee` |
 | Gemini CLI | `https://github.com/google-gemini/gemini-cli` | `124539b` |
+| Crush      | `https://github.com/charmbracelet/crush`      | `3250fef` |
 
 The OpenCode source snapshot is the upstream `dev` branch and did not fully match the installed
 OpenCode `1.14.35` retry behavior observed in the black-box experiment below. Treat source-backed
@@ -131,6 +132,11 @@ just probe-agent-credential-reload-all [timeout] [extra probe args...]
 
 The implemented agent names are `codex`, `claude`, `qwen`, `gemini`, `opencode`, `goose`,
 `cursor`, and `copilot`.
+
+`crush` is accepted by the probe script only as a fail-closed target. On 2026-05-20, the installed
+Go binary reached the real OpenAI endpoint with the fake probe key while AH's current LD_PRELOAD raw
+TLS MITM captured no backend attempts. Do not include Crush in aggregate probe runs until AH has
+network-level transparent capture for Go binaries.
 
 Current results:
 
@@ -364,18 +370,39 @@ To make real production faults recoverable, AH still needs:
 
 ## Agent Matrix
 
-| Agent              | Evidence                                                                       | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                             | Recommended AH strategy                                                                                                                                    |
-| ------------------ | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code        | Documentation-backed; transparent MITM experiment; source closed               | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | `apiKeyHelper` with zero TTL eventually re-read a switched helper backing file, but the first retry still reused the stale key. | Use proxy-side auth for production faults by default. Dynamic helper switching is viable only after AH observes a fresh-helper retry.                      |
-| Codex CLI          | Source-backed; installed-binary experiment                                     | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.            | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
-| Goose              | Source-backed; transparent MITM experiment                                     | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | Installed `1.28.0` cached the OpenAI API key loaded from `secrets.yaml` across retries.                                         | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                         |
-| OpenCode           | Source-backed; installed-binary experiment; transparent MITM                   | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Installed `1.14.35` cached the OpenAI bearer loaded from `auth.json` across an in-flight retry.                                 | Treat OpenCode as release-specific, but use proxy-side auth for in-flight credential failures.                                                             |
-| Gemini CLI         | Source-backed; installed-binary experiment; transparent MITM                   | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API-key mode uses process environment credentials; the installed binary retried with the same `x-goog-api-key` fingerprint.     | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.              |
-| Cursor Agent       | Transparent MITM experiment; installed bundle inspection; source closed        | HTTP 500 on `RunSSE` triggered a retry in the installed `2026.04.08-a41fba1` binary. Broader 429/quota/505 coverage is still pending.                                              | Unknown for subscription limits, auth failures, and quota-shaped 429s until the broader matrix is run.                                                                                | Installed `2026.04.08-a41fba1` cached the bearer token loaded from `~/.config/cursor/auth.json` across the retry.               | Use proxy-side auth switching for in-flight credential faults. Do not rely on rewriting Cursor auth files during an active request.                        |
-| GitHub Copilot CLI | Documentation-backed; installed-bundle inspection; transparent MITM experiment | GitHub-originated HTTP 500 on `GET /models` triggered a retry in installed `1.0.40`; bundled retry helpers include 500/502/503/504/429 handling on selected request paths.         | Synthetic 500 responses that do not look GitHub-originated halt as proxy/firewall errors. Auth, quota, and model POST fault paths are still pending.                                  | Installed `1.0.40` cached the token loaded through `GITHUB_ASKPASS` across the `/models` retry.                                 | Use proxy-side auth switching for active runs. If AH must ask Copilot to retry, synthesize GitHub-like server faults only after capture validation.        |
-| Qwen Code          | Documentation-backed; transparent MITM experiment                              | The installed binary retried HTTP 500 four times in OpenAI-compatible mode. Public settings docs describe indefinite retries for transient 429/529 when enabled.                   | Auth failures such as the default DashScope 401 halt. Other terminal classes need a broader fault matrix.                                                                             | Installed `0.15.6` cached the API key materialized from `~/.qwen/settings.json` across HTTP 500 retries.                        | Proxy-side auth switching for API-key mode. Do not rely on rewriting Qwen settings during a running request.                                               |
+| Agent              | Evidence                                                                       | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                                               | Recommended AH strategy                                                                                                                                    |
+| ------------------ | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Amp Code           | Documentation-backed; local package blocker                                    | Not classified. Official docs identify execute mode and `AMP_API_KEY`, but no transparent fault run has used the correct Amp Code binary yet.                                      | Not classified.                                                                                                                                                                       | Official docs describe `AMP_API_KEY` for non-interactive runs and `~/.local/share/amp/secrets.json` storage. Installed `amp` is the wrong binary. | Fix the Nix package/wrapper to install the Amp Code CLI before fault or credential-reread experiments.                                                     |
+| Claude Code        | Documentation-backed; transparent MITM experiment; source closed               | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | `apiKeyHelper` with zero TTL eventually re-read a switched helper backing file, but the first retry still reused the stale key.                   | Use proxy-side auth for production faults by default. Dynamic helper switching is viable only after AH observes a fresh-helper retry.                      |
+| Codex CLI          | Source-backed; installed-binary experiment                                     | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.                              | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
+| Goose              | Source-backed; transparent MITM experiment                                     | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | Installed `1.28.0` cached the OpenAI API key loaded from `secrets.yaml` across retries.                                                           | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                         |
+| OpenCode           | Source-backed; installed-binary experiment; transparent MITM                   | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Installed `1.14.35` cached the OpenAI bearer loaded from `auth.json` across an in-flight retry.                                                   | Treat OpenCode as release-specific, but use proxy-side auth for in-flight credential failures.                                                             |
+| Gemini CLI         | Source-backed; installed-binary experiment; transparent MITM                   | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API-key mode uses process environment credentials; the installed binary retried with the same `x-goog-api-key` fingerprint.                       | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.              |
+| Cursor Agent       | Transparent MITM experiment; installed bundle inspection; source closed        | HTTP 500 on `RunSSE` triggered a retry in the installed `2026.04.08-a41fba1` binary. Broader 429/quota/505 coverage is still pending.                                              | Unknown for subscription limits, auth failures, and quota-shaped 429s until the broader matrix is run.                                                                                | Installed `2026.04.08-a41fba1` cached the bearer token loaded from `~/.config/cursor/auth.json` across the retry.                                 | Use proxy-side auth switching for in-flight credential faults. Do not rely on rewriting Cursor auth files during an active request.                        |
+| GitHub Copilot CLI | Documentation-backed; installed-bundle inspection; transparent MITM experiment | GitHub-originated HTTP 500 on `GET /models` triggered a retry in installed `1.0.40`; bundled retry helpers include 500/502/503/504/429 handling on selected request paths.         | Synthetic 500 responses that do not look GitHub-originated halt as proxy/firewall errors. Auth, quota, and model POST fault paths are still pending.                                  | Installed `1.0.40` cached the token loaded through `GITHUB_ASKPASS` across the `/models` retry.                                                   | Use proxy-side auth switching for active runs. If AH must ask Copilot to retry, synthesize GitHub-like server faults only after capture validation.        |
+| Crush              | Source-backed; transparent capture blocker                                     | The `fantasy` provider layer reports 408, 409, 429, and 5xx as retryable; Crush wires provider retry callbacks.                                                                    | 401 triggers one credential refresh/re-resolve path and rerun; terminal auth after that, payment/credit failures, and non-retryable provider errors halt.                             | Source re-resolves `$` API-key templates only after 401, not for ordinary 429/5xx retries. Transparent experiment is blocked.                     | Do not run transparent Crush probes through the current LD_PRELOAD raw TLS path. Use proxy-side auth once network-level capture exists for Go binaries.    |
+| Qwen Code          | Documentation-backed; transparent MITM experiment                              | The installed binary retried HTTP 500 four times in OpenAI-compatible mode. Public settings docs describe indefinite retries for transient 429/529 when enabled.                   | Auth failures such as the default DashScope 401 halt. Other terminal classes need a broader fault matrix.                                                                             | Installed `0.15.6` cached the API key materialized from `~/.qwen/settings.json` across HTTP 500 retries.                                          | Proxy-side auth switching for API-key mode. Do not rely on rewriting Qwen settings during a running request.                                               |
 
 ## Agent Details
+
+### Amp Code
+
+The AH adapter in `crates/ah-agents/src/amp.rs` targets Sourcegraph/Amp Code, not the unrelated
+`amp.rs` terminal editor. Official Amp Code documentation checked on 2026-05-20 says execute mode is
+`amp -x`/`amp --execute`, non-interactive environments can set `AMP_API_KEY`, and credentials are
+stored at `~/.local/share/amp/secrets.json` on Linux/macOS:
+<https://ampcode.com/manual> and <https://ampcode.com/security>.
+
+The local package is currently wrong for this research. On 2026-05-20, `command -v amp` resolved to
+`/nix/store/6j71sp54r4bmh0ix4yvan2ka7v7jn2h9-amp-0.7.1/bin/amp`, `nix eval` reported the package
+homepage as <https://amp.rs>, and launching it showed `Amp v0.7.1` with the amp.rs editor TUI. That
+binary does not expose Amp Code's documented `--execute` or `AMP_API_KEY` behavior, so any fault
+experiment against it would answer the wrong product.
+
+Required next step: replace the `pkgs.amp` entry in the development tools set with the current Amp
+Code CLI package or wrapper, then add a transparent credential-reload probe using the documented
+execute mode and normal Amp authentication path. Until then, Amp Code fault and credential-switching
+behavior is unclassified.
 
 ### Claude Code
 
@@ -598,6 +625,53 @@ retry. Broader fault coverage still needs temporary 429, subscription/quota 429,
 the full model POST path once the transparent probe handles Copilot's current POST transport
 reliably.
 
+### Crush
+
+Crush is open-source, so its retry and credential-reload paths can be answered partly from source.
+The source snapshot studied on 2026-05-20 was `charmbracelet/crush` commit `3250fef354eb`.
+
+Source findings checked on 2026-05-20:
+
+- `ProviderConfig` stores both the resolved API key and an `APIKeyTemplate` field for later
+  re-resolution:
+  <https://github.com/charmbracelet/crush/blob/3250fef354eb/internal/config/config.go#L90-L103>.
+- The config resolver supports `$VAR`, `${VAR}`, defaults, and `$(command)` substitutions:
+  <https://github.com/charmbracelet/crush/blob/3250fef354eb/internal/config/resolve.go#L76-L96>.
+- Known-provider loading preserves the original API-key template before resolution:
+  <https://github.com/charmbracelet/crush/blob/3250fef354eb/internal/config/load.go#L245-L250>.
+- The coordinator reruns the model call after an unauthorized error if credential refresh succeeds:
+  <https://github.com/charmbracelet/crush/blob/3250fef354eb/internal/agent/coordinator.go#L225-L233>.
+- The 401 recovery path refreshes OAuth tokens or re-resolves API-key templates containing `$`:
+  <https://github.com/charmbracelet/crush/blob/3250fef354eb/internal/agent/coordinator.go#L1016-L1058>.
+- The provider callback logs retries with status code and delay:
+  <https://github.com/charmbracelet/crush/blob/3250fef354eb/internal/agent/agent.go#L384-L394>.
+
+The `fantasy` provider package used by Crush documents `ProviderError.IsRetryable()` as true for
+unexpected EOF, an explicit `x-should-retry` response header, HTTP 408, HTTP 409, HTTP 429, and any
+5xx response: <https://pkg.go.dev/charm.land/fantasy#ProviderError.IsRetryable>. That source shape
+means generic server errors, 505, and temporary 429s should be retryable by the provider layer.
+Subscription/quota-shaped 429s remain payload-sensitive until black-box experiments prove whether
+Crush or the provider SDK maps them to terminal errors before the generic retry predicate runs.
+
+Credential switching has a narrow source-backed dynamic path: if the provider API key is configured
+as a shell-expanded template such as `$(cat /path/to/key)`, a 401 can cause Crush to re-resolve that
+template, update the in-memory provider config, rebuild models, and rerun the request once. The
+same source path is not invoked for ordinary 429 or 5xx retries, so AH should not expect a
+server-error retry to pick up rewritten credentials.
+
+The installed binary experiment is currently blocked for safety. On 2026-05-20, installed Crush
+`0.65.3` was launched with an isolated `crush.json` using an OpenAI API-key template and
+`CRUSH_DISABLE_PROVIDER_AUTO_UPDATE=1`. The current AH raw TLS launcher injected its LD_PRELOAD
+connect redirection and CA bundle, but captured zero backend attempts; Crush reached the real
+OpenAI endpoint with the fake probe key and halted on a real 401. The `crush` probe target now
+fails closed with this explanation, and `just probe-agent-credential-reload-all` intentionally
+excludes Crush until AH has network-level transparent capture that works for Go binaries.
+
+For AH, treat Crush as proxy-auth required for server, rate-limit, quota, and subscription faults.
+Only consider dynamic credential-file switching for 401/auth-refresh scenarios, only with
+shell-template credentials, and only after transparent capture is proven for the exact Crush binary
+and provider path.
+
 ### Qwen Code
 
 Qwen Code is open-source and supports an OpenAI-compatible mode through `--auth-type openai`,
@@ -653,15 +727,16 @@ trigger.
 
 Examples of retry-triggering synthetic faults:
 
-| Agent       | Safer retry-triggering shapes                                                                                      | Shapes to avoid for retry translation                                                                |
-| ----------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| Claude Code | Temporary 429, 500, 529, timeout, dropped connection, after capture validation.                                    | Usage/session/weekly limit, credit balance, auth/request errors.                                     |
-| Codex CLI   | HTTP 500, HTTP 505, timeout/reset, retryable SSE failure.                                                          | `usage_limit_reached`, unknown surfaced HTTP 429, `server_is_overloaded`.                            |
-| Cursor      | HTTP 500 on `RunSSE` is proven retryable for `2026.04.08-a41fba1`; 505 and temporary 429 still need coverage.      | Subscription/quota/auth shapes are not yet classified.                                               |
-| Copilot CLI | GitHub-like HTTP 500 on `GET /models` is proven retryable for `1.0.40`; 505 and temporary 429 still need coverage. | Faults missing GitHub-like headers; custom-provider paths; auth/quota shapes are not yet classified. |
-| Goose       | 429 with short `Retry-After`, 500, 505, timeout/reset.                                                             | 402 credits, context length, unsupported operation.                                                  |
-| OpenCode    | Non-quota 429, 500, 503, 504, 505, 529.                                                                            | 401, 403, quota 429, invalid-request 4xx.                                                            |
-| Gemini CLI  | 429 with short retry info, 500, 505, retryable quota detail.                                                       | Daily quota, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, 400.                                |
+| Agent       | Safer retry-triggering shapes                                                                                      | Shapes to avoid for retry translation                                                                  |
+| ----------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| Claude Code | Temporary 429, 500, 529, timeout, dropped connection, after capture validation.                                    | Usage/session/weekly limit, credit balance, auth/request errors.                                       |
+| Codex CLI   | HTTP 500, HTTP 505, timeout/reset, retryable SSE failure.                                                          | `usage_limit_reached`, unknown surfaced HTTP 429, `server_is_overloaded`.                              |
+| Cursor      | HTTP 500 on `RunSSE` is proven retryable for `2026.04.08-a41fba1`; 505 and temporary 429 still need coverage.      | Subscription/quota/auth shapes are not yet classified.                                                 |
+| Copilot CLI | GitHub-like HTTP 500 on `GET /models` is proven retryable for `1.0.40`; 505 and temporary 429 still need coverage. | Faults missing GitHub-like headers; custom-provider paths; auth/quota shapes are not yet classified.   |
+| Crush       | Source says 408, 409, 429, 5xx including 505, and `x-should-retry` can retry once capture exists.                  | Do not synthesize through current raw TLS launcher; quota-shaped 429 and post-refresh auth need tests. |
+| Goose       | 429 with short `Retry-After`, 500, 505, timeout/reset.                                                             | 402 credits, context length, unsupported operation.                                                    |
+| OpenCode    | Non-quota 429, 500, 503, 504, 505, 529.                                                                            | 401, 403, quota 429, invalid-request 4xx.                                                              |
+| Gemini CLI  | 429 with short retry info, 500, 505, retryable quota detail.                                                       | Daily quota, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, 400.                                  |
 
 ### Proxy-Auth Path
 

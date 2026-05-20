@@ -1272,6 +1272,13 @@ def run_probe(args: argparse.Namespace) -> int:
         spec = cursor_spec(work_root, find_binary("cursor-agent", args.agent_binary))
     elif args.agent == "copilot":
         spec = copilot_spec(work_root, find_binary("copilot", args.agent_binary))
+    elif args.agent == "crush":
+        raise SystemExit(
+            "crush transparent credential reload probe is disabled: "
+            "the installed Go binary reached the real provider while the current "
+            "LD_PRELOAD raw TLS MITM captured no backend attempts. Use this target "
+            "only after AH has network-level transparent capture for Go binaries."
+        )
     else:
         raise SystemExit(f"unsupported agent: {args.agent}")
 
@@ -1424,6 +1431,7 @@ def parse_args() -> argparse.Namespace:
             "goose",
             "cursor",
             "copilot",
+            "crush",
         ],
     )
     parser.add_argument("--agent-binary", help="Path to the agent binary.")
