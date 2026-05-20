@@ -914,6 +914,14 @@ fn codex_unified_exec_matches_expected(
     match expected.tool_name.as_str() {
         "runCmd" => first_string_arg(&expected.args, &["command", "cmd"])
             .is_some_and(|command| haystack.contains(command)),
+        "readFile" | "read_file" => first_string_arg(&expected.args, &["path", "file_path"])
+            .is_some_and(|path| {
+                haystack.contains(path)
+                    && (haystack.contains("cat ")
+                        || haystack.contains("sed ")
+                        || haystack.contains("read_text")
+                        || haystack.contains("read_to_string"))
+            }),
         "writeFile" | "write_file" => {
             let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
                 return false;
@@ -994,11 +1002,69 @@ fn assert_codex_unified_exec_completion_evidence(
     observed_updates: &[crate::ToolCallUpdateRecord],
 ) -> Result<()> {
     match expected.tool_name.as_str() {
+        "readFile" | "read_file" => {
+            assert_codex_read_file_output_evidence(ctx, expected, observed_updates)
+        }
         "writeFile" | "write_file" => assert_write_file_effect(ctx, expected),
         "editFile" | "edit_file" => assert_edit_file_effect(ctx, expected),
         "runCmd" => assert_codex_run_command_output_evidence(expected, observed_updates),
         _ => Ok(()),
     }
+}
+
+fn assert_codex_read_file_output_evidence(
+    ctx: &TestContext,
+    expected: &ExpectedToolUse,
+    observed_updates: &[crate::ToolCallUpdateRecord],
+) -> Result<()> {
+    let Some(tool_call_id) = expected.tool_call_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
+        return Ok(());
+    };
+
+    let output = observed_tool_output_text(tool_call_id, observed_updates);
+    anyhow::ensure!(
+        !output.trim().is_empty(),
+        "Codex unified exec readFile `{}` produced no observable file content",
+        tool_call_id
+    );
+    anyhow::ensure!(
+        !output.lines().all(|line| line.trim_start().starts_with("terminal:")),
+        "Codex unified exec readFile `{}` only exposed terminal references, not file content",
+        tool_call_id
+    );
+
+    let expected_content = expected
+        .result
+        .as_ref()
+        .and_then(serde_yaml_scalar_text)
+        .map(str::to_string)
+        .or_else(|| ctx.filesystem_manager.expected_content(path).cloned())
+        .or_else(|| std::fs::read_to_string(ctx.config.working_directory.join(path)).ok());
+
+    let Some(expected_content) = expected_content else {
+        anyhow::bail!(
+            "Codex unified exec readFile `{}` has no scenario or workspace content to validate against",
+            tool_call_id
+        );
+    };
+    let expected_content = expected_content.trim();
+    anyhow::ensure!(
+        !expected_content.is_empty(),
+        "Codex unified exec readFile `{}` expected empty content, which is not strong completion evidence",
+        tool_call_id
+    );
+    anyhow::ensure!(
+        output.contains(expected_content),
+        "Codex unified exec readFile `{}` output did not contain expected content {:?}; observed {:?}",
+        tool_call_id,
+        expected_content,
+        output
+    );
+
+    Ok(())
 }
 
 fn assert_codex_run_command_output_evidence(
@@ -1022,12 +1088,7 @@ fn assert_codex_run_command_output_evidence(
         );
     }
 
-    let output = observed_updates
-        .iter()
-        .filter(|update| update.tool_call_id == tool_call_id)
-        .filter_map(|update| update.content_text.as_deref())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let output = observed_tool_output_text(tool_call_id, observed_updates);
     anyhow::ensure!(
         !output.trim().is_empty(),
         "Codex unified exec runCmd `{}` produced no observable tool output",
@@ -1084,6 +1145,18 @@ fn expected_run_command_output_texts(expected: &ExpectedToolUse) -> Vec<String> 
     texts.sort();
     texts.dedup();
     texts
+}
+
+fn observed_tool_output_text(
+    tool_call_id: &str,
+    observed_updates: &[crate::ToolCallUpdateRecord],
+) -> String {
+    observed_updates
+        .iter()
+        .filter(|update| update.tool_call_id == tool_call_id)
+        .filter_map(|update| update.content_text.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn serde_yaml_scalar_text(value: &serde_yaml::Value) -> Option<&str> {
@@ -1707,6 +1780,218 @@ timeline:
     }
 
     #[test]
+    fn test_codex_unified_exec_terminal_completion_rejects_mismatched_output() {
+        let scenario = run_command_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("terminal.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "terminal-ls-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "ls -la"],
+                "parsed_cmd": [{"cmd": "ls -la", "type": "list_files"}],
+                "process_id": "1234",
+            }),
+        ));
+        ctx.tool_call_updates.push(tool_update_optional_content(
+            "terminal-ls-1",
+            None,
+            "unexpected listing\n",
+        ));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        let err =
+            record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+                .expect_err("wrong command output should not be accepted as completion evidence");
+        write_test_log(
+            "codex_unified_exec_terminal_completion_rejects_mismatched_output",
+            &format!("{err:#}"),
+        );
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("output did not contain expected scenario output"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_read_completion_requires_matching_path_and_content() {
+        let scenario = read_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("read.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "read-config-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "cat \"config.json\""],
+                "parsed_cmd": [{"cmd": "cat config.json", "path": "config.json", "type": "read"}],
+                "process_id": "1234",
+            }),
+        ));
+        ctx.tool_call_updates.push(tool_update_optional_content(
+            "read-config-1",
+            None,
+            "{\"key\": \"value\"}",
+        ));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+            .expect("matching unified exec file read should provide completion evidence");
+
+        write_test_log(
+            "codex_unified_exec_read_completion_requires_matching_path_and_content",
+            &format!("{:?}", ctx.tool_call_updates_for("read-config-1")),
+        );
+        assert!(
+            expected_tool_completion_statuses_observed(&ctx, &expected_tools, 0),
+            "matching Codex unified exec file read should satisfy the completion contract"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_read_completion_rejects_mismatched_output() {
+        let scenario = read_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("read.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "read-config-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "cat \"config.json\""],
+                "parsed_cmd": [{"cmd": "cat config.json", "path": "config.json", "type": "read"}],
+                "process_id": "1234",
+            }),
+        ));
+        ctx.tool_call_updates.push(tool_update_optional_content(
+            "read-config-1",
+            None,
+            "{\"key\": \"wrong\"}",
+        ));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        let err =
+            record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+                .expect_err("wrong file content should not be accepted as completion evidence");
+        write_test_log(
+            "codex_unified_exec_read_completion_rejects_mismatched_output",
+            &format!("{err:#}"),
+        );
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("output did not contain expected content"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_read_completion_rejects_empty_output() {
+        let scenario = read_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("read.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "read-config-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "cat \"config.json\""],
+                "parsed_cmd": [{"cmd": "cat config.json", "path": "config.json", "type": "read"}],
+                "process_id": "1234",
+            }),
+        ));
+        ctx.tool_call_updates
+            .push(tool_update_optional_content("read-config-1", None, " \n\t"));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        let err =
+            record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+                .expect_err("empty read output should not be accepted as completion evidence");
+        write_test_log(
+            "codex_unified_exec_read_completion_rejects_empty_output",
+            &format!("{err:#}"),
+        );
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("produced no observable file content"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_read_completion_rejects_terminal_reference_only() {
+        let scenario = read_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("read.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "read-config-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "cat \"config.json\""],
+                "parsed_cmd": [{"cmd": "cat config.json", "path": "config.json", "type": "read"}],
+                "process_id": "1234",
+            }),
+        ));
+        ctx.tool_call_updates.push(tool_update_optional_content(
+            "read-config-1",
+            None,
+            "terminal:term-0",
+        ));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        let err =
+            record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+                .expect_err("terminal references alone should not prove file-read completion");
+        write_test_log(
+            "codex_unified_exec_read_completion_rejects_terminal_reference_only",
+            &format!("{err:#}"),
+        );
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("only exposed terminal references"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_read_completion_rejects_missing_expected_content_source() {
+        let scenario = read_file_scenario_without_expected_content();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("read.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "read-config-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "cat \"config.json\""],
+                "parsed_cmd": [{"cmd": "cat config.json", "path": "config.json", "type": "read"}],
+                "process_id": "1234",
+            }),
+        ));
+        ctx.tool_call_updates.push(tool_update_optional_content(
+            "read-config-1",
+            None,
+            "{\"key\": \"value\"}",
+        ));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        let err =
+            record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+                .expect_err("file-read output without an expected source cannot prove completion");
+        write_test_log(
+            "codex_unified_exec_read_completion_rejects_missing_expected_content_source",
+            &format!("{err:#}"),
+        );
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("has no scenario or workspace content to validate against"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
     fn test_codex_unified_exec_write_completion_requires_file_effect() {
         let scenario = write_file_scenario();
         let temp_dir = tempfile::TempDir::new().expect("create temp dir");
@@ -2221,6 +2506,7 @@ timeline:
       toolCallId: read-config-1
       args:
         file_path: "config.json"
+      result: '{"key": "value"}'
       status: ok
   - llmResponse:
       - assistant:
@@ -2229,6 +2515,31 @@ timeline:
 "#,
         )
         .expect("parse read file scenario")
+    }
+
+    fn read_file_scenario_without_expected_content() -> Scenario {
+        serde_yaml::from_str(
+            r#"
+name: read_file_without_expected_content_contract
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "read config"
+        expectedResponse:
+          stopReason: end_turn
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: read-config-1
+      args:
+        file_path: "config.json"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "done"
+"#,
+        )
+        .expect("parse read file scenario without expected content")
     }
 
     fn run_command_scenario() -> Scenario {
