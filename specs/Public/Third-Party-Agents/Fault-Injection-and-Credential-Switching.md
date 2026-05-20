@@ -39,13 +39,14 @@ This document uses five evidence levels:
 
 The source-backed findings below were checked against these local source snapshots:
 
-| Agent      | Upstream repository                           | Commit    |
-| ---------- | --------------------------------------------- | --------- |
-| Codex CLI  | `https://github.com/openai/codex`             | `a52c91d` |
-| Goose      | `https://github.com/block/goose`              | `5f93990` |
-| OpenCode   | `https://github.com/sst/opencode`             | `17d66ee` |
-| Gemini CLI | `https://github.com/google-gemini/gemini-cli` | `124539b` |
-| Crush      | `https://github.com/charmbracelet/crush`      | `3250fef` |
+| Agent      | Upstream repository                                | Commit    |
+| ---------- | -------------------------------------------------- | --------- |
+| Codex CLI  | `https://github.com/openai/codex`                  | `a52c91d` |
+| Goose      | `https://github.com/block/goose`                   | `5f93990` |
+| OpenCode   | `https://github.com/sst/opencode`                  | `17d66ee` |
+| Gemini CLI | `https://github.com/google-gemini/gemini-cli`      | `124539b` |
+| Crush      | `https://github.com/charmbracelet/crush`           | `3250fef` |
+| Groq Code  | `https://github.com/build-with-groq/groq-code-cli` | `a303eb4` |
 
 The OpenCode source snapshot is the upstream `dev` branch and did not fully match the installed
 OpenCode `1.14.35` retry behavior observed in the black-box experiment below. Treat source-backed
@@ -376,6 +377,7 @@ To make real production faults recoverable, AH still needs:
 | Claude Code        | Documentation-backed; transparent MITM experiment; source closed               | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | `apiKeyHelper` with zero TTL eventually re-read a switched helper backing file, but the first retry still reused the stale key.                   | Use proxy-side auth for production faults by default. Dynamic helper switching is viable only after AH observes a fresh-helper retry.                      |
 | Codex CLI          | Source-backed; installed-binary experiment                                     | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.                              | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
 | Goose              | Source-backed; transparent MITM experiment                                     | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | Installed `1.28.0` cached the OpenAI API key loaded from `secrets.yaml` across retries.                                                           | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                         |
+| Groq Code CLI      | Source-backed; documentation-backed; binary unavailable locally                | The Groq TypeScript SDK retries connection errors, 408, 409, 429, and >=500 twice by default before surfacing an error.                                                            | 401 is terminal in the agent wrapper; other surfaced errors block on an interactive retry prompt or are added to context if no callback exists.                                       | Source initializes one `Groq` client from `GROQ_API_KEY` or `~/.groq/local-settings.json`; rewrites are not reread during active retries.         | Proxy-side auth switching. Do not rely on rewriting `.groq/local-settings.json` or environment variables after the first request.                          |
 | OpenCode           | Source-backed; installed-binary experiment; transparent MITM                   | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Installed `1.14.35` cached the OpenAI bearer loaded from `auth.json` across an in-flight retry.                                                   | Treat OpenCode as release-specific, but use proxy-side auth for in-flight credential failures.                                                             |
 | Gemini CLI         | Source-backed; installed-binary experiment; transparent MITM                   | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API-key mode uses process environment credentials; the installed binary retried with the same `x-goog-api-key` fingerprint.                       | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.              |
 | Cursor Agent       | Transparent MITM experiment; installed bundle inspection; source closed        | HTTP 500 on `RunSSE` triggered a retry in the installed `2026.04.08-a41fba1` binary. Broader 429/quota/505 coverage is still pending.                                              | Unknown for subscription limits, auth failures, and quota-shaped 429s until the broader matrix is run.                                                                                | Installed `2026.04.08-a41fba1` cached the bearer token loaded from `~/.config/cursor/auth.json` across the retry.                                 | Use proxy-side auth switching for in-flight credential faults. Do not rely on rewriting Cursor auth files during an active request.                        |
@@ -491,6 +493,41 @@ The installed-binary credential-reread probe on Goose `1.28.0` seeded
 `POST /v1/chat/completions`, and returned HTTP 500. Goose retried four times, and every request
 carried the primary bearer fingerprint. Treat file-backed Goose API-key credentials as cached for an
 active run.
+
+### Groq Code CLI
+
+Groq Code CLI is open-source. The source snapshot studied on 2026-05-20 was
+`build-with-groq/groq-code-cli` commit `a303eb4`, package version `1.0.2`. No `groq` binary was
+installed in the current development environment, so this finding is source-backed and
+documentation-backed but not yet validated through transparent MITM.
+
+The package declares `groq-sdk` `^0.27.0` and exposes the `groq` binary. The official Groq
+TypeScript SDK documentation checked on 2026-05-20 says connection errors, 408, 409, 429, and HTTP
+500+ responses are automatically retried twice by default. This means HTTP 505 and temporary rate
+limits should get SDK-level retry behavior before Groq Code's own error callback sees a failure.
+
+Important mappings:
+
+- 401 is terminal in Groq Code's wrapper. The agent throws an API-key error and tells the user to
+  use `/login`; it does not retry or re-read credentials.
+- Connection errors, 408, 409, 429, and 5xx including 505 are retried by the Groq SDK before the
+  wrapper receives a surfaced exception.
+- After the SDK retry budget is exhausted, non-401 failures call Groq Code's `onError` callback.
+  An interactive approval can retry the outer loop, but it reuses the already-created Groq client.
+- If no `onError` callback is installed, the wrapper appends the failure to the model context and
+  continues the loop, again using the same client and API key.
+
+Credential loading is not dynamic for active retries. On the first `chat()` call, Groq Code creates
+a client if one is not already present. It checks `GROQ_API_KEY` first, then
+`~/.groq/local-settings.json`, and stores the selected key in `this.apiKey` and `new Groq(...)`.
+Rewriting `~/.groq/local-settings.json` or changing the parent environment after that point will
+not affect in-flight SDK retries or outer-loop retries in the running process.
+
+For AH, Groq Code should use proxy-side authentication switching. A synthetic retryable fault may
+make the agent send another request, but that request should be expected to carry the original
+materialized API key unless AH rewrites authentication in the proxy. The next practical step is to
+add a local Groq Code binary to the dev shell or run a pinned package copy, then add it to
+`scripts/probe_agent_credential_reload.py` for black-box transparent validation.
 
 ### OpenCode
 
@@ -735,6 +772,7 @@ Examples of retry-triggering synthetic faults:
 | Copilot CLI | GitHub-like HTTP 500 on `GET /models` is proven retryable for `1.0.40`; 505 and temporary 429 still need coverage. | Faults missing GitHub-like headers; custom-provider paths; auth/quota shapes are not yet classified.   |
 | Crush       | Source says 408, 409, 429, 5xx including 505, and `x-should-retry` can retry once capture exists.                  | Do not synthesize through current raw TLS launcher; quota-shaped 429 and post-refresh auth need tests. |
 | Goose       | 429 with short `Retry-After`, 500, 505, timeout/reset.                                                             | 402 credits, context length, unsupported operation.                                                    |
+| Groq Code   | Connection error, 408, 409, 429, 500, 505, and other >=500 errors before the SDK retry budget is exhausted.        | 401 auth errors; credential-file rewrites after client init; surfaced errors may block on UI.          |
 | OpenCode    | Non-quota 429, 500, 503, 504, 505, 529.                                                                            | 401, 403, quota 429, invalid-request 4xx.                                                              |
 | Gemini CLI  | 429 with short retry info, 500, 505, retryable quota detail.                                                       | Daily quota, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, 400.                                  |
 
@@ -829,6 +867,12 @@ Candidate patterns include:
 - Goose retry/status files: <https://github.com/block/goose/blob/main/crates/goose/src/providers/retry.rs>,
   <https://github.com/block/goose/blob/main/crates/goose/src/providers/http_status.rs>,
   <https://github.com/block/goose/blob/main/crates/goose/src/providers/base.rs>
+- Groq Code CLI source: <https://github.com/build-with-groq/groq-code-cli>
+- Groq Code CLI retry/auth files:
+  <https://github.com/build-with-groq/groq-code-cli/blob/a303eb4/package.json>,
+  <https://github.com/build-with-groq/groq-code-cli/blob/a303eb4/src/core/agent.ts>,
+  <https://github.com/build-with-groq/groq-code-cli/blob/a303eb4/src/utils/local-settings.ts>
+- Groq TypeScript SDK retry documentation: <https://github.com/groq/groq-typescript#retries>
 - OpenCode source: <https://github.com/sst/opencode>
 - OpenCode retry/auth files: <https://github.com/sst/opencode/blob/dev/packages/llm/src/route/executor.ts>,
   <https://github.com/sst/opencode/blob/dev/packages/llm/src/schema/errors.ts>,
