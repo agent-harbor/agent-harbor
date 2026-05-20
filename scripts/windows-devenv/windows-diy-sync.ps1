@@ -522,6 +522,19 @@ if ($needsPython) {
     throw "Failed to install Python runtime cpython-$pythonVersion-$pythonRuntimeTarget"
   }
 }
+
+# The CPython Windows build only ships `python.exe`, but unix-authored code
+# and test scenarios routinely invoke `python3` (e.g. the file-edit / mode-
+# change matrix scenarios run `python3 -c ...` to verify agent edits). With
+# no `python3.exe` on PATH, Windows' App Execution Alias intercepts `python3`
+# and prints "Python was not found ... Microsoft Store" with exit code 49.
+# Provide a real `python3.exe` next to `python.exe` so the name resolves to
+# the DIY interpreter on every platform.
+$pythonExeDir = Split-Path -Parent $pythonExePrimary
+$python3Exe = Join-Path $pythonExeDir "python3.exe"
+if ($Force -or -not (Test-Path $python3Exe)) {
+  Copy-Item -Path $pythonExePrimary -Destination $python3Exe -Force
+}
 $pythonToolsLock = Join-Path $pythonToolsSourceDir "requirements.lock"
 if (-not (Test-Path $pythonToolsLock)) {
   throw "Python tools lockfile is missing at $pythonToolsLock."
