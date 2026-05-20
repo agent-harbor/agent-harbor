@@ -986,16 +986,21 @@ impl ToolProfiles {
         let new_string = Self::python_string_literal(new_string);
         let count = if replace_all { "-1" } else { "1" };
 
+        // Read and write the file as raw UTF-8 bytes. `Path.read_text` /
+        // `write_text` open the file in text mode, which on Windows performs
+        // newline translation (`\r\n` <-> `\n`) — that silently rewrites every
+        // line ending and breaks the scenario's exact-content assertions. Byte
+        // I/O reproduces the scenario content verbatim on every platform.
         Self::python_command(format!(
             r#"from pathlib import Path
 
 path = Path({path})
 old = {old_string}
 new = {new_string}
-text = path.read_text()
+text = path.read_bytes().decode("utf-8")
 if old not in text:
     raise SystemExit(f"old_string not found in {{path}}")
-path.write_text(text.replace(old, new, {count}))
+path.write_bytes(text.replace(old, new, {count}).encode("utf-8"))
 "#
         ))
     }
@@ -1004,12 +1009,15 @@ path.write_text(text.replace(old, new, {count}))
         let path = Self::python_string_literal(path);
         let content = Self::python_string_literal(content);
 
+        // Write raw UTF-8 bytes rather than `Path.write_text`: text mode on
+        // Windows translates `\n` to `\r\n`, so `write_text` would corrupt the
+        // line endings and fail the scenario's byte-exact content check.
         Self::python_command(format!(
             r#"from pathlib import Path
 
 path = Path({path})
 path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text({content})
+path.write_bytes({content}.encode("utf-8"))
 "#
         ))
     }

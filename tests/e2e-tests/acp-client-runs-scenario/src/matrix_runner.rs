@@ -231,8 +231,11 @@ where
                 results.record_pass(*agent_type);
             }
             Err(e) => {
-                warn!("Matrix test: {:?} FAILED: {}", agent_type, e);
-                results.record_failure(*agent_type, e.to_string());
+                // `{:#}` renders the full anyhow context chain on one line so
+                // the recorded failure names the underlying cause, not just
+                // the outermost `.context(...)` label.
+                warn!("Matrix test: {:?} FAILED: {:#}", agent_type, e);
+                results.record_failure(*agent_type, format!("{e:#}"));
             }
         }
     }
