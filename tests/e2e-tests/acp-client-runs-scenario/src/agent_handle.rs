@@ -287,6 +287,26 @@ impl AgentHandle {
                 }
             }
 
+            // On Windows, terminate the whole process TREE. `child.kill()`
+            // (TerminateProcess) only kills the direct child — but agents
+            // launched through a `.cmd` shim (e.g. `claude-code-acp`, a Node
+            // wrapper) run as `cmd.exe -> node.exe`. Killing only `cmd.exe`
+            // orphans `node.exe`, which keeps the inherited stdout/stderr
+            // pipe handles open; the test's pipe-reader tasks then never see
+            // EOF and the test process cannot exit (cargo reports the run as
+            // failed even though every assertion passed). `taskkill /T`
+            // walks the child tree and `/F` forces termination.
+            #[cfg(windows)]
+            {
+                if let Some(pid) = pid {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+
             // Wait for process to exit (with timeout)
             let wait_result = timeout(Duration::from_secs(5), child.wait()).await;
 
@@ -324,6 +344,17 @@ impl Drop for AgentHandleInner {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             warn!("AgentHandle dropped without explicit cleanup, killing process");
+            // Kill the whole process tree on Windows so `.cmd`-shim agents
+            // (cmd.exe -> node.exe) don't orphan grandchildren — see the
+            // detailed rationale in `kill()`.
+            #[cfg(windows)]
+            if let Some(pid) = child.id() {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
             let _ = child.start_kill();
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < deadline {

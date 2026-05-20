@@ -315,6 +315,22 @@ impl ProxyHandle {
                 }
             }
 
+            // On Windows, terminate the whole process tree — the proxy can
+            // spawn helper children (e.g. command-trace / TLS-MITM helpers)
+            // that `child.kill()` (TerminateProcess on the direct child)
+            // would leave orphaned, holding inherited pipe handles open and
+            // stalling test-process exit. `taskkill /T /F` walks the tree.
+            #[cfg(windows)]
+            {
+                if let Some(pid) = pid {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+
             // Wait for process to exit (with timeout)
             let wait_result = timeout(Duration::from_secs(5), child.wait()).await;
 
@@ -358,6 +374,16 @@ impl Drop for ProxyHandleInner {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             warn!("ProxyHandle dropped without explicit cleanup, killing process");
+            // Kill the whole process tree on Windows — see the rationale in
+            // `kill()`. Prevents proxy helper children from orphaning.
+            #[cfg(windows)]
+            if let Some(pid) = child.id() {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
             let _ = child.start_kill();
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < deadline {
