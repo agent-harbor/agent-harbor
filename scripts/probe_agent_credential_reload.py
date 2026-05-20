@@ -10,9 +10,8 @@ local backend, rewrites the agent credential file after the first intercepted
 request, returns a retry-inducing fault, and records redacted auth fingerprints
 on later attempts.
 
-The first implemented probe is Codex API-key mode. It intentionally uses the
-normal `api.openai.com` production hostname and Codex's native auth file so it
-does not exercise custom-provider setup paths.
+Implemented probes intentionally use production provider hostnames and native
+agent credential inputs so they do not exercise custom-provider setup paths.
 """
 
 from __future__ import annotations
@@ -31,22 +30,53 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 PRIMARY_CODEX_KEY = "sk-primary-agent-harbor-reload-probe"
 ALTERNATE_CODEX_KEY = "sk-alternate-agent-harbor-reload-probe"
+PRIMARY_CLAUDE_KEY = "sk-ant-api03-primary-agent-harbor-reload-probe"
+ALTERNATE_CLAUDE_KEY = "sk-ant-api03-alternate-agent-harbor-reload-probe"
+PRIMARY_QWEN_KEY = "sk-primary-agent-harbor-qwen-reload-probe"
+ALTERNATE_QWEN_KEY = "sk-alternate-agent-harbor-qwen-reload-probe"
+
+SENSITIVE_PROVIDER_ENV = {
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_API_KEY_FILE",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CODEX_API_KEY",
+    "COPILOT_PROVIDER_API_KEY",
+    "CURSOR_API_KEY",
+    "CURSOR_AUTH_TOKEN",
+    "GEMINI_API_KEY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENCODE_API_KEY",
+    "QWEN_API_KEY",
+}
+
+
+CredentialWriter = Callable[[Path, str], None]
+InferencePathMatcher = Callable[[str], bool]
+SuccessResponder = Callable[[str], tuple[str, bytes]]
 
 
 @dataclass(frozen=True)
 class ProbeSpec:
     agent: str
     binary_name: str
-    origin_host: str
-    route_host: str
-    credential_relative_path: Path
-    primary_bearer: str
-    alternate_bearer: str
+    origin_hosts: list[str]
+    route_hosts: list[str]
+    credential_path: Path | None
+    credential_writer: CredentialWriter | None
+    primary_secret: str
+    alternate_secret: str
+    is_inference_path: InferencePathMatcher
+    success_response: SuccessResponder
+    inject_ca_args: list[str]
     env: dict[str, str]
     command: list[str]
 
@@ -57,18 +87,24 @@ class ProbeBackend(http.server.ThreadingHTTPServer):
         server_address: tuple[str, int],
         handler_class: type[http.server.BaseHTTPRequestHandler],
         *,
-        credential_path: Path,
+        credential_path: Path | None,
+        credential_writer: CredentialWriter | None,
         result_path: Path,
-        primary_bearer: str,
-        alternate_bearer: str,
+        primary_secret: str,
+        alternate_secret: str,
         fault_status: int,
+        is_inference_path: InferencePathMatcher,
+        success_response: SuccessResponder,
     ) -> None:
         super().__init__(server_address, handler_class)
         self.credential_path = credential_path
+        self.credential_writer = credential_writer
         self.result_path = result_path
-        self.primary_bearer = primary_bearer
-        self.alternate_bearer = alternate_bearer
+        self.primary_secret = primary_secret
+        self.alternate_secret = alternate_secret
         self.fault_status = fault_status
+        self.is_inference_path = is_inference_path
+        self.success_response = success_response
         self.lock = threading.Lock()
         self.attempts: list[dict[str, Any]] = []
         self.switched_at_attempt: int | None = None
@@ -87,28 +123,36 @@ class ProbeHandler(http.server.BaseHTTPRequestHandler):
         server = typed_server(self.server)
         length = int(self.headers.get("content-length", "0") or "0")
         body = self.rfile.read(length) if length else b""
-        authorization = self.headers.get("authorization", "")
+        headers = {key.lower(): value for key, value in self.headers.items()}
 
         with server.lock:
             attempt_number = len(server.attempts) + 1
             label = auth_label(
-                authorization,
-                primary_bearer=server.primary_bearer,
-                alternate_bearer=server.alternate_bearer,
+                headers,
+                primary_secret=server.primary_secret,
+                alternate_secret=server.alternate_secret,
             )
             server.attempts.append(
                 {
                     "attempt": attempt_number,
                     "method": self.command,
                     "path": self.path,
-                    "auth_fingerprint": fingerprint(authorization),
+                    "auth_fingerprint": auth_fingerprint(headers),
                     "auth_label": label,
+                    "auth_header_names": auth_header_names(headers),
                     "body_bytes": len(body),
                 }
             )
 
-            if attempt_number == 1:
-                write_codex_auth(server.credential_path, ALTERNATE_CODEX_KEY)
+            is_inference = server.is_inference_path(self.path)
+            if not is_inference:
+                content_type, payload = server.success_response(self.path)
+                self._send_body(200, payload, content_type)
+                return
+
+            if server.switched_at_attempt is None:
+                if server.credential_path is not None and server.credential_writer is not None:
+                    server.credential_writer(server.credential_path, server.alternate_secret)
                 server.switched_at_attempt = attempt_number
                 payload = json.dumps(
                     {
@@ -117,14 +161,15 @@ class ProbeHandler(http.server.BaseHTTPRequestHandler):
                         }
                     }
                 ).encode()
-                self._send_json(server.fault_status, payload)
+                self._send_body(server.fault_status, payload, "application/json")
                 return
 
-        self._send_json(200, codex_success_payload())
+        content_type, payload = server.success_response(self.path)
+        self._send_body(200, payload, content_type)
 
-    def _send_json(self, status: int, body: bytes) -> None:
+    def _send_body(self, status: int, body: bytes, content_type: str) -> None:
         self.send_response(status)
-        self.send_header("content-type", "application/json")
+        self.send_header("content-type", content_type)
         self.send_header("content-length", str(len(body)))
         self.send_header("connection", "close")
         self.end_headers()
@@ -145,31 +190,172 @@ def fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()[:16]
 
 
-def auth_label(value: str, *, primary_bearer: str, alternate_bearer: str) -> str:
-    if value == primary_bearer:
+def auth_header_names(headers: dict[str, str]) -> list[str]:
+    names: list[str] = []
+    for name in headers:
+        normalized = name.lower()
+        if (
+            "auth" in normalized
+            or "api-key" in normalized
+            or normalized in {"x-goog-api-key", "x-api-key"}
+        ):
+            names.append(name)
+    return sorted(names)
+
+
+def auth_fingerprint(headers: dict[str, str]) -> str:
+    values = [
+        headers[name]
+        for name in auth_header_names(headers)
+        if headers.get(name, "").strip()
+    ]
+    if not values:
+        return "missing"
+    return fingerprint("\n".join(values))
+
+
+def auth_label(
+    headers: dict[str, str], *, primary_secret: str, alternate_secret: str
+) -> str:
+    values = list(headers.values())
+    if any(primary_secret in value for value in values):
         return "primary"
-    if value == alternate_bearer:
+    if any(alternate_secret in value for value in values):
         return "alternate"
-    if not value:
+    if not auth_header_names(headers):
         return "missing"
     return "other"
 
 
-def codex_success_payload() -> bytes:
-    return json.dumps(
-        {
-            "id": "resp_agent_harbor_reload_probe",
-            "object": "response",
-            "model": "gpt-5.5",
-            "output": [
+def codex_inference_path(target: str) -> bool:
+    return normalized_path(target).startswith("/v1/responses")
+
+
+def claude_inference_path(target: str) -> bool:
+    return normalized_path(target).startswith("/v1/messages")
+
+
+def openai_compatible_inference_path(target: str) -> bool:
+    path = normalized_path(target)
+    return path.startswith("/v1/chat/completions") or path.startswith("/v1/responses")
+
+
+def normalized_path(target: str) -> str:
+    path = target
+    if "://" in target:
+        after_scheme = target.split("://", 1)[1]
+        slash = after_scheme.find("/")
+        path = "/" if slash == -1 else after_scheme[slash:]
+    return path.split("?", 1)[0]
+
+
+def codex_success_response(path: str) -> tuple[str, bytes]:
+    request_path = normalized_path(path)
+    if request_path.startswith("/backend-api/plugins/") or request_path.startswith(
+        "/backend-api/connectors/"
+    ):
+        return ("application/json", b'{"items":[]}')
+    if request_path.startswith("/backend-api/codex/models"):
+        return (
+            "application/json",
+            json.dumps(
                 {
-                    "type": "message",
-                    "content": [{"type": "output_text", "text": "ok"}],
+                    "models": [
+                        {
+                            "prefer_websockets": False,
+                            "support_verbosity": True,
+                            "default_verbosity": "low",
+                            "apply_patch_tool_type": "freeform",
+                            "input_modalities": ["text"],
+                            "truncation_policy": {"mode": "tokens", "limit": 10000},
+                            "supports_parallel_tool_calls": True,
+                            "context_window": 272000,
+                            "max_context_window": 1000000,
+                            "reasoning_summary_format": "experimental",
+                            "default_reasoning_summary": "none",
+                            "slug": "gpt-5.5",
+                            "display_name": "gpt-5.5",
+                            "description": "Agent Harbor reload probe model",
+                            "default_reasoning_level": "low",
+                            "supports_image_detail_original": False,
+                        }
+                    ],
+                    "default_model": "gpt-5.5",
                 }
-            ],
-            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
-        }
-    ).encode()
+            ).encode(),
+        )
+    if request_path.startswith("/backend-api/codex/responses"):
+        return ("application/json", b'{"items":[]}')
+
+    return (
+        "application/json",
+        json.dumps(
+            {
+                "id": "resp_agent_harbor_reload_probe",
+                "object": "response",
+                "model": "gpt-5.5",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "ok"}],
+                    }
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            }
+        ).encode(),
+    )
+
+
+def claude_success_response(_path: str) -> tuple[str, bytes]:
+    return (
+        "application/json",
+        json.dumps(
+            {
+                "id": "msg_agent_harbor_reload_probe",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5-20250929",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 1,
+                },
+            }
+        ).encode(),
+    )
+
+
+def openai_compatible_success_response(path: str) -> tuple[str, bytes]:
+    request_path = normalized_path(path)
+    if request_path.startswith("/v1/responses"):
+        return codex_success_response(path)
+    return (
+        "application/json",
+        json.dumps(
+            {
+                "id": "chatcmpl_agent_harbor_reload_probe",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+        ).encode(),
+    )
 
 
 def write_codex_auth(path: Path, api_key: str) -> None:
@@ -180,6 +366,39 @@ def write_codex_auth(path: Path, api_key: str) -> None:
     path.chmod(0o600)
 
 
+def write_plain_secret(path: Path, secret: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(secret + "\n")
+    path.chmod(0o600)
+
+
+def write_qwen_settings(path: Path, api_key: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "security": {
+                    "auth": {
+                        "selectedType": "openai",
+                        "apiKey": api_key,
+                    }
+                },
+                "privacy": {"usageStatisticsEnabled": False},
+                "telemetry": {"enabled": False},
+                "ui": {"hideTips": True},
+                "tools": {"approvalMode": "yolo"},
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    path.chmod(0o600)
+
+
+def sh_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
 def codex_spec(work_dir: Path, codex_bin: str) -> ProbeSpec:
     home = work_dir / "home"
     codex_home = home / ".codex"
@@ -188,15 +407,24 @@ def codex_spec(work_dir: Path, codex_bin: str) -> ProbeSpec:
     return ProbeSpec(
         agent="codex",
         binary_name=codex_bin,
-        origin_host="api.openai.com",
-        route_host="api.openai.com",
-        credential_relative_path=Path(".codex/auth.json"),
-        primary_bearer=f"Bearer {PRIMARY_CODEX_KEY}",
-        alternate_bearer=f"Bearer {ALTERNATE_CODEX_KEY}",
+        origin_hosts=["api.openai.com", "chatgpt.com"],
+        route_hosts=["api.openai.com", "chatgpt.com"],
+        credential_path=credential_path,
+        credential_writer=write_codex_auth,
+        primary_secret=PRIMARY_CODEX_KEY,
+        alternate_secret=ALTERNATE_CODEX_KEY,
+        is_inference_path=codex_inference_path,
+        success_response=codex_success_response,
+        inject_ca_args=[
+            "--inject-codex-ca",
+            "--inject-curl-ca",
+            "--inject-node-extra-ca",
+        ],
         env={
             "HOME": str(home),
             "USERPROFILE": str(home),
             "CODEX_HOME": str(codex_home),
+            "CODEX_QUIET_MODE": "1",
         },
         command=[
             codex_bin,
@@ -204,6 +432,102 @@ def codex_spec(work_dir: Path, codex_bin: str) -> ProbeSpec:
             "--full-auto",
             "--model",
             "gpt-5.5",
+            "Say hi.",
+        ],
+    )
+
+
+def claude_spec(work_dir: Path, claude_bin: str) -> ProbeSpec:
+    home = work_dir / "home"
+    claude_dir = home / ".claude"
+    credential_path = claude_dir / "agent-harbor-api-key.txt"
+    helper_path = claude_dir / "agent-harbor-api-key-helper.sh"
+    settings_path = claude_dir / "settings.json"
+    write_plain_secret(credential_path, PRIMARY_CLAUDE_KEY)
+    helper_path.parent.mkdir(parents=True, exist_ok=True)
+    helper_path.write_text(f"#!/bin/sh\ncat {sh_quote(str(credential_path))}\n")
+    helper_path.chmod(0o700)
+    settings_path.write_text(
+        json.dumps(
+            {
+                "apiKeyHelper": str(helper_path),
+                "permissions": {"defaultMode": "bypassPermissions"},
+                "hooks": {},
+                "statusLine": {"type": "command", "command": "printf ''"},
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return ProbeSpec(
+        agent="claude",
+        binary_name=claude_bin,
+        origin_hosts=["api.anthropic.com"],
+        route_hosts=["api.anthropic.com"],
+        credential_path=credential_path,
+        credential_writer=write_plain_secret,
+        primary_secret=PRIMARY_CLAUDE_KEY,
+        alternate_secret=ALTERNATE_CLAUDE_KEY,
+        is_inference_path=claude_inference_path,
+        success_response=claude_success_response,
+        inject_ca_args=["--inject-node-extra-ca", "--inject-curl-ca"],
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "DISABLE_AUTOUPDATER": "1",
+            # Force Claude Code to ask the helper again between retry attempts.
+            "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "0",
+        },
+        command=[
+            claude_bin,
+            "--print",
+            "--no-session-persistence",
+            "--dangerously-skip-permissions",
+            "--settings",
+            str(settings_path),
+            "--model",
+            "claude-sonnet-4-5-20250929",
+            "Say hi.",
+        ],
+    )
+
+
+def qwen_spec(work_dir: Path, qwen_bin: str) -> ProbeSpec:
+    home = work_dir / "home"
+    settings_path = home / ".qwen" / "settings.json"
+    write_qwen_settings(settings_path, PRIMARY_QWEN_KEY)
+    return ProbeSpec(
+        agent="qwen",
+        binary_name=qwen_bin,
+        origin_hosts=["api.openai.com"],
+        route_hosts=["api.openai.com"],
+        credential_path=settings_path,
+        credential_writer=write_qwen_settings,
+        primary_secret=PRIMARY_QWEN_KEY,
+        alternate_secret=ALTERNATE_QWEN_KEY,
+        is_inference_path=openai_compatible_inference_path,
+        success_response=openai_compatible_success_response,
+        inject_ca_args=["--inject-node-extra-ca", "--inject-curl-ca"],
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "QWEN_CODE_NO_RELAUNCH": "true",
+            "QWEN_DEFAULT_AUTH_TYPE": "openai",
+            "NO_COLOR": "1",
+        },
+        command=[
+            qwen_bin,
+            "--auth-type",
+            "openai",
+            "--openai-base-url",
+            "https://api.openai.com/v1",
+            "--model",
+            "gpt-4o",
+            "--approval-mode",
+            "yolo",
+            "--output-format",
+            "text",
+            "--prompt",
             "Say hi.",
         ],
     )
@@ -264,6 +588,13 @@ def resolve_origins(host: str) -> list[str]:
     return origins
 
 
+def base_probe_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in SENSITIVE_PROVIDER_ENV:
+        env.pop(key, None)
+    return env
+
+
 def run_probe(args: argparse.Namespace) -> int:
     work_root = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp())
     work_root.mkdir(parents=True, exist_ok=True)
@@ -274,41 +605,53 @@ def run_probe(args: argparse.Namespace) -> int:
 
     if args.agent == "codex":
         spec = codex_spec(work_root, find_binary("codex", args.agent_binary))
-        inject_ca_args = ["--inject-codex-ca"]
+    elif args.agent == "claude":
+        spec = claude_spec(work_root, find_binary("claude", args.agent_binary))
+    elif args.agent == "qwen":
+        spec = qwen_spec(work_root, find_binary("qwen", args.agent_binary))
     else:
         raise SystemExit(f"unsupported agent: {args.agent}")
 
     backend = ProbeBackend(
         ("127.0.0.1", 0),
         ProbeHandler,
-        credential_path=work_root / "home" / spec.credential_relative_path,
+        credential_path=spec.credential_path,
+        credential_writer=spec.credential_writer,
         result_path=result_path,
-        primary_bearer=spec.primary_bearer,
-        alternate_bearer=spec.alternate_bearer,
+        primary_secret=spec.primary_secret,
+        alternate_secret=spec.alternate_secret,
         fault_status=args.fault_status,
+        is_inference_path=spec.is_inference_path,
+        success_response=spec.success_response,
     )
     backend_thread = threading.Thread(target=backend.serve_forever, daemon=True)
     backend_thread.start()
     backend_url = f"http://127.0.0.1:{backend.server_address[1]}"
-    route = f"{spec.route_host}={backend_url},backend={backend_url}"
+    routes = [
+        f"{route_host}={backend_url},backend={backend_url}"
+        for route_host in spec.route_hosts
+    ]
 
     command = [
         llm_proxy,
         "raw-tls-mitm-launch",
         "--out-dir",
         str(out_dir),
-        "--route",
-        route,
         "--shim",
         shim,
-        *inject_ca_args,
+        *spec.inject_ca_args,
     ]
-    for origin in resolve_origins(spec.origin_host):
+    for route in routes:
+        command.extend(["--route", route])
+    origins: list[str] = []
+    for origin_host in spec.origin_hosts:
+        origins.extend(resolve_origins(origin_host))
+    for origin in origins:
         command.extend(["--origin", origin])
     command.append("--")
     command.extend(spec.command)
 
-    env = os.environ.copy()
+    env = base_probe_env()
     env.update(spec.env)
     env.setdefault("AH_CMDTRACE_LOG", "0")
     env.setdefault("STACKABLE_HOOKS_LOG", "0")
@@ -345,6 +688,17 @@ def run_probe(args: argparse.Namespace) -> int:
     ]
     dynamic_reload_detected = "alternate" in labels_after_switch
     primary_reused_after_switch = "primary" in labels_after_switch
+    first_retry_auth_label = labels_after_switch[0] if labels_after_switch else None
+    first_alternate_attempt = next(
+        (
+            attempt["attempt"]
+            for attempt in attempts
+            if backend.switched_at_attempt is not None
+            and attempt["attempt"] > backend.switched_at_attempt
+            and attempt["auth_label"] == "alternate"
+        ),
+        None,
+    )
     classification = (
         "dynamic-reread"
         if dynamic_reload_detected
@@ -355,8 +709,9 @@ def run_probe(args: argparse.Namespace) -> int:
 
     result = {
         "agent": spec.agent,
-        "origin_host": spec.origin_host,
-        "route": route,
+        "origin_hosts": spec.origin_hosts,
+        "routes": routes,
+        "credential_path": str(spec.credential_path) if spec.credential_path else None,
         "work_dir": str(work_root),
         "mitm_out_dir": str(out_dir),
         "child_exit_code": completed.returncode,
@@ -365,6 +720,8 @@ def run_probe(args: argparse.Namespace) -> int:
         "credential_switched_at_attempt": backend.switched_at_attempt,
         "dynamic_reload_detected": dynamic_reload_detected,
         "primary_reused_after_switch": primary_reused_after_switch,
+        "first_retry_auth_label": first_retry_auth_label,
+        "first_alternate_attempt": first_alternate_attempt,
         "classification": classification,
         "attempts": attempts,
         "stdout_tail": tail(completed.stdout),
@@ -387,7 +744,7 @@ def tail(value: str, limit: int = 4000) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("agent", choices=["codex"])
+    parser.add_argument("agent", choices=["codex", "claude", "qwen"])
     parser.add_argument("--agent-binary", help="Path to the agent binary.")
     parser.add_argument("--llm-api-proxy", help="Path to llm-api-proxy.")
     parser.add_argument("--shim", help="Path to libah_command_trace_shim.")
