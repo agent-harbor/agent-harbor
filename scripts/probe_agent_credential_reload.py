@@ -218,6 +218,7 @@ class ProbeHandler(http.server.BaseHTTPRequestHandler):
 
         with server.lock:
             attempt_number = len(server.attempts) + 1
+            is_inference = server.is_inference_path(self.path)
             label = auth_label(
                 headers,
                 primary_secret=server.primary_secret,
@@ -232,10 +233,10 @@ class ProbeHandler(http.server.BaseHTTPRequestHandler):
                     "auth_label": label,
                     "auth_header_names": auth_header_names(headers),
                     "body_bytes": len(body),
+                    "is_inference": is_inference,
                 }
             )
 
-            is_inference = server.is_inference_path(self.path)
             if not is_inference:
                 content_type, payload = server.success_response(self.path)
                 self._send_body(200, payload, content_type)
@@ -1404,8 +1405,16 @@ def run_probe(args: argparse.Namespace) -> int:
         if backend.switched_at_attempt is not None
         and attempt["attempt"] > backend.switched_at_attempt
     ]
+    inference_attempts_after_fault = [
+        attempt
+        for attempt in attempts
+        if backend.switched_at_attempt is not None
+        and attempt["attempt"] > backend.switched_at_attempt
+        and attempt["is_inference"]
+    ]
     dynamic_reload_detected = "alternate" in labels_after_switch
     primary_reused_after_switch = "primary" in labels_after_switch
+    client_inference_retry_detected = bool(inference_attempts_after_fault)
     first_retry_auth_label = labels_after_switch[0] if labels_after_switch else None
     first_alternate_attempt = next(
         (
@@ -1432,12 +1441,15 @@ def run_probe(args: argparse.Namespace) -> int:
         "origin_hosts": spec.origin_hosts,
         "routes": routes,
         "credential_path": str(spec.credential_path) if spec.credential_path else None,
+        "fault_status": args.fault_status,
         "work_dir": str(work_root),
         "mitm_out_dir": str(out_dir),
         "child_exit_code": completed.returncode,
         "timed_out": timed_out,
         "elapsed_seconds": elapsed,
         "credential_switched_at_attempt": backend.switched_at_attempt,
+        "client_inference_retry_detected": client_inference_retry_detected,
+        "inference_attempts_after_fault": len(inference_attempts_after_fault),
         "dynamic_reload_detected": dynamic_reload_detected,
         "primary_reused_after_switch": primary_reused_after_switch,
         "first_retry_auth_label": first_retry_auth_label,

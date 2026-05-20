@@ -3818,6 +3818,11 @@ probe-agent-credential-reload-list:
 probe-agent-credential-reload-all timeout="90" *args:
     for agent in codex claude qwen gemini opencode goose cursor copilot; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done
 
+# Run transparent fault-status probes and summarize retry-vs-halt signals.
+# Usage: just probe-agent-fault-matrix 60 --agent codex --fault-status 505
+probe-agent-fault-matrix timeout="90" *args:
+    ./scripts/probe_agent_fault_matrix.py --timeout "{{timeout}}" {{args}}
+
 # Check for outdated dependencies
 outdated:
     cargo outdated

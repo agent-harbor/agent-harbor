@@ -131,6 +131,7 @@ used consistently:
 just probe-agent-credential-reload-list
 just probe-agent-credential-reload <agent> [timeout] [extra probe args...]
 just probe-agent-credential-reload-all [timeout] [extra probe args...]
+just probe-agent-fault-matrix [timeout] [--agent <agent>] [--fault-status <status>]...
 ```
 
 The implemented agent names are `codex`, `claude`, `qwen`, `gemini`, `opencode`, `goose`,
@@ -155,6 +156,14 @@ in aggregate execution. On 2026-05-20:
 - Windsurf is installed as the GUI editor/Cascade extension host, not a headless no-cost agent
   prompt harness. It needs UI or extension-host automation and a capture sentinel before transparent
   credential-switch experiments.
+
+`scripts/probe_agent_fault_matrix.py` is a thin runner over the same transparent credential-reload
+probe. It defaults to the active agent set and HTTP 429, 500, and 505, then emits JSON rows with
+`client_inference_retry_detected`, `inference_attempts_after_fault`, and credential-reread fields.
+Use it for broad smoke coverage, then rerun individual rows with provider-specific fault payloads
+when a status is payload-sensitive. The lower-level probe now marks every captured backend attempt
+with `is_inference` so future summaries can separate true model-call retries from telemetry or setup
+requests that happen after the injected fault.
 
 Current results:
 
@@ -504,6 +513,12 @@ The installed-binary credential-reread probe on Codex `0.130.0` rewrote
 Codex retried repeatedly through both WebSocket-upgrade attempts and HTTP `POST /v1/responses`, but
 all attempts used the primary bearer fingerprint. Treat Codex API-key credentials as cached for the
 running process.
+
+On 2026-05-20, the reusable fault-matrix runner was smoke-tested with
+`just probe-agent-fault-matrix 40 --agent codex --fault-status 505`. Codex captured 14 backend
+attempts, injected the fault at attempt 2, and made 12 inference attempts after the 505. The retry
+signal was therefore positive, while credential switching remained negative: every post-fault
+request used the primary bearer fingerprint.
 
 ### Goose
 
