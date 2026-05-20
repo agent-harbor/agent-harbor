@@ -1251,6 +1251,15 @@ pub struct ScenarioSession {
     pub start_time: std::time::Instant,
     pub tool_profiles: Arc<tool_profiles::ToolProfiles>,
     pub agent_type: tool_profiles::AgentSoftware,
+    /// Tool names the connected agent declared in its most recent API request.
+    ///
+    /// This is the ground truth used to reconcile the static per-family tool
+    /// profile against the actual agent build/platform: when the profile's
+    /// native tool name has drifted (e.g. Claude `Bash`→`PowerShell` on
+    /// Windows, Codex `exec_command`→`shell_command` in codex 0.131), the
+    /// proxy emits the alias the agent actually advertised. Empty until the
+    /// first tool-bearing request is observed (then reconciliation is a no-op).
+    pub declared_tools: tool_profiles::DeclaredTools,
     pub scenario_started: bool,
     /// Track if this session was loaded (vs newly created)
     /// When true, skip historical events before sessionStart boundary
@@ -1278,6 +1287,7 @@ impl ScenarioSession {
             start_time: std::time::Instant::now(),
             tool_profiles,
             agent_type,
+            declared_tools: tool_profiles::DeclaredTools::default(),
             scenario_started: false,
             session_loaded: false,
             backend_style,
@@ -1313,6 +1323,18 @@ impl ScenarioSession {
         scenario: &Scenario,
     ) -> Result<ProxyResponse> {
         let response_format = self.get_response_format(request.client_format);
+
+        // Capture the tool names the agent declared in this request. This is
+        // the ground truth used to reconcile the static per-family tool
+        // profile against the actual agent build/platform when emitting
+        // tool calls (see `tool_profiles::ToolProfiles::reconcile_tool_name`).
+        // Keep the previously observed set if this request carries no tools
+        // array (e.g. a utility/title request) so reconciliation context is
+        // not lost between turns.
+        let observed_tools = tool_profiles::DeclaredTools::from_request_payload(&request.payload);
+        if !observed_tools.is_empty() {
+            self.declared_tools = observed_tools;
+        }
 
         if let Some(kind) = self.classify_non_user_facing_utility_request(request) {
             return self.generate_utility_response(kind, response_format, request.streaming);
@@ -3018,11 +3040,12 @@ impl ScenarioSession {
                     }
                 }
                 ResponsePart::ToolUse(tool_data) => {
-                    if let Some(call) = self.tool_profiles.map_tool_call_with_id(
+                    if let Some(call) = self.tool_profiles.map_tool_call_for_declared(
                         self.agent_type,
                         &tool_data.tool_name,
                         &tool_data.args,
                         tool_data.tool_call_id.as_deref(),
+                        &self.declared_tools,
                     ) {
                         aggregate.tool_calls.push(call);
                     }
@@ -3071,9 +3094,13 @@ impl ScenarioSession {
                             );
                         }
 
-                        if let Some(call) =
-                            self.tool_profiles.map_tool_call(self.agent_type, "agentEdits", &args)
-                        {
+                        if let Some(call) = self.tool_profiles.map_tool_call_for_declared(
+                            self.agent_type,
+                            "agentEdits",
+                            &args,
+                            None,
+                            &self.declared_tools,
+                        ) {
                             aggregate.tool_calls.push(call);
                         } else {
                             aggregate.tool_calls.push(ToolCall {

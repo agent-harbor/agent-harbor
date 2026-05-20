@@ -3134,3 +3134,195 @@ fn extract_anthropic_sse_events_for_test(
         event_index += 1;
     }
 }
+
+/// Proves the proxy resolves a scenario `runCmd` against the tools the agent
+/// actually declared: when a Codex build advertises `shell_command` (codex
+/// 0.131 / codex-acp 0.14.0) instead of `exec_command`, the emitted tool call
+/// must use `shell_command`. This is the version-drift case from the spec.
+#[tokio::test]
+async fn test_codex_run_cmd_reconciles_to_declared_shell_command() {
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let scenario_path = temp_dir.path().join("codex_shell.yaml");
+    let scenario_content = r#"
+name: codex_shell
+timeline:
+  - agentToolUse:
+      toolName: "runCmd"
+      args:
+        command: "echo hi"
+      result: "hi"
+      status: "ok"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "done"
+expect:
+  exitCode: 0
+"#;
+    std::fs::File::create(&scenario_path)
+        .unwrap()
+        .write_all(scenario_content.as_bytes())
+        .unwrap();
+
+    let mut config = ProxyConfig::default();
+    config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
+    config.scenario.agent_type = Some("codex".to_string());
+    let config = Arc::new(RwLock::new(config));
+    let mut player = ScenarioPlayer::new(config).await.unwrap();
+
+    // The incoming request declares `shell_command` (codex 0.131), NOT the
+    // profile default `exec_command`. OpenAI Responses-style tool entries.
+    let request = ProxyRequest {
+        client_format: ApiFormat::OpenAI,
+        mode: ProxyMode::Scenario,
+        payload: serde_json::json!({
+            "messages": [{"role": "user", "content": "run a command"}],
+            "tools": [
+                {"type": "function", "name": "shell_command", "parameters": {}},
+                {"type": "function", "name": "apply_patch", "parameters": {}}
+            ]
+        }),
+        headers: HashMap::new(),
+        request_id: "codex-drift".to_string(),
+        streaming: false,
+    };
+
+    let response = player.play_request(&request).await.unwrap();
+    let tool_calls = response.payload["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("response should contain tool calls");
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(
+        tool_calls[0]["function"]["name"], "shell_command",
+        "proxy must emit the declared `shell_command`, not the stale profile default `exec_command`"
+    );
+}
+
+/// Proves the proxy keeps `exec_command` for an older Codex build (codex 0.130
+/// / codex-acp 0.10.x) that still declares `exec_command` — reconciliation
+/// only rewrites when the profile default is genuinely absent.
+#[tokio::test]
+async fn test_codex_run_cmd_keeps_exec_command_for_older_codex() {
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let scenario_path = temp_dir.path().join("codex_shell_old.yaml");
+    let scenario_content = r#"
+name: codex_shell_old
+timeline:
+  - agentToolUse:
+      toolName: "runCmd"
+      args:
+        command: "echo hi"
+      result: "hi"
+      status: "ok"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "done"
+expect:
+  exitCode: 0
+"#;
+    std::fs::File::create(&scenario_path)
+        .unwrap()
+        .write_all(scenario_content.as_bytes())
+        .unwrap();
+
+    let mut config = ProxyConfig::default();
+    config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
+    config.scenario.agent_type = Some("codex".to_string());
+    let config = Arc::new(RwLock::new(config));
+    let mut player = ScenarioPlayer::new(config).await.unwrap();
+
+    let request = ProxyRequest {
+        client_format: ApiFormat::OpenAI,
+        mode: ProxyMode::Scenario,
+        payload: serde_json::json!({
+            "messages": [{"role": "user", "content": "run a command"}],
+            "tools": [
+                {"type": "function", "name": "exec_command", "parameters": {}},
+                {"type": "function", "name": "apply_patch", "parameters": {}}
+            ]
+        }),
+        headers: HashMap::new(),
+        request_id: "codex-stable".to_string(),
+        streaming: false,
+    };
+
+    let response = player.play_request(&request).await.unwrap();
+    let tool_calls = response.payload["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("response should contain tool calls");
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0]["function"]["name"], "exec_command");
+}
+
+/// Proves the proxy resolves a scenario `runCmd` for Claude against the agent's
+/// declared tools: claude-code-acp on Windows advertises `PowerShell` instead
+/// of `Bash`, and the emitted tool call must follow — without any `cfg!` hack.
+#[tokio::test]
+async fn test_claude_run_cmd_reconciles_to_declared_powershell() {
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let scenario_path = temp_dir.path().join("claude_shell.yaml");
+    let scenario_content = r#"
+name: claude_shell
+timeline:
+  - agentToolUse:
+      toolName: "runCmd"
+      args:
+        command: "echo hi"
+      result: "hi"
+      status: "ok"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "done"
+expect:
+  exitCode: 0
+"#;
+    std::fs::File::create(&scenario_path)
+        .unwrap()
+        .write_all(scenario_content.as_bytes())
+        .unwrap();
+
+    let mut config = ProxyConfig::default();
+    config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
+    config.scenario.agent_type = Some("claude".to_string());
+    let config = Arc::new(RwLock::new(config));
+    let mut player = ScenarioPlayer::new(config).await.unwrap();
+
+    // claude-code-acp on Windows: declares `PowerShell`, no `Bash`.
+    let request = ProxyRequest {
+        client_format: ApiFormat::Anthropic,
+        mode: ProxyMode::Scenario,
+        payload: serde_json::json!({
+            "messages": [{"role": "user", "content": "run a command"}],
+            "tools": [
+                {"name": "PowerShell", "description": "run", "input_schema": {"type": "object"}},
+                {"name": "Read", "description": "read", "input_schema": {"type": "object"}},
+                {"name": "Edit", "description": "edit", "input_schema": {"type": "object"}}
+            ]
+        }),
+        headers: HashMap::new(),
+        request_id: "claude-windows".to_string(),
+        streaming: false,
+    };
+
+    let response = player.play_request(&request).await.unwrap();
+    let content = response.payload["content"].as_array().expect("anthropic content array");
+    let tool_use = content
+        .iter()
+        .find(|block| block["type"] == "tool_use")
+        .expect("response should contain a tool_use block");
+    assert_eq!(
+        tool_use["name"], "PowerShell",
+        "proxy must emit the declared `PowerShell`, not the POSIX profile default `Bash`"
+    );
+}

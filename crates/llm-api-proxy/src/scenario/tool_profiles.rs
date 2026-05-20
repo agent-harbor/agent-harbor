@@ -1059,6 +1059,12 @@ if not path.exists():
         codex_tools.insert("apply_patch".to_string());
         codex_tools.insert("exec_command".to_string());
         codex_tools.insert("write_stdin".to_string());
+        // codex 0.131 / codex-acp 0.14.0 renamed `exec_command` → `shell_command`
+        // (and `write_stdin` → `send_input`). Both names are accepted so the
+        // proxy recognizes either agent build; the live-request reconciliation
+        // in `reconcile_tool_name` picks the one the agent actually declared.
+        codex_tools.insert("shell_command".to_string());
+        codex_tools.insert("send_input".to_string());
         codex_tools.insert("spawn_agent".to_string());
         // Keep legacy names for backward compat with older codex versions
         codex_tools.insert("write_file".to_string());
@@ -1233,6 +1239,11 @@ if not path.exists():
         let mut claude_tools = std::collections::HashSet::new();
         // Updated to match actual Claude 2.0.5 tool definitions
         claude_tools.insert("Bash".to_string());
+        // claude-code-acp advertises `PowerShell` instead of `Bash` on Windows
+        // (captured live: a Windows request declared `PowerShell` and no
+        // `Bash`). Both names are accepted; live-request reconciliation in
+        // `reconcile_tool_name` picks whichever the agent actually declared.
+        claude_tools.insert("PowerShell".to_string());
         claude_tools.insert("Grep".to_string());
         claude_tools.insert("Read".to_string());
         claude_tools.insert("Glob".to_string());
@@ -2310,6 +2321,213 @@ if not path.exists():
     }
 }
 
+/// The set of tool names an agent declared in its incoming API request.
+///
+/// Every API request the proxy receives carries a `tools` array — the agent
+/// telling the LLM which tools it is allowed to call. That array is the ground
+/// truth for *this* agent build on *this* platform, regardless of how the
+/// static per-family [`ToolProfiles`] was authored.
+///
+/// An **empty** `DeclaredTools` means "no live request observed" — in that case
+/// reconciliation is a no-op and the static profile default is used verbatim.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredTools {
+    names: std::collections::HashSet<String>,
+}
+
+impl DeclaredTools {
+    /// Build a declared-tool set from an iterator of tool names.
+    pub fn from_names<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            names: names.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Extract the declared tool names from a raw API request payload.
+    ///
+    /// Handles the three tool-array shapes the proxy serves:
+    /// - Anthropic / OpenAI Responses: `tools: [{ "name": "Bash", ... }]`
+    /// - OpenAI chat-completions:      `tools: [{ "type": "function",
+    ///   "function": { "name": "Bash", ... } }]`
+    ///
+    /// Returns an empty set (a no-op for reconciliation) when no tools array is
+    /// present, so callers can always thread the result through unconditionally.
+    pub fn from_request_payload(payload: &serde_json::Value) -> Self {
+        let mut names = std::collections::HashSet::new();
+        if let Some(tools) = payload.get("tools").and_then(|t| t.as_array()) {
+            for tool in tools {
+                if let Some(name) = Self::tool_entry_name(tool) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        Self { names }
+    }
+
+    fn tool_entry_name(tool: &serde_json::Value) -> Option<&str> {
+        tool.get("name")
+            .and_then(|n| n.as_str())
+            .or_else(|| tool.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()))
+    }
+
+    /// Whether the agent declared no tools (no live request observed).
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Whether the agent declared a tool with exactly this name.
+    pub fn contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+}
+
+/// Equivalence classes for tools that provide the *same logical capability*
+/// under different names across agent families, versions and platforms.
+///
+/// The static per-agent [`ToolProfiles`] map a scenario step to one concrete
+/// native tool name (e.g. Codex `runCmd` → `exec_command`). Those names drift:
+///
+/// - `claude-code-acp` advertises `Bash` on POSIX but `PowerShell` on Windows.
+/// - `codex-acp` 0.10.x / codex ≤0.130 advertise `exec_command`; codex-acp
+///   0.14.0 / codex 0.131 renamed it to `shell_command`.
+///
+/// Rather than special-casing every drift with `cfg!` flags or version checks,
+/// the proxy reconciles the profile default against the tool names the agent
+/// *actually declared* in its request: if the default is gone but a sibling
+/// from the same group is present, the declared sibling is emitted instead.
+///
+/// Each inner slice is one capability class. Order is irrelevant; membership is
+/// what matters. Keep the canonical/profile-default names in here too so a
+/// declared canonical name still resolves within its own group.
+const TOOL_ALIAS_GROUPS: &[&[&str]] = &[
+    // Shell / command execution.
+    &[
+        "Bash",
+        "PowerShell",
+        "exec_command",
+        "shell_command",
+        "shell",
+        "run_command",
+        "run_terminal_cmd",
+        "run_shell_command",
+        "bash",
+        "execute_bash",
+    ],
+    // Streaming stdin to a running shell process (Codex companion to the
+    // shell tool — renamed alongside exec_command → shell_command).
+    &["write_stdin", "send_input"],
+    // Whole-file write / create.
+    &["Write", "write_file", "write", "create_file"],
+    // File read.
+    &["Read", "read_file", "read", "view", "cat"],
+    // In-place edit / string replacement.
+    &[
+        "Edit",
+        "edit_file",
+        "edit",
+        "replace",
+        "replace_in_file",
+        "str_replace",
+        "apply_patch",
+    ],
+];
+
+impl ToolProfiles {
+    /// Look up the alias group containing `name`, if any.
+    fn alias_group_for(name: &str) -> Option<&'static [&'static str]> {
+        TOOL_ALIAS_GROUPS.iter().copied().find(|group| group.contains(&name))
+    }
+
+    /// Reconcile a profile's default native tool name against the tool set the
+    /// connected agent actually declared in its incoming request.
+    ///
+    /// Resolution rules (in order):
+    /// 1. No declared tools observed → keep `default` (static profile wins).
+    /// 2. `default` is itself declared → keep `default`.
+    /// 3. `default` is not declared but a sibling from the same alias group is
+    ///    declared → emit that declared sibling. (If several siblings are
+    ///    declared, the first in group order is chosen, deterministically.)
+    /// 4. Nothing in the group is declared → keep `default` and warn: the
+    ///    profile is stale and the archive should be refreshed.
+    ///
+    /// This is what makes the proxy platform- and version-agnostic: the Claude
+    /// `Bash`↔`PowerShell` split and the Codex `exec_command`↔`shell_command`
+    /// rename are both resolved purely by observation.
+    pub fn reconcile_tool_name(default: &str, declared: &DeclaredTools) -> String {
+        if declared.is_empty() || declared.contains(default) {
+            return default.to_string();
+        }
+
+        let Some(group) = Self::alias_group_for(default) else {
+            // `default` has no known siblings — nothing we can do but keep it.
+            tracing::warn!(
+                "tool reconciliation: profile tool '{default}' is not declared by the agent \
+                 and has no known alias group; emitting it unchanged",
+            );
+            return default.to_string();
+        };
+
+        if let Some(alias) = group
+            .iter()
+            .copied()
+            .find(|alias| *alias != default && declared.contains(alias))
+        {
+            tracing::info!(
+                "tool reconciliation: profile tool '{default}' not declared; \
+                 emitting declared alias '{alias}' from the same capability group",
+            );
+            return alias.to_string();
+        }
+
+        tracing::warn!(
+            "tool reconciliation: neither profile tool '{default}' nor any alias \
+             {group:?} is declared by the agent; emitting '{default}' unchanged \
+             (the static profile or the agent-requests archive is likely stale)",
+        );
+        default.to_string()
+    }
+
+    /// Reconcile a fully-built [`super::ToolCall`] in place against the agent's
+    /// declared tool set, rewriting `name` to the declared alias when needed.
+    fn reconcile_tool_call(call: &mut super::ToolCall, declared: &DeclaredTools) {
+        let reconciled = Self::reconcile_tool_name(&call.name, declared);
+        if reconciled != call.name {
+            call.name = reconciled;
+        }
+    }
+
+    /// Map a scenario tool event to an agent-native tool call, reconciling the
+    /// resulting tool name against the tools the agent declared in its request.
+    ///
+    /// This is the version-/platform-agnostic entry point: callers that have
+    /// observed a live request thread the [`DeclaredTools`] through here so the
+    /// emitted tool name always matches what the connected agent build accepts.
+    /// [`Self::map_tool_call`] / [`Self::map_tool_call_with_id`] delegate here
+    /// with an empty declared set, preserving the static-profile behavior for
+    /// callers that have no live request (e.g. unit tests).
+    pub fn map_tool_call_for_declared(
+        &self,
+        agent: AgentSoftware,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+        declared: &DeclaredTools,
+    ) -> Option<super::ToolCall> {
+        let mut call = self.map_tool_call_with_id(
+            agent,
+            scenario_event_type,
+            scenario_args,
+            scenario_call_id,
+        )?;
+        Self::reconcile_tool_call(&mut call, declared);
+        Some(call)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3133,5 +3351,261 @@ mod tests {
                 "*** Begin Patch\n*** Add File: ../outside.txt\n+hello copilot\n*** End Patch\n"
             ))
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Alias-group reconciliation: resolving the static profile's native tool
+    // name against the tools the connected agent actually declared.
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn reconcile_keeps_default_when_no_tools_declared() {
+        // No live request observed → the static profile default wins verbatim.
+        let declared = DeclaredTools::default();
+        assert!(declared.is_empty());
+        assert_eq!(ToolProfiles::reconcile_tool_name("Bash", &declared), "Bash");
+        assert_eq!(
+            ToolProfiles::reconcile_tool_name("exec_command", &declared),
+            "exec_command"
+        );
+    }
+
+    #[test]
+    fn reconcile_keeps_default_when_canonical_name_is_declared() {
+        // The agent declared exactly the profile's name → keep it.
+        let declared = DeclaredTools::from_names(["Bash", "Read", "Write"]);
+        assert_eq!(ToolProfiles::reconcile_tool_name("Bash", &declared), "Bash");
+    }
+
+    #[test]
+    fn reconcile_claude_bash_to_powershell_on_windows_request() {
+        // claude-code-acp on Windows declares `PowerShell` and no `Bash`.
+        // The Claude profile defaults `runCmd` → `Bash`; reconciliation must
+        // rewrite it to the declared `PowerShell` alias.
+        let declared = DeclaredTools::from_names(["PowerShell", "Read", "Write", "Edit", "Grep"]);
+        assert_eq!(
+            ToolProfiles::reconcile_tool_name("Bash", &declared),
+            "PowerShell"
+        );
+    }
+
+    #[test]
+    fn reconcile_codex_exec_command_to_shell_command_on_newer_codex() {
+        // codex-acp 0.14.0 / codex 0.131 declares `shell_command` instead of
+        // `exec_command`. The Codex profile defaults to `exec_command`;
+        // reconciliation must rewrite it to the declared `shell_command`.
+        let declared = DeclaredTools::from_names(["shell_command", "send_input", "apply_patch"]);
+        assert_eq!(
+            ToolProfiles::reconcile_tool_name("exec_command", &declared),
+            "shell_command"
+        );
+        // The companion stdin tool drifts in lockstep.
+        assert_eq!(
+            ToolProfiles::reconcile_tool_name("write_stdin", &declared),
+            "send_input"
+        );
+    }
+
+    #[test]
+    fn reconcile_codex_exec_command_kept_on_older_codex() {
+        // codex 0.130 still declares `exec_command` → keep the default.
+        let declared = DeclaredTools::from_names(["exec_command", "write_stdin", "apply_patch"]);
+        assert_eq!(
+            ToolProfiles::reconcile_tool_name("exec_command", &declared),
+            "exec_command"
+        );
+    }
+
+    #[test]
+    fn reconcile_keeps_default_when_no_alias_is_declared() {
+        // The agent declared tools, but none from the shell capability group.
+        // We cannot invent a tool — keep the profile default (and warn).
+        let declared = DeclaredTools::from_names(["Read", "Write", "Edit"]);
+        assert_eq!(ToolProfiles::reconcile_tool_name("Bash", &declared), "Bash");
+        assert_eq!(
+            ToolProfiles::reconcile_tool_name("exec_command", &declared),
+            "exec_command"
+        );
+    }
+
+    #[test]
+    fn reconcile_keeps_default_for_tool_with_no_alias_group() {
+        // A profile tool that has no known siblings is emitted unchanged even
+        // when it is not declared (nothing better to fall back to).
+        let declared = DeclaredTools::from_names(["something_else"]);
+        assert_eq!(
+            ToolProfiles::reconcile_tool_name("update_plan", &declared),
+            "update_plan"
+        );
+    }
+
+    #[test]
+    fn reconcile_resolves_edit_family_aliases() {
+        // Edit-capability drift: profile default `Edit`, agent declares `edit`.
+        let declared = DeclaredTools::from_names(["read", "write", "edit"]);
+        assert_eq!(ToolProfiles::reconcile_tool_name("Edit", &declared), "edit");
+        // ...and write/read families too.
+        assert_eq!(
+            ToolProfiles::reconcile_tool_name("Write", &declared),
+            "write"
+        );
+        assert_eq!(ToolProfiles::reconcile_tool_name("Read", &declared), "read");
+    }
+
+    #[test]
+    fn declared_tools_parses_anthropic_style_tool_array() {
+        // Anthropic / OpenAI-Responses requests: top-level `name`.
+        let payload = serde_json::json!({
+            "tools": [
+                { "name": "PowerShell", "description": "run a command" },
+                { "name": "Read" },
+                { "name": "Edit" }
+            ]
+        });
+        let declared = DeclaredTools::from_request_payload(&payload);
+        assert!(declared.contains("PowerShell"));
+        assert!(declared.contains("Read"));
+        assert!(!declared.contains("Bash"));
+    }
+
+    #[test]
+    fn declared_tools_parses_openai_chat_completions_tool_array() {
+        // OpenAI chat-completions requests: nested `function.name`.
+        let payload = serde_json::json!({
+            "tools": [
+                { "type": "function", "function": { "name": "shell_command" } },
+                { "type": "function", "function": { "name": "apply_patch" } }
+            ]
+        });
+        let declared = DeclaredTools::from_request_payload(&payload);
+        assert!(declared.contains("shell_command"));
+        assert!(declared.contains("apply_patch"));
+        assert!(!declared.contains("exec_command"));
+    }
+
+    #[test]
+    fn declared_tools_is_empty_when_request_has_no_tools() {
+        let payload = serde_json::json!({ "messages": [] });
+        let declared = DeclaredTools::from_request_payload(&payload);
+        assert!(declared.is_empty());
+    }
+
+    #[test]
+    fn map_tool_call_for_declared_rewrites_codex_run_cmd_to_shell_command() {
+        // End-to-end: a Codex `runCmd` step against a codex 0.131 agent that
+        // declared `shell_command` must emit a `shell_command` tool call,
+        // while the arguments (codex's `cmd`/`workdir`) stay intact.
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_names(["shell_command", "apply_patch"]);
+
+        let mut args = HashMap::new();
+        args.insert("command".to_string(), string_arg("ls -la"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Codex,
+                "runCmd",
+                &args,
+                Some("codex-shell-1"),
+                &declared,
+            )
+            .expect("runCmd should map for Codex");
+
+        assert_eq!(call.name, "shell_command");
+        assert_eq!(call.args.get("cmd"), Some(&string_arg("ls -la")));
+    }
+
+    #[test]
+    fn map_tool_call_for_declared_keeps_codex_exec_command_on_older_codex() {
+        // Same step against codex 0.130 (declares `exec_command`) is unchanged.
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_names(["exec_command", "apply_patch"]);
+
+        let mut args = HashMap::new();
+        args.insert("command".to_string(), string_arg("ls -la"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Codex,
+                "runCmd",
+                &args,
+                Some("codex-shell-2"),
+                &declared,
+            )
+            .expect("runCmd should map for Codex");
+
+        assert_eq!(call.name, "exec_command");
+    }
+
+    #[test]
+    fn map_tool_call_for_declared_rewrites_claude_run_cmd_to_powershell() {
+        // End-to-end: a Claude `runCmd` step against a Windows claude-code-acp
+        // that declared `PowerShell` must emit a `PowerShell` tool call.
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_names(["PowerShell", "Read", "Write", "Edit", "Grep"]);
+
+        let mut args = HashMap::new();
+        args.insert("command".to_string(), string_arg("echo hi"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Claude,
+                "runCmd",
+                &args,
+                Some("claude-shell-1"),
+                &declared,
+            )
+            .expect("runCmd should map for Claude");
+
+        assert_eq!(call.name, "PowerShell");
+        assert_eq!(call.args.get("command"), Some(&string_arg("echo hi")));
+    }
+
+    #[test]
+    fn map_tool_call_for_declared_keeps_claude_bash_on_posix() {
+        // Same step against a POSIX claude-code-acp (declares `Bash`).
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_names(["Bash", "Read", "Write", "Edit"]);
+
+        let mut args = HashMap::new();
+        args.insert("command".to_string(), string_arg("echo hi"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Claude,
+                "runCmd",
+                &args,
+                Some("claude-shell-2"),
+                &declared,
+            )
+            .expect("runCmd should map for Claude");
+
+        assert_eq!(call.name, "Bash");
+    }
+
+    #[test]
+    fn map_tool_call_for_declared_without_live_request_uses_static_profile() {
+        // No declared tools (no live request) → identical to the static path.
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::default();
+
+        let mut args = HashMap::new();
+        args.insert("command".to_string(), string_arg("echo hi"));
+
+        let reconciled = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Codex,
+                "runCmd",
+                &args,
+                Some("id"),
+                &declared,
+            )
+            .expect("runCmd should map for Codex");
+        let static_call = profiles
+            .map_tool_call_with_id(AgentSoftware::Codex, "runCmd", &args, Some("id"))
+            .expect("runCmd should map for Codex");
+
+        assert_eq!(reconciled.name, static_call.name);
+        assert_eq!(reconciled.name, "exec_command");
     }
 }
