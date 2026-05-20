@@ -52,8 +52,11 @@ unnecessary since native Windows builds work and CI can use Windows runners.
 
 ## W3. Windows packaging (CLI, AgentFS, Electron)
 
-**Status:** In progress — installer config & verification contract complete,
-`ah.exe` is blocked on a pre-existing `ah-daemon` Unix port gap (see below).
+**Status:** Nearly complete — installer config, verification contract, and the
+native CLI build all work. `ah.exe`, `llm-api-proxy.exe`,
+`agentfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` build for
+`x86_64-pc-windows-msvc` via `just build-cli-windows-x64`. Only the tag-push
+CI release job remains.
 
 **Deliverables:**
 
@@ -84,13 +87,12 @@ unnecessary since native Windows builds work and CI can use Windows runners.
 - [ ] CI workflow `build-windows` job in `.github/workflows/release.yml`
       (tag-push job — currently only PR-time `build-electron-windows` exists
       in `.github/workflows/ci.yml`; release pipeline still TODO)
-- [ ] `ah.exe` actually compiles for `x86_64-pc-windows-msvc`
-      (BLOCKER: `ah-daemon` uses `tokio::net::UnixStream` /
-      `tokio::net::unix::OwnedWriteHalf` without `#[cfg(unix)]` gates;
-      requires a Windows named-pipe port — out of scope of W3 packaging
-      audit, captured here for follow-up.
-      `ah-fs-snapshots` was unblocked in this milestone by adding a
-      Windows `btrfs_stub` module parallel to the existing `zfs_stub`.)
+- [x] `ah.exe` actually compiles for `x86_64-pc-windows-msvc`
+      (`ah-daemon`'s control-plane RPC was ported from `tokio::net::UnixStream`
+      to the cross-platform `ah-ipc` crate — Unix domain sockets on unix,
+      named pipes on Windows. `ah-fs-snapshots` was unblocked by a Windows
+      `btrfs_stub` module parallel to the existing `zfs_stub`.
+      `just build-cli-windows-x64` produces all four packaged artifacts.)
 
 **Verification:**
 
@@ -106,7 +108,10 @@ unnecessary since native Windows builds work and CI can use Windows runners.
 
 **Deliverables:**
 
-- [x] Rust test suite passes on Windows (`just test-rust`)
+- [~] Rust test suite passes on Windows (`just test-rust`) — 8863/8879
+      passing; the remaining 16 are live-agent integration tests
+      (`acp-client-runs-scenario` / `launcher-commands-e2e`) under active
+      repair (agent state-dir env-var handling on Windows).
 - [ ] Port TUI snapshot tests to Windows
 - [ ] Port recorder integration tests to Windows
 - [ ] Electron e2e tests on Windows
@@ -114,5 +119,6 @@ unnecessary since native Windows builds work and CI can use Windows runners.
 
 **Verification:**
 
-- [x] `just test-rust` — 5130 tests pass, 55 skipped (platform-gated)
+- [~] `just test-rust` — 8863/8879 tests pass, 55 platform-gated skips,
+      16 live-agent tests still failing (tracked separately)
 - [ ] Windows CI matrix covering CLI/unit/integration suites
