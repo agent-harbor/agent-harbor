@@ -4,11 +4,17 @@
 // Custom signing hook for electron-builder that uses Azure Artifact Signing
 // (formerly Azure Trusted Signing) to sign Windows executables.
 //
-// This file is NOT referenced in electron-builder.yml by default.
-// It is activated only in CI via a CLI override:
+// This file is NOT referenced in electron-builder.yml by default — wiring
+// a custom hook into `win.signtoolOptions.sign` would make electron-builder
+// use ONLY this hook and bypass the native WIN_CSC_LINK path. It is
+// activated only in CI via a CLI override:
 //
 //   electron-builder --win --x64 \
-//     --config.win.signtoolOptions.sign=build-resources/customSign.js
+//     --config.win.signtoolOptions.sign=build-resources/customSign.cjs
+//
+// The `.cjs` extension is required: electron-app/package.json declares
+// `type: module`, so a `.js` file would be parsed as ESM and the
+// `require(...)` calls below would fail to load.
 //
 // For local development, electron-builder uses WIN_CSC_LINK and
 // WIN_CSC_KEY_PASSWORD directly (no custom hook needed).
