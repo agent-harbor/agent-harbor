@@ -2491,11 +2491,48 @@ impl ToolProfiles {
         default.to_string()
     }
 
+    /// Spelling of the "command string" argument for a shell-class tool.
+    ///
+    /// Every shell alias takes a single command/script string, but they
+    /// disagree on the argument's *name*: Codex's legacy `exec_command` calls
+    /// it `cmd`, while codex-acp 0.14.0's `shell_command`, Claude's
+    /// `Bash`/`PowerShell`, and Gemini/Qwen's `run_shell_command` all call it
+    /// `command`. Returns `None` for tools that are not shell tools.
+    fn shell_command_arg_key(tool: &str) -> Option<&'static str> {
+        match tool {
+            "exec_command" => Some("cmd"),
+            "shell_command" | "Bash" | "PowerShell" | "shell" | "run_command"
+            | "run_terminal_cmd" | "run_shell_command" | "bash" | "execute_bash" => {
+                Some("command")
+            }
+            _ => None,
+        }
+    }
+
     /// Reconcile a fully-built [`super::ToolCall`] in place against the agent's
     /// declared tool set, rewriting `name` to the declared alias when needed.
+    ///
+    /// Renaming the tool is not enough: aliased tools share a logical
+    /// capability but may spell their *arguments* differently. The shell group
+    /// is the live example — codex-acp 0.14.0's `shell_command` requires the
+    /// command-string argument to be named `command`, whereas the static Codex
+    /// profile emits `exec_command`'s `cmd`. When the name changes we also
+    /// rename that argument so the emitted call matches the declared alias's
+    /// schema (which is `additionalProperties: false`, so a stale key name is
+    /// rejected with `missing field 'command'`).
     fn reconcile_tool_call(call: &mut super::ToolCall, declared: &DeclaredTools) {
         let reconciled = Self::reconcile_tool_name(&call.name, declared);
         if reconciled != call.name {
+            if let (Some(from_key), Some(to_key)) = (
+                Self::shell_command_arg_key(&call.name),
+                Self::shell_command_arg_key(&reconciled),
+            ) {
+                if from_key != to_key {
+                    if let Some(value) = call.args.remove(from_key) {
+                        call.args.insert(to_key.to_string(), value);
+                    }
+                }
+            }
             call.name = reconciled;
         }
     }
@@ -3493,8 +3530,10 @@ mod tests {
     #[test]
     fn map_tool_call_for_declared_rewrites_codex_run_cmd_to_shell_command() {
         // End-to-end: a Codex `runCmd` step against a codex 0.131 agent that
-        // declared `shell_command` must emit a `shell_command` tool call,
-        // while the arguments (codex's `cmd`/`workdir`) stay intact.
+        // declared `shell_command` must emit a `shell_command` tool call. The
+        // static Codex profile builds `exec_command`'s `cmd` argument; codex-acp
+        // 0.14.0's `shell_command` schema requires the argument to be named
+        // `command`, so reconciliation must rename the key alongside the tool.
         let profiles = ToolProfiles::new();
         let declared = DeclaredTools::from_names(["shell_command", "apply_patch"]);
 
@@ -3512,7 +3551,11 @@ mod tests {
             .expect("runCmd should map for Codex");
 
         assert_eq!(call.name, "shell_command");
-        assert_eq!(call.args.get("cmd"), Some(&string_arg("ls -la")));
+        assert_eq!(call.args.get("command"), Some(&string_arg("ls -la")));
+        assert!(
+            !call.args.contains_key("cmd"),
+            "shell_command schema rejects exec_command's `cmd` key"
+        );
     }
 
     #[test]
