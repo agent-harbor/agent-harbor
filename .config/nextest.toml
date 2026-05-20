@@ -306,6 +306,22 @@ package(ah-mux) & (
 test-group = 'pty-terminal-sessions'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+[[profile.default.overrides]]
+# The M46 saturation matrix runs eleven full editor scenarios in one serial
+# integration test and drives both Emacs and Neovim page-object harnesses for
+# each scenario. Under workspace-wide load it can exceed the generic PTY test
+# timeout even when all editor assertions are progressing normally.
+filter = 'package(ide-e2e-harness) & binary(scenarios_saturation_matrix)'
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "20s" }
+
+[[profile.single.overrides]]
+# Keep focused single-test runs aligned with the default profile for the same
+# long-running editor saturation matrix.
+filter = 'package(ide-e2e-harness) & binary(scenarios_saturation_matrix)'
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "20s" }
+
 # acp-client-runs-scenario tests that spawn LLM proxy + agent subprocess pipelines
 # without allocating host PTY devices. Each test isolates its ports, socket
 # paths, AH_HOME, and recordings dir, so several can safely run in parallel —
