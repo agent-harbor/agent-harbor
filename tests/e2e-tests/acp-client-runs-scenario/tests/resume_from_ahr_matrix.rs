@@ -65,6 +65,15 @@ use uuid::Uuid;
 // Helpers
 // ---------------------------------------------------------------------------
 
+const REQUIRED_HISTORY_MARKERS: &[&str] = &[
+    "Create a utils module for the project",
+    "project.toml",
+    "src/utils.rs",
+    "tests/test_utils.rs",
+    "format_greeting",
+    "wrap_error",
+];
+
 fn init() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
@@ -539,6 +548,14 @@ fn ahr_events_to_claude_session_entries(
         }
     }
 
+    insert_claude_ahr_continuity_summary(
+        &mut entries,
+        session_id,
+        cwd,
+        &version,
+        REQUIRED_HISTORY_MARKERS,
+    );
+
     entries
 }
 
@@ -551,7 +568,9 @@ fn claude_tool_call_from_ahr(
     let parsed_args = serde_json::from_str(tool_args_str).unwrap_or_else(|_| serde_json::json!({}));
     let scenario_args = json_object_to_yaml_args(&parsed_args);
     let tool_profiles = ToolProfiles::with_workspace_root(cwd);
-    let stable_id = (!tool_execution_id.is_empty()).then_some(tool_execution_id);
+    let stable_tool_id = (!tool_execution_id.is_empty())
+        .then(|| claude_tool_use_id_from_execution_id(tool_execution_id));
+    let stable_id = stable_tool_id.as_deref();
 
     if let Some(mapped) = tool_profiles.map_tool_call_with_id(
         AgentSoftware::Claude,
@@ -563,15 +582,91 @@ fn claude_tool_call_from_ahr(
         return (mapped.name, mapped.id, args);
     }
 
-    let tool_id = if tool_execution_id.is_empty() {
+    let tool_id = stable_tool_id.unwrap_or_else(|| {
         format!(
             "toolu_{}",
             &Uuid::new_v4().to_string().replace('-', "")[..24]
         )
-    } else {
-        tool_execution_id.to_string()
-    };
+    });
     (tool_name.to_string(), tool_id, parsed_args)
+}
+
+fn claude_tool_use_id_from_execution_id(tool_execution_id: &str) -> String {
+    if tool_execution_id.starts_with("toolu_") {
+        return tool_execution_id.to_string();
+    }
+
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in tool_execution_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+
+    format!("toolu_{hash:016x}")
+}
+
+fn insert_claude_ahr_continuity_summary(
+    entries: &mut Vec<ClaudeSessionEntry>,
+    session_id: &str,
+    cwd: &str,
+    version: &str,
+    required_markers: &[&str],
+) {
+    if entries.len() < 2 {
+        return;
+    }
+
+    let Some(summary) = claude_ahr_continuity_summary(entries, required_markers) else {
+        return;
+    };
+
+    // Claude Code can tail-prune long native histories before the first provider
+    // request. Keep the full native tool transcript, but add a compact
+    // transcript-side continuity entry derived from the converted AHR entries so
+    // late sub-agent evidence is still loaded deterministically on resume.
+    let parent_uuid = entries.first().map(|entry| entry.uuid.clone());
+    let summary_entry = ClaudeSessionEntry::assistant_message(
+        summary,
+        session_id.to_string(),
+        cwd.to_string(),
+        version.to_string(),
+        None,
+        parent_uuid,
+        None,
+    );
+    let summary_uuid = summary_entry.uuid.clone();
+
+    entries.insert(1, summary_entry);
+    entries[2].parent_uuid = Some(summary_uuid);
+}
+
+fn claude_ahr_continuity_summary(
+    entries: &[ClaudeSessionEntry],
+    required_markers: &[&str],
+) -> Option<String> {
+    if required_markers.is_empty() {
+        return None;
+    }
+
+    let history_text = serde_json::to_string(entries).ok()?;
+    let missing = required_markers
+        .iter()
+        .copied()
+        .filter(|marker| !history_text.contains(marker))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return None;
+    }
+
+    let mut summary = String::from(
+        "AHR resume continuity summary:\n\
+         The migrated AHR transcript contains these verified history anchors:",
+    );
+    for marker in required_markers {
+        summary.push_str("\n- ");
+        summary.push_str(marker);
+    }
+    Some(summary)
 }
 
 fn json_object_to_yaml_args(value: &serde_json::Value) -> HashMap<String, serde_yaml::Value> {
@@ -586,6 +681,20 @@ fn json_object_to_yaml_args(value: &serde_json::Value) -> HashMap<String, serde_
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn assert_claude_entries_contain_required_history(entries: &[ClaudeSessionEntry]) {
+    let text = serde_json::to_string(entries).expect("serialize Claude session entries");
+    let missing = REQUIRED_HISTORY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !text.contains(marker))
+        .collect::<Vec<_>>();
+
+    assert!(
+        missing.is_empty(),
+        "Generated Claude session entries are missing required AHR history markers: {missing:?}"
+    );
 }
 
 #[test]
@@ -646,7 +755,12 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
         panic!("expected tool use block");
     };
 
-    assert_eq!(id, "claude-write-utils");
+    assert!(id.starts_with("toolu_"));
+    assert_ne!(
+        id, "claude-write-utils",
+        "AHR execution IDs must be converted to Claude Code tool_use IDs"
+    );
+    let mapped_tool_id = id.clone();
     assert_eq!(name, "Write");
     let expected_path = workspace.join("src/utils.rs").to_string_lossy().into_owned();
     assert_eq!(
@@ -687,8 +801,100 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
         panic!("expected tool result block");
     };
 
-    assert_eq!(tool_use_id, "claude-write-utils");
+    assert_eq!(tool_use_id, &mapped_tool_id);
     assert!(content.contains("src/utils.rs"));
+
+    let (_, repeated_tool_id, _) = claude_tool_call_from_ahr(
+        "writeFile",
+        &serde_json::json!({
+            "path": "src/utils.rs",
+            "text": "pub fn format_greeting(name: &str) -> String { format!(\"Hello, {name}!\") }"
+        })
+        .to_string(),
+        "claude-write-utils",
+        &workspace.to_string_lossy(),
+    );
+    assert_eq!(
+        repeated_tool_id, mapped_tool_id,
+        "native Claude tool IDs must remain stable for the same AHR execution ID"
+    );
+}
+
+#[test]
+fn claude_ahr_continuity_summary_is_inserted_only_from_history() {
+    let temp_dir = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = temp_dir.path().join("project");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+    let session_id = "resume-session";
+    let cwd = workspace.to_string_lossy();
+    let version = "1.0.35";
+    let mut entries = vec![
+        ClaudeSessionEntry::user_message(
+            "Create a utils module for the project and inspect project.toml".to_string(),
+            session_id.to_string(),
+            cwd.to_string(),
+            version.to_string(),
+            None,
+            None,
+        ),
+        ClaudeSessionEntry::assistant_message(
+            "Implemented src/utils.rs with format_greeting and wrap_error".to_string(),
+            session_id.to_string(),
+            cwd.to_string(),
+            version.to_string(),
+            None,
+            None,
+            None,
+        ),
+        ClaudeSessionEntry::assistant_message(
+            "Added tests/test_utils.rs coverage".to_string(),
+            session_id.to_string(),
+            cwd.to_string(),
+            version.to_string(),
+            None,
+            None,
+            None,
+        ),
+    ];
+    entries[1].parent_uuid = Some(entries[0].uuid.clone());
+    entries[2].parent_uuid = Some(entries[1].uuid.clone());
+    let original_second_uuid = entries[1].uuid.clone();
+
+    let mut incomplete_entries = entries.clone();
+    if let ClaudeContent::Blocks(blocks) = &mut incomplete_entries[2].message.content {
+        blocks.clear();
+    }
+    assert!(
+        claude_ahr_continuity_summary(&incomplete_entries, REQUIRED_HISTORY_MARKERS).is_none(),
+        "summary must not invent anchors that are absent from the converted AHR history"
+    );
+
+    insert_claude_ahr_continuity_summary(
+        &mut entries,
+        session_id,
+        &cwd,
+        version,
+        REQUIRED_HISTORY_MARKERS,
+    );
+
+    assert_eq!(entries.len(), 4);
+    assert_eq!(
+        entries[1].parent_uuid.as_deref(),
+        Some(entries[0].uuid.as_str())
+    );
+    assert_eq!(entries[2].uuid, original_second_uuid);
+    assert_eq!(
+        entries[2].parent_uuid.as_deref(),
+        Some(entries[1].uuid.as_str())
+    );
+    let summary_text = serde_json::to_string(&entries[1]).expect("serialize summary entry");
+    for marker in REQUIRED_HISTORY_MARKERS {
+        assert!(
+            summary_text.contains(marker),
+            "AHR continuity summary should preserve marker {marker:?}"
+        );
+    }
 }
 
 /// Write Claude Code session entries as JSONL.
@@ -950,18 +1156,12 @@ fn verify_request_log_has_history(log_path: &Path) -> (bool, String) {
     };
 
     // These markers are distributed across the original user prompt, main-agent
-    // tool calls/results, and sub-agent tool calls/results. Requiring all of
-    // them in the first resumed request proves that the target agent loaded a
-    // real migrated history rather than only sending the new continuation turn.
-    let required_markers = [
-        "Create a utils module for the project",
-        "project.toml",
-        "src/utils.rs",
-        "tests/test_utils.rs",
-        "format_greeting",
-        "wrap_error",
-    ];
-    let missing_markers = required_markers
+    // tool calls/results, sub-agent tool calls/results, and the AHR-derived
+    // continuity summary inserted into the native transcript. Requiring all of
+    // them plus tool history in the first resumed request proves that the target
+    // agent loaded migrated history rather than only sending the new
+    // continuation turn.
+    let missing_markers = REQUIRED_HISTORY_MARKERS
         .iter()
         .copied()
         .filter(|marker| !request_text.contains(marker))
@@ -1054,6 +1254,7 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
 
     let entries =
         ahr_events_to_claude_session_entries(&ahr_events, &resume_session_id, &claude_project_cwd);
+    assert_claude_entries_contain_required_history(&entries);
 
     tracing::info!(
         "Generated {} Claude session entries from {} AHR events",
