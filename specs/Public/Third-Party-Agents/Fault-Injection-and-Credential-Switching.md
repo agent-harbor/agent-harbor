@@ -114,6 +114,33 @@ AH should preserve the original provider fault in `LlmRequest` metadata, emit a 
 credential-health update, and record the exact agent version and fault payload that drove each
 retry-or-halt decision.
 
+## Dynamic Credential Reread Experiments
+
+`scripts/probe_agent_credential_reload.py` is a repeatable no-cost probe for this question. It runs a
+real installed agent through `llm-api-proxy raw-tls-mitm-launch`, routes the production provider
+hostname to a local backend, rewrites the agent's on-disk credential file after the first
+intercepted request, returns a retry-inducing fault, and records only redacted auth fingerprints.
+
+Current results:
+
+| Agent and version   | Credential path         | Retry-inducing fault | Observed auth fingerprints                                                                  | Classification    |
+| ------------------- | ----------------------- | -------------------- | ------------------------------------------------------------------------------------------- | ----------------- |
+| Codex CLI `0.130.0` | `$CODEX_HOME/auth.json` | HTTP 500             | 13 intercepted attempts after rewrite; every attempt reused the primary bearer fingerprint. | Cached in memory. |
+
+Codex command:
+
+```bash
+scripts/probe_agent_credential_reload.py codex --timeout 60
+```
+
+The Codex result means AH should not rely on rewriting `CODEX_HOME/auth.json` and returning a
+synthetic retryable fault for in-flight account switching. For Codex API-key mode, proxy-side auth
+switching is the reliable path.
+
+OpenCode still needs a release-matched file-auth fixture before this probe can classify it. An
+initial attempt with a hand-written `~/.local/share/opencode/auth.json` did not reach the provider
+path because OpenCode `1.14.35` rejected the configured model/auth state before inference.
+
 ## Current AH Credential-Switching Implementation Findings
 
 The current AH codebase has three credential layers that matter for a real production fault.
@@ -235,7 +262,7 @@ To make real production faults recoverable, AH still needs:
 | Agent        | Evidence                                             | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                                 | Recommended AH strategy                                                                                                                                    |
 | ------------ | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code  | Documentation-backed; source closed                  | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | Unknown; requires black-box credential reread test.                                                                                 | After capture is fixed, test dynamic reread. If reread is false, proxy-auth Anthropic/Claude subscription requests.                                        |
-| Codex CLI    | Source-backed; installed-binary experiment           | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Do not assume per-request on-disk reread.                                                                                           | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
+| Codex CLI    | Source-backed; installed-binary experiment           | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.                | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
 | Goose        | Source-backed                                        | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | API-key providers usually load secrets at provider construction; some providers refresh OAuth tokens internally.                    | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                         |
 | OpenCode     | Source-backed; installed-binary experiment divergent | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Source reads auth JSON per logical LLM run; installed release still needs credential-fingerprint verification.                      | Treat OpenCode as release-specific. Use proxy-side auth for in-flight credential failures until exact release behavior is pinned.                          |
 | Gemini CLI   | Source-backed; installed-binary experiment           | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API key is loaded when the content generator is created/refreshed; OAuth/ADC refreshes tokens but does not imply account switching. | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.              |
@@ -294,6 +321,12 @@ For AH this means Codex should generally be handled through proxy-side authentic
 When AH intentionally needs Codex to retry, it should use a known retryable transport shape such as
 connection reset, timeout, HTTP 500, HTTP 505, or a retryable SSE failure. It should not synthesize
 Codex `server_is_overloaded` for anti-halting because the surfaced turn error is non-retryable.
+
+The installed-binary credential-reread probe on Codex `0.130.0` rewrote
+`$CODEX_HOME/auth.json` from a primary API key to an alternate API key before returning HTTP 500.
+Codex retried repeatedly through both WebSocket-upgrade attempts and HTTP `POST /v1/responses`, but
+all attempts used the primary bearer fingerprint. Treat Codex API-key credentials as cached for the
+running process.
 
 ### Goose
 
