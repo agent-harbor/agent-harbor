@@ -281,6 +281,14 @@ impl AgentLauncher {
         //   `~/.codex` from `HOME` on Unix but from `USERPROFILE` on Windows,
         //   and honors `CODEX_HOME` directly on every platform. Setting all
         //   three keeps the agent hermetic regardless of platform.
+        //
+        // CODEX_HOME must already exist on disk: codex-core's config loader
+        // hard-errors ("CODEX_HOME points to ... but that path does not
+        // exist") rather than creating it. The per-test working dir is a
+        // fresh TempDir, so `.codex` is absent until we create it here.
+        let codex_home = self.working_dir.join(".codex");
+        std::fs::create_dir_all(&codex_home)
+            .with_context(|| format!("creating CODEX_HOME at {}", codex_home.display()))?;
         cmd.env("OPENAI_BASE_URL", &base_url)
             .env("OPENAI_API_BASE", &base_url)
             .env("CODEX_API_BASE", &base_url)
@@ -288,7 +296,7 @@ impl AgentLauncher {
             .env("CODEX_API_KEY", &api_key)
             .env("HOME", &self.working_dir)
             .env("USERPROFILE", &self.working_dir)
-            .env("CODEX_HOME", self.working_dir.join(".codex"));
+            .env("CODEX_HOME", &codex_home);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -592,6 +600,11 @@ impl AgentLauncher {
         // Set environment variables. HOME / USERPROFILE / CODEX_HOME isolate
         // Codex state in the per-test directory across all platforms (Codex
         // resolves `~/.codex` from `USERPROFILE` on Windows, `HOME` on Unix).
+        // CODEX_HOME must exist before launch — codex-core's config loader
+        // errors out instead of creating it.
+        let codex_home = self.working_dir.join(".codex");
+        std::fs::create_dir_all(&codex_home)
+            .with_context(|| format!("creating CODEX_HOME at {}", codex_home.display()))?;
         cmd.env("OPENAI_BASE_URL", &base_url)
             .env("OPENAI_API_BASE", &base_url)
             .env("CODEX_API_BASE", &base_url)
@@ -599,7 +612,7 @@ impl AgentLauncher {
             .env("CODEX_API_KEY", &api_key)
             .env("HOME", &self.working_dir)
             .env("USERPROFILE", &self.working_dir)
-            .env("CODEX_HOME", self.working_dir.join(".codex"));
+            .env("CODEX_HOME", &codex_home);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
