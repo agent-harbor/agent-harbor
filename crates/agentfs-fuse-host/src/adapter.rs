@@ -1367,6 +1367,27 @@ impl AgentFsFuse {
         }
     }
 
+    fn record_successful_rename(
+        &mut self,
+        pid: &PID,
+        old_path: &[u8],
+        new_path: &[u8],
+        new_path_obj: &Path,
+    ) {
+        if let Some(removal) = self.remove_path_mapping(old_path) {
+            self.record_path_for_node(new_path.to_vec(), removal.node_id);
+        } else if let Ok((node_id, _)) = self.core.resolve_path_public(pid, new_path_obj) {
+            // Under concurrent load the kernel can issue FORGET for the source
+            // dentry before the rename reply refreshes our path cache.  The
+            // core rename has already succeeded, so re-resolve the destination
+            // and restore the inode->path mapping that subsequent dcache hits
+            // need for child lookups and opens.
+            self.record_path_for_node(new_path.to_vec(), node_id);
+        }
+
+        self.move_descendant_path_mappings(old_path, new_path);
+    }
+
     fn purge_by_canonical_path(
         &mut self,
         canonical_path: &[u8],
@@ -4070,10 +4091,7 @@ impl fuser::Filesystem for AgentFsFuse {
             Ok(()) => {
                 self.purge_by_canonical_path(&new_path, Some(newparent), Some(new_name_bytes));
 
-                if let Some(removal) = self.remove_path_mapping(&old_path) {
-                    let _inode = self.record_path_for_node(new_path.clone(), removal.node_id);
-                }
-                self.move_descendant_path_mappings(&old_path, &new_path);
+                self.record_successful_rename(&client_pid, &old_path, &new_path, new_path_obj);
 
                 self.invalidate_entry(parent, old_name_bytes);
                 self.invalidate_entry(newparent, new_name_bytes);
@@ -5048,6 +5066,71 @@ mod tests {
             Some(b"/outside/original.txt".as_slice()),
             "moving a hard-link path must not steal the inode's canonical path"
         );
+    }
+
+    #[test]
+    fn successful_rename_recovers_when_source_mapping_was_forgotten() {
+        let mut fuse = AgentFsFuse::new(FsConfig::default()).expect("fuse init");
+        let pid = fuse.internal_pid;
+
+        fuse.core.mkdir(&pid, Path::new("/work"), 0o755).unwrap();
+        fuse.core.mkdir(&pid, Path::new("/work/atomic_dir_a"), 0o755).unwrap();
+        let handle = fuse
+            .core
+            .create(
+                &pid,
+                Path::new("/work/atomic_dir_a/inner.txt"),
+                &OpenOptions {
+                    write: true,
+                    create: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+        fuse.core.close(&pid, handle).unwrap();
+
+        let (dir_node, _) =
+            fuse.core.resolve_path_public(&pid, Path::new("/work/atomic_dir_a")).unwrap();
+        let (child_node, _) = fuse
+            .core
+            .resolve_path_public(&pid, Path::new("/work/atomic_dir_a/inner.txt"))
+            .unwrap();
+        let dir_ino = fuse.fuse_ino_from_node(dir_node);
+        let child_ino =
+            fuse.record_path_for_node(b"/work/atomic_dir_a/inner.txt".to_vec(), child_node);
+
+        fuse.core
+            .rename(
+                &pid,
+                Path::new("/work/atomic_dir_a"),
+                Path::new("/work/atomic_dir_b"),
+            )
+            .unwrap();
+        fuse.record_successful_rename(
+            &pid,
+            b"/work/atomic_dir_a",
+            b"/work/atomic_dir_b",
+            Path::new("/work/atomic_dir_b"),
+        );
+
+        assert_eq!(
+            fuse.paths.get(b"/work/atomic_dir_b".as_slice()),
+            Some(&dir_ino)
+        );
+        assert_eq!(
+            fuse.inode_to_path(dir_ino),
+            Some(b"/work/atomic_dir_b".as_slice())
+        );
+        assert_eq!(
+            fuse.paths.get(b"/work/atomic_dir_b/inner.txt".as_slice()),
+            Some(&child_ino)
+        );
+        assert_eq!(
+            fuse.inode_to_path(child_ino),
+            Some(b"/work/atomic_dir_b/inner.txt".as_slice())
+        );
+        assert!(!fuse.paths.contains_key(b"/work/atomic_dir_a".as_slice()));
+        assert!(!fuse.paths.contains_key(b"/work/atomic_dir_a/inner.txt".as_slice()));
     }
 
     /// Helper to frame SSZ bytes with 4-byte length prefix for control ioctl.
