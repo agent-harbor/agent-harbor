@@ -6,7 +6,7 @@ use std::process::Stdio as StdStdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ide_e2e_harness::ScenarioHarness;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -212,20 +212,18 @@ fn run_git(root: &Path, args: &[&str]) -> Result<()> {
 
 fn ensure_current_ah_binary() -> Result<()> {
     let repo = repo_root()?;
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = std::process::Command::new(&cargo)
-        .args(["build", "-p", "ah-cli", "--bin", "ah"])
-        .current_dir(&repo)
-        .output()
-        .context("building ah binary for checkpoint route coverage")?;
-    if !output.status.success() {
-        bail!(
-            "cargo build -p ah-cli --bin ah failed with {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+
+    if let Some(path) = std::env::var_os("AH_BIN").map(PathBuf::from) {
+        ensure_executable(&path, "AH_BIN")?;
+        return Ok(());
     }
+
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_ah").map(PathBuf::from) {
+        ensure_executable(&path, "CARGO_BIN_EXE_ah")?;
+        std::env::set_var("AH_BIN", &path);
+        return Ok(());
+    }
+
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .map(|path| {
@@ -236,7 +234,34 @@ fn ensure_current_ah_binary() -> Result<()> {
             }
         })
         .unwrap_or_else(|| repo.join("target"));
-    std::env::set_var("AH_BIN", target_dir.join("debug").join("ah"));
+    let ah_bin = target_dir.join("debug").join("ah");
+    ensure_executable(&ah_bin, "target/debug/ah")?;
+    std::env::set_var("AH_BIN", ah_bin);
+    Ok(())
+}
+
+fn ensure_executable(path: &Path, source: &str) -> Result<()> {
+    let metadata = std::fs::metadata(path).with_context(|| {
+        format!(
+            "{source} must point to the prebuilt ah binary; missing {}. \
+             Run `just test-rust` or `just build-rust-test-binaries` before this test.",
+            path.display()
+        )
+    })?;
+    ensure!(
+        metadata.is_file(),
+        "{source} must point to a file, got {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            metadata.permissions().mode() & 0o111 != 0,
+            "{source} is not executable: {}",
+            path.display()
+        );
+    }
     Ok(())
 }
 

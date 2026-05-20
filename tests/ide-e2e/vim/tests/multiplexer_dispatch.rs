@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ide_e2e_harness::ScenarioHarness;
 use serde_json::{Value, json};
 
@@ -531,20 +531,52 @@ fn resolve_workspace_binary(
     env_name: &str,
 ) -> Result<String> {
     if let Ok(configured) = std::env::var(env_name) {
+        ensure_executable(Path::new(&configured), env_name, package_name, binary_name)?;
         return Ok(configured);
     }
-    let candidate = repo.join("target").join("debug").join(binary_name);
-    if binary_name == "ah" || !candidate.exists() {
-        let status = Command::new("cargo")
-            .args(["build", "-p", package_name, "--bin", binary_name])
-            .current_dir(repo)
-            .status()
-            .with_context(|| format!("building {binary_name}"))?;
-        if !status.success() {
-            bail!("cargo build -p {package_name} --bin {binary_name} failed with {status}");
-        }
+    let cargo_env = format!("CARGO_BIN_EXE_{binary_name}");
+    if let Some(configured) = std::env::var_os(&cargo_env).map(PathBuf::from) {
+        ensure_executable(&configured, &cargo_env, package_name, binary_name)?;
+        return Ok(configured.to_string_lossy().into_owned());
     }
+    let candidate = repo.join("target").join("debug").join(binary_name);
+    ensure_executable(
+        &candidate,
+        &format!("target/debug/{binary_name}"),
+        package_name,
+        binary_name,
+    )?;
     Ok(candidate.to_string_lossy().into_owned())
+}
+
+fn ensure_executable(
+    path: &Path,
+    source: &str,
+    package_name: &str,
+    binary_name: &str,
+) -> Result<()> {
+    let metadata = std::fs::metadata(path).with_context(|| {
+        format!(
+            "{source} must point to the prebuilt `{binary_name}` binary at {}. \
+             Run `just test-rust` or `cargo build -p {package_name} --bin {binary_name}` before this test.",
+            path.display()
+        )
+    })?;
+    ensure!(
+        metadata.is_file(),
+        "{source} must point to a file, got {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            metadata.permissions().mode() & 0o111 != 0,
+            "{source} is not executable: {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn make_executable(path: &Path) -> Result<()> {
