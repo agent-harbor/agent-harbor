@@ -37,13 +37,15 @@ def parse_probe_json(stdout: str) -> dict[str, Any] | None:
 def summarize_probe(
     *,
     agent: str,
-    fault_status: int,
+    fault_profile: str,
+    fault_status: int | None,
     completed: subprocess.CompletedProcess[str],
 ) -> dict[str, Any]:
     result = parse_probe_json(completed.stdout)
     if result is None:
         return {
             "agent": agent,
+            "fault_profile": fault_profile,
             "fault_status": fault_status,
             "probe_exit_code": completed.returncode,
             "captured_backend_attempts": 0,
@@ -59,7 +61,8 @@ def summarize_probe(
 
     return {
         "agent": agent,
-        "fault_status": fault_status,
+        "fault_profile": result.get("fault_profile", fault_profile),
+        "fault_status": result.get("fault_status", fault_status),
         "probe_exit_code": completed.returncode,
         "child_exit_code": result.get("child_exit_code"),
         "timed_out": result.get("timed_out"),
@@ -85,7 +88,8 @@ def run_single_probe(
     *,
     probe_path: Path,
     agent: str,
-    fault_status: int,
+    fault_profile: str,
+    fault_status: int | None,
     timeout: float,
     child_cwd: str,
     extra_args: list[str],
@@ -96,12 +100,14 @@ def run_single_probe(
         agent,
         "--timeout",
         str(timeout),
-        "--fault-status",
-        str(fault_status),
+        "--fault-profile",
+        fault_profile,
         "--cwd",
         child_cwd,
         *extra_args,
     ]
+    if fault_status is not None:
+        command.extend(["--fault-status", str(fault_status)])
     completed = subprocess.run(
         command,
         text=True,
@@ -111,6 +117,7 @@ def run_single_probe(
     )
     return summarize_probe(
         agent=agent,
+        fault_profile=fault_profile,
         fault_status=fault_status,
         completed=completed,
     )
@@ -131,7 +138,18 @@ def parse_args() -> argparse.Namespace:
         "--fault-status",
         action="append",
         type=int,
-        help="HTTP status to inject. May be repeated. Defaults to 429, 500, 505.",
+        help=(
+            "HTTP status to inject. May be repeated. Defaults to 429, 500, 505 "
+            "for the generic profile, or the profile default for named profiles."
+        ),
+    )
+    parser.add_argument(
+        "--fault-profile",
+        action="append",
+        choices=reload_probe.FAULT_PROFILES,
+        help=(
+            "Named fault body/header profile. May be repeated. Defaults to generic."
+        ),
     )
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument(
@@ -162,23 +180,40 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     agents = args.agent or list(reload_probe.ACTIVE_PROBE_AGENTS)
-    fault_statuses = args.fault_status or list(DEFAULT_FAULT_STATUSES)
+    fault_profiles = args.fault_profile or ["generic"]
+    explicit_statuses = args.fault_status is not None
+    fault_statuses = args.fault_status or (
+        list(DEFAULT_FAULT_STATUSES) if fault_profiles == ["generic"] else [None]
+    )
+    status_source = (
+        "explicit"
+        if explicit_statuses
+        else "generic-default"
+        if fault_statuses != [None]
+        else "profile-default"
+    )
     rows = [
         run_single_probe(
             probe_path=args.probe,
             agent=agent,
+            fault_profile=fault_profile,
             fault_status=fault_status,
             timeout=args.timeout,
             child_cwd=args.child_cwd,
             extra_args=args.extra_probe_arg,
         )
         for agent in agents
+        for fault_profile in fault_profiles
         for fault_status in fault_statuses
     ]
 
     output = {
         "agents": agents,
-        "fault_statuses": fault_statuses,
+        "fault_profiles": fault_profiles,
+        "fault_statuses": (
+            fault_statuses if status_source != "profile-default" else "profile-default"
+        ),
+        "fault_status_source": status_source,
         "results": rows,
     }
     if args.output is not None:

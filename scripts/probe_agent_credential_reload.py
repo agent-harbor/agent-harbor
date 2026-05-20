@@ -148,6 +148,19 @@ DISABLED_PROBE_REASONS = {
 
 ALL_PROBE_AGENTS = ACTIVE_PROBE_AGENTS + tuple(sorted(DISABLED_PROBE_REASONS))
 
+FAULT_PROFILE_DEFAULT_STATUS = {
+    "generic": 500,
+    "openai_rate_limit": 429,
+    "openai_usage_limit_reached": 429,
+    "openai_usage_not_included": 429,
+    "openai_insufficient_quota": 429,
+    "anthropic_rate_limit": 429,
+    "anthropic_overloaded": 529,
+    "gemini_quota_exhausted": 429,
+}
+
+FAULT_PROFILES = tuple(FAULT_PROFILE_DEFAULT_STATUS)
+
 
 CredentialWriter = Callable[[Path, str], None]
 InferencePathMatcher = Callable[[str], bool]
@@ -184,6 +197,7 @@ class ProbeBackend(http.server.ThreadingHTTPServer):
         primary_secret: str,
         alternate_secret: str,
         fault_status: int,
+        fault_profile: str,
         is_inference_path: InferencePathMatcher,
         success_response: SuccessResponder,
     ) -> None:
@@ -194,6 +208,7 @@ class ProbeBackend(http.server.ThreadingHTTPServer):
         self.primary_secret = primary_secret
         self.alternate_secret = alternate_secret
         self.fault_status = fault_status
+        self.fault_profile = fault_profile
         self.is_inference_path = is_inference_path
         self.success_response = success_response
         self.lock = threading.Lock()
@@ -246,22 +261,27 @@ class ProbeHandler(http.server.BaseHTTPRequestHandler):
                 if server.credential_path is not None and server.credential_writer is not None:
                     server.credential_writer(server.credential_path, server.alternate_secret)
                 server.switched_at_attempt = attempt_number
-                payload = json.dumps(
-                    {
-                        "error": {
-                            "message": "temporary fault from Agent Harbor credential reload probe"
-                        }
-                    }
-                ).encode()
-                self._send_body(server.fault_status, payload, "application/json")
+                status, payload, content_type, extra_headers = fault_response(
+                    server.fault_profile,
+                    server.fault_status,
+                )
+                self._send_body(status, payload, content_type, extra_headers)
                 return
 
         content_type, payload = server.success_response(self.path)
         self._send_body(200, payload, content_type)
 
-    def _send_body(self, status: int, body: bytes, content_type: str) -> None:
+    def _send_body(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("content-type", content_type)
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self.send_header("content-length", str(len(body)))
         self.send_header("x-github-request-id", "AH-PROBE")
         self.send_header("connection", "close")
@@ -357,6 +377,146 @@ def normalized_path(target: str) -> str:
         slash = after_scheme.find("/")
         path = "/" if slash == -1 else after_scheme[slash:]
     return path.split("?", 1)[0]
+
+
+def fault_response(
+    fault_profile: str,
+    fault_status: int,
+) -> tuple[int, bytes, str, dict[str, str]]:
+    retry_headers = {"retry-after": "1"}
+    if fault_profile == "generic":
+        return (
+            fault_status,
+            json.dumps(
+                {
+                    "error": {
+                        "message": "temporary fault from Agent Harbor credential reload probe"
+                    }
+                }
+            ).encode(),
+            "application/json",
+            {},
+        )
+    if fault_profile == "openai_rate_limit":
+        return (
+            fault_status,
+            json.dumps(
+                {
+                    "error": {
+                        "message": "Rate limit reached. Please try again in 1s.",
+                        "type": "rate_limit_exceeded",
+                        "param": None,
+                        "code": "rate_limit_exceeded",
+                    }
+                }
+            ).encode(),
+            "application/json",
+            retry_headers,
+        )
+    if fault_profile == "openai_usage_limit_reached":
+        return (
+            fault_status,
+            json.dumps(
+                {
+                    "error": {
+                        "message": "You have reached your weekly usage limit.",
+                        "type": "usage_limit_reached",
+                        "param": None,
+                        "code": "usage_limit_reached",
+                    }
+                }
+            ).encode(),
+            "application/json",
+            {},
+        )
+    if fault_profile == "openai_usage_not_included":
+        return (
+            fault_status,
+            json.dumps(
+                {
+                    "error": {
+                        "message": "This model is not included in your current plan.",
+                        "type": "usage_not_included",
+                        "param": None,
+                        "code": "usage_not_included",
+                    }
+                }
+            ).encode(),
+            "application/json",
+            {},
+        )
+    if fault_profile == "openai_insufficient_quota":
+        return (
+            fault_status,
+            json.dumps(
+                {
+                    "error": {
+                        "message": "You exceeded your current quota.",
+                        "type": "insufficient_quota",
+                        "param": None,
+                        "code": "insufficient_quota",
+                    }
+                }
+            ).encode(),
+            "application/json",
+            {},
+        )
+    if fault_profile == "anthropic_rate_limit":
+        return (
+            fault_status,
+            json.dumps(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "rate_limit_error",
+                        "message": "Rate limit exceeded. Please retry later.",
+                    },
+                }
+            ).encode(),
+            "application/json",
+            retry_headers,
+        )
+    if fault_profile == "anthropic_overloaded":
+        return (
+            fault_status,
+            json.dumps(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "overloaded_error",
+                        "message": "Overloaded. Please retry later.",
+                    },
+                }
+            ).encode(),
+            "application/json",
+            retry_headers,
+        )
+    if fault_profile == "gemini_quota_exhausted":
+        return (
+            fault_status,
+            json.dumps(
+                {
+                    "error": {
+                        "code": fault_status,
+                        "message": "Quota exhausted for the selected model.",
+                        "status": "RESOURCE_EXHAUSTED",
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                "reason": "QUOTA_EXHAUSTED",
+                                "domain": "googleapis.com",
+                                "metadata": {
+                                    "service": "generativelanguage.googleapis.com"
+                                },
+                            }
+                        ],
+                    }
+                }
+            ).encode(),
+            "application/json",
+            {},
+        )
+    raise ValueError(f"unknown fault profile: {fault_profile}")
 
 
 def codex_success_response(path: str) -> tuple[str, bytes]:
@@ -1338,6 +1498,7 @@ def run_probe(args: argparse.Namespace) -> int:
         primary_secret=spec.primary_secret,
         alternate_secret=spec.alternate_secret,
         fault_status=args.fault_status,
+        fault_profile=args.fault_profile,
         is_inference_path=spec.is_inference_path,
         success_response=spec.success_response,
     )
@@ -1442,6 +1603,7 @@ def run_probe(args: argparse.Namespace) -> int:
         "routes": routes,
         "credential_path": str(spec.credential_path) if spec.credential_path else None,
         "fault_status": args.fault_status,
+        "fault_profile": args.fault_profile,
         "work_dir": str(work_root),
         "mitm_out_dir": str(out_dir),
         "child_exit_code": completed.returncode,
@@ -1495,10 +1657,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--work-dir", help="Directory for probe artifacts.")
     parser.add_argument("--cwd", default=os.getcwd(), help="Working directory for the child.")
     parser.add_argument("--timeout", type=float, default=60.0)
-    parser.add_argument("--fault-status", type=int, default=500)
+    parser.add_argument("--fault-status", type=int)
+    parser.add_argument(
+        "--fault-profile",
+        choices=FAULT_PROFILES,
+        default="generic",
+        help="Named fault body/header profile to inject on the first inference request.",
+    )
     args = parser.parse_args()
     if not args.list and args.agent is None:
         parser.error("agent is required unless --list is used")
+    if args.fault_status is None:
+        args.fault_status = FAULT_PROFILE_DEFAULT_STATUS[args.fault_profile]
     return args
 
 

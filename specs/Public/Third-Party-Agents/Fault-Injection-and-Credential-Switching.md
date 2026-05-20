@@ -164,7 +164,9 @@ Pass `--output <path>` to persist the JSON summary. Use it for broad smoke cover
 individual rows with provider-specific fault payloads when a status is payload-sensitive. The
 lower-level probe now marks every captured backend attempt with `is_inference` so future summaries
 can separate true model-call retries from telemetry or setup requests that happen after the injected
-fault.
+fault. The named profile set currently includes `openai_rate_limit`,
+`openai_usage_limit_reached`, `openai_usage_not_included`, `openai_insufficient_quota`,
+`anthropic_rate_limit`, `anthropic_overloaded`, and `gemini_quota_exhausted`.
 
 Current results:
 
@@ -209,6 +211,16 @@ The 429 table is a generic temporary-rate-limit baseline, not a subscription or 
 Provider-specific payloads such as OpenAI `usage_limit_reached`, Anthropic weekly-limit messages,
 Gemini `QUOTA_EXHAUSTED`, or Copilot quota snapshots still need targeted payload tests because many
 agents branch on error body shape rather than status alone.
+
+Named fault-profile spot checks:
+
+| Date       | Command                                                                                       | Agent       | Retry result             | Credential and harness notes                                                                                           |
+| ---------- | --------------------------------------------------------------------------------------------- | ----------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent claude --fault-profile anthropic_rate_limit`        | Claude Code | Yes, 2 inference retries | Dynamic reread after one stale retry; alternate credential seen on attempt 4.                                          |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent gemini --fault-profile gemini_quota_exhausted`      | Gemini CLI  | Yes, 1 inference retry   | No reread; this fixture is not yet strong enough to reproduce the documented terminal Cloud Code quota path.           |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent qwen --fault-profile openai_usage_limit_reached`    | Qwen Code   | Yes, 3 inference retries | No reread; Qwen treated this OpenAI-compatible body like a retryable 429 in the transparent run.                       |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent opencode --fault-profile openai_insufficient_quota` | OpenCode    | Yes, 1 inference retry   | No reread; the installed release did not halt on this first-pass insufficient-quota fixture.                           |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent codex --fault-profile openai_usage_limit_reached`   | Codex CLI   | Harness-limited retry    | The fault landed on Codex's `GET /v1/responses` websocket probe, so this does not validate parsed POST error handling. |
 
 Codex command:
 
