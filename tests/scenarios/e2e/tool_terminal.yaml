@@ -23,8 +23,12 @@ timeline:
   - agentToolUse:
       toolName: runCmd
       toolCallId: terminal-ls-1
+      # `ls` (no flags) lists the working directory on every supported shell:
+      # POSIX `ls` and the PowerShell `ls` alias for `Get-ChildItem`. POSIX-only
+      # flags such as `-la` are rejected by PowerShell, where Codex and Claude
+      # Code run shell commands on Windows.
       args:
-        command: 'ls -la'
+        command: 'ls'
       toolExecution:
         startTimeMs: 0
         events:
