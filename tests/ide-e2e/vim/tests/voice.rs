@@ -14,6 +14,7 @@ use tokio::process::Command;
 
 const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
 const JSON_END: &str = "\nAH_JSON_END";
+const JSON_END_TOKEN: &str = "AH_JSON_END";
 const PROMPT: &str = "Editor M2 manager kickoff: immediate feedback request";
 const TITLE: &str = "Immediate feedback approval";
 const ASSERTION_ID: &str = "ide-task-feedback-immediate";
@@ -464,8 +465,49 @@ fn extract_marked_json(stdout: &str) -> Result<Value> {
     let normalized = stdout.replace("\r\n", "\n").replace('\r', "\n");
     let start =
         normalized.find(JSON_BEGIN).context("missing AH_JSON_BEGIN marker")? + JSON_BEGIN.len();
-    let end = normalized[start..].find(JSON_END).context("missing AH_JSON_END marker")? + start;
-    serde_json::from_str(&normalized[start..end]).context("parsing Neovim JSON payload")
+    let payload = &normalized[start..];
+    if let Some(end) = payload.find(JSON_END) {
+        return parse_neovim_json_payload(&payload[..end]);
+    }
+    for (end, _) in payload.match_indices(JSON_END_TOKEN) {
+        if let Ok(value) = serde_json::from_str(&payload[..end]) {
+            return Ok(value);
+        }
+    }
+    if payload.contains(JSON_END_TOKEN) {
+        bail!("bare AH_JSON_END marker was present, but no preceding complete JSON payload parsed");
+    }
+    bail!("missing AH_JSON_END marker")
+}
+
+fn parse_neovim_json_payload(payload: &str) -> Result<Value> {
+    serde_json::from_str(payload).context("parsing Neovim JSON payload")
+}
+
+#[test]
+fn extract_marked_json_accepts_bare_end_marker_after_complete_payload() -> Result<()> {
+    let parsed = extract_marked_json(
+        r#"AH_JSON_BEGIN
+{"status":"completed","answer":true}AH_JSON_END
+after-marker diagnostics"#,
+    )?;
+
+    assert_eq!(parsed, json!({"status": "completed", "answer": true}));
+    Ok(())
+}
+
+#[test]
+fn extract_marked_json_does_not_stop_at_bare_marker_inside_json_string() -> Result<()> {
+    let parsed = extract_marked_json(
+        r#"AH_JSON_BEGIN
+{"message":"AH_JSON_END is ordinary string content","answer":true}AH_JSON_END"#,
+    )?;
+
+    assert_eq!(
+        parsed,
+        json!({"message": "AH_JSON_END is ordinary string content", "answer": true})
+    );
+    Ok(())
 }
 
 fn prepare_workspace(name: &str) -> Result<String> {
