@@ -1302,7 +1302,7 @@ chosen installation directory, with the Electron app's auxiliary files in
 ```
 
 The set of files in `resources/cli/` is locked in by an integration test
-(`crates/ah-sandbox-windows-e2e-tests/tests/installer_contract_tests.rs`)
+(`crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs`)
 which fails CI if any required entry is removed from the
 `win.extraResources` block of `electron-builder.yml` or from the
 `build-cli-windows-x64` Justfile recipe.
@@ -1371,7 +1371,7 @@ Linux AppImage, and Windows NSIS/MSI.
 | `electron-app/build-resources/installer.nsh`               | NSIS include script — WinFsp prerequisite check              |
 | `electron-app/build-resources/customSign.cjs`              | Production code-signing hook (Azure Artifact Signing)        |
 | `scripts/sign-windows-local.sh`                            | Local build + sign + verify pipeline                         |
-| `crates/ah-sandbox-windows-e2e-tests/tests/installer_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS include, sign hook, publish |
+| `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS include, sign hook, publish |
 | `Justfile` `build-cli-windows-x64`                         | Builds `ah.exe`, `llm-api-proxy.exe`, `agentfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |
 | `docs/contributors/getting-started-on-windows.md`          | Dev environment bootstrap (incl. WinFsp install)             |
 | `docs/contributors/how-to-set-up-production-code-signing.md` | Azure Artifact Signing setup                               |
