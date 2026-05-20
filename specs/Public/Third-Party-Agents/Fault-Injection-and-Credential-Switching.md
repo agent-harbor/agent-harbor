@@ -129,8 +129,8 @@ just probe-agent-credential-reload <agent> [timeout] [extra probe args...]
 just probe-agent-credential-reload-all [timeout] [extra probe args...]
 ```
 
-The implemented agent names are `codex`, `claude`, `qwen`, `gemini`, `opencode`, `goose`, and
-`cursor`.
+The implemented agent names are `codex`, `claude`, `qwen`, `gemini`, `opencode`, `goose`,
+`cursor`, and `copilot`.
 
 Current results:
 
@@ -143,6 +143,7 @@ Current results:
 | 2026-05-20 | OpenCode `1.14.35`                | `~/.local/share/opencode/auth.json`  | HTTP 500             | Two intercepted `POST /v1/responses` attempts after rewrite; the retry reused the primary bearer fingerprint.                            | Cached in memory.                           |
 | 2026-05-20 | Goose `1.28.0`                    | `~/.config/goose/secrets.yaml`       | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every retry reused the primary bearer fingerprint.                  | Cached in memory.                           |
 | 2026-05-20 | Cursor Agent `2026.04.08-a41fba1` | `~/.config/cursor/auth.json`         | HTTP 500             | 24 backend hits; after the `RunSSE` fault and auth-file rewrite, the retry and follow-up requests reused the primary bearer fingerprint. | Cached in memory.                           |
+| 2026-05-20 | GitHub Copilot CLI `1.0.40`       | `GITHUB_ASKPASS` helper backing file | HTTP 500             | After a GitHub-like `/models` fault and token-file rewrite, the `/models` retry reused the primary bearer fingerprint.                   | Cached in memory.                           |
 
 Codex command:
 
@@ -186,6 +187,12 @@ Cursor command:
 just probe-agent-credential-reload cursor 90
 ```
 
+GitHub Copilot CLI command:
+
+```bash
+just probe-agent-credential-reload copilot 60
+```
+
 The Codex result means AH should not rely on rewriting `CODEX_HOME/auth.json` and returning a
 synthetic retryable fault for in-flight account switching. For Codex API-key mode, proxy-side auth
 switching is the reliable path.
@@ -221,6 +228,23 @@ the transparent MITM probe routed `api2.cursor.sh` through the Node connect shim
 `auth.json` after the first intercepted `POST /agent.v1.AgentService/RunSSE`, returned HTTP 500,
 and observed a retry to `RunSSE`. The retry still carried the original bearer fingerprint. Treat
 Cursor's file-backed access token as materialized for the active run.
+
+GitHub Copilot CLI `1.0.40` was probed with a fake GitHub token exposed through a
+`GITHUB_ASKPASS` helper reading an isolated file under `~/.copilot`. GitHub's current Copilot CLI
+authentication docs say environment tokens are preferred over stored OAuth/keychain credentials,
+and that bring-your-own-key provider variables bypass GitHub-hosted model routing. The probe
+therefore used the normal GitHub/Copilot hostnames rather than `COPILOT_PROVIDER_BASE_URL`. On
+2026-05-20, the
+transparent MITM probe routed `api.github.com`, `api.individual.githubcopilot.com`, and
+`telemetry.individual.githubcopilot.com`, rewrote the helper backing file after the first
+intercepted `GET /models`, and returned HTTP 500 with a GitHub-like `x-github-request-id` header.
+Copilot retried `GET /models`, but the retry still carried the original bearer fingerprint. Treat
+the askpass/env token as materialized for the active run.
+
+The same experiment also found a fault-shape guardrail: when the synthetic HTTP 500 lacked a
+GitHub-like request ID, Copilot halted with a proxy/firewall-origin error instead of retrying.
+Full model-request fault injection is still pending because the installed binary's LLM POST path
+uses a transport/body pattern the current transparent probe did not complete before timeout.
 
 ## Current AH Credential-Switching Implementation Findings
 
@@ -340,15 +364,16 @@ To make real production faults recoverable, AH still needs:
 
 ## Agent Matrix
 
-| Agent        | Evidence                                                                | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                             | Recommended AH strategy                                                                                                                                    |
-| ------------ | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code  | Documentation-backed; transparent MITM experiment; source closed        | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | `apiKeyHelper` with zero TTL eventually re-read a switched helper backing file, but the first retry still reused the stale key. | Use proxy-side auth for production faults by default. Dynamic helper switching is viable only after AH observes a fresh-helper retry.                      |
-| Codex CLI    | Source-backed; installed-binary experiment                              | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.            | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
-| Goose        | Source-backed; transparent MITM experiment                              | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | Installed `1.28.0` cached the OpenAI API key loaded from `secrets.yaml` across retries.                                         | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                         |
-| OpenCode     | Source-backed; installed-binary experiment; transparent MITM            | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Installed `1.14.35` cached the OpenAI bearer loaded from `auth.json` across an in-flight retry.                                 | Treat OpenCode as release-specific, but use proxy-side auth for in-flight credential failures.                                                             |
-| Gemini CLI   | Source-backed; installed-binary experiment; transparent MITM            | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API-key mode uses process environment credentials; the installed binary retried with the same `x-goog-api-key` fingerprint.     | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.              |
-| Cursor Agent | Transparent MITM experiment; installed bundle inspection; source closed | HTTP 500 on `RunSSE` triggered a retry in the installed `2026.04.08-a41fba1` binary. Broader 429/quota/505 coverage is still pending.                                              | Unknown for subscription limits, auth failures, and quota-shaped 429s until the broader matrix is run.                                                                                | Installed `2026.04.08-a41fba1` cached the bearer token loaded from `~/.config/cursor/auth.json` across the retry.               | Use proxy-side auth switching for in-flight credential faults. Do not rely on rewriting Cursor auth files during an active request.                        |
-| Qwen Code    | Documentation-backed; transparent MITM experiment                       | The installed binary retried HTTP 500 four times in OpenAI-compatible mode. Public settings docs describe indefinite retries for transient 429/529 when enabled.                   | Auth failures such as the default DashScope 401 halt. Other terminal classes need a broader fault matrix.                                                                             | Installed `0.15.6` cached the API key materialized from `~/.qwen/settings.json` across HTTP 500 retries.                        | Proxy-side auth switching for API-key mode. Do not rely on rewriting Qwen settings during a running request.                                               |
+| Agent              | Evidence                                                                       | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                             | Recommended AH strategy                                                                                                                                    |
+| ------------------ | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code        | Documentation-backed; transparent MITM experiment; source closed               | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | `apiKeyHelper` with zero TTL eventually re-read a switched helper backing file, but the first retry still reused the stale key. | Use proxy-side auth for production faults by default. Dynamic helper switching is viable only after AH observes a fresh-helper retry.                      |
+| Codex CLI          | Source-backed; installed-binary experiment                                     | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.            | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
+| Goose              | Source-backed; transparent MITM experiment                                     | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | Installed `1.28.0` cached the OpenAI API key loaded from `secrets.yaml` across retries.                                         | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                         |
+| OpenCode           | Source-backed; installed-binary experiment; transparent MITM                   | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Installed `1.14.35` cached the OpenAI bearer loaded from `auth.json` across an in-flight retry.                                 | Treat OpenCode as release-specific, but use proxy-side auth for in-flight credential failures.                                                             |
+| Gemini CLI         | Source-backed; installed-binary experiment; transparent MITM                   | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API-key mode uses process environment credentials; the installed binary retried with the same `x-goog-api-key` fingerprint.     | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.              |
+| Cursor Agent       | Transparent MITM experiment; installed bundle inspection; source closed        | HTTP 500 on `RunSSE` triggered a retry in the installed `2026.04.08-a41fba1` binary. Broader 429/quota/505 coverage is still pending.                                              | Unknown for subscription limits, auth failures, and quota-shaped 429s until the broader matrix is run.                                                                                | Installed `2026.04.08-a41fba1` cached the bearer token loaded from `~/.config/cursor/auth.json` across the retry.               | Use proxy-side auth switching for in-flight credential faults. Do not rely on rewriting Cursor auth files during an active request.                        |
+| GitHub Copilot CLI | Documentation-backed; installed-bundle inspection; transparent MITM experiment | GitHub-originated HTTP 500 on `GET /models` triggered a retry in installed `1.0.40`; bundled retry helpers include 500/502/503/504/429 handling on selected request paths.         | Synthetic 500 responses that do not look GitHub-originated halt as proxy/firewall errors. Auth, quota, and model POST fault paths are still pending.                                  | Installed `1.0.40` cached the token loaded through `GITHUB_ASKPASS` across the `/models` retry.                                 | Use proxy-side auth switching for active runs. If AH must ask Copilot to retry, synthesize GitHub-like server faults only after capture validation.        |
+| Qwen Code          | Documentation-backed; transparent MITM experiment                              | The installed binary retried HTTP 500 four times in OpenAI-compatible mode. Public settings docs describe indefinite retries for transient 429/529 when enabled.                   | Auth failures such as the default DashScope 401 halt. Other terminal classes need a broader fault matrix.                                                                             | Installed `0.15.6` cached the API key materialized from `~/.qwen/settings.json` across HTTP 500 retries.                        | Proxy-side auth switching for API-key mode. Do not rely on rewriting Qwen settings during a running request.                                               |
 
 ## Agent Details
 
@@ -533,6 +558,46 @@ Remaining Cursor fault work:
 3. Run 505 and other generic server failures.
 4. Run 401/403 auth failure cases and verify whether Cursor refreshes, halts, or retries.
 
+### GitHub Copilot CLI
+
+GitHub Copilot CLI is distributed as a packaged binary. The public `github/copilot-cli` repository
+contains installation and user-facing documentation, but the installed `1.0.40` implementation was
+studied through local help output, the extracted local bundle under `~/.cache/copilot`, and
+transparent MITM behavior.
+
+Documentation checked on 2026-05-20:
+
+- GitHub's authentication docs list `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, and `GITHUB_TOKEN` as
+  preferred non-interactive token inputs before stored OAuth/keychain credentials:
+  <https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli>.
+- The same page says bring-your-own-key provider variables such as `COPILOT_PROVIDER_BASE_URL` and
+  `COPILOT_PROVIDER_API_KEY` route AI model requests to a configured provider regardless of GitHub
+  authentication status. Fault experiments for subscription handling should avoid that mode.
+- GitHub's Copilot allowlist includes `api.github.com/copilot_internal/*`,
+  `*.individual.githubcopilot.com`, and related Copilot service domains:
+  <https://docs.github.com/en/copilot/reference/copilot-allowlist-reference>.
+
+Installed-bundle inspection found that non-interactive token login uses the environment-token
+precedence above and an askpass fallback. The active auth information is then held in a promise-like
+cached auth object used by later Copilot API requests. Some request helpers include retry status
+sets containing 500, 502, 503, 504, and 429, but those helpers are not enough to classify every
+model, quota, and auth failure path without black-box experiments.
+
+On 2026-05-20, `just probe-agent-credential-reload copilot 60` seeded a fake GitHub token file and
+exposed it through `GITHUB_ASKPASS`. The transparent MITM probe used production GitHub/Copilot
+hostnames, returned successful bootstrap fixtures, rewrote the askpass backing file when
+`GET /models` first arrived, and then returned HTTP 500 with `x-github-request-id: AH-PROBE`.
+Copilot retried `GET /models`, but the retry used the original bearer fingerprint. Treat Copilot's
+GitHub token as cached for an active run and use proxy-side auth switching for production
+credential faults.
+
+The probe also showed that Copilot rejects some synthetic faults before retry policy runs: an HTTP
+500 without a GitHub-like request ID halted with a proxy/firewall-origin diagnostic. AH should
+therefore preserve or synthesize provider-identifying headers when intentionally asking Copilot to
+retry. Broader fault coverage still needs temporary 429, subscription/quota 429, 401/403, 505, and
+the full model POST path once the transparent probe handles Copilot's current POST transport
+reliably.
+
 ### Qwen Code
 
 Qwen Code is open-source and supports an OpenAI-compatible mode through `--auth-type openai`,
@@ -588,14 +653,15 @@ trigger.
 
 Examples of retry-triggering synthetic faults:
 
-| Agent       | Safer retry-triggering shapes                                                                                 | Shapes to avoid for retry translation                                     |
-| ----------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| Claude Code | Temporary 429, 500, 529, timeout, dropped connection, after capture validation.                               | Usage/session/weekly limit, credit balance, auth/request errors.          |
-| Codex CLI   | HTTP 500, HTTP 505, timeout/reset, retryable SSE failure.                                                     | `usage_limit_reached`, unknown surfaced HTTP 429, `server_is_overloaded`. |
-| Cursor      | HTTP 500 on `RunSSE` is proven retryable for `2026.04.08-a41fba1`; 505 and temporary 429 still need coverage. | Subscription/quota/auth shapes are not yet classified.                    |
-| Goose       | 429 with short `Retry-After`, 500, 505, timeout/reset.                                                        | 402 credits, context length, unsupported operation.                       |
-| OpenCode    | Non-quota 429, 500, 503, 504, 505, 529.                                                                       | 401, 403, quota 429, invalid-request 4xx.                                 |
-| Gemini CLI  | 429 with short retry info, 500, 505, retryable quota detail.                                                  | Daily quota, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, 400.     |
+| Agent       | Safer retry-triggering shapes                                                                                      | Shapes to avoid for retry translation                                                                |
+| ----------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| Claude Code | Temporary 429, 500, 529, timeout, dropped connection, after capture validation.                                    | Usage/session/weekly limit, credit balance, auth/request errors.                                     |
+| Codex CLI   | HTTP 500, HTTP 505, timeout/reset, retryable SSE failure.                                                          | `usage_limit_reached`, unknown surfaced HTTP 429, `server_is_overloaded`.                            |
+| Cursor      | HTTP 500 on `RunSSE` is proven retryable for `2026.04.08-a41fba1`; 505 and temporary 429 still need coverage.      | Subscription/quota/auth shapes are not yet classified.                                               |
+| Copilot CLI | GitHub-like HTTP 500 on `GET /models` is proven retryable for `1.0.40`; 505 and temporary 429 still need coverage. | Faults missing GitHub-like headers; custom-provider paths; auth/quota shapes are not yet classified. |
+| Goose       | 429 with short `Retry-After`, 500, 505, timeout/reset.                                                             | 402 credits, context length, unsupported operation.                                                  |
+| OpenCode    | Non-quota 429, 500, 503, 504, 505, 529.                                                                            | 401, 403, quota 429, invalid-request 4xx.                                                            |
+| Gemini CLI  | 429 with short retry info, 500, 505, retryable quota detail.                                                       | Daily quota, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, 400.                                |
 
 ### Proxy-Auth Path
 

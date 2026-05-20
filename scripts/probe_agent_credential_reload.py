@@ -73,6 +73,8 @@ PRIMARY_GOOSE_KEY = "sk-primary-agent-harbor-goose-reload-probe"
 ALTERNATE_GOOSE_KEY = "sk-alternate-agent-harbor-goose-reload-probe"
 PRIMARY_CURSOR_TOKEN = jwt_like_token("agent-harbor-cursor-primary")
 ALTERNATE_CURSOR_TOKEN = jwt_like_token("agent-harbor-cursor-alternate")
+PRIMARY_COPILOT_TOKEN = "github_pat_agent_harbor_copilot_primary"
+ALTERNATE_COPILOT_TOKEN = "github_pat_agent_harbor_copilot_alternate"
 
 SENSITIVE_PROVIDER_ENV = {
     "ANTHROPIC_API_KEY",
@@ -81,6 +83,9 @@ SENSITIVE_PROVIDER_ENV = {
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CODEX_API_KEY",
     "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_GITHUB_TOKEN",
+    "GIT_ASKPASS",
+    "GITHUB_ASKPASS",
     "CURSOR_API_KEY",
     "CURSOR_AUTH_TOKEN",
     "GEMINI_API_KEY",
@@ -208,6 +213,7 @@ class ProbeHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("content-type", content_type)
         self.send_header("content-length", str(len(body)))
+        self.send_header("x-github-request-id", "AH-PROBE")
         self.send_header("connection", "close")
         self.end_headers()
         self.wfile.write(body)
@@ -287,6 +293,11 @@ def cursor_inference_path(target: str) -> bool:
     return path.endswith("/agent.v1.AgentService/RunSSE") or path.endswith(
         "/agent.v1.AgentService/Run"
     )
+
+
+def copilot_inference_path(target: str) -> bool:
+    path = normalized_path(target)
+    return path.endswith("/models") or "chat/completions" in path or path.endswith("/responses")
 
 
 def normalized_path(target: str) -> str:
@@ -448,6 +459,74 @@ def cursor_success_response(path: str) -> tuple[str, bytes]:
         return ("application/connect+proto", body)
     if "/aiserver.v1." in request_path:
         return ("application/proto", b"")
+    return ("application/json", b"{}")
+
+
+def copilot_success_response(path: str) -> tuple[str, bytes]:
+    request_path = normalized_path(path)
+    if request_path.startswith("/copilot/mcp_registry"):
+        return ("application/json", b'{"mcp_registries":[]}')
+    if request_path.startswith("/copilot_internal/user"):
+        return (
+            "application/json",
+            json.dumps(
+                {
+                    "login": "agent-harbor",
+                    "chat_enabled": True,
+                    "copilot_plan": "individual",
+                    "access_type_sku": "pro",
+                    "token_based_billing": True,
+                    "restricted_telemetry": False,
+                    "endpoints": {
+                        "api": "https://api.individual.githubcopilot.com",
+                        "proxy": "https://api.individual.githubcopilot.com",
+                        "telemetry": "https://telemetry.individual.githubcopilot.com/telemetry",
+                    },
+                    "quota_snapshots": {
+                        "chat": {
+                            "entitlement": 1000,
+                            "remaining": 999,
+                            "percent_remaining": 99,
+                            "has_quota": True,
+                        },
+                        "premium_interactions": {
+                            "entitlement": 1000,
+                            "remaining": 999,
+                            "percent_remaining": 99,
+                            "has_quota": True,
+                        },
+                    },
+                }
+            ).encode(),
+        )
+    if request_path.startswith("/copilot_internal/managed_settings"):
+        return ("application/json", b"{}")
+    if request_path.startswith("/copilot_internal/content_exclusion"):
+        return ("application/json", b"[]")
+    if request_path.startswith("/agents/"):
+        return ("application/json", b'{"agents":[]}')
+    if request_path.endswith("/models"):
+        return (
+            "application/json",
+            json.dumps(
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "gpt-4o",
+                            "object": "model",
+                            "owned_by": "github-copilot",
+                        }
+                    ],
+                }
+            ).encode(),
+        )
+    if "chat/completions" in request_path:
+        return openai_compatible_success_response(path)
+    if request_path.endswith("/responses"):
+        return codex_success_response(path)
+    if "telemetry" in request_path:
+        return ("application/json", b"{}")
     return ("application/json", b"{}")
 
 
@@ -682,6 +761,22 @@ def write_cursor_config(path: Path) -> None:
                 "permissions": {"allow": ["Shell(*)"], "deny": []},
                 "network": {"useHttp1ForAgent": True},
                 "sandbox": {"mode": "disabled", "networkAccess": "allow_all"},
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+def write_copilot_config(path: Path, working_dir: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "trusted_folders": [".", str(working_dir)],
+                "storeTokenPlaintext": True,
+                "stream": False,
             },
             indent=2,
         )
@@ -1018,6 +1113,68 @@ def cursor_spec(work_dir: Path, cursor_bin: str) -> ProbeSpec:
     )
 
 
+def copilot_spec(work_dir: Path, copilot_bin: str) -> ProbeSpec:
+    home = work_dir / "home"
+    project_dir = work_dir / "project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    credential_path = home / ".copilot" / "agent-harbor-github-token.txt"
+    helper_path = home / ".copilot" / "agent-harbor-askpass.sh"
+    config_path = home / ".copilot" / "config.json"
+    write_plain_secret(credential_path, PRIMARY_COPILOT_TOKEN)
+    helper_path.parent.mkdir(parents=True, exist_ok=True)
+    helper_path.write_text(f"#!/bin/sh\ncat {sh_quote(str(credential_path))}\n")
+    helper_path.chmod(0o700)
+    write_copilot_config(config_path, project_dir)
+    return ProbeSpec(
+        agent="copilot",
+        binary_name=copilot_bin,
+        origin_hosts=[
+            "api.github.com",
+            "api.individual.githubcopilot.com",
+            "telemetry.individual.githubcopilot.com",
+        ],
+        route_hosts=[
+            "api.github.com",
+            "api.individual.githubcopilot.com",
+            "telemetry.individual.githubcopilot.com",
+        ],
+        credential_path=credential_path,
+        credential_writer=write_plain_secret,
+        primary_secret=PRIMARY_COPILOT_TOKEN,
+        alternate_secret=ALTERNATE_COPILOT_TOKEN,
+        is_inference_path=copilot_inference_path,
+        success_response=copilot_success_response,
+        inject_ca_args=["--inject-node-extra-ca", "--inject-curl-ca"],
+        use_node_connect_shim=False,
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "COPILOT_HOME": str(home / ".copilot"),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "COPILOT_API_URL": "https://api.individual.githubcopilot.com",
+            "COPILOT_AUTO_UPDATE": "false",
+            "GITHUB_ASKPASS": str(helper_path),
+            "NO_COLOR": "1",
+        },
+        command=[
+            copilot_bin,
+            "--prompt",
+            "Say hi.",
+            "--allow-all",
+            "--disable-builtin-mcps",
+            "--no-auto-update",
+            "--no-color",
+            "--stream",
+            "off",
+            "--output-format",
+            "json",
+            "--model",
+            "gpt-4o",
+        ],
+    )
+
+
 def find_binary(name: str, explicit: str | None = None) -> str:
     if explicit:
         path = Path(explicit)
@@ -1113,6 +1270,8 @@ def run_probe(args: argparse.Namespace) -> int:
         spec = goose_spec(work_root, find_binary("goose", args.agent_binary))
     elif args.agent == "cursor":
         spec = cursor_spec(work_root, find_binary("cursor-agent", args.agent_binary))
+    elif args.agent == "copilot":
+        spec = copilot_spec(work_root, find_binary("copilot", args.agent_binary))
     else:
         raise SystemExit(f"unsupported agent: {args.agent}")
 
@@ -1244,7 +1403,9 @@ def run_probe(args: argparse.Namespace) -> int:
     return 0
 
 
-def tail(value: str, limit: int = 4000) -> str:
+def tail(value: str | bytes, limit: int = 4000) -> str:
+    if isinstance(value, bytes):
+        value = value.decode(errors="replace")
     if len(value) <= limit:
         return value
     return value[-limit:]
@@ -1254,7 +1415,16 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "agent",
-        choices=["codex", "claude", "qwen", "gemini", "opencode", "goose", "cursor"],
+        choices=[
+            "codex",
+            "claude",
+            "qwen",
+            "gemini",
+            "opencode",
+            "goose",
+            "cursor",
+            "copilot",
+        ],
     )
     parser.add_argument("--agent-binary", help="Path to the agent binary.")
     parser.add_argument("--llm-api-proxy", help="Path to llm-api-proxy.")

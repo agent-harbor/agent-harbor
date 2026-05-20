@@ -3811,7 +3811,7 @@ probe-agent-credential-reload agent timeout="90" *args:
 
 # Run all currently implemented credential reload probes.
 probe-agent-credential-reload-all timeout="90" *args:
-    for agent in codex claude qwen gemini opencode goose cursor; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done
+    for agent in codex claude qwen gemini opencode goose cursor copilot; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done
 
 # Check for outdated dependencies
 outdated:
