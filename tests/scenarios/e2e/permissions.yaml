@@ -17,6 +17,15 @@ acp:
   capabilities:
     loadSession: true
 
+repo:
+  files:
+    - path: temp/a.tmp
+      contents: "delete me\n"
+    - path: temp/b.tmp
+      contents: "delete me too\n"
+    - path: temp/keep.txt
+      contents: "keep me\n"
+
 timeline:
   # Session start
   - sessionStart:
@@ -60,9 +69,18 @@ timeline:
       toolName: runCmd
       toolCallId: delete-temp-1
       args:
-        command: 'mkdir -p temp && find temp -maxdepth 1 -type f -name "*.tmp" -delete'
+        command: 'test -f temp/a.tmp && test -f temp/b.tmp && find temp -maxdepth 1 -type f -name "*.tmp" -delete && test ! -e temp/a.tmp && test ! -e temp/b.tmp && test -f temp/keep.txt && echo "Successfully deleted temporary files"'
         description: 'Delete temporary files'
-      result: 'Successfully deleted 5 temporary files'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "Successfully deleted temporary files\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: 'Successfully deleted temporary files'
       status: ok
 
   # Agent confirms completion

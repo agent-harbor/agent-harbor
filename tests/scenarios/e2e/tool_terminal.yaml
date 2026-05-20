@@ -7,6 +7,10 @@ tags: [e2e, live, tool_call, terminal, m23]
 acp:
   capabilities:
     loadSession: true
+repo:
+  files:
+    - path: config.json
+      contents: '{"name":"terminal-fixture","enabled":true}'
 timeline:
   - userInputs:
       - relativeTime: 0
@@ -26,7 +30,7 @@ timeline:
         events:
           - type: stdout
             timeMs: 100
-            content: 'total 12\ndrwxr-xr-x 2 user user 4096 Jan 15 10:00 .\ndrwxr-xr-x 3 user user 4096 Jan 15 09:00 ..\n-rw-r--r-- 1 user user   42 Jan 15 10:00 config.json\n'
+            content: 'config.json'
           - type: completion
             timeMs: 200
             exitCode: 0

@@ -6,7 +6,7 @@
 //! Implements file read/write operations for the test harness, with support for
 //! validation against scenario expectations.
 
-use ah_scenario_format::{AgentEditsData, FileReadSpec, TimelineEvent};
+use ah_scenario_format::{AgentEditsData, FileReadSpec, FileSeed, TimelineEvent};
 use anyhow::{Context, Result, bail};
 use serde_yaml::Value;
 use std::collections::{HashMap, HashSet};
@@ -23,8 +23,12 @@ pub struct FilesystemManager {
     /// Base directory for file operations
     base_dir: PathBuf,
 
-    /// Expected file contents from scenario (path → expected content)
-    /// Populated from agentFileReads events in the scenario timeline
+    /// Initial file contents from scenario (path → expected content).
+    ///
+    /// Populated from repo.files and agentFileReads events in the scenario
+    /// timeline. These files are written to the temporary workspace before the
+    /// agent runs so real filesystem tools and test-client file reads observe
+    /// the same scenario state.
     expected_files: HashMap<PathBuf, String>,
 
     /// Files written during test execution (path → content)
@@ -39,6 +43,27 @@ impl FilesystemManager {
             base_dir: base_dir.as_ref().to_path_buf(),
             expected_files: HashMap::new(),
             written_files: HashMap::new(),
+        }
+    }
+
+    /// Register initial repository files from scenario repo.files.
+    pub fn register_repo_files(&mut self, files: &[FileSeed]) {
+        for file in files {
+            let path = match self.resolve_path(Path::new(&file.path)) {
+                Ok(path) => path,
+                Err(e) => {
+                    warn!("Failed to resolve repo file path '{}': {}", file.path, e);
+                    continue;
+                }
+            };
+
+            let content = yaml_value_to_string(&file.contents);
+            debug!(
+                "Registering repo file: {} ({} bytes)",
+                path.display(),
+                content.len()
+            );
+            self.expected_files.insert(path, content);
         }
     }
 
@@ -151,11 +176,7 @@ impl FilesystemManager {
     /// that needs to be converted to a string representation.
     fn extract_expected_content(&self, spec: &FileReadSpec) -> String {
         match &spec.expected_content {
-            Some(Value::String(s)) => s.clone(),
-            Some(value) => {
-                // For non-string values (numbers, objects, etc.), convert to YAML string
-                serde_yaml::to_string(value).unwrap_or_else(|_| format!("{:?}", value))
-            }
+            Some(value) => yaml_value_to_string(value),
             None => {
                 // No expected content specified - use empty string
                 warn!(
@@ -356,6 +377,14 @@ fn normalize_tool_name(tool_name: &str) -> String {
         .collect()
 }
 
+fn yaml_value_to_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        // For non-string values (numbers, objects, etc.), convert to YAML string.
+        value => serde_yaml::to_string(value).unwrap_or_else(|_| format!("{:?}", value)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +418,40 @@ timeline:
 
         let materialized = tokio::fs::read_to_string(temp_dir.path().join("config.json")).await?;
         assert_eq!(materialized, r#"{"key": "value"}"#);
+
+        Ok(())
+    }
+
+    /// Tests repo.files are materialized as initial workspace fixtures.
+    #[tokio::test]
+    async fn test_materialize_repo_files_writes_nested_fixtures() -> Result<()> {
+        let temp_dir = tempfile::TempDir::new()?;
+        let scenario: ah_scenario_format::Scenario = serde_yaml::from_str(
+            r#"
+name: materialize_repo_files
+repo:
+  files:
+    - path: "config.json"
+      contents: '{"key": "value"}'
+    - path: "temp/a.tmp"
+      contents: "delete me"
+timeline: []
+"#,
+        )?;
+        let mut fs_mgr = FilesystemManager::new(temp_dir.path());
+
+        let repo_files = scenario
+            .repo
+            .as_ref()
+            .and_then(|repo| repo.files.as_deref())
+            .expect("scenario should include repo.files");
+        fs_mgr.register_repo_files(repo_files);
+        fs_mgr.materialize_expected_files().await?;
+
+        let config = tokio::fs::read_to_string(temp_dir.path().join("config.json")).await?;
+        assert_eq!(config, r#"{"key": "value"}"#);
+        let nested = tokio::fs::read_to_string(temp_dir.path().join("temp/a.tmp")).await?;
+        assert_eq!(nested, "delete me");
 
         Ok(())
     }

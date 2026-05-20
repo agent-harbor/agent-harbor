@@ -477,6 +477,9 @@ impl TestContext {
     pub fn new(scenario: ah_scenario_format::Scenario, config: TestConfig) -> Self {
         // Initialize filesystem manager and register expected files from scenario
         let mut filesystem_manager = filesystem::FilesystemManager::new(&config.working_directory);
+        if let Some(files) = scenario.repo.as_ref().and_then(|repo| repo.files.as_deref()) {
+            filesystem_manager.register_repo_files(files);
+        }
         let plain_events: Vec<ah_scenario_format::TimelineEvent> =
             scenario.timeline.iter().map(|t| t.event.clone()).collect();
         filesystem_manager.register_expected_files(&plain_events);
