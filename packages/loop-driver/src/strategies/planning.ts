@@ -57,6 +57,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+const INTERNAL_SCENARIO_ROLE_KEY = 'scenarioRole';
+const AGENT_OUTPUTS_RELATIVE_DIR = '.ah/loop-state/agent-outputs';
 
 // =============================================================================
 // Types
@@ -74,6 +76,125 @@ interface PhaseResult {
   /** Captured SSE events from the session — populated for the implementation phase
    *  so the meta-review metrics extractor can analyse the transcript. */
   events?: unknown[] | undefined;
+}
+
+function normalizeScenarioRolePart(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function milestoneScenarioRole(role: string, milestone: Milestone): string {
+  return `${normalizeScenarioRolePart(role)}_${normalizeScenarioRolePart(milestone.id)}`;
+}
+
+function reviewerScenarioRole(reviewerType: string, milestone: Milestone): string {
+  return `reviewer_${normalizeScenarioRolePart(reviewerType)}_${normalizeScenarioRolePart(milestone.id)}`;
+}
+
+function parseAcpCmdForScenarioRole(
+  command: string,
+  scenarioRole: string,
+): { binary: string; args: string[] } {
+  const parsed = parseAcpCmd(command);
+  const binaryName = path.basename(parsed.binary).toLowerCase();
+  if (binaryName !== 'mock-agent' && binaryName !== 'mock-agent.exe') {
+    return parsed;
+  }
+
+  const args: string[] = [];
+  for (let index = 0; index < parsed.args.length; index += 1) {
+    const arg = parsed.args[index];
+    if (!arg) {
+      continue;
+    }
+    if (arg === '--role') {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith('--role=')) {
+      continue;
+    }
+    args.push(arg);
+  }
+
+  args.push('--role', scenarioRole);
+  return { binary: parsed.binary, args };
+}
+
+function collectEventText(value: unknown, output: string[] = []): string[] {
+  if (typeof value === 'string') {
+    output.push(value);
+    return output;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectEventText(item, output);
+    }
+    return output;
+  }
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) {
+      collectEventText(child, output);
+    }
+  }
+  return output;
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface AgentOutputPath {
+  relative: string;
+  absolute: string;
+}
+
+function resolveWorkspaceRelativePath(workspace: string, relativePath: string): string {
+  const workspaceRoot = path.resolve(workspace);
+  const absolute = path.resolve(workspaceRoot, relativePath);
+  const relativeToRoot = path.relative(workspaceRoot, absolute);
+
+  if (relativeToRoot.startsWith('..') || path.isAbsolute(relativeToRoot)) {
+    throw new Error(`Loop-driver output path escapes workspace: ${relativePath}`);
+  }
+
+  return absolute;
+}
+
+function agentOutputPath(workspace: string, fileName: string): AgentOutputPath {
+  const relative = path.posix.join(AGENT_OUTPUTS_RELATIVE_DIR, fileName);
+  return {
+    relative,
+    absolute: resolveWorkspaceRelativePath(workspace, relative),
+  };
+}
+
+function coordinatorOutputPath(workspace: string, milestone: Milestone): AgentOutputPath {
+  const milestoneId = normalizeScenarioRolePart(milestone.id) || 'milestone';
+  return agentOutputPath(workspace, `${milestoneId}_coordinator_output.json`);
+}
+
+function reviewerOutputPath(
+  workspace: string,
+  reviewerType: string,
+  milestone: Milestone,
+): AgentOutputPath {
+  const milestoneId = normalizeScenarioRolePart(milestone.id) || 'milestone';
+  const reviewerId = normalizeScenarioRolePart(reviewerType) || 'reviewer';
+  return agentOutputPath(workspace, `${milestoneId}_reviewer_${reviewerId}_output.json`);
+}
+
+function supervisorDecisionPath(workspace: string, milestone: Milestone): AgentOutputPath {
+  const milestoneId = normalizeScenarioRolePart(milestone.id) || 'milestone';
+  return agentOutputPath(workspace, `${milestoneId}_supervisor_decision.json`);
 }
 
 /**
@@ -166,15 +287,15 @@ export class PlanningStrategy implements ExecutionStrategy {
     const statusFilePath = this.findStatusFilePath(config);
 
     try {
-      if (config.statusFilePath) {
+      if (config.statusFilePath || (await fileExists(statusFilePath))) {
         try {
-          statusFile = await parseStatusFileFromPath(config.statusFilePath);
+          statusFile = await parseStatusFileFromPath(statusFilePath);
           context.setCurrentMilestone(statusFile.document.currentMilestone);
           log(`Loaded status file, current milestone: ${statusFile.document.currentMilestone}`);
 
           // Record initial snapshot
           if (recorder) {
-            const content = await fs.readFile(config.statusFilePath, 'utf-8');
+            const content = await fs.readFile(statusFilePath, 'utf-8');
             await recorder.recordStatusFileSnapshot(content, 'initial');
           }
         } catch (error) {
@@ -698,7 +819,9 @@ export class PlanningStrategy implements ExecutionStrategy {
     );
 
     // Create task
-    const taskRequest = this.createTaskRequest(context, 'implementation', prompt);
+    const taskRequest = this.createTaskRequest(context, 'implementation', prompt, {
+      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole('implementation', milestone),
+    });
 
     if (recorder) {
       await recorder.recordApiRequest({
@@ -799,10 +922,16 @@ export class PlanningStrategy implements ExecutionStrategy {
     const { config, apiClient, recorder, emit } = context;
 
     // Build coordinator prompt
-    const prompt = this.buildCoordinatorPrompt(implResult, milestone);
+    const outputPath = coordinatorOutputPath(config.workspace, milestone);
+    await fs.mkdir(path.dirname(outputPath.absolute), { recursive: true });
+    await fs.rm(outputPath.absolute, { force: true });
+
+    const prompt = this.buildCoordinatorPrompt(implResult, milestone, outputPath.relative);
 
     // Create task
-    const taskRequest = this.createTaskRequest(context, 'coordinator', prompt);
+    const taskRequest = this.createTaskRequest(context, 'coordinator', prompt, {
+      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole('coordinator', milestone),
+    });
 
     if (recorder) {
       await recorder.recordApiRequest({
@@ -882,7 +1011,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     // Try to read coordinator output
     let output: string | undefined;
     try {
-      output = await fs.readFile('/tmp/coordinator_output.json', 'utf-8');
+      output = await fs.readFile(outputPath.absolute, 'utf-8');
     } catch {
       // Output file might not exist
     }
@@ -929,10 +1058,17 @@ export class PlanningStrategy implements ExecutionStrategy {
     log(`Running reviewer: ${reviewerType}`);
 
     // Build reviewer prompt
-    const prompt = this.buildReviewerPrompt(reviewerType, milestone);
+    const outputPath = reviewerOutputPath(config.workspace, reviewerType, milestone);
+    await fs.mkdir(path.dirname(outputPath.absolute), { recursive: true });
+    await fs.rm(outputPath.absolute, { force: true });
+
+    const prompt = this.buildReviewerPrompt(reviewerType, milestone, outputPath.relative);
 
     // Create task
-    const taskRequest = this.createTaskRequest(context, 'reviewer', prompt, { reviewerType });
+    const taskRequest = this.createTaskRequest(context, 'reviewer', prompt, {
+      reviewerType,
+      [INTERNAL_SCENARIO_ROLE_KEY]: reviewerScenarioRole(reviewerType, milestone),
+    });
 
     if (recorder) {
       await recorder.recordApiRequest({
@@ -1017,7 +1153,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     // Try to read reviewer output
     try {
-      const output = await fs.readFile('/tmp/reviewer_output.json', 'utf-8');
+      const output = await fs.readFile(outputPath.absolute, 'utf-8');
       return JSON.parse(output);
     } catch {
       return {
@@ -1040,11 +1176,22 @@ export class PlanningStrategy implements ExecutionStrategy {
   ): Promise<PhaseResult> {
     const { config, apiClient, recorder, emit } = context;
 
+    const decisionPath = supervisorDecisionPath(config.workspace, milestone);
+    await fs.mkdir(path.dirname(decisionPath.absolute), { recursive: true });
+    await fs.rm(decisionPath.absolute, { force: true });
+
     // Build supervisor prompt
-    const prompt = this.buildSupervisorPrompt(milestone, reviewOutputs, _statusFile);
+    const prompt = this.buildSupervisorPrompt(
+      milestone,
+      reviewOutputs,
+      _statusFile,
+      decisionPath.relative,
+    );
 
     // Create task
-    const taskRequest = this.createTaskRequest(context, 'supervisor', prompt);
+    const taskRequest = this.createTaskRequest(context, 'supervisor', prompt, {
+      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole('supervisor', milestone),
+    });
 
     if (recorder) {
       await recorder.recordApiRequest({
@@ -1124,9 +1271,9 @@ export class PlanningStrategy implements ExecutionStrategy {
     // Try to read supervisor output
     let output: string | undefined;
     try {
-      output = await fs.readFile('/tmp/supervisor_decision.json', 'utf-8');
+      output = await fs.readFile(decisionPath.absolute, 'utf-8');
     } catch {
-      // Output file might not exist
+      output = collectEventText(events).join('\n');
     }
 
     return {
@@ -1163,6 +1310,8 @@ export class PlanningStrategy implements ExecutionStrategy {
     extra?: Record<string, string>,
   ): CreateTaskRequest {
     const { config, state } = context;
+    const { [INTERNAL_SCENARIO_ROLE_KEY]: scenarioRoleOverride, ...labelExtras } = extra ?? {};
+    const scenarioRole = scenarioRoleOverride ?? role;
 
     return {
       prompt,
@@ -1181,7 +1330,7 @@ export class PlanningStrategy implements ExecutionStrategy {
           },
           ...(config.acpAgentCmd
             ? {
-                acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd),
+                acpStdioLaunchCommand: parseAcpCmdForScenarioRole(config.acpAgentCmd, scenarioRole),
               }
             : {}),
         },
@@ -1211,7 +1360,7 @@ export class PlanningStrategy implements ExecutionStrategy {
         role,
         iteration: String(state.iteration),
         strategy: 'PLANNING',
-        ...extra,
+        ...labelExtras,
       },
     };
   }
@@ -1264,7 +1413,9 @@ export class PlanningStrategy implements ExecutionStrategy {
       maxTokens: LEARNED_CONTEXT_DEFAULT_MAX_TOKENS,
     });
 
-    const taskRequest = this.createTaskRequest(context, 'synthesizer', synthPrompt);
+    const taskRequest = this.createTaskRequest(context, 'synthesizer', synthPrompt, {
+      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole('synthesizer', completedMilestone),
+    });
 
     if (recorder) {
       await recorder.recordApiRequest({ method: 'POST', url: '/tasks', body: taskRequest });
@@ -1408,7 +1559,11 @@ ${verification}
   /**
    * Builds the coordinator prompt.
    */
-  private buildCoordinatorPrompt(implResult: PhaseResult, milestone: Milestone): string {
+  private buildCoordinatorPrompt(
+    implResult: PhaseResult,
+    milestone: Milestone,
+    outputPath: string,
+  ): string {
     return `# Coordinator Review Task
 
 ## Context
@@ -1427,7 +1582,10 @@ Implementation session status: ${implResult.status}
 - documentation: Reviews documentation completeness
 
 ## Output Format
-Write a JSON file to /tmp/coordinator_output.json with this structure:
+Write a JSON file to this exact workspace-relative path:
+${outputPath}
+
+Use this structure:
 {
   "selectedReviewers": ["reviewer1", "reviewer2"],
   "reasoning": "explanation of why these reviewers were selected",
@@ -1447,7 +1605,11 @@ Or if abandoning:
   /**
    * Builds a reviewer prompt.
    */
-  private buildReviewerPrompt(reviewerType: string, milestone: Milestone): string {
+  private buildReviewerPrompt(
+    reviewerType: string,
+    milestone: Milestone,
+    outputPath: string,
+  ): string {
     const reviewerInstructions: Record<string, string> = {
       'code-quality': 'Review the code for style, patterns, and best practices. Fix any issues.',
       security: 'Review the code for security vulnerabilities. Fix any issues found.',
@@ -1467,7 +1629,10 @@ Reviewing changes for milestone ${milestone.id}: ${milestone.name}
 ${instructions}
 
 ## Output Format
-Write a JSON file to /tmp/reviewer_output.json with this structure:
+Write a JSON file to this exact workspace-relative path:
+${outputPath}
+
+Use this structure:
 {
   "reviewerType": "${reviewerType}",
   "fixesApplied": ["description of fix 1", "description of fix 2"],
@@ -1489,6 +1654,7 @@ Write a JSON file to /tmp/reviewer_output.json with this structure:
     milestone: Milestone,
     reviewOutputs: ReviewerOutput[],
     _statusFile: StatusFile,
+    decisionPath: string,
   ): string {
     const reviewSummary = reviewOutputs
       .map(
@@ -1520,7 +1686,10 @@ Evaluate the current state and decide the next action:
 6. **ABANDONED**: Task cannot be completed
 
 ## Output Format
-Write a JSON file to /tmp/supervisor_decision.json with this structure:
+Write a JSON file to this exact workspace-relative path:
+${decisionPath}
+
+Use this structure:
 {
   "decision": "CONTINUE_DEVELOPMENT | NEW_REVIEW_ROUND | MILESTONE_COMPLETE | DEVELOPMENT_COMPLETE | BLOCKED | ABANDONED",
   "reasoning": "detailed explanation of your decision"
@@ -1567,6 +1736,29 @@ Write a JSON file to /tmp/supervisor_decision.json with this structure:
         statusUpdates: parsed.statusUpdates,
       };
     } catch {
+      const decisions = [...output.matchAll(/^\s*Decision:\s*([A-Z_]+)\b/gim)]
+        .map(match => match[1])
+        .filter((decision): decision is SupervisorDecision =>
+          [
+            'CONTINUE_DEVELOPMENT',
+            'NEW_REVIEW_ROUND',
+            'MILESTONE_COMPLETE',
+            'DEVELOPMENT_COMPLETE',
+            'BLOCKED',
+            'ABANDONED',
+          ].includes(decision ?? ''),
+        );
+      const decision = decisions[decisions.length - 1];
+      if (decision) {
+        const reasoning =
+          output.match(/^\s*Reasoning:\s*(.+)$/im)?.[1]?.trim() ??
+          `Parsed ${decision} from supervisor transcript`;
+        return {
+          decision,
+          reasoning,
+        };
+      }
+
       return {
         decision: 'CONTINUE_DEVELOPMENT',
         reasoning: 'Default decision due to parse failure',

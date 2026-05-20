@@ -7,23 +7,23 @@
 //! ## Phases
 //!
 //! 1. **Record**: Run the multi-phase pipeline (same as ultimate_e2e) with
-//!    `recordings_dir` set in the server config. Collect session IDs and
-//!    event counts from the SSE stream.
+//!    `recordings_dir` set in the server config. Collect session IDs from
+//!    the REST API and verify stored event history for each session.
 //! 2. **Stop**: Shut down the orchestrator. Verify AHR files exist for
 //!    each session.
 //! 3. **Replay**: Start a new server with the same DB and recordings_dir.
-//!    Re-read events via SSE and verify they match the recorded count.
+//!    Re-read events via SSE and verify replay coverage.
 //!
 //! ## Architecture
 //!
 //! ```text
-//! Phase 1: POST /tasks → AgentHarborExecutor → Loop Driver → sessions → SSE
+//! Phase 1: POST /tasks → AgentHarborExecutor → Loop Driver → sessions
 //!          Server writes events.ahr per session in recordings_dir
 //!
 //! Phase 2: Server stops; SQLite + AHR files persist on disk
 //!
 //! Phase 3: New server (same DB + recordings_dir) → GET /sessions/{id}/events
-//!          Historical SSE stream replays events from AHR → verify counts match
+//!          Historical SSE stream replays events from AHR → verify replay coverage
 //! ```
 
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
@@ -48,6 +48,40 @@ use unified_e2e::test_prereqs::{
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/seeded-workspace")
+}
+
+fn create_dump_dir(suffix: &str) -> PathBuf {
+    let parent = std::env::var("AH_E2E_DUMP_DIR").unwrap_or_else(|_| "dumps".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = PathBuf::from(parent).join(format!("{}_{}_{}", stamp, std::process::id(), suffix));
+    std::fs::create_dir_all(&dir).expect("Failed to create dump dir");
+    dir
+}
+
+fn init_file_tracing(dump_dir: &Path) {
+    let log_path = dump_dir.join("test-tracing.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .unwrap_or_else(|e| {
+            panic!(
+                "Failed to open test tracing log {}: {e}",
+                log_path.display()
+            )
+        });
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(move || file.try_clone().expect("Failed to clone test tracing log"))
+        .with_ansi(false)
+        .try_init();
 }
 
 fn find_multi_phase_scenario() -> PathBuf {
@@ -82,11 +116,13 @@ async fn read_sse_events(http: &reqwest::Client, events_url: &str) -> String {
         tokio::time::timeout(Duration::from_secs(2), http.get(events_url).send()).await;
     let mut body = String::new();
     if let Ok(Ok(mut resp)) = sse_result {
-        let chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < chunk_deadline {
-            match tokio::time::timeout(Duration::from_millis(200), resp.chunk()).await {
+            match tokio::time::timeout(Duration::from_millis(500), resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => body.push_str(&String::from_utf8_lossy(&chunk)),
-                _ => break,
+                Ok(Ok(None)) | Ok(Err(_)) => break,
+                Err(_) if sse_data_line_count(&body) > 0 => break,
+                Err(_) => continue,
             }
         }
     }
@@ -97,23 +133,65 @@ fn sse_data_line_count(body: &str) -> usize {
     body.lines().filter(|l| l.starts_with("data: ")).count()
 }
 
-fn json_event_contains_marker(event: &serde_json::Value, marker: &str) -> bool {
-    match event {
-        serde_json::Value::String(value) => value.contains(marker),
-        serde_json::Value::Array(values) => {
-            bytes_field_to_string(event)
-                .map(|value| value.contains(marker))
-                .unwrap_or(false)
-                || values.iter().any(|value| json_event_contains_marker(value, marker))
+fn session_event_contains_completion_decision(event: &serde_json::Value) -> bool {
+    session_event_contains_completion_decision_with_depth(event, 0)
+}
+
+fn session_event_contains_completion_decision_with_depth(
+    event: &serde_json::Value,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+
+    match serde_json::from_value::<SessionEvent>(event.clone()) {
+        Ok(SessionEvent::ToolResult(result))
+            if result.tool_execution_id == b"start-loop-driver" =>
+        {
+            String::from_utf8_lossy(&result.tool_output).contains("DEVELOPMENT_COMPLETE")
         }
-        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
-            (matches!(key.as_str(), "message" | "content")
-                && bytes_field_to_string(value)
-                    .map(|value| value.contains(marker))
-                    .unwrap_or(false))
-                || json_event_contains_marker(value, marker)
-        }),
+        Ok(SessionEvent::ToolUse(tool)) if tool.tool_name == b"writeFile" => {
+            write_file_args_contain_supervisor_completion(&tool.tool_args)
+        }
+        Ok(SessionEvent::Log(log)) => {
+            String::from_utf8_lossy(&log.message).contains("Decision: DEVELOPMENT_COMPLETE")
+        }
+        Ok(SessionEvent::SubAgent(sub_agent)) => {
+            let inner_json = String::from_utf8_lossy(&sub_agent.inner_event);
+            match serde_json::from_str::<serde_json::Value>(&inner_json) {
+                Ok(inner) => session_event_contains_completion_decision_with_depth(
+                    &inner,
+                    depth.saturating_add(1),
+                ),
+                Err(_) => false,
+            }
+        }
         _ => false,
+    }
+}
+
+fn write_file_args_contain_supervisor_completion(tool_args: &[u8]) -> bool {
+    let Ok(args) = serde_json::from_slice::<serde_json::Value>(tool_args) else {
+        return false;
+    };
+
+    let Some(path) = args.get("path").and_then(|value| value.as_str()) else {
+        return false;
+    };
+    if !path.ends_with("_supervisor_decision.json") {
+        return false;
+    }
+
+    let Some(content) = args.get("content").and_then(|value| value.as_str()) else {
+        return false;
+    };
+    match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(decision) => {
+            decision.get("decision").and_then(|value| value.as_str())
+                == Some("DEVELOPMENT_COMPLETE")
+        }
+        Err(_) => false,
     }
 }
 
@@ -138,10 +216,27 @@ async fn read_history_summary(
     let body = resp.json::<serde_json::Value>().await.ok()?;
     let events = body["events"].as_array()?;
     let total = body["total_count"].as_u64().unwrap_or(events.len() as u64) as usize;
-    let contains_marker = events
-        .iter()
-        .any(|event| json_event_contains_marker(event, "DEVELOPMENT_COMPLETE"));
+    let contains_marker = events.iter().any(session_event_contains_completion_decision);
     Some((total, contains_marker))
+}
+
+async fn read_history_count_with_retry(
+    http: &reqwest::Client,
+    api_url: &str,
+    session_id: &str,
+) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last_count = 0;
+    while Instant::now() < deadline {
+        if let Some((count, _)) = read_history_summary(http, api_url, session_id).await {
+            last_count = count;
+            if count > 0 {
+                return count;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    last_count
 }
 
 async fn read_sse_events_for_sessions(
@@ -168,12 +263,145 @@ async fn read_sse_events_for_sessions(
     bodies
 }
 
-fn session_poll_signature(session_ids: &[String], event_counts: &HashMap<String, usize>) -> String {
+fn session_poll_signature(
+    session_ids: &[String],
+    event_counts: &HashMap<String, usize>,
+    session_statuses: &HashMap<String, String>,
+) -> String {
     let mut ids = session_ids.to_vec();
     ids.sort();
     let mut counts: Vec<_> = event_counts.iter().map(|(id, count)| (id.clone(), *count)).collect();
     counts.sort_by(|a, b| a.0.cmp(&b.0));
-    format!("{ids:?}:{counts:?}")
+    let mut statuses: Vec<_> = session_statuses
+        .iter()
+        .map(|(id, status)| (id.clone(), status.clone()))
+        .collect();
+    statuses.sort_by(|a, b| a.0.cmp(&b.0));
+    format!("{ids:?}:{counts:?}:{statuses:?}")
+}
+
+#[test]
+fn completion_detection_accepts_decision_evidence_and_rejects_prompt_options() {
+    use ah_rest_api_contract::{SessionLogLevel, SessionToolStatus};
+
+    let marker_event = serde_json::to_value(SessionEvent::tool_result_with_metrics(
+        "runCmd".to_string(),
+        "Loop driver emitted DEVELOPMENT_COMPLETE".to_string(),
+        "start-loop-driver".to_string(),
+        SessionToolStatus::Completed,
+        Some(0),
+        None,
+        None,
+        42,
+    ))
+    .expect("tool result should serialize");
+    let wrong_tool = serde_json::to_value(SessionEvent::tool_result_with_metrics(
+        "runCmd".to_string(),
+        "Loop driver emitted DEVELOPMENT_COMPLETE".to_string(),
+        "some-other-tool".to_string(),
+        SessionToolStatus::Completed,
+        Some(0),
+        None,
+        None,
+        43,
+    ))
+    .expect("tool result should serialize");
+    let missing_marker = serde_json::to_value(SessionEvent::tool_result_with_metrics(
+        "runCmd".to_string(),
+        "Loop driver is still running".to_string(),
+        "start-loop-driver".to_string(),
+        SessionToolStatus::Completed,
+        Some(0),
+        None,
+        None,
+        44,
+    ))
+    .expect("tool result should serialize");
+    let supervisor_decision_write = serde_json::to_value(SessionEvent::tool_use(
+        "writeFile".to_string(),
+        serde_json::json!({
+            "path": ".ah/loop-state/agent-outputs/m1_supervisor_decision.json",
+            "content": "{\n  \"decision\": \"DEVELOPMENT_COMPLETE\",\n  \"reasoning\": \"done\"\n}\n"
+        })
+        .to_string(),
+        "writeFile-0".to_string(),
+        SessionToolStatus::Started,
+        45,
+    ))
+    .expect("tool use should serialize");
+    let wrong_decision_file = serde_json::to_value(SessionEvent::tool_use(
+        "writeFile".to_string(),
+        serde_json::json!({
+            "path": ".ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json",
+            "content": "{\n  \"decision\": \"DEVELOPMENT_COMPLETE\"\n}\n"
+        })
+        .to_string(),
+        "writeFile-1".to_string(),
+        SessionToolStatus::Started,
+        46,
+    ))
+    .expect("tool use should serialize");
+    let supervisor_log = serde_json::to_value(SessionEvent::log(
+        SessionLogLevel::Info,
+        "Decision: DEVELOPMENT_COMPLETE".to_string(),
+        None,
+        47,
+    ))
+    .expect("log should serialize");
+    let sub_agent_supervisor_decision = serde_json::to_value(SessionEvent::sub_agent(
+        "supervisor-session".to_string(),
+        "manager-session".to_string(),
+        serde_json::to_string(&supervisor_decision_write).expect("inner event should serialize"),
+        48,
+    ))
+    .expect("sub-agent event should serialize");
+    let prompt_option_log = serde_json::to_value(SessionEvent::log(
+        SessionLogLevel::Info,
+        "4. **DEVELOPMENT_COMPLETE**: All milestones are complete".to_string(),
+        None,
+        49,
+    ))
+    .expect("log should serialize");
+
+    assert!(session_event_contains_completion_decision(&marker_event));
+    assert!(session_event_contains_completion_decision(
+        &supervisor_decision_write
+    ));
+    assert!(session_event_contains_completion_decision(&supervisor_log));
+    assert!(session_event_contains_completion_decision(
+        &sub_agent_supervisor_decision
+    ));
+    assert!(!session_event_contains_completion_decision(&wrong_tool));
+    assert!(!session_event_contains_completion_decision(&missing_marker));
+    assert!(!session_event_contains_completion_decision(
+        &wrong_decision_file
+    ));
+    assert!(!session_event_contains_completion_decision(
+        &prompt_option_log
+    ));
+}
+
+#[test]
+fn session_poll_signature_is_order_stable_and_status_aware() {
+    let session_ids = vec!["b".to_string(), "a".to_string()];
+    let reversed_session_ids = vec!["a".to_string(), "b".to_string()];
+    let event_counts = HashMap::from([("b".to_string(), 2), ("a".to_string(), 1)]);
+    let pending_statuses = HashMap::from([
+        ("b".to_string(), "completed".to_string()),
+        ("a".to_string(), "queued".to_string()),
+    ]);
+    let mut completed_statuses = pending_statuses.clone();
+    completed_statuses.insert("a".to_string(), "completed".to_string());
+
+    let pending_signature = session_poll_signature(&session_ids, &event_counts, &pending_statuses);
+    assert_eq!(
+        pending_signature,
+        session_poll_signature(&reversed_session_ids, &event_counts, &pending_statuses)
+    );
+    assert_ne!(
+        pending_signature,
+        session_poll_signature(&session_ids, &event_counts, &completed_statuses)
+    );
 }
 
 // =============================================================================
@@ -298,13 +526,8 @@ async fn start_rest_server_with_recording(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recording_replay_pipeline() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_test_writer()
-        .try_init();
+    let dump_dir = create_dump_dir("recording_replay");
+    init_file_tracing(&dump_dir);
 
     // =========================================================================
     // Step 0: Prerequisites
@@ -342,18 +565,6 @@ async fn test_recording_replay_pipeline() {
     let db_path = recording_temp.path().join("recording_replay.sqlite");
     let recordings_dir = recording_temp.path().join("recordings");
     std::fs::create_dir_all(&recordings_dir).expect("Failed to create recordings dir");
-
-    // Create dump directory for evidence capture.
-    let dump_dir = {
-        let parent = std::env::var("AH_E2E_DUMP_DIR").unwrap_or_else(|_| "dumps".to_string());
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let dir = PathBuf::from(parent).join(format!("{}_recording_replay", epoch));
-        std::fs::create_dir_all(&dir).expect("Failed to create dump dir");
-        dir
-    };
 
     let ah_log_file = dump_dir.join("ah-components.log");
     std::env::set_var("AH_LOG_FILE", &ah_log_file);
@@ -410,7 +621,9 @@ async fn test_recording_replay_pipeline() {
                 "binary": mock_agent_binary.to_string_lossy(),
                 "args": [
                     "--scenario", scenario_path.to_string_lossy(),
-                    "--disable-follower"
+                    "--disable-follower",
+                    "--grace-period-ms", "0",
+                    "--role", "manager_agent"
                 ]
             }
         }],
@@ -468,7 +681,8 @@ async fn test_recording_replay_pipeline() {
 
     const MIN_EXPECTED_SESSIONS: usize = 5;
     const SESSION_QUIET_PERIOD: Duration = Duration::from_millis(1500);
-    let deadline = Instant::now() + Duration::from_secs(90);
+    const PHASE1_TIMEOUT_SECS: u64 = 150;
+    let deadline = Instant::now() + Duration::from_secs(PHASE1_TIMEOUT_SECS);
     let mut found_development_complete = false;
     let mut session_ids: Vec<String> = Vec::new();
     for sid in initial_session_ids {
@@ -477,6 +691,7 @@ async fn test_recording_replay_pipeline() {
         }
     }
     let mut session_event_counts: HashMap<String, usize> = HashMap::new();
+    let mut session_statuses: HashMap<String, String> = HashMap::new();
     let mut last_poll_signature: Option<String> = None;
     let mut stable_since: Option<Instant> = None;
 
@@ -490,28 +705,38 @@ async fn test_recording_replay_pipeline() {
                                 info!("Phase 1: Discovered session: {}", id);
                                 session_ids.push(id.to_string());
                             }
+                            if let Some(status) = item["status"].as_str() {
+                                session_statuses
+                                    .insert(id.to_string(), status.to_ascii_lowercase());
+                            }
                         }
                     }
                 }
             }
         }
 
-        if let Some((count, contains_marker)) =
-            read_history_summary(&http, &api_url, &startup_session_id).await
-        {
-            session_event_counts.insert(startup_session_id.clone(), count);
-            if contains_marker && !found_development_complete {
-                info!(
-                    "Phase 1: Found DEVELOPMENT_COMPLETE in startup session {}",
-                    startup_session_id
-                );
-                found_development_complete = true;
+        for sid in &session_ids {
+            if let Some((count, contains_marker)) = read_history_summary(&http, &api_url, sid).await
+            {
+                session_event_counts.insert(sid.clone(), count);
+                if contains_marker && !found_development_complete {
+                    info!(
+                        "Phase 1: Found DEVELOPMENT_COMPLETE evidence in session {}",
+                        sid
+                    );
+                    found_development_complete = true;
+                }
             }
         }
 
         let enough_sessions = session_ids.len() >= MIN_EXPECTED_SESSIONS;
-        let signature = session_poll_signature(&session_ids, &session_event_counts);
-        if found_development_complete && enough_sessions {
+        let startup_session_completed = matches!(
+            session_statuses.get(&startup_session_id).map(String::as_str),
+            Some("completed")
+        );
+        let signature =
+            session_poll_signature(&session_ids, &session_event_counts, &session_statuses);
+        if found_development_complete && enough_sessions && startup_session_completed {
             if last_poll_signature.as_deref() == Some(signature.as_str()) {
                 let stable_from = stable_since.get_or_insert_with(Instant::now);
                 if stable_from.elapsed() >= SESSION_QUIET_PERIOD {
@@ -525,11 +750,14 @@ async fn test_recording_replay_pipeline() {
         }
         last_poll_signature = Some(signature);
 
-        if !(found_development_complete && enough_sessions) || stable_since.is_some() {
+        if !(found_development_complete && enough_sessions && startup_session_completed)
+            || stable_since.is_some()
+        {
             info!(
-                "Phase 1: Polling... sessions={}, development_complete={}, stable_for_ms={}, remaining={:.0}s",
+                "Phase 1: Polling... sessions={}, development_complete={}, startup_completed={}, stable_for_ms={}, remaining={:.0}s",
                 session_ids.len(),
                 found_development_complete,
+                startup_session_completed,
                 stable_since.map(|since| since.elapsed().as_millis()).unwrap_or(0),
                 (deadline - Instant::now()).as_secs_f64()
             );
@@ -545,7 +773,7 @@ async fn test_recording_replay_pipeline() {
 
     assert!(
         found_development_complete,
-        "DEVELOPMENT_COMPLETE not found after 90s. Sessions: {:?}, events: {:?}",
+        "DEVELOPMENT_COMPLETE not found after {PHASE1_TIMEOUT_SECS}s. Sessions: {:?}, events: {:?}",
         session_ids, session_event_counts
     );
 
@@ -556,21 +784,30 @@ async fn test_recording_replay_pipeline() {
         total_events
     );
 
-    // Record the SSE event counts for each session before shutdown.
+    // Record stored event counts for each session before shutdown. This is
+    // stronger than sampling live SSE streams here: the history endpoint reads
+    // the server's event store, while a late SSE subscription can miss
+    // live chunks or time out before the first keep-alive.
     let mut recorded_counts: HashMap<String, usize> = HashMap::new();
-    let live_sse_bodies = read_sse_events_for_sessions(&http, &api_url, &session_ids).await;
     for sid in &session_ids {
-        let body = live_sse_bodies.get(sid).map(String::as_str).unwrap_or("");
-        let count = sse_data_line_count(body);
+        let count = read_history_count_with_retry(&http, &api_url, sid).await;
         recorded_counts.insert(sid.clone(), count);
-        info!("Phase 1: session {} has {} SSE data lines", sid, count);
+        info!(
+            "Phase 1: session {} has {} stored history events",
+            sid, count
+        );
+        assert!(
+            count > 0,
+            "Session {} was listed by the server but had no stored event history",
+            sid
+        );
     }
+    let recorded_total_events: usize = recorded_counts.values().sum();
 
     // Stop every discovered session before tearing the server down. The replay
     // test intentionally records a bounded slice of the pipeline; it must still
     // terminate queued and running sessions deterministically so the test runner
-    // does not leak async tasks or subprocesses. The AHR file, not this sampled
-    // SSE count, is the ground truth for Phase 2 and replay assertions.
+    // does not leak async tasks or subprocesses.
     for sid in &session_ids {
         let resp = http
             .post(format!("{}/sessions/{}/stop", api_url, sid))
@@ -589,7 +826,7 @@ async fn test_recording_replay_pipeline() {
     info!(
         "Phase 1 complete: {} sessions, {} total events, DEVELOPMENT_COMPLETE found",
         session_ids.len(),
-        total_events
+        recorded_total_events
     );
 
     // =========================================================================
@@ -632,9 +869,9 @@ async fn test_recording_replay_pipeline() {
     );
 
     // Verify per-session AHR files. Every discovered session has at least the
-    // queued status event in its SSE history; recording must persist that event
-    // too. Phase 1 stops every discovered session before shutdown, so every AHR
-    // file must also contain a terminal status at verification time.
+    // queued status event in stored history; recording must persist that
+    // event too. Phase 1 stops every discovered session before shutdown, so
+    // every AHR file must also contain a terminal status at verification time.
     let mut sessions_with_ahr = 0;
     let mut ahr_event_counts: HashMap<String, usize> = HashMap::new();
     for sid in &session_ids {
@@ -642,12 +879,12 @@ async fn test_recording_replay_pipeline() {
         let recorded_count = recorded_counts.get(sid).copied().unwrap_or(0);
         assert!(
             recorded_count > 0,
-            "Session {} was listed by the server but had no SSE history",
+            "Session {} was listed by the server but had no stored event history",
             sid
         );
         assert!(
             events_ahr.exists(),
-            "Session {} had {} SSE events but no persisted AHR file at {}",
+            "Session {} had {} stored history events but no persisted AHR file at {}",
             sid,
             recorded_count,
             events_ahr.display()
@@ -677,7 +914,7 @@ async fn test_recording_replay_pipeline() {
 
         assert!(
             ahr_count >= recorded_count,
-            "Session {} AHR should contain at least the {} events observed via SSE before stop, got {}",
+            "Session {} AHR should contain at least the {} events observed via stored history before stop, got {}",
             sid,
             recorded_count,
             ahr_count
@@ -992,7 +1229,7 @@ async fn test_recording_replay_pipeline() {
     info!(
         "  Phase 1 (Record): {} sessions, {} total events, DEVELOPMENT_COMPLETE found",
         session_ids.len(),
-        total_events
+        recorded_total_events
     );
     info!(
         "  Phase 2 (Stop):   {} AHR files ({}/{} sessions), DB {} bytes",
@@ -1034,13 +1271,8 @@ fn find_extended_pipeline_scenario() -> PathBuf {
 /// - Rework cycle events are preserved
 #[tokio::test(flavor = "multi_thread")]
 async fn test_extended_pipeline_recording() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_test_writer()
-        .try_init();
+    let dump_dir = create_dump_dir("extended_pipeline");
+    init_file_tracing(&dump_dir);
 
     // Prerequisites
     let scenario_path = find_extended_pipeline_scenario();
@@ -1077,16 +1309,9 @@ async fn test_extended_pipeline_recording() {
     setup_local_follower_workspaces(temp_dir.path(), &workspace_dir)
         .expect("configure local follower workspaces");
 
-    let dump_dir = PathBuf::from(format!(
-        "dumps/{}_extended_pipeline",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    ));
-    std::fs::create_dir_all(&dump_dir).ok();
-
     // Phase 1: Run the extended pipeline
+    let ah_log_file = dump_dir.join("ah-components.log");
+    std::env::set_var("AH_LOG_FILE", &ah_log_file);
     info!("Phase 1: Starting extended pipeline (3 milestones, review rejection)");
 
     let mut proxy = ProxyHandle::start_with_log_dir(&scenario_path, &dump_dir)
@@ -1116,7 +1341,8 @@ async fn test_extended_pipeline_recording() {
                 "binary": mock_agent_binary.to_string_lossy(),
                 "args": [
                     "--scenario", scenario_path.to_string_lossy(),
-                    "--disable-follower"
+                    "--disable-follower",
+                    "--grace-period-ms", "0"
                 ]
             }
         }],

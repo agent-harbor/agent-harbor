@@ -25,13 +25,21 @@ server:
   roles:
     manager_agent:
       llmApiStyle: anthropic
-    implementation:
+    implementation_m0:
       llmApiStyle: anthropic
-    coordinator:
+    implementation_m1:
       llmApiStyle: anthropic
-    reviewer_code_quality:
+    coordinator_m0:
       llmApiStyle: anthropic
-    supervisor:
+    coordinator_m1:
+      llmApiStyle: anthropic
+    reviewer_code_quality_m0:
+      llmApiStyle: anthropic
+    reviewer_code_quality_m1:
+      llmApiStyle: anthropic
+    supervisor_m0:
+      llmApiStyle: anthropic
+    supervisor_m1:
       llmApiStyle: anthropic
 
 timeline:
@@ -101,7 +109,7 @@ timeline:
   # The implementation agent reads Feature.milestones.org, creates
   # greeting.py and test_greeting.py, then runs pytest.
 
-  - role: implementation
+  - role: implementation_m0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -115,7 +123,7 @@ timeline:
 
               Let me implement the greeting module first.
 
-  - role: implementation
+  - role: implementation_m0
     agentToolUse:
       toolName: writeFile
       args:
@@ -128,7 +136,7 @@ timeline:
               """Return a greeting for the given name."""
               return f"Hello, {name}!"
 
-  - role: implementation
+  - role: implementation_m0
     agentToolUse:
       toolName: writeFile
       args:
@@ -145,20 +153,20 @@ timeline:
           def test_greet_empty_name():
               assert greet("") == "Hello, !"
 
-  - role: implementation
+  - role: implementation_m0
     llmResponse:
       - assistant:
           - relativeTime: 100
             content: |
               Files created. Now I'll run the test suite to verify everything passes.
 
-  - role: implementation
+  - role: implementation_m0
     agentToolUse:
       toolName: runCmd
       args:
         cmd: 'ah agent followers run --repo . --fence --all -- ''python -m pytest tests/test_greeting.py -v && mkdir -p .ah/follower-tests && touch ".ah/follower-tests/${AH_FLEET_HOST_NAME}-greeting.passed"'''
 
-  - role: implementation
+  - role: implementation_m0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -169,7 +177,7 @@ timeline:
               - pytest reports 2 passed, 0 failed
 
               The greeting module is ready for code review.
-  - role: implementation
+  - role: implementation_m0
     complete: true
 
   # =============================================================
@@ -179,7 +187,7 @@ timeline:
   # The coordinator analyzes the implementation changes and selects
   # the appropriate reviewer(s).
 
-  - role: coordinator
+  - role: coordinator_m0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -195,7 +203,18 @@ timeline:
 
               Outcome: request_reviews
               Reviewers: [{"type": "code_quality", "priority": "normal", "reason": "New module with tests, standard review"}]
-  - role: coordinator
+  - role: coordinator_m0
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m0_coordinator_output.json'
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "M0 is a small, self-contained module with tests; code-quality review is sufficient.",
+            "abandoned": false
+          }
+  - role: coordinator_m0
     complete: true
 
   # =============================================================
@@ -204,7 +223,7 @@ timeline:
   #
   # The reviewer examines the code and approves.
 
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -226,7 +245,19 @@ timeline:
               Fixes: []
               Blocking issues: []
               Comments: Clean implementation following Python best practices.
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m0
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m0_reviewer_code_quality_output.json'
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+  - role: reviewer_code_quality_m0
     complete: true
 
   # =============================================================
@@ -244,7 +275,7 @@ timeline:
   # The supervisor requests feedback from the user, then decides
   # to continue development with M1.
 
-  - role: supervisor
+  - role: supervisor_m0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -262,7 +293,7 @@ timeline:
               function returns 'Hello, {name}!' as specified. Shall I proceed to
               M1 (Farewell Module)?"
 
-  - role: supervisor
+  - role: supervisor_m0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -272,10 +303,20 @@ timeline:
               M0 is complete. M1 (Farewell Module) is the next milestone in
               Feature.milestones.org. Advancing to the next milestone.
 
-              Decision: CONTINUE_DEVELOPMENT
+              Decision: MILESTONE_COMPLETE
               Reasoning: M0 approved by reviewer and confirmed by user.
               Next milestone: M1 (Farewell Module)
-  - role: supervisor
+  - role: supervisor_m0
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m0_supervisor_decision.json'
+        content: |
+          {
+            "decision": "MILESTONE_COMPLETE",
+            "reasoning": "M0 approved by reviewer and confirmed by user."
+          }
+  - role: supervisor_m0
     complete: true
 
   # =============================================================
@@ -284,7 +325,7 @@ timeline:
   #
   # The implementation agent creates farewell.py and its tests.
 
-  - role: implementation
+  - role: implementation_m1
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -296,7 +337,7 @@ timeline:
 
               Implementing now.
 
-  - role: implementation
+  - role: implementation_m1
     agentToolUse:
       toolName: writeFile
       args:
@@ -309,7 +350,7 @@ timeline:
               """Return a farewell message for the given name."""
               return f"Goodbye, {name}!"
 
-  - role: implementation
+  - role: implementation_m1
     agentToolUse:
       toolName: writeFile
       args:
@@ -326,20 +367,20 @@ timeline:
           def test_farewell_empty_name():
               assert farewell("") == "Goodbye, !"
 
-  - role: implementation
+  - role: implementation_m1
     llmResponse:
       - assistant:
           - relativeTime: 100
             content: |
               Files created. Running the full test suite for M1.
 
-  - role: implementation
+  - role: implementation_m1
     agentToolUse:
       toolName: runCmd
       args:
         cmd: 'ah agent followers run --repo . --fence --all -- ''python -m pytest tests/test_farewell.py -v && mkdir -p .ah/follower-tests && touch ".ah/follower-tests/${AH_FLEET_HOST_NAME}-farewell.passed"'''
 
-  - role: implementation
+  - role: implementation_m1
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -350,14 +391,14 @@ timeline:
               - pytest reports 2 passed, 0 failed
 
               The farewell module is ready for code review.
-  - role: implementation
+  - role: implementation_m1
     complete: true
 
   # =============================================================
   # Phase 7: Coordinator Agent — M1 Review Assignment
   # =============================================================
 
-  - role: coordinator
+  - role: coordinator_m1
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -373,14 +414,25 @@ timeline:
 
               Outcome: request_reviews
               Reviewers: [{"type": "code_quality", "priority": "normal", "reason": "New farewell module, standard review"}]
-  - role: coordinator
+  - role: coordinator_m1
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m1_coordinator_output.json'
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "M1 follows the M0 module pattern and only needs code-quality review.",
+            "abandoned": false
+          }
+  - role: coordinator_m1
     complete: true
 
   # =============================================================
   # Phase 8: Code Quality Reviewer — M1 Review
   # =============================================================
 
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m1
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -400,7 +452,19 @@ timeline:
               Fixes: []
               Blocking issues: []
               Comments: Consistent with M0 patterns. Both modules follow the same conventions.
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m1
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json'
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+  - role: reviewer_code_quality_m1
     complete: true
 
   # =============================================================
@@ -410,7 +474,7 @@ timeline:
   # All milestones are complete. The supervisor marks the initiative
   # as DEVELOPMENT_COMPLETE.
 
-  - role: supervisor
+  - role: supervisor_m1
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -431,7 +495,17 @@ timeline:
               Decision: DEVELOPMENT_COMPLETE
               Reasoning: Both milestones (M0, M1) implemented, reviewed, and approved.
               All deliverables met. Initiative is complete.
-  - role: supervisor
+  - role: supervisor_m1
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m1_supervisor_decision.json'
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "Both milestones (M0, M1) implemented, reviewed, and approved."
+          }
+  - role: supervisor_m1
     complete: true
 
 expect:

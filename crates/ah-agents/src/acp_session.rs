@@ -75,6 +75,33 @@ use crate::terminal_interceptor::intercept_terminal_create;
 /// This simplifies the complex nested type used for push-mode event delivery.
 type SinkList = Arc<Mutex<Vec<Box<dyn AgentActivitySink<SessionEvent>>>>>;
 
+fn resolve_acp_file_path(workspace_dir: &Option<PathBuf>, path_str: &str) -> PathBuf {
+    let path = std::path::Path::new(path_str);
+    if path.is_relative() {
+        workspace_dir
+            .as_ref()
+            .cloned()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"))
+            .join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn write_acp_text_file(
+    workspace_dir: &Option<PathBuf>,
+    path_str: &str,
+    content: &str,
+) -> std::io::Result<PathBuf> {
+    let full_path = resolve_acp_file_path(workspace_dir, path_str);
+    if let Some(parent) = full_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&full_path, content)?;
+    Ok(full_path)
+}
+
 /// Configuration for an ACP agent session.
 #[derive(Debug, Clone)]
 pub struct AcpSessionConfig {
@@ -1636,25 +1663,12 @@ impl AcpAgentSession {
                             params.get("path").and_then(|p| p.as_str()),
                             params.get("content").and_then(|c| c.as_str()),
                         ) {
-                            // Resolve relative paths against the workspace directory.
-                            // This is essential for `in_place` working copy mode where
-                            // the agent sends relative paths like ".fs_test_marker".
-                            let path = std::path::Path::new(path_str);
-                            let full_path = if path.is_relative() {
-                                workspace_dir
-                                    .as_ref()
-                                    .cloned()
-                                    .or_else(|| std::env::current_dir().ok())
-                                    .unwrap_or_else(|| PathBuf::from("/"))
-                                    .join(path)
-                            } else {
-                                path.to_path_buf()
-                            };
-                            match std::fs::write(&full_path, content) {
-                                Ok(()) => {
+                            match write_acp_text_file(workspace_dir, path_str, content) {
+                                Ok(full_path) => {
                                     debug!(session_id = %session_id, path = %full_path.display(), "Wrote file");
                                 }
                                 Err(e) => {
+                                    let full_path = resolve_acp_file_path(workspace_dir, path_str);
                                     tracing::error!(
                                         session_id = %session_id,
                                         path = %full_path.display(),
@@ -2214,6 +2228,45 @@ mod tests {
         assert_eq!(config.protocol_version, 1);
         assert_eq!(config.pty_cols, 120);
         assert_eq!(config.pty_rows, 40);
+    }
+
+    #[test]
+    fn acp_text_file_write_creates_nested_workspace_parents() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let workspace_dir = Some(temp_dir.path().to_path_buf());
+        let full_path = write_acp_text_file(
+            &workspace_dir,
+            ".ah/loop-state/agent-outputs/m0_supervisor_decision.json",
+            r#"{"decision":"MILESTONE_COMPLETE"}"#,
+        )
+        .expect("write nested output file");
+
+        assert_eq!(
+            full_path,
+            temp_dir.path().join(".ah/loop-state/agent-outputs/m0_supervisor_decision.json")
+        );
+        assert_eq!(
+            std::fs::read_to_string(full_path).expect("read nested output file"),
+            r#"{"decision":"MILESTONE_COMPLETE"}"#
+        );
+    }
+
+    #[test]
+    fn acp_text_file_write_preserves_absolute_paths() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let absolute_path = temp_dir.path().join("nested/absolute-output.json");
+        let full_path = write_acp_text_file(
+            &Some(PathBuf::from("/workspace/ignored")),
+            absolute_path.to_str().expect("utf-8 path"),
+            "absolute",
+        )
+        .expect("write absolute output file");
+
+        assert_eq!(full_path, absolute_path);
+        assert_eq!(
+            std::fs::read_to_string(full_path).expect("read absolute output file"),
+            "absolute"
+        );
     }
 
     /// Verifies session creation initializes with correct ID and state.
