@@ -1386,7 +1386,13 @@ fn is_subsequence(needle: &[String], haystack: &[String]) -> bool {
 }
 
 fn normalize_tool_name(tool_name: &str) -> String {
-    tool_name
+    // Canonicalize capability aliases first so the same logical tool compares
+    // equal across agents and platforms — claude-code-acp advertises `Bash` on
+    // POSIX but `PowerShell` on Windows, and Codex's shell tool is
+    // `exec_command` or `shell_command` depending on its version. The profile
+    // builds expectations with the canonical name; the observed session files
+    // carry whatever the live agent emitted.
+    ToolProfiles::canonical_capability_name(tool_name)
         .chars()
         .filter(|c| *c != '_' && *c != '-')
         .flat_map(char::to_lowercase)
