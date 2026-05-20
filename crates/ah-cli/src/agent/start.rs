@@ -4119,13 +4119,23 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
 fn prepend_path_var(var: &str, shim_path: &Path) -> String {
     let shim = shim_path.to_string_lossy();
     let existing = std::env::var(var).unwrap_or_default();
-    if existing.split(':').any(|entry| entry == shim) {
+    // `PATH` uses the platform path-list separator (`;` on Windows, `:` on
+    // POSIX). The library-injection variables (`LD_PRELOAD`,
+    // `DYLD_INSERT_LIBRARIES`) are POSIX-only and always use `:`. Using `:`
+    // unconditionally on Windows produces a corrupt joined entry such as
+    // `D:\...\debug:C:\WINDOWS\system32`, so pick the separator per variable.
+    let sep = if var.eq_ignore_ascii_case("PATH") {
+        if cfg!(windows) { ';' } else { ':' }
+    } else {
+        ':'
+    };
+    if existing.split(sep).any(|entry| entry == shim) {
         return existing;
     }
     if existing.is_empty() {
         shim.into_owned()
     } else {
-        format!("{shim}:{existing}")
+        format!("{shim}{sep}{existing}")
     }
 }
 

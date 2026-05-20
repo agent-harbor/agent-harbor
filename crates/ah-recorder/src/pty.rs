@@ -56,6 +56,53 @@ pub enum PtyEvent {
     Error(String),
 }
 
+/// Wait for a Windows process to exit by PID and return its exit code.
+///
+/// Used by the PTY recorder's child-exit watchdog. ConPTY does not reliably
+/// close the master reader when a headless child exits, so the capture thread
+/// can block forever in `read()`. This independently observes the OS process
+/// handle and lets the recorder shut down promptly.
+///
+/// Returns `0` if the process handle cannot be opened (already reaped) or the
+/// exit code cannot be retrieved — the recorder only needs *that* the child
+/// exited, and a missing-handle outcome still means it is gone.
+#[cfg(windows)]
+fn wait_for_windows_process_exit(pid: u32) -> u32 {
+    use winapi::shared::winerror::WAIT_TIMEOUT;
+    use winapi::um::handleapi::CloseHandle;
+    use winapi::um::processthreadsapi::{GetExitCodeProcess, OpenProcess};
+    use winapi::um::synchapi::WaitForSingleObject;
+    use winapi::um::winbase::INFINITE;
+    use winapi::um::winnt::{PROCESS_QUERY_INFORMATION, SYNCHRONIZE};
+
+    // SAFETY: OpenProcess is a well-formed call; the returned handle (if any)
+    // is closed below before this function returns.
+    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return 0;
+    }
+
+    // SAFETY: `handle` is a valid process handle obtained above.
+    let exit_code = unsafe {
+        if WaitForSingleObject(handle, INFINITE) == WAIT_TIMEOUT {
+            // INFINITE never times out; treat the impossible case as "exited".
+            0
+        } else {
+            let mut code: u32 = 0;
+            if GetExitCodeProcess(handle, &mut code) != 0 {
+                code
+            } else {
+                0
+            }
+        }
+    };
+    // SAFETY: `handle` is valid and not used after this call.
+    unsafe {
+        CloseHandle(handle);
+    }
+    exit_code
+}
+
 /// PTY recorder that spawns a command under a PTY and captures output
 ///
 /// The recorder runs in a background thread and sends events through a channel.
@@ -130,6 +177,27 @@ impl PtyRecorder {
         cmd_builder.args(args);
         if let Ok(cwd) = std::env::current_dir() {
             cmd_builder.cwd(cwd.as_os_str());
+        }
+
+        // Inherit the launching process's environment.
+        //
+        // `CommandBuilder::new` seeds its environment via portable-pty's
+        // `get_base_env()`. On Windows that function does NOT simply inherit
+        // the parent process environment: it starts from `std::env::vars_os()`
+        // but then *overrides* every variable with values read from the
+        // `HKLM`/`HKCU` registry `Environment` keys (including `PATH`). Any
+        // `PATH` entries injected into the current process at runtime — e.g.
+        // the dev-environment toolchain directories prepended by `env.ps1` —
+        // are therefore discarded, and PTY-launched children fall back to the
+        // stale registry `PATH`.
+        //
+        // Re-applying every variable from the actual process environment via
+        // `env()` overrides the registry-derived base env so the child
+        // genuinely inherits the launching process's environment. This is a
+        // no-op semantically on Unix (the values match `vars_os`) and fixes
+        // the lost-`PATH` bug on Windows.
+        for (key, value) in std::env::vars_os() {
+            cmd_builder.env(key, value);
         }
 
         // Set environment variables
@@ -388,6 +456,36 @@ impl PtyRecorder {
             master: self.master.clone(),
             tx: self.tx.clone(),
         };
+
+        // On Windows, portable-pty's ConPTY backend does not reliably deliver
+        // EOF on the master reader when a headless child process exits: the
+        // ConPTY keeps the output pipe open, so the capture thread's blocking
+        // `read()` never returns and the recorder hangs forever waiting for a
+        // `PtyEvent::Exit` that is never produced. (POSIX PTYs deliver EOF or
+        // a `WouldBlock` that the loop already handles, so this is a
+        // Windows-only hazard.)
+        //
+        // Spawn a dedicated watchdog that waits on the child process by PID
+        // and emits `PtyEvent::Exit` as soon as it terminates. This guarantees
+        // the recorder's event loop sees the exit and shuts down even if the
+        // capture thread is still blocked in `read()`. The capture thread's
+        // own exit detection remains the primary path on POSIX.
+        #[cfg(windows)]
+        {
+            if let Some(pid) = self.child.process_id() {
+                let watchdog_tx = self.tx.clone();
+                thread::spawn(move || {
+                    let exit_code = wait_for_windows_process_exit(pid);
+                    debug!(
+                        pid,
+                        exit_code, "Windows child-exit watchdog observed process exit"
+                    );
+                    let _ = watchdog_tx.send(PtyEvent::Exit {
+                        code: Some(exit_code),
+                    });
+                });
+            }
+        }
 
         let handle = thread::spawn(move || {
             // Catch panics to prevent silent thread exits
@@ -929,11 +1027,42 @@ impl RecordingSession {
 
     /// Finalize the recording session
     pub async fn finalize(mut self) -> Result<()> {
-        // Wait for recorder thread to finish
+        // Wait for the recorder (PTY capture) thread to finish.
+        //
+        // The capture thread normally exits on its own once the child closes
+        // the PTY. On Windows, however, ConPTY may keep the master reader
+        // blocked in `read()` even after the child process has exited (see the
+        // child-exit watchdog in `start_capture_and_get_killer`). In that
+        // situation the recorder's event loop has already observed
+        // `PtyEvent::Exit` via the watchdog and the recording is complete, but
+        // a plain `join()` here would hang forever on the stuck thread.
+        //
+        // Join with a bounded wait: the capture thread is detached if it does
+        // not finish promptly. The recording payload has already been written
+        // (the capture thread only forwards PTY bytes through the event
+        // channel; it does not own the AHR writer), so dropping the handle is
+        // safe — the orphaned thread is reclaimed when the process exits.
         if let Some(handle) = self.recorder_thread.take() {
-            handle
-                .join()
-                .map_err(|e| anyhow::anyhow!("Recorder thread panicked: {:?}", e))??;
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let join_thread = thread::spawn(move || {
+                let _ = done_tx.send(handle.join());
+            });
+            match done_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(join_result) => {
+                    let _ = join_thread.join();
+                    join_result
+                        .map_err(|e| anyhow::anyhow!("Recorder thread panicked: {:?}", e))??;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    debug!(
+                        "Recorder capture thread did not finish within timeout; \
+                         detaching it (child already exited)"
+                    );
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = join_thread.join();
+                }
+            }
         }
 
         // Finalize writer (only if writer exists)
