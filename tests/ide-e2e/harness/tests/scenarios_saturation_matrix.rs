@@ -361,8 +361,15 @@ async fn run_scenario_case(case: &ScenarioCase) -> Result<ObservedCoverage> {
         .await?;
     }
 
-    let history =
-        task_history_observing(&harness, &posted.task_id, 1, case.history_snippets, false).await?;
+    let required_history_snippets = required_history_snippets(case);
+    let history = task_history_observing(
+        &harness,
+        &posted.task_id,
+        1,
+        &required_history_snippets,
+        false,
+    )
+    .await?;
     let sessions = task_sessions(&harness, &posted.task_id).await?;
 
     let emacs = run_emacs_scenario_surface_state(
@@ -642,6 +649,26 @@ fn session_for_text(history: &TaskHistoryBySession, needle: &str) -> Result<Stri
         .iter()
         .find_map(|(session_id, text)| text.contains(needle).then(|| session_id.clone()))
         .with_context(|| format!("finding session containing {needle:?}"))
+}
+
+fn required_history_snippets(case: &ScenarioCase) -> Vec<&'static str> {
+    let mut snippets = Vec::new();
+    for snippet in case.history_snippets {
+        push_unique_snippet(&mut snippets, snippet);
+    }
+    for check in case.stream_checks {
+        push_unique_snippet(&mut snippets, check.session_text);
+        for snippet in check.surface_snippets {
+            push_unique_snippet(&mut snippets, snippet);
+        }
+    }
+    snippets
+}
+
+fn push_unique_snippet(snippets: &mut Vec<&'static str>, candidate: &'static str) {
+    if !snippets.contains(&candidate) {
+        snippets.push(candidate);
+    }
 }
 
 fn visible_timeline_text(panel: &SidePanel) -> String {

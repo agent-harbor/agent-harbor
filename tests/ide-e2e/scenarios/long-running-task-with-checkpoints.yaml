@@ -36,14 +36,17 @@ timeline:
       - assistant:
           - relativeTime: 20
             content: 'Checkpoint phase 1 complete: design recorded.'
-  - status: checkpoint_design_complete
-  - baseTimeDelta: 250
+  - role: implementation
+    status: checkpoint_design_complete
+  - role: implementation
+    baseTimeDelta: 250
   - role: implementation
     llmResponse:
       - assistant:
           - relativeTime: 320
             content: 'Checkpoint phase 2 complete: implementation recorded.'
-  - status: checkpoint_implementation_complete
+  - role: implementation
+    status: checkpoint_implementation_complete
   - role: implementation
     agentEdits:
       files:
@@ -67,7 +70,8 @@ timeline:
       - assistant:
           - relativeTime: 500
             content: 'Checkpoint phase 3 complete: review accepted all prior checkpoints.'
-  - status: checkpoint_review_complete
+  - role: supervisor
+    status: checkpoint_review_complete
   - complete: true
 
 editorAssertions:

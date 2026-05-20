@@ -36,9 +36,12 @@ timeline:
       - assistant:
           - relativeTime: 20
             content: 'Heartbeat phase started; the editor should show the anti-halting heartbeat.'
-  - log: 'heartbeat pending response after 30s'
-  - status: heartbeat_waiting
-  - baseTimeDelta: 750
+  - role: implementation
+    log: 'heartbeat pending response after 30s'
+  - role: implementation
+    status: heartbeat_waiting
+  - role: implementation
+    baseTimeDelta: 750
   - role: implementation
     llmResponse:
       - assistant:
