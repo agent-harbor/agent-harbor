@@ -446,7 +446,10 @@ impl TestOrchestrator {
         cmd.arg("acp")
             .arg("--print-logs")
             .current_dir(&self.working_dir)
-            .env("HOME", &self.working_dir);
+            // OpenCode resolves its data/config dirs from `HOME` on Unix and
+            // `USERPROFILE` on Windows; set both for cross-platform isolation.
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir);
         for (key, value) in config_gen::opencode_test_env(&config_path) {
             cmd.env(key, value);
         }
