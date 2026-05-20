@@ -99,6 +99,23 @@ SENSITIVE_PROVIDER_ENV = {
     "QWEN_API_KEY",
 }
 
+DISABLED_PROBE_REASONS = {
+    "crush": (
+        "crush transparent credential reload probe is disabled: "
+        "the installed Go binary reached the real provider while the current "
+        "LD_PRELOAD raw TLS MITM captured no backend attempts. Use this target "
+        "only after AH has network-level transparent capture for Go binaries."
+    ),
+    "openhands": (
+        "openhands transparent credential reload probe is disabled: "
+        "the current source-backed finding depends on OpenHands app-server, "
+        "openhands-agent-server, and openhands-sdk runtime boundaries, and no "
+        "safe no-cost installed-binary harness is available yet. Add a pinned "
+        "uvx or packaged OpenHands launch path and a capture sentinel before "
+        "enabling this target."
+    ),
+}
+
 
 CredentialWriter = Callable[[Path, str], None]
 InferencePathMatcher = Callable[[str], bool]
@@ -1249,6 +1266,10 @@ def base_probe_env() -> dict[str, str]:
 
 
 def run_probe(args: argparse.Namespace) -> int:
+    disabled_reason = DISABLED_PROBE_REASONS.get(args.agent)
+    if disabled_reason is not None:
+        raise SystemExit(disabled_reason)
+
     work_root = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp())
     work_root.mkdir(parents=True, exist_ok=True)
     out_dir = work_root / "mitm"
@@ -1272,13 +1293,6 @@ def run_probe(args: argparse.Namespace) -> int:
         spec = cursor_spec(work_root, find_binary("cursor-agent", args.agent_binary))
     elif args.agent == "copilot":
         spec = copilot_spec(work_root, find_binary("copilot", args.agent_binary))
-    elif args.agent == "crush":
-        raise SystemExit(
-            "crush transparent credential reload probe is disabled: "
-            "the installed Go binary reached the real provider while the current "
-            "LD_PRELOAD raw TLS MITM captured no backend attempts. Use this target "
-            "only after AH has network-level transparent capture for Go binaries."
-        )
     else:
         raise SystemExit(f"unsupported agent: {args.agent}")
 
@@ -1432,6 +1446,7 @@ def parse_args() -> argparse.Namespace:
             "cursor",
             "copilot",
             "crush",
+            "openhands",
         ],
     )
     parser.add_argument("--agent-binary", help="Path to the agent binary.")
