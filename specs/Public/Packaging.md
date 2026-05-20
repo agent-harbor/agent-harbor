@@ -1326,12 +1326,23 @@ The NSIS installer detects WinFsp at install time via
 | Mode    | Trigger                         | Tool                              |
 | ------- | ------------------------------- | --------------------------------- |
 | Local   | `WIN_CSC_LINK` / `WIN_CSC_KEY_PASSWORD` set | electron-builder native (PFX) |
-| Prod CI | `AZURE_CODE_SIGNING_ENDPOINT` + Azure creds | `build-resources/customSign.js` → signtool + Azure dlib |
+| Prod CI | `AZURE_CODE_SIGNING_ENDPOINT` + Azure creds | `build-resources/customSign.cjs` → signtool + Azure dlib |
 
-`customSign.js` is referenced unconditionally from the `win.signtoolOptions`
-block in `electron-builder.yml`. The hook short-circuits to a no-op if
-`AZURE_CODE_SIGNING_ENDPOINT` is unset, so local builds continue using the
-native PFX flow without modification.
+`customSign.cjs` is **not** referenced from `electron-builder.yml`. Wiring a
+custom hook into `win.signtoolOptions.sign` makes electron-builder use only
+that hook and bypass the native `WIN_CSC_LINK` / `WIN_CSC_KEY_PASSWORD` path,
+which would leave local dev builds unsigned. Instead the release CI workflow
+applies the hook with a CLI override:
+
+```
+electron-builder --win nsis --x64 \
+  --config.win.signtoolOptions.sign=build-resources/customSign.cjs
+```
+
+The hook is CommonJS, hence the `.cjs` extension — `electron-app/package.json`
+declares `type: module`, so a `.js` file would be parsed as ESM and fail to
+`require()`. The hook short-circuits to a no-op if `AZURE_CODE_SIGNING_ENDPOINT`
+is unset.
 
 `scripts/sign-windows-local.sh` orchestrates the full pipeline:
 
@@ -1358,7 +1369,7 @@ Linux AppImage, and Windows NSIS/MSI.
 | ---------------------------------------------------------- | ------------------------------------------------------------ |
 | `electron-app/electron-builder.yml` (`win:`/`nsis:`/`msi:`) | Windows packaging config — NSIS + MSI targets, extraResources |
 | `electron-app/build-resources/installer.nsh`               | NSIS include script — WinFsp prerequisite check              |
-| `electron-app/build-resources/customSign.js`               | Production code-signing hook (Azure Artifact Signing)        |
+| `electron-app/build-resources/customSign.cjs`              | Production code-signing hook (Azure Artifact Signing)        |
 | `scripts/sign-windows-local.sh`                            | Local build + sign + verify pipeline                         |
 | `crates/ah-sandbox-windows-e2e-tests/tests/installer_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS include, sign hook, publish |
 | `Justfile` `build-cli-windows-x64`                         | Builds `ah.exe`, `llm-api-proxy.exe`, `agentfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |

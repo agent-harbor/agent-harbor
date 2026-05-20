@@ -176,7 +176,7 @@ pkg:
 #               natively — no custom hook needed.
 #
 #   Production: CI passes a custom sign hook via CLI override:
-#               --config.win.signtoolOptions.sign=build-resources/customSign.js
+#               --config.win.signtoolOptions.sign=build-resources/customSign.cjs
 #               This hook uses signtool.exe + Azure Artifact Signing dlib.
 #               See docs/contributors/how-to-set-up-production-code-signing.md.
 #
@@ -189,13 +189,21 @@ win:
       arch:
         - x64
   icon: assets/icon.ico
-  # Production code signing via CI uses the customSign.js hook (Azure Artifact Signing).
-  # The hook is activated by setting AZURE_CODE_SIGNING_ENDPOINT in the environment;
-  # otherwise electron-builder falls back to WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD for
-  # local dev (self-signed cert from `just user-setup`). See
-  # docs/contributors/how-to-set-up-production-code-signing.md.
-  signtoolOptions:
-    sign: build-resources/customSign.js
+  # Code signing is intentionally NOT configured here. Setting
+  # `win.signtoolOptions.sign` to a custom hook makes electron-builder use
+  # ONLY that hook and bypass the native WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD
+  # path — which would silently leave local dev builds unsigned (the hook
+  # no-ops without Azure credentials).
+  #
+  #   Local dev:  electron-builder reads WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD
+  #               natively (self-signed cert from `just user-setup`).
+  #   CI:         the release workflow adds the Azure Artifact Signing hook
+  #               via a CLI override —
+  #                 --config.win.signtoolOptions.sign=build-resources/customSign.cjs
+  #               (`.cjs` because electron-app/package.json is `type: module`,
+  #               and the hook is CommonJS). See
+  #               docs/contributors/how-to-set-up-production-code-signing.md.
+  #
   # Bundle CLI binaries for ah webui subprocess, AgentFS WinFSP host, and the
   # Windows sandbox interpose shim DLL (required for sandbox sessions per
   # specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components).

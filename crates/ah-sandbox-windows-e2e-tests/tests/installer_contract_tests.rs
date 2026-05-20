@@ -18,8 +18,8 @@
 //!    specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3
 //!    "Windows prerequisites").
 //!
-//! 3. **customSign.js** exists for production Azure Artifact Signing
-//!    (W3 deliverable).
+//! 3. **customSign.cjs** exists for production Azure Artifact Signing,
+//!    and is NOT hard-wired into electron-builder.yml (W3 deliverable).
 //!
 //! 4. **publish:** block in electron-builder.yml configures
 //!    auto-update (W3 deliverable).
@@ -94,47 +94,71 @@ fn electron_builder_yml_declares_all_required_windows_binaries() {
 }
 
 #[test]
-fn electron_builder_yml_wires_production_sign_hook() {
+fn electron_builder_yml_documents_production_sign_hook() {
     let yml = workspace_root().join("electron-app").join("electron-builder.yml");
     let content = read(&yml);
 
-    // Production CI activates the Azure Artifact Signing hook via env vars,
-    // but the path to the hook must be wired into the yml so electron-builder
-    // can find it. W3 deliverable.
+    // The production Azure Artifact Signing hook MUST NOT be hard-wired into
+    // `win.signtoolOptions.sign`: doing so makes electron-builder use ONLY
+    // that hook and bypass the native WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD
+    // path, silently leaving local dev builds unsigned (the hook no-ops
+    // without Azure credentials). The hook is applied in CI via a CLI
+    // override instead. Verify the yml does NOT bake in the hook but DOES
+    // document the override so the contract stays discoverable.
     assert!(
-        content.contains("signtoolOptions"),
-        "electron-builder.yml win: block is missing signtoolOptions for the \
-         production code-signing hook (W3 deliverable)"
+        !content.contains("signtoolOptions:"),
+        "electron-builder.yml hard-wires win.signtoolOptions — this disables \
+         local WIN_CSC_LINK signing. The Azure hook must be applied via the \
+         CI-only `--config.win.signtoolOptions.sign=...` override instead."
     );
     assert!(
-        content.contains("build-resources/customSign.js"),
-        "electron-builder.yml does not reference build-resources/customSign.js \
-         under win.signtoolOptions.sign (W3 deliverable)"
+        content.contains("build-resources/customSign.cjs"),
+        "electron-builder.yml does not document the production sign hook \
+         (`build-resources/customSign.cjs`) for the CI override (W3 deliverable)"
     );
 }
 
 #[test]
-fn custom_sign_js_exists_and_uses_azure_signing() {
+fn custom_sign_hook_exists_and_uses_azure_signing() {
+    // The hook is `.cjs`, not `.js`: electron-app/package.json is
+    // `type: module`, so a `.js` file would be parsed as ESM and the
+    // CommonJS `require(...)` calls in the hook would fail to load.
     let p = workspace_root()
         .join("electron-app")
         .join("build-resources")
-        .join("customSign.js");
+        .join("customSign.cjs");
+    assert!(
+        p.is_file(),
+        "production sign hook missing at electron-app/build-resources/customSign.cjs"
+    );
     let content = read(&p);
 
     // Sanity-check the hook actually targets Azure Artifact Signing.
     // (W3 deliverable: production signing via Azure Key Vault.)
     assert!(
         content.contains("AZURE_CODE_SIGNING_ENDPOINT"),
-        "customSign.js does not reference AZURE_CODE_SIGNING_ENDPOINT — \
+        "customSign.cjs does not reference AZURE_CODE_SIGNING_ENDPOINT — \
          it must wire Azure Artifact Signing for production builds"
     );
     assert!(
         content.contains("signtool.exe"),
-        "customSign.js does not invoke signtool.exe"
+        "customSign.cjs does not invoke signtool.exe"
     );
     assert!(
         content.contains("Azure.CodeSigning.Dlib.dll"),
-        "customSign.js does not reference the Azure.CodeSigning.Dlib.dll"
+        "customSign.cjs does not reference the Azure.CodeSigning.Dlib.dll"
+    );
+
+    // A `.js` file in this `type: module` package would break the hook —
+    // guard against a regression that reintroduces the wrong extension.
+    let wrong = workspace_root()
+        .join("electron-app")
+        .join("build-resources")
+        .join("customSign.js");
+    assert!(
+        !wrong.is_file(),
+        "customSign.js exists — electron-app is `type: module`, the hook \
+         must be CommonJS `.cjs` or electron-builder cannot `require()` it"
     );
 }
 

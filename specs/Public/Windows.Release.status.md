@@ -69,9 +69,11 @@ CI release job remains.
 - [x] Local dev signing via `just user-setup` + `WIN_CSC_LINK`
       (already wired in electron-builder.yml; verified by
       `scripts/sign-windows-local.sh`)
-- [x] Production signing via Azure Artifact Signing + `customSign.js`
-      (now referenced from `win.signtoolOptions.sign`; activated by setting
-      `AZURE_CODE_SIGNING_ENDPOINT` and related env vars in CI)
+- [x] Production signing via Azure Artifact Signing + `customSign.cjs`
+      (applied in CI through a `--config.win.signtoolOptions.sign=...` CLI
+      override — deliberately NOT hard-wired into electron-builder.yml,
+      since that would disable native `WIN_CSC_LINK` local signing.
+      `.cjs` because electron-app is an ESM package.)
 - [x] `scripts/sign-windows-local.sh` for local signing pipeline
       (build → sign → verify, signs both installer and bundled extra
       resources, supports local self-signed and Azure modes)
@@ -82,7 +84,7 @@ CI release job remains.
 - [x] Installer contract tests
       (`crates/ah-sandbox-windows-e2e-tests/tests/installer_contract_tests.rs`
       — 9 tests that lock in `electron-builder.yml`, `installer.nsh`,
-      `customSign.js`, and Justfile contract; also validates the
+      `customSign.cjs`, and Justfile contract; also validates the
       `win-unpacked/resources/cli/` payload when a real build exists)
 - [ ] CI workflow `build-windows` job in `.github/workflows/release.yml`
       (tag-push job — currently only PR-time `build-electron-windows` exists
