@@ -312,8 +312,11 @@ pub fn print_bench_result(name: &str, summary: &Path, samples: &Path, log: &Path
 }
 
 pub fn sample_timeout(config: &BenchConfig) -> Duration {
-    let per_sample = if config.mode == "ci" { 20 } else { 15 };
-    Duration::from_secs((config.samples as u64).saturating_mul(per_sample).max(30))
+    let seconds = env_u64("AH_IDE_BENCH_SAMPLE_TIMEOUT_SECS").unwrap_or_else(|| {
+        let per_sample = 30;
+        (config.samples as u64).saturating_mul(per_sample).max(90)
+    });
+    Duration::from_secs(seconds)
 }
 
 pub fn stress_timeout(config: &StressConfig) -> Duration {

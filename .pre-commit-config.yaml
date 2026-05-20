@@ -145,12 +145,20 @@ repos:
             echo "Skipping eslint in nix build." >&2
             exit 0
           fi
+          if [[ "${NODE_OPTIONS:-}" != *"--max-old-space-size="* ]]; then
+            if [ -n "${NODE_OPTIONS:-}" ]; then
+              export NODE_OPTIONS="${NODE_OPTIONS} --max-old-space-size=${ESLINT_NODE_MAX_OLD_SPACE_SIZE_MB:-8192}"
+            else
+              export NODE_OPTIONS="--max-old-space-size=${ESLINT_NODE_MAX_OLD_SPACE_SIZE_MB:-8192}"
+            fi
+          fi
           exec yarn run -T eslint --fix "$@"
           ' --
         language: system
         files: \.[jt]s(x?)$
         exclude: (\.obsidian|\.yarn|electron-app|^third_party/|^fixtures/)
         types: [file]
+        require_serial: true
 
       # ========================================================================
       # Markdown linting

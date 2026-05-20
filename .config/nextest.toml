@@ -306,6 +306,19 @@ package(ah-mux) & (
 test-group = 'pty-terminal-sessions'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+[[profile.single.overrides]]
+# Editor E2E tests launch real editors and, in several cases, terminal
+# multiplexers or headless editor subprocesses. Keep them in the same capped
+# PTY pool as other terminal tests even in the single profile so focused runs
+# match default-profile scheduling semantics.
+filter = '''
+package(ide-e2e-emacs)
+| package(ide-e2e-vim)
+| package(ide-e2e-harness) & binary(/^(emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
+'''
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
 [[profile.default.overrides]]
 # The M46 saturation matrix runs eleven full editor scenarios in one serial
 # integration test and drives both Emacs and Neovim page-object harnesses for
@@ -436,3 +449,17 @@ package(ah-mux) & (
 '''
 test-group = 'pty-terminal-sessions'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The editor E2E suites drive real Emacs/Neovim instances and terminal
+# multiplexers. Under the full workspace run they contend for PTYs and GUI-like
+# control processes just like the rest of the terminal stack, so keep them in
+# the capped PTY pool and give the cold-start/matrix checks enough wall-clock
+# headroom without weakening their assertions.
+filter = '''
+package(ide-e2e-emacs)
+| package(ide-e2e-vim)
+| package(ide-e2e-harness) & binary(/^(emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
+'''
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }

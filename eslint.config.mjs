@@ -15,6 +15,7 @@ export default defineConfig(
     '**/.vinxi',
     '**/.output',
     '**/.next',
+    '.tmp/**',
     '.yarn/**',
     '.pnp.cjs',
     '.pnp.loader.mjs',
@@ -37,12 +38,14 @@ export default defineConfig(
           // not part of any project's tsconfig.json. We need to allow them to fall
           // through to the default project for linting.
           // See: https://typescript-eslint.io/troubleshooting/typed-linting#allowdefaultproject-glob-too-wide
-          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 50,
+          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 200,
           // Allow root-level config files, dist outputs, and utility scripts.
           // webui/app test files (*.test.ts, __tests__/*) are covered by
           // tsconfig.test.json via project references in webui/app/tsconfig.json.
           // See: https://typescript-eslint.io/blog/project-service/
           allowDefaultProject: [
+            '.commitlintrc.mjs',
+            'eslint.config.mjs',
             'packages/loop-driver/tests/*.ts',
             'packages/loop-driver/vitest.config.ts',
             'js-libs/*/tests/*.ts',
@@ -86,6 +89,7 @@ export default defineConfig(
       'import-x/resolver-next': [
         createTypeScriptImportResolver({
           alwaysTryTypes: true,
+          noWarnOnMultipleProjects: true,
           project: [
             'docs/*/tsconfig*.json',
             'webui/**/tsconfig*.json',
