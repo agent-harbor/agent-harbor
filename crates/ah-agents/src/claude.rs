@@ -1187,8 +1187,17 @@ impl AgentExecutor for ClaudeAgent {
 
         // Set custom HOME directory only for isolated-home launches. In
         // host-home mode Claude should use its native credentials/config.
+        //
+        // Claude Code resolves `~/.claude` from `HOME` on Unix but from
+        // `USERPROFILE` on Windows (and `XDG_CONFIG_HOME` participates in
+        // config discovery). Set all three so the session's credentials,
+        // config, and `projects/<cwd>/<id>.jsonl` transcript genuinely land
+        // in the isolated home on every platform — matching the
+        // `launch_for_login` path.
         if using_custom_home {
             cmd.env("HOME", &config.home_dir);
+            cmd.env("USERPROFILE", &config.home_dir);
+            cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
         }
 
         // Set current directory
