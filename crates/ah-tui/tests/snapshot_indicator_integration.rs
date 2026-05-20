@@ -1041,6 +1041,12 @@ Snapshots: 1 | Last snapshot at line 42
     ));
 }
 
+fn claude_prompt_waiting_on_welcome(screen: &str) -> bool {
+    screen.contains("Claude Code")
+        && (screen.contains("Welcome back!") || screen.contains("Tips for getting started"))
+        && prompt_fragment_visible(screen, CLAUDE_SNAPSHOT_TEST_PROMPT)
+}
+
 // ── Agent test configuration ───────────────────────────────────────────
 
 /// Configuration for running the snapshot indicator test with a specific agent.
@@ -1600,6 +1606,20 @@ fn initial_recorder_input_env_value_submits_with_carriage_return() {
 
     assert_eq!(input.env_value(), r"say \\r literally\r");
     assert_eq!(input.delay_ms(), 1_500);
+}
+
+#[test]
+fn claude_prompt_waiting_on_welcome_detects_seeded_prompt_left_unsubmitted() {
+    let screen = "\
+Create a utils module for the project. Read the existing config
+╭─── Claude Code v2.1.77 ─────────────────────────────╮
+│ Welcome back! │ Tips for getting started            │
+╰──────────────────────────────────────────────────────╯";
+
+    assert!(claude_prompt_waiting_on_welcome(screen));
+    assert!(!claude_prompt_waiting_on_welcome(
+        "Claude Code v2.1.77\nRunning tool call..."
+    ));
 }
 
 // ── Test infrastructure ─────────────────────────────────────────────────
@@ -2183,6 +2203,24 @@ impl TestHarness {
                     || screen.contains("Let's get started"))
             {
                 eprintln!("Dismissing theme picker...");
+                if self.recorder.send("\r").await.is_err() {
+                    pty_closed = true;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(3000)).await;
+                    dialog_dismissed = true;
+                    continue;
+                }
+            }
+
+            // Claude Code 2.1.x can render the seeded prompt on the welcome
+            // screen but ignore the Enter that was injected during startup.
+            // Submit it once the welcome frame is definitely active so the test
+            // exercises the real interactive TUI path instead of idling there.
+            if !pty_closed
+                && self.agent_name == "claude"
+                && claude_prompt_waiting_on_welcome(&screen)
+            {
+                eprintln!("Submitting Claude prompt from welcome screen...");
                 if self.recorder.send("\r").await.is_err() {
                     pty_closed = true;
                 } else {
