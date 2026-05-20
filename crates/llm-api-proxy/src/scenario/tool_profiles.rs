@@ -13,6 +13,22 @@ use std::path::{Component, Path, PathBuf};
 // Re-export AgentSoftware as the agent type for tool profiles
 pub use ah_domain_types::AgentSoftware;
 
+/// Claude Code's built-in shell/execute tool is platform-specific:
+/// `claude-code-acp` advertises `Bash` on POSIX hosts but `PowerShell` on
+/// Windows (it registers whichever shell the host actually provides — the
+/// Windows tool set contains no `Bash` entry at all). Scenario `runCmd` /
+/// `run_command` steps must therefore translate to the name the agent
+/// actually registered; emitting a `Bash` tool call to a Windows agent is
+/// rejected with `No such tool available: Bash`.
+///
+/// The proxy and the agent always run on the same host in our test and
+/// production topologies, so the proxy's own compile target identifies the
+/// agent's shell tool correctly.
+#[cfg(windows)]
+const CLAUDE_SHELL_TOOL: &str = "PowerShell";
+#[cfg(not(windows))]
+const CLAUDE_SHELL_TOOL: &str = "Bash";
+
 /// Tool mapping entry for a specific scenario tool event
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolMapping {
@@ -442,7 +458,7 @@ impl ToolProfiles {
                 } else {
                     Some(super::ToolCall {
                         id,
-                        name: "Bash".to_string(),
+                        name: CLAUDE_SHELL_TOOL.to_string(),
                         args: HashMap::from([
                             (
                                 "command".to_string(),
@@ -1232,7 +1248,7 @@ if not path.exists():
     fn initialize_claude_tools(&mut self) {
         let mut claude_tools = std::collections::HashSet::new();
         // Updated to match actual Claude 2.0.5 tool definitions
-        claude_tools.insert("Bash".to_string());
+        claude_tools.insert(CLAUDE_SHELL_TOOL.to_string());
         claude_tools.insert("Grep".to_string());
         claude_tools.insert("Read".to_string());
         claude_tools.insert("Glob".to_string());
@@ -1256,7 +1272,7 @@ if not path.exists():
         claude_mappings.insert(
             "runCmd".to_string(),
             ToolMapping {
-                name: "Bash".to_string(),
+                name: CLAUDE_SHELL_TOOL.to_string(),
                 direct: true,
                 args_map: [
                     ("cmd".to_string(), "command".to_string()),
@@ -1564,7 +1580,7 @@ if not path.exists():
         claude_mappings.insert(
             "run_command".to_string(),
             ToolMapping {
-                name: "Bash".to_string(),
+                name: CLAUDE_SHELL_TOOL.to_string(),
                 direct: true,
                 args_map: [
                     ("command".to_string(), "command".to_string()),
@@ -2414,7 +2430,8 @@ mod tests {
         let claude = profiles
             .map_tool_call(AgentSoftware::Claude, "agentEdits", &edit_args)
             .expect("agentEdits should map for Claude");
-        assert_eq!(claude.name, "Bash");
+        // Claude Code's shell tool is `Bash` on POSIX, `PowerShell` on Windows.
+        assert_eq!(claude.name, CLAUDE_SHELL_TOOL);
         assert_ne!(claude.name, "edit_file");
     }
 
