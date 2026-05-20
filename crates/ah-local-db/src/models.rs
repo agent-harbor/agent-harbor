@@ -1553,8 +1553,9 @@ impl<'a> FeedbackRequestStore<'a> {
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
 
-        let row = sqlx::query(
-            r#"
+        let id: i64 = {
+            let row = sqlx::query(
+                r#"
             INSERT INTO feedback_requests (
                 tenant_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
@@ -1562,24 +1563,25 @@ impl<'a> FeedbackRequestStore<'a> {
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) RETURNING id
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&params.task_id)
-        .bind(params.feedback_type.to_string())
-        .bind(&params.question)
-        .bind(&options_json)
-        .bind(&attachments_json)
-        .bind(&context_json)
-        .bind(&params.session_id)
-        .bind(&params.content_dir)
-        .bind(&params.timeout)
-        .bind(&now)
-        .bind(&now)
-        .bind(&params.expires_at)
-        .fetch_one(self.pool)
-        .await?;
+            )
+            .bind(self.tenant.tenant_id().as_str())
+            .bind(&params.task_id)
+            .bind(params.feedback_type.to_string())
+            .bind(&params.question)
+            .bind(&options_json)
+            .bind(&attachments_json)
+            .bind(&context_json)
+            .bind(&params.session_id)
+            .bind(&params.content_dir)
+            .bind(&params.timeout)
+            .bind(&now)
+            .bind(&now)
+            .bind(&params.expires_at)
+            .fetch_one(self.pool)
+            .await?;
 
-        let id: i64 = row.try_get(0)?;
+            row.try_get(0)?
+        };
         let id = FeedbackRequestId(id);
         self.get(id)
             .await?
@@ -2558,6 +2560,7 @@ impl<'a> AuditEventStore<'a> {
 mod tests {
     use super::*;
     use crate::{Database, TenantContext};
+    use std::io::Write;
 
     /// Helper to create an in-memory database for testing.
     async fn setup_test_db() -> Database {
@@ -2675,6 +2678,71 @@ mod tests {
         let retrieved = feedback_store.get(feedback.id).await.unwrap().unwrap();
         assert_eq!(retrieved.id, feedback.id);
         assert_eq!(retrieved.question, feedback.question);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_feedback_request_create_readback_file_pool_under_contention() {
+        let root = std::env::temp_dir().join(format!(
+            "ah-local-db-feedback-readback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("create test dir");
+        let log_path = root.join("test.log");
+        let mut log = std::fs::File::create(&log_path).expect("create log");
+        writeln!(log, "root={}", root.display()).expect("write log");
+
+        let db_path = root.join("state.sqlite");
+        let url = format!("sqlite:{}", db_path.display());
+        let db = Database::open(&url, &crate::PoolConfig::default())
+            .await
+            .expect("open file-backed db");
+        insert_test_task(&db, "feedback-readback-task").await;
+
+        let mut joins = tokio::task::JoinSet::new();
+        for idx in 0..32 {
+            let pool = db.pool().clone();
+            joins.spawn(async move {
+                let tenant_ctx = TenantContext::default();
+                let feedback_store = FeedbackRequestStore::new(&pool, &tenant_ctx);
+                feedback_store
+                    .create(&CreateFeedbackRequestParams {
+                        task_id: "feedback-readback-task".to_string(),
+                        feedback_type: FeedbackType::Question,
+                        question: format!("Question {idx}?"),
+                        options: None,
+                        attachments: None,
+                        context: None,
+                        session_id: None,
+                        content_dir: None,
+                        timeout: None,
+                        expires_at: None,
+                    })
+                    .await
+            });
+        }
+
+        let mut ids = Vec::new();
+        while let Some(result) = joins.join_next().await {
+            let record = result.expect("feedback create task joined").unwrap_or_else(|err| {
+                panic!(
+                    "feedback create/readback failed: {err}; log={}",
+                    log_path.display()
+                )
+            });
+            ids.push(record.id.0);
+        }
+
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            32,
+            "each concurrent feedback create must read back a distinct created row; log={}",
+            log_path.display()
+        );
+
+        db.close().await;
+        std::fs::remove_dir_all(&root).expect("remove test dir");
     }
 
     #[tokio::test]

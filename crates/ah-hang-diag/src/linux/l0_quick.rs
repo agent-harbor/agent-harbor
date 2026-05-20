@@ -56,10 +56,11 @@ use crate::error::DiagError;
 use super::syscall_map::{SyscallContext, classify_syscall_with_context};
 use super::wchan_map::{WchanContext, classify_wchan_with_context};
 
-use ah_proc_inspect::FdType;
+use ah_proc_inspect::linux::procfs::stat::read_stat;
 use ah_proc_inspect::linux::procfs::syscall::{SyscallState, read_syscall};
 use ah_proc_inspect::linux::procfs::wchan::{WchanState, read_wchan};
 use ah_proc_inspect::linux::procfs::{proc_path, process_exists};
+use ah_proc_inspect::{FdType, ProcessState};
 
 use std::fs;
 use std::path::Path;
@@ -126,22 +127,33 @@ impl L0Classifier {
     ) -> Result<L0Evidence, DiagError> {
         let mut evidence = L0Evidence::default();
 
-        // 1. Read syscall info (most important for classification)
+        // 1. Read process state. This is cheap and provides a useful fallback
+        // when syscall/wchan sampling races a short sleep or poll interval.
+        if !budget.is_expired() {
+            evidence.process_state = self.read_process_state_safe(pid);
+        }
+
+        // 2. Read syscall info (most important for classification)
         if !budget.is_expired() {
             evidence.syscall = self.read_syscall_safe(pid);
         }
 
-        // 2. Read wchan info (supports syscall findings)
+        // 3. Read wchan info (supports syscall findings)
         if !budget.is_expired() {
             evidence.wchan = self.read_wchan_safe(pid);
         }
 
-        // 3. Quick stdin FD type check (important for interactive detection)
+        // 4. Quick stdin FD type check (important for interactive detection)
         if !budget.is_expired() {
             evidence.stdin_type = self.check_stdin_type(pid);
         }
 
         Ok(evidence)
+    }
+
+    /// Reads process state, returning None on error rather than failing.
+    fn read_process_state_safe(&self, pid: u32) -> Option<ProcessState> {
+        read_stat(pid).ok().map(|stat| stat.state())
     }
 
     /// Reads syscall info, returning None on error rather than failing.
@@ -249,6 +261,21 @@ impl L0Classifier {
             evidence_strings.push(format!("Stdin type: {}", fd_type.description()));
         }
 
+        // Sleeping processes can race syscall/wchan sampling in short polling
+        // loops. Preserve that L0 evidence as a low-confidence waiting
+        // classification instead of collapsing to a zero-confidence unknown.
+        if category == BlockedCategory::Unknown
+            && confidence == 0.0
+            && evidence.process_state == Some(ProcessState::Sleeping)
+        {
+            category = BlockedCategory::WaitingForEvent;
+            confidence = 0.5;
+            evidence_strings
+                .push("Process state: sleeping -> waiting for timer, I/O, or event".to_string());
+        } else if let Some(process_state) = evidence.process_state {
+            evidence_strings.push(format!("Process state: {}", process_state.description()));
+        }
+
         // If no evidence gathered, return unknown with low confidence
         if evidence_strings.is_empty() {
             evidence_strings.push("No syscall or wchan information available".to_string());
@@ -270,6 +297,9 @@ impl L0Classifier {
 /// Evidence gathered during L0 classification.
 #[derive(Debug, Default)]
 struct L0Evidence {
+    /// Process state from `/proc/[pid]/stat`, if readable.
+    process_state: Option<ProcessState>,
+
     /// Syscall information, if the process is in a syscall.
     syscall: Option<SyscallEvidence>,
 
@@ -374,6 +404,7 @@ mod tests {
     fn test_synthesize_with_syscall_evidence() {
         let classifier = L0Classifier::new();
         let evidence = L0Evidence {
+            process_state: None,
             syscall: Some(SyscallEvidence {
                 number: 202, // futex
                 name: Some("futex".to_string()),
@@ -392,6 +423,7 @@ mod tests {
     fn test_synthesize_with_tty_stdin() {
         let classifier = L0Classifier::new();
         let evidence = L0Evidence {
+            process_state: None,
             syscall: Some(SyscallEvidence {
                 number: 0, // read
                 name: Some("read".to_string()),
@@ -404,6 +436,29 @@ mod tests {
 
         assert_eq!(result.category, BlockedCategory::Interactive);
         assert!(result.confidence >= 0.8);
+    }
+
+    #[test]
+    fn test_synthesize_sleeping_state_without_syscall_evidence() {
+        let classifier = L0Classifier::new();
+        let evidence = L0Evidence {
+            process_state: Some(ProcessState::Sleeping),
+            syscall: None,
+            wchan: None,
+            stdin_type: None,
+        };
+
+        let result = classifier.synthesize_classification(1234, evidence);
+
+        assert_eq!(result.category, BlockedCategory::WaitingForEvent);
+        assert!(
+            result.confidence >= 0.5,
+            "sleeping process state fallback must satisfy CD-1 polling-loop confidence"
+        );
+        assert!(
+            result.evidence.iter().any(|line| line.contains("Process state: sleeping")),
+            "fallback evidence should explain the state-derived classification"
+        );
     }
 
     #[test]
