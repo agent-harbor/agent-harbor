@@ -77,7 +77,12 @@ CARGO_BUILD_DEBUGGING_ENFORCEMENT := "-p debugging-enforcement"
 CARGO_BUILD_TUI_TESTING := "-p tui-testing"
 CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION := "-p agent-activity-integration"
 CARGO_BUILD_AGENTFS_INTERPOSE_SHIM := "-p agentfs-interpose-shim"
+# `ah-sandbox-interpose-shim` is the injected DLL and
+# `ah-sandbox-windows-e2e-tests` carries the `sandbox_test_helper` binary.
+# Both are loaded/spawned by the Windows sandbox e2e tests at runtime, so
+# they must exist on disk before the suite starts — the tests never build.
 CARGO_BUILD_AH_SANDBOX_INTERPOSE_SHIM := "-p ah-sandbox-interpose-shim"
+CARGO_BUILD_AH_SANDBOX_WINDOWS_E2E := "-p ah-sandbox-windows-e2e-tests"
 CARGO_BUILD_E2E_CALL_REAL_SHIM := "-p e2e-call-real-shim"
 CARGO_BUILD_E2E_SHIM_A := "-p e2e-shim-a"
 CARGO_BUILD_E2E_SHIM_B := "-p e2e-shim-b"
@@ -141,6 +146,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION + " " + \
   CARGO_BUILD_AGENTFS_INTERPOSE_TEST + " " + \
   CARGO_BUILD_AH_SANDBOX_INTERPOSE_SHIM + " " + \
+  CARGO_BUILD_AH_SANDBOX_WINDOWS_E2E + " " + \
   CARGO_BUILD_E2E_CALL_REAL_SHIM + " " + \
   CARGO_BUILD_E2E_SHIM_A + " " + \
   CARGO_BUILD_E2E_SHIM_B + " " + \
