@@ -10,6 +10,7 @@ use predicates::str::contains;
 use std::collections::HashSet;
 use std::fs;
 use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn tag(key: &str, value: &str) -> Tag {
@@ -216,6 +217,55 @@ fn scenario_real_exec_propagates_exit_code() -> Result<()> {
     assert_eq!(
         exec.aggregate_exit, 1,
         "aggregate exit should be non-zero on failure"
+    );
+
+    Ok(())
+}
+
+/// Tests that real execution fans out to matched hosts instead of running
+/// them serially. This keeps fleet verification commands from racing the
+/// higher-level loop driver in unified E2E scenarios.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn scenario_real_exec_runs_matched_hosts_concurrently() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log_path = unique_log(&tmp, "real-exec-concurrent");
+
+    let harness = LocalHarness::new(
+        "real-exec-concurrent-fleet",
+        vec![
+            FollowerSpec::linux("worker-1", vec![tag("env", "test")]),
+            FollowerSpec::linux("worker-2", vec![tag("env", "test")]),
+            FollowerSpec::linux("worker-3", vec![tag("env", "test")]),
+        ],
+    )?;
+
+    harness.inventory(&log_path)?;
+    harness.enroll_followers(&log_path)?;
+
+    let exec_spec = ExecSpec::with_real_exec(vec!["sleep".into(), "2".into()]).with_targets(
+        ah_domain_types::TargetSelector {
+            hosts: Vec::new(),
+            tags: Vec::new(),
+            all: true,
+        },
+    );
+
+    let started = Instant::now();
+    let exec = harness.run_exec(exec_spec, &log_path)?;
+    let elapsed = started.elapsed();
+
+    assert_eq!(exec.outcome.results.len(), 3, "all hosts should execute");
+    assert!(
+        exec.outcome.results.iter().all(|r| r.exit_code == 0),
+        "all host commands should succeed"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "real exec should fan out matched hosts concurrently; elapsed={elapsed:?}, \
+         log={}, size={}",
+        log_path.display(),
+        log_size(&log_path)
     );
 
     Ok(())

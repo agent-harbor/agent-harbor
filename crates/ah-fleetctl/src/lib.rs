@@ -519,7 +519,24 @@ pub fn perform_exec(
             command = %args.command.join(" "),
             "executing real commands on matched hosts"
         );
-        matched.iter().map(|host| execute_real_on_host(host, &args.command)).collect()
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(matched.len());
+            for host in &matched {
+                handles.push((
+                    host.name.clone(),
+                    scope.spawn(move || execute_real_on_host(host, &args.command)),
+                ));
+            }
+
+            handles
+                .into_iter()
+                .map(|(host_name, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        panic!("real execution worker panicked for host {host_name}")
+                    })
+                })
+                .collect()
+        })
     };
 
     // Build session metadata

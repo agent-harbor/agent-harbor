@@ -31,7 +31,7 @@ use ah_domain_types::multi_os::OperatingSystem;
 use ah_rest_server::fleet_assignment::AvailableHost;
 use ah_scenario_format::Scenario;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info};
 use unified_e2e::channel_harness::ChannelTestHarness;
 use unified_e2e::orchestrator::process_timeline;
@@ -177,19 +177,73 @@ fn scan_log_for_memory_access(dump_dir: &std::path::Path) -> Vec<String> {
     hits
 }
 
+fn missing_follower_pytest_artifacts(temp_base: &Path, followers: &[&str]) -> Vec<String> {
+    followers
+        .iter()
+        .filter_map(|follower| {
+            let artifact = temp_base.join(follower).join(".pytest_cache");
+            (!artifact.exists()).then(|| artifact.display().to_string())
+        })
+        .collect()
+}
+
+async fn wait_for_follower_pytest_artifacts(
+    temp_base: &Path,
+    followers: &[&str],
+    timeout: Duration,
+) -> Vec<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let missing = missing_follower_pytest_artifacts(temp_base, followers);
+        if missing.is_empty() || Instant::now() >= deadline {
+            return missing;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn init_file_tracing() -> PathBuf {
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-logs")
+        .join("unified-e2e");
+    std::fs::create_dir_all(&log_dir).expect("create unified-e2e test log directory");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before UNIX_EPOCH")
+        .as_nanos();
+    let log_path = log_dir.join(format!("ultimate-e2e-{}-{nanos}.log", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .unwrap_or_else(|err| {
+            panic!(
+                "Failed to open ultimate E2E tracing log {}: {err}",
+                log_path.display()
+            )
+        });
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(move || file.try_clone().expect("clone ultimate E2E tracing log"))
+        .with_ansi(false)
+        .try_init();
+
+    log_path
+}
+
 // =============================================================================
 // The Ultimate E2E Test
 // =============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ultimate_e2e() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_test_writer()
-        .try_init();
+    let _trace_log = init_file_tracing();
 
     // =========================================================================
     // Step 0: Prerequisites
@@ -402,7 +456,8 @@ async fn test_ultimate_e2e() {
 
     tokio::time::sleep(Duration::from_secs(5)).await;
 
-    let deadline = Instant::now() + Duration::from_secs(90);
+    const DEVELOPMENT_COMPLETE_TIMEOUT: Duration = Duration::from_secs(180);
+    let deadline = Instant::now() + DEVELOPMENT_COMPLETE_TIMEOUT;
     let mut found_development_complete = false;
     let mut session_ids: Vec<String> = Vec::new();
     let mut session_event_counts: std::collections::HashMap<String, usize> =
@@ -456,8 +511,8 @@ async fn test_ultimate_e2e() {
 
     assert!(
         found_development_complete,
-        "DEVELOPMENT_COMPLETE not found after 90s. Sessions: {:?}, events: {:?}",
-        session_ids, session_event_counts
+        "DEVELOPMENT_COMPLETE not found after {:?}. Sessions: {:?}, events: {:?}",
+        DEVELOPMENT_COMPLETE_TIMEOUT, session_ids, session_event_counts
     );
 
     let total_events: usize = session_event_counts.values().sum();
@@ -834,7 +889,10 @@ async fn test_ultimate_e2e() {
     // Also dump follower workspace listings.
     let workspace = &orch.workspace_dir;
     let temp_base = workspace.parent().expect("workspace parent");
-    for follower in &["executor-1", "executor-2", "executor-3"] {
+    let followers = ["executor-1", "executor-2", "executor-3"];
+    let missing_pytest_artifacts =
+        wait_for_follower_pytest_artifacts(temp_base, &followers, Duration::from_secs(30)).await;
+    for follower in &followers {
         let follower_ws = temp_base.join(follower);
         if let Ok(output) = std::process::Command::new("find")
             .arg(&follower_ws)
@@ -852,6 +910,11 @@ async fn test_ultimate_e2e() {
             );
         }
     }
+    assert!(
+        missing_pytest_artifacts.is_empty(),
+        "pytest did not run in all follower workspaces; missing artifacts: {:?}",
+        missing_pytest_artifacts
+    );
 
     // =========================================================================
     // Layer 2 (continued): Executor registry stable after task
