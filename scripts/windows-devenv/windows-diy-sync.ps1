@@ -477,6 +477,29 @@ if ($LASTEXITCODE -ne 0 -or -not ($installedTargets -contains $packagingTarget))
   }
 }
 
+# rustup-init runs with `--profile minimal`, which omits rustfmt and clippy.
+# Several workspace tests shell out to `cargo fmt` (e.g. the Codex session
+# agreement tests format seeded workspaces) and `just lint-rust` runs
+# `cargo clippy`, so both components must be present in the DIY toolchain.
+$installedComponents = & $rustupExe component list --installed --toolchain $rustVersion 2>$null
+foreach ($component in @("rustfmt", "clippy")) {
+  $present = $false
+  if ($LASTEXITCODE -eq 0) {
+    foreach ($line in $installedComponents) {
+      if ($line -like "$component*") {
+        $present = $true
+        break
+      }
+    }
+  }
+  if (-not $present) {
+    & $rustupExe component add $component --toolchain $rustVersion
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to add Rust component $component for toolchain $rustVersion"
+    }
+  }
+}
+
 $uvExe = Join-Path $uvDir "uv.exe"
 if ($Force -or -not (Test-Path $uvExe)) {
   $uvZipName = "uv-$($targets.Uv).zip"
