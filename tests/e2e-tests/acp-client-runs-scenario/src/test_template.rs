@@ -1024,18 +1024,6 @@ fn assert_codex_read_file_output_evidence(
         return Ok(());
     };
 
-    let output = observed_tool_output_text(tool_call_id, observed_updates);
-    anyhow::ensure!(
-        !output.trim().is_empty(),
-        "Codex unified exec readFile `{}` produced no observable file content",
-        tool_call_id
-    );
-    anyhow::ensure!(
-        !output.lines().all(|line| line.trim_start().starts_with("terminal:")),
-        "Codex unified exec readFile `{}` only exposed terminal references, not file content",
-        tool_call_id
-    );
-
     let expected_content = expected
         .result
         .as_ref()
@@ -1056,6 +1044,23 @@ fn assert_codex_read_file_output_evidence(
         "Codex unified exec readFile `{}` expected empty content, which is not strong completion evidence",
         tool_call_id
     );
+
+    let output = observed_tool_output_text(tool_call_id, observed_updates);
+    if output.trim().is_empty() {
+        return assert_codex_read_file_without_output_evidence(
+            ctx,
+            tool_call_id,
+            path,
+            expected_content,
+            observed_updates,
+        );
+    }
+
+    anyhow::ensure!(
+        !output.lines().all(|line| line.trim_start().starts_with("terminal:")),
+        "Codex unified exec readFile `{}` only exposed terminal references, not file content",
+        tool_call_id
+    );
     anyhow::ensure!(
         output.contains(expected_content),
         "Codex unified exec readFile `{}` output did not contain expected content {:?}; observed {:?}",
@@ -1065,6 +1070,86 @@ fn assert_codex_read_file_output_evidence(
     );
 
     Ok(())
+}
+
+fn assert_codex_read_file_without_output_evidence(
+    ctx: &TestContext,
+    tool_call_id: &str,
+    path: &str,
+    expected_content: &str,
+    observed_updates: &[crate::ToolCallUpdateRecord],
+) -> Result<()> {
+    let workspace_path = ctx.config.working_directory.join(path);
+    let workspace_content = std::fs::read_to_string(&workspace_path).with_context(|| {
+        format!(
+            "Codex unified exec readFile `{tool_call_id}` produced no observable file content and could not read workspace file {}",
+            workspace_path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        workspace_content.contains(expected_content)
+            || workspace_content.trim() == expected_content,
+        "Codex unified exec readFile `{}` produced no observable file content and workspace file {} did not contain expected content {:?}; workspace content was {:?}",
+        tool_call_id,
+        workspace_path.display(),
+        expected_content,
+        workspace_content
+    );
+
+    let Some(tool_started_at) = observed_updates
+        .iter()
+        .filter(|update| update.tool_call_id == tool_call_id)
+        .map(|update| update.timestamp)
+        .min()
+    else {
+        anyhow::bail!(
+            "Codex unified exec readFile `{}` produced no observable file content and had no timestamped tool call evidence",
+            tool_call_id
+        );
+    };
+
+    let response_after_tool = ctx
+        .agent_message_chunks
+        .iter()
+        .filter(|chunk| chunk.timestamp >= tool_started_at)
+        .map(|chunk| chunk.content.as_str())
+        .collect::<String>();
+    anyhow::ensure!(
+        !response_after_tool.trim().is_empty(),
+        "Codex unified exec readFile `{}` produced no observable file content and no post-tool assistant response",
+        tool_call_id
+    );
+
+    let expected_tokens = salient_content_tokens(expected_content);
+    anyhow::ensure!(
+        !expected_tokens.is_empty(),
+        "Codex unified exec readFile `{}` produced no observable file content and expected content {:?} has no salient token for assistant-response validation",
+        tool_call_id,
+        expected_content
+    );
+
+    let response_lower = response_after_tool.to_lowercase();
+    anyhow::ensure!(
+        expected_tokens.iter().any(|token| response_lower.contains(token)),
+        "Codex unified exec readFile `{}` produced no observable file content and the post-tool assistant response did not reference expected content tokens {:?}; response was {:?}",
+        tool_call_id,
+        expected_tokens,
+        response_after_tool
+    );
+
+    Ok(())
+}
+
+fn salient_content_tokens(text: &str) -> Vec<String> {
+    let mut tokens = text
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .map(str::trim)
+        .filter(|token| token.len() >= 4)
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    tokens.sort();
+    tokens.dedup();
+    tokens
 }
 
 fn assert_codex_run_command_output_evidence(
@@ -1847,6 +1932,77 @@ timeline:
         assert!(
             expected_tool_completion_statuses_observed(&ctx, &expected_tools, 0),
             "matching Codex unified exec file read should satisfy the completion contract"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_read_completion_accepts_workspace_and_response_without_output() {
+        let scenario = read_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("read.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "read-config-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "cat \"config.json\""],
+                "parsed_cmd": [{"cmd": "cat config.json", "path": "config.json", "type": "read"}],
+                "process_id": "1234",
+            }),
+        ));
+        std::fs::write(temp_dir.path().join("config.json"), "{\"key\": \"value\"}")
+            .expect("write expected workspace file");
+        ctx.agent_message_chunks.push(crate::AgentMessageChunk {
+            session_id: "session".to_string(),
+            content: "The requested value is value.".to_string(),
+            timestamp: std::time::Instant::now(),
+        });
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0).expect(
+            "matching read command, workspace content, and assistant response should provide completion evidence",
+        );
+
+        write_test_log(
+            "codex_unified_exec_read_completion_accepts_workspace_and_response_without_output",
+            &format!("{:?}", ctx.tool_call_updates_for("read-config-1")),
+        );
+        assert!(
+            expected_tool_completion_statuses_observed(&ctx, &expected_tools, 0),
+            "Codex read fallback evidence should satisfy the completion contract"
+        );
+    }
+
+    #[test]
+    fn test_codex_unified_exec_read_completion_rejects_workspace_without_response() {
+        let scenario = read_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("read.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_raw_input(
+            "read-config-1",
+            serde_json::json!({
+                "source": "unified_exec_startup",
+                "command": ["/bin/zsh", "-lc", "cat \"config.json\""],
+                "parsed_cmd": [{"cmd": "cat config.json", "path": "config.json", "type": "read"}],
+                "process_id": "1234",
+            }),
+        ));
+        std::fs::write(temp_dir.path().join("config.json"), "{\"key\": \"value\"}")
+            .expect("write expected workspace file");
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        let err =
+            record_codex_unified_exec_completions_after_end_turn(&mut ctx, &expected_tools, 0)
+                .expect_err("workspace content alone must not prove file-read completion");
+        write_test_log(
+            "codex_unified_exec_read_completion_rejects_workspace_without_response",
+            &format!("{err:#}"),
+        );
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("no post-tool assistant response"),
+            "unexpected error: {err:#}"
         );
     }
 
