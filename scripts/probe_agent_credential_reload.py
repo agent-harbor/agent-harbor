@@ -17,6 +17,7 @@ agent credential inputs so they do not exercise custom-provider setup paths.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.server
 import json
@@ -33,6 +34,31 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+def jwt_like_token(subject: str) -> str:
+    def encode(value: dict[str, Any]) -> str:
+        return (
+            base64.urlsafe_b64encode(
+                json.dumps(value, separators=(",", ":")).encode()
+            )
+            .decode()
+            .rstrip("=")
+        )
+
+    return ".".join(
+        [
+            encode({"alg": "none", "typ": "JWT"}),
+            encode(
+                {
+                    "sub": subject,
+                    "iat": 1_767_225_600,
+                    "exp": 4_102_444_800,
+                }
+            ),
+            "agentharbor",
+        ]
+    )
+
+
 PRIMARY_CODEX_KEY = "sk-primary-agent-harbor-reload-probe"
 ALTERNATE_CODEX_KEY = "sk-alternate-agent-harbor-reload-probe"
 PRIMARY_CLAUDE_KEY = "sk-ant-api03-primary-agent-harbor-reload-probe"
@@ -45,6 +71,8 @@ PRIMARY_OPENCODE_KEY = "sk-primary-agent-harbor-opencode-reload-probe"
 ALTERNATE_OPENCODE_KEY = "sk-alternate-agent-harbor-opencode-reload-probe"
 PRIMARY_GOOSE_KEY = "sk-primary-agent-harbor-goose-reload-probe"
 ALTERNATE_GOOSE_KEY = "sk-alternate-agent-harbor-goose-reload-probe"
+PRIMARY_CURSOR_TOKEN = jwt_like_token("agent-harbor-cursor-primary")
+ALTERNATE_CURSOR_TOKEN = jwt_like_token("agent-harbor-cursor-alternate")
 
 SENSITIVE_PROVIDER_ENV = {
     "ANTHROPIC_API_KEY",
@@ -254,6 +282,13 @@ def gemini_inference_path(target: str) -> bool:
     return ":generateContent" in path or ":streamGenerateContent" in path
 
 
+def cursor_inference_path(target: str) -> bool:
+    path = normalized_path(target)
+    return path.endswith("/agent.v1.AgentService/RunSSE") or path.endswith(
+        "/agent.v1.AgentService/Run"
+    )
+
+
 def normalized_path(target: str) -> str:
     path = target
     if "://" in target:
@@ -394,6 +429,114 @@ def gemini_success_response(path: str) -> tuple[str, bytes]:
     return ("application/json", json.dumps(payload).encode())
 
 
+def cursor_success_response(path: str) -> tuple[str, bytes]:
+    request_path = normalized_path(path)
+    if request_path.endswith("/aiserver.v1.DashboardService/GetMe"):
+        return ("application/proto", cursor_get_me_response())
+    if request_path.endswith("/aiserver.v1.AiService/GetUsableModels"):
+        return ("application/proto", cursor_model_list("gpt-4o"))
+    if request_path.endswith("/aiserver.v1.AiService/GetDefaultModelForCli"):
+        return ("application/proto", cursor_default_model("gpt-4o"))
+    if "/agent.v1.AgentService/" in request_path:
+        body = b"".join(
+            [
+                cursor_connect_frame(0x00, cursor_agent_text_delta("ok")),
+                cursor_connect_frame(0x00, cursor_agent_turn_ended()),
+                cursor_connect_end_stream(),
+            ]
+        )
+        return ("application/connect+proto", body)
+    if "/aiserver.v1." in request_path:
+        return ("application/proto", b"")
+    return ("application/json", b"{}")
+
+
+def cursor_get_me_response() -> bytes:
+    out = bytearray()
+    proto_string(out, 1, "test-auth-id")
+    proto_varint_field(out, 2, 1)
+    proto_string(out, 3, "test@example.com")
+    proto_string(out, 4, "Test")
+    proto_string(out, 5, "User")
+    return bytes(out)
+
+
+def cursor_model_list(model: str) -> bytes:
+    details = cursor_model_details(model)
+    out = bytearray()
+    proto_len(out, 1, details)
+    return bytes(out)
+
+
+def cursor_default_model(model: str) -> bytes:
+    return cursor_model_list(model)
+
+
+def cursor_model_details(model: str) -> bytes:
+    out = bytearray()
+    proto_string(out, 1, model)
+    proto_string(out, 3, model)
+    proto_string(out, 4, model)
+    proto_string(out, 5, model)
+    proto_string(out, 6, model)
+    return bytes(out)
+
+
+def cursor_agent_text_delta(text: str) -> bytes:
+    text_delta = bytearray()
+    proto_string(text_delta, 1, text)
+
+    interaction_update = bytearray()
+    proto_len(interaction_update, 1, bytes(text_delta))
+
+    server_message = bytearray()
+    proto_len(server_message, 1, bytes(interaction_update))
+    return bytes(server_message)
+
+
+def cursor_agent_turn_ended() -> bytes:
+    interaction_update = bytearray()
+    proto_len(interaction_update, 14, b"")
+
+    server_message = bytearray()
+    proto_len(server_message, 1, bytes(interaction_update))
+    return bytes(server_message)
+
+
+def cursor_connect_frame(flags: int, payload: bytes) -> bytes:
+    return bytes([flags]) + len(payload).to_bytes(4, "big") + payload
+
+
+def cursor_connect_end_stream() -> bytes:
+    return cursor_connect_frame(0x02, b"{}")
+
+
+def proto_string(out: bytearray, field: int, value: str) -> None:
+    proto_len(out, field, value.encode())
+
+
+def proto_len(out: bytearray, field: int, value: bytes) -> None:
+    proto_key(out, field, 2)
+    proto_varint(out, len(value))
+    out.extend(value)
+
+
+def proto_varint_field(out: bytearray, field: int, value: int) -> None:
+    proto_key(out, field, 0)
+    proto_varint(out, value)
+
+
+def proto_key(out: bytearray, field: int, wire_type: int) -> None:
+    proto_varint(out, (field << 3) | wire_type)
+
+
+def proto_varint(out: bytearray, value: int) -> None:
+    while value >= 0x80:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+
+
 def write_codex_auth(path: Path, api_key: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -506,6 +649,39 @@ def write_gemini_settings(path: Path) -> None:
             {
                 "security": {"auth": {"selectedType": "gemini-api-key"}},
                 "telemetry": {"enabled": False},
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+def write_cursor_auth(path: Path, access_token: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "accessToken": access_token,
+                "refreshToken": f"{access_token}-refresh",
+                "apiKey": f"{access_token}-api-key",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    path.chmod(0o600)
+
+
+def write_cursor_config(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "approvalMode": "unrestricted",
+                "permissions": {"allow": ["Shell(*)"], "deny": []},
+                "network": {"useHttp1ForAgent": True},
+                "sandbox": {"mode": "disabled", "networkAccess": "allow_all"},
             },
             indent=2,
         )
@@ -791,6 +967,57 @@ def goose_spec(work_dir: Path, goose_bin: str) -> ProbeSpec:
     )
 
 
+def cursor_spec(work_dir: Path, cursor_bin: str) -> ProbeSpec:
+    home = work_dir / "home"
+    project_dir = work_dir / "project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    credential_path = home / ".config" / "cursor" / "auth.json"
+    write_cursor_auth(credential_path, PRIMARY_CURSOR_TOKEN)
+    write_cursor_config(home / ".cursor" / "cli-config.json")
+    write_cursor_config(home / ".config" / "cursor" / "cli-config.json")
+    return ProbeSpec(
+        agent="cursor",
+        binary_name=cursor_bin,
+        origin_hosts=["api2.cursor.sh"],
+        route_hosts=["api2.cursor.sh"],
+        credential_path=credential_path,
+        credential_writer=write_cursor_auth,
+        primary_secret=PRIMARY_CURSOR_TOKEN,
+        alternate_secret=ALTERNATE_CURSOR_TOKEN,
+        is_inference_path=cursor_inference_path,
+        success_response=cursor_success_response,
+        inject_ca_args=["--inject-node-extra-ca", "--inject-curl-ca"],
+        use_node_connect_shim=True,
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "CURSOR_API_ENDPOINT": "https://api2.cursor.sh",
+            "NO_COLOR": "1",
+        },
+        command=[
+            cursor_bin,
+            "--print",
+            "--trust",
+            "--output-format",
+            "text",
+            "--workspace",
+            str(project_dir),
+            "--endpoint",
+            "https://api2.cursor.sh",
+            "--agent-endpoint",
+            "https://api2.cursor.sh",
+            "--repo-endpoint",
+            "https://api2.cursor.sh",
+            "--http-version",
+            "1.1",
+            "--model",
+            "gpt-4o",
+            "Say hi.",
+        ],
+    )
+
+
 def find_binary(name: str, explicit: str | None = None) -> str:
     if explicit:
         path = Path(explicit)
@@ -884,6 +1111,8 @@ def run_probe(args: argparse.Namespace) -> int:
         spec = opencode_spec(work_root, find_binary("opencode", args.agent_binary))
     elif args.agent == "goose":
         spec = goose_spec(work_root, find_binary("goose", args.agent_binary))
+    elif args.agent == "cursor":
+        spec = cursor_spec(work_root, find_binary("cursor-agent", args.agent_binary))
     else:
         raise SystemExit(f"unsupported agent: {args.agent}")
 
@@ -1024,7 +1253,8 @@ def tail(value: str, limit: int = 4000) -> str:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "agent", choices=["codex", "claude", "qwen", "gemini", "opencode", "goose"]
+        "agent",
+        choices=["codex", "claude", "qwen", "gemini", "opencode", "goose", "cursor"],
     )
     parser.add_argument("--agent-binary", help="Path to the agent binary.")
     parser.add_argument("--llm-api-proxy", help="Path to llm-api-proxy.")
