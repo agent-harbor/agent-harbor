@@ -128,6 +128,9 @@ Current results:
 | Codex CLI `0.130.0`   | `$CODEX_HOME/auth.json`              | HTTP 500             | 14 backend hits; every retry after the rewrite reused the primary bearer fingerprint.                                                    | Cached in memory.                           |
 | Claude Code `2.1.137` | `apiKeyHelper` script reading a file | HTTP 500             | The first retry after the rewrite reused the primary fingerprint; the next retry and follow-up telemetry used the alternate fingerprint. | Dynamic reread, but not on the first retry. |
 | Qwen Code `0.15.6`    | `~/.qwen/settings.json`              | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every attempt reused the primary bearer fingerprint.                | Cached in memory.                           |
+| Gemini CLI `0.41.2`   | `GEMINI_API_KEY` process environment | HTTP 500             | Two intercepted `:streamGenerateContent` attempts; the retry reused the primary `x-goog-api-key` fingerprint.                            | Static process credential.                  |
+| OpenCode `1.14.35`    | `~/.local/share/opencode/auth.json`  | HTTP 500             | Two intercepted `POST /v1/responses` attempts after rewrite; the retry reused the primary bearer fingerprint.                            | Cached in memory.                           |
+| Goose `1.28.0`        | `~/.config/goose/secrets.yaml`       | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every retry reused the primary bearer fingerprint.                  | Cached in memory.                           |
 
 Codex command:
 
@@ -147,6 +150,24 @@ Qwen command:
 scripts/probe_agent_credential_reload.py qwen --timeout 60
 ```
 
+Gemini command:
+
+```bash
+scripts/probe_agent_credential_reload.py gemini --timeout 80
+```
+
+OpenCode command:
+
+```bash
+scripts/probe_agent_credential_reload.py opencode --timeout 90
+```
+
+Goose command:
+
+```bash
+scripts/probe_agent_credential_reload.py goose --timeout 90
+```
+
 The Codex result means AH should not rely on rewriting `CODEX_HOME/auth.json` and returning a
 synthetic retryable fault for in-flight account switching. For Codex API-key mode, proxy-side auth
 switching is the reliable path.
@@ -162,9 +183,19 @@ Qwen's result means AH should not rely on rewriting `~/.qwen/settings.json` duri
 compatible request. The installed `0.15.6` binary appears to materialize the API key before the retry
 loop. Proxy-side auth switching is the reliable path for Qwen API-key mode.
 
-OpenCode still needs a release-matched file-auth fixture before this probe can classify it. An
-initial attempt with a hand-written `~/.local/share/opencode/auth.json` did not reach the provider
-path because OpenCode `1.14.35` rejected the configured model/auth state before inference.
+Gemini API-key mode is environment-backed, not file-backed. The probe cannot make a running process
+re-read an environment variable by rewriting a file; it instead proves the production Gemini
+transport path and shows that the retry used the same process credential. AH should treat Gemini
+API-key credentials as proxy-auth-only for in-flight switching.
+
+OpenCode `1.14.35` accepted an isolated native `auth.json` file once the model/provider fixture was
+release-matched. Rewriting that file after the first intercepted request did not affect the retry.
+This confirms that even though OpenCode source can read auth JSON during provider setup, an in-flight
+request retry is already using materialized provider auth.
+
+Goose `1.28.0` accepted an isolated file-backed secret store with `GOOSE_DISABLE_KEYRING=1`.
+Rewriting `secrets.yaml` after the first intercepted OpenAI request did not affect the retries.
+Treat the provider secret as materialized for the active Goose run.
 
 ## Current AH Credential-Switching Implementation Findings
 
@@ -284,15 +315,15 @@ To make real production faults recoverable, AH still needs:
 
 ## Agent Matrix
 
-| Agent        | Evidence                                                         | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                                 | Recommended AH strategy                                                                                                                                    |
-| ------------ | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code  | Documentation-backed; transparent MITM experiment; source closed | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | `apiKeyHelper` with zero TTL eventually re-read a switched helper backing file, but the first retry still reused the stale key.     | Use proxy-side auth for production faults by default. Dynamic helper switching is viable only after AH observes a fresh-helper retry.                      |
-| Codex CLI    | Source-backed; installed-binary experiment                       | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.                | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
-| Goose        | Source-backed                                                    | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | API-key providers usually load secrets at provider construction; some providers refresh OAuth tokens internally.                    | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                         |
-| OpenCode     | Source-backed; installed-binary experiment divergent             | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Source reads auth JSON per logical LLM run; installed release still needs credential-fingerprint verification.                      | Treat OpenCode as release-specific. Use proxy-side auth for in-flight credential failures until exact release behavior is pinned.                          |
-| Gemini CLI   | Source-backed; installed-binary experiment                       | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API key is loaded when the content generator is created/refreshed; OAuth/ADC refreshes tokens but does not imply account switching. | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.              |
-| Cursor Agent | Transparent MITM target; source closed                           | Unknown. Existing transport notes show capture is not yet reliable enough for fault conclusions.                                                                                   | Unknown.                                                                                                                                                                              | Unknown.                                                                                                                            | Do not run live fault injection until capture is proven. Then run the same credential-reread and fault matrix.                                             |
-| Qwen Code    | Documentation-backed; transparent MITM experiment                | The installed binary retried HTTP 500 four times in OpenAI-compatible mode. Public settings docs describe indefinite retries for transient 429/529 when enabled.                   | Auth failures such as the default DashScope 401 halt. Other terminal classes need a broader fault matrix.                                                                             | Installed `0.15.6` cached the API key materialized from `~/.qwen/settings.json` across HTTP 500 retries.                            | Proxy-side auth switching for API-key mode. Do not rely on rewriting Qwen settings during a running request.                                               |
+| Agent        | Evidence                                                         | Faults that trigger retry                                                                                                                                                          | Faults that halt                                                                                                                                                                      | Credential behavior                                                                                                             | Recommended AH strategy                                                                                                                                    |
+| ------------ | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code  | Documentation-backed; transparent MITM experiment; source closed | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | `apiKeyHelper` with zero TTL eventually re-read a switched helper backing file, but the first retry still reused the stale key. | Use proxy-side auth for production faults by default. Dynamic helper switching is viable only after AH observes a fresh-helper retry.                      |
+| Codex CLI    | Source-backed; installed-binary experiment                       | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.            | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape. |
+| Goose        | Source-backed; transparent MITM experiment                       | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | Installed `1.28.0` cached the OpenAI API key loaded from `secrets.yaml` across retries.                                         | Proxy-side auth switching for API-key providers. Let provider token refresh run for supported OAuth providers, but track failures.                         |
+| OpenCode     | Source-backed; installed-binary experiment; transparent MITM     | Upstream `dev` source says non-quota 429, 500+, 503, 504, 529, and retryable provider-internal failures retry; installed `1.14.35` continuously retried 500 and tested 429 shapes. | Upstream `dev` source says 401, 403, quota/insufficient-quota 429, common invalid-request 4xx, content policy, and transport errors halt; not fully verified for installed `1.14.35`. | Installed `1.14.35` cached the OpenAI bearer loaded from `auth.json` across an in-flight retry.                                 | Treat OpenCode as release-specific, but use proxy-side auth for in-flight credential failures.                                                             |
+| Gemini CLI   | Source-backed; installed-binary experiment; transparent MITM     | 429, 499, 5xx including 505, retryable quota errors, short retry-info delays, selected network errors; generic quota-shaped 429 retried in the installed binary.                   | Daily quota `QuotaFailure`, Cloud Code `QUOTA_EXHAUSTED`, insufficient credits, long retry delays, validation required, 400, model-not-found without fallback, auth failures.         | API-key mode uses process environment credentials; the installed binary retried with the same `x-goog-api-key` fingerprint.     | Proxy-side auth switching for API-key mode. For OAuth/ADC, prefer proxy-side account selection unless a dynamic reread test proves otherwise.              |
+| Cursor Agent | Transparent MITM target; source closed                           | Unknown. Existing transport notes show capture is not yet reliable enough for fault conclusions.                                                                                   | Unknown.                                                                                                                                                                              | Unknown.                                                                                                                        | Do not run live fault injection until capture is proven. Then run the same credential-reread and fault matrix.                                             |
+| Qwen Code    | Documentation-backed; transparent MITM experiment                | The installed binary retried HTTP 500 four times in OpenAI-compatible mode. Public settings docs describe indefinite retries for transient 429/529 when enabled.                   | Auth failures such as the default DashScope 401 halt. Other terminal classes need a broader fault matrix.                                                                             | Installed `0.15.6` cached the API key materialized from `~/.qwen/settings.json` across HTTP 500 retries.                        | Proxy-side auth switching for API-key mode. Do not rely on rewriting Qwen settings during a running request.                                               |
 
 ## Agent Details
 
@@ -377,6 +408,13 @@ secret is typically loaded when the provider is constructed. OAuth providers can
 token refresh behavior, but AH should still own account failover when a quota or subscription limit
 is detected.
 
+The installed-binary credential-reread probe on Goose `1.28.0` seeded
+`~/.config/goose/secrets.yaml` with an OpenAI API key under an isolated HOME, launched
+`goose run --provider openai`, rewrote the secrets file after the first intercepted
+`POST /v1/chat/completions`, and returned HTTP 500. Goose retried four times, and every request
+carried the primary bearer fingerprint. Treat file-backed Goose API-key credentials as cached for an
+active run.
+
 ### OpenCode
 
 OpenCode's upstream `dev` LLM request executor retries retryable provider status failures with two
@@ -403,8 +441,14 @@ fault policy versioned and payload-specific rather than assuming a single global
 The upstream source reads its auth JSON through `Auth.all()`/`Auth.get()` for each logical LLM run.
 That makes OpenCode a candidate for AH's dynamic credential-file switching strategy between logical
 runs. However, an internal HTTP retry may reuse a materialized request with already-resolved auth,
-and the installed binary still needs redacted credential-fingerprint verification before AH relies on
-dynamic reread for an in-flight retry.
+and the installed binary now confirms that behavior for an in-flight retry.
+
+The installed-binary credential-reread probe on OpenCode `1.14.35` seeded
+`~/.local/share/opencode/auth.json` with an OpenAI API credential, supplied a release-matched
+OpenAI model fixture, routed `api.openai.com` through transparent MITM, rewrote `auth.json` after the
+first intercepted `POST /v1/responses`, and returned HTTP 500. The retry still carried the primary
+bearer fingerprint. AH can use OpenCode auth-file rewrites for later logical runs, but in-flight
+credential faults should use proxy-side auth switching.
 
 ### Gemini CLI
 
@@ -430,6 +474,12 @@ Gemini API-key mode loads the API key when the content generator is created or r
 not be treated as a guaranteed per-request credential reread. OAuth and ADC flows can refresh tokens
 through Google libraries, but token refresh is not the same as switching to another AH-managed
 account. AH should therefore prefer proxy-side authentication for arbitrary credential failover.
+
+The installed-binary credential-reread probe on Gemini CLI `0.41.2` ran API-key mode through the
+Node connect shim and transparent MITM, returning HTTP 500 for the first
+`:streamGenerateContent` request. The retry carried the same `x-goog-api-key` fingerprint. Because
+API-key mode is process-environment-backed, AH has no meaningful credential file to rewrite for a
+running process; use proxy-side auth switching.
 
 ### Cursor Agent
 

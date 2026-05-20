@@ -2,13 +2,13 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Probe whether a real agent reloads on-disk credentials between retries.
+"""Probe whether a real agent reloads credentials between retries.
 
 This is a developer-operated experiment harness. It runs an installed agent
 behind Agent Harbor's raw TLS MITM launcher, routes production hostnames to a
-local backend, rewrites the agent credential file after the first intercepted
-request, returns a retry-inducing fault, and records redacted auth fingerprints
-on later attempts.
+local backend, rewrites file-backed agent credentials when the agent has a
+native credential file, returns a retry-inducing fault, and records redacted
+auth fingerprints on later attempts.
 
 Implemented probes intentionally use production provider hostnames and native
 agent credential inputs so they do not exercise custom-provider setup paths.
@@ -39,6 +39,12 @@ PRIMARY_CLAUDE_KEY = "sk-ant-api03-primary-agent-harbor-reload-probe"
 ALTERNATE_CLAUDE_KEY = "sk-ant-api03-alternate-agent-harbor-reload-probe"
 PRIMARY_QWEN_KEY = "sk-primary-agent-harbor-qwen-reload-probe"
 ALTERNATE_QWEN_KEY = "sk-alternate-agent-harbor-qwen-reload-probe"
+PRIMARY_GEMINI_KEY = "AIza-primary-agent-harbor-gemini-reload-probe"
+ALTERNATE_GEMINI_KEY = "AIza-alternate-agent-harbor-gemini-reload-probe"
+PRIMARY_OPENCODE_KEY = "sk-primary-agent-harbor-opencode-reload-probe"
+ALTERNATE_OPENCODE_KEY = "sk-alternate-agent-harbor-opencode-reload-probe"
+PRIMARY_GOOSE_KEY = "sk-primary-agent-harbor-goose-reload-probe"
+ALTERNATE_GOOSE_KEY = "sk-alternate-agent-harbor-goose-reload-probe"
 
 SENSITIVE_PROVIDER_ENV = {
     "ANTHROPIC_API_KEY",
@@ -52,8 +58,10 @@ SENSITIVE_PROVIDER_ENV = {
     "GEMINI_API_KEY",
     "GH_TOKEN",
     "GITHUB_TOKEN",
+    "GOOSE_PROVIDER__API_KEY",
     "GOOGLE_API_KEY",
     "OPENAI_API_KEY",
+    "OPENCODE_AUTH_CONTENT",
     "OPENCODE_API_KEY",
     "QWEN_API_KEY",
 }
@@ -77,6 +85,7 @@ class ProbeSpec:
     is_inference_path: InferencePathMatcher
     success_response: SuccessResponder
     inject_ca_args: list[str]
+    use_node_connect_shim: bool
     env: dict[str, str]
     command: list[str]
 
@@ -240,6 +249,11 @@ def openai_compatible_inference_path(target: str) -> bool:
     return path.startswith("/v1/chat/completions") or path.startswith("/v1/responses")
 
 
+def gemini_inference_path(target: str) -> bool:
+    path = normalized_path(target)
+    return ":generateContent" in path or ":streamGenerateContent" in path
+
+
 def normalized_path(target: str) -> str:
     path = target
     if "://" in target:
@@ -358,6 +372,28 @@ def openai_compatible_success_response(path: str) -> tuple[str, bytes]:
     )
 
 
+def gemini_success_response(path: str) -> tuple[str, bytes]:
+    payload = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": "ok"}], "role": "model"},
+                "finishReason": "STOP",
+                "index": 0,
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 1,
+            "candidatesTokenCount": 1,
+            "totalTokenCount": 2,
+        },
+        "modelVersion": "gemini-2.5-flash",
+    }
+    if ":streamGenerateContent" in normalized_path(path) or "alt=sse" in path:
+        body = "data: " + json.dumps(payload) + "\n\n"
+        return ("text/event-stream", body.encode())
+    return ("application/json", json.dumps(payload).encode())
+
+
 def write_codex_auth(path: Path, api_key: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -395,6 +431,88 @@ def write_qwen_settings(path: Path, api_key: str) -> None:
     path.chmod(0o600)
 
 
+def write_opencode_auth(path: Path, api_key: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"openai": {"type": "api", "key": api_key}}, indent=2) + "\n"
+    )
+    path.chmod(0o600)
+
+
+def write_opencode_config(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "$schema": "https://opencode.ai/config.json",
+                "model": "openai/gpt-4o",
+                "small_model": "openai/gpt-4o-mini",
+                "share": "disabled",
+                "autoupdate": False,
+                "enabled_providers": ["openai"],
+                "provider": {
+                    "openai": {
+                        "models": {
+                            "gpt-4o": {
+                                "name": "gpt-4o",
+                                "limit": {
+                                    "context": 128000,
+                                    "output": 4096,
+                                },
+                            },
+                            "gpt-4o-mini": {
+                                "name": "gpt-4o-mini",
+                                "limit": {
+                                    "context": 128000,
+                                    "output": 4096,
+                                },
+                            },
+                        }
+                    }
+                },
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+def write_goose_secrets(path: Path, api_key: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"OPENAI_API_KEY: {json.dumps(api_key)}\n")
+    path.chmod(0o600)
+
+
+def write_goose_config(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(
+            [
+                "GOOSE_PROVIDER: openai",
+                "GOOSE_MODEL: gpt-4o",
+                "GOOSE_MODE: auto",
+                "GOOSE_TELEMETRY_ENABLED: false",
+                "extensions: {}",
+                "",
+            ]
+        )
+    )
+
+
+def write_gemini_settings(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "security": {"auth": {"selectedType": "gemini-api-key"}},
+                "telemetry": {"enabled": False},
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
 def sh_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
@@ -420,6 +538,7 @@ def codex_spec(work_dir: Path, codex_bin: str) -> ProbeSpec:
             "--inject-curl-ca",
             "--inject-node-extra-ca",
         ],
+        use_node_connect_shim=False,
         env={
             "HOME": str(home),
             "USERPROFILE": str(home),
@@ -471,6 +590,7 @@ def claude_spec(work_dir: Path, claude_bin: str) -> ProbeSpec:
         is_inference_path=claude_inference_path,
         success_response=claude_success_response,
         inject_ca_args=["--inject-node-extra-ca", "--inject-curl-ca"],
+        use_node_connect_shim=False,
         env={
             "HOME": str(home),
             "USERPROFILE": str(home),
@@ -508,6 +628,7 @@ def qwen_spec(work_dir: Path, qwen_bin: str) -> ProbeSpec:
         is_inference_path=openai_compatible_inference_path,
         success_response=openai_compatible_success_response,
         inject_ca_args=["--inject-node-extra-ca", "--inject-curl-ca"],
+        use_node_connect_shim=False,
         env={
             "HOME": str(home),
             "USERPROFILE": str(home),
@@ -528,6 +649,143 @@ def qwen_spec(work_dir: Path, qwen_bin: str) -> ProbeSpec:
             "--output-format",
             "text",
             "--prompt",
+            "Say hi.",
+        ],
+    )
+
+
+def gemini_spec(work_dir: Path, gemini_bin: str) -> ProbeSpec:
+    home = work_dir / "home"
+    gemini_home = home / ".gemini"
+    settings_path = gemini_home / "settings.json"
+    write_gemini_settings(settings_path)
+    return ProbeSpec(
+        agent="gemini",
+        binary_name=gemini_bin,
+        origin_hosts=["generativelanguage.googleapis.com"],
+        route_hosts=["generativelanguage.googleapis.com"],
+        credential_path=None,
+        credential_writer=None,
+        primary_secret=PRIMARY_GEMINI_KEY,
+        alternate_secret=ALTERNATE_GEMINI_KEY,
+        is_inference_path=gemini_inference_path,
+        success_response=gemini_success_response,
+        inject_ca_args=["--inject-node-extra-ca"],
+        use_node_connect_shim=True,
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "GEMINI_CLI_HOME": str(gemini_home),
+            "GEMINI_CLI_NO_RELAUNCH": "true",
+            "GEMINI_API_KEY": PRIMARY_GEMINI_KEY,
+            "NO_COLOR": "1",
+        },
+        command=[
+            gemini_bin,
+            "--prompt",
+            "Say hi.",
+            "--model",
+            "gemini-2.5-flash",
+            "--skip-trust",
+            "--output-format",
+            "text",
+        ],
+    )
+
+
+def opencode_spec(work_dir: Path, opencode_bin: str) -> ProbeSpec:
+    home = work_dir / "home"
+    project_dir = work_dir / "project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    auth_path = home / ".local" / "share" / "opencode" / "auth.json"
+    config_path = home / ".config" / "opencode" / "opencode.json"
+    write_opencode_auth(auth_path, PRIMARY_OPENCODE_KEY)
+    write_opencode_config(config_path)
+    return ProbeSpec(
+        agent="opencode",
+        binary_name=opencode_bin,
+        origin_hosts=["api.openai.com"],
+        route_hosts=["api.openai.com"],
+        credential_path=auth_path,
+        credential_writer=write_opencode_auth,
+        primary_secret=PRIMARY_OPENCODE_KEY,
+        alternate_secret=ALTERNATE_OPENCODE_KEY,
+        is_inference_path=openai_compatible_inference_path,
+        success_response=openai_compatible_success_response,
+        inject_ca_args=["--inject-node-extra-ca", "--inject-curl-ca"],
+        use_node_connect_shim=False,
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local" / "share"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "XDG_STATE_HOME": str(home / ".local" / "state"),
+            "NO_COLOR": "1",
+        },
+        command=[
+            opencode_bin,
+            "run",
+            "--pure",
+            "--model",
+            "openai/gpt-4o",
+            "--format",
+            "json",
+            "--dangerously-skip-permissions",
+            "--title",
+            "Agent Harbor Probe",
+            "--dir",
+            str(project_dir),
+            "Say hi.",
+        ],
+    )
+
+
+def goose_spec(work_dir: Path, goose_bin: str) -> ProbeSpec:
+    home = work_dir / "home"
+    config_dir = home / ".config" / "goose"
+    secrets_path = config_dir / "secrets.yaml"
+    write_goose_config(config_dir / "config.yaml")
+    write_goose_secrets(secrets_path, PRIMARY_GOOSE_KEY)
+    return ProbeSpec(
+        agent="goose",
+        binary_name=goose_bin,
+        origin_hosts=["api.openai.com"],
+        route_hosts=["api.openai.com"],
+        credential_path=secrets_path,
+        credential_writer=write_goose_secrets,
+        primary_secret=PRIMARY_GOOSE_KEY,
+        alternate_secret=ALTERNATE_GOOSE_KEY,
+        is_inference_path=openai_compatible_inference_path,
+        success_response=openai_compatible_success_response,
+        inject_ca_args=["--inject-curl-ca"],
+        use_node_connect_shim=False,
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local" / "share"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "GOOSE_DISABLE_KEYRING": "1",
+            "GOOSE_PROVIDER": "openai",
+            "GOOSE_MODEL": "gpt-4o",
+            "GOOSE_MODE": "auto",
+            "GOOSE_TELEMETRY_ENABLED": "false",
+        },
+        command=[
+            goose_bin,
+            "run",
+            "--no-session",
+            "--no-profile",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o",
+            "--max-turns",
+            "1",
+            "--output-format",
+            "text",
+            "--text",
             "Say hi.",
         ],
     )
@@ -570,6 +828,17 @@ def find_shim(explicit: str | None = None) -> str:
     raise SystemExit("command-trace shim not found; build ah-command-trace-shim first")
 
 
+def find_node_connect_shim() -> str:
+    for key in ["AH_NODE_CONNECT_SHIM_PATH", "AH_MITM_NODE_CONNECT_SHIM"]:
+        value = os.environ.get(key)
+        if value and Path(value).is_file():
+            return str(Path(value).resolve())
+    candidate = Path("scripts") / "ah_node_connect_redirect.cjs"
+    if candidate.is_file():
+        return str(candidate.resolve())
+    raise SystemExit("node connect shim not found: scripts/ah_node_connect_redirect.cjs")
+
+
 def resolve_origins(host: str) -> list[str]:
     infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     origins: list[str] = []
@@ -609,6 +878,12 @@ def run_probe(args: argparse.Namespace) -> int:
         spec = claude_spec(work_root, find_binary("claude", args.agent_binary))
     elif args.agent == "qwen":
         spec = qwen_spec(work_root, find_binary("qwen", args.agent_binary))
+    elif args.agent == "gemini":
+        spec = gemini_spec(work_root, find_binary("gemini", args.agent_binary))
+    elif args.agent == "opencode":
+        spec = opencode_spec(work_root, find_binary("opencode", args.agent_binary))
+    elif args.agent == "goose":
+        spec = goose_spec(work_root, find_binary("goose", args.agent_binary))
     else:
         raise SystemExit(f"unsupported agent: {args.agent}")
 
@@ -637,8 +912,6 @@ def run_probe(args: argparse.Namespace) -> int:
         "raw-tls-mitm-launch",
         "--out-dir",
         str(out_dir),
-        "--shim",
-        shim,
         *spec.inject_ca_args,
     ]
     for route in routes:
@@ -648,6 +921,10 @@ def run_probe(args: argparse.Namespace) -> int:
         origins.extend(resolve_origins(origin_host))
     for origin in origins:
         command.extend(["--origin", origin])
+    if spec.use_node_connect_shim:
+        command.extend(["--node-connect-shim", find_node_connect_shim()])
+    else:
+        command.extend(["--shim", shim])
     command.append("--")
     command.extend(spec.command)
 
@@ -702,6 +979,8 @@ def run_probe(args: argparse.Namespace) -> int:
     classification = (
         "dynamic-reread"
         if dynamic_reload_detected
+        else "static-process-credential"
+        if primary_reused_after_switch and spec.credential_path is None
         else "cached-in-memory"
         if primary_reused_after_switch
         else "inconclusive"
@@ -744,7 +1023,9 @@ def tail(value: str, limit: int = 4000) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("agent", choices=["codex", "claude", "qwen"])
+    parser.add_argument(
+        "agent", choices=["codex", "claude", "qwen", "gemini", "opencode", "goose"]
+    )
     parser.add_argument("--agent-binary", help="Path to the agent binary.")
     parser.add_argument("--llm-api-proxy", help="Path to llm-api-proxy.")
     parser.add_argument("--shim", help="Path to libah_command_trace_shim.")
