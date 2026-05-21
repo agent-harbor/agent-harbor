@@ -2949,7 +2949,10 @@ default_vad = "fixture-vad"
 id = "whisper-local"
 kind = "local"
 model = "tiny"
-cache_dir = "{}"
+# TOML *literal* string (single quotes): a Windows temp path contains
+# backslashes, which a basic ("...") string would parse as escape
+# sequences (e.g. `\Users` -> invalid `\U` unicode escape).
+cache_dir = '{}'
 
 [[voice.backends.tts]]
 id = "fixture-tts"

@@ -6,6 +6,18 @@ fn main() {
     emit_cargo_directive("cargo:rerun-if-changed=ui/launcher.slint");
     slint_build::compile("ui/launcher.slint").expect("failed to compile Tier-1 launcher UI");
 
+    // Windows gives a process's main thread only a 1 MiB stack by default,
+    // whereas Unix targets default to 8 MiB. The Slint renderer — exercised
+    // both by the normal launcher run and by `--capture-visuals` — recurses
+    // deeply enough to overflow 1 MiB, crashing the binary on Windows. The
+    // Slint event loop must run on the main thread, so the work cannot simply
+    // move to a larger-stack worker thread; instead reserve an 8 MiB
+    // main-thread stack to match the Unix default. `/STACK` is understood by
+    // both `link.exe` and `lld-link`.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        emit_cargo_directive("cargo:rustc-link-arg-bin=ah-tier1=/STACK:8388608");
+    }
+
     #[cfg(target_os = "linux")]
     {
         for library in ["fontconfig", "freetype2"] {
