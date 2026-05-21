@@ -368,7 +368,7 @@ fn resolve_workspace_binary(
         ensure_executable(&configured, &cargo_env)?;
         return Ok(configured.to_string_lossy().into_owned());
     }
-    let candidate = repo.join("target").join("debug").join(binary_name);
+    let candidate = repo.join("target").join("debug").join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
     ensure_executable(&candidate, &format!("target/debug/{binary_name}"))?;
     Ok(candidate.to_string_lossy().into_owned())
 }

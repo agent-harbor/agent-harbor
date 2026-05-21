@@ -234,7 +234,7 @@ fn ensure_current_ah_binary() -> Result<()> {
             }
         })
         .unwrap_or_else(|| repo.join("target"));
-    let ah_bin = target_dir.join("debug").join("ah");
+    let ah_bin = target_dir.join("debug").join(format!("ah{}", std::env::consts::EXE_SUFFIX));
     ensure_executable(&ah_bin, "target/debug/ah")?;
     std::env::set_var("AH_BIN", ah_bin);
     Ok(())

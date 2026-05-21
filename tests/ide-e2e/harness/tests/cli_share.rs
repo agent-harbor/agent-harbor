@@ -177,7 +177,10 @@ fn resolve_ah_binary() -> Result<PathBuf> {
         );
     }
 
-    let candidate = repo_root()?.join("target").join("debug").join("ah");
+    let candidate = repo_root()?
+        .join("target")
+        .join("debug")
+        .join(format!("ah{}", std::env::consts::EXE_SUFFIX));
     if is_executable_file(&candidate) {
         return Ok(candidate);
     }

@@ -308,9 +308,12 @@ async fn e2e_ah_editor_install_vim() -> Result<()> {
     }
 
     let init = fs::read_to_string(&init_path).context("reading generated Neovim init")?;
+    // The installer embeds the plugin dir inside a Lua string literal, so on
+    // Windows the path appears with escaped backslashes; match the escaped form.
+    let escaped_plugin_dir = escape_lua_string(&plugin_dir.to_string_lossy());
     if !init.contains("BEGIN Agent Harbor Vim installer managed block")
         || !init.contains("lazy.nvim spec")
-        || !init.contains(plugin_dir.to_string_lossy().as_ref())
+        || !init.contains(escaped_plugin_dir.as_str())
         || !init.contains("require(\"agent-harbor\").setup")
     {
         append_log(
@@ -726,6 +729,12 @@ vim.cmd("quitall!")
 
 fn lua_string(path: &Path) -> Result<String> {
     serde_json::to_string(&path.to_string_lossy()).context("serializing path as Lua string")
+}
+
+/// Mirrors `ah-cli`'s `escape_lua_string` so the managed-block assertion matches
+/// the escaped path the installer writes (Windows paths contain backslashes).
+fn escape_lua_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn file_url(path: &Path) -> Result<String> {

@@ -620,7 +620,10 @@ fn resolve_workspace_binary(
             return Ok(path);
         }
     }
-    let direct = repo.join("target").join("debug").join(binary);
+    let direct = repo
+        .join("target")
+        .join("debug")
+        .join(format!("{binary}{}", std::env::consts::EXE_SUFFIX));
     if direct.exists() {
         return Ok(direct);
     }
