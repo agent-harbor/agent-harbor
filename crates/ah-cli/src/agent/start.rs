@@ -1585,6 +1585,15 @@ impl AgentStartArgs {
                     serde_json::json!({"source_pattern": "gemini", "provider": "google", "model": "gemini-2.5-pro"}),
                 ],
             ),
+            AgentSoftware::Opencode | AgentSoftware::Qwen | AgentSoftware::Goose => (
+                "openai",
+                "https://api.openai.com/v1",
+                vec![
+                    serde_json::json!({"source_pattern": "gpt-4", "provider": "openai", "model": "gpt-4o"}),
+                    serde_json::json!({"source_pattern": "gpt-5", "provider": "openai", "model": "gpt-5.5"}),
+                    serde_json::json!({"source_pattern": "qwen", "provider": "openai", "model": "gpt-4o"}),
+                ],
+            ),
             // For other agents, use OpenRouter as fallback
             _ => (
                 "openrouter",
@@ -1779,6 +1788,7 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => Self::gemini_proxy_credential_info(credentials),
             AgentSoftware::Opencode => Self::opencode_proxy_credential_info(credentials),
             AgentSoftware::Qwen => Self::qwen_proxy_credential_info(credentials),
+            AgentSoftware::Goose => Self::goose_proxy_credential_info(credentials),
             AgentSoftware::CursorCli => Self::cursor_proxy_credential_info(credentials),
             AgentSoftware::Copilot => Self::copilot_proxy_credential_info(credentials),
             _ => None,
@@ -1868,6 +1878,16 @@ impl AgentStartArgs {
             .or_else(|| Self::json_string_at(credentials, &["api_key"]))
             .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
             .or_else(|| Self::json_string_at(credentials, &["security", "auth", "apiKey"]))
+            .map(AgentCredentialInfo::api_key)
+    }
+
+    fn goose_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
+        Self::json_string_at(credentials, &["OPENAI_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["GOOSE_PROVIDER__API_KEY"]))
+            .or_else(|| Self::json_string_at(credentials, &["GOOSE_OPENAI_API_KEY"]))
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
+            .or_else(|| Self::json_string_at(credentials, &["openai", "api_key"]))
             .map(AgentCredentialInfo::api_key)
     }
 
@@ -2085,11 +2105,18 @@ impl AgentStartArgs {
         if home_isolation_enabled {
             match resolved_credentials {
                 ResolvedCredentials::Account(account) => {
-                    // Copy credentials from registry to agent home directory
-                    self.copy_registry_credentials(account.as_ref(), &home_dir).await?;
+                    // Copy credentials from registry to agent home directory.
+                    let credential_path =
+                        self.copy_registry_credentials(account.as_ref(), &home_dir).await?;
 
                     // Disable default credential copying since we've already set them up
                     config = config.copy_credentials(false);
+                    if account.agent == AgentSoftware::Claude {
+                        config = config.env(
+                            "AH_CLAUDE_CREDENTIALS_JSON_FILE",
+                            credential_path.to_string_lossy().to_string(),
+                        );
+                    }
 
                     tracing::info!(
                         account = %account.name,
@@ -2351,7 +2378,7 @@ impl AgentStartArgs {
         &self,
         account: &ah_credentials::Account,
         agent_home: &Path,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PathBuf> {
         use ah_credentials::storage::read_account_credentials;
         use tokio::fs;
 
@@ -2419,7 +2446,7 @@ impl AgentStartArgs {
             "Copied registry credentials to agent home"
         );
 
-        Ok(())
+        Ok(target_path)
     }
 
     /// Build the home directory path for the agent
@@ -4600,6 +4627,46 @@ mod tests {
     }
 
     #[test]
+    fn proxy_credential_info_covers_open_source_agent_auth_schemes() {
+        for (agent, credentials, provider, expected_header) in [
+            (
+                AgentSoftware::Qwen,
+                serde_json::json!({"security": {"auth": {"apiKey": "sk-qwen"}}}),
+                "openai",
+                ("authorization", "Bearer sk-qwen"),
+            ),
+            (
+                AgentSoftware::Opencode,
+                serde_json::json!({"openai": {"api_key": "sk-opencode"}}),
+                "openai",
+                ("authorization", "Bearer sk-opencode"),
+            ),
+            (
+                AgentSoftware::Goose,
+                serde_json::json!({"OPENAI_API_KEY": "sk-goose"}),
+                "openai",
+                ("authorization", "Bearer sk-goose"),
+            ),
+            (
+                AgentSoftware::Gemini,
+                serde_json::json!({"GEMINI_API_KEY": "AIza-gemini"}),
+                "google",
+                ("x-goog-api-key", "AIza-gemini"),
+            ),
+        ] {
+            let credential =
+                AgentStartArgs::credential_info_from_stored_credentials(agent, &credentials)
+                    .expect("credential should be extracted");
+            let headers = AgentStartArgs::proxy_headers_for_credential(provider, &credential);
+            assert_eq!(
+                headers.get(expected_header.0).map(String::as_str),
+                Some(expected_header.1),
+                "unexpected proxy auth header for {agent:?}"
+            );
+        }
+    }
+
+    #[test]
     fn agent_start_request_capture_wraps_only_when_explicitly_requested() {
         #[derive(Parser)]
         struct Wrapper {
@@ -4890,6 +4957,81 @@ mod tests {
             &tokio::fs::read(&copied_credentials_path)
                 .await
                 .expect("copied Codex credentials should exist"),
+        )
+        .expect("copied credentials should be valid JSON");
+        assert_eq!(copied_credentials, stored_credentials);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(claude_dynamic_credentials_env)]
+    async fn claude_stored_account_projects_credentials_for_dynamic_helper() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("claude-dynamic-helper-projection");
+        let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Claude);
+        let stored_credentials = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-stored",
+                "refreshToken": "sk-ant-ort01-stored",
+                "expiresAt": 4_102_444_800_000_u64,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max"
+            }
+        });
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            &stored_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("stored Claude account credentials should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Claude,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect("config builds and stored Claude credentials are copied");
+
+        let env_map: std::collections::HashMap<String, String> =
+            config.env_vars.iter().cloned().collect();
+        let projected_path = env_map
+            .get("AH_CLAUDE_CREDENTIALS_JSON_FILE")
+            .map(PathBuf::from)
+            .expect("stored Claude account should be projected for dynamic helper setup");
+        assert_eq!(
+            projected_path,
+            config.home_dir.join(".claude/.credentials.json")
+        );
+        let copied_credentials: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&projected_path)
+                .await
+                .expect("copied Claude credentials should exist"),
         )
         .expect("copied credentials should be valid JSON");
         assert_eq!(copied_credentials, stored_credentials);

@@ -19,6 +19,13 @@ use tokio::fs;
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
+const AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
+const AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER_ENV: &str = "AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER";
+const AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV: &str = "AH_CLAUDE_AUTH_HELPER_TOKEN_FILE";
+const CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV: &str = "CLAUDE_CODE_API_KEY_HELPER_TTL_MS";
+const AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE: &str = "agent-harbor-auth-token";
+const AGENT_HARBOR_CLAUDE_AUTH_HELPER: &str = "agent-harbor-auth-helper.sh";
+
 /// Credential paths for Claude Code and claude-code-acp.
 /// These paths are relative to the HOME directory.
 pub fn credential_paths() -> Vec<PathBuf> {
@@ -116,7 +123,7 @@ async fn retrieve_macos_keychain_credentials_json() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 async fn materialize_macos_keychain_credentials(session_home: &Path) -> AgentResult<bool> {
-    let json_str = if let Ok(path) = std::env::var("AH_CLAUDE_CREDENTIALS_JSON_FILE") {
+    let json_str = if let Ok(path) = std::env::var(AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV) {
         match fs::read_to_string(&path).await {
             Ok(content) if is_valid_oauth_credentials_json(&content) => Some(content),
             Ok(_) => {
@@ -187,8 +194,31 @@ async fn materialize_macos_keychain_credentials(session_home: &Path) -> AgentRes
     Ok(true)
 }
 
-async fn projected_claude_auth_token() -> AgentResult<Option<String>> {
-    let Some(path) = std::env::var_os("AH_CLAUDE_CREDENTIALS_JSON_FILE") else {
+fn launch_env_value(config: &AgentLaunchConfig, key: &str) -> Option<String> {
+    config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(candidate, _)| candidate == key)
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var(key).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn launch_env_truthy_or_default(config: &AgentLaunchConfig, key: &str, default: bool) -> bool {
+    let Some(value) = launch_env_value(config, key) else {
+        return default;
+    };
+
+    !matches!(
+        value.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+async fn projected_claude_auth_token(config: &AgentLaunchConfig) -> AgentResult<Option<String>> {
+    let Some(path) = launch_env_value(config, AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV) else {
         return Ok(None);
     };
     let path = PathBuf::from(path);
@@ -209,6 +239,131 @@ async fn projected_claude_auth_token() -> AgentResult<Option<String>> {
         return Ok(None);
     }
     Ok(Some(token.to_string()))
+}
+
+#[derive(Debug, Clone)]
+struct ClaudeDynamicCredentialProjection {
+    token_file: PathBuf,
+    helper_path: PathBuf,
+    settings_path: PathBuf,
+}
+
+/// Install a Claude Code `apiKeyHelper` that reads the current Agent Harbor
+/// session token from disk on demand.
+///
+/// Claude Code documents `apiKeyHelper` and
+/// `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` as the supported mechanism for dynamic
+/// credentials. See:
+/// https://docs.anthropic.com/en/docs/claude-code/settings
+/// https://docs.anthropic.com/en/docs/claude-code/llm-gateway
+async fn install_dynamic_claude_auth_helper(
+    home_dir: &Path,
+    token: &str,
+) -> AgentResult<ClaudeDynamicCredentialProjection> {
+    let claude_dir = home_dir.join(".claude");
+    tokio::fs::create_dir_all(&claude_dir).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create Claude settings directory {:?}: {}",
+            claude_dir, e
+        ))
+    })?;
+
+    let token_file = claude_dir.join(AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE);
+    let helper_path = claude_dir.join(AGENT_HARBOR_CLAUDE_AUTH_HELPER);
+    let settings_path = claude_dir.join("settings.json");
+
+    tokio::fs::write(&token_file, format!("{}\n", token.trim()))
+        .await
+        .map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to write Claude dynamic credential token file {:?}: {}",
+                token_file, e
+            ))
+        })?;
+
+    let helper_script = format!(
+        "#!/bin/sh\nset -eu\nTOKEN_FILE=\"${{{}:-$HOME/.claude/{}}}\"\nexec cat \"$TOKEN_FILE\"\n",
+        AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV, AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE
+    );
+    tokio::fs::write(&helper_path, helper_script).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to write Claude dynamic credential helper {:?}: {}",
+            helper_path, e
+        ))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        tokio::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|e| {
+                AgentError::CredentialCopyFailed(format!(
+                    "Failed to restrict Claude dynamic credential token file {:?}: {}",
+                    token_file, e
+                ))
+            })?;
+        tokio::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to mark Claude dynamic credential helper executable {:?}: {}",
+                    helper_path, e
+                ))
+            })?;
+    }
+
+    merge_claude_settings_api_key_helper(&settings_path, &helper_path).await?;
+
+    Ok(ClaudeDynamicCredentialProjection {
+        token_file,
+        helper_path,
+        settings_path,
+    })
+}
+
+async fn merge_claude_settings_api_key_helper(
+    settings_path: &Path,
+    helper_path: &Path,
+) -> AgentResult<()> {
+    let mut settings = match tokio::fs::read_to_string(settings_path).await {
+        Ok(content) => serde_json::from_str::<serde_json::Value>(&content).unwrap_or_else(|e| {
+            warn!(
+                path = ?settings_path,
+                error = %e,
+                "Ignoring invalid Claude settings.json while installing dynamic auth helper"
+            );
+            serde_json::json!({})
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => {
+            return Err(AgentError::ConfigCreationFailed(format!(
+                "Failed to read Claude settings.json {:?}: {}",
+                settings_path, e
+            )));
+        }
+    };
+
+    if !settings.is_object() {
+        settings = serde_json::json!({});
+    }
+    settings["apiKeyHelper"] = serde_json::Value::String(helper_path.to_string_lossy().to_string());
+
+    let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to serialize Claude settings.json with dynamic auth helper: {}",
+            e
+        ))
+    })?;
+    tokio::fs::write(settings_path, format!("{settings_json}\n"))
+        .await
+        .map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write Claude settings.json {:?}: {}",
+                settings_path, e
+            ))
+        })
 }
 
 /// Promote valid credential files from session HOME to real HOME when real HOME has none.
@@ -372,7 +527,7 @@ pub async fn prepare_session_claude_home(
                 promote_session_credentials_to_real_home(session_home, &system_home).await;
 
                 let projected_credentials =
-                    std::env::var_os("AH_CLAUDE_CREDENTIALS_JSON_FILE").is_some();
+                    std::env::var_os(AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV).is_some();
                 let paths: Vec<PathBuf> = credential_paths()
                     .into_iter()
                     .filter(|path| {
@@ -1219,8 +1374,28 @@ impl AgentExecutor for ClaudeAgent {
         }
 
         if config.api_key.is_none() && !has_auth_env_override {
-            if let Some(token) = projected_claude_auth_token().await? {
-                cmd.env("ANTHROPIC_AUTH_TOKEN", token);
+            if let Some(token) = projected_claude_auth_token(&config).await? {
+                if using_custom_home
+                    && launch_env_truthy_or_default(
+                        &config,
+                        AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER_ENV,
+                        true,
+                    )
+                {
+                    let projection =
+                        install_dynamic_claude_auth_helper(&config.home_dir, &token).await?;
+                    cmd.env(AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV, &projection.token_file);
+                    if launch_env_value(&config, CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV).is_none() {
+                        cmd.env(CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV, "0");
+                    }
+                    info!(
+                        helper = ?projection.helper_path,
+                        settings = ?projection.settings_path,
+                        "Configured Claude Code dynamic credential helper"
+                    );
+                } else {
+                    cmd.env("ANTHROPIC_AUTH_TOKEN", token);
+                }
                 has_auth_env_override = true;
             }
         }
@@ -3096,13 +3271,13 @@ mod tests {
         assert!(!home_has_native_claude_config(home.path()).await);
     }
 
-    /// Projected Keychain credentials are converted to a process-scoped
-    /// ANTHROPIC_AUTH_TOKEN so Claude Code does not need native Keychain access
-    /// under the connect-redirection shim.
+    /// Projected credentials are converted to a Claude Code `apiKeyHelper`
+    /// backed by an Agent Harbor token file so an in-flight credential switch
+    /// can be picked up by Claude's retry path.
     #[tokio::test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serial_test::serial(env)]
-    async fn test_projected_credentials_injected_as_auth_token() {
+    async fn test_projected_credentials_install_dynamic_auth_helper() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
 
@@ -3110,11 +3285,12 @@ mod tests {
         let _anthropic_file_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY_FILE");
         let _anthropic_auth_guard = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
         let _oauth_guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+        let _helper_guard = EnvVarGuard::remove(AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER_ENV);
+        let _ttl_guard = EnvVarGuard::remove(CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV);
 
         let projected = TempDir::new().unwrap();
         let projected_path = projected.path().join("credentials.json");
         tokio::fs::write(&projected_path, VALID_CREDS).await.unwrap();
-        let _projected_guard = EnvVarGuard::set("AH_CLAUDE_CREDENTIALS_JSON_FILE", &projected_path);
 
         let agent = ClaudeAgent {
             binary_path: "true".to_string(),
@@ -3134,7 +3310,10 @@ mod tests {
                 unrestricted: false,
                 web_search: false,
                 copy_credentials: false,
-                env_vars: vec![],
+                env_vars: vec![(
+                    AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV.to_string(),
+                    projected_path.to_string_lossy().to_string(),
+                )],
                 snapshot_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
@@ -3146,16 +3325,75 @@ mod tests {
             .await
             .unwrap();
 
-        let auth_token = cmd
+        let envs: std::collections::HashMap<String, String> = cmd
             .as_std()
             .get_envs()
-            .find_map(|(key, value)| {
-                (key == std::ffi::OsStr::new("ANTHROPIC_AUTH_TOKEN"))
-                    .then(|| value.map(|v| v.to_string_lossy().to_string()))
-                    .flatten()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().to_string(),
+                        v.to_string_lossy().to_string(),
+                    )
+                })
             })
-            .expect("projected credentials should set ANTHROPIC_AUTH_TOKEN");
-        assert_eq!(auth_token, "sk-ant-oat01-test");
+            .collect();
+        assert!(
+            !envs.contains_key("ANTHROPIC_AUTH_TOKEN"),
+            "projected credentials should use apiKeyHelper instead of a one-shot auth token"
+        );
+        assert_eq!(
+            envs.get(CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV).map(String::as_str),
+            Some("0")
+        );
+
+        let token_file = envs
+            .get(AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV)
+            .map(PathBuf::from)
+            .expect("helper token file env should be set");
+        assert_eq!(
+            tokio::fs::read_to_string(&token_file).await.unwrap(),
+            "sk-ant-oat01-test\n"
+        );
+
+        let settings_path = temp_home.path().join(".claude/settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+        let helper_path = PathBuf::from(settings["apiKeyHelper"].as_str().expect("apiKeyHelper"));
+        assert!(helper_path.exists(), "helper script should exist");
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_dynamic_auth_helper_preserves_existing_settings() {
+        use tempfile::TempDir;
+
+        let temp_home = TempDir::new().unwrap();
+        let claude_dir = temp_home.path().join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        let settings_path = claude_dir.join("settings.json");
+        tokio::fs::write(
+            &settings_path,
+            r#"{"hooks":{"PostToolUse":[{"matcher":"Write","hooks":[]}]}}"#,
+        )
+        .await
+        .unwrap();
+
+        let projection = install_dynamic_claude_auth_helper(temp_home.path(), "sk-ant-oat01-test")
+            .await
+            .unwrap();
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            settings["hooks"]["PostToolUse"][0]["matcher"].as_str(),
+            Some("Write")
+        );
+        assert_eq!(
+            settings["apiKeyHelper"].as_str(),
+            Some(projection.helper_path.to_string_lossy().as_ref())
+        );
     }
 
     /// Projected Keychain credentials must replace a session symlink without
@@ -3182,18 +3420,18 @@ mod tests {
         let projected_creds = projected_tmp.path().join("credentials.json");
         tokio::fs::write(&projected_creds, VALID_CREDS).await.unwrap();
 
-        let old_projected = std::env::var_os("AH_CLAUDE_CREDENTIALS_JSON_FILE");
+        let old_projected = std::env::var_os(AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV);
         unsafe {
-            std::env::set_var("AH_CLAUDE_CREDENTIALS_JSON_FILE", &projected_creds);
+            std::env::set_var(AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV, &projected_creds);
         }
         let result = materialize_macos_keychain_credentials(session_tmp.path()).await;
         if let Some(value) = old_projected {
             unsafe {
-                std::env::set_var("AH_CLAUDE_CREDENTIALS_JSON_FILE", value);
+                std::env::set_var(AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV, value);
             }
         } else {
             unsafe {
-                std::env::remove_var("AH_CLAUDE_CREDENTIALS_JSON_FILE");
+                std::env::remove_var(AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV);
             }
         }
 

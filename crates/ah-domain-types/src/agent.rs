@@ -376,6 +376,105 @@ impl AgentSoftware {
         )
     }
 
+    /// Runtime credential switching capability for this agent family.
+    ///
+    /// This is intentionally version-sensitive. The values capture the latest
+    /// Agent Harbor transparent-fault evidence and source review, and must be
+    /// revalidated whenever a supported third-party agent version changes.
+    pub fn credential_switching_capability(&self) -> CredentialSwitchingCapability {
+        match self {
+            Self::Claude => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::DynamicCredentialHelper,
+                fallback_strategy: Some(CredentialSwitchStrategy::ProxySideAuth),
+                proxy_auth_scheme: ProxyCredentialAuthScheme::AnthropicApiKeyOrOAuthBearer,
+                reload_behavior: CredentialReloadBehavior::DynamicAfterOneStaleRetry,
+                source_available: false,
+                requires_fixed_version_impersonation: false,
+                verified_version: "Claude Code 2.1.137",
+                last_verified: "2026-05-20",
+            },
+            Self::Codex => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::OpenAiCompatibleBearer,
+                reload_behavior: CredentialReloadBehavior::CachedForProcess,
+                source_available: true,
+                requires_fixed_version_impersonation: false,
+                verified_version: "Codex CLI 0.130.0",
+                last_verified: "2026-05-20",
+            },
+            Self::Qwen | Self::Opencode | Self::Goose => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::OpenAiCompatibleBearer,
+                reload_behavior: CredentialReloadBehavior::CachedForProcess,
+                source_available: true,
+                requires_fixed_version_impersonation: false,
+                verified_version: match self {
+                    Self::Qwen => "Qwen Code 0.15.6",
+                    Self::Opencode => "OpenCode 1.14.35",
+                    Self::Goose => "Goose 1.28.0",
+                    _ => unreachable!(),
+                },
+                last_verified: "2026-05-20",
+            },
+            Self::Gemini => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::GoogleApiKeyHeader,
+                reload_behavior: CredentialReloadBehavior::StaticProcessCredential,
+                source_available: true,
+                requires_fixed_version_impersonation: false,
+                verified_version: "Gemini CLI 0.41.2",
+                last_verified: "2026-05-20",
+            },
+            Self::CursorCli => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::CursorBearer,
+                reload_behavior: CredentialReloadBehavior::CachedForProcess,
+                source_available: false,
+                requires_fixed_version_impersonation: true,
+                verified_version: "Cursor Agent 2026.04.08-a41fba1",
+                last_verified: "2026-05-20",
+            },
+            Self::Copilot => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::GitHubBearer,
+                reload_behavior: CredentialReloadBehavior::CachedForProcess,
+                source_available: false,
+                requires_fixed_version_impersonation: true,
+                verified_version: "GitHub Copilot CLI 1.0.40",
+                last_verified: "2026-05-20",
+            },
+            Self::Amp => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::FailClosed,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
+                reload_behavior: CredentialReloadBehavior::Unknown,
+                source_available: false,
+                requires_fixed_version_impersonation: true,
+                verified_version: "unclassified",
+                last_verified: "2026-05-20",
+            },
+            Self::Acp
+            | Self::CloudCodex
+            | Self::CloudCopilot
+            | Self::CloudCursor
+            | Self::CloudJules => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::FailClosed,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
+                reload_behavior: CredentialReloadBehavior::Unknown,
+                source_available: false,
+                requires_fixed_version_impersonation: false,
+                verified_version: "not applicable",
+                last_verified: "2026-05-21",
+            },
+        }
+    }
+
     /// Get all agent software variants that support ACP.
     pub fn acp_capable_variants() -> &'static [AgentSoftware] {
         &[
@@ -413,6 +512,67 @@ pub enum InterruptedSubAgentResumeBehavior {
     SessionCorrupts,
     /// Agent does not support resume or sub-agents.
     NotApplicable,
+}
+
+/// Preferred runtime mechanism for recovering from credential-scoped upstream faults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CredentialSwitchStrategy {
+    /// Rebuild upstream authentication in the proxy and retry without returning
+    /// the credential fault to the local agent.
+    ProxySideAuth,
+    /// Rewrite an Agent Harbor managed local credential helper/file and return
+    /// an agent-specific retry-inducing response.
+    DynamicCredentialHelper,
+    /// No safe runtime credential switching path is known. The caller should
+    /// surface a typed halt instead of experimenting against production traffic.
+    FailClosed,
+}
+
+/// Whether a running agent process re-reads credentials during retry paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CredentialReloadBehavior {
+    /// The agent eventually reads the updated credential during its retry path,
+    /// but at least one stale retry may occur first.
+    DynamicAfterOneStaleRetry,
+    /// Credentials are materialized into the active provider/client object.
+    CachedForProcess,
+    /// The credential is only available through the process environment.
+    StaticProcessCredential,
+    /// Not yet classified for the tested agent/version.
+    Unknown,
+}
+
+/// Upstream authentication shape Agent Harbor must mimic for proxy-side switching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxyCredentialAuthScheme {
+    /// `Authorization: Bearer <token>` for OpenAI-compatible APIs.
+    OpenAiCompatibleBearer,
+    /// Anthropic API key (`x-api-key`) or Claude Code OAuth bearer, depending on
+    /// the stored credential mode.
+    AnthropicApiKeyOrOAuthBearer,
+    /// Google Gemini API-key mode (`x-goog-api-key`).
+    GoogleApiKeyHeader,
+    /// GitHub/Copilot bearer token.
+    GitHubBearer,
+    /// Cursor Agent bearer token on Cursor's gRPC-Web/SSE transport.
+    CursorBearer,
+    /// Unknown or unsupported authentication shape.
+    Unknown,
+}
+
+/// Versioned runtime credential-switching capability for an agent family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialSwitchingCapability {
+    pub preferred_strategy: CredentialSwitchStrategy,
+    pub fallback_strategy: Option<CredentialSwitchStrategy>,
+    pub proxy_auth_scheme: ProxyCredentialAuthScheme,
+    pub reload_behavior: CredentialReloadBehavior,
+    pub source_available: bool,
+    /// Closed-source agents without a stable public auth contract must be
+    /// handled by impersonating a tested version's wire/auth behavior.
+    pub requires_fixed_version_impersonation: bool,
+    pub verified_version: &'static str,
+    pub last_verified: &'static str,
 }
 
 /// Software and version combination for an agent
@@ -947,6 +1107,39 @@ impl AgentCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_switching_capabilities_are_versioned_and_agent_specific() {
+        let claude = AgentSoftware::Claude.credential_switching_capability();
+        assert_eq!(
+            claude.preferred_strategy,
+            CredentialSwitchStrategy::DynamicCredentialHelper
+        );
+        assert_eq!(
+            claude.fallback_strategy,
+            Some(CredentialSwitchStrategy::ProxySideAuth)
+        );
+        assert_eq!(
+            claude.reload_behavior,
+            CredentialReloadBehavior::DynamicAfterOneStaleRetry
+        );
+        assert_eq!(claude.verified_version, "Claude Code 2.1.137");
+
+        let codex = AgentSoftware::Codex.credential_switching_capability();
+        assert_eq!(
+            codex.preferred_strategy,
+            CredentialSwitchStrategy::ProxySideAuth
+        );
+        assert_eq!(
+            codex.proxy_auth_scheme,
+            ProxyCredentialAuthScheme::OpenAiCompatibleBearer
+        );
+        assert!(codex.source_available);
+
+        let cursor = AgentSoftware::CursorCli.credential_switching_capability();
+        assert!(cursor.requires_fixed_version_impersonation);
+        assert!(!cursor.source_available);
+    }
 
     #[test]
     fn deserialize_agent_choice_native_format() {

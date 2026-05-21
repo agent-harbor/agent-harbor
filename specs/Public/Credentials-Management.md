@@ -324,6 +324,87 @@ fn resolve_account(
 
 **Note**: Since the same account name can exist for different agents, the `--agent` flag is required to disambiguate. The account name alone is not sufficient for lookup.
 
+## Runtime Credential Switching
+
+As of 2026-05-21, credential selection has two runtime layers:
+
+1. **Session-start selection** chooses the initial stored account using explicit `--account`, config
+   defaults, recency, round-robin, or highest-limit telemetry.
+2. **Runtime switching** handles production provider faults after a session is already running.
+   Agent Harbor must choose one of three mechanisms per agent/version:
+   - **Proxy-side auth switching**: the proxy rebuilds provider authentication with an alternate
+     account and retries upstream without forwarding the credential fault to the local agent.
+   - **Dynamic local credential switching**: Agent Harbor rewrites a managed credential helper/file
+     and returns a retry-inducing response only for agent versions proven to re-read that helper.
+   - **Fail closed**: Agent Harbor records the fault and surfaces a typed halt because no compatible
+     recovery path is known.
+
+The production code exposes this contract through
+`AgentSoftware::credential_switching_capability()`. That capability is intentionally
+version-sensitive and must be updated whenever a supported third-party agent version changes.
+
+### Implemented Runtime Paths
+
+| Agent family                     | Current runtime path                                                                                                                                                                    | Auth shape AH must mimic                                                                     | Latest evidence                                                       |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Claude Code                      | Dynamic `apiKeyHelper` in isolated HOME, helper TTL set to `0`; proxy-side Anthropic auth remains fallback. Stored Claude accounts are projected via `AH_CLAUDE_CREDENTIALS_JSON_FILE`. | Anthropic API key (`x-api-key`) or Claude OAuth bearer, depending on stored credential mode. | Transparent reload probe on Claude Code `2.1.137`, 2026-05-20.        |
+| Codex CLI                        | Proxy-side auth switching. Do not rely on rewriting `$CODEX_HOME/auth.json` in a running process.                                                                                       | OpenAI-compatible `Authorization: Bearer`.                                                   | Source-backed plus Codex CLI `0.130.0` transparent probe, 2026-05-20. |
+| Qwen, OpenCode, Goose            | Proxy-side auth switching for the studied OpenAI-compatible provider paths.                                                                                                             | OpenAI-compatible `Authorization: Bearer`.                                                   | Source-backed plus transparent probes, 2026-05-20.                    |
+| Gemini CLI                       | Proxy-side auth switching for API-key mode.                                                                                                                                             | `x-goog-api-key` for Google Gemini API-key mode.                                             | Source-backed plus Gemini CLI `0.41.2` transparent probe, 2026-05-20. |
+| Cursor Agent, GitHub Copilot CLI | Proxy-side auth switching only, with fixed-version wire/auth impersonation.                                                                                                             | Cursor bearer or GitHub/Copilot bearer.                                                      | Closed-source transparent probes, 2026-05-20.                         |
+| Unclassified agents              | Fail closed.                                                                                                                                                                            | Unknown.                                                                                     | No safe no-cost transparent probe yet.                                |
+
+Claude Code deserves special handling. Its documented `apiKeyHelper` is the only closed-source path
+currently proven to eventually re-read credentials during retries, but the 2026-05-20 probe still
+observed one stale retry before the alternate credential appeared. The proxy must therefore either
+tolerate one stale retry, or keep the production fault buffered/retried in the proxy until a fresh
+helper credential is observed.
+
+### Capability Model
+
+Each agent/version compatibility record must answer:
+
+- **Preferred strategy**: `proxy-side-auth`, `dynamic-credential-helper`, or `fail-closed`.
+- **Fallback strategy**: optional, used when the preferred strategy is disabled or unsafe.
+- **Credential reload behavior**: dynamic after retry, cached for process, static process
+  credential, or unknown.
+- **Proxy auth scheme**: exact headers/query/auth transforms the proxy must emit.
+- **Fault policy**: which upstream status/body shapes trigger client retry, client halt,
+  credential switch, or proxy-only retry.
+- **Evidence**: source-backed, official documentation, transparent MITM experiment,
+  installed-binary experiment, or session-file scan.
+- **Version pin**: exact third-party agent version, package/source commit when available, date, and
+  command used to verify.
+- **Impersonation requirement**: closed-source agents with no stable public auth contract must be
+  handled by impersonating a fixed tested version. If the installed version is outside the verified
+  range, Agent Harbor must downgrade capability or fail closed until revalidated.
+
+Open-source agents must be rechecked by source review and transparent probes. Closed-source agents
+must be treated as black-box protocols: if Agent Harbor cannot inspect source and cannot prove the
+new version's auth and retry behavior, it should keep proxy-side auth limited to the most recently
+reverse-engineered fixed-version wire shape and mark dynamic local credential switching unsupported.
+
+### Future Version Test Requirements
+
+For every supported third-party agent version bump:
+
+1. Record the exact version, package/source commit, date, platform, and launch command in
+   `specs/Public/Third-Party-Agents/`.
+2. Run the transparent capture sentinel for the exact production hostname/model path. Abort if the
+   sentinel is not captured before any real provider request.
+3. Run `just probe-agent-credential-reload <agent> ...` and record whether retries use the primary
+   or switched credential fingerprint.
+4. Run `just probe-agent-fault-matrix ...` for temporary 429, subscription/quota 429, 500, 505, and
+   provider-specific structured payloads.
+5. For open-source agents, review the local source for credential loading, client construction,
+   retry classification, and provider SDK defaults.
+6. For closed-source agents, compare request headers, auth placement, user agent, endpoints, and
+   retry timing to the previous fixed-version impersonation profile.
+7. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
+   the same change as any code or config that depends on the new behavior.
+8. Add or update automated regression tests for header construction, credential projection, and
+   fail-closed behavior before enabling the capability in production.
+
 ## TUI Integration
 
 ### Account Selection in Launch Options
