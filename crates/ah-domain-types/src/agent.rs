@@ -388,6 +388,8 @@ impl AgentSoftware {
                 fallback_strategy: Some(CredentialSwitchStrategy::ProxySideAuth),
                 proxy_auth_scheme: ProxyCredentialAuthScheme::AnthropicApiKeyOrOAuthBearer,
                 billing_model: CredentialBillingModel::SubscriptionPreferred,
+                subscription_protocol:
+                    SubscriptionCredentialProtocol::VerifiedClaudeCodeOAuthBearer,
                 reload_behavior: CredentialReloadBehavior::DynamicAfterOneStaleRetry,
                 source_available: false,
                 requires_fixed_version_impersonation: false,
@@ -399,6 +401,7 @@ impl AgentSoftware {
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::OpenAiCompatibleBearer,
                 billing_model: CredentialBillingModel::SubscriptionPreferred,
+                subscription_protocol: SubscriptionCredentialProtocol::VerifiedCodexChatGptBackend,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: true,
                 requires_fixed_version_impersonation: false,
@@ -410,6 +413,7 @@ impl AgentSoftware {
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::OpenAiCompatibleBearer,
                 billing_model: CredentialBillingModel::MeteredApiKey,
+                subscription_protocol: SubscriptionCredentialProtocol::NotApplicable,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: true,
                 requires_fixed_version_impersonation: false,
@@ -421,6 +425,7 @@ impl AgentSoftware {
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::ProviderNativeApiKey,
                 billing_model: CredentialBillingModel::MeteredApiKey,
+                subscription_protocol: SubscriptionCredentialProtocol::NotApplicable,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: true,
                 requires_fixed_version_impersonation: false,
@@ -436,6 +441,8 @@ impl AgentSoftware {
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::GoogleApiKeyHeader,
                 billing_model: CredentialBillingModel::MeteredApiKey,
+                subscription_protocol:
+                    SubscriptionCredentialProtocol::UnverifiedGoogleCodeAssistOAuth,
                 reload_behavior: CredentialReloadBehavior::StaticProcessCredential,
                 source_available: true,
                 requires_fixed_version_impersonation: false,
@@ -447,6 +454,7 @@ impl AgentSoftware {
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::CursorBearer,
                 billing_model: CredentialBillingModel::SubscriptionPreferred,
+                subscription_protocol: SubscriptionCredentialProtocol::FixedVersionCursorBearer,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: false,
                 requires_fixed_version_impersonation: true,
@@ -458,6 +466,8 @@ impl AgentSoftware {
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::GitHubBearer,
                 billing_model: CredentialBillingModel::SubscriptionPreferred,
+                subscription_protocol:
+                    SubscriptionCredentialProtocol::FixedVersionGitHubCopilotBearer,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: false,
                 requires_fixed_version_impersonation: true,
@@ -469,6 +479,7 @@ impl AgentSoftware {
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
                 billing_model: CredentialBillingModel::Unknown,
+                subscription_protocol: SubscriptionCredentialProtocol::Unknown,
                 reload_behavior: CredentialReloadBehavior::Unknown,
                 source_available: false,
                 requires_fixed_version_impersonation: true,
@@ -484,6 +495,7 @@ impl AgentSoftware {
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
                 billing_model: CredentialBillingModel::Unknown,
+                subscription_protocol: SubscriptionCredentialProtocol::NotApplicable,
                 reload_behavior: CredentialReloadBehavior::Unknown,
                 source_available: false,
                 requires_fixed_version_impersonation: false,
@@ -596,6 +608,26 @@ pub enum CredentialBillingModel {
     Unknown,
 }
 
+/// Subscription authentication protocol Agent Harbor can safely emulate or manage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubscriptionCredentialProtocol {
+    /// Claude Code OAuth bearer token on Anthropic's Claude Code protocol.
+    VerifiedClaudeCodeOAuthBearer,
+    /// Codex ChatGPT login bearer token against `chatgpt.com/backend-api/codex`.
+    VerifiedCodexChatGptBackend,
+    /// Gemini Sign in with Google / Code Assist OAuth exists, but AH has not
+    /// yet implemented or transparently verified proxy-side token exchange.
+    UnverifiedGoogleCodeAssistOAuth,
+    /// Cursor browser-login bearer protocol, tied to a fixed tested CLI build.
+    FixedVersionCursorBearer,
+    /// GitHub Copilot OAuth/PAT bearer protocol, tied to a fixed tested CLI build.
+    FixedVersionGitHubCopilotBearer,
+    /// The supported runtime path is API-key/provider mode rather than subscription auth.
+    NotApplicable,
+    /// No subscription authentication protocol has been safely classified.
+    Unknown,
+}
+
 /// Versioned runtime credential-switching capability for an agent family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CredentialSwitchingCapability {
@@ -603,6 +635,7 @@ pub struct CredentialSwitchingCapability {
     pub fallback_strategy: Option<CredentialSwitchStrategy>,
     pub proxy_auth_scheme: ProxyCredentialAuthScheme,
     pub billing_model: CredentialBillingModel,
+    pub subscription_protocol: SubscriptionCredentialProtocol,
     pub reload_behavior: CredentialReloadBehavior,
     pub source_available: bool,
     /// Closed-source agents without a stable public auth contract must be
@@ -1164,6 +1197,10 @@ mod tests {
             claude.billing_model,
             CredentialBillingModel::SubscriptionPreferred
         );
+        assert_eq!(
+            claude.subscription_protocol,
+            SubscriptionCredentialProtocol::VerifiedClaudeCodeOAuthBearer
+        );
         assert_eq!(claude.verified_version, "Claude Code 2.1.137");
 
         let codex = AgentSoftware::Codex.credential_switching_capability();
@@ -1174,6 +1211,10 @@ mod tests {
         assert_eq!(
             codex.proxy_auth_scheme,
             ProxyCredentialAuthScheme::OpenAiCompatibleBearer
+        );
+        assert_eq!(
+            codex.subscription_protocol,
+            SubscriptionCredentialProtocol::VerifiedCodexChatGptBackend
         );
         assert!(codex.source_available);
 
@@ -1186,6 +1227,16 @@ mod tests {
             opencode.billing_model,
             CredentialBillingModel::MeteredApiKey
         );
+        assert_eq!(
+            opencode.subscription_protocol,
+            SubscriptionCredentialProtocol::NotApplicable
+        );
+
+        let gemini = AgentSoftware::Gemini.credential_switching_capability();
+        assert_eq!(
+            gemini.subscription_protocol,
+            SubscriptionCredentialProtocol::UnverifiedGoogleCodeAssistOAuth
+        );
 
         let cursor = AgentSoftware::CursorCli.credential_switching_capability();
         assert!(cursor.requires_fixed_version_impersonation);
@@ -1193,6 +1244,16 @@ mod tests {
         assert_eq!(
             cursor.billing_model,
             CredentialBillingModel::SubscriptionPreferred
+        );
+        assert_eq!(
+            cursor.subscription_protocol,
+            SubscriptionCredentialProtocol::FixedVersionCursorBearer
+        );
+
+        let copilot = AgentSoftware::Copilot.credential_switching_capability();
+        assert_eq!(
+            copilot.subscription_protocol,
+            SubscriptionCredentialProtocol::FixedVersionGitHubCopilotBearer
         );
     }
 

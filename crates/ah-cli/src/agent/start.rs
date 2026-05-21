@@ -1882,9 +1882,9 @@ impl AgentStartArgs {
 
         let access_token = access_token?;
 
-        if auth_mode.as_deref() != Some("oauth_subscription") {
+        if !auth_mode.as_deref().is_some_and(Self::codex_auth_mode_is_chatgpt_subscription) {
             tracing::warn!(
-                "Stored Codex OAuth credentials without auth_mode=oauth_subscription cannot be exchanged in the proxy; using subscription token directly"
+                "Stored Codex OAuth credentials without a known ChatGPT auth_mode cannot be exchanged in the proxy; using subscription token directly"
             );
         }
 
@@ -1898,6 +1898,13 @@ impl AgentStartArgs {
             credential = credential.with_chatgpt_account_id(account_id);
         }
         Some(credential)
+    }
+
+    fn codex_auth_mode_is_chatgpt_subscription(auth_mode: &str) -> bool {
+        matches!(
+            auth_mode,
+            "oauth_subscription" | "chatgpt" | "chatgptAuthTokens"
+        )
     }
 
     fn gemini_proxy_credential_info(
@@ -4761,6 +4768,29 @@ mod tests {
         assert_eq!(
             headers.get("chatgpt-account-id").map(String::as_str),
             Some("acct_123")
+        );
+
+        let native_credentials = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "native-codex-access-token",
+                "account_id": "acct_native"
+            }
+        });
+        let (_provider_kind, native_credential) =
+            AgentStartArgs::proxy_credential_from_stored_credentials(
+                AgentSoftware::Codex,
+                &native_credentials,
+            )
+            .expect("native codex chatgpt credential should be extracted");
+        assert_eq!(native_credential.token, "native-codex-access-token");
+        assert_eq!(
+            native_credential.auth_mode,
+            AgentAuthMode::OAuthSubscription
+        );
+        assert_eq!(
+            native_credential.chatgpt_account_id.as_deref(),
+            Some("acct_native")
         );
     }
 

@@ -130,12 +130,30 @@ used consistently:
 ```bash
 just probe-agent-credential-reload-list
 just probe-agent-credential-reload <agent> [timeout] [extra probe args...]
+just probe-agent-credential-reload codex 120 --auth-scenario chatgpt-subscription
 just probe-agent-credential-reload-all [timeout] [extra probe args...]
 just probe-agent-fault-matrix [timeout] [--agent <agent>] [--fault-status <status>]...
 ```
 
 The implemented agent names are `codex`, `claude`, `qwen`, `gemini`, `opencode`, `goose`,
 `cursor`, and `copilot`.
+
+The probe output now records `auth_scenario`, `billing_model`, and `subscription_protocol` so a
+result cannot be mistaken for a different billing/auth path. The default Codex scenario remains
+`api-key`; the ChatGPT subscription path is explicit:
+
+```bash
+just probe-agent-credential-reload codex 120 --auth-scenario chatgpt-subscription
+```
+
+This scenario seeds `$CODEX_HOME/auth.json` with Codex's native `auth_mode=chatgpt`, JWT-shaped
+ChatGPT tokens, and an account id in `tokens.account_id`, then routes both `chatgpt.com` and
+`api.openai.com` through transparent MITM. It is intentionally separate from
+`probe-agent-credential-reload-all` until it has repeated passing evidence on the currently pinned
+Codex version. A first 2026-05-21 attempt using AH's old internal
+`auth_mode=oauth_subscription` spelling failed before any backend request; Codex `0.130.0` expects
+`apikey`, `chatgpt`, `chatgptAuthTokens`, or `agentIdentity`, so AH now accepts the native ChatGPT
+spellings when extracting stored Codex subscription credentials.
 
 `amp`, `crush`, `groq`, `openhands`, and `windsurf` are accepted by the probe script only as
 fail-closed targets. `just probe-agent-credential-reload-list` prints both the active set and the
@@ -170,16 +188,17 @@ fault. The named profile set currently includes `openai_rate_limit`,
 
 Current results:
 
-| Date       | Agent and version                 | Credential path                      | Retry-inducing fault | Observed auth fingerprints                                                                                                               | Classification                              |
-| ---------- | --------------------------------- | ------------------------------------ | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| 2026-05-20 | Codex CLI `0.130.0`               | `$CODEX_HOME/auth.json`              | HTTP 500             | 14 backend hits; every retry after the rewrite reused the primary bearer fingerprint.                                                    | Cached in memory.                           |
-| 2026-05-20 | Claude Code `2.1.137`             | `apiKeyHelper` script reading a file | HTTP 500             | The first retry after the rewrite reused the primary fingerprint; the next retry and follow-up telemetry used the alternate fingerprint. | Dynamic reread, but not on the first retry. |
-| 2026-05-20 | Qwen Code `0.15.6`                | `~/.qwen/settings.json`              | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every attempt reused the primary bearer fingerprint.                | Cached in memory.                           |
-| 2026-05-20 | Gemini CLI `0.41.2`               | `GEMINI_API_KEY` process environment | HTTP 500             | Two intercepted `:streamGenerateContent` attempts; the retry reused the primary `x-goog-api-key` fingerprint.                            | Static process credential.                  |
-| 2026-05-20 | OpenCode `1.14.35`                | `~/.local/share/opencode/auth.json`  | HTTP 500             | Two intercepted `POST /v1/responses` attempts after rewrite; the retry reused the primary bearer fingerprint.                            | Cached in memory.                           |
-| 2026-05-20 | Goose `1.28.0`                    | `~/.config/goose/secrets.yaml`       | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every retry reused the primary bearer fingerprint.                  | Cached in memory.                           |
-| 2026-05-20 | Cursor Agent `2026.04.08-a41fba1` | `~/.config/cursor/auth.json`         | HTTP 500             | 24 backend hits; after the `RunSSE` fault and auth-file rewrite, the retry and follow-up requests reused the primary bearer fingerprint. | Cached in memory.                           |
-| 2026-05-20 | GitHub Copilot CLI `1.0.40`       | `GITHUB_ASKPASS` helper backing file | HTTP 500             | After a GitHub-like `/models` fault and token-file rewrite, the `/models` retry reused the primary bearer fingerprint.                   | Cached in memory.                           |
+| Date       | Agent and version                 | Credential path                              | Retry-inducing fault | Observed auth fingerprints                                                                                                               | Classification                              |
+| ---------- | --------------------------------- | -------------------------------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| 2026-05-20 | Codex CLI `0.130.0`               | `$CODEX_HOME/auth.json`                      | HTTP 500             | 14 backend hits; every retry after the rewrite reused the primary bearer fingerprint.                                                    | Cached in memory.                           |
+| 2026-05-21 | Codex CLI `0.130.0`               | `$CODEX_HOME/auth.json`, `auth_mode=chatgpt` | HTTP 500             | 21 backend hits on `chatgpt.com/backend-api/codex`; 12 post-fault inference retries reused the primary ChatGPT bearer fingerprint.       | Cached in memory for subscription auth.     |
+| 2026-05-20 | Claude Code `2.1.137`             | `apiKeyHelper` script reading a file         | HTTP 500             | The first retry after the rewrite reused the primary fingerprint; the next retry and follow-up telemetry used the alternate fingerprint. | Dynamic reread, but not on the first retry. |
+| 2026-05-20 | Qwen Code `0.15.6`                | `~/.qwen/settings.json`                      | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every attempt reused the primary bearer fingerprint.                | Cached in memory.                           |
+| 2026-05-20 | Gemini CLI `0.41.2`               | `GEMINI_API_KEY` process environment         | HTTP 500             | Two intercepted `:streamGenerateContent` attempts; the retry reused the primary `x-goog-api-key` fingerprint.                            | Static process credential.                  |
+| 2026-05-20 | OpenCode `1.14.35`                | `~/.local/share/opencode/auth.json`          | HTTP 500             | Two intercepted `POST /v1/responses` attempts after rewrite; the retry reused the primary bearer fingerprint.                            | Cached in memory.                           |
+| 2026-05-20 | Goose `1.28.0`                    | `~/.config/goose/secrets.yaml`               | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every retry reused the primary bearer fingerprint.                  | Cached in memory.                           |
+| 2026-05-20 | Cursor Agent `2026.04.08-a41fba1` | `~/.config/cursor/auth.json`                 | HTTP 500             | 24 backend hits; after the `RunSSE` fault and auth-file rewrite, the retry and follow-up requests reused the primary bearer fingerprint. | Cached in memory.                           |
+| 2026-05-20 | GitHub Copilot CLI `1.0.40`       | `GITHUB_ASKPASS` helper backing file         | HTTP 500             | After a GitHub-like `/models` fault and token-file rewrite, the `/models` retry reused the primary bearer fingerprint.                   | Cached in memory.                           |
 
 Generic HTTP 505 matrix results:
 
@@ -221,6 +240,32 @@ Named fault-profile spot checks:
 | 2026-05-20 | `just probe-agent-fault-matrix 60 --agent qwen --fault-profile openai_usage_limit_reached`    | Qwen Code   | Yes, 3 inference retries | No reread; Qwen treated this OpenAI-compatible body like a retryable 429 in the transparent run.                       |
 | 2026-05-20 | `just probe-agent-fault-matrix 60 --agent opencode --fault-profile openai_insufficient_quota` | OpenCode    | Yes, 1 inference retry   | No reread; the installed release did not halt on this first-pass insufficient-quota fixture.                           |
 | 2026-05-20 | `just probe-agent-fault-matrix 60 --agent codex --fault-profile openai_usage_limit_reached`   | Codex CLI   | Harness-limited retry    | The fault landed on Codex's `GET /v1/responses` websocket probe, so this does not validate parsed POST error handling. |
+
+## Subscription Authentication Inventory (2026-05-21)
+
+The API-key probes above are not sufficient evidence for subscription-limit recovery. Subscription
+requests often use different endpoints, headers, token lifecycles, and quota semantics. Current
+classification:
+
+| Agent family        | Subscription auth path                                                                                               | Current clarity                                                                                                                 | AH consequence                                                                                                                                            |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code         | Claude Code OAuth bearer on Anthropic with Claude Code beta/version headers.                                         | Clear enough to use: AH can refresh/project Claude OAuth credentials and the managed `apiKeyHelper` is dynamically reread.      | Prefer dynamic helper for local-agent retry paths; proxy-side OAuth bearer remains the safer fallback.                                                    |
+| Codex CLI           | ChatGPT login bearer to `https://chatgpt.com/backend-api/codex/responses` with optional account header.              | Clear enough for proxy-side switching when stored credentials carry native `auth_mode=chatgpt` / `chatgptAuthTokens` tokens.    | Do not switch to OpenAI API keys for subscription faults. Use another ChatGPT subscription credential or the ChatGPT-backend proxy-auth path.             |
+| Gemini CLI          | Sign in with Google / Gemini Code Assist OAuth, with some users requiring a Google Cloud project.                    | Not clear enough for proxy exchange in AH. The current implementation only extracts API keys; OAuth/ADC token exchange is TODO. | Treat Gemini subscription/OAuth faults as fail-closed for switching until AH can parse/exchange the cached OAuth/ADC credential and verify the wire path. |
+| Cursor Agent        | Browser login or OAuth token exchange against `api2.cursor.sh`; API key is a separate mode.                          | Closed source; the bearer shape is known only from fixed-version transparent capture and sandbox documentation.                 | Use fixed-version proxy impersonation only after version/capture checks. Do not rely on rewriting `auth.json` during a running request.                   |
+| GitHub Copilot CLI  | GitHub OAuth/PAT bearer used for GitHub-hosted Copilot endpoints; bring-your-own-key provider vars bypass this path. | Public auth order is documented, but model-service wire behavior is fixed-version reverse engineered.                           | Keep subscription recovery on GitHub/Copilot bearer accounts. Never use `COPILOT_PROVIDER_*` to validate subscription-limit behavior.                     |
+| Qwen Code           | No AH-supported subscription path in the studied OpenAI-compatible mode.                                             | API-key/provider path only.                                                                                                     | Proxy-side API-key switching is useful for bring-your-own-key provider mode, not subscription-limit recovery.                                             |
+| OpenCode and Goose  | No AH-supported subscription path in the currently implemented provider-native modes.                                | API-key/provider path only. Some providers may have OAuth, but AH has not implemented those provider-specific exchanges.        | Filter alternates by provider/auth/billing shape and keep subscription-looking faults fail-closed unless a provider OAuth protocol is implemented.        |
+| Amp, Windsurf, etc. | Unknown or not safely harnessed.                                                                                     | Unclassified.                                                                                                                   | Fail closed until a pinned launcher, transparent capture sentinel, and auth-path probe exist.                                                             |
+
+OpenAI's current Codex documentation says Codex is included with ChatGPT plans and can authenticate
+with a ChatGPT account or API key. OpenAI's Codex agent-loop article distinguishes the endpoints:
+ChatGPT login uses `chatgpt.com/backend-api/codex/responses`, while API-key auth uses
+`api.openai.com/v1/responses`. Gemini's current docs recommend Sign in with Google for individual
+Google accounts and paid Google AI Pro/Ultra users, while API keys are a separate AI Studio path.
+GitHub's Copilot CLI docs state that `COPILOT_PROVIDER_BASE_URL` / `COPILOT_PROVIDER_API_KEY`
+force bring-your-own-key model routing regardless of GitHub authentication status. These official
+docs are the reason AH treats subscription and API-key probes as separate evidence classes.
 
 Codex command:
 
@@ -350,6 +395,9 @@ The first productized slice has landed:
 - As of 2026-05-21, proxy-session alternate selection also requires the same credential auth mode.
   This prevents a subscription-backed Claude/Codex session from silently falling back to a metered
   API key when recovering from a subscription-limit or auth fault.
+- As of 2026-05-21, Codex stored-account extraction accepts Codex's native `auth_mode=chatgpt` and
+  `auth_mode=chatgptAuthTokens` subscription records as well as AH's older internal
+  `oauth_subscription` spelling.
 - Regression tests cover Claude helper projection, settings merge behavior, stored Claude account
   projection, provider-specific proxy header construction for Qwen, OpenCode, Goose, and Gemini,
   subscription-vs-API-key alternate filtering, and proxy-side transient retry for HTTP 505.
@@ -491,7 +539,7 @@ To make real production faults recoverable, AH still needs:
 | ------------------ | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Amp Code           | Documentation-backed; package-inspected; local package blocker                 | Not classified. The package contains generic fetch/SSE retry helpers, but no transparent fault run has verified the Amp model path.                                                | Not classified. Usage, credit, subscription, and auth faults should be treated as terminal until black-box proof says otherwise.                                                      | Official docs describe `AMP_API_KEY`, `AMP_SETTINGS_FILE`, and settings storage; package inspection shows env-key ingestion, but the installed `amp` is wrong.                                            | Fail closed until a pinned `@ampcode/cli` launcher exists. Prefer proxy-side auth unless a transparent run proves dynamic reread before retry.                                         |
 | Claude Code        | Documentation-backed; transparent MITM experiment; source closed               | Server errors, overload, timeouts, temporary 429 throttles, dropped connections are documented as retried up to 10 times.                                                          | Usage/session/weekly limits, credit balance, auth errors, request/context errors.                                                                                                     | AH now launches stored/projected Claude credentials through a managed `apiKeyHelper` with zero TTL. The installed binary eventually re-read the switched helper file, but one stale retry occurred first. | Use the helper-backed dynamic path for Claude, with proxy-side auth as fallback. The proxy should tolerate one stale retry or retry upstream until a fresh-helper request is observed. |
-| Codex CLI          | Source-backed; installed-binary experiment                                     | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached API-key auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.                                                                                      | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape.                             |
+| Codex CLI          | Source-backed; installed-binary experiment                                     | Stream/network errors, HTTP 500, most unexpected statuses including 505, selected retryable SSE failures.                                                                          | 429 `usage_limit_reached`, 429 `usage_not_included`, unknown HTTP 429 after lower retries, quota/context/policy errors, `server_is_overloaded`.                                       | Installed `0.130.0` cached both API-key auth and ChatGPT subscription bearer auth across transparent-MITM retries after `$CODEX_HOME/auth.json` was rewritten.                                            | Prefer proxy-side auth and retry. If a synthetic client retry is needed, avoid Codex `server_is_overloaded`; use a known retryable transport/server shape.                             |
 | Goose              | Source-backed; transparent MITM experiment                                     | 429, 5xx including 505, network errors, and provider-specific request failures under the default retry config.                                                                     | 402 credits exhausted, context length, auth after one failed refresh attempt, unsupported operation.                                                                                  | Installed `1.28.0` cached the OpenAI API key loaded from `secrets.yaml` across retries. AH now treats stored OpenAI/OpenRouter, Anthropic, and Google API keys as provider-native proxy credentials.      | Proxy-side auth switching for API-key providers, filtered to the active provider shape. Let provider token refresh run for supported OAuth providers, but track failures.              |
 | Groq Code CLI      | Source-backed; documentation-backed; fail-closed probe target                  | The Groq TypeScript SDK retries connection errors, 408, 409, 429, and >=500 twice by default before surfacing an error.                                                            | 401 is terminal in the agent wrapper; other surfaced errors block on an interactive retry prompt or are added to context if no callback exists.                                       | Source initializes one `Groq` client from `GROQ_API_KEY` or `~/.groq/local-settings.json`; rewrites are not reread during active retries.                                                                 | Proxy-side auth switching. Do not rely on rewriting `.groq/local-settings.json` or environment variables after the first request.                                                      |
 | OpenHands          | Source-backed; documentation-backed; binary/probe unavailable locally          | `openhands-sdk` retries LiteLLM connection errors, rate-limit errors, service-unavailable errors, timeouts, internal server errors, and empty responses.                           | Auth/permission errors, bad requests, terminal context errors without condenser recovery, and exhausted retry budget propagate as conversation errors.                                | The active `LLM` object holds a `SecretStr` API key; settings-file rewrites do not mutate active retries. Native `switch_llm` can install a new LLM by `usage_id`.                                        | Use proxy-side auth for transparent production faults. For OpenHands-aware integration, call the native profile/`switch_llm` control path rather than rewriting files.                 |
@@ -598,11 +646,20 @@ When AH intentionally needs Codex to retry, it should use a known retryable tran
 connection reset, timeout, HTTP 500, HTTP 505, or a retryable SSE failure. It should not synthesize
 Codex `server_is_overloaded` for anti-halting because the surfaced turn error is non-retryable.
 
-The installed-binary credential-reread probe on Codex `0.130.0` rewrote
+The installed-binary credential-reread probe on Codex `0.130.0` first rewrote
 `$CODEX_HOME/auth.json` from a primary API key to an alternate API key before returning HTTP 500.
 Codex retried repeatedly through both WebSocket-upgrade attempts and HTTP `POST /v1/responses`, but
-all attempts used the primary bearer fingerprint. Treat Codex API-key credentials as cached for the
-running process.
+all attempts used the primary bearer fingerprint.
+
+On 2026-05-21, the same probe was extended to Codex's native ChatGPT subscription mode. The first
+attempt used AH's old internal `auth_mode=oauth_subscription` spelling and exited before any
+backend request because Codex accepts `apikey`, `chatgpt`, `chatgptAuthTokens`, and
+`agentIdentity`. After switching the fixture to native `auth_mode=chatgpt` with `tokens.access_token`
+and `tokens.account_id`, the transparent MITM captured 21 requests to `chatgpt.com/backend-api/*`.
+The injected HTTP 500 landed on `GET /backend-api/codex/responses`; Codex made 12 post-fault
+inference retries, including WebSocket probes and `POST /backend-api/codex/responses`, and all used
+the primary ChatGPT bearer fingerprint after the auth file was rewritten. Treat both Codex API-key
+credentials and ChatGPT subscription credentials as cached for the running process.
 
 On 2026-05-20, the reusable fault-matrix runner was smoke-tested with
 `just probe-agent-fault-matrix 40 --agent codex --fault-status 505`. Codex captured 14 backend
@@ -1103,6 +1160,9 @@ Candidate patterns include:
   <https://www.npmjs.com/package/@ampcode/cli>,
   <https://www.npmjs.com/package/@sourcegraph/amp>
 - Google Vertex AI 429 guidance: <https://docs.cloud.google.com/vertex-ai/generative-ai/docs/provisioned-throughput/error-code-429>
+- OpenAI Codex CLI documentation: <https://developers.openai.com/codex/cli>
+- OpenAI Codex agent-loop endpoint documentation:
+  <https://openai.com/index/unrolling-the-codex-agent-loop/>
 - Codex CLI source: <https://github.com/openai/codex>
 - Codex retry/error files: <https://github.com/openai/codex/blob/main/codex-rs/protocol/src/error.rs>,
   <https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/api_bridge.rs>,
@@ -1134,6 +1194,8 @@ Candidate patterns include:
   <https://github.com/sst/opencode/blob/dev/packages/opencode/src/auth/index.ts>,
   <https://github.com/sst/opencode/blob/dev/packages/opencode/src/session/llm.ts>
 - Gemini CLI source: <https://github.com/google-gemini/gemini-cli>
+- Gemini CLI authentication documentation:
+  <https://github.com/google-gemini/gemini-cli/blob/main/docs/get-started/authentication.md>
 - Gemini retry/quota files: <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/utils/retry.ts>,
   <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/utils/googleQuotaErrors.ts>,
   <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/core/geminiChat.ts>,
@@ -1141,6 +1203,12 @@ Candidate patterns include:
 - Qwen Code source and settings docs: <https://github.com/QwenLM/qwen-code>,
   <https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/settings.md>,
   <https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/model-providers.md>
+- Cursor CLI authentication documentation: <https://docs.cursor.com/en/cli/reference/authentication>
+- Docker Cursor sandbox OAuth note: <https://docs.docker.com/ai/sandboxes/agents/cursor/>
+- GitHub Copilot CLI authentication documentation:
+  <https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli>
+- GitHub Copilot CLI command reference:
+  <https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference>
 - Windsurf Cascade documentation: <https://docs.windsurf.com/windsurf/cascade/cascade>
 - Windsurf installed bundle files checked locally:
   `/nix/store/<hash>-windsurf-2.2.17/lib/windsurf/resources/app/product.json`,

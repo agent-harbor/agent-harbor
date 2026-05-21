@@ -61,6 +61,9 @@ def summarize_probe(
 
     return {
         "agent": agent,
+        "auth_scenario": result.get("auth_scenario"),
+        "billing_model": result.get("billing_model"),
+        "subscription_protocol": result.get("subscription_protocol"),
         "fault_profile": result.get("fault_profile", fault_profile),
         "fault_status": result.get("fault_status", fault_status),
         "probe_exit_code": completed.returncode,

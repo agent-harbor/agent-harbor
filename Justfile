@@ -3805,6 +3805,7 @@ test-mitm-gemini mode="ah":
 
 # Manual no-cost third-party agent credential reload probe.
 # Usage: just probe-agent-credential-reload codex
+#        just probe-agent-credential-reload codex 120 --auth-scenario chatgpt-subscription
 #        just probe-agent-credential-reload cursor 120 --fault-status 500
 #        just probe-agent-credential-reload amp
 probe-agent-credential-reload agent timeout="90" *args:

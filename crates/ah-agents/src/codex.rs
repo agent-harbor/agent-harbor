@@ -174,6 +174,13 @@ impl CodexAgent {
             .filter(|value| !value.is_empty())
     }
 
+    fn auth_mode_is_chatgpt_subscription(auth_mode: &str) -> bool {
+        matches!(
+            auth_mode,
+            "oauth_subscription" | "chatgpt" | "chatgptAuthTokens"
+        )
+    }
+
     async fn configure_no_websocket_provider(
         cmd: &mut Command,
         codex_home: &Path,
@@ -1081,8 +1088,10 @@ impl AgentExecutor for CodexAgent {
     /// # Subscription Mode Detection
     ///
     /// Codex auth.json may contain an `auth_mode` field:
-    /// - `"oauth_subscription"`: Use ChatGPT subscription endpoint
-    /// - `"api_key"` or missing: Use standard OpenAI API
+    /// - `"chatgpt"` or `"chatgptAuthTokens"`: Use ChatGPT subscription endpoint
+    /// - `"oauth_subscription"`: Agent Harbor's stored-account spelling for
+    ///   the same subscription mode
+    /// - `"apikey"`, `"api_key"`, or missing: Use standard OpenAI API
     async fn get_credential_info(&self) -> AgentResult<Option<CredentialInfo>> {
         // 1. Check direct environment variable (Codex-specific: OPENAI_API_KEY)
         // Environment variable API keys are always standard API key mode
@@ -1135,8 +1144,12 @@ impl AgentExecutor for CodexAgent {
                                     oauth.get("access_token").and_then(|v| v.as_str()),
                                     oauth.get("id_token").and_then(|v| v.as_str()),
                                 ) {
-                                    // If auth_mode is oauth_subscription, use subscription mode directly
-                                    if auth_mode == "oauth_subscription" {
+                                    // If auth_mode is a ChatGPT subscription mode, use
+                                    // subscription mode directly. Current Codex uses
+                                    // "chatgpt" or "chatgptAuthTokens"; AH also
+                                    // accepts its older internal "oauth_subscription"
+                                    // spelling for stored registry records.
+                                    if Self::auth_mode_is_chatgpt_subscription(auth_mode) {
                                         debug!("Found OAuth credentials with subscription mode");
                                         let mut cred =
                                             CredentialInfo::oauth_subscription(access_token);
@@ -1257,6 +1270,21 @@ mod tests {
     async fn test_agent_name() {
         let agent = CodexAgent::new();
         assert_eq!(agent.name(), "codex");
+    }
+
+    #[test]
+    fn auth_mode_detection_accepts_current_codex_chatgpt_spellings() {
+        assert!(CodexAgent::auth_mode_is_chatgpt_subscription("chatgpt"));
+        assert!(CodexAgent::auth_mode_is_chatgpt_subscription(
+            "chatgptAuthTokens"
+        ));
+        assert!(CodexAgent::auth_mode_is_chatgpt_subscription(
+            "oauth_subscription"
+        ));
+        assert!(!CodexAgent::auth_mode_is_chatgpt_subscription("apikey"));
+        assert!(!CodexAgent::auth_mode_is_chatgpt_subscription(
+            "agentIdentity"
+        ));
     }
 
     /// Verifies config directory is ~/.config/codex under home.

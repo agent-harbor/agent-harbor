@@ -61,6 +61,8 @@ def jwt_like_token(subject: str) -> str:
 
 PRIMARY_CODEX_KEY = "sk-primary-agent-harbor-reload-probe"
 ALTERNATE_CODEX_KEY = "sk-alternate-agent-harbor-reload-probe"
+PRIMARY_CODEX_CHATGPT_TOKEN = jwt_like_token("agent-harbor-codex-chatgpt-primary")
+ALTERNATE_CODEX_CHATGPT_TOKEN = jwt_like_token("agent-harbor-codex-chatgpt-alternate")
 PRIMARY_CLAUDE_KEY = "sk-ant-api03-primary-agent-harbor-reload-probe"
 ALTERNATE_CLAUDE_KEY = "sk-ant-api03-alternate-agent-harbor-reload-probe"
 PRIMARY_QWEN_KEY = "sk-primary-agent-harbor-qwen-reload-probe"
@@ -171,6 +173,9 @@ SuccessResponder = Callable[[str], tuple[str, bytes]]
 class ProbeSpec:
     agent: str
     binary_name: str
+    auth_scenario: str
+    billing_model: str
+    subscription_protocol: str
     origin_hosts: list[str]
     route_hosts: list[str]
     credential_path: Path | None
@@ -341,7 +346,10 @@ def auth_label(
 
 
 def codex_inference_path(target: str) -> bool:
-    return normalized_path(target).startswith("/v1/responses")
+    path = normalized_path(target)
+    return path.startswith("/v1/responses") or path.startswith(
+        "/backend-api/codex/responses"
+    )
 
 
 def claude_inference_path(target: str) -> bool:
@@ -834,6 +842,30 @@ def write_codex_auth(path: Path, api_key: str) -> None:
     path.chmod(0o600)
 
 
+def write_codex_chatgpt_auth(path: Path, access_token: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    id_token = jwt_like_token(f"{fingerprint(access_token)}-id")
+    refresh_token = f"refresh-{fingerprint(access_token)}"
+    path.write_text(
+        json.dumps(
+            {
+                "auth_mode": "chatgpt",
+                "chatgpt_account_id": "acct_agent_harbor_probe",
+                "tokens": {
+                    "access_token": access_token,
+                    "id_token": id_token,
+                    "refresh_token": refresh_token,
+                    "account_id": "acct_agent_harbor_probe",
+                },
+                "last_refresh": "2026-05-21T00:00:00Z",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    path.chmod(0o600)
+
+
 def write_plain_secret(path: Path, secret: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(secret + "\n")
@@ -1006,12 +1038,57 @@ def codex_spec(work_dir: Path, codex_bin: str) -> ProbeSpec:
     return ProbeSpec(
         agent="codex",
         binary_name=codex_bin,
+        auth_scenario="api-key",
+        billing_model="metered-api-key",
+        subscription_protocol="not-applicable",
         origin_hosts=["api.openai.com", "chatgpt.com"],
         route_hosts=["api.openai.com", "chatgpt.com"],
         credential_path=credential_path,
         credential_writer=write_codex_auth,
         primary_secret=PRIMARY_CODEX_KEY,
         alternate_secret=ALTERNATE_CODEX_KEY,
+        is_inference_path=codex_inference_path,
+        success_response=codex_success_response,
+        inject_ca_args=[
+            "--inject-codex-ca",
+            "--inject-curl-ca",
+            "--inject-node-extra-ca",
+        ],
+        use_node_connect_shim=False,
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "CODEX_HOME": str(codex_home),
+            "CODEX_QUIET_MODE": "1",
+        },
+        command=[
+            codex_bin,
+            "exec",
+            "--full-auto",
+            "--model",
+            "gpt-5.5",
+            "Say hi.",
+        ],
+    )
+
+
+def codex_chatgpt_subscription_spec(work_dir: Path, codex_bin: str) -> ProbeSpec:
+    home = work_dir / "home"
+    codex_home = home / ".codex"
+    credential_path = codex_home / "auth.json"
+    write_codex_chatgpt_auth(credential_path, PRIMARY_CODEX_CHATGPT_TOKEN)
+    return ProbeSpec(
+        agent="codex",
+        binary_name=codex_bin,
+        auth_scenario="chatgpt-subscription",
+        billing_model="subscription",
+        subscription_protocol="codex-chatgpt-backend",
+        origin_hosts=["chatgpt.com", "api.openai.com"],
+        route_hosts=["chatgpt.com", "api.openai.com"],
+        credential_path=credential_path,
+        credential_writer=write_codex_chatgpt_auth,
+        primary_secret=PRIMARY_CODEX_CHATGPT_TOKEN,
+        alternate_secret=ALTERNATE_CODEX_CHATGPT_TOKEN,
         is_inference_path=codex_inference_path,
         success_response=codex_success_response,
         inject_ca_args=[
@@ -1062,6 +1139,9 @@ def claude_spec(work_dir: Path, claude_bin: str) -> ProbeSpec:
     return ProbeSpec(
         agent="claude",
         binary_name=claude_bin,
+        auth_scenario="api-key-helper",
+        billing_model="subscription-or-api-key",
+        subscription_protocol="claude-code-oauth-bearer",
         origin_hosts=["api.anthropic.com"],
         route_hosts=["api.anthropic.com"],
         credential_path=credential_path,
@@ -1100,6 +1180,9 @@ def qwen_spec(work_dir: Path, qwen_bin: str) -> ProbeSpec:
     return ProbeSpec(
         agent="qwen",
         binary_name=qwen_bin,
+        auth_scenario="openai-compatible-api-key",
+        billing_model="metered-api-key",
+        subscription_protocol="not-applicable",
         origin_hosts=["api.openai.com"],
         route_hosts=["api.openai.com"],
         credential_path=settings_path,
@@ -1143,6 +1226,9 @@ def gemini_spec(work_dir: Path, gemini_bin: str) -> ProbeSpec:
     return ProbeSpec(
         agent="gemini",
         binary_name=gemini_bin,
+        auth_scenario="gemini-api-key",
+        billing_model="metered-api-key",
+        subscription_protocol="google-code-assist-oauth-unverified",
         origin_hosts=["generativelanguage.googleapis.com"],
         route_hosts=["generativelanguage.googleapis.com"],
         credential_path=None,
@@ -1185,6 +1271,9 @@ def opencode_spec(work_dir: Path, opencode_bin: str) -> ProbeSpec:
     return ProbeSpec(
         agent="opencode",
         binary_name=opencode_bin,
+        auth_scenario="openai-api-key",
+        billing_model="metered-api-key",
+        subscription_protocol="not-applicable",
         origin_hosts=["api.openai.com"],
         route_hosts=["api.openai.com"],
         credential_path=auth_path,
@@ -1231,6 +1320,9 @@ def goose_spec(work_dir: Path, goose_bin: str) -> ProbeSpec:
     return ProbeSpec(
         agent="goose",
         binary_name=goose_bin,
+        auth_scenario="openai-api-key",
+        billing_model="metered-api-key",
+        subscription_protocol="not-applicable",
         origin_hosts=["api.openai.com"],
         route_hosts=["api.openai.com"],
         credential_path=secrets_path,
@@ -1283,6 +1375,9 @@ def cursor_spec(work_dir: Path, cursor_bin: str) -> ProbeSpec:
     return ProbeSpec(
         agent="cursor",
         binary_name=cursor_bin,
+        auth_scenario="browser-login-bearer",
+        billing_model="subscription",
+        subscription_protocol="cursor-fixed-version-bearer",
         origin_hosts=["api2.cursor.sh"],
         route_hosts=["api2.cursor.sh"],
         credential_path=credential_path,
@@ -1338,6 +1433,9 @@ def copilot_spec(work_dir: Path, copilot_bin: str) -> ProbeSpec:
     return ProbeSpec(
         agent="copilot",
         binary_name=copilot_bin,
+        auth_scenario="github-copilot-bearer",
+        billing_model="subscription",
+        subscription_protocol="github-copilot-fixed-version-bearer",
         origin_hosts=[
             "api.github.com",
             "api.individual.githubcopilot.com",
@@ -1471,20 +1569,33 @@ def run_probe(args: argparse.Namespace) -> int:
     shim = find_shim(args.shim)
 
     if args.agent == "codex":
-        spec = codex_spec(work_root, find_binary("codex", args.agent_binary))
+        codex_bin = find_binary("codex", args.agent_binary)
+        if args.auth_scenario in (None, "default", "api-key"):
+            spec = codex_spec(work_root, codex_bin)
+        elif args.auth_scenario == "chatgpt-subscription":
+            spec = codex_chatgpt_subscription_spec(work_root, codex_bin)
+        else:
+            raise SystemExit(f"unsupported Codex auth scenario: {args.auth_scenario}")
     elif args.agent == "claude":
+        reject_auth_scenario_override(args)
         spec = claude_spec(work_root, find_binary("claude", args.agent_binary))
     elif args.agent == "qwen":
+        reject_auth_scenario_override(args)
         spec = qwen_spec(work_root, find_binary("qwen", args.agent_binary))
     elif args.agent == "gemini":
+        reject_auth_scenario_override(args)
         spec = gemini_spec(work_root, find_binary("gemini", args.agent_binary))
     elif args.agent == "opencode":
+        reject_auth_scenario_override(args)
         spec = opencode_spec(work_root, find_binary("opencode", args.agent_binary))
     elif args.agent == "goose":
+        reject_auth_scenario_override(args)
         spec = goose_spec(work_root, find_binary("goose", args.agent_binary))
     elif args.agent == "cursor":
+        reject_auth_scenario_override(args)
         spec = cursor_spec(work_root, find_binary("cursor-agent", args.agent_binary))
     elif args.agent == "copilot":
+        reject_auth_scenario_override(args)
         spec = copilot_spec(work_root, find_binary("copilot", args.agent_binary))
     else:
         raise SystemExit(f"unsupported agent: {args.agent}")
@@ -1599,6 +1710,9 @@ def run_probe(args: argparse.Namespace) -> int:
 
     result = {
         "agent": spec.agent,
+        "auth_scenario": spec.auth_scenario,
+        "billing_model": spec.billing_model,
+        "subscription_protocol": spec.subscription_protocol,
         "origin_hosts": spec.origin_hosts,
         "routes": routes,
         "credential_path": str(spec.credential_path) if spec.credential_path else None,
@@ -1630,6 +1744,14 @@ def run_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def reject_auth_scenario_override(args: argparse.Namespace) -> None:
+    if args.auth_scenario not in (None, "default"):
+        raise SystemExit(
+            f"--auth-scenario is currently only implemented for codex; "
+            f"{args.agent} uses its default native scenario"
+        )
+
+
 def tail(value: str | bytes, limit: int = 4000) -> str:
     if isinstance(value, bytes):
         value = value.decode(errors="replace")
@@ -1659,6 +1781,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--fault-status", type=int)
     parser.add_argument(
+        "--auth-scenario",
+        choices=("default", "api-key", "chatgpt-subscription"),
+        default="default",
+        help=(
+            "Native auth path to exercise. Codex supports api-key and "
+            "chatgpt-subscription; other agents currently use default."
+        ),
+    )
+    parser.add_argument(
         "--fault-profile",
         choices=FAULT_PROFILES,
         default="generic",
@@ -1679,6 +1810,16 @@ def main() -> int:
             json.dumps(
                 {
                     "active": list(ACTIVE_PROBE_AGENTS),
+                    "auth_scenarios": {
+                        "codex": ["api-key", "chatgpt-subscription"],
+                        "claude": ["api-key-helper"],
+                        "qwen": ["openai-compatible-api-key"],
+                        "gemini": ["gemini-api-key"],
+                        "opencode": ["openai-api-key"],
+                        "goose": ["openai-api-key"],
+                        "cursor": ["browser-login-bearer"],
+                        "copilot": ["github-copilot-bearer"],
+                    },
                     "fail_closed": {
                         agent: DISABLED_PROBE_REASONS[agent]
                         for agent in sorted(DISABLED_PROBE_REASONS)
