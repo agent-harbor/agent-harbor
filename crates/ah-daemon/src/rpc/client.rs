@@ -83,7 +83,8 @@ pub struct RpcTaskManager {
 }
 
 impl RpcTaskManager {
-    pub async fn connect(stream: BoxedIpcStream) -> Result<Arc<Self>> {
+    pub async fn connect(stream: impl ah_ipc::IpcStream + 'static) -> Result<Arc<Self>> {
+        let stream: BoxedIpcStream = Box::new(stream);
         let (mut reader, writer) = tokio::io::split(stream);
         let pending = Arc::new(Pending::new());
         let events = Arc::new(EventRoutes::new());
