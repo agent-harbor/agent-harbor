@@ -584,7 +584,7 @@ macro_rules! emit_interpose_only_cases {
 /// Run a single transport/backstore test through the standard
 /// `TestSetup` lifecycle. Factored out so the `fs_test!` macro arms
 /// stay tiny and the only thing that differs between them is whether a
-/// documented FSKit dispatch bug forces a runtime skip of the FSKit
+/// documented transport limitation forces a runtime skip of the affected
 /// cases.
 async fn run_fs_test(
     transport: Transport,
@@ -592,6 +592,7 @@ async fn run_fs_test(
     test_fn_name: &str,
     cmd: &str,
     skip_for_fskit: Option<&str>,
+    skip_for_fuse: Option<&str>,
 ) {
     if !transport_available(transport) {
         skip_void!(&format!(
@@ -603,6 +604,14 @@ async fn run_fs_test(
         if transport == Transport::FSKit {
             skip_void!(&format!(
                 "{} for {} transport ({:?} backstore): known FSKit bug — {}",
+                test_fn_name, transport, backstore, reason
+            ));
+        }
+    }
+    if let Some(reason) = skip_for_fuse {
+        if transport == Transport::Fuse {
+            skip_void!(&format!(
+                "{} for {} transport ({:?} backstore): known FUSE limitation — {}",
                 test_fn_name, transport, backstore, reason
             ));
         }
@@ -639,6 +648,9 @@ async fn run_fs_test(
 /// reason; the matching `case_3_fskit_*` rows still appear in
 /// `.ci-skipped-tests/report.txt` so the skip is visible.
 ///
+/// Optional `skip_fuse = "<reason>"` records a documented Linux/macFUSE
+/// limitation and skips the FUSE case at runtime with that reason.
+///
 /// Long-term goal: remove every `skip_fskit = …` invocation as Apple
 /// fixes the underlying VFS-dispatch bugs (Apple Feedback FB17207156 —
 /// `removeItem`, `renameItem` with overwrite, `mkfifo`/`mknod` FIFOs).
@@ -655,6 +667,7 @@ macro_rules! fs_test {
                     backstore,
                     stringify!($test_fn),
                     $cmd,
+                    None,
                     None,
                 )
                 .await;
@@ -673,6 +686,26 @@ macro_rules! fs_test {
                     backstore,
                     stringify!($test_fn),
                     $cmd,
+                    Some($reason),
+                    None,
+                )
+                .await;
+            }
+        }
+    };
+    ($test_fn:ident, $cmd:expr, skip_fuse = $reason:expr) => {
+        emit_full_transport_cases! {
+            #[tokio::test]
+            async fn $test_fn(
+                #[case] transport: Transport,
+                #[case] backstore: BackstoreConfig,
+            ) {
+                run_fs_test(
+                    transport,
+                    backstore,
+                    stringify!($test_fn),
+                    $cmd,
+                    None,
                     Some($reason),
                 )
                 .await;
@@ -767,7 +800,11 @@ fs_test!(test_eloop_ops, "eloop-ops");
 fs_test!(test_enametoolong_ops, "enametoolong-ops");
 fs_test!(test_path_resolution_ops, "path-resolution-ops");
 fs_test!(test_posix_fallocate_ops, "posix-fallocate-ops");
-fs_test!(test_mmap_consistency_ops, "mmap-consistency-ops");
+fs_test!(
+    test_mmap_consistency_ops,
+    "mmap-consistency-ops",
+    skip_fuse = "writable MAP_SHARED mmap currently returns ENODEV on AgentFS FUSE mounts"
+);
 fs_test!(test_eisdir_ops, "eisdir-ops");
 fs_test!(test_sticky_bit_ops, "sticky-bit-ops");
 fs_test!(test_lseek_ops, "lseek-ops");

@@ -21,9 +21,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use browser_credentials_migration::chromium::ChromiumCookieStore;
 use browser_credentials_migration::firefox::FirefoxCookieStore;
@@ -143,6 +143,52 @@ fn ensure_playwright_browser_environment() {
 #[cfg(not(windows))]
 fn ensure_playwright_browser_environment() {}
 
+fn command_output_with_timeout(mut command: Command, timeout: Duration) -> std::io::Result<Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_process_group(&mut command);
+
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output();
+        }
+
+        if Instant::now() >= deadline {
+            terminate_process_tree(&mut child);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("command timed out after {}s", timeout.as_secs()),
+            ));
+        }
+
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn configure_process_group(command: &mut Command) {
+    // Node-based Playwright helpers can spawn browser children. Put each helper
+    // in its own process group so timeout cleanup can reap the whole tree.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+}
+
+#[cfg(not(windows))]
+fn should_skip_playwright_install() -> bool {
+    std::env::var_os("IN_NIX_SHELL").is_some()
+        || std::env::var_os("NIX_BUILD_TOP").is_some()
+        || std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_some()
+}
+
 fn install_playwright_browser(browser: &str) -> bool {
     let cli = playwright_cli_path();
     if !cli.exists() {
@@ -153,11 +199,9 @@ fn install_playwright_browser(browser: &str) -> bool {
         return false;
     }
 
-    let output = find_node_command()
-        .arg(&cli)
-        .args(["install", browser])
-        .current_dir(repo_root())
-        .output();
+    let mut command = find_node_command();
+    command.arg(&cli).args(["install", browser]).current_dir(repo_root());
+    let output = command_output_with_timeout(command, Duration::from_secs(30));
 
     match output {
         Ok(output) if output.status.success() => true,
@@ -167,6 +211,10 @@ fn install_playwright_browser(browser: &str) -> bool {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );
+            false
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            eprintln!("Playwright installer for {browser} timed out: {err}");
             false
         }
         Err(err) => {
@@ -243,16 +291,19 @@ const path = require('path');
         _ => return false,
     };
 
-    find_node_command()
-        .arg("-e")
-        .arg(script)
-        .current_dir(repo_root())
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    let mut command = find_node_command();
+    command.arg("-e").arg(script).current_dir(repo_root());
+
+    match command_output_with_timeout(command, Duration::from_secs(75)) {
+        Ok(output) => output.status.success(),
+        Err(err) => {
+            eprintln!("Playwright {browser} launch probe failed: {err}");
+            false
+        }
+    }
 }
 
-fn require_playwright_browser(browser: &str) {
+fn ensure_playwright_browser_available(browser: &str) -> Result<(), String> {
     static PLAYWRIGHT_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     let _guard = PLAYWRIGHT_INSTALL_LOCK
@@ -260,11 +311,30 @@ fn require_playwright_browser(browser: &str) {
         .lock()
         .expect("Playwright browser install mutex poisoned");
 
-    if !playwright_browser_is_launchable(browser)
-        && (!install_playwright_browser(browser) || !playwright_browser_is_launchable(browser))
-    {
-        skip_void!("Playwright browser executable is not installed");
+    if playwright_browser_is_launchable(browser) {
+        return Ok(());
     }
+
+    #[cfg(not(windows))]
+    if should_skip_playwright_install() {
+        return Err(format!(
+            "Playwright {browser} is not launchable from the configured Nix/browser cache",
+        ));
+    }
+
+    if !install_playwright_browser(browser) || !playwright_browser_is_launchable(browser) {
+        return Err(format!("Playwright {browser} executable is not installed"));
+    }
+
+    Ok(())
+}
+
+macro_rules! require_playwright_browser {
+    ($browser:expr) => {
+        if let Err(reason) = ensure_playwright_browser_available($browser) {
+            skip_void!(&reason);
+        }
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -286,19 +356,7 @@ impl CookieTestServer {
         let mut cmd = npx_command(&["tsx", script.to_str().unwrap()]);
         cmd.current_dir(repo_root()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        // On Windows, create the server in a new process group so that cargo
-        // test / cargo nextest don't wait for it to exit (they track child
-        // processes via Job Objects / handle inheritance).
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        configure_process_group(&mut cmd);
 
         let mut child =
             cmd.spawn().expect("Failed to start cookie test server. Is Node.js installed?");
@@ -331,7 +389,7 @@ impl CookieTestServer {
         let (port, stdout_handle, stdout_lines) = match rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
-                terminate_cookie_server_process_tree(&mut child);
+                terminate_process_tree(&mut child);
                 let stderr_output = stderr
                     .and_then(|mut s| {
                         let mut buf = String::new();
@@ -349,7 +407,7 @@ impl CookieTestServer {
         reader_thread.join().expect("reader thread panicked");
 
         if port == 0 {
-            terminate_cookie_server_process_tree(&mut child);
+            terminate_process_tree(&mut child);
             let stderr_output = stderr
                 .and_then(|mut s| {
                     let mut buf = String::new();
@@ -390,16 +448,16 @@ impl CookieTestServer {
 
 impl Drop for CookieTestServer {
     fn drop(&mut self) {
-        terminate_cookie_server_process_tree(&mut self.child);
+        terminate_process_tree(&mut self.child);
     }
 }
 
-fn terminate_cookie_server_process_tree(child: &mut Child) {
+fn terminate_process_tree(child: &mut Child) {
     let pid = child.id();
 
-    // The launcher is `npx`/`tsx`, which can leave the actual Node server as a
-    // grandchild. Kill the process tree/group so full-suite runs do not leak
-    // long-lived test servers after success, panic, or startup timeout.
+    // The launcher can leave Node/browser grandchildren. Kill the process
+    // tree/group so full-suite runs do not leak long-lived helper processes
+    // after success, panic, or startup timeout.
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")
@@ -445,7 +503,7 @@ fn process_is_alive(pid: u32) -> bool {
 /// Run the populate-profile.ts script to set cookies in a browser profile.
 fn populate_profile(browser: &str, profile_dir: &Path, server_url: &str) -> bool {
     let script = test_harness_dir().join("populate-profile.ts");
-    let output = npx_command(&[
+    let mut command = npx_command(&[
         "tsx",
         script.to_str().unwrap(),
         "--browser",
@@ -454,10 +512,10 @@ fn populate_profile(browser: &str, profile_dir: &Path, server_url: &str) -> bool
         profile_dir.to_str().unwrap(),
         "--url",
         server_url,
-    ])
-    .current_dir(repo_root())
-    .output()
-    .expect("Failed to run populate-profile.ts");
+    ]);
+    command.current_dir(repo_root());
+    let output = command_output_with_timeout(command, Duration::from_secs(90))
+        .expect("Failed to run populate-profile.ts");
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -473,7 +531,7 @@ fn populate_profile(browser: &str, profile_dir: &Path, server_url: &str) -> bool
 /// Run the verify-profile.ts script and parse the JSON output.
 fn verify_profile(browser: &str, profile_dir: &Path, server_url: &str) -> Option<VerifyResult> {
     let script = test_harness_dir().join("verify-profile.ts");
-    let output = npx_command(&[
+    let mut command = npx_command(&[
         "tsx",
         script.to_str().unwrap(),
         "--browser",
@@ -482,10 +540,10 @@ fn verify_profile(browser: &str, profile_dir: &Path, server_url: &str) -> Option
         profile_dir.to_str().unwrap(),
         "--url",
         server_url,
-    ])
-    .current_dir(repo_root())
-    .output()
-    .expect("Failed to run verify-profile.ts");
+    ]);
+    command.current_dir(repo_root());
+    let output = command_output_with_timeout(command, Duration::from_secs(90))
+        .expect("Failed to run verify-profile.ts");
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -566,7 +624,7 @@ fn cookie_server_process_tree_cleanup_terminates_unix_process_group() {
         "fixture grandchild should be alive before cleanup"
     );
 
-    terminate_cookie_server_process_tree(&mut child);
+    terminate_process_tree(&mut child);
 
     for _ in 0..20 {
         if !process_is_alive(sleeper_pid) {
@@ -585,7 +643,7 @@ fn cookie_server_process_tree_cleanup_terminates_unix_process_group() {
 
 #[test]
 fn chromium_to_chromium_migration() {
-    require_playwright_browser("chromium");
+    require_playwright_browser!("chromium");
     let server = CookieTestServer::start();
 
     let source_dir = tempfile::tempdir().unwrap();
@@ -676,8 +734,8 @@ fn chromium_to_chromium_migration() {
 
 #[test]
 fn firefox_to_chromium_migration() {
-    require_playwright_browser("firefox");
-    require_playwright_browser("chromium");
+    require_playwright_browser!("firefox");
+    require_playwright_browser!("chromium");
     let server = CookieTestServer::start();
 
     let source_dir = tempfile::tempdir().unwrap();
@@ -760,7 +818,7 @@ fn firefox_to_chromium_migration() {
 #[test]
 fn migrate_cookies_function_e2e() {
     // Test the high-level migrate_cookies() function end-to-end
-    require_playwright_browser("chromium");
+    require_playwright_browser!("chromium");
     let server = CookieTestServer::start();
 
     let source_dir = tempfile::tempdir().unwrap();
