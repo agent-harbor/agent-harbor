@@ -247,16 +247,16 @@ The API-key probes above are not sufficient evidence for subscription-limit reco
 requests often use different endpoints, headers, token lifecycles, and quota semantics. Current
 classification:
 
-| Agent family        | Subscription auth path                                                                                               | Current clarity                                                                                                                 | AH consequence                                                                                                                                            |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code         | Claude Code OAuth bearer on Anthropic with Claude Code beta/version headers.                                         | Clear enough to use: AH can refresh/project Claude OAuth credentials and the managed `apiKeyHelper` is dynamically reread.      | Prefer dynamic helper for local-agent retry paths; proxy-side OAuth bearer remains the safer fallback.                                                    |
-| Codex CLI           | ChatGPT login bearer to `https://chatgpt.com/backend-api/codex/responses` with optional account header.              | Clear enough for proxy-side switching when stored credentials carry native `auth_mode=chatgpt` / `chatgptAuthTokens` tokens.    | Do not switch to OpenAI API keys for subscription faults. Use another ChatGPT subscription credential or the ChatGPT-backend proxy-auth path.             |
-| Gemini CLI          | Sign in with Google / Gemini Code Assist OAuth, with some users requiring a Google Cloud project.                    | Not clear enough for proxy exchange in AH. The current implementation only extracts API keys; OAuth/ADC token exchange is TODO. | Treat Gemini subscription/OAuth faults as fail-closed for switching until AH can parse/exchange the cached OAuth/ADC credential and verify the wire path. |
-| Cursor Agent        | Browser login or OAuth token exchange against `api2.cursor.sh`; API key is a separate mode.                          | Closed source; the bearer shape is known only from fixed-version transparent capture and sandbox documentation.                 | Use fixed-version proxy impersonation only after version/capture checks. Do not rely on rewriting `auth.json` during a running request.                   |
-| GitHub Copilot CLI  | GitHub OAuth/PAT bearer used for GitHub-hosted Copilot endpoints; bring-your-own-key provider vars bypass this path. | Public auth order is documented, but model-service wire behavior is fixed-version reverse engineered.                           | Keep subscription recovery on GitHub/Copilot bearer accounts. Never use `COPILOT_PROVIDER_*` to validate subscription-limit behavior.                     |
-| Qwen Code           | No AH-supported subscription path in the studied OpenAI-compatible mode.                                             | API-key/provider path only.                                                                                                     | Proxy-side API-key switching is useful for bring-your-own-key provider mode, not subscription-limit recovery.                                             |
-| OpenCode and Goose  | No AH-supported subscription path in the currently implemented provider-native modes.                                | API-key/provider path only. Some providers may have OAuth, but AH has not implemented those provider-specific exchanges.        | Filter alternates by provider/auth/billing shape and keep subscription-looking faults fail-closed unless a provider OAuth protocol is implemented.        |
-| Amp, Windsurf, etc. | Unknown or not safely harnessed.                                                                                     | Unclassified.                                                                                                                   | Fail closed until a pinned launcher, transparent capture sentinel, and auth-path probe exist.                                                             |
+| Agent family        | Subscription auth path                                                                                                                                         | Current clarity                                                                                                                                                                                               | AH consequence                                                                                                                                                        |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code         | Claude Code OAuth bearer on Anthropic with Claude Code beta/version headers.                                                                                   | Clear enough to use: AH can refresh/project Claude OAuth credentials and the managed `apiKeyHelper` is dynamically reread.                                                                                    | Prefer dynamic helper for local-agent retry paths; proxy-side OAuth bearer remains the safer fallback.                                                                |
+| Codex CLI           | ChatGPT login bearer to `https://chatgpt.com/backend-api/codex/responses` with optional account header.                                                        | Clear enough for proxy-side switching when stored credentials carry native `auth_mode=chatgpt` / `chatgptAuthTokens` tokens.                                                                                  | Do not switch to OpenAI API keys for subscription faults. Use another ChatGPT subscription credential or the ChatGPT-backend proxy-auth path.                         |
+| Gemini CLI          | Sign in with Google / Gemini Code Assist OAuth, using `cloudcode-pa.googleapis.com/v1internal` Code Assist methods; some users require a Google Cloud project. | Clear enough to identify the installed-source path, but not clear enough for proxy exchange in AH. The current implementation intentionally extracts only API keys.                                           | Treat Gemini subscription/OAuth faults as fail-closed for switching until AH can parse/exchange the cached OAuth/ADC credential and verify the Code Assist wire path. |
+| Cursor Agent        | Browser login or OAuth token exchange against `api2.cursor.sh`; API key is a separate mode.                                                                    | Closed source; the bearer shape is known only from fixed-version transparent capture and sandbox documentation. AH now extracts stored `accessToken` values as bearer/subscription credentials, not API keys. | Use fixed-version proxy impersonation only after version/capture checks. Do not rely on rewriting `auth.json` during a running request.                               |
+| GitHub Copilot CLI  | GitHub OAuth/PAT bearer used for GitHub-hosted Copilot endpoints; bring-your-own-key provider vars bypass this path.                                           | Public auth order is documented, but model-service wire behavior is fixed-version reverse engineered. AH extracts `copilot_tokens` from stored Copilot config as bearer credentials.                          | Keep subscription recovery on GitHub/Copilot bearer accounts. Never use `COPILOT_PROVIDER_*` to validate subscription-limit behavior.                                 |
+| Qwen Code           | No AH-supported subscription path in the studied OpenAI-compatible mode.                                                                                       | API-key/provider path only.                                                                                                                                                                                   | Proxy-side API-key switching is useful for bring-your-own-key provider mode, not subscription-limit recovery.                                                         |
+| OpenCode and Goose  | No AH-supported subscription path in the currently implemented provider-native modes.                                                                          | API-key/provider path only. Some providers may have OAuth, but AH has not implemented those provider-specific exchanges.                                                                                      | Filter alternates by provider/auth/billing shape and keep subscription-looking faults fail-closed unless a provider OAuth protocol is implemented.                    |
+| Amp, Windsurf, etc. | Unknown or not safely harnessed.                                                                                                                               | Unclassified.                                                                                                                                                                                                 | Fail closed until a pinned launcher, transparent capture sentinel, and auth-path probe exist.                                                                         |
 
 OpenAI's current Codex documentation says Codex is included with ChatGPT plans and can authenticate
 with a ChatGPT account or API key. OpenAI's Codex agent-loop article distinguishes the endpoints:
@@ -266,6 +266,20 @@ Google accounts and paid Google AI Pro/Ultra users, while API keys are a separat
 GitHub's Copilot CLI docs state that `COPILOT_PROVIDER_BASE_URL` / `COPILOT_PROVIDER_API_KEY`
 force bring-your-own-key model routing regardless of GitHub authentication status. These official
 docs are the reason AH treats subscription and API-key probes as separate evidence classes.
+
+2026-05-21 product translation:
+
+- Codex ChatGPT and Claude Code OAuth credentials can be represented as AH subscription credentials
+  today. Codex must be handled in the proxy because the running process caches the ChatGPT bearer.
+  Claude can use the helper path, but the proxy must still tolerate one stale helper retry.
+- Cursor and Copilot are closed-source bearer protocols. AH can switch stored subscription bearer
+  accounts in the proxy only when the installed version still matches the fixed-version
+  impersonation profile. Cursor API keys and Cursor access tokens are deliberately separate auth
+  modes so subscription-limit recovery cannot drift into metered API-key usage.
+- Gemini Code Assist OAuth is source-identified but fail-closed. The installed `0.41.2` bundle
+  uses Google OAuth and Code Assist endpoints, while AH's proxy currently only knows the metered
+  Gemini API-key header path. Returning a synthetic retry-inducing fault after rewriting
+  `~/.gemini/oauth_creds.json` is not expected to switch accounts in an active process.
 
 Codex command:
 
@@ -852,6 +866,25 @@ Node connect shim and transparent MITM, returning HTTP 500 for the first
 API-key mode is process-environment-backed, AH has no meaningful credential file to rewrite for a
 running process; use proxy-side auth switching.
 
+The 2026-05-21 installed-source audit of Gemini CLI `0.41.2` resolved the subscription path enough
+to rule out API-key equivalence. `oauth-personal` and ADC auth create a Code Assist content
+generator, not the ordinary Gemini API-key client. The bundle posts JSON to
+`https://cloudcode-pa.googleapis.com/v1internal:<method>` for `loadCodeAssist`,
+`generateContent`, and `streamGenerateContent`, with streaming calls using `alt=sse`.
+`CodeAssistServer.requestPost` retries 429, 499, and 5xx responses, while
+`requestStreamingPost` disables the local retry wrapper for the SSE generation call. OAuth tokens
+are loaded through Gemini's hybrid credential storage / `~/.gemini/oauth_creds.json` fallback and
+installed into a memoized Google OAuth client. That is account-token refresh, not AH-managed
+account switching: a running process should be expected to reuse the already initialized OAuth
+client and Code Assist project/user setup cache until restart or an explicit Gemini auth reset.
+
+AH therefore needs a separate Gemini Code Assist implementation before enabling subscription
+failover. That implementation must understand the cached Google credential shape, token refresh,
+`oauth2.googleapis.com` / `www.googleapis.com` validation calls, `loadCodeAssist` setup, optional
+project selection, and Code Assist quota/error details. Until then, Gemini subscription faults must
+surface as a typed fail-closed halt even though Gemini API-key mode can use proxy-side API-key
+switching.
+
 ### Cursor Agent
 
 Cursor Agent is closed-source, but the installed `2026.04.08-a41fba1` bundle exposes enough local
@@ -871,6 +904,12 @@ through the Node connect shim and AH transparent MITM, rewrote `auth.json` after
 intercepted `POST /agent.v1.AgentService/RunSSE`, and returned HTTP 500. Cursor retried `RunSSE`,
 but the retry and later telemetry still carried the original bearer fingerprint. Treat Cursor as
 proxy-auth-only for active-run account switching.
+
+On 2026-05-21, AH's stored-account extraction was tightened to match that conclusion: Cursor
+`accessToken`, `access_token`, `cursorAuth/accessToken`, and `cursorAuth.accessToken` are treated as
+subscription bearer credentials for fixed-version proxy impersonation. Cursor `apiKey` remains a
+separate API-key auth mode. Alternate accounts are filtered by both provider and auth mode, so a
+subscription-limit recovery cannot silently switch from a Cursor login token to a Cursor API key.
 
 Remaining Cursor fault work:
 
@@ -911,6 +950,12 @@ hostnames, returned successful bootstrap fixtures, rewrote the askpass backing f
 Copilot retried `GET /models`, but the retry used the original bearer fingerprint. Treat Copilot's
 GitHub token as cached for an active run and use proxy-side auth switching for production
 credential faults.
+
+On 2026-05-21, AH's proxy credential extraction was extended to accept the native Copilot
+`config.json` shape: `last_logged_in_user`, `logged_in_users`, and `copilot_tokens`. Extracted
+tokens are subscription bearer credentials. This is intentionally distinct from
+`COPILOT_PROVIDER_API_KEY`, which GitHub documents as bring-your-own-key model routing and is not
+evidence for GitHub-hosted subscription-limit behavior.
 
 The probe also showed that Copilot rejects some synthetic faults before retry policy runs: an HTTP
 500 without a GitHub-like request ID halted with a proxy/firewall-origin diagnostic. AH should
@@ -1196,6 +1241,10 @@ Candidate patterns include:
 - Gemini CLI source: <https://github.com/google-gemini/gemini-cli>
 - Gemini CLI authentication documentation:
   <https://github.com/google-gemini/gemini-cli/blob/main/docs/get-started/authentication.md>
+- Gemini Code Assist CLI documentation:
+  <https://developers.google.com/gemini-code-assist/docs/gemini-cli>
+- Gemini Code Assist setup/API documentation:
+  <https://cloud.google.com/gemini/docs/codeassist/set-up-gemini>
 - Gemini retry/quota files: <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/utils/retry.ts>,
   <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/utils/googleQuotaErrors.ts>,
   <https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/core/geminiChat.ts>,
@@ -1207,6 +1256,8 @@ Candidate patterns include:
 - Docker Cursor sandbox OAuth note: <https://docs.docker.com/ai/sandboxes/agents/cursor/>
 - GitHub Copilot CLI authentication documentation:
   <https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli>
+- GitHub Copilot CLI bring-your-own-key documentation:
+  <https://docs.github.com/copilot/how-tos/copilot-cli/customize-copilot/use-byok-models>
 - GitHub Copilot CLI command reference:
   <https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference>
 - Windsurf Cascade documentation: <https://docs.windsurf.com/windsurf/cascade/cascade>

@@ -385,6 +385,7 @@ impl AgentSoftware {
         match self {
             Self::Claude => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::DynamicCredentialHelper,
+                subscription_strategy: CredentialSwitchStrategy::DynamicCredentialHelper,
                 fallback_strategy: Some(CredentialSwitchStrategy::ProxySideAuth),
                 proxy_auth_scheme: ProxyCredentialAuthScheme::AnthropicApiKeyOrOAuthBearer,
                 billing_model: CredentialBillingModel::SubscriptionPreferred,
@@ -398,6 +399,7 @@ impl AgentSoftware {
             },
             Self::Codex => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                subscription_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::OpenAiCompatibleBearer,
                 billing_model: CredentialBillingModel::SubscriptionPreferred,
@@ -410,6 +412,7 @@ impl AgentSoftware {
             },
             Self::Qwen => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                subscription_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::OpenAiCompatibleBearer,
                 billing_model: CredentialBillingModel::MeteredApiKey,
@@ -422,6 +425,7 @@ impl AgentSoftware {
             },
             Self::Opencode | Self::Goose => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                subscription_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::ProviderNativeApiKey,
                 billing_model: CredentialBillingModel::MeteredApiKey,
@@ -438,6 +442,7 @@ impl AgentSoftware {
             },
             Self::Gemini => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                subscription_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::GoogleApiKeyHeader,
                 billing_model: CredentialBillingModel::MeteredApiKey,
@@ -451,6 +456,7 @@ impl AgentSoftware {
             },
             Self::CursorCli => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                subscription_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::CursorBearer,
                 billing_model: CredentialBillingModel::SubscriptionPreferred,
@@ -463,6 +469,7 @@ impl AgentSoftware {
             },
             Self::Copilot => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                subscription_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::GitHubBearer,
                 billing_model: CredentialBillingModel::SubscriptionPreferred,
@@ -476,6 +483,7 @@ impl AgentSoftware {
             },
             Self::Amp => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::FailClosed,
+                subscription_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
                 billing_model: CredentialBillingModel::Unknown,
@@ -492,6 +500,7 @@ impl AgentSoftware {
             | Self::CloudCursor
             | Self::CloudJules => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::FailClosed,
+                subscription_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
                 billing_model: CredentialBillingModel::Unknown,
@@ -632,6 +641,11 @@ pub enum SubscriptionCredentialProtocol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CredentialSwitchingCapability {
     pub preferred_strategy: CredentialSwitchStrategy,
+    /// Strategy specifically for subscription-plan credentials and limits.
+    /// This can differ from `preferred_strategy` when the implemented runtime
+    /// path is API-key based but the agent's production subscription path uses
+    /// a different protocol that AH cannot yet emulate.
+    pub subscription_strategy: CredentialSwitchStrategy,
     pub fallback_strategy: Option<CredentialSwitchStrategy>,
     pub proxy_auth_scheme: ProxyCredentialAuthScheme,
     pub billing_model: CredentialBillingModel,
@@ -1186,6 +1200,10 @@ mod tests {
             CredentialSwitchStrategy::DynamicCredentialHelper
         );
         assert_eq!(
+            claude.subscription_strategy,
+            CredentialSwitchStrategy::DynamicCredentialHelper
+        );
+        assert_eq!(
             claude.fallback_strategy,
             Some(CredentialSwitchStrategy::ProxySideAuth)
         );
@@ -1206,6 +1224,10 @@ mod tests {
         let codex = AgentSoftware::Codex.credential_switching_capability();
         assert_eq!(
             codex.preferred_strategy,
+            CredentialSwitchStrategy::ProxySideAuth
+        );
+        assert_eq!(
+            codex.subscription_strategy,
             CredentialSwitchStrategy::ProxySideAuth
         );
         assert_eq!(
@@ -1231,16 +1253,28 @@ mod tests {
             opencode.subscription_protocol,
             SubscriptionCredentialProtocol::NotApplicable
         );
+        assert_eq!(
+            opencode.subscription_strategy,
+            CredentialSwitchStrategy::FailClosed
+        );
 
         let gemini = AgentSoftware::Gemini.credential_switching_capability();
         assert_eq!(
             gemini.subscription_protocol,
             SubscriptionCredentialProtocol::UnverifiedGoogleCodeAssistOAuth
         );
+        assert_eq!(
+            gemini.subscription_strategy,
+            CredentialSwitchStrategy::FailClosed
+        );
 
         let cursor = AgentSoftware::CursorCli.credential_switching_capability();
         assert!(cursor.requires_fixed_version_impersonation);
         assert!(!cursor.source_available);
+        assert_eq!(
+            cursor.subscription_strategy,
+            CredentialSwitchStrategy::ProxySideAuth
+        );
         assert_eq!(
             cursor.billing_model,
             CredentialBillingModel::SubscriptionPreferred
@@ -1251,6 +1285,10 @@ mod tests {
         );
 
         let copilot = AgentSoftware::Copilot.credential_switching_capability();
+        assert_eq!(
+            copilot.subscription_strategy,
+            CredentialSwitchStrategy::ProxySideAuth
+        );
         assert_eq!(
             copilot.subscription_protocol,
             SubscriptionCredentialProtocol::FixedVersionGitHubCopilotBearer

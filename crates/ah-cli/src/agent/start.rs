@@ -2031,6 +2031,15 @@ impl AgentStartArgs {
     fn cursor_proxy_credential_info(
         credentials: &serde_json::Value,
     ) -> Option<AgentCredentialInfo> {
+        if let Some(token) = Self::json_string_at(credentials, &["accessToken"])
+            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
+            .or_else(|| Self::json_string_at(credentials, &["cursorAuth", "accessToken"]))
+            .or_else(|| Self::json_string_at(credentials, &["cursorAuth/accessToken"]))
+            .or_else(|| Self::json_string_at(credentials, &["CURSOR_ACCESS_TOKEN"]))
+        {
+            return Some(AgentCredentialInfo::oauth_subscription(token));
+        }
+
         Self::json_string_at(credentials, &["apiKey"])
             .or_else(|| Self::json_string_at(credentials, &["api_key"]))
             .or_else(|| Self::json_string_at(credentials, &["cursorAuth", "apiKey"]))
@@ -2045,7 +2054,76 @@ impl AgentStartArgs {
             .or_else(|| Self::json_string_at(credentials, &["access_token"]))
             .or_else(|| Self::json_string_at(credentials, &["github_token"]))
             .or_else(|| Self::json_string_at(credentials, &["GITHUB_TOKEN"]))
+            .or_else(|| Self::copilot_token_from_config(credentials))
             .map(AgentCredentialInfo::oauth_subscription)
+    }
+
+    fn copilot_token_from_config(credentials: &serde_json::Value) -> Option<String> {
+        let tokens = credentials.get("copilot_tokens")?.as_object()?;
+
+        if let Some(login) = credentials.get("last_logged_in_user").and_then(|value| value.as_str())
+        {
+            let key = format!("https://github.com:{login}");
+            if let Some(token) = tokens
+                .get(&key)
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+            {
+                return Some(token.to_string());
+            }
+        }
+
+        if let Some(user) =
+            credentials.get("last_logged_in_user").and_then(|value| value.as_object())
+        {
+            if let Some(login) = user.get("login").and_then(|value| value.as_str()) {
+                let host = user
+                    .get("host")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("https://github.com");
+                let key = format!("{host}:{login}");
+                if let Some(token) = tokens
+                    .get(&key)
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|token| !token.is_empty())
+                {
+                    return Some(token.to_string());
+                }
+            }
+        }
+
+        if let Some(token) = credentials
+            .get("logged_in_users")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|user| user.as_object())
+            .find_map(|user| {
+                let login = user.get("login").and_then(|value| value.as_str())?;
+                let host = user
+                    .get("host")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("https://github.com");
+                let key = format!("{host}:{login}");
+                tokens
+                    .get(&key)
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|token| !token.is_empty())
+                    .map(str::to_string)
+            })
+        {
+            return Some(token);
+        }
+
+        tokens
+            .values()
+            .filter_map(|value| value.as_str())
+            .map(str::trim)
+            .find(|token| !token.is_empty())
+            .map(str::to_string)
     }
 
     fn goose_provider_hint(credentials: &serde_json::Value) -> Option<ProxyProviderKind> {
@@ -4903,6 +4981,91 @@ mod tests {
                 "unexpected proxy auth header for {agent:?}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
+        let cursor_credentials = serde_json::json!({
+            "cursorAuth/accessToken": "cursor-access-token",
+            "cursorAuth/refreshToken": "cursor-refresh-token",
+            "cursorAuth/apiKey": "cursor-metered-api-key"
+        });
+        let (cursor_provider, cursor_credential) =
+            AgentStartArgs::proxy_credential_from_stored_credentials(
+                AgentSoftware::CursorCli,
+                &cursor_credentials,
+            )
+            .expect("cursor subscription bearer should be extracted");
+        assert_eq!(cursor_provider, ProxyProviderKind::Cursor);
+        assert_eq!(
+            cursor_credential.auth_mode,
+            AgentAuthMode::OAuthSubscription
+        );
+        assert_eq!(cursor_credential.token, "cursor-access-token");
+        assert_eq!(
+            AgentStartArgs::proxy_headers_for_credential("cursor", &cursor_credential)
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer cursor-access-token")
+        );
+
+        let cursor_api_key = serde_json::json!({"apiKey": "cursor-api-key"});
+        let (_, cursor_api_key_credential) =
+            AgentStartArgs::proxy_credential_from_stored_credentials(
+                AgentSoftware::CursorCli,
+                &cursor_api_key,
+            )
+            .expect("cursor api key should be extracted");
+        assert_eq!(cursor_api_key_credential.auth_mode, AgentAuthMode::ApiKey);
+
+        let copilot_credentials = serde_json::json!({
+            "last_logged_in_user": {
+                "host": "https://github.com",
+                "login": "octo"
+            },
+            "copilot_tokens": {
+                "https://github.com:octo": "github-copilot-token"
+            }
+        });
+        let (copilot_provider, copilot_credential) =
+            AgentStartArgs::proxy_credential_from_stored_credentials(
+                AgentSoftware::Copilot,
+                &copilot_credentials,
+            )
+            .expect("copilot config token should be extracted");
+        assert_eq!(copilot_provider, ProxyProviderKind::GitHub);
+        assert_eq!(
+            copilot_credential.auth_mode,
+            AgentAuthMode::OAuthSubscription
+        );
+        assert_eq!(
+            AgentStartArgs::proxy_headers_for_credential("github", &copilot_credential)
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer github-copilot-token")
+        );
+    }
+
+    #[test]
+    fn gemini_code_assist_oauth_credentials_fail_closed_for_proxy_switching() {
+        let oauth_credentials = serde_json::json!({
+            "security": {
+                "auth": {
+                    "selectedType": "oauth-personal"
+                }
+            },
+            "access_token": "google-code-assist-access-token",
+            "refresh_token": "google-code-assist-refresh-token"
+        });
+
+        assert!(
+            AgentStartArgs::proxy_credential_from_stored_credentials(
+                AgentSoftware::Gemini,
+                &oauth_credentials,
+            )
+            .is_none(),
+            "Gemini OAuth/Code Assist credentials must not be treated as Gemini API keys until AH implements that protocol"
+        );
     }
 
     #[test]
