@@ -73,6 +73,10 @@ APPLE_PROVISIONING_PROFILE := env('APPLE_PROVISIONING_PROFILE', 'Agent_Harbor_De
 CARGO_BUILD_SBX_HELPER := "-p sbx-helper"
 CARGO_BUILD_AGENTFS_DAEMON := "-p agentfs-daemon"
 CARGO_BUILD_AGENTFS_INTERPOSE_TEST := "-p agentfs-e2e-tests"
+# The WinFSP adapter host. The `agentfs` shared filesystem e2e suite spawns
+# this binary to mount AgentFS on Windows; it must be built before the tests
+# run, otherwise the `Transport::WinFsp` cases skip for lack of a host.
+CARGO_BUILD_AGENTFS_WINFSP_HOST := "-p agentfs-winfsp-host"
 CARGO_BUILD_DEBUGGING_ENFORCEMENT := "-p debugging-enforcement"
 CARGO_BUILD_TUI_TESTING := "-p tui-testing"
 CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION := "-p agent-activity-integration"
@@ -138,13 +142,15 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_LLM_API_PROXY
 
-# Windows currently excludes AgentFS/FUSE-oriented packages until AgentFS core
-# platform abstraction is completed.
+# Windows builds the AgentFS test surface that applies there: the WinFSP
+# adapter host (mounts AgentFS via WinFSP) plus the interpose test crate.
+# FUSE-only hosts are still excluded — FUSE is Linux/macOS-only.
 CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_FS_SNAPSHOTS_HARNESS + " " + \
   CARGO_BUILD_SBX_HELPER + " " + \
   CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION + " " + \
   CARGO_BUILD_AGENTFS_INTERPOSE_TEST + " " + \
+  CARGO_BUILD_AGENTFS_WINFSP_HOST + " " + \
   CARGO_BUILD_AH_SANDBOX_INTERPOSE_SHIM + " " + \
   CARGO_BUILD_AH_SANDBOX_WINDOWS_E2E + " " + \
   CARGO_BUILD_E2E_CALL_REAL_SHIM + " " + \

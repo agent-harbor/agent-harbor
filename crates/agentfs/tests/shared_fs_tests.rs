@@ -98,9 +98,15 @@ fn find_test_helper_path() -> Result<PathBuf, String> {
 /// Check that the test helper binary exists, skip if not.
 /// Must be called before expensive setup (mount creation).
 macro_rules! require_test_helper {
-    () => {
+    ($transport:expr) => {
         if find_test_helper_path().is_err() {
-            skip_void!("agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)");
+            let msg =
+                "agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)";
+            assert!(
+                !transport_is_mandatory($transport),
+                "{msg} — required for the mandatory WinFSP transport on Windows"
+            );
+            skip_void!(msg);
         }
     };
 }
@@ -446,6 +452,20 @@ fn transport_available(transport: Transport) -> bool {
     }
 }
 
+/// Whether a transport's infrastructure is *mandatory* on the current host —
+/// a missing host binary or a failed mount is then a hard test failure, not a
+/// silent skip.
+///
+/// WinFSP on Windows is mandatory: `build-rust-test-binaries` builds
+/// `agentfs-winfsp-host` and the dev environment installs WinFSP, so the
+/// AgentFS filesystem suite must genuinely exercise the WinFSP transport.
+/// Letting it skip would hide real regressions. The other transports
+/// (Interpose, FUSE, FSKit) stay best-effort: they depend on optional
+/// daemons/kexts that are not present in every environment.
+fn transport_is_mandatory(transport: Transport) -> bool {
+    cfg!(target_os = "windows") && transport == Transport::WinFsp
+}
+
 /// Run a test command against the given mode and verify it succeeds.
 async fn run_test_command(
     mode: &dyn AgentFsMode,
@@ -595,10 +615,16 @@ async fn run_fs_test(
     skip_for_fuse: Option<&str>,
 ) {
     if !transport_available(transport) {
-        skip_void!(&format!(
+        let msg = format!(
             "{} for {} transport ({:?} backstore): infrastructure not available",
             test_fn_name, transport, backstore
-        ));
+        );
+        assert!(
+            !transport_is_mandatory(transport),
+            "{msg}\nWinFSP is mandatory on Windows — agentfs-winfsp-host must be \
+             built and WinFSP installed; this must fail, not skip."
+        );
+        skip_void!(&msg);
     }
     if let Some(reason) = skip_for_fskit {
         if transport == Transport::FSKit {
@@ -617,15 +643,26 @@ async fn run_fs_test(
         }
     }
     if find_test_helper_path().is_err() {
-        skip_void!("agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)");
+        let msg = "agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)";
+        assert!(
+            !transport_is_mandatory(transport),
+            "{msg} — required for the mandatory WinFSP transport on Windows"
+        );
+        skip_void!(msg);
     }
     let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
-            skip_void!(&format!(
+            let msg = format!(
                 "{} for {} transport ({:?} backstore): setup failed: {}",
                 test_fn_name, transport, backstore, e
-            ));
+            );
+            assert!(
+                !transport_is_mandatory(transport),
+                "{msg}\nA WinFSP mount/setup failure on Windows is a real bug, \
+                 not a skip."
+            );
+            skip_void!(&msg);
         }
     };
     let result = setup.run_command(cmd, &[setup.working_dir.to_str().unwrap()]).await;
@@ -725,21 +762,32 @@ emit_full_transport_cases! {
         #[case] backstore: BackstoreConfig,
     ) {
         if !transport_available(transport) {
-            skip_void!(&format!(
+            let msg = format!(
                 "test_basic_open for {} transport ({:?} backstore): infrastructure not available",
                 transport, backstore
-            ));
+            );
+            assert!(
+                !transport_is_mandatory(transport),
+                "{msg}\nWinFSP is mandatory on Windows — this must fail, not skip."
+            );
+            skip_void!(&msg);
         }
 
-        require_test_helper!();
+        require_test_helper!(transport);
 
         let setup = match TestSetup::new(transport, backstore).await {
             Ok(s) => s,
             Err(e) => {
-                skip_void!(&format!(
+                let msg = format!(
                     "test_basic_open for {} transport ({:?} backstore): setup failed: {}",
                     transport, backstore, e
-                ));
+                );
+                assert!(
+                    !transport_is_mandatory(transport),
+                    "{msg}\nA WinFSP mount/setup failure on Windows is a real bug, \
+                     not a skip."
+                );
+                skip_void!(&msg);
             }
         };
 
