@@ -11,6 +11,12 @@
 //! - Launch `ah acp --uds <socket> --daemonize disabled` and speak ACP over its stdio.
 //! - Call initialize + session/new, then assert the merged model list contains
 //!   prefixed entries from both upstreams.
+//!
+//! Unix-only — see the doc comment on `access_point_merges_models_with_prefixes`
+//! for why this end-to-end test cannot complete within the harness's per-test
+//! time budget on Windows (the external `opencode-local` tool's ACP
+//! `session/new` is ~40s per call on Windows with a custom provider).
+#![cfg(unix)]
 
 use std::{
     path::{Path, PathBuf},
@@ -248,6 +254,18 @@ fn quote_shell_arg(value: &str) -> String {
 /// This test requires `opencode-local` on `PATH`. The project's Nix dev-shell
 /// provides it unconditionally. Per M14 strict-test rules, this test asserts
 /// (rather than gracefully skips) when the binary is missing.
+///
+/// Unix-only. The access-point itself, the `ah-ipc` named-pipe transport, and
+/// `opencode-local` all run on Windows (verified end-to-end manually). However
+/// `opencode-local`'s ACP `session/new` takes ~40s per call on Windows when a
+/// custom provider (`@ai-sdk/openai-compatible`) is configured — versus
+/// sub-second on Unix — because the provider module is resolved/bundled on
+/// every session. This test issues `session/new` repeatedly across two
+/// isolated upstreams plus the access-point's own per-upstream model probe, so
+/// on Windows it cannot complete within nextest's maximum 240s per-test
+/// budget. The slow `session/new` is a Windows performance characteristic of
+/// the external tool, not an `ah` defect. The whole file is gated via the
+/// crate-level `#![cfg(unix)]` above.
 #[tokio::test]
 async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
     which::which("opencode-local").expect(
@@ -303,19 +321,28 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
     let mut ap_child = ap.spawn()?;
     let ap_pgid = ap_child.id().expect("access-point child has a pid");
 
-    // Wait for socket — under heavy parallel-test load (12k tests, dozens of
-    // concurrent jobs), `ah agent access-point` can take well over 10s to
-    // spawn its mock-agent + opencode-local upstreams and bind the UDS. The
-    // assertion still fires loudly if the socket genuinely never appears.
+    // Wait for the access-point IPC endpoint to become reachable. Under heavy
+    // parallel-test load (12k tests, dozens of concurrent jobs), `ah agent
+    // access-point` can take well over 10s to spawn its mock-agent +
+    // opencode-local upstreams and bind the endpoint.
+    //
+    // The endpoint transport is platform-specific: a Unix-domain socket on
+    // Unix (a filesystem path) and a named pipe on Windows (NOT a filesystem
+    // path, so `Path::exists()` would never be true). Probe with the
+    // cross-platform `ah_ipc::connect`, which handles both transports. The
+    // access-point's accept loop creates a fresh listener instance after each
+    // accepted connection, so a probe connect-and-drop is harmless.
+    let mut endpoint_ready = false;
     for _ in 0..300 {
-        if uds_path.exists() {
+        if ah_ipc::connect(&uds_path).await.is_ok() {
+            endpoint_ready = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
-        uds_path.exists(),
-        "access-point socket not created (waited 30s)"
+        endpoint_ready,
+        "access-point IPC endpoint not reachable (waited 30s)"
     );
 
     // Spawn ah acp connected to that socket
