@@ -1189,6 +1189,7 @@ fn system_resource_snapshot() -> BenchmarkResourceSnapshot {
     }
 }
 
+#[cfg(unix)]
 fn getrusage_snapshot() -> (Option<u64>, Option<u64>, Option<u64>) {
     // SAFETY: getrusage initializes the provided rusage struct for RUSAGE_SELF.
     unsafe {
@@ -1207,6 +1208,15 @@ fn getrusage_snapshot() -> (Option<u64>, Option<u64>, Option<u64>) {
     }
 }
 
+/// `getrusage` is a POSIX API with no equivalent in `libc` on Windows. The
+/// benchmark resource snapshot degrades gracefully there (CPU times and RSS
+/// reported as unavailable), matching the existing `getrusage`-failed path.
+#[cfg(not(unix))]
+fn getrusage_snapshot() -> (Option<u64>, Option<u64>, Option<u64>) {
+    (None, None, None)
+}
+
+#[cfg(unix)]
 fn timeval_ms(value: libc::timeval) -> u64 {
     u64::try_from(value.tv_sec).unwrap_or(0) * 1_000
         + u64::try_from(value.tv_usec).unwrap_or(0) / 1_000
