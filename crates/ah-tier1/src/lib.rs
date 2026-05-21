@@ -3368,13 +3368,21 @@ fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow
     }
 
     let (result_tx, result_rx) = mpsc::channel();
+    // `measurement_hotkey` deliberately stays on this (main) thread: its
+    // `GlobalHotKeyManager` is thread-affine and must be dropped here. The
+    // driver thread gets only a `Send` trigger closure; the registration
+    // stays alive because `measurement_hotkey` lives until this fn returns,
+    // which is after the driver thread has finished and reported its result.
+    let trigger = measurement_hotkey.trigger_fn();
+    let needs_manual_trigger = measurement_hotkey.needs_manual_trigger();
     std::thread::spawn({
         let launcher = controller.weak();
         let visible = controller.visible_state();
         let animation = controller.animation_state();
         move || {
             let result = run_ttfp_driver(TtfpDriver {
-                measurement_hotkey,
+                trigger,
+                needs_manual_trigger,
                 cycles,
                 timeout,
                 hidden_hotkey_rx,
@@ -3396,7 +3404,11 @@ fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow
 }
 
 struct TtfpDriver {
-    measurement_hotkey: MeasurementHotKey,
+    /// Re-triggers the measurement hotkey. A `Send` closure rather than the
+    /// `MeasurementHotKey` itself, whose `GlobalHotKeyManager` is `!Send` and
+    /// thread-affine — see [`MeasurementHotKey::trigger_fn`].
+    trigger: Box<dyn Fn() -> anyhow::Result<()> + Send + 'static>,
+    needs_manual_trigger: bool,
     cycles: usize,
     timeout: Duration,
     hidden_hotkey_rx: mpsc::Receiver<HotkeyActivation>,
@@ -3410,15 +3422,12 @@ struct TtfpDriver {
 fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
     let mut samples = Vec::with_capacity(driver.cycles);
     for cycle in 1..=driver.cycles {
-        if driver.measurement_hotkey.needs_manual_trigger() {
+        if driver.needs_manual_trigger {
             write_diagnostic(format_args!(
                 "ah-tier1 measure-ttfp: cycle={cycle} waiting_for_manual_hotkey=true"
             ));
         }
-        driver
-            .measurement_hotkey
-            .trigger()
-            .context("failed to trigger registered global hotkey")?;
+        (driver.trigger)().context("failed to trigger registered global hotkey")?;
         let activation = driver
             .hidden_hotkey_rx
             .recv_timeout(driver.timeout)
@@ -4071,6 +4080,40 @@ impl MeasurementHotKey {
             Self::GlobalHotKey(registration) => platform::trigger_hotkey(registration.hotkey),
             #[cfg(target_os = "linux")]
             Self::KwinWayland(registration) => registration.trigger(),
+        }
+    }
+
+    /// Build a `Send` closure that re-triggers the measurement hotkey.
+    ///
+    /// `MeasurementHotKey` itself owns thread-affine OS resources — on Windows
+    /// `GlobalHotKeyManager` holds a message-only window that must be created
+    /// on, used by, and destroyed on a single thread (it is `!Send`). The TTFP
+    /// driver runs on its own thread, so it receives only this `Send` trigger
+    /// closure; the `MeasurementHotKey` value stays on, and is dropped by, the
+    /// thread that created it. The closure captures only `Send` data (a
+    /// `Copy` `HotKey`, or the KWin action name), never the manager.
+    fn trigger_fn(&self) -> Box<dyn Fn() -> anyhow::Result<()> + Send + 'static> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::GlobalHotKey(_) => Box::new(|| Ok(())),
+            #[cfg(not(target_os = "macos"))]
+            Self::GlobalHotKey(registration) => {
+                let hotkey = registration.hotkey;
+                Box::new(move || platform::trigger_hotkey(hotkey))
+            }
+            #[cfg(target_os = "linux")]
+            Self::KwinWayland(registration) => {
+                let action_name = registration.action_name.clone();
+                Box::new(move || {
+                    run_qdbus([
+                        "org.kde.kglobalaccel",
+                        "/component/kwin",
+                        "org.kde.kglobalaccel.Component.invokeShortcut",
+                        &action_name,
+                    ])
+                    .with_context(|| format!("failed to invoke KWin shortcut {action_name}"))
+                })
+            }
         }
     }
 }
