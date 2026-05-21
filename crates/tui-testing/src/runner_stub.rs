@@ -60,6 +60,10 @@ impl TestedTerminalProgram {
         self
     }
 
+    pub fn env_remove(self, _key: impl Into<String>) -> Self {
+        self
+    }
+
     pub fn envs<I, K, V>(self, _vars: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
