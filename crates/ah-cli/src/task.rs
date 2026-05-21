@@ -4680,6 +4680,11 @@ exit {}
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_sandbox_with_network() -> Result<()> {
+        // Isolate AH_HOME for this test. Passing `None` would let the spawned
+        // `ah` process inherit a stale AH_HOME left by an earlier test in the
+        // `serial(env)` group whose temp dir has since been deleted, which
+        // makes the database open fail.
+        let ah_home_dir = reset_ah_home()?;
         let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
 
         let (status, output, _editor_called) = run_ah_task_create_integration(
@@ -4692,7 +4697,7 @@ exit {}
             Some(("local", Some("yes"), None, None, None)), // Sandbox with network access
             vec![],                                         // No editor content needed
             0,
-            None,
+            Some(ah_home_dir.path()),
         )?;
 
         // Should succeed
@@ -4714,6 +4719,8 @@ exit {}
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_sandbox_with_seccomp() -> Result<()> {
+        // Isolate AH_HOME for this test (see `integration_test_sandbox_with_network`).
+        let ah_home_dir = reset_ah_home()?;
         let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
 
         let (status, output, _editor_called) = run_ah_task_create_integration(
@@ -4726,7 +4733,7 @@ exit {}
             Some(("local", None, None, None, Some("yes"))), // Sandbox with seccomp
             vec![],                                         // No editor content needed
             0,
-            None,
+            Some(ah_home_dir.path()),
         )?;
 
         // Should succeed
