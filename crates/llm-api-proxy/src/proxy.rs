@@ -52,7 +52,7 @@ fn provider_api_key_from_headers(
     headers: &HashMap<String, String>,
 ) -> Option<String> {
     match auth_mode {
-        AuthMode::OAuthSubscription => bearer_token_from_headers(headers),
+        AuthMode::OAuthSubscription | AuthMode::BearerToken => bearer_token_from_headers(headers),
         AuthMode::BrowserBackend => None,
         AuthMode::ApiKey => {
             if provider_name.eq_ignore_ascii_case("anthropic") {
@@ -99,6 +99,8 @@ pub struct ProviderDefinition {
     /// Authentication mode for this provider.
     /// When set to `OAuthSubscription`, enables subscription credential proxying
     /// with special header injection and endpoint routing.
+    /// When set to `BearerToken`, keeps provider-native routing and only
+    /// extracts `Authorization: Bearer` from configured credential headers.
     #[serde(default)]
     pub auth_mode: AuthMode,
     /// Browser backend configuration (required when auth_mode is BrowserBackend).
@@ -1974,6 +1976,8 @@ pub struct ProviderInfo {
     /// Authentication mode for this provider.
     /// When set to `OAuthSubscription`, enables subscription credential proxying
     /// with special header injection, User-Agent spoofing, and endpoint routing.
+    /// When set to `BearerToken`, leaves routing unchanged and injects an
+    /// opaque provider-native bearer credential.
     pub auth_mode: AuthMode,
     /// Browser backend configuration (when auth_mode is BrowserBackend).
     pub browser_backend: Option<BrowserBackendConfig>,
@@ -2417,6 +2421,15 @@ mod tests {
     }
 
     async fn proxy_with_switching_session(base_url: String) -> (LlmApiProxy, String) {
+        proxy_with_switching_session_for_provider(base_url, "openai".to_string(), AuthMode::ApiKey)
+            .await
+    }
+
+    async fn proxy_with_switching_session_for_provider(
+        base_url: String,
+        provider_name: String,
+        auth_mode: AuthMode,
+    ) -> (LlmApiProxy, String) {
         let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
         let session_api_key = "sk-session-switch-test".to_string();
 
@@ -2425,7 +2438,7 @@ mod tests {
                 session_api_key.clone(),
                 vec![ExtendedProviderDefinition {
                     provider: ProviderDefinition {
-                        name: "openai".to_string(),
+                        name: provider_name.clone(),
                         base_url,
                         headers: {
                             let mut headers = HashMap::new();
@@ -2435,7 +2448,7 @@ mod tests {
                             );
                             headers
                         },
-                        auth_mode: AuthMode::ApiKey,
+                        auth_mode,
                         browser_backend: None,
                     },
                     alternate_credentials: vec![CredentialSet {
@@ -2453,10 +2466,10 @@ mod tests {
                 }],
                 vec![ModelMapping {
                     source_pattern: "gpt".to_string(),
-                    provider: "openai".to_string(),
+                    provider: provider_name.clone(),
                     model: "gpt-4o".to_string(),
                 }],
-                "openai".to_string(),
+                provider_name,
                 true,
             )
             .await
@@ -2520,6 +2533,31 @@ mod tests {
             vec![
                 "Bearer primary-token".to_string(),
                 "Bearer alt-token".to_string(),
+                "Bearer alt-token".to_string()
+            ]
+        );
+    }
+
+    /// Test: opaque bearer-token mode keeps provider-native routing while switching credentials.
+    #[tokio::test]
+    async fn test_bearer_token_mode_switches_without_subscription_routing() {
+        let (base_url, seen_authorizations) = spawn_switching_provider(false).await;
+        let (proxy, session_api_key) = proxy_with_switching_session_for_provider(
+            base_url,
+            "github".to_string(),
+            AuthMode::BearerToken,
+        )
+        .await;
+
+        let response = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.payload["choices"][0]["message"]["content"], "ok");
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
                 "Bearer alt-token".to_string()
             ]
         );

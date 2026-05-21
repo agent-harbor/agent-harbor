@@ -158,6 +158,13 @@ pub enum AuthMode {
     /// For Anthropic (Claude Code OAuth): uses `Authorization: Bearer` with special beta headers.
     /// For OpenAI (ChatGPT subscription): routes to `chatgpt.com/backend-api/codex/responses`.
     OAuthSubscription,
+
+    /// Opaque bearer-token authentication on the provider's native transport.
+    ///
+    /// This is intentionally distinct from `OAuthSubscription`: Cursor and
+    /// GitHub Copilot bearer tokens must keep their provider-specific endpoints
+    /// and must not be routed through Claude Code or Codex subscription handling.
+    BearerToken,
 }
 
 /// Credential information for proxy authentication.
@@ -166,7 +173,7 @@ pub enum AuthMode {
 /// to configure the LLM API proxy for a specific credential.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialInfo {
-    /// The authentication token (API key or OAuth token)
+    /// The authentication token (API key, OAuth token, or provider-native bearer token)
     pub token: String,
 
     /// The authentication mode to use with this token
@@ -191,6 +198,15 @@ impl CredentialInfo {
         Self {
             token: token.into(),
             auth_mode: AuthMode::OAuthSubscription,
+            chatgpt_account_id: None,
+        }
+    }
+
+    /// Create a new CredentialInfo with provider-native bearer authentication.
+    pub fn bearer_token(token: impl Into<String>) -> Self {
+        Self {
+            token: token.into(),
+            auth_mode: AuthMode::BearerToken,
             chatgpt_account_id: None,
         }
     }

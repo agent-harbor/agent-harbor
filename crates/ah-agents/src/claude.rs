@@ -3991,24 +3991,38 @@ mod tests {
         assert!(cred.is_oauth());
     }
 
+    /// Verifies CredentialInfo creation with provider-native bearer mode.
+    #[test]
+    fn test_credential_info_bearer_token_mode() {
+        let cred = CredentialInfo::bearer_token("cursor-or-copilot-token");
+        assert_eq!(cred.token, "cursor-or-copilot-token");
+        assert_eq!(cred.auth_mode, AuthMode::BearerToken);
+        assert!(!cred.is_oauth());
+    }
+
     /// Verifies AuthMode serialization.
     #[test]
     fn test_auth_mode_serialization() {
         let api_key_mode = AuthMode::ApiKey;
         let oauth_mode = AuthMode::OAuthSubscription;
+        let bearer_mode = AuthMode::BearerToken;
 
         let api_key_json = serde_json::to_string(&api_key_mode).unwrap();
         let oauth_json = serde_json::to_string(&oauth_mode).unwrap();
+        let bearer_json = serde_json::to_string(&bearer_mode).unwrap();
 
         // Note: serde's snake_case converts OAuthSubscription to o_auth_subscription
         assert_eq!(api_key_json, "\"api_key\"");
         assert_eq!(oauth_json, "\"o_auth_subscription\"");
+        assert_eq!(bearer_json, "\"bearer_token\"");
 
         // Test deserialization
         let deserialized_api_key: AuthMode = serde_json::from_str(&api_key_json).unwrap();
         let deserialized_oauth: AuthMode = serde_json::from_str(&oauth_json).unwrap();
+        let deserialized_bearer: AuthMode = serde_json::from_str(&bearer_json).unwrap();
 
         assert_eq!(deserialized_api_key, AuthMode::ApiKey);
         assert_eq!(deserialized_oauth, AuthMode::OAuthSubscription);
+        assert_eq!(deserialized_bearer, AuthMode::BearerToken);
     }
 }

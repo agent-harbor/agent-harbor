@@ -194,6 +194,13 @@ pub enum AuthMode {
     /// For OpenAI (ChatGPT subscription): routes to `chatgpt.com/backend-api/codex/responses`.
     OAuthSubscription,
 
+    /// Opaque bearer-token authentication on the provider's native transport.
+    ///
+    /// Use this for fixed-version reverse-engineered subscription-like agents
+    /// such as Cursor or GitHub Copilot where the token is a bearer credential,
+    /// but the proxy must not switch to the Codex/Claude subscription protocol.
+    BearerToken,
+
     /// Browser-backend mode: routes requests through the Electron browser
     /// automation infrastructure (Playwright chat service adapters) instead
     /// of direct HTTP API calls. Used for web-UI subscriptions (Claude Pro,
@@ -258,6 +265,8 @@ pub struct ProviderConfig {
     /// Defaults to `ApiKey` (standard API key authentication).
     /// When set to `OAuthSubscription`, enables subscription credential proxying
     /// with provider-specific header injection and endpoint routing.
+    /// When set to `BearerToken`, keeps provider-native routing and only
+    /// supplies `Authorization: Bearer`.
     #[serde(default)]
     pub auth_mode: AuthMode,
 

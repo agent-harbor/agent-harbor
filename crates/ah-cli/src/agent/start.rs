@@ -2037,7 +2037,7 @@ impl AgentStartArgs {
             .or_else(|| Self::json_string_at(credentials, &["cursorAuth/accessToken"]))
             .or_else(|| Self::json_string_at(credentials, &["CURSOR_ACCESS_TOKEN"]))
         {
-            return Some(AgentCredentialInfo::oauth_subscription(token));
+            return Some(AgentCredentialInfo::bearer_token(token));
         }
 
         Self::json_string_at(credentials, &["apiKey"])
@@ -2055,7 +2055,7 @@ impl AgentStartArgs {
             .or_else(|| Self::json_string_at(credentials, &["github_token"]))
             .or_else(|| Self::json_string_at(credentials, &["GITHUB_TOKEN"]))
             .or_else(|| Self::copilot_token_from_config(credentials))
-            .map(AgentCredentialInfo::oauth_subscription)
+            .map(AgentCredentialInfo::bearer_token)
     }
 
     fn copilot_token_from_config(credentials: &serde_json::Value) -> Option<String> {
@@ -2159,6 +2159,7 @@ impl AgentStartArgs {
             // Serde's snake_case spelling for OAuthSubscription is
             // `o_auth_subscription`; this must match llm-api-proxy's AuthMode.
             AgentAuthMode::OAuthSubscription => "o_auth_subscription",
+            AgentAuthMode::BearerToken => "bearer_token",
         }
     }
 
@@ -4997,10 +4998,7 @@ mod tests {
             )
             .expect("cursor subscription bearer should be extracted");
         assert_eq!(cursor_provider, ProxyProviderKind::Cursor);
-        assert_eq!(
-            cursor_credential.auth_mode,
-            AgentAuthMode::OAuthSubscription
-        );
+        assert_eq!(cursor_credential.auth_mode, AgentAuthMode::BearerToken);
         assert_eq!(cursor_credential.token, "cursor-access-token");
         assert_eq!(
             AgentStartArgs::proxy_headers_for_credential("cursor", &cursor_credential)
@@ -5034,10 +5032,7 @@ mod tests {
             )
             .expect("copilot config token should be extracted");
         assert_eq!(copilot_provider, ProxyProviderKind::GitHub);
-        assert_eq!(
-            copilot_credential.auth_mode,
-            AgentAuthMode::OAuthSubscription
-        );
+        assert_eq!(copilot_credential.auth_mode, AgentAuthMode::BearerToken);
         assert_eq!(
             AgentStartArgs::proxy_headers_for_credential("github", &copilot_credential)
                 .get("authorization")
@@ -5082,6 +5077,27 @@ mod tests {
             AgentAuthMode::OAuthSubscription,
             ProxyProviderKind::OpenAi,
             AgentAuthMode::ApiKey,
+        ));
+
+        assert!(!AgentStartArgs::proxy_alternate_is_compatible(
+            ProxyProviderKind::Cursor,
+            AgentAuthMode::BearerToken,
+            ProxyProviderKind::Cursor,
+            AgentAuthMode::ApiKey,
+        ));
+
+        assert!(!AgentStartArgs::proxy_alternate_is_compatible(
+            ProxyProviderKind::Cursor,
+            AgentAuthMode::BearerToken,
+            ProxyProviderKind::Cursor,
+            AgentAuthMode::OAuthSubscription,
+        ));
+
+        assert!(AgentStartArgs::proxy_alternate_is_compatible(
+            ProxyProviderKind::GitHub,
+            AgentAuthMode::BearerToken,
+            ProxyProviderKind::GitHub,
+            AgentAuthMode::BearerToken,
         ));
 
         assert!(!AgentStartArgs::proxy_alternate_is_compatible(

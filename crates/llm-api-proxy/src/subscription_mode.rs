@@ -22,6 +22,10 @@
 //!    - Injects ChatGPT-Account-ID header
 //!    - Sets Codex CLI User-Agent
 //!
+//! Provider-native bearer credentials that must keep their own transport, such
+//! as Cursor or GitHub Copilot tokens, use `AuthMode::BearerToken` instead of
+//! this module.
+//!
 //! # Tool Name Transformation
 //!
 //! The Claude Code subscription API requires tool names in a specific format:

@@ -213,6 +213,52 @@ async fn test_api_key_auth_mode_default() {
     );
 }
 
+/// Tests that BearerToken auth_mode is preserved without becoming subscription mode.
+#[tokio::test]
+async fn test_bearer_token_auth_mode_is_distinct_from_subscription() {
+    let session_manager = SessionManager::new();
+
+    let providers = vec![ProviderDefinition {
+        name: "github".to_string(),
+        base_url: "https://api.individual.githubcopilot.com".to_string(),
+        headers: {
+            let mut h = HashMap::new();
+            h.insert(
+                "Authorization".to_string(),
+                "Bearer github-copilot-token".to_string(),
+            );
+            h
+        },
+        auth_mode: AuthMode::BearerToken,
+        browser_backend: None,
+    }];
+
+    let model_mappings = vec![ModelMapping {
+        source_pattern: "gpt".to_string(),
+        provider: "github".to_string(),
+        model: "gpt-4o".to_string(),
+    }];
+
+    session_manager
+        .prepare_session(
+            "bearer-token-test".to_string(),
+            providers,
+            model_mappings,
+            "github".to_string(),
+        )
+        .await
+        .expect("Session preparation should succeed");
+
+    let session_config = session_manager.get_session_config("bearer-token-test").await.unwrap();
+    let github_provider = session_config.providers.get("github").unwrap();
+
+    assert_eq!(github_provider.auth_mode, AuthMode::BearerToken);
+    assert_eq!(
+        github_provider.api_key.as_deref(),
+        Some("github-copilot-token")
+    );
+}
+
 /// Tests Anthropic OAuth header construction via subscription_mode module.
 ///
 /// This verifies the headers built for Claude Code OAuth match expected format:
