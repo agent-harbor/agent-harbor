@@ -23,7 +23,7 @@ use ah_core::workspace_prep::{
     cleanup_workspace_local, prepare_workspace_local,
 };
 use ah_domain_types::AgentChoice;
-use ah_ipc::BoxedIpcStream;
+use ah_ipc::{BoxedIpcStream, IpcStream};
 use ah_rest_client::{RestClient, auth::AuthConfig};
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -150,17 +150,17 @@ fn validate_remote_prepared_workspace(
 
 pub async fn serve_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
-    stream: BoxedIpcStream,
+    stream: impl IpcStream + 'static,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, stream, None, None).await
+    serve_control_socket_inner(task_manager, Box::new(stream), None, None).await
 }
 
 pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
-    stream: BoxedIpcStream,
+    stream: impl IpcStream + 'static,
     remote_workspace: Option<RemoteWorkspaceProxy>,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, stream, None, remote_workspace).await
+    serve_control_socket_inner(task_manager, Box::new(stream), None, remote_workspace).await
 }
 
 /// M13e2 (N6a): same as [`serve_control_socket`] but with an optional
@@ -179,10 +179,10 @@ pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static
 /// [`crate::rpc::client::open_session_socket_tunnel_via_daemon`]).
 pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
-    stream: BoxedIpcStream,
+    stream: impl IpcStream + 'static,
     resolver: Option<SessionSocketResolver>,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, stream, resolver, None).await
+    serve_control_socket_inner(task_manager, Box::new(stream), resolver, None).await
 }
 
 async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
