@@ -355,6 +355,11 @@ version-sensitive and must be updated whenever a supported third-party agent ver
 | Cursor Agent, GitHub Copilot CLI | Proxy-side auth switching only, with fixed-version wire/auth impersonation.                                                                                                             | Cursor bearer or GitHub/Copilot bearer.                                                      | Closed-source transparent probes, 2026-05-20.                         |
 | Unclassified agents              | Fail closed.                                                                                                                                                                            | Unknown.                                                                                     | No safe no-cost transparent probe yet.                                |
 
+Subscription credentials are the preferred production recovery path for subscription-limit faults.
+Agent Harbor must not silently recover a subscription exhaustion by switching to a metered API key,
+because that can change the user's cost model. Metered API-key switching is still useful for
+bring-your-own-key provider-mode agents and explicitly configured metered fallback policies.
+
 Claude Code deserves special handling. Its documented `apiKeyHelper` is the only closed-source path
 currently proven to eventually re-read credentials during retries, but the 2026-05-20 probe still
 observed one stale retry before the alternate credential appeared. The proxy must therefore either
@@ -370,6 +375,8 @@ Each agent/version compatibility record must answer:
 - **Credential reload behavior**: dynamic after retry, cached for process, static process
   credential, or unknown.
 - **Proxy auth scheme**: exact headers/query/auth transforms the proxy must emit.
+- **Billing model**: subscription-preferred, metered API key, or unknown. This guards against
+  accidental fallback from subscription credentials to more expensive metered provider usage.
 - **Fault policy**: which upstream status/body shapes trigger client retry, client halt,
   credential switch, or proxy-only retry.
 - **Evidence**: source-backed, official documentation, transparent MITM experiment,
@@ -403,9 +410,9 @@ For every supported third-party agent version bump:
    retry timing to the previous fixed-version impersonation profile.
 7. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
    the same change as any code or config that depends on the new behavior.
-8. Add or update automated regression tests for provider detection, alternate filtering, header
-   construction, credential projection, transient retry, credential switching, and fail-closed
-   behavior before enabling the capability in production.
+8. Add or update automated regression tests for provider detection, alternate filtering, billing
+   model preservation, header construction, credential projection, transient retry, credential
+   switching, and fail-closed behavior before enabling the capability in production.
 
 ## TUI Integration
 

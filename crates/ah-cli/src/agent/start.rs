@@ -1705,6 +1705,7 @@ impl AgentStartArgs {
                         &credentials_config,
                         account.as_ref(),
                         provider_kind,
+                        primary.auth_mode,
                     )
                     .await?;
                 Ok((account.name.clone(), provider_kind, primary, alternates))
@@ -1732,6 +1733,7 @@ impl AgentStartArgs {
         credentials_config: &ah_credentials::CredentialsConfig,
         primary_account: &ah_credentials::Account,
         primary_provider_kind: ProxyProviderKind,
+        primary_auth_mode: AgentAuthMode,
     ) -> anyhow::Result<Vec<ProxyCredentialMaterial>> {
         let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
         registry
@@ -1747,13 +1749,20 @@ impl AgentStartArgs {
 
             match self.read_proxy_account_credential_info(credentials_config, &account).await {
                 Ok(Some((provider_kind, credential_info))) => {
-                    if provider_kind != primary_provider_kind {
+                    if !Self::proxy_alternate_is_compatible(
+                        primary_provider_kind,
+                        primary_auth_mode,
+                        provider_kind,
+                        credential_info.auth_mode,
+                    ) {
                         tracing::warn!(
                             account = %account.name,
                             agent = ?account.agent,
                             primary_provider = primary_provider_kind.name(),
                             account_provider = provider_kind.name(),
-                            "Skipping stored account because its provider/auth shape differs from the primary proxy credential"
+                            primary_auth_mode = ?primary_auth_mode,
+                            account_auth_mode = ?credential_info.auth_mode,
+                            "Skipping stored account because its provider, auth shape, or billing mode differs from the primary proxy credential"
                         );
                         continue;
                     }
@@ -1783,6 +1792,15 @@ impl AgentStartArgs {
         }
 
         Ok(alternates)
+    }
+
+    fn proxy_alternate_is_compatible(
+        primary_provider_kind: ProxyProviderKind,
+        primary_auth_mode: AgentAuthMode,
+        candidate_provider_kind: ProxyProviderKind,
+        candidate_auth_mode: AgentAuthMode,
+    ) -> bool {
+        primary_provider_kind == candidate_provider_kind && primary_auth_mode == candidate_auth_mode
     }
 
     async fn read_proxy_account_credential_info(
@@ -4855,6 +4873,30 @@ mod tests {
                 "unexpected proxy auth header for {agent:?}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_alternate_compatibility_preserves_subscription_billing_mode() {
+        assert!(AgentStartArgs::proxy_alternate_is_compatible(
+            ProxyProviderKind::OpenAi,
+            AgentAuthMode::OAuthSubscription,
+            ProxyProviderKind::OpenAi,
+            AgentAuthMode::OAuthSubscription,
+        ));
+
+        assert!(!AgentStartArgs::proxy_alternate_is_compatible(
+            ProxyProviderKind::OpenAi,
+            AgentAuthMode::OAuthSubscription,
+            ProxyProviderKind::OpenAi,
+            AgentAuthMode::ApiKey,
+        ));
+
+        assert!(!AgentStartArgs::proxy_alternate_is_compatible(
+            ProxyProviderKind::OpenAi,
+            AgentAuthMode::ApiKey,
+            ProxyProviderKind::Anthropic,
+            AgentAuthMode::ApiKey,
+        ));
     }
 
     #[test]

@@ -347,9 +347,12 @@ The first productized slice has landed:
   credential shape and supports OpenAI/OpenRouter bearer, Anthropic `x-api-key`, and Google
   `x-goog-api-key` API-key switching. Alternates whose provider/auth shape differs from the primary
   credential are skipped instead of mixed into the same retry pool.
+- As of 2026-05-21, proxy-session alternate selection also requires the same credential auth mode.
+  This prevents a subscription-backed Claude/Codex session from silently falling back to a metered
+  API key when recovering from a subscription-limit or auth fault.
 - Regression tests cover Claude helper projection, settings merge behavior, stored Claude account
   projection, provider-specific proxy header construction for Qwen, OpenCode, Goose, and Gemini,
-  and proxy-side transient retry for HTTP 505.
+  subscription-vs-API-key alternate filtering, and proxy-side transient retry for HTTP 505.
 
 This does not yet mean transparent MITM can handle every real production credential fault entirely
 inside the raw TLS proxy. The new Claude helper gives the running Claude process a documented
@@ -404,11 +407,14 @@ Implemented in this branch:
   returning the terminal credential fault to the local agent.
 - `AgentStartArgs::prepare_proxy_session()` uses the launch's `ResolvedCredentials` account as the
   primary proxy credential and sends compatible active accounts for the same agent as alternates.
-  Ambient fallback still uses the agent's normal credential discovery and does not add registry
-  alternates.
+  Compatible means the same provider/auth shape and the same billing mode; subscription credentials
+  must not be mixed with metered API-key alternates unless an explicit product policy opts into that
+  cost change. Ambient fallback still uses the agent's normal credential discovery and does not add
+  registry alternates.
 - Regression tests cover session preparation, live primary-429-to-alternate-success switching,
   persistence of the switched credential on the next request, same-credential retry for HTTP 505,
-  exhausted-alternate error reporting, and provider-specific stored-credential header extraction.
+  exhausted-alternate error reporting, provider-specific stored-credential header extraction, and
+  subscription-vs-metered alternate filtering.
 
 Current limitations:
 
@@ -418,6 +424,10 @@ Current limitations:
   Claude OAuth/API keys, Codex API/subscription tokens, Gemini API keys, Qwen OpenAI-compatible API
   keys, and provider-native OpenCode/Goose API-key records for OpenAI/OpenRouter, Anthropic, and
   Google). OAuth formats that require provider token exchange are not yet proxy-exchange-capable.
+- API-key switching is not a substitute for subscription-limit recovery. For Claude, Codex, Cursor,
+  and Copilot subscription paths, AH should prefer another subscription credential or the
+  fixed-version subscription impersonation path. Metered API-key fallback requires explicit user or
+  operator policy.
 - Dynamic credential-file rewriting is implemented only for Claude's AH-managed helper. Other
   closed-source agents still require proxy-side auth or fixed-version impersonation.
 

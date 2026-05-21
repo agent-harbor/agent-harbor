@@ -387,6 +387,7 @@ impl AgentSoftware {
                 preferred_strategy: CredentialSwitchStrategy::DynamicCredentialHelper,
                 fallback_strategy: Some(CredentialSwitchStrategy::ProxySideAuth),
                 proxy_auth_scheme: ProxyCredentialAuthScheme::AnthropicApiKeyOrOAuthBearer,
+                billing_model: CredentialBillingModel::SubscriptionPreferred,
                 reload_behavior: CredentialReloadBehavior::DynamicAfterOneStaleRetry,
                 source_available: false,
                 requires_fixed_version_impersonation: false,
@@ -397,6 +398,7 @@ impl AgentSoftware {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::OpenAiCompatibleBearer,
+                billing_model: CredentialBillingModel::SubscriptionPreferred,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: true,
                 requires_fixed_version_impersonation: false,
@@ -407,6 +409,7 @@ impl AgentSoftware {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::OpenAiCompatibleBearer,
+                billing_model: CredentialBillingModel::MeteredApiKey,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: true,
                 requires_fixed_version_impersonation: false,
@@ -417,6 +420,7 @@ impl AgentSoftware {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::ProviderNativeApiKey,
+                billing_model: CredentialBillingModel::MeteredApiKey,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: true,
                 requires_fixed_version_impersonation: false,
@@ -431,6 +435,7 @@ impl AgentSoftware {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::GoogleApiKeyHeader,
+                billing_model: CredentialBillingModel::MeteredApiKey,
                 reload_behavior: CredentialReloadBehavior::StaticProcessCredential,
                 source_available: true,
                 requires_fixed_version_impersonation: false,
@@ -441,6 +446,7 @@ impl AgentSoftware {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::CursorBearer,
+                billing_model: CredentialBillingModel::SubscriptionPreferred,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: false,
                 requires_fixed_version_impersonation: true,
@@ -451,6 +457,7 @@ impl AgentSoftware {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::GitHubBearer,
+                billing_model: CredentialBillingModel::SubscriptionPreferred,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: false,
                 requires_fixed_version_impersonation: true,
@@ -461,6 +468,7 @@ impl AgentSoftware {
                 preferred_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
+                billing_model: CredentialBillingModel::Unknown,
                 reload_behavior: CredentialReloadBehavior::Unknown,
                 source_available: false,
                 requires_fixed_version_impersonation: true,
@@ -475,6 +483,7 @@ impl AgentSoftware {
                 preferred_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
+                billing_model: CredentialBillingModel::Unknown,
                 reload_behavior: CredentialReloadBehavior::Unknown,
                 source_available: false,
                 requires_fixed_version_impersonation: false,
@@ -554,7 +563,8 @@ pub enum CredentialReloadBehavior {
 /// Upstream authentication shape Agent Harbor must mimic for proxy-side switching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProxyCredentialAuthScheme {
-    /// `Authorization: Bearer <token>` for OpenAI-compatible APIs.
+    /// `Authorization: Bearer <token>` for OpenAI-compatible APIs or
+    /// subscription-compatible bearer flows, depending on credential mode.
     OpenAiCompatibleBearer,
     /// Anthropic API key (`x-api-key`) or Claude Code OAuth bearer, depending on
     /// the stored credential mode.
@@ -573,12 +583,26 @@ pub enum ProxyCredentialAuthScheme {
     Unknown,
 }
 
+/// Billing model for runtime credential switching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CredentialBillingModel {
+    /// Subscription credentials are the production-preferred path. Do not
+    /// silently fall back to metered API keys for subscription-limit recovery.
+    SubscriptionPreferred,
+    /// The studied runtime path is BYOK/provider API-key based and may be
+    /// metered by the upstream provider.
+    MeteredApiKey,
+    /// No billing model has been safely classified.
+    Unknown,
+}
+
 /// Versioned runtime credential-switching capability for an agent family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CredentialSwitchingCapability {
     pub preferred_strategy: CredentialSwitchStrategy,
     pub fallback_strategy: Option<CredentialSwitchStrategy>,
     pub proxy_auth_scheme: ProxyCredentialAuthScheme,
+    pub billing_model: CredentialBillingModel,
     pub reload_behavior: CredentialReloadBehavior,
     pub source_available: bool,
     /// Closed-source agents without a stable public auth contract must be
@@ -1136,6 +1160,10 @@ mod tests {
             claude.reload_behavior,
             CredentialReloadBehavior::DynamicAfterOneStaleRetry
         );
+        assert_eq!(
+            claude.billing_model,
+            CredentialBillingModel::SubscriptionPreferred
+        );
         assert_eq!(claude.verified_version, "Claude Code 2.1.137");
 
         let codex = AgentSoftware::Codex.credential_switching_capability();
@@ -1154,10 +1182,18 @@ mod tests {
             opencode.proxy_auth_scheme,
             ProxyCredentialAuthScheme::ProviderNativeApiKey
         );
+        assert_eq!(
+            opencode.billing_model,
+            CredentialBillingModel::MeteredApiKey
+        );
 
         let cursor = AgentSoftware::CursorCli.credential_switching_capability();
         assert!(cursor.requires_fixed_version_impersonation);
         assert!(!cursor.source_available);
+        assert_eq!(
+            cursor.billing_model,
+            CredentialBillingModel::SubscriptionPreferred
+        );
     }
 
     #[test]
