@@ -2785,6 +2785,10 @@ mod mouse {
         assert!(!vm.autocomplete.is_open());
     }
 
+    // Unix-only: substitutes a `#!/usr/bin/env bash` fake-tmux script on PATH
+    // and drives the real `Command::new("tmux")` spawn path; tmux has no
+    // Windows build and an extensionless script is not executable on Windows.
+    #[cfg(unix)]
     #[test]
     fn open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -4459,6 +4463,9 @@ esac
         )));
     }
 
+    // Unix-only: builds a `#!/usr/bin/env bash` fake-tmux script and only the
+    // tmux-driving tests (all `#[cfg(unix)]`) call it.
+    #[cfg(unix)]
     fn setup_fake_tmux_for_delete_and_exit_tests(
         list_windows_output: &str,
         list_panes_output: &str,
@@ -4627,6 +4634,10 @@ fi
     }
 
     /// Verifies clearing one task only kills its dedicated tmux task window.
+    // Unix-only: substitutes a `#!/usr/bin/env bash` fake-tmux script on PATH
+    // and drives the real `Command::new("tmux")` spawn path; tmux has no
+    // Windows build and an extensionless script is not executable on Windows.
+    #[cfg(unix)]
     #[test]
     fn delete_current_task_kills_only_deleted_task_tmux_window_when_tasks_remain() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -4681,6 +4692,10 @@ fi
     }
 
     /// Verifies clearing the last task kills all AH tmux task windows.
+    // Unix-only: substitutes a `#!/usr/bin/env bash` fake-tmux script on PATH
+    // and drives the real `Command::new("tmux")` spawn path; tmux has no
+    // Windows build and an extensionless script is not executable on Windows.
+    #[cfg(unix)]
     #[test]
     fn delete_current_task_kills_all_ah_tmux_windows_when_last_task_removed() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -4730,6 +4745,10 @@ fi
     }
 
     /// Verifies explicit dashboard exit triggers AH tmux window cleanup.
+    // Unix-only: substitutes a `#!/usr/bin/env bash` fake-tmux script on PATH
+    // and drives the real `Command::new("tmux")` spawn path; tmux has no
+    // Windows build and an extensionless script is not executable on Windows.
+    #[cfg(unix)]
     #[test]
     fn take_exit_request_kills_all_ah_tmux_windows() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -4780,6 +4799,10 @@ fi
     }
 
     /// Verifies tmux cleanup falls back to pane metadata tags when AH windows were renamed.
+    // Unix-only: substitutes a `#!/usr/bin/env bash` fake-tmux script on PATH
+    // and drives the real `Command::new("tmux")` spawn path; tmux has no
+    // Windows build and an extensionless script is not executable on Windows.
+    #[cfg(unix)]
     #[test]
     fn delete_current_task_kills_window_discovered_from_pane_metadata() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -4826,6 +4849,10 @@ fi
     }
 
     /// Verifies clearing the final task also kills orphaned AH task sessions.
+    // Unix-only: substitutes a `#!/usr/bin/env bash` fake-tmux script on PATH
+    // and drives the real `Command::new("tmux")` spawn path; tmux has no
+    // Windows build and an extensionless script is not executable on Windows.
+    #[cfg(unix)]
     #[test]
     fn delete_current_task_kills_ah_task_sessions_when_last_task_removed() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -4883,6 +4910,10 @@ fi
     /// against the instance's own isolated socket — never against a different
     /// dashboard's socket. The fake tmux logs all invocations; we check that
     /// every `-L` flag targets the expected test socket.
+    // Unix-only: substitutes a `#!/usr/bin/env bash` fake-tmux script on PATH
+    // and drives the real `Command::new("tmux")` spawn path; tmux has no
+    // Windows build and an extensionless script is not executable on Windows.
+    #[cfg(unix)]
     #[test]
     fn exit_cleanup_targets_only_own_socket() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -4943,6 +4974,10 @@ fi
     /// (running on a different socket) are simply invisible — they are never
     /// listed and therefore never killed. This tests the socket isolation
     /// guarantee: `tmux_command()` always targets `resolve_tmux_socket()`.
+    // Unix-only: substitutes a `#!/usr/bin/env bash` fake-tmux script on PATH
+    // and drives the real `Command::new("tmux")` spawn path; tmux has no
+    // Windows build and an extensionless script is not executable on Windows.
+    #[cfg(unix)]
     #[test]
     fn cleanup_does_not_see_other_instance_windows() {
         let _env_guard = env_lock().lock().expect("env lock");

@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Regression tests for keyboard task-window focus handoff.
+//!
+//! Unix-only: the sole test substitutes a `#!/usr/bin/env bash` fake-tmux
+//! script on PATH and drives the real `Command::new("tmux")` spawn path. tmux
+//! has no Windows build and an extensionless script is not executable there,
+//! so the whole file is gated to keep the helpers from going unused on
+//! Windows.
+#![cfg(unix)]
 
 mod common;
 
@@ -12,10 +19,8 @@ use ah_tui::view_model::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io::Write;
-use std::sync::{Mutex, OnceLock};
-
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::sync::{Mutex, OnceLock};
 
 fn new_view_model() -> ViewModel {
     common::build_view_model()

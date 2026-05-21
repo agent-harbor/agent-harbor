@@ -12,7 +12,6 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use std::collections::HashSet;
@@ -319,18 +318,21 @@ fn run_shell_command(
 fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<String> {
     let child = command.spawn().with_context(|| "failed to spawn shell for completion")?;
 
-    let child = Arc::new(Mutex::new(Some(child)));
-    let child_for_thread = Arc::clone(&child);
+    // The worker thread consumes the `Child` via `wait_with_output`, so it
+    // must own it outright. Keeping the `Child` behind a mutex that the worker
+    // locks for the full duration of `wait_with_output` deadlocks the timeout
+    // path: on timeout the main thread cannot acquire the lock to kill the
+    // child until the child has already exited on its own - which is exactly
+    // the runaway case the timeout exists to bound. This is acute on Windows,
+    // where spawning a bash login shell can take seconds under load.
+    //
+    // Instead the worker keeps a lock-free `Child` and the main thread kills
+    // by OS process id, which never blocks on the worker.
+    let kill_handle = ChildKiller::new(&child);
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
-        let mut guard = child_for_thread.lock().expect("mutex poisoned");
-        if let Some(child) = guard.take() {
-            let output = child.wait_with_output();
-            let _ = tx.send(output);
-        } else {
-            let _ = tx.send(Err(std::io::Error::other("process handle missing")));
-        }
+        let _ = tx.send(child.wait_with_output());
     });
 
     match rx.recv_timeout(timeout) {
@@ -342,13 +344,43 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<String> {
         }
         Ok(Err(err)) => Err(err.into()),
         Err(_) => {
-            // Timeout: attempt to terminate the child process to avoid runaway work.
-            if let Ok(mut guard) = child.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                }
-            }
+            // Timeout: terminate the child by pid so the worker's blocking
+            // `wait_with_output` returns and the spawned thread can exit.
+            kill_handle.kill();
             anyhow::bail!("shell completion command timed out");
         }
+    }
+}
+
+/// Out-of-band killer for a spawned child, addressed by OS process id so it
+/// never has to share ownership of the `Child` with the waiting worker thread.
+struct ChildKiller {
+    pid: u32,
+}
+
+impl ChildKiller {
+    fn new(child: &std::process::Child) -> Self {
+        Self { pid: child.id() }
+    }
+
+    #[cfg(unix)]
+    fn kill(&self) {
+        // SAFETY: `kill(2)` with SIGKILL on a pid is always safe to call; a
+        // stale pid simply returns ESRCH, which we ignore.
+        unsafe {
+            libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+
+    #[cfg(windows)]
+    fn kill(&self) {
+        // No Win32 process-handle plumbing here: shell out to `taskkill`,
+        // which forcibly terminates the process tree by pid.
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &self.pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }

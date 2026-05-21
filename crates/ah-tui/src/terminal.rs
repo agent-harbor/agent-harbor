@@ -898,6 +898,11 @@ mod tests {
 
     /// `term_has_terminfo` returns true for xterm-256color, which is
     /// universally available.
+    ///
+    /// Unix-only: Windows has no terminfo database, so `term_has_terminfo`
+    /// always returns false there - the lookup it exercises is meaningless
+    /// on Windows.
+    #[cfg(unix)]
     #[test]
     fn term_has_terminfo_finds_xterm_256color() {
         let _log = create_test_log("terminfo_lookup");

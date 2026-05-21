@@ -1619,6 +1619,8 @@ impl Default for GutterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the Unix-gated tmux tests below spawn external processes.
+    #[cfg(unix)]
     use std::process::Command;
 
     /// Verifies the dashboard switch command resolves the target and performs
@@ -1630,6 +1632,10 @@ mod tests {
     /// sessions ("dashboard" and "agent"), sets `@ah_dashboard_window`, and
     /// verifies that the shell command built by `build_dashboard_switch_command`
     /// resolves the correct target and includes explicit client discovery.
+    // Unix-only: spawns a real `tmux` server (no Windows build) on an isolated
+    // socket and runs the resolution command through `sh -c`; both `tmux` and
+    // `sh`, plus the `/tmp` log path, are unavailable on Windows.
+    #[cfg(unix)]
     #[test]
     fn dashboard_switch_command_resolves_target_and_uses_explicit_client() {
         let test_name = format!("ah_esc_test_{}", std::process::id());
@@ -1786,6 +1792,10 @@ mod tests {
     ///    but the stale "old-dash" session still has its own value
     /// 4. F1 is pressed from a pane in "old-dash" → `show-options -v` reads from
     ///    "old-dash" and returns the stale value UNLESS global is queried first
+    // Unix-only: spawns a real `tmux` server (no Windows build) on an isolated
+    // socket and runs the resolution command through `sh -c`; both `tmux` and
+    // `sh`, plus the `/tmp` log path, are unavailable on Windows.
+    #[cfg(unix)]
     #[test]
     fn dashboard_switch_ignores_stale_session_option() {
         let test_name = format!("ah_stale_test_{}", std::process::id());

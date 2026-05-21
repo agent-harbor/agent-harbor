@@ -2580,6 +2580,20 @@ mod tests {
         let aggregator = RecordingAggregator::new(recordings_dir);
         let mut control_listener = ah_ipc::IpcListener::bind(&control_sock)?;
         let mut tm_listener = ah_ipc::IpcListener::bind(&task_manager_sock)?;
+
+        // On Unix, `IpcListener::bind` creates a socket file at the given
+        // path, so the daemon-client's `read_pid_file` poll - which waits
+        // for `task_manager_sock.exists()` before dialing - observes the
+        // socket coming online. On Windows the listener is a named pipe and
+        // no file is ever created at the filesystem path, so that poll would
+        // spin until timeout. Drop placeholder marker files so the poll sees
+        // the sockets as published, faithfully emulating the Unix daemon.
+        #[cfg(windows)]
+        {
+            let _ = std::fs::File::create(&control_sock);
+            let _ = std::fs::File::create(&task_manager_sock);
+        }
+
         let pid_contents = DaemonPidFile {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
