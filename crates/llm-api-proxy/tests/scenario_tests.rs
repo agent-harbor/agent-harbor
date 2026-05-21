@@ -1909,6 +1909,7 @@ async fn test_session_model_routing_substring_matching() {
         created_at: std::time::Instant::now(),
         last_used: std::time::Instant::now(),
         alternate_credentials: Default::default(),
+        dynamic_credential_sources: Default::default(),
         credential_state: Default::default(),
         auto_switch_enabled: false,
     };
@@ -2020,6 +2021,7 @@ async fn test_session_model_routing_priority() {
         created_at: std::time::Instant::now(),
         last_used: std::time::Instant::now(),
         alternate_credentials: Default::default(),
+        dynamic_credential_sources: Default::default(),
         credential_state: Default::default(),
         auto_switch_enabled: false,
     };
@@ -2120,6 +2122,7 @@ async fn test_session_model_routing_default_fallback() {
         created_at: std::time::Instant::now(),
         last_used: std::time::Instant::now(),
         alternate_credentials: Default::default(),
+        dynamic_credential_sources: Default::default(),
         credential_state: Default::default(),
         auto_switch_enabled: false,
     };

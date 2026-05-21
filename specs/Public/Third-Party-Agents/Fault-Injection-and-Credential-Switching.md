@@ -25,6 +25,13 @@ The main anti-halting goal is credential switching:
   proxy, then stream the successful response back without exposing the credential switch to the
   agent.
 
+Product implementation note (2026-05-21): account-backed proxy sessions now include a dynamic
+credential source pointing at Agent Harbor's resolved credentials registry. The proxy reloads active
+accounts immediately before each credential switch, so a running session can use compatible accounts
+added after launch and will stop using accounts that have been removed or disabled. This does not
+change the agent-specific capability model: the proxy still filters alternates to the same provider
+and auth mode so subscription credentials are not silently replaced by metered API keys.
+
 ## Evidence Levels
 
 This document uses five evidence levels:

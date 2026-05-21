@@ -9228,6 +9228,7 @@ name = "llm-api-proxy"
 version = "0.2.0"
 dependencies = [
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-ipc",
  "ah-scenario-format",

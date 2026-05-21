@@ -339,6 +339,15 @@ As of 2026-05-21, credential selection has two runtime layers:
    - **Fail closed**: Agent Harbor records the fault and surfaces a typed halt because no compatible
      recovery path is known.
 
+As of 2026-05-21, account-backed proxy sessions also carry a dynamic credential source pointing at
+the resolved Agent Harbor credentials storage directory. The proxy still seeds the session with the
+compatible alternates known at launch, but before each credential switch it reloads the active
+accounts for the session's agent from `accounts.toml` and `keys/`. Newly added compatible accounts
+can therefore be used by a running agent session, and removed, inactive, incompatible, or unreadable
+accounts are excluded before retrying the production request. A credential is considered attempted
+by account label plus a hash of the auth headers, so re-authenticating the same account with a
+fresh token can make it eligible again without logging or exposing the secret.
+
 The production code exposes this contract through
 `AgentSoftware::credential_switching_capability()`. That capability is intentionally
 version-sensitive and must be updated whenever a supported third-party agent version changes.
@@ -427,13 +436,16 @@ For every supported third-party agent version bump:
    or switched credential fingerprint.
 4. Run `just probe-agent-fault-matrix ...` for temporary 429, subscription/quota 429, 500, 505, and
    provider-specific structured payloads.
-5. For open-source agents, review the local source for credential loading, client construction,
+5. While the transparent proxy session is already running, add a compatible account, remove an
+   account, and re-authenticate an account with the same name; verify that the next credential
+   fault observes the updated registry and preserves provider/auth/billing compatibility.
+6. For open-source agents, review the local source for credential loading, client construction,
    retry classification, and provider SDK defaults.
-6. For closed-source agents, compare request headers, auth placement, user agent, endpoints, and
+7. For closed-source agents, compare request headers, auth placement, user agent, endpoints, and
    retry timing to the previous fixed-version impersonation profile.
-7. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
+8. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
    the same change as any code or config that depends on the new behavior.
-8. Add or update automated regression tests for provider detection, alternate filtering, billing
+9. Add or update automated regression tests for provider detection, alternate filtering, billing
    model preservation, header construction, credential projection, transient retry, credential
    switching, and fail-closed behavior before enabling the capability in production.
 

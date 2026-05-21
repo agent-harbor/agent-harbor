@@ -103,6 +103,15 @@ struct ProxyCredentialMaterial {
     credential_info: AgentCredentialInfo,
 }
 
+#[derive(Debug, Clone)]
+struct ProxyCredentialSessionMaterials {
+    primary_account_name: String,
+    provider_kind: ProxyProviderKind,
+    credential_info: AgentCredentialInfo,
+    alternate_credentials: Vec<ProxyCredentialMaterial>,
+    dynamic_credential_source: Option<serde_json::Value>,
+}
+
 /// Agent Harbor isolation directory path patterns.
 ///
 /// These patterns identify paths that are already within an Agent Harbor
@@ -1596,17 +1605,22 @@ impl AgentStartArgs {
             format!("sk-session-{}", uuid::Uuid::new_v4().simple())
         });
 
-        let (primary_account_name, provider_kind, credential_info, alternate_credentials) = self
+        let credential_materials = self
             .proxy_credential_materials(agent, agent_software, resolved_credentials)
             .await?;
 
-        let provider_name = provider_kind.name();
-        let base_url = provider_kind.base_url();
-        let model_mappings = Self::proxy_model_mappings(provider_kind);
+        let provider_name = credential_materials.provider_kind.name();
+        let base_url = credential_materials.provider_kind.base_url();
+        let model_mappings = Self::proxy_model_mappings(credential_materials.provider_kind);
 
-        let auth_mode_str = Self::proxy_auth_mode_str(credential_info.auth_mode);
-        let provider_headers = Self::proxy_headers_for_credential(provider_name, &credential_info);
-        let alternate_credentials_json: Vec<serde_json::Value> = alternate_credentials
+        let auth_mode_str =
+            Self::proxy_auth_mode_str(credential_materials.credential_info.auth_mode);
+        let provider_headers = Self::proxy_headers_for_credential(
+            provider_name,
+            &credential_materials.credential_info,
+        );
+        let alternate_credentials_json: Vec<serde_json::Value> = credential_materials
+            .alternate_credentials
             .iter()
             .enumerate()
             .map(|(index, credential)| {
@@ -1621,7 +1635,10 @@ impl AgentStartArgs {
             })
             .collect();
         let alternate_credential_count = alternate_credentials_json.len();
-        let auto_switch_enabled = alternate_credential_count > 0;
+        let dynamic_credential_source_enabled =
+            credential_materials.dynamic_credential_source.is_some();
+        let auto_switch_enabled =
+            alternate_credential_count > 0 || dynamic_credential_source_enabled;
 
         // Prepare session with proxy using new API format
         let client = Client::new();
@@ -1635,7 +1652,8 @@ impl AgentStartArgs {
                     "base_url": base_url,
                     "headers": provider_headers,
                     "auth_mode": auth_mode_str,
-                    "alternate_credentials": alternate_credentials_json
+                    "alternate_credentials": alternate_credentials_json,
+                    "dynamic_credential_source": credential_materials.dynamic_credential_source.clone()
                 }
             ],
             "model_mappings": model_mappings,
@@ -1664,8 +1682,9 @@ impl AgentStartArgs {
             .map_err(|e| anyhow::anyhow!("Failed to parse proxy response: {}", e))?;
 
         tracing::info!(
-            primary_account = %primary_account_name,
+            primary_account = %credential_materials.primary_account_name,
             alternate_credentials = alternate_credential_count,
+            dynamic_credentials = dynamic_credential_source_enabled,
             auto_switch_enabled,
             "Proxy session prepared successfully"
         );
@@ -1681,12 +1700,7 @@ impl AgentStartArgs {
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         resolved_credentials: &ResolvedCredentials,
-    ) -> anyhow::Result<(
-        String,
-        ProxyProviderKind,
-        AgentCredentialInfo,
-        Vec<ProxyCredentialMaterial>,
-    )> {
+    ) -> anyhow::Result<ProxyCredentialSessionMaterials> {
         match resolved_credentials {
             ResolvedCredentials::Account(account) => {
                 let credentials_config = self.load_credentials_config()?;
@@ -1708,7 +1722,19 @@ impl AgentStartArgs {
                         primary.auth_mode,
                     )
                     .await?;
-                Ok((account.name.clone(), provider_kind, primary, alternates))
+                let dynamic_credential_source = Some(self.proxy_dynamic_credential_source(
+                    &credentials_config,
+                    account.as_ref(),
+                    provider_kind,
+                    primary.auth_mode,
+                )?);
+                Ok(ProxyCredentialSessionMaterials {
+                    primary_account_name: account.name.clone(),
+                    provider_kind,
+                    credential_info: primary,
+                    alternate_credentials: alternates,
+                    dynamic_credential_source,
+                })
             }
             ResolvedCredentials::EnvironmentFallback => {
                 let credential_info = agent.get_credential_info().await?;
@@ -1718,14 +1744,35 @@ impl AgentStartArgs {
                         agent_software
                     )
                 })?;
-                Ok((
-                    "environment".to_string(),
-                    ProxyProviderKind::default_for_agent(agent_software),
+                Ok(ProxyCredentialSessionMaterials {
+                    primary_account_name: "environment".to_string(),
+                    provider_kind: ProxyProviderKind::default_for_agent(agent_software),
                     credential_info,
-                    Vec::new(),
-                ))
+                    alternate_credentials: Vec::new(),
+                    dynamic_credential_source: None,
+                })
             }
         }
+    }
+
+    fn proxy_dynamic_credential_source(
+        &self,
+        credentials_config: &ah_credentials::CredentialsConfig,
+        primary_account: &ah_credentials::Account,
+        provider_kind: ProxyProviderKind,
+        auth_mode: AgentAuthMode,
+    ) -> anyhow::Result<serde_json::Value> {
+        let credentials_storage_path = credentials_config
+            .storage_dir()
+            .context("Failed to resolve credential storage path for proxy dynamic switching")?;
+
+        Ok(json!({
+            "agent": primary_account.agent,
+            "primary_account_name": primary_account.name.clone(),
+            "provider_name": provider_kind.name(),
+            "auth_mode": Self::proxy_auth_mode_str(auth_mode),
+            "credentials_storage_path": credentials_storage_path,
+        }))
     }
 
     async fn proxy_alternate_credentials(

@@ -3,6 +3,8 @@
 
 //! Core proxy logic for routing and processing LLM API requests
 
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -17,10 +19,10 @@ use crate::{
     scenario::ScenarioPlayer,
     subscription_mode,
 };
+use ah_domain_types::AgentSoftware;
 use anthropic_ai_sdk::types::message as anthropic;
 use async_openai::types as openai;
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -87,6 +89,25 @@ fn provider_with_credential_set(
     next_provider
 }
 
+fn credential_attempt_id(account_name: &str, headers: &HashMap<String, String>) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut entries: Vec<(&String, &String)> = headers.iter().collect();
+    entries.sort_by(|(left, _), (right, _)| {
+        left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase())
+    });
+
+    let mut hasher = DefaultHasher::new();
+    account_name.hash(&mut hasher);
+    for (key, value) in entries {
+        key.to_ascii_lowercase().hash(&mut hasher);
+        value.hash(&mut hasher);
+    }
+
+    format!("{account_name}:{:016x}", hasher.finish())
+}
+
 /// Provider definition for session preparation API
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct ProviderDefinition {
@@ -123,6 +144,481 @@ pub struct CredentialSet {
     pub priority: u32,
 }
 
+/// Runtime source for credential alternates owned by Agent Harbor's registry.
+///
+/// Static `alternate_credentials` are useful at launch time, but they cannot see
+/// accounts that are added, removed, reauthenticated, or disabled after the
+/// agent process starts. When this source is present the proxy reloads active
+/// accounts from the credentials registry immediately before it rotates
+/// credentials for a provider.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct DynamicCredentialSource {
+    /// Agent type whose credential accounts should be scanned.
+    pub agent: AgentSoftware,
+    /// The account selected as primary at session launch. It is excluded from
+    /// dynamic alternates because the current provider config already contains
+    /// the primary credentials.
+    pub primary_account_name: String,
+    /// Provider name expected by the prepared proxy provider.
+    pub provider_name: String,
+    /// Authentication mode required for compatible alternates.
+    pub auth_mode: AuthMode,
+    /// Concrete credentials storage directory to read on each refresh.
+    pub credentials_storage_path: PathBuf,
+}
+
+impl DynamicCredentialSource {
+    async fn load_alternate_credentials(&self) -> Result<Vec<CredentialSet>> {
+        let credentials_config = ah_credentials::CredentialsConfig {
+            storage_path: Some(self.credentials_storage_path.clone()),
+            ..Default::default()
+        };
+        let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
+        registry.load().await.map_err(|error| Error::Config {
+            message: format!(
+                "Failed to load credential registry from '{}': {error}",
+                self.credentials_storage_path.display()
+            ),
+        })?;
+
+        let mut alternates = Vec::new();
+        for account in registry.active_accounts_for_agent(&self.agent).await {
+            if account.name == self.primary_account_name && account.agent == self.agent {
+                continue;
+            }
+
+            let credentials = match ah_credentials::storage::read_account_credentials(
+                &credentials_config,
+                &account,
+                None,
+            )
+            .await
+            {
+                Ok(credentials) => credentials,
+                Err(error) => {
+                    warn!(
+                        account = %account.name,
+                        agent = ?account.agent,
+                        error = %error,
+                        "Skipping dynamic credential candidate because credentials could not be read"
+                    );
+                    continue;
+                }
+            };
+
+            let Some((provider_name, credential_info)) =
+                stored_credential_from_agent(account.agent, &credentials)
+            else {
+                warn!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    "Skipping dynamic credential candidate because its stored format is not proxy-compatible"
+                );
+                continue;
+            };
+
+            if !provider_name.eq_ignore_ascii_case(&self.provider_name)
+                || credential_info.auth_mode != self.auth_mode
+            {
+                warn!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    primary_provider = %self.provider_name,
+                    account_provider = %provider_name,
+                    primary_auth_mode = ?self.auth_mode,
+                    account_auth_mode = ?credential_info.auth_mode,
+                    "Skipping dynamic credential candidate because provider or auth mode differs from the active credential"
+                );
+                continue;
+            }
+
+            alternates.push(CredentialSet {
+                account_name: account.name,
+                headers: headers_for_stored_credential(&provider_name, &credential_info),
+                priority: (alternates.len() + 1) as u32,
+            });
+        }
+
+        Ok(alternates)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StoredCredentialInfo {
+    token: String,
+    auth_mode: AuthMode,
+    chatgpt_account_id: Option<String>,
+}
+
+impl StoredCredentialInfo {
+    fn api_key(token: String) -> Self {
+        Self {
+            token,
+            auth_mode: AuthMode::ApiKey,
+            chatgpt_account_id: None,
+        }
+    }
+
+    fn oauth_subscription(token: String) -> Self {
+        Self {
+            token,
+            auth_mode: AuthMode::OAuthSubscription,
+            chatgpt_account_id: None,
+        }
+    }
+
+    fn bearer_token(token: String) -> Self {
+        Self {
+            token,
+            auth_mode: AuthMode::BearerToken,
+            chatgpt_account_id: None,
+        }
+    }
+
+    fn with_chatgpt_account_id(mut self, account_id: String) -> Self {
+        self.chatgpt_account_id = Some(account_id);
+        self
+    }
+}
+
+fn stored_credential_from_agent(
+    agent_software: AgentSoftware,
+    credentials: &serde_json::Value,
+) -> Option<(String, StoredCredentialInfo)> {
+    match agent_software {
+        AgentSoftware::Claude => claude_stored_credential_info(credentials)
+            .map(|credential| ("anthropic".into(), credential)),
+        AgentSoftware::Codex => codex_stored_credential_info(credentials)
+            .map(|credential| ("openai".into(), credential)),
+        AgentSoftware::Gemini => gemini_stored_credential_info(credentials)
+            .map(|credential| ("google".into(), credential)),
+        AgentSoftware::Opencode => opencode_stored_credential_info(credentials),
+        AgentSoftware::Qwen => {
+            qwen_stored_credential_info(credentials).map(|credential| ("openai".into(), credential))
+        }
+        AgentSoftware::Goose => goose_stored_credential_info(credentials),
+        AgentSoftware::CursorCli => cursor_stored_credential_info(credentials)
+            .map(|credential| ("cursor".into(), credential)),
+        AgentSoftware::Copilot => copilot_stored_credential_info(credentials)
+            .map(|credential| ("github".into(), credential)),
+        _ => None,
+    }
+}
+
+fn claude_stored_credential_info(credentials: &serde_json::Value) -> Option<StoredCredentialInfo> {
+    if let Some(token) = json_string_at(credentials, &["claudeAiOauth", "accessToken"]) {
+        return Some(StoredCredentialInfo::oauth_subscription(token));
+    }
+
+    let token = json_string_at(credentials, &["api_key"])
+        .or_else(|| json_string_at(credentials, &["apiKey"]))
+        .or_else(|| json_string_at(credentials, &["ANTHROPIC_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["primaryApiKey"]))?;
+
+    if token.starts_with("sk-ant-oat01-") {
+        Some(StoredCredentialInfo::oauth_subscription(token))
+    } else {
+        Some(StoredCredentialInfo::api_key(token))
+    }
+}
+
+fn codex_stored_credential_info(credentials: &serde_json::Value) -> Option<StoredCredentialInfo> {
+    if let Some(api_key) = json_string_at(credentials, &["OPENAI_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["api_key"]))
+        .or_else(|| json_string_at(credentials, &["apiKey"]))
+    {
+        return Some(StoredCredentialInfo::api_key(api_key));
+    }
+
+    let auth_mode = json_string_at(credentials, &["auth_mode"]);
+    let access_token = json_string_at(credentials, &["oauth", "access_token"])
+        .or_else(|| json_string_at(credentials, &["tokens", "access_token"]))
+        .or_else(|| json_string_at(credentials, &["access_token"]))
+        .or_else(|| json_string_at(credentials, &["accessToken"]))?;
+
+    if !auth_mode.as_deref().is_some_and(codex_auth_mode_is_chatgpt_subscription) {
+        warn!(
+            "Stored Codex OAuth credentials without a known ChatGPT auth_mode cannot be exchanged in the proxy; using subscription token directly"
+        );
+    }
+
+    let mut credential = StoredCredentialInfo::oauth_subscription(access_token);
+    if let Some(account_id) = json_string_at(credentials, &["chatgpt_account_id"])
+        .or_else(|| json_string_at(credentials, &["oauth", "chatgpt_account_id"]))
+        .or_else(|| json_string_at(credentials, &["oauth", "account_id"]))
+        .or_else(|| json_string_at(credentials, &["tokens", "chatgpt_account_id"]))
+        .or_else(|| json_string_at(credentials, &["tokens", "account_id"]))
+    {
+        credential = credential.with_chatgpt_account_id(account_id);
+    }
+    Some(credential)
+}
+
+fn codex_auth_mode_is_chatgpt_subscription(auth_mode: &str) -> bool {
+    matches!(
+        auth_mode,
+        "oauth_subscription" | "chatgpt" | "chatgptAuthTokens"
+    )
+}
+
+fn gemini_stored_credential_info(credentials: &serde_json::Value) -> Option<StoredCredentialInfo> {
+    json_string_at(credentials, &["GEMINI_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["GOOGLE_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["api_key"]))
+        .or_else(|| json_string_at(credentials, &["apiKey"]))
+        .map(StoredCredentialInfo::api_key)
+}
+
+fn opencode_stored_credential_info(
+    credentials: &serde_json::Value,
+) -> Option<(String, StoredCredentialInfo)> {
+    if let Some(key) = json_string_at(credentials, &["OPENAI_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["openai", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["openai", "apiKey"]))
+        .or_else(|| json_string_at(credentials, &["openai", "key"]))
+        .or_else(|| json_string_at(credentials, &["providers", "openai", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["providers", "openai", "key"]))
+    {
+        return Some(("openai".into(), StoredCredentialInfo::api_key(key)));
+    }
+
+    if let Some(key) = json_string_at(credentials, &["ANTHROPIC_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["anthropic", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["anthropic", "apiKey"]))
+        .or_else(|| json_string_at(credentials, &["anthropic", "key"]))
+        .or_else(|| json_string_at(credentials, &["providers", "anthropic", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["providers", "anthropic", "key"]))
+    {
+        return Some(("anthropic".into(), StoredCredentialInfo::api_key(key)));
+    }
+
+    if let Some(key) = json_string_at(credentials, &["GOOGLE_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["GEMINI_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["google", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["google", "apiKey"]))
+        .or_else(|| json_string_at(credentials, &["google", "key"]))
+        .or_else(|| json_string_at(credentials, &["gemini", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["gemini", "key"]))
+        .or_else(|| json_string_at(credentials, &["providers", "google", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["providers", "google", "key"]))
+    {
+        return Some(("google".into(), StoredCredentialInfo::api_key(key)));
+    }
+
+    json_string_at(credentials, &["OPENCODE_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["api_key"]))
+        .or_else(|| json_string_at(credentials, &["apiKey"]))
+        .map(|key| ("openai".into(), StoredCredentialInfo::api_key(key)))
+}
+
+fn qwen_stored_credential_info(credentials: &serde_json::Value) -> Option<StoredCredentialInfo> {
+    json_string_at(credentials, &["OPENAI_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["QWEN_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["api_key"]))
+        .or_else(|| json_string_at(credentials, &["apiKey"]))
+        .or_else(|| json_string_at(credentials, &["security", "auth", "apiKey"]))
+        .map(StoredCredentialInfo::api_key)
+}
+
+fn goose_stored_credential_info(
+    credentials: &serde_json::Value,
+) -> Option<(String, StoredCredentialInfo)> {
+    if let Some(key) = json_string_at(credentials, &["OPENAI_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["GOOSE_OPENAI_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["openai", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["openai", "apiKey"]))
+        .or_else(|| json_string_at(credentials, &["openai", "key"]))
+    {
+        return Some(("openai".into(), StoredCredentialInfo::api_key(key)));
+    }
+
+    if let Some(key) = json_string_at(credentials, &["ANTHROPIC_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["GOOSE_ANTHROPIC_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["anthropic", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["anthropic", "apiKey"]))
+        .or_else(|| json_string_at(credentials, &["anthropic", "key"]))
+    {
+        return Some(("anthropic".into(), StoredCredentialInfo::api_key(key)));
+    }
+
+    if let Some(key) = json_string_at(credentials, &["GOOGLE_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["GEMINI_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["GOOSE_GOOGLE_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["GOOSE_GEMINI_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["google", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["google", "apiKey"]))
+        .or_else(|| json_string_at(credentials, &["google", "key"]))
+        .or_else(|| json_string_at(credentials, &["gemini", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["gemini", "key"]))
+    {
+        return Some(("google".into(), StoredCredentialInfo::api_key(key)));
+    }
+
+    if let Some(key) = json_string_at(credentials, &["OPENROUTER_API_KEY"])
+        .or_else(|| json_string_at(credentials, &["GOOSE_OPENROUTER_API_KEY"]))
+        .or_else(|| json_string_at(credentials, &["openrouter", "api_key"]))
+        .or_else(|| json_string_at(credentials, &["openrouter", "apiKey"]))
+        .or_else(|| json_string_at(credentials, &["openrouter", "key"]))
+    {
+        return Some(("openrouter".into(), StoredCredentialInfo::api_key(key)));
+    }
+
+    let provider_name = goose_provider_hint(credentials).unwrap_or_else(|| "openai".to_string());
+    json_string_at(credentials, &["GOOSE_PROVIDER__API_KEY"])
+        .or_else(|| json_string_at(credentials, &["api_key"]))
+        .or_else(|| json_string_at(credentials, &["apiKey"]))
+        .map(|key| (provider_name, StoredCredentialInfo::api_key(key)))
+}
+
+fn cursor_stored_credential_info(credentials: &serde_json::Value) -> Option<StoredCredentialInfo> {
+    if let Some(token) = json_string_at(credentials, &["accessToken"])
+        .or_else(|| json_string_at(credentials, &["access_token"]))
+        .or_else(|| json_string_at(credentials, &["cursorAuth", "accessToken"]))
+        .or_else(|| json_string_at(credentials, &["cursorAuth/accessToken"]))
+        .or_else(|| json_string_at(credentials, &["CURSOR_ACCESS_TOKEN"]))
+    {
+        return Some(StoredCredentialInfo::bearer_token(token));
+    }
+
+    json_string_at(credentials, &["apiKey"])
+        .or_else(|| json_string_at(credentials, &["api_key"]))
+        .or_else(|| json_string_at(credentials, &["cursorAuth", "apiKey"]))
+        .or_else(|| json_string_at(credentials, &["cursorAuth/apiKey"]))
+        .map(StoredCredentialInfo::api_key)
+}
+
+fn copilot_stored_credential_info(credentials: &serde_json::Value) -> Option<StoredCredentialInfo> {
+    json_string_at(credentials, &["oauth_token"])
+        .or_else(|| json_string_at(credentials, &["access_token"]))
+        .or_else(|| json_string_at(credentials, &["github_token"]))
+        .or_else(|| json_string_at(credentials, &["GITHUB_TOKEN"]))
+        .or_else(|| copilot_token_from_config(credentials))
+        .map(StoredCredentialInfo::bearer_token)
+}
+
+fn copilot_token_from_config(credentials: &serde_json::Value) -> Option<String> {
+    let tokens = credentials.get("copilot_tokens")?.as_object()?;
+
+    if let Some(login) = credentials.get("last_logged_in_user").and_then(|value| value.as_str()) {
+        let key = format!("https://github.com:{login}");
+        if let Some(token) = tokens
+            .get(&key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+        {
+            return Some(token.to_string());
+        }
+    }
+
+    if let Some(user) = credentials.get("last_logged_in_user").and_then(|value| value.as_object()) {
+        if let Some(login) = user.get("login").and_then(|value| value.as_str()) {
+            let host = user
+                .get("host")
+                .and_then(|value| value.as_str())
+                .unwrap_or("https://github.com");
+            let key = format!("{host}:{login}");
+            if let Some(token) = tokens
+                .get(&key)
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+            {
+                return Some(token.to_string());
+            }
+        }
+    }
+
+    if let Some(token) = credentials
+        .get("logged_in_users")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|user| user.as_object())
+        .find_map(|user| {
+            let login = user.get("login").and_then(|value| value.as_str())?;
+            let host = user
+                .get("host")
+                .and_then(|value| value.as_str())
+                .unwrap_or("https://github.com");
+            let key = format!("{host}:{login}");
+            tokens
+                .get(&key)
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string)
+        })
+    {
+        return Some(token);
+    }
+
+    tokens
+        .values()
+        .filter_map(|value| value.as_str())
+        .map(str::trim)
+        .find(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+fn goose_provider_hint(credentials: &serde_json::Value) -> Option<String> {
+    let provider = json_string_at(credentials, &["GOOSE_PROVIDER"])
+        .or_else(|| json_string_at(credentials, &["provider"]))
+        .or_else(|| json_string_at(credentials, &["PROVIDER"]))?;
+
+    match provider.to_ascii_lowercase().as_str() {
+        "openai" => Some("openai".to_string()),
+        "anthropic" | "claude" => Some("anthropic".to_string()),
+        "google" | "gemini" => Some("google".to_string()),
+        "openrouter" => Some("openrouter".to_string()),
+        _ => None,
+    }
+}
+
+fn json_string_at(credentials: &serde_json::Value, path: &[&str]) -> Option<String> {
+    let mut value = credentials;
+    for segment in path {
+        value = value.get(*segment)?;
+    }
+
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn headers_for_stored_credential(
+    provider_name: &str,
+    credential_info: &StoredCredentialInfo,
+) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+
+    match (provider_name, credential_info.auth_mode) {
+        ("anthropic", AuthMode::ApiKey) => {
+            headers.insert("x-api-key".to_string(), credential_info.token.clone());
+        }
+        ("google", AuthMode::ApiKey) => {
+            headers.insert("x-goog-api-key".to_string(), credential_info.token.clone());
+            headers.insert("x-api-key".to_string(), credential_info.token.clone());
+        }
+        _ => {
+            headers.insert(
+                "authorization".to_string(),
+                format!("Bearer {}", credential_info.token),
+            );
+        }
+    }
+
+    if credential_info.auth_mode == AuthMode::OAuthSubscription {
+        if let Some(account_id) = &credential_info.chatgpt_account_id {
+            headers.insert("chatgpt-account-id".to_string(), account_id.clone());
+        }
+    }
+
+    headers
+}
+
 /// Extended provider definition supporting multiple credential sets.
 ///
 /// This extends `ProviderDefinition` to support M9 Strategy 3 (proxy switching).
@@ -136,6 +632,10 @@ pub struct ExtendedProviderDefinition {
     /// Alternate credential sets for failover
     #[serde(default)]
     pub alternate_credentials: Vec<CredentialSet>,
+    /// Optional registry-backed source for refreshing alternate credentials at
+    /// switch time.
+    #[serde(default)]
+    pub dynamic_credential_source: Option<DynamicCredentialSource>,
 }
 
 /// Model mapping for routing decisions
@@ -155,10 +655,19 @@ pub struct ProviderCredentialState {
     /// Current credential index (into the alternate_credentials list)
     /// 0 means using primary credentials from the provider config
     pub current_index: usize,
+    /// Account label for the credential currently installed in the provider
+    /// config. `None` means the original primary credential is still active.
+    pub active_account_name: Option<String>,
     /// Number of credential switches during this session
     pub switch_count: u32,
     /// Whether all credentials have been exhausted for this provider
     pub exhausted: bool,
+    /// Credential attempts that already produced a credential fault.
+    ///
+    /// The key includes the account label and a hash of the request headers, so
+    /// reauthenticating the same account with fresh on-disk credentials can make
+    /// it eligible again during a running session without exposing token values.
+    pub failed_credential_ids: HashSet<String>,
 }
 
 /// Session-specific routing configuration
@@ -172,6 +681,8 @@ pub struct SessionConfig {
     /// Alternate credentials per provider for M9 proxy switching.
     /// Maps provider name to list of credential sets.
     pub alternate_credentials: HashMap<String, Vec<CredentialSet>>,
+    /// Dynamic credential sources per provider for runtime registry refreshes.
+    pub dynamic_credential_sources: HashMap<String, DynamicCredentialSource>,
     /// Credential rotation state per provider.
     pub credential_state: HashMap<String, ProviderCredentialState>,
     /// Whether auto-switch on credential errors is enabled.
@@ -220,6 +731,7 @@ impl SessionManager {
             .map(|p| ExtendedProviderDefinition {
                 provider: p,
                 alternate_credentials: vec![],
+                dynamic_credential_source: None,
             })
             .collect();
         self.prepare_session_extended(
@@ -256,6 +768,8 @@ impl SessionManager {
         // Convert provider definitions to ProviderConfig and extract alternate credentials
         let mut session_providers = HashMap::new();
         let mut alternate_credentials: HashMap<String, Vec<CredentialSet>> = HashMap::new();
+        let mut dynamic_credential_sources: HashMap<String, DynamicCredentialSource> =
+            HashMap::new();
         let mut credential_state: HashMap<String, ProviderCredentialState> = HashMap::new();
 
         for ext_provider in providers {
@@ -286,6 +800,10 @@ impl SessionManager {
                 alternate_credentials.insert(provider_def.name.clone(), creds);
             }
 
+            if let Some(source) = ext_provider.dynamic_credential_source {
+                dynamic_credential_sources.insert(provider_def.name.clone(), source);
+            }
+
             // Initialize credential state
             credential_state.insert(
                 provider_def.name.clone(),
@@ -294,6 +812,7 @@ impl SessionManager {
 
             session_providers.insert(provider_def.name, provider_config);
         }
+        let auto_switch_enabled = auto_switch_enabled || !dynamic_credential_sources.is_empty();
 
         // Create session config
         let session_config = SessionConfig {
@@ -303,6 +822,7 @@ impl SessionManager {
             created_at: Instant::now(),
             last_used: Instant::now(),
             alternate_credentials,
+            dynamic_credential_sources,
             credential_state,
             auto_switch_enabled,
         };
@@ -351,6 +871,27 @@ impl SessionManager {
         None
     }
 
+    pub async fn active_credential_account(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+    ) -> Option<String> {
+        let config_hash = {
+            let sessions = self.sessions.read().await;
+            sessions.get(api_key)?.config_hash
+        };
+
+        let config_cache = self.config_cache.read().await;
+        let (config, _) = config_cache.get(&config_hash)?;
+        Some(
+            config
+                .credential_state
+                .get(provider_name)
+                .and_then(|state| state.active_account_name.clone())
+                .unwrap_or_else(|| "primary".to_string()),
+        )
+    }
+
     /// Advance the active credential for a session provider.
     ///
     /// The returned credential set has already been persisted as the current
@@ -368,24 +909,37 @@ impl SessionManager {
         let mut config_cache = self.config_cache.write().await;
         let (config, _) = config_cache.get_mut(&config_hash)?;
 
-        let current_index = {
-            let state = config.credential_state.get(provider_name)?;
+        let active_headers = config.providers.get(provider_name)?.headers.clone();
+        let failed_credential_ids = {
+            let state = config.credential_state.get_mut(provider_name)?;
+            let failed_account = state.active_account_name.as_deref().unwrap_or("primary");
+            let failed_credential_id = credential_attempt_id(failed_account, &active_headers);
+            state.failed_credential_ids.insert(failed_credential_id);
             if state.exhausted {
                 return None;
             }
-            state.current_index
+            state.failed_credential_ids.clone()
         };
 
-        let next_credential = config
-            .alternate_credentials
-            .get(provider_name)
-            .and_then(|alternates| alternates.get(current_index))
-            .cloned();
+        let next_credential =
+            config.alternate_credentials.get(provider_name).and_then(|alternates| {
+                alternates
+                    .iter()
+                    .enumerate()
+                    .find(|(_, credential)| {
+                        !failed_credential_ids.contains(&credential_attempt_id(
+                            &credential.account_name,
+                            &credential.headers,
+                        ))
+                    })
+                    .map(|(index, credential)| (index, credential.clone()))
+            });
 
         let state = config.credential_state.get_mut(provider_name)?;
         match next_credential {
-            Some(credential) => {
-                state.current_index = current_index + 1;
+            Some((index, credential)) => {
+                state.current_index = index + 1;
+                state.active_account_name = Some(credential.account_name.clone());
                 state.switch_count += 1;
                 state.exhausted = false;
                 let switch_count = state.switch_count;
@@ -406,6 +960,73 @@ impl SessionManager {
                 None
             }
         }
+    }
+
+    /// Refresh dynamic credential alternates for a provider from the on-disk
+    /// Agent Harbor credentials registry.
+    pub async fn refresh_dynamic_credentials_for_provider(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+    ) -> Result<Option<usize>> {
+        let config_hash = {
+            let sessions = self.sessions.read().await;
+            match sessions.get(api_key) {
+                Some(session_info) => session_info.config_hash,
+                None => return Ok(None),
+            }
+        };
+
+        let source = {
+            let config_cache = self.config_cache.read().await;
+            config_cache
+                .get(&config_hash)
+                .and_then(|(config, _)| config.dynamic_credential_sources.get(provider_name))
+                .cloned()
+        };
+
+        let Some(source) = source else {
+            return Ok(None);
+        };
+
+        let mut refreshed_credentials = source.load_alternate_credentials().await?;
+        refreshed_credentials.sort_by_key(|credential| credential.priority);
+        let refreshed_count = refreshed_credentials.len();
+
+        let mut config_cache = self.config_cache.write().await;
+        let Some((config, _)) = config_cache.get_mut(&config_hash) else {
+            return Ok(None);
+        };
+
+        if !config.dynamic_credential_sources.contains_key(provider_name) {
+            return Ok(None);
+        }
+
+        config
+            .alternate_credentials
+            .insert(provider_name.to_string(), refreshed_credentials);
+
+        let has_unfailed_credential = match (
+            config.credential_state.get(provider_name),
+            config.alternate_credentials.get(provider_name),
+        ) {
+            (Some(state), Some(credentials)) => credentials.iter().any(|credential| {
+                !state.failed_credential_ids.contains(&credential_attempt_id(
+                    &credential.account_name,
+                    &credential.headers,
+                ))
+            }),
+            _ => false,
+        };
+
+        if let Some(state) = config.credential_state.get_mut(provider_name) {
+            state.exhausted = !has_unfailed_credential;
+            if let Some(credentials) = config.alternate_credentials.get(provider_name) {
+                state.current_index = state.current_index.min(credentials.len());
+            }
+        }
+
+        Ok(Some(refreshed_count))
     }
 
     /// End a session explicitly
@@ -1379,7 +2000,11 @@ impl LlmApiProxy {
         };
 
         let mut active_provider = provider.clone();
-        let mut active_account = "primary".to_string();
+        let mut active_account = self
+            .session_manager
+            .active_credential_account(api_key, &active_provider.name)
+            .await
+            .unwrap_or_else(|| "primary".to_string());
         let mut transient_retries = 0;
 
         loop {
@@ -1422,6 +2047,18 @@ impl LlmApiProxy {
                         message,
                     });
                 }
+            }
+
+            if let Err(error) = self
+                .session_manager
+                .refresh_dynamic_credentials_for_provider(api_key, &active_provider.name)
+                .await
+            {
+                warn!(
+                    provider = %active_provider.name,
+                    error = %error,
+                    "Failed to refresh dynamic credentials before switching; falling back to cached alternates"
+                );
             }
 
             let Some((credential, switch_count)) = self
@@ -2116,8 +2753,13 @@ pub fn get_next_credential(
         return None;
     }
 
-    // Get the alternate credential
-    let cred = &alternates[next_index - 1];
+    // Get the next alternate credential that has not already failed.
+    let cred = alternates.iter().skip(next_index.saturating_sub(1)).find(|credential| {
+        !state.failed_credential_ids.contains(&credential_attempt_id(
+            &credential.account_name,
+            &credential.headers,
+        ))
+    })?;
     Some((cred.headers.clone(), cred.account_name.clone()))
 }
 
@@ -2137,7 +2779,12 @@ pub fn has_more_credentials(session_config: &SessionConfig, provider_name: &str)
         None => return false,
     };
 
-    state.current_index < alternates.len()
+    alternates.iter().skip(state.current_index).any(|credential| {
+        !state.failed_credential_ids.contains(&credential_attempt_id(
+            &credential.account_name,
+            &credential.headers,
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -2274,6 +2921,7 @@ mod tests {
         let extended_provider = ExtendedProviderDefinition {
             provider: primary,
             alternate_credentials: vec![alternate1.clone(), alternate2.clone()],
+            dynamic_credential_source: None,
         };
 
         let session_id = manager
@@ -2347,6 +2995,57 @@ mod tests {
                     handler_seen.lock().unwrap().push(authorization.clone());
 
                     if !fail_all_credentials && authorization == "Bearer alt-token" {
+                        (StatusCode::OK, Json(openai_success_payload())).into_response()
+                    } else {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(serde_json::json!({
+                                "error": {
+                                    "message": "subscription quota limit exceeded"
+                                }
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{}/v1", address), seen_authorizations)
+    }
+
+    async fn spawn_switch_then_fail_provider()
+    -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+
+        let seen_authorizations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_seen = seen_authorizations.clone();
+        let alt_success_used = std::sync::Arc::new(AtomicU32::new(0));
+        let handler_alt_success_used = alt_success_used.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let handler_seen = handler_seen.clone();
+                let handler_alt_success_used = handler_alt_success_used.clone();
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    handler_seen.lock().unwrap().push(authorization.clone());
+
+                    if authorization == "Bearer alt-token"
+                        && handler_alt_success_used.fetch_add(1, Ordering::SeqCst) == 0
+                    {
                         (StatusCode::OK, Json(openai_success_payload())).into_response()
                     } else {
                         (
@@ -2463,6 +3162,7 @@ mod tests {
                         },
                         priority: 1,
                     }],
+                    dynamic_credential_source: None,
                 }],
                 vec![ModelMapping {
                     source_pattern: "gpt".to_string(),
@@ -2470,6 +3170,92 @@ mod tests {
                     model: "gpt-4o".to_string(),
                 }],
                 provider_name,
+                true,
+            )
+            .await
+            .unwrap();
+
+        (proxy, session_api_key)
+    }
+
+    async fn write_codex_account(
+        config: &ah_credentials::CredentialsConfig,
+        name: &str,
+        token: &str,
+    ) -> ah_credentials::Account {
+        ah_credentials::storage::ensure_credentials_dirs(config).await.unwrap();
+        let account = ah_credentials::Account::new(name.to_string(), AgentSoftware::Codex);
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.unwrap();
+        registry.add_account(account.clone()).await.unwrap();
+        registry.save().await.unwrap();
+        ah_credentials::storage::write_account_credentials(
+            config,
+            &account,
+            &serde_json::json!({ "OPENAI_API_KEY": token }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        account
+    }
+
+    async fn remove_codex_account(config: &ah_credentials::CredentialsConfig, name: &str) {
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.unwrap();
+        registry
+            .remove_account_by_name_and_agent(name, &AgentSoftware::Codex)
+            .await
+            .unwrap();
+        registry.save().await.unwrap();
+    }
+
+    fn codex_dynamic_source(storage_path: PathBuf) -> DynamicCredentialSource {
+        DynamicCredentialSource {
+            agent: AgentSoftware::Codex,
+            primary_account_name: "primary".to_string(),
+            provider_name: "openai".to_string(),
+            auth_mode: AuthMode::ApiKey,
+            credentials_storage_path: storage_path,
+        }
+    }
+
+    async fn proxy_with_dynamic_source(
+        base_url: String,
+        dynamic_credential_source: DynamicCredentialSource,
+        alternate_credentials: Vec<CredentialSet>,
+    ) -> (LlmApiProxy, String) {
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
+        let session_api_key = format!("sk-session-dynamic-{}", uuid::Uuid::new_v4().simple());
+
+        proxy
+            .prepare_session_extended(
+                session_api_key.clone(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "openai".to_string(),
+                        base_url,
+                        headers: {
+                            let mut headers = HashMap::new();
+                            headers.insert(
+                                "authorization".to_string(),
+                                "Bearer primary-token".to_string(),
+                            );
+                            headers
+                        },
+                        auth_mode: AuthMode::ApiKey,
+                        browser_backend: None,
+                    },
+                    alternate_credentials,
+                    dynamic_credential_source: Some(dynamic_credential_source),
+                }],
+                vec![ModelMapping {
+                    source_pattern: "gpt".to_string(),
+                    provider: "openai".to_string(),
+                    model: "gpt-4o".to_string(),
+                }],
+                "openai".to_string(),
                 true,
             )
             .await
@@ -2538,6 +3324,32 @@ mod tests {
         );
     }
 
+    /// Test: a later fault from the already-active alternate is not retried
+    /// with the same alternate again.
+    #[tokio::test]
+    async fn test_active_alternate_fault_is_recorded_against_alternate() {
+        let (base_url, seen_authorizations) = spawn_switch_then_fail_provider().await;
+        let (proxy, session_api_key) = proxy_with_switching_session(base_url).await;
+
+        let first_response =
+            proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+        assert_eq!(first_response.status, 200);
+
+        let second_error =
+            proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap_err();
+        assert!(matches!(second_error, Error::CredentialsExhausted { .. }));
+
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer alt-token".to_string(),
+                "Bearer alt-token".to_string(),
+            ]
+        );
+    }
+
     /// Test: opaque bearer-token mode keeps provider-native routing while switching credentials.
     #[tokio::test]
     async fn test_bearer_token_mode_switches_without_subscription_routing() {
@@ -2602,6 +3414,77 @@ mod tests {
         );
     }
 
+    /// Test: dynamic credential sources pick up accounts added after session preparation.
+    #[tokio::test]
+    async fn test_dynamic_credentials_pick_up_added_account() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let credentials_storage_path = temp_dir.path().join("credentials");
+        let credentials_config = ah_credentials::CredentialsConfig {
+            storage_path: Some(credentials_storage_path.clone()),
+            ..Default::default()
+        };
+
+        let (base_url, seen_authorizations) = spawn_switching_provider(false).await;
+        let (proxy, session_api_key) = proxy_with_dynamic_source(
+            base_url,
+            codex_dynamic_source(credentials_storage_path),
+            vec![],
+        )
+        .await;
+
+        write_codex_account(&credentials_config, "added-after-launch", "alt-token").await;
+
+        let response = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer alt-token".to_string()
+            ]
+        );
+    }
+
+    /// Test: dynamic credential refresh removes accounts deleted after session preparation.
+    #[tokio::test]
+    async fn test_dynamic_credentials_drop_removed_account() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let credentials_storage_path = temp_dir.path().join("credentials");
+        let credentials_config = ah_credentials::CredentialsConfig {
+            storage_path: Some(credentials_storage_path.clone()),
+            ..Default::default()
+        };
+        write_codex_account(&credentials_config, "removed-after-launch", "alt-token").await;
+
+        let static_alternate = CredentialSet {
+            account_name: "removed-after-launch".to_string(),
+            headers: {
+                let mut headers = HashMap::new();
+                headers.insert("authorization".to_string(), "Bearer alt-token".to_string());
+                headers
+            },
+            priority: 1,
+        };
+
+        let (base_url, seen_authorizations) = spawn_switching_provider(false).await;
+        let (proxy, session_api_key) = proxy_with_dynamic_source(
+            base_url,
+            codex_dynamic_source(credentials_storage_path),
+            vec![static_alternate],
+        )
+        .await;
+
+        remove_codex_account(&credentials_config, "removed-after-launch").await;
+
+        let error = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap_err();
+
+        assert!(matches!(error, Error::CredentialsExhausted { .. }));
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(seen, vec!["Bearer primary-token".to_string()]);
+    }
+
     /// Test: get_next_credential returns alternates in order.
     #[tokio::test]
     async fn test_get_next_credential_returns_alternates() {
@@ -2638,6 +3521,7 @@ mod tests {
                 );
                 m
             },
+            dynamic_credential_sources: HashMap::new(),
             credential_state: {
                 let mut m = HashMap::new();
                 m.insert("test".to_string(), ProviderCredentialState::default());
@@ -2687,6 +3571,7 @@ mod tests {
                 );
                 m
             },
+            dynamic_credential_sources: HashMap::new(),
             credential_state: {
                 let mut m = HashMap::new();
                 m.insert("test".to_string(), ProviderCredentialState::default());
@@ -2727,6 +3612,7 @@ mod tests {
                 );
                 m
             },
+            dynamic_credential_sources: HashMap::new(),
             credential_state: {
                 let mut m = HashMap::new();
                 // Initialize with current_index = 1 (past all alternates) and exhausted = true

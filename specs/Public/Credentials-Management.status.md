@@ -234,6 +234,10 @@ When a user has multiple accounts for the same agent (e.g., two Claude Max subsc
   React to credential errors mid-session by automatically switching to a different account through the proxy. This strategy is orthogonal to Strategies 1 and 2 — it can be enabled alongside either of them for defense-in-depth.
   - Implemented in `llm-api-proxy`, not in the session creation layer.
   - Extend `prepare-session` to accept multiple credential sets per provider (not just one `ProviderDefinition` per name). The proxy session stores a prioritized list of credentials to try.
+  - Extend account-backed `prepare-session` requests with a dynamic credential source that points
+    at the resolved Agent Harbor credentials storage directory. On each credential fault, the proxy
+    must reload active compatible accounts before deciding that credentials are exhausted, so
+    accounts added, removed, disabled, or re-authenticated after launch affect the running session.
   - Add retry logic in `send_provider_request`: on receiving 401 (unauthorized), 403 (forbidden), or 429 (rate limited) responses that indicate credential-level exhaustion (not transient server errors), rotate to the next credential set in the list before retrying the request.
   - Define a clear error classification: distinguish between credential errors (switch account) vs. transient errors (backoff and retry with same credential) vs. permanent errors (propagate to caller).
   - Emit structured log events when credential switching occurs, including the account name switched from/to and the trigger error code.
@@ -253,6 +257,8 @@ When a user has multiple accounts for the same agent (e.g., two Claude Max subsc
   - [x] Tie-breaking by least-recently-used when quotas are equal
   - [x] Fallback to round-robin when no limit data available
   - [x] `prepare-session` accepting multiple credential sets per provider (alternate_credentials)
+  - [x] Runtime dynamic credential source for account-backed proxy sessions, reloading active
+        compatible accounts from the registry before each credential switch (May 21, 2026)
   - [x] Proxy credential switching on 401/403/429 errors with structured logging
   - [x] Error classification: credential errors vs transient vs permanent
   - [x] Config options: `selection-strategy` and `proxy-auto-switch`
@@ -263,6 +269,9 @@ When a user has multiple accounts for the same agent (e.g., two Claude Max subsc
   - [x] Unit tests for tie-breaking in highest-limit: equal quotas resolved by least-recently-used.
   - [x] Unit tests for `prepare-session` accepting multiple credential sets per provider.
   - [x] Integration test for proxy credential switching: mock upstream returns 401 for first credential, proxy retries with second credential and succeeds.
+  - [x] Integration tests for dynamic proxy credential refresh: account added after session
+        preparation is used on the next credential fault; account removed after session preparation
+        is not used even if it was seeded as a static alternate.
   - [x] Integration test for proxy 429 handling: mock upstream returns 429 with rate-limit headers, proxy switches to next credential.
   - [x] Integration test for all-credentials-exhausted: proxy returns clear error when no accounts remain.
   - [x] Config parsing tests for `selection-strategy` and `proxy-auto-switch` options.
