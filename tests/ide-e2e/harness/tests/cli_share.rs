@@ -1,6 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// `e2e_cli_branch_share` imports a shared branch through an AgentFS filesystem
+// mount; the REST server returns 501 on Windows because AgentFS import mounts
+// are implemented only on Linux and macOS. Remove this gate once Windows AgentFS
+// import mounts land.
+#![cfg(unix)]
+
 use std::{
     fs::{self, File, metadata},
     io::Write,

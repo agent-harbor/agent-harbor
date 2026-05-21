@@ -1,6 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// `ah daemon serve` (the production daemon this harness drives) is currently
+// Unix-only (`crates/ah-cli/src/daemon.rs` gates `run_serve` on `#[cfg(unix)]`),
+// so this real-daemon-backed e2e suite cannot run on Windows yet. Remove this
+// gate once the daemon serve path is ported to Windows.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;

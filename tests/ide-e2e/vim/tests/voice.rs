@@ -1,6 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// The daemon-backed scenario test below requires `ah daemon serve`, which is
+// currently Unix-only (`crates/ah-cli/src/daemon.rs` gates `run_serve` on
+// `#[cfg(unix)]`); only that test is gated so the pure parsing unit tests in
+// this file still run on Windows.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio as StdStdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +27,7 @@ const ASSERTION_ID: &str = "ide-task-feedback-immediate";
 const RESPONSE_TEXT: &str = "Approved from Neovim voice input";
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
 #[tokio::test]
 async fn scenario_neovim_voice_click_to_talk() -> Result<()> {
     configure_short_socket_dir()?;

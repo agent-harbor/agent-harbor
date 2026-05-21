@@ -1,6 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// The `ScenarioHarness`-backed tests below require `ah daemon serve`, which is
+// currently Unix-only (`crates/ah-cli/src/daemon.rs` gates `run_serve` on
+// `#[cfg(unix)]`); only those tests are gated so the mock-editor-host
+// verification still runs on Windows.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -125,6 +131,7 @@ async fn wait_for_teardown(pid: u32, base_url: &str, pid_file: &Path) -> Result<
     )
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn test_scenario_harness_lifecycle() -> Result<()> {
@@ -259,6 +266,7 @@ async fn test_editor_host_trait_compiles() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn test_editor_e2e_evidence_bundle_contract() -> Result<()> {
@@ -386,6 +394,7 @@ async fn test_editor_e2e_evidence_bundle_contract() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[ide_e2e_harness::scenario_test("tests/fixtures/m1_macro_empty.yaml")]
 #[serial]
 async fn test_scenario_test_attribute_macro_wraps_tokio_test(
@@ -416,6 +425,7 @@ async fn test_scenario_test_attribute_macro_wraps_tokio_test(
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn test_scenario_harness_uses_real_daemon_not_mock_rest() -> Result<()> {

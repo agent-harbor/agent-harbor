@@ -1,6 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// The daemon-backed bench test below requires `ah daemon serve`, which is
+// currently Unix-only (`crates/ah-cli/src/daemon.rs` gates `run_serve` on
+// `#[cfg(unix)]`); only that test is gated so the `support` unit tests in this
+// bench binary still run on Windows.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 mod support;
 
 use std::path::Path;
@@ -38,6 +44,7 @@ struct SurfaceStressResult {
     details: Value,
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn bench_stress_50_tasks() -> Result<()> {
     let config = stress_config();

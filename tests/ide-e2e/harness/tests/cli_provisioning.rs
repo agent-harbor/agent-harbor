@@ -1,6 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// The editor-install e2e tests here drive the production `ah daemon serve`
+// (Unix-only; `crates/ah-cli/src/daemon.rs` gates `run_serve` on `#[cfg(unix)]`)
+// and POSIX-shell test doubles (bash `code`/`yarn` shims). They cannot run on
+// Windows yet; remove this gate once the daemon serve path is ported.
+#![cfg(unix)]
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
