@@ -2804,6 +2804,9 @@ mod tests {
     use ah_core::RepositoriesEnumerator;
     use ah_local_db::connection::Database;
     use ah_mux_core::{CommandOptions, PaneId, WindowId};
+    // Mutex/OnceLock back the tmux test env lock, which only the Unix-gated
+    // tmux tests use (those tests drive a real `tmux` subprocess).
+    #[cfg(unix)]
     use std::sync::{Mutex, OnceLock};
 
     #[cfg(unix)]
@@ -2811,17 +2814,22 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::io::FromRawFd;
 
+    #[cfg(unix)]
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+    #[cfg(unix)]
     fn env_lock() -> &'static Mutex<()> {
         ENV_LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    // Only used by Unix-gated tmux tests that mutate process environment.
+    #[cfg(unix)]
     struct EnvVarGuard {
         key: &'static str,
         previous: Option<String>,
     }
 
+    #[cfg(unix)]
     impl EnvVarGuard {
         fn set(key: &'static str, value: &str) -> Self {
             let previous = std::env::var(key).ok();
@@ -2836,6 +2844,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
             if let Some(previous) = &self.previous {
@@ -2846,6 +2855,8 @@ mod tests {
         }
     }
 
+    // Only used by Unix-gated tests: installs a bash shell-script `tmux` stub.
+    #[cfg(unix)]
     fn setup_fake_tmux() -> (
         std::path::PathBuf,
         std::path::PathBuf,
@@ -2900,8 +2911,11 @@ fi
         (fake_tmux_dir, fake_tmux_log, path_guard, fake_log_guard)
     }
 
+    // Only used by Unix-gated tests that drive a real `tmux` subprocess.
+    #[cfg(unix)]
     struct FakeTmuxSessionMultiplexer;
 
+    #[cfg(unix)]
     impl Multiplexer for FakeTmuxSessionMultiplexer {
         fn id(&self) -> &'static str {
             "tmux"
@@ -3008,6 +3022,9 @@ exit 0
         );
     }
 
+    // Unix-only: drives a real `tmux` subprocess. `setup_fake_tmux` installs a
+    // bash shell-script stub on PATH, which Windows cannot execute as a binary.
+    #[cfg(unix)]
     #[test]
     fn tmux_current_window_target_reads_tmux_display_message() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -3029,6 +3046,9 @@ exit 0
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
+    // Unix-only: drives a real `tmux` subprocess via the `setup_fake_tmux`
+    // bash shell-script stub, which Windows cannot execute as a binary.
+    #[cfg(unix)]
     #[test]
     fn create_and_enter_multiplexer_session_outside_tmux_skips_post_attach() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -3173,6 +3193,9 @@ exit 0
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
+    // Unix-only: drives a real `tmux` subprocess via the `setup_fake_tmux`
+    // bash shell-script stub, which Windows cannot execute as a binary.
+    #[cfg(unix)]
     #[test]
     fn create_and_enter_multiplexer_session_inside_tmux_skips_switch_when_target_missing() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -3336,6 +3359,9 @@ exit 0
     }
 
     /// Verifies tmux dashboard shortcut installs both local/global targets and binds F1 fallback logic.
+    // Unix-only: drives a real `tmux` subprocess via the `setup_fake_tmux`
+    // bash shell-script stub, which Windows cannot execute as a binary.
+    #[cfg(unix)]
     #[test]
     fn install_tmux_dashboard_shortcut_sets_global_fallback_and_f1_binding() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -3419,6 +3445,9 @@ exit 0
     /// Regression: DS-240 — custom MouseDown1Pane broke drag tracking because it
     /// replaced tmux's internal handler that sets up drag state. The fix unbinds
     /// MouseDown1Pane (and DoubleClick/TripleClick) so tmux's defaults fire.
+    // Unix-only: drives a real `tmux` subprocess via the `setup_fake_tmux`
+    // bash shell-script stub, which Windows cannot execute as a binary.
+    #[cfg(unix)]
     #[test]
     fn install_tmux_mouse_bindings_enable_drag_to_select() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -3513,6 +3542,9 @@ exit 0
     /// during secondary `--name` launch), install_tmux_truecolor_support should
     /// set RGB terminal-features for all common terminal types so the eventual
     /// client gets truecolor regardless of its TERM.
+    // Unix-only: drives a real `tmux` subprocess via the `setup_fake_tmux`
+    // bash shell-script stub, which Windows cannot execute as a binary.
+    #[cfg(unix)]
     #[test]
     fn install_truecolor_sets_multiple_entries_when_no_client_attached() {
         let _env_guard = env_lock().lock().expect("env lock");
@@ -4062,8 +4094,11 @@ exit 0
             .expect("create enumerator");
 
         let repositories = enumerator.list_repositories().await;
-        let expected_path = repo_dir
-            .canonicalize()
+        // The local provider canonicalizes discovered paths with
+        // `dunce::canonicalize`, which (unlike `std::fs::canonicalize`) does not
+        // add the Windows `\\?\` extended-length prefix. Mirror that here so the
+        // expected path matches the discovered one on every platform.
+        let expected_path = dunce::canonicalize(&repo_dir)
             .expect("canonical repo path")
             .to_string_lossy()
             .to_string();

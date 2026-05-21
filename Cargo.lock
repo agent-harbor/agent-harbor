@@ -822,6 +822,7 @@ dependencies = [
  "config-core",
  "crossterm 0.28.1",
  "dirs 5.0.1",
+ "dunce",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "flate2",
