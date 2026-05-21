@@ -41,9 +41,9 @@ mod winfsp_impl {
     struct WinFspState {
         /// Child process running agentfs-winfsp-host
         child: Child,
-        /// Drive letter (e.g. "Z:")
+        /// Directory mount point (e.g. `<temp>\mnt`)
         #[allow(dead_code)]
-        drive_letter: String,
+        mount_point: PathBuf,
         /// Temporary directory (kept alive for cleanup)
         _temp_dir: TempDir,
     }
@@ -66,20 +66,6 @@ mod winfsp_impl {
             "agentfs-winfsp-host.exe not found at {}. Build with: cargo build -p agentfs-winfsp-host",
             host_path.display()
         )))
-    }
-
-    /// Find an available drive letter, trying Z: down to G:.
-    fn find_available_drive() -> Result<String, AgentFsError> {
-        for letter in (b'G'..=b'Z').rev() {
-            let drive = format!("{}:", letter as char);
-            let drive_path = format!("{}\\", drive);
-            if !Path::new(&drive_path).exists() {
-                return Ok(drive);
-            }
-        }
-        Err(AgentFsError::InvalidConfig(
-            "No available drive letter found (tried Z: through G:)".to_string(),
-        ))
     }
 
     /// Wait for the control file to be accessible, indicating the WinFSP mount is ready.
@@ -127,21 +113,28 @@ mod winfsp_impl {
             let winfsp_host_path = find_winfsp_host_path()?;
             debug!("Found winfsp_host_path: {}", winfsp_host_path.display());
 
-            let drive_letter = find_available_drive()?;
-            debug!("Using drive letter: {}", drive_letter);
-
-            // Create temp directory for config files
+            // Create a temp directory for the config file and the mount point.
             let temp_dir = tempfile::Builder::new()
                 .prefix("agentfs-winfsp-")
                 .tempdir()
                 .map_err(AgentFsError::Io)?;
 
-            let drive_root = PathBuf::from(format!("{}\\", drive_letter));
+            // WinFSP mounts onto a *non-existent* directory under an existing
+            // parent and creates that directory itself. A per-test unique
+            // mount path avoids the cross-process TOCTOU race that a shared
+            // drive-letter namespace (Z:..G:) suffers under concurrent test
+            // execution — two test processes would otherwise both observe the
+            // same letter as free and mount it, corrupting each other's view.
+            let mount_point = temp_dir.path().join("mnt");
+            let drive_root = mount_point.clone();
 
-            info!("Starting agentfs-winfsp-host: drive={}", drive_letter);
+            info!(
+                "Starting agentfs-winfsp-host: mount_point={}",
+                mount_point.display()
+            );
 
             let mut cmd = Command::new(&winfsp_host_path);
-            cmd.arg(&drive_letter);
+            cmd.arg(&mount_point);
 
             // Configure backstore via config file if needed
             let backstore = match &config.backstore {
@@ -226,7 +219,7 @@ mod winfsp_impl {
             // Store state
             *self.state.lock().unwrap() = Some(WinFspState {
                 child,
-                drive_letter: drive_letter.clone(),
+                mount_point,
                 _temp_dir: temp_dir,
             });
 
