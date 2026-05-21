@@ -349,7 +349,8 @@ version-sensitive and must be updated whenever a supported third-party agent ver
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | Claude Code                      | Dynamic `apiKeyHelper` in isolated HOME, helper TTL set to `0`; proxy-side Anthropic auth remains fallback. Stored Claude accounts are projected via `AH_CLAUDE_CREDENTIALS_JSON_FILE`. | Anthropic API key (`x-api-key`) or Claude OAuth bearer, depending on stored credential mode. | Transparent reload probe on Claude Code `2.1.137`, 2026-05-20.        |
 | Codex CLI                        | Proxy-side auth switching. Do not rely on rewriting `$CODEX_HOME/auth.json` in a running process.                                                                                       | OpenAI-compatible `Authorization: Bearer`.                                                   | Source-backed plus Codex CLI `0.130.0` transparent probe, 2026-05-20. |
-| Qwen, OpenCode, Goose            | Proxy-side auth switching for the studied OpenAI-compatible provider paths.                                                                                                             | OpenAI-compatible `Authorization: Bearer`.                                                   | Source-backed plus transparent probes, 2026-05-20.                    |
+| Qwen                             | Proxy-side auth switching for the studied OpenAI-compatible provider path.                                                                                                              | OpenAI-compatible `Authorization: Bearer`.                                                   | Source-backed plus transparent probe, 2026-05-20.                     |
+| OpenCode, Goose                  | Proxy-side auth switching for API-key providers. AH derives the upstream provider from stored credential shape and filters alternates to the same provider/auth shape.                  | OpenAI/OpenRouter bearer, Anthropic `x-api-key`, or Google `x-goog-api-key`.                 | Source-backed plus transparent probes, implemented 2026-05-21.        |
 | Gemini CLI                       | Proxy-side auth switching for API-key mode.                                                                                                                                             | `x-goog-api-key` for Google Gemini API-key mode.                                             | Source-backed plus Gemini CLI `0.41.2` transparent probe, 2026-05-20. |
 | Cursor Agent, GitHub Copilot CLI | Proxy-side auth switching only, with fixed-version wire/auth impersonation.                                                                                                             | Cursor bearer or GitHub/Copilot bearer.                                                      | Closed-source transparent probes, 2026-05-20.                         |
 | Unclassified agents              | Fail closed.                                                                                                                                                                            | Unknown.                                                                                     | No safe no-cost transparent probe yet.                                |
@@ -402,8 +403,9 @@ For every supported third-party agent version bump:
    retry timing to the previous fixed-version impersonation profile.
 7. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
    the same change as any code or config that depends on the new behavior.
-8. Add or update automated regression tests for header construction, credential projection, and
-   fail-closed behavior before enabling the capability in production.
+8. Add or update automated regression tests for provider detection, alternate filtering, header
+   construction, credential projection, transient retry, credential switching, and fail-closed
+   behavior before enabling the capability in production.
 
 ## TUI Integration
 

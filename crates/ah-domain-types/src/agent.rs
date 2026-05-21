@@ -403,15 +403,24 @@ impl AgentSoftware {
                 verified_version: "Codex CLI 0.130.0",
                 last_verified: "2026-05-20",
             },
-            Self::Qwen | Self::Opencode | Self::Goose => CredentialSwitchingCapability {
+            Self::Qwen => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 fallback_strategy: None,
                 proxy_auth_scheme: ProxyCredentialAuthScheme::OpenAiCompatibleBearer,
                 reload_behavior: CredentialReloadBehavior::CachedForProcess,
                 source_available: true,
                 requires_fixed_version_impersonation: false,
+                verified_version: "Qwen Code 0.15.6",
+                last_verified: "2026-05-20",
+            },
+            Self::Opencode | Self::Goose => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::ProviderNativeApiKey,
+                reload_behavior: CredentialReloadBehavior::CachedForProcess,
+                source_available: true,
+                requires_fixed_version_impersonation: false,
                 verified_version: match self {
-                    Self::Qwen => "Qwen Code 0.15.6",
                     Self::Opencode => "OpenCode 1.14.35",
                     Self::Goose => "Goose 1.28.0",
                     _ => unreachable!(),
@@ -552,6 +561,10 @@ pub enum ProxyCredentialAuthScheme {
     AnthropicApiKeyOrOAuthBearer,
     /// Google Gemini API-key mode (`x-goog-api-key`).
     GoogleApiKeyHeader,
+    /// Provider-native API-key mode chosen from stored provider metadata:
+    /// OpenAI-compatible bearer, Anthropic `x-api-key`, Google `x-goog-api-key`,
+    /// or OpenRouter bearer.
+    ProviderNativeApiKey,
     /// GitHub/Copilot bearer token.
     GitHubBearer,
     /// Cursor Agent bearer token on Cursor's gRPC-Web/SSE transport.
@@ -1135,6 +1148,12 @@ mod tests {
             ProxyCredentialAuthScheme::OpenAiCompatibleBearer
         );
         assert!(codex.source_available);
+
+        let opencode = AgentSoftware::Opencode.credential_switching_capability();
+        assert_eq!(
+            opencode.proxy_auth_scheme,
+            ProxyCredentialAuthScheme::ProviderNativeApiKey
+        );
 
         let cursor = AgentSoftware::CursorCli.credential_switching_capability();
         assert!(cursor.requires_fixed_version_impersonation);

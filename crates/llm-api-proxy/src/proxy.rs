@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+const TRANSIENT_PROVIDER_RETRY_LIMIT: u32 = 2;
+const TRANSIENT_PROVIDER_RETRY_BASE_DELAY_MS: u64 = 100;
+
 fn header_value_case_insensitive<'a>(
     headers: &'a HashMap<String, String>,
     wanted: &str,
@@ -1375,6 +1378,7 @@ impl LlmApiProxy {
 
         let mut active_provider = provider.clone();
         let mut active_account = "primary".to_string();
+        let mut transient_retries = 0;
 
         loop {
             let error = match self.send_provider_request(&active_provider, request.clone()).await {
@@ -1389,12 +1393,33 @@ impl LlmApiProxy {
                 return Err(error);
             };
 
-            if classify_error(status, &message) != ErrorClassification::CredentialError {
-                return Err(Error::Provider {
-                    provider: active_provider.name,
-                    status,
-                    message,
-                });
+            match classify_error(status, &message) {
+                ErrorClassification::CredentialError => {}
+                ErrorClassification::TransientError
+                    if transient_retries < TRANSIENT_PROVIDER_RETRY_LIMIT =>
+                {
+                    transient_retries += 1;
+                    let delay = Duration::from_millis(
+                        TRANSIENT_PROVIDER_RETRY_BASE_DELAY_MS * transient_retries as u64,
+                    );
+                    warn!(
+                        provider = %active_provider.name,
+                        account = %active_account,
+                        status,
+                        transient_retry = transient_retries,
+                        delay_ms = delay.as_millis(),
+                        "Retrying transient provider error with the same credential"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                ErrorClassification::TransientError | ErrorClassification::PermanentError => {
+                    return Err(Error::Provider {
+                        provider: active_provider.name,
+                        status,
+                        message,
+                    });
+                }
             }
 
             let Some((credential, switch_count)) = self
@@ -1422,6 +1447,7 @@ impl LlmApiProxy {
 
             active_account = credential.account_name.clone();
             active_provider = provider_with_credential_set(&active_provider, &credential);
+            transient_retries = 0;
         }
     }
 
@@ -1988,7 +2014,7 @@ pub enum ErrorClassification {
 ///
 /// This implements the error classification defined in M9:
 /// - Credential errors (switch account): 401, 403, 429
-/// - Transient errors (backoff + retry same credential): 5xx
+/// - Transient errors (backoff + retry same credential): selected 5xx/overload statuses
 /// - Permanent errors (propagate to caller): 4xx except 401/403/429
 pub fn classify_error(status: u16, body: &str) -> ErrorClassification {
     match status {
@@ -2023,8 +2049,10 @@ pub fn classify_error(status: u16, body: &str) -> ErrorClassification {
                 ErrorClassification::CredentialError
             }
         }
-        // Transient server errors - retry with same credential
-        500 | 502 | 503 | 504 => ErrorClassification::TransientError,
+        // Transient server errors - retry with same credential.
+        // 505 appears in the third-party fault probes, and 529 is used by
+        // Anthropic-compatible stacks for overload.
+        500 | 502 | 503 | 504 | 505 | 529 => ErrorClassification::TransientError,
         // All other errors are permanent
         _ => ErrorClassification::PermanentError,
     }
@@ -2170,6 +2198,14 @@ mod tests {
         );
         assert_eq!(
             classify_error(504, "Gateway timeout"),
+            ErrorClassification::TransientError
+        );
+        assert_eq!(
+            classify_error(505, "HTTP version not supported"),
+            ErrorClassification::TransientError
+        );
+        assert_eq!(
+            classify_error(529, "overloaded"),
             ErrorClassification::TransientError
         );
     }
@@ -2332,6 +2368,54 @@ mod tests {
         (format!("http://{}/v1", address), seen_authorizations)
     }
 
+    async fn spawn_transient_provider() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+
+        let seen_authorizations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_seen = seen_authorizations.clone();
+        let call_count = std::sync::Arc::new(AtomicU32::new(0));
+        let handler_call_count = call_count.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let handler_seen = handler_seen.clone();
+                let handler_call_count = handler_call_count.clone();
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    handler_seen.lock().unwrap().push(authorization);
+
+                    if handler_call_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+                            Json(serde_json::json!({
+                                "error": {
+                                    "message": "temporary upstream server error"
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::OK, Json(openai_success_payload())).into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{}/v1", address), seen_authorizations)
+    }
+
     async fn proxy_with_switching_session(base_url: String) -> (LlmApiProxy, String) {
         let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
         let session_api_key = "sk-session-switch-test".to_string();
@@ -2437,6 +2521,26 @@ mod tests {
                 "Bearer primary-token".to_string(),
                 "Bearer alt-token".to_string(),
                 "Bearer alt-token".to_string()
+            ]
+        );
+    }
+
+    /// Test: transient provider faults are retried without switching credentials.
+    #[tokio::test]
+    async fn test_live_request_retries_transient_505_without_switching() {
+        let (base_url, seen_authorizations) = spawn_transient_provider().await;
+        let (proxy, session_api_key) = proxy_with_switching_session(base_url).await;
+
+        let response = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.payload["choices"][0]["message"]["content"], "ok");
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer primary-token".to_string()
             ]
         );
     }
