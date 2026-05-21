@@ -592,9 +592,12 @@ fn build_loop_driver_args(
     model: Option<&str>,
     api_url: &str,
 ) -> Vec<String> {
-    let cli_js = driver_dir.join("dist/cli.js");
+    // The cli.js path is forwarded verbatim to `node`, which accepts
+    // forward-slash paths on every platform. Normalize the separator so the
+    // produced argv is deterministic regardless of host OS.
+    let cli_js = driver_dir.join("dist/cli.js").display().to_string().replace('\\', "/");
     let mut args = vec![
-        cli_js.display().to_string(),
+        cli_js,
         "run".to_string(),
         "--workspace".to_string(),
         ".".to_string(),

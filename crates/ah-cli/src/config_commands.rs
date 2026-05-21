@@ -375,15 +375,21 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
         let xdg_config_home = temp.path().join("xdg-config");
+        // On Windows the user config dir is resolved from %APPDATA% when
+        // ~/.config does not exist, so isolate APPDATA as well.
+        let appdata = temp.path().join("appdata");
         std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&appdata)?;
         let _ah_home = EnvGuard::remove("AH_HOME");
         let _home = EnvGuard::set("HOME", &home);
         let _xdg_config_home = EnvGuard::set("XDG_CONFIG_HOME", &xdg_config_home);
+        let _appdata = EnvGuard::set("APPDATA", &appdata);
 
         let expected_config_path = config_core::paths::discover_paths(None).user;
         assert!(
             expected_config_path.starts_with(&xdg_config_home)
-                || expected_config_path.starts_with(&home),
+                || expected_config_path.starts_with(&home)
+                || expected_config_path.starts_with(&appdata),
             "user config path should come from temp HOME/config env, got {}",
             expected_config_path.display()
         );

@@ -906,6 +906,11 @@ mod tests {
         assert!(opencode.iter().any(|route| route.starts_with("opencode.ai=")));
     }
 
+    // Transparent request capture wraps agents with the raw-TLS MITM proxy,
+    // which serves its notification channel over a Unix-domain socket; the
+    // wrapper is therefore only configured on Unix (see
+    // `wrap_command_with_transparent_request_capture`).
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_recorder_notification_socket() {
@@ -949,6 +954,9 @@ mod tests {
         assert_eq!(recording_notification_socket("session"), socket);
     }
 
+    // Unix-only: transparent request capture wraps agents with the raw-TLS
+    // MITM proxy, whose notification channel is a Unix-domain socket.
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_short_default_notification_socket() {
@@ -996,6 +1004,9 @@ mod tests {
         );
     }
 
+    // Unix-only: transparent request capture wraps agents with the raw-TLS
+    // MITM proxy, whose notification channel is a Unix-domain socket.
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_agent_specific_ca_injection() {
@@ -1025,6 +1036,9 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--inject-codex-ca"));
     }
 
+    // Unix-only: transparent request capture wraps agents with the raw-TLS
+    // MITM proxy, whose notification channel is a Unix-domain socket.
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_node_connect_shim_for_cursor() {
@@ -1053,6 +1067,9 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--shim"));
     }
 
+    // Unix-only: transparent request capture wraps agents with the raw-TLS
+    // MITM proxy, whose notification channel is a Unix-domain socket.
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_injects_codex_specific_ca_env() {
@@ -1082,6 +1099,9 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--inject-codex-ca"));
     }
 
+    // Unix-only: transparent request capture wraps agents with the raw-TLS
+    // MITM proxy, whose notification channel is a Unix-domain socket.
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_passes_custom_upstream_ca_when_configured() {
