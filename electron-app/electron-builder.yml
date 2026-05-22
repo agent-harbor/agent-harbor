@@ -246,6 +246,38 @@ win:
       to: cli/ah_sandbox_interpose_shim.dll
       filter:
         - '**/*'
+    # Voice runtime assets (offline STT + TTS). Bundling these makes the voice
+    # features shippable to end users: `ah.exe` is built with the `voice`
+    # feature set (local-whisper + cloud-whisper + neural-vad-onnx), and
+    # ah-voice discovers these assets at `<resources>/voice-models/...`
+    # relative to the executable (crates/ah-voice/src/bundled.rs).
+    # See specs/Public/Packaging.md §Voice.
+    #
+    # Populated before electron-builder runs by `provision-voice-local-models`,
+    # invoked from the `build-electron-windows-x64` Justfile recipe.
+    #
+    # Whisper GGML model for offline STT. The base model (~141 MB) is bundled
+    # rather than tiny (~74 MB) or small (~466 MB) — base is the size/accuracy
+    # sweet spot for command dictation. ah-voice resolves it via
+    # model_manager::model_cache_dir() -> bundled whisper/ directory.
+    - from: ../resources/voice-models/whisper/ggml-base.bin
+      to: voice-models/whisper/ggml-base.bin
+      filter:
+        - '**/*'
+    # Piper TTS runtime: piper.exe plus its bundled ONNX Runtime
+    # (onnxruntime.dll), espeak-ng and phonemize DLLs, and espeak-ng-data.
+    # The Piper zip ships its own ONNX Runtime, so no separate ONNX Runtime
+    # DLL is needed for local TTS.
+    - from: ../resources/voice-models/piper/runtime/windows-x86_64
+      to: voice-models/piper/runtime/windows-x86_64
+      filter:
+        - '**/*'
+    # Piper voice model (en_US-lessac-medium) — the .onnx weights plus the
+    # .onnx.json voice config Piper requires alongside it.
+    - from: ../resources/voice-models/piper/voices
+      to: voice-models/piper/voices
+      filter:
+        - '**/*'
 
 nsis:
   oneClick: false

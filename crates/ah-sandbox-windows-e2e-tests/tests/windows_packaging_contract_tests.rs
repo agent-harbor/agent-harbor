@@ -63,6 +63,23 @@ const REQUIRED_WIN_BINARIES: &[&str] = &[
     "cli/ah_sandbox_interpose_shim.dll",
 ];
 
+/// Voice runtime assets the installer must bundle so `ah`'s voice features
+/// work for a fresh install with no extra setup.
+/// Sources:
+///   - specs/Public/Packaging.md §Voice
+///   - electron-app/electron-builder.yml win.extraResources
+///   - crates/ah-voice/src/bundled.rs (runtime discovery, relative to ah.exe)
+///
+/// Each entry is the `to:` bundle path of a `win.extraResources` declaration:
+///   - the Whisper GGML model for offline STT,
+///   - the Piper TTS runtime directory (piper.exe + its DLLs),
+///   - the Piper voice model directory (.onnx + .onnx.json).
+const REQUIRED_WIN_VOICE_RESOURCES: &[&str] = &[
+    "voice-models/whisper/ggml-base.bin",
+    "voice-models/piper/runtime/windows-x86_64",
+    "voice-models/piper/voices",
+];
+
 #[test]
 fn electron_builder_yml_declares_all_required_windows_binaries() {
     let yml = workspace_root().join("electron-app").join("electron-builder.yml");
@@ -90,6 +107,164 @@ fn electron_builder_yml_declares_all_required_windows_binaries() {
              win block:\n{}",
             needle,
             win_block
+        );
+    }
+}
+
+/// Read the `win:` block of electron-builder.yml.
+fn win_block(content: &str) -> &str {
+    let win_section_start = content
+        .find("\nwin:\n")
+        .expect("electron-builder.yml is missing a top-level `win:` section");
+    let after = &content[win_section_start + 1..];
+    let win_end = after
+        .find("\nnsis:\n")
+        .or_else(|| after.find("\nlinux:\n"))
+        .unwrap_or(after.len());
+    &after[..win_end]
+}
+
+#[test]
+fn electron_builder_yml_bundles_all_required_voice_resources() {
+    // The Windows installer must ship the voice runtime (Whisper model + Piper
+    // runtime + Piper voice), or `ah`'s voice features are dead weight for end
+    // users: ah.exe is built with the voice features compiled in but ah-voice
+    // can only find the model/Piper if they are physically in the package.
+    let yml = workspace_root().join("electron-app").join("electron-builder.yml");
+    let content = read(&yml);
+    let block = win_block(&content);
+
+    for resource in REQUIRED_WIN_VOICE_RESOURCES {
+        let needle = format!("to: {}", resource);
+        assert!(
+            block.contains(&needle),
+            "electron-builder.yml win.extraResources is missing required voice \
+             resource: expected `{}` in `win:` block. Without it the bundled \
+             voice runtime is incomplete and `ah voice` / `--voice-input` will \
+             fail on a fresh install.\n\nwin block:\n{}",
+            needle,
+            block
+        );
+    }
+}
+
+#[test]
+fn electron_builder_yml_bundles_a_whisper_model() {
+    // Lock in that *some* Whisper GGML model is bundled. The contract is the
+    // file presence, not the exact size tier — but the `from:` path must point
+    // into resources/voice-models/whisper/ where provision-voice-local-models
+    // places it and where ah-voice's model_manager looks.
+    let yml = workspace_root().join("electron-app").join("electron-builder.yml");
+    let content = read(&yml);
+    let block = win_block(&content);
+
+    assert!(
+        block.contains("from: ../resources/voice-models/whisper/ggml-") && block.contains(".bin"),
+        "electron-builder.yml win.extraResources does not bundle a Whisper \
+         GGML model from resources/voice-models/whisper/ — offline STT will \
+         have no model on a fresh install.\n\nwin block:\n{}",
+        block
+    );
+}
+
+#[test]
+fn justfile_provisions_voice_models_for_windows_electron_build() {
+    // The bundled voice assets live under resources/voice-models/, which is
+    // gitignored. If `build-electron-windows-x64` does not provision them
+    // first, electron-builder packages an empty/partial voice-models tree and
+    // the contract above passes statically while the real installer ships no
+    // voice runtime. Lock in that the build recipe populates them.
+    let p = workspace_root().join("Justfile");
+    let content = read(&p);
+
+    let start = content
+        .find("\nbuild-electron-windows-x64:")
+        .expect("Justfile is missing build-electron-windows-x64 recipe");
+    let after = &content[start..];
+    let end = after
+        .find("\n# ")
+        .or_else(|| after.find("\nbuild-electron-windows-nsis"))
+        .unwrap_or(after.len());
+    let recipe = &after[..end];
+
+    assert!(
+        recipe.contains("provision-voice-models-windows"),
+        "Justfile build-electron-windows-x64 does not depend on \
+         `provision-voice-models-windows`; resources/voice-models/ will be \
+         empty when electron-builder packages it, so the installer ships no \
+         voice runtime."
+    );
+
+    // The provisioning recipe itself must invoke the provisioning script.
+    let prov_start = content
+        .find("\nprovision-voice-models-windows:")
+        .expect("Justfile is missing the provision-voice-models-windows recipe");
+    let prov_after = &content[prov_start..];
+    let prov_end = prov_after
+        .find("\n# ")
+        .or_else(|| prov_after.find("\nbuild-electron-windows"))
+        .unwrap_or(prov_after.len());
+    let prov_recipe = &prov_after[..prov_end];
+    assert!(
+        prov_recipe.contains("provision-voice-local-models.py"),
+        "provision-voice-models-windows recipe does not invoke \
+         scripts/provision-voice-local-models.py"
+    );
+}
+
+#[test]
+fn justfile_builds_ah_cli_with_voice_features_for_windows() {
+    // ah.exe must be built with the voice features compiled in — otherwise the
+    // bundled model/Piper are unreachable: ah-voice's whisper-local backend is
+    // a hard error without `local-whisper`. The `voice` feature of ah-cli
+    // re-exposes local-whisper + cloud-whisper + neural-vad-onnx.
+    let p = workspace_root().join("Justfile");
+    let content = read(&p);
+
+    let start = content
+        .find("\nbuild-cli-windows-x64:")
+        .expect("Justfile is missing build-cli-windows-x64 recipe");
+    let after = &content[start..];
+    let end = after
+        .find("\n# ")
+        .or_else(|| after.find("\nbuild-electron-windows"))
+        .unwrap_or(after.len());
+    let recipe = &after[..end];
+
+    assert!(
+        recipe.contains("ah-cli/voice") || recipe.contains("--features voice"),
+        "Justfile build-cli-windows-x64 does not enable the `voice` feature \
+         for ah-cli; ah.exe will ship with no STT/VAD backend compiled in and \
+         the bundled Whisper model will be unusable."
+    );
+}
+
+#[test]
+fn provision_script_has_windows_package_voice_profile() {
+    // The `windows-package` provisioning profile is the source of truth for
+    // which voice assets the Windows installer bundles. It must exist and
+    // include the Whisper model + Piper Windows runtime + Piper voice.
+    let p = workspace_root().join("scripts").join("provision-voice-local-models.py");
+    let content = read(&p);
+
+    assert!(
+        content.contains("\"windows-package\""),
+        "provision-voice-local-models.py has no `windows-package` profile — \
+         `just provision-voice-models-windows` will fail and the installer \
+         will ship no voice runtime"
+    );
+    for asset in [
+        "whisper-base",
+        "piper-runtime-windows-x86_64",
+        "piper-lessac-medium-onnx",
+        "piper-lessac-medium-config",
+    ] {
+        let needle = format!("\"{}\"", asset);
+        assert!(
+            content.contains(&needle),
+            "provision-voice-local-models.py does not define the `{}` asset \
+             required by the windows-package voice bundle",
+            asset
         );
     }
 }
@@ -308,9 +483,7 @@ fn electron_builder_yml_configures_auto_update_publish() {
          is not configured for any platform (Windows W3 deliverable)"
     );
     // Provider must be set — the placeholder check ensures we don't strip it.
-    let publish_start = content
-        .find("\npublish:\n")
-        .expect("publish: block missing");
+    let publish_start = content.find("\npublish:\n").expect("publish: block missing");
     let publish_block = &content[publish_start..];
     assert!(
         publish_block.contains("provider:"),
@@ -394,11 +567,7 @@ fn actual_unpacked_build_has_required_binaries_when_present() {
     let mut cli_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&release_dir) {
         for e in entries.flatten() {
-            let cli = e
-                .path()
-                .join("win-unpacked")
-                .join("resources")
-                .join("cli");
+            let cli = e.path().join("win-unpacked").join("resources").join("cli");
             if cli.is_dir() {
                 cli_dirs.push(cli);
             }
@@ -428,14 +597,84 @@ fn actual_unpacked_build_has_required_binaries_when_present() {
                 binary,
                 path.display()
             );
-            let meta = std::fs::metadata(&path).unwrap_or_else(|e| {
-                panic!("could not stat {}: {}", path.display(), e)
-            });
+            let meta = std::fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("could not stat {}: {}", path.display(), e));
             assert!(
                 meta.len() > 0,
                 "win-unpacked binary {} is zero bytes",
                 path.display()
             );
+        }
+    }
+}
+
+/// When a real `win-unpacked` build directory is present, assert the bundled
+/// voice runtime assets are physically present too. Parity with
+/// `actual_unpacked_build_has_required_binaries_when_present`: only fires
+/// after `just build-electron-windows-x64`.
+#[test]
+fn actual_unpacked_build_has_required_voice_resources_when_present() {
+    let release_dir = workspace_root().join("electron-app").join("release");
+    if !release_dir.exists() {
+        eprintln!(
+            "release dir not present at {} — skipping physical voice-asset check",
+            release_dir.display()
+        );
+        return;
+    }
+
+    // Find any */win-unpacked/resources directory.
+    let mut resource_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&release_dir) {
+        for e in entries.flatten() {
+            let resources = e.path().join("win-unpacked").join("resources");
+            if resources.is_dir() {
+                resource_dirs.push(resources);
+            }
+        }
+    }
+
+    if resource_dirs.is_empty() {
+        eprintln!(
+            "no win-unpacked/resources directory found under {} — \
+             skipping physical voice-asset check",
+            release_dir.display()
+        );
+        return;
+    }
+
+    for resources in &resource_dirs {
+        for resource in REQUIRED_WIN_VOICE_RESOURCES {
+            let path = resources.join(resource);
+            assert!(
+                path.exists(),
+                "win-unpacked build is missing required voice resource {}: \
+                 expected to find {} on disk after \
+                 `just build-electron-windows-x64`. The voice runtime was not \
+                 bundled — `ah voice` will fail on a fresh install.",
+                resource,
+                path.display()
+            );
+            // A bundled model file must be non-empty; a Piper directory must
+            // contain at least one entry.
+            let meta = std::fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("could not stat {}: {}", path.display(), e));
+            if meta.is_file() {
+                assert!(
+                    meta.len() > 0,
+                    "win-unpacked voice resource {} is zero bytes",
+                    path.display()
+                );
+            } else {
+                let count = std::fs::read_dir(&path)
+                    .unwrap_or_else(|e| panic!("could not read {}: {}", path.display(), e))
+                    .count();
+                assert!(
+                    count > 0,
+                    "win-unpacked voice resource directory {} is empty",
+                    path.display()
+                );
+            }
         }
     }
 }

@@ -31,6 +31,7 @@ Every distributable artifact is composed from these components:
 | SwiftUI AgentHarbor.app     | Native SwiftUI application                | macOS (dev only) | Development playground; **not** shipped to end users                      |
 | AI coding agents            | Bundled codex, codex-acp, claude-code-acp | Linux, macOS     | Linux: separate package; macOS: in app bundle Resources                   |
 | ah-lib                      | Standard library of prompts and skills    | All              | Review agents, skills, workflow commands, agent system prompts            |
+| Voice runtime               | Whisper GGML model + Piper TTS runtime    | Windows          | Offline STT model + Piper exe/DLLs/voice; see [Voice](#voice-windows)     |
 | Shell completions           | bash/zsh/fish completions                 | All              | Generated via `clap_complete` at build time                               |
 
 ---
@@ -1293,19 +1294,27 @@ chosen installation directory, with the Electron app's auxiliary files in
   resources/
     ah-lib/                           # Standard library (review agents, skills, …)
     cli/
-      ah.exe                          # CLI with embedded webui
+      ah.exe                          # CLI with embedded webui + voice features
       llm-api-proxy.exe               # LLM API proxy
       agentfs-winfsp-host.exe         # AgentFS WinFsp adapter host
       ah_sandbox_interpose_shim.dll   # Sandbox interpose DLL (cdylib)
+    voice-models/                     # Bundled voice runtime — see §Voice
+      whisper/
+        ggml-base.bin                 # Offline Whisper STT model (~141 MB)
+      piper/
+        runtime/windows-x86_64/       # piper.exe + onnxruntime.dll + espeak-ng
+        voices/                       # en_US-lessac-medium.onnx + .onnx.json
     app.asar
     …
 ```
 
-The set of files in `resources/cli/` is locked in by an integration test
+The set of files in `resources/cli/` and `resources/voice-models/` is locked
+in by integration tests
 (`crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs`)
-which fails CI if any required entry is removed from the
-`win.extraResources` block of `electron-builder.yml` or from the
-`build-cli-windows-x64` Justfile recipe.
+which fail CI if any required entry is removed from the
+`win.extraResources` block of `electron-builder.yml`, from the
+`build-cli-windows-x64` Justfile recipe, or from the `windows-package`
+provisioning profile.
 
 ### WinFsp Dependency Handling
 
@@ -1332,6 +1341,66 @@ Both Windows installers detect WinFsp at install time:
   hard-block" behavior.
 
 Both checks are locked in by the packaging contract test
+(`windows_packaging_contract_tests.rs`).
+
+### Voice (Windows)
+
+The Windows package ships a working voice subsystem — both cloud and offline
+speech-to-text and offline text-to-speech — with no extra setup for the end
+user. See [Voice Backend System](Voice-Backend-System.md) and
+[Voice Local Backends](Voice-Local-Backends.status.md) for the subsystem
+design.
+
+**`ah.exe` is built with voice features compiled in.** The
+`build-cli-windows-x64` Justfile recipe builds `ah-cli` with `--features
+ah-cli/voice`. The `voice` feature of `ah-cli` re-exposes three `ah-voice`
+Cargo features:
+
+| `ah-voice` feature | Capability                          | Native dependency                       |
+| ------------------ | ----------------------------------- | --------------------------------------- |
+| `local-whisper`    | Offline STT (whisper.cpp)           | whisper.cpp built from source (CMake + libclang) — statically linked into `ah.exe` |
+| `cloud-whisper`    | Cloud STT via an HTTP transcription API | `reqwest` (no native lib)            |
+| `neural-vad-onnx`  | ONNX neural voice-activity detection | `ort` (ONNX Runtime crate)              |
+
+The Sherpa-ONNX backends (streaming ASR, Kokoro / Kitten TTS) are **not**
+included: per [Voice Backend System](Voice-Backend-System.md) they are opt-in
+"higher-quality local candidates", and `sherpa-onnx-sys`'s build script
+downloads unpinned native archives, which is unacceptable for a reproducible
+release build. The always-compiled `threshold-vad` backend provides VAD; the
+`neural-vad-onnx` feature links `ort` for forward compatibility.
+
+**The installer bundles the offline voice runtime** under
+`resources/voice-models/`:
+
+- **Whisper GGML model** — `ggml-base.bin` (~141 MB). The `base` tier is
+  bundled rather than `tiny` (~74 MB) or `small` (~466 MB): it is the
+  size/accuracy sweet spot for command dictation, and ~141 MB is modest next
+  to the Electron runtime. Offline STT works with no model download.
+- **Piper TTS runtime** — `piper.exe` plus its own ONNX Runtime
+  (`onnxruntime.dll`), espeak-ng / phonemize DLLs, and `espeak-ng-data`. Piper
+  is an external executable (not a Cargo feature). Because the Piper zip ships
+  its own ONNX Runtime, **no separate ONNX Runtime DLL is bundled**.
+- **Piper voice model** — `en_US-lessac-medium.onnx` plus its `.onnx.json`
+  config.
+
+These assets are downloaded and checksum-verified by
+`scripts/provision-voice-local-models.py` (the `windows-package` profile) into
+`resources/voice-models/` — a gitignored directory — before electron-builder
+packages it. `build-electron-windows-x64` depends on the
+`provision-voice-models-windows` recipe so the assets are always present at
+package time.
+
+**Runtime discovery.** `crates/ah-voice/src/bundled.rs` resolves the bundled
+assets relative to the executable: `ah.exe` is installed at
+`resources/cli/ah.exe`, so the voice runtime sits at `../voice-models` —
+`resources/voice-models/`. `model_manager::model_cache_dir()` returns the
+bundled `whisper/` directory when it exists (otherwise the per-user cache),
+and the Piper backend falls back to the bundled `piper.exe` / voice model.
+`default_local_model()` selects whichever Whisper model the package bundled.
+The `AH_VOICE_MODELS_DIR` environment variable overrides the location. This
+makes voice work for a fresh install, not just a developer checkout.
+
+The bundled voice resources are locked in by the packaging contract test
 (`windows_packaging_contract_tests.rs`).
 
 ### Code Signing
@@ -1386,7 +1455,10 @@ Linux AppImage, and Windows NSIS/MSI.
 | `electron-app/build-resources/customSign.cjs`              | Production code-signing hook (Azure Artifact Signing)        |
 | `scripts/sign-windows-local.sh`                            | Local build + sign + verify pipeline                         |
 | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS include, sign hook, publish |
-| `Justfile` `build-cli-windows-x64`                         | Builds `ah.exe`, `llm-api-proxy.exe`, `agentfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |
+| `Justfile` `build-cli-windows-x64`                         | Builds `ah.exe` (with `--features ah-cli/voice`), `llm-api-proxy.exe`, `agentfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |
+| `Justfile` `provision-voice-models-windows`                | Downloads + checksum-verifies the bundled voice runtime into `resources/voice-models/` |
+| `scripts/provision-voice-local-models.py` (`windows-package` profile) | Pinned URLs/checksums for the bundled Whisper model + Piper runtime/voice |
+| `crates/ah-voice/src/bundled.rs`                           | Resolves bundled voice assets relative to `ah.exe` at runtime |
 | `docs/contributors/getting-started-on-windows.md`          | Dev environment bootstrap (incl. WinFsp install)             |
 | `docs/contributors/how-to-set-up-production-code-signing.md` | Azure Artifact Signing setup                               |
 

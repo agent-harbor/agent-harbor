@@ -5442,14 +5442,21 @@ build-cli-linux-arm64:
 
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/
-#   - ah.exe                           (CLI with embedded webui)
+#   - ah.exe                           (CLI with embedded webui + voice)
 #   - agentfs-winfsp-host.exe          (AgentFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 # The interpose DLL is required for sandbox sessions per
 # specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components.
+#
+# `ah.exe` is built with `--features voice` (ah-cli `voice` = local-whisper +
+# cloud-whisper + neural-vad-onnx) so the shipped CLI has offline + cloud STT
+# and VAD compiled in. whisper.cpp (via whisper-rs) is built from source by the
+# DIY env's LLVM 21 (libclang) + the VS-bundled CMake exposed by msvc-env.ps1.
+# `--features` only applies to ah-cli; the other three packages have no such
+# feature, and cargo applies the flag to the package that defines it.
 build-cli-windows-x64:
-    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --package agentfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
 
 # ============================================================================
 # Electron Windows Desktop Application
@@ -5458,28 +5465,39 @@ build-cli-windows-x64:
 # Produces NSIS (.exe) and MSI installers.
 #
 # The Electron app bundles:
-#   - ah.exe (for spawning `ah webui` subprocess)
+#   - ah.exe (for spawning `ah webui` subprocess; voice features compiled in)
 #   - agentfs-winfsp-host.exe (WinFSP host)
+#   - Voice runtime: Whisper GGML model + Piper TTS runtime/voice (see below)
 #
 # Prerequisites:
 #   - Build CLI binaries: just build-cli-windows-x64
+#   - Provision voice models: just provision-voice-models-windows
+
+# Download/validate the voice runtime assets bundled into the Windows package.
+# electron-builder packages resources/voice-models/** into the installer's
+# resources/voice-models/ directory (see electron-app/electron-builder.yml
+# win.extraResources). The `windows-package` profile pulls the Whisper base
+# model + the Piper Windows runtime + the Piper Lessac voice model.
+provision-voice-models-windows:
+    @echo "Provisioning bundled voice models for the Windows package..."
+    python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile windows-package
 
 # Build Electron app for Windows x64 (NSIS + MSI)
-build-electron-windows-x64: electron-build-webui build-cli-windows-x64
+build-electron-windows-x64: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --win --x64
     @echo "Windows packages built in electron-app/release/"
 
 # Build Electron NSIS installer only for Windows x64
-build-electron-windows-nsis: electron-build-webui build-cli-windows-x64
+build-electron-windows-nsis: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron NSIS installer for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --win nsis --x64
     @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
-build-electron-windows-msi: electron-build-webui build-cli-windows-x64
+build-electron-windows-msi: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --win msi --x64

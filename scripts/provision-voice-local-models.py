@@ -210,6 +210,17 @@ PROFILES: dict[str, tuple[str, ...]] = {
     ),
     "generic-linux-runtime": ("piper-runtime-linux-x86_64",),
     "generic-windows-runtime": ("piper-runtime-windows-x86_64",),
+    # Assets bundled into the Windows desktop installer by electron-builder
+    # (electron-app/electron-builder.yml win.extraResources). Offline STT uses
+    # the Whisper base model; local TTS uses the Piper Windows runtime plus the
+    # Lessac voice model. `just build-electron-windows-x64` provisions this
+    # profile before electron-builder packages resources/voice-models/**.
+    "windows-package": (
+        "whisper-base",
+        "piper-runtime-windows-x86_64",
+        "piper-lessac-medium-onnx",
+        "piper-lessac-medium-config",
+    ),
 }
 
 
