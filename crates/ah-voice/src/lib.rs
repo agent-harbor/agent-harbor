@@ -9,6 +9,7 @@
 pub mod artifacts;
 pub mod backend;
 pub mod benchmark;
+pub mod bundled;
 pub mod call;
 pub mod capture;
 pub mod channel;
@@ -52,6 +53,10 @@ pub use benchmark::{
     SystemBenchmarkResourceSampler, VoiceBenchmarkCase, VoiceBenchmarkConfig,
     VoiceBenchmarkOptions, VoiceBenchmarkReport, VoiceBenchmarkRunReport, VoiceBenchmarkSuite,
     run_voice_benchmark, run_voice_benchmark_with_sampler,
+};
+pub use bundled::{
+    VOICE_MODELS_DIR_ENV, bundled_piper_executable, bundled_piper_voice_model,
+    bundled_voice_models_dir, bundled_whisper_dir,
 };
 pub use call::{
     ScriptedVoiceCallResponder, VoiceCallAgentReply, VoiceCallAssistantAudioEvent,

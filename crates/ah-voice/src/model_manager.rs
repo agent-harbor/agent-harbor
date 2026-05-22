@@ -183,10 +183,59 @@ pub fn model_metadata(model: WhisperModel) -> Option<&'static WhisperModelMetada
 }
 
 /// Get the default cache directory for Whisper models.
+///
+/// Resolution order:
+///   1. A Whisper model directory bundled with an installed Agent Harbor
+///      package (`resources/voice-models/whisper/`, discovered relative to the
+///      executable or via `AH_VOICE_MODELS_DIR`). This is what makes the
+///      bundled model in the Windows installer discoverable for a fresh
+///      install — without it, `ensure_model` would only look in the per-user
+///      cache and report the model as missing.
+///   2. The per-user cache directory (`<cache>/ah/whisper-models`), used by
+///      developer builds and by `ah voice transcribe` after a manual download.
 pub fn model_cache_dir() -> PathBuf {
+    if let Some(bundled) = crate::bundled::bundled_whisper_dir() {
+        return bundled;
+    }
+    per_user_model_cache_dir()
+}
+
+/// The per-user Whisper model cache directory (`<cache>/ah/whisper-models`).
+///
+/// Unlike [`model_cache_dir`] this never consults bundled assets, so it is the
+/// stable destination for `ah voice download`-style flows and download
+/// instructions.
+pub fn per_user_model_cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("ah/whisper-models")
+}
+
+/// Pick the local Whisper model the offline STT pipeline should use by
+/// default.
+///
+/// When Agent Harbor is installed from the desktop package, the installer
+/// bundles exactly one Whisper GGML model (`ggml-base.bin` by default — see
+/// `electron-app/electron-builder.yml`). Callers that do not have an explicit
+/// model in their voice config should use whichever model is actually present
+/// in the bundle, instead of unconditionally hard-coding [`WhisperModel::Tiny`]
+/// and then failing because only `ggml-base.bin` was shipped.
+///
+/// Resolution order:
+///   1. The largest bundled model that exists in the bundled `whisper/`
+///      directory (`small` > `base` > `tiny`), so a heavier bundled model is
+///      preferred when present.
+///   2. [`WhisperModel::Tiny`] — the historical default for developer builds
+///      where the model is fetched into the per-user cache on demand.
+pub fn default_local_model() -> WhisperModel {
+    if let Some(dir) = crate::bundled::bundled_whisper_dir() {
+        for model in [WhisperModel::Small, WhisperModel::Base, WhisperModel::Tiny] {
+            if dir.join(model.filename()).is_file() {
+                return model;
+            }
+        }
+    }
+    WhisperModel::Tiny
 }
 
 /// Get the path to a cached model, or None if not cached.

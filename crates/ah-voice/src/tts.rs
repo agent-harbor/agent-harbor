@@ -191,14 +191,26 @@ pub struct PiperTtsBackend {
 
 impl PiperTtsBackend {
     /// Create a backend from validated voice config.
+    ///
+    /// The Piper executable and voice model are resolved with this precedence:
+    ///   1. The explicit `runtime` / `model` paths from the voice config.
+    ///   2. `piper` on `PATH` / a configured model path.
+    ///   3. The Piper runtime and voice model bundled with an installed
+    ///      Agent Harbor package (see [`crate::bundled`]). This lets local TTS
+    ///      work for a fresh installer install with no extra setup.
     pub fn from_backend_definition(definition: &VoiceBackendDefinition) -> Self {
         Self {
             binary: definition
                 .runtime
                 .as_deref()
                 .map(PathBuf::from)
-                .or_else(|| find_on_path("piper")),
-            model_path: definition.model.as_deref().map(PathBuf::from),
+                .or_else(|| find_on_path("piper"))
+                .or_else(crate::bundled::bundled_piper_executable),
+            model_path: definition
+                .model
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(crate::bundled::bundled_piper_voice_model),
             voice: definition.voice.clone(),
         }
     }
@@ -210,8 +222,10 @@ impl PiperTtsBackend {
         voice: Option<String>,
     ) -> Self {
         Self {
-            binary: binary.or_else(|| find_on_path("piper")),
-            model_path,
+            binary: binary
+                .or_else(|| find_on_path("piper"))
+                .or_else(crate::bundled::bundled_piper_executable),
+            model_path: model_path.or_else(crate::bundled::bundled_piper_voice_model),
             voice,
         }
     }

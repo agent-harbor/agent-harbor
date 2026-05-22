@@ -39,9 +39,11 @@ impl VoiceChannel {
         let recorder = crate::recorder::AudioRecorder::new();
         let wav_data = recorder.record_duration(duration_secs)?;
 
-        // Transcription requires a model — check if available
+        // Transcription requires a model — check if available. Use whichever
+        // model the installed package bundled (falling back to tiny for
+        // developer builds that download into the per-user cache).
         let model_path =
-            crate::model_manager::ensure_model(crate::model_manager::WhisperModel::Tiny)?;
+            crate::model_manager::ensure_model(crate::model_manager::default_local_model())?;
 
         // We need the local-whisper feature for actual transcription
         #[cfg(feature = "local-whisper")]
