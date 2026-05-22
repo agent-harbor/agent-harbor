@@ -389,6 +389,10 @@ fn read_all_manifest_files(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_agentfs_snapshot_import_lazy_fetch() -> anyhow::Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!("AgentFS import mount tests require loaded macFUSE on macOS");
+    }
+
     let mut log = TestLog::new("snapshot-lazy-fetch");
     let temp = tempfile::tempdir()?;
     let source_workspace = create_workspace(&temp.path().join("source"))?;
@@ -457,6 +461,10 @@ async fn e2e_agentfs_snapshot_import_lazy_fetch() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_agentfs_import_lazy_fetch() -> anyhow::Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!("AgentFS import mount tests require loaded macFUSE on macOS");
+    }
+
     let mut log = TestLog::new("lazy-fetch");
     let temp = tempfile::tempdir()?;
     let source_workspace = create_workspace(&temp.path().join("source"))?;
@@ -538,6 +546,10 @@ async fn e2e_agentfs_import_lazy_fetch() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_agentfs_import_tamper_detection() -> anyhow::Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!("AgentFS import mount tests require loaded macFUSE on macOS");
+    }
+
     let mut log = TestLog::new("tamper-detection");
     let temp = tempfile::tempdir()?;
     let source_workspace = create_workspace(&temp.path().join("source"))?;
@@ -600,6 +612,10 @@ async fn e2e_agentfs_import_tamper_detection() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_agentfs_import_prefetch() -> anyhow::Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!("AgentFS import mount tests require loaded macFUSE on macOS");
+    }
+
     let mut log = TestLog::new("prefetch");
     let temp = tempfile::tempdir()?;
     let source_workspace = create_workspace(&temp.path().join("source"))?;

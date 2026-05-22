@@ -234,6 +234,10 @@ fn manifest_blob_sizes(manifest: &AgentFsManifestResponse) -> BTreeMap<String, u
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_agentfs_import_full_ahr_materialization() -> anyhow::Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!("AgentFS AHR import mount tests require loaded macFUSE on macOS");
+    }
+
     let mut log = TestLog::new("receiver-full-ahr");
     let temp = tempfile::tempdir()?;
     let source_server = server_for_temp(&temp.path().join("source")).await?;

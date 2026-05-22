@@ -258,6 +258,10 @@ fn run_ah_stdout(ah: &Path, ah_home: &Path, cwd: &Path, args: &[&str]) -> Result
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_cli_branch_share() -> Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!("AgentFS CLI share import tests require loaded macFUSE on macOS");
+    }
+
     let mut log = TestLog::new("branch-share");
     let temp = tempfile::tempdir()?;
     let ah_home = temp.path().join("ah-home");
