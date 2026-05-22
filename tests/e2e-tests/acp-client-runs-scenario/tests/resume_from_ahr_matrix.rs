@@ -761,7 +761,15 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
     );
     let mapped_tool_id = id.clone();
     assert_eq!(name, "Write");
-    let expected_path = workspace.join("src/utils.rs").to_string_lossy().into_owned();
+    // `ToolProfiles` canonicalizes the workspace root and joins components with
+    // the platform-native separator, so build the expectation the same way
+    // instead of hardcoding a forward slash (which would fail on Windows).
+    let expected_path = std::fs::canonicalize(&workspace)
+        .expect("canonicalize workspace")
+        .join("src")
+        .join("utils.rs")
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         input.get("file_path").and_then(serde_json::Value::as_str),
         Some(expected_path.as_str())

@@ -187,11 +187,17 @@ fn test_opencode_acp_command_matches_current_cli_and_isolates_xdg_dirs() {
     let home = PathBuf::from("/tmp/opencode-home");
     let command = opencode_acp_command(&config_path, &home);
 
-    assert!(command.contains("HOME=/tmp/opencode-home"));
-    assert!(command.contains("XDG_CONFIG_HOME=/tmp/opencode-home/.config"));
-    assert!(command.contains("XDG_DATA_HOME=/tmp/opencode-home/.local/share"));
-    assert!(command.contains("XDG_STATE_HOME=/tmp/opencode-home/.local/state"));
-    assert!(command.contains("OPENCODE_CONFIG=/tmp/opencode-config.jsonc"));
+    // Derive expected XDG paths via Path::join so the assertions use the
+    // platform-native separator (the helper joins with Path, not raw strings).
+    let xdg_config = home.join(".config").to_string_lossy().to_string();
+    let xdg_data = home.join(".local").join("share").to_string_lossy().to_string();
+    let xdg_state = home.join(".local").join("state").to_string_lossy().to_string();
+
+    assert!(command.contains(&format!("HOME={}", home.to_string_lossy())));
+    assert!(command.contains(&format!("XDG_CONFIG_HOME={xdg_config}")));
+    assert!(command.contains(&format!("XDG_DATA_HOME={xdg_data}")));
+    assert!(command.contains(&format!("XDG_STATE_HOME={xdg_state}")));
+    assert!(command.contains(&format!("OPENCODE_CONFIG={}", config_path.to_string_lossy())));
     assert!(command.contains("opencode-local acp"));
     assert!(command.contains("--print-logs"));
     assert!(
