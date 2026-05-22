@@ -483,7 +483,7 @@ fn resolve_emacs_with_magit(repo: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
             "--print-out-paths",
             "--impure",
             "--expr",
-            "let pkgs = import <nixpkgs> {}; in pkgs.symlinkJoin { name = \"emacs-magit-load-paths\"; paths = with pkgs.emacsPackages; [ magit magit-section transient with-editor compat llama seq ]; }",
+            "let pkgs = import <nixpkgs> {}; in pkgs.symlinkJoin { name = \"emacs-magit-load-paths\"; paths = with pkgs.emacsPackages; [ magit magit-section transient with-editor compat cond-let llama seq ]; }",
         ])
         .current_dir(repo)
         .output()
