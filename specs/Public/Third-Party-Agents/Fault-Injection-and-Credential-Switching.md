@@ -1,7 +1,7 @@
 ---
 title: Third-Party Agent Fault Injection and Credential Switching
 status: Draft
-last_updated: 2026-05-21
+last_updated: 2026-05-22
 ---
 
 # Third-Party Agent Fault Injection and Credential Switching
@@ -31,6 +31,16 @@ accounts immediately before each credential switch, so a running session can use
 added after launch and will stop using accounts that have been removed or disabled. This does not
 change the agent-specific capability model: the proxy still filters alternates to the same provider
 and auth mode so subscription credentials are not silently replaced by metered API keys.
+
+Product implementation note (2026-05-22): AH-managed agent homes are now part of the credential
+freshness model. Subscription agents may refresh local cached tokens during a session, and that
+refresh can invalidate the registry copy that was projected at launch. AH therefore keeps a
+persistent AH-owned home per agent family, records which `(agent, account)` owns the projected
+native credential file, re-imports a newer same-account home credential before launch, and passes
+the primary native credential path to the proxy's dynamic credential source. On a production
+credential fault, the proxy checks that home path first; a refreshed primary token is retried before
+the proxy rotates to another account. The design keeps the user's real HOME untouched while
+preserving third-party agents' own multi-session token-refresh behavior.
 
 ## Evidence Levels
 
@@ -428,6 +438,12 @@ The first productized slice has landed:
 - Regression tests cover Claude helper projection, settings merge behavior, stored Claude account
   projection, provider-specific proxy header construction for Qwen, OpenCode, Goose, and Gemini,
   subscription-vs-API-key alternate filtering, and proxy-side transient retry for HTTP 505.
+- As of 2026-05-22, stored-account projection is no longer a blind registry-to-home overwrite.
+  AH-managed native credential files are preserved and re-imported when they are newer than the
+  registry copy for the same projected account and still match the same provider/auth shape. The
+  proxy also reloads the primary account's AH-managed native credential path before switching to
+  alternates, so agent-side token refreshes can recover a credential fault without waiting for a
+  separate background import.
 
 This does not yet mean transparent MITM can handle every real production credential fault entirely
 inside the raw TLS proxy. The new Claude helper gives the running Claude process a documented
@@ -447,23 +463,31 @@ switch a running process after a production quota fault.
 
 ### Agent HOME Projection
 
-`build_agent_config()` materializes a selected stored account into the isolated agent HOME before
-launch:
+`build_agent_config()` materializes a selected stored account into the AH-managed agent HOME before
+launch. The home is persistent AH state, not a per-session throwaway directory. This is deliberate:
+subscription token refreshes happen through the third-party agent's native credential file, and
+discarding that file at session end can resurrect an expired registry token on the next launch.
 
-| Agent/account path                     | Current projection behavior                                                                                                                                         | On-the-fly implication                                                                                              |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Claude stored account                  | Writes registry JSON to `$HOME/.claude/.credentials.json`, projects that path through `AH_CLAUDE_CREDENTIALS_JSON_FILE`, and installs an AH-managed `apiKeyHelper`. | Dynamic helper can pick up a switched token during retries, with one stale retry observed in Claude Code `2.1.137`. |
-| Codex stored account                   | Writes registry JSON to `$HOME/.codex/auth.json`.                                                                                                                   | Static copy; registry changes do not update a running process.                                                      |
-| Cursor stored account                  | Writes registry JSON to `$HOME/.cursor/credentials.json`.                                                                                                           | Static copy; installed Cursor materialized file-backed auth for an active run.                                      |
-| Other stored accounts                  | Writes registry JSON under `$HOME/.credentials/<agent>.json`.                                                                                                       | Only useful if that agent actually reads this generic path.                                                         |
-| Claude ambient fallback                | Symlinks/copies real-home Claude credential files into session HOME and refreshes expired OAuth before launch.                                                      | Better for token refresh, but not a general registry-account switch.                                                |
-| Codex/OpenCode/Gemini ambient fallback | Copies current real-home files into session HOME.                                                                                                                   | Static copy for the running process.                                                                                |
+| Agent/account path                     | Current projection behavior                                                                                                                                                                | On-the-fly implication                                                                                                                      |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude stored account                  | Projects the selected account to `$HOME/.claude/.credentials.json`, records a projection marker, preserves newer same-account home credentials, and installs an AH-managed `apiKeyHelper`. | Dynamic helper can pick up a switched token during retries, with one stale retry observed in Claude Code `2.1.137`.                         |
+| Codex stored account                   | Projects the selected account to `$HOME/.codex/auth.json`, records a projection marker, and re-imports newer same-account home credentials before launch.                                  | Static for the running process, but native token refreshes survive into the next session and are visible to the proxy on credential faults. |
+| Cursor stored account                  | Projects the selected account to `$HOME/.cursor/credentials.json`, records a projection marker, and re-imports newer same-account home credentials before launch.                          | Static for the running process; fixed-version proxy impersonation should read refreshed home credentials before rotating.                   |
+| Other stored accounts                  | Projects registry JSON under `$HOME/.credentials/<agent>.json`, with the same marker and freshness rules.                                                                                  | Only useful if that agent actually reads this generic path; proxy-side auth remains the reliable active-run path.                           |
+| Claude ambient fallback                | Symlinks/copies real-home Claude credential files into session HOME and refreshes expired OAuth before launch.                                                                             | Better for token refresh, but not a general registry-account switch.                                                                        |
+| Codex/OpenCode/Gemini ambient fallback | Copies current real-home files into session HOME.                                                                                                                                          | Static copy for the running process.                                                                                                        |
 
 Therefore dynamic credential-file switching needs a session credential projector per supported
 agent. The first implemented projector is Claude's AH-managed `apiKeyHelper`; other agents still
 require proxy-side auth unless a future probe proves safe reread behavior. Updating
 `ah-credentials` registry files alone is not enough because running agents generally do not watch
 the registry.
+
+Projection markers matter for multi-account safety. If a persistent home was last projected for a
+different account, the next launch projects the requested registry credential instead of treating
+that home credential as fresh data for the wrong account. If the marker is missing and multiple
+active accounts exist for the agent, AH prefers the registry copy until the home has been marked by
+a launch under the new projection scheme.
 
 ### LLM API Proxy Switching
 
@@ -520,13 +544,16 @@ terminal credential faults to the local agent. The safe handling path is:
 4. Update the selected account's credential health. Temporary account exhaustion should make that
    account ineligible until the provider reset timestamp; permanent auth failure should mark it
    expired or errored.
-5. Select a healthy alternate account for the same agent/provider/model entitlement.
-6. Choose the recovery mechanism:
+5. Reload the selected account's native credential file from AH's managed agent home. If it is a
+   refreshed same-account credential with the same provider/auth/billing shape, re-import it and
+   retry with that credential before rotating accounts.
+6. Select a healthy alternate account for the same agent/provider/model entitlement.
+7. Choose the recovery mechanism:
    - Proxy-auth path: rebuild auth in the proxy and retry upstream before any response reaches the
      local agent.
    - Dynamic reread path: atomically update the running session credential file, then return an
      agent-specific retry-triggering synthetic fault.
-7. Emit a credential-switch event with from/to account labels, redacted credential fingerprints,
+8. Emit a credential-switch event with from/to account labels, redacted credential fingerprints,
    trigger status/code, retry count, and final outcome.
 
 The proxy-auth path is the more reliable default because it does not depend on whether the agent

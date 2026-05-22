@@ -93,6 +93,7 @@ Goal: Implement the Credentials Management system described in [Credentials-Mana
   - [x] `ah agent start --account` flag for credential selection
   - [x] Account implies agent type derivation
   - [x] Credential copying to agent HOME with proper permissions
+  - [x] Persistent AH-managed agent homes preserve same-account native token refreshes and re-import newer home credentials into the registry before launch
   - [x] `ah health` credential status reporting (per-agent counts, per-account status, recommendations)
 - **Verification:**
   - [x] Integration tests for `ah agent start` selecting correct account across combinations of flags/config/defaults.
@@ -238,6 +239,10 @@ When a user has multiple accounts for the same agent (e.g., two Claude Max subsc
     at the resolved Agent Harbor credentials storage directory. On each credential fault, the proxy
     must reload active compatible accounts before deciding that credentials are exhausted, so
     accounts added, removed, disabled, or re-authenticated after launch affect the running session.
+  - As of 2026-05-22, the dynamic source also points at the primary account's native credential
+    file in AH's managed agent home. On a credential fault, the proxy reloads that file first so a
+    third-party agent's in-session token refresh can be retried and re-imported before AH switches
+    to another compatible account.
   - Add retry logic in `send_provider_request`: on receiving 401 (unauthorized), 403 (forbidden), or 429 (rate limited) responses that indicate credential-level exhaustion (not transient server errors), rotate to the next credential set in the list before retrying the request.
   - Define a clear error classification: distinguish between credential errors (switch account) vs. transient errors (backoff and retry with same credential) vs. permanent errors (propagate to caller).
   - Emit structured log events when credential switching occurs, including the account name switched from/to and the trigger error code.

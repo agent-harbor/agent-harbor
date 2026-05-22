@@ -324,13 +324,62 @@ fn resolve_account(
 
 **Note**: Since the same account name can exist for different agents, the `--agent` flag is required to disambiguate. The account name alone is not sufficient for lookup.
 
+### AH-Managed Agent Homes and Subscription Token Refresh
+
+As of 2026-05-22, isolated runtime homes are not treated as throwaway session scratch space. Agent
+Harbor uses a persistent AH-managed home for each third-party agent family under
+`$AH_HOME/agents/<agent>/` while still keeping the user's real HOME out of the write path.
+
+The rationale is credential freshness. Subscription-based agents commonly refresh local cached
+access and refresh tokens during ordinary operation, and that refresh may invalidate the previous
+token. If AH launched every session from a fresh home populated only from the credential registry,
+then a valid token refresh performed by the third-party agent could be lost when the session ends.
+The next launch would copy the older registry payload into the new home and may start with an
+already invalid credential. A background file watcher or end-of-session import is not sufficient by
+itself because a new session can start immediately after the agent writes refreshed credentials and
+before AH has noticed the change.
+
+The persistent AH-managed home solves that race while preserving the original isolation goals:
+
+- The real user HOME is still protected. Third-party agents write token refreshes, settings, and
+  native session files under AH-owned state, not into `~/.codex`, `~/.claude`, `~/.config/cursor`,
+  or other host locations.
+- The native credential file in the AH-managed home is allowed to carry forward the agent's own
+  multi-session token refresh behavior.
+- Native session transcripts remain redundant with AHR capture and should be pruned from the
+  AH-managed home after supervised sessions where AH regains control. Credential files, account
+  projection markers, and minimal agent configuration must be preserved.
+
+Credential authority rules:
+
+1. On first launch for an account, AH projects the selected registry credential into the agent's
+   native credential path in the AH-managed home.
+2. AH writes a projection marker recording the `(agent, account)` that owns that native credential
+   file. When another account is selected later, the marker causes registry credentials for the new
+   account to be projected instead of accidentally reusing the previous account's refreshed token.
+3. On later launches of the same marked account, if the AH-managed native credential file is newer
+   than the registry copy and has the same provider/auth/billing shape, AH treats the home copy as
+   authoritative and re-imports it into the credential registry before launch.
+4. If the registry copy is newer, such as after `ah credentials reauth` or `ah credentials import`,
+   AH projects the registry copy into the persistent home.
+5. When the proxy observes a production credential fault, it checks the primary account's native
+   credential file in the AH-managed home before switching accounts. If the third-party agent has
+   refreshed the primary token since launch, that refreshed primary credential is retried and
+   re-imported into the registry. Only then does the proxy rotate to a compatible alternate.
+
+This design means AH does not need to trust a stale registry snapshot when the third-party agent has
+already refreshed its own subscription tokens. It also avoids relying on host-home symlinks or
+custom provider configuration, both of which can bypass normal subscription-handling paths.
+
 ## Runtime Credential Switching
 
-As of 2026-05-21, credential selection has two runtime layers:
+As of 2026-05-22, credential selection has three runtime layers:
 
 1. **Session-start selection** chooses the initial stored account using explicit `--account`, config
    defaults, recency, round-robin, or highest-limit telemetry.
-2. **Runtime switching** handles production provider faults after a session is already running.
+2. **Persistent-home refresh import** reconciles the selected account's native credential file from
+   AH's managed agent home before launch and before proxy credential rotation.
+3. **Runtime switching** handles production provider faults after a session is already running.
    Agent Harbor must choose one of three mechanisms per agent/version:
    - **Proxy-side auth switching**: the proxy rebuilds provider authentication with an alternate
      account and retries upstream without forwarding the credential fault to the local agent.
@@ -347,6 +396,12 @@ can therefore be used by a running agent session, and removed, inactive, incompa
 accounts are excluded before retrying the production request. A credential is considered attempted
 by account label plus a hash of the auth headers, so re-authenticating the same account with a
 fresh token can make it eligible again without logging or exposing the secret.
+
+As of 2026-05-22, that dynamic credential source also includes the primary account's native
+credential path in the AH-managed agent home. On a credential fault, the proxy reloads that path
+first. A refreshed primary credential is modeled as a new attempt for the same account label because
+the auth-header fingerprint changes; an unchanged stale credential remains marked failed and the
+proxy proceeds to compatible alternates.
 
 The production code exposes this contract through
 `AgentSoftware::credential_switching_capability()`. That capability is intentionally
@@ -439,15 +494,19 @@ For every supported third-party agent version bump:
 5. While the transparent proxy session is already running, add a compatible account, remove an
    account, and re-authenticate an account with the same name; verify that the next credential
    fault observes the updated registry and preserves provider/auth/billing compatibility.
-6. For open-source agents, review the local source for credential loading, client construction,
+6. While a transparent proxy session is already running, let or simulate the third-party agent
+   refreshing the native credential file in AH's managed home; verify that the next launch and the
+   next proxy credential fault both prefer the refreshed home credential for the same projected
+   account and do not apply it to another account.
+7. For open-source agents, review the local source for credential loading, client construction,
    retry classification, and provider SDK defaults.
-7. For closed-source agents, compare request headers, auth placement, user agent, endpoints, and
+8. For closed-source agents, compare request headers, auth placement, user agent, endpoints, and
    retry timing to the previous fixed-version impersonation profile.
-8. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
+9. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
    the same change as any code or config that depends on the new behavior.
-9. Add or update automated regression tests for provider detection, alternate filtering, billing
-   model preservation, header construction, credential projection, transient retry, credential
-   switching, and fail-closed behavior before enabling the capability in production.
+10. Add or update automated regression tests for provider detection, alternate filtering, billing
+    model preservation, header construction, credential projection, transient retry, credential
+    switching, and fail-closed behavior before enabling the capability in production.
 
 ## TUI Integration
 
@@ -549,7 +608,10 @@ Recommendations:
 - **Master key management**: PBKDF2-derived keys with configurable rounds per encrypted account
 - **Interactive unlock**: Encrypted accounts require passphrase entry on first use per session
 - **Key rotation**: Support for credential re-encryption with new keys for individual accounts
-- **Memory safety**: Credentials decrypted only in memory, zeroed after use. When credentials are written to disk to provision agent sessions, we make sure to properly clean them up at the end of the session.
+- **Memory safety**: Credentials decrypted only in memory where possible and zeroed after use.
+  Runtime credential files for stored accounts persist only inside AH-managed agent homes so
+  third-party token refreshes survive across sessions; temporary acquisition homes are cleaned up,
+  and redundant native session transcripts should be pruned after supervised sessions.
 
 ### Access Control
 

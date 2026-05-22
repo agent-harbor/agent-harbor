@@ -112,6 +112,35 @@ struct ProxyCredentialSessionMaterials {
     dynamic_credential_source: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Clone)]
+enum StoredAccountCredentialOrigin {
+    Registry,
+    AgentHome(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+struct StoredAccountCredentialMaterial {
+    credentials: serde_json::Value,
+    origin: StoredAccountCredentialOrigin,
+}
+
+struct AgentHomeCredentialCandidate<'a> {
+    registry_credentials: &'a serde_json::Value,
+    agent_home_credentials: &'a serde_json::Value,
+    agent_home: &'a Path,
+    agent_home_credential_path: &'a Path,
+    registry_credential_path: &'a Path,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AgentHomeCredentialProjection {
+    schema_version: u8,
+    agent: AgentSoftware,
+    account_name: String,
+    credential_path: PathBuf,
+    projected_at: String,
+}
+
 /// Agent Harbor isolation directory path patterns.
 ///
 /// These patterns identify paths that are already within an Agent Harbor
@@ -1766,12 +1795,23 @@ impl AgentStartArgs {
             .storage_dir()
             .context("Failed to resolve credential storage path for proxy dynamic switching")?;
 
+        let primary_credential_path = if self.home_isolation.enabled() {
+            let agent_home = self.build_home_dir(primary_account.agent)?;
+            Some(Self::agent_home_credential_path(
+                &agent_home,
+                primary_account.agent,
+            ))
+        } else {
+            None
+        };
+
         Ok(json!({
             "agent": primary_account.agent,
             "primary_account_name": primary_account.name.clone(),
             "provider_name": provider_kind.name(),
             "auth_mode": Self::proxy_auth_mode_str(auth_mode),
             "credentials_storage_path": credentials_storage_path,
+            "primary_credential_path": primary_credential_path,
         }))
     }
 
@@ -1855,19 +1895,19 @@ impl AgentStartArgs {
         credentials_config: &ah_credentials::CredentialsConfig,
         account: &ah_credentials::Account,
     ) -> anyhow::Result<Option<(ProxyProviderKind, AgentCredentialInfo)>> {
-        let credentials =
-            ah_credentials::storage::read_account_credentials(credentials_config, account, None)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to read credentials for stored account '{}'",
-                        account.name
-                    )
-                })?;
+        let material = self
+            .read_stored_account_credentials_for_launch(credentials_config, account)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to read credentials for stored account '{}'",
+                    account.name
+                )
+            })?;
 
         Ok(Self::proxy_credential_from_stored_credentials(
             account.agent,
-            &credentials,
+            &material.credentials,
         ))
     }
 
@@ -2677,80 +2717,401 @@ impl AgentStartArgs {
         Ok(config)
     }
 
-    /// Copy credentials from the registry to the agent's home directory.
+    /// Path to the native credential file inside an AH-managed agent HOME.
+    fn agent_home_credential_relative_path(agent: AgentSoftware) -> PathBuf {
+        match agent {
+            AgentSoftware::Claude => PathBuf::from(".claude/.credentials.json"),
+            AgentSoftware::Codex => PathBuf::from(".codex/auth.json"),
+            AgentSoftware::CursorCli => PathBuf::from(".cursor/credentials.json"),
+            AgentSoftware::Copilot => PathBuf::from(".config/github-copilot/hosts.json"),
+            _ => PathBuf::from(format!(".credentials/{}.json", agent.cli_arg())),
+        }
+    }
+
+    fn agent_home_credential_path(agent_home: &Path, agent: AgentSoftware) -> PathBuf {
+        agent_home.join(Self::agent_home_credential_relative_path(agent))
+    }
+
+    fn agent_home_projection_marker_path(agent_home: &Path) -> PathBuf {
+        agent_home.join(".agent-harbor").join("credential-projection.json")
+    }
+
+    async fn read_agent_home_projection_marker(
+        agent_home: &Path,
+    ) -> anyhow::Result<Option<AgentHomeCredentialProjection>> {
+        let marker_path = Self::agent_home_projection_marker_path(agent_home);
+        let content = match tokio::fs::read_to_string(&marker_path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                tracing::warn!(
+                    path = %marker_path.display(),
+                    error = %error,
+                    "Could not read agent-home credential projection marker"
+                );
+                return Ok(None);
+            }
+        };
+
+        match serde_json::from_str(&content) {
+            Ok(marker) => Ok(Some(marker)),
+            Err(error) => {
+                tracing::warn!(
+                    path = %marker_path.display(),
+                    error = %error,
+                    "Ignoring malformed agent-home credential projection marker"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    async fn write_agent_home_projection_marker(
+        agent_home: &Path,
+        account: &ah_credentials::Account,
+        credential_path: &Path,
+    ) -> anyhow::Result<()> {
+        let marker_path = Self::agent_home_projection_marker_path(agent_home);
+        if let Some(parent) = marker_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let marker = AgentHomeCredentialProjection {
+            schema_version: 1,
+            agent: account.agent,
+            account_name: account.name.clone(),
+            credential_path: credential_path
+                .strip_prefix(agent_home)
+                .unwrap_or(credential_path)
+                .to_path_buf(),
+            projected_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let content = serde_json::to_string_pretty(&marker)
+            .context("Failed to serialize agent-home credential projection marker")?;
+        tokio::fs::write(&marker_path, content).await.with_context(|| {
+            format!(
+                "Failed to write agent-home credential projection marker '{}'",
+                marker_path.display()
+            )
+        })?;
+        Self::set_owner_read_write_permissions(&marker_path).await?;
+        Ok(())
+    }
+
+    fn projection_marker_matches_account(
+        marker: &AgentHomeCredentialProjection,
+        account: &ah_credentials::Account,
+    ) -> bool {
+        marker.schema_version == 1
+            && marker.agent == account.agent
+            && marker.account_name == account.name
+            && marker.credential_path == Self::agent_home_credential_relative_path(account.agent)
+    }
+
+    async fn set_owner_read_write_permissions(path: &Path) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = tokio::fs::metadata(path).await?.permissions();
+            perms.set_mode(0o600);
+            tokio::fs::set_permissions(path, perms).await?;
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+
+        Ok(())
+    }
+
+    async fn read_json_file_if_present(path: &Path) -> anyhow::Result<Option<serde_json::Value>> {
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to read credential file '{}'", path.display())
+                });
+            }
+        };
+
+        let json = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "Credential file '{}' exists but does not contain valid JSON",
+                path.display()
+            )
+        })?;
+        Ok(Some(json))
+    }
+
+    async fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
+        tokio::fs::metadata(path).await.ok()?.modified().ok()
+    }
+
+    async fn has_multiple_active_accounts_for_agent(
+        credentials_config: &ah_credentials::CredentialsConfig,
+        account: &ah_credentials::Account,
+    ) -> bool {
+        let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
+        if let Err(error) = registry.load().await {
+            tracing::warn!(
+                account = %account.name,
+                agent = ?account.agent,
+                error = %error,
+                "Could not load credential registry while checking agent-home credential ownership"
+            );
+            return false;
+        }
+
+        registry.active_accounts_for_agent(&account.agent).await.len() > 1
+    }
+
+    fn credential_shapes_compatible(
+        agent: AgentSoftware,
+        registry_credentials: &serde_json::Value,
+        agent_home_credentials: &serde_json::Value,
+    ) -> bool {
+        match (
+            Self::proxy_credential_from_stored_credentials(agent, registry_credentials),
+            Self::proxy_credential_from_stored_credentials(agent, agent_home_credentials),
+        ) {
+            (
+                Some((registry_provider, registry_credential)),
+                Some((home_provider, home_credential)),
+            ) => Self::proxy_alternate_is_compatible(
+                registry_provider,
+                registry_credential.auth_mode,
+                home_provider,
+                home_credential.auth_mode,
+            ),
+            // For agents whose stored credential shape is not proxy-compatible,
+            // fall back to the projection marker and mtime rules. This preserves
+            // agent-native refreshes without pretending the proxy can use them.
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    async fn should_prefer_agent_home_credentials(
+        credentials_config: &ah_credentials::CredentialsConfig,
+        account: &ah_credentials::Account,
+        candidate: AgentHomeCredentialCandidate<'_>,
+    ) -> anyhow::Result<bool> {
+        if candidate.registry_credentials == candidate.agent_home_credentials {
+            return Ok(false);
+        }
+
+        match Self::read_agent_home_projection_marker(candidate.agent_home).await? {
+            Some(marker) if !Self::projection_marker_matches_account(&marker, account) => {
+                tracing::debug!(
+                    account = %account.name,
+                    marker_account = %marker.account_name,
+                    agent = ?account.agent,
+                    "Agent-home credentials belong to another projected account; registry credentials will be projected"
+                );
+                return Ok(false);
+            }
+            Some(_) => {}
+            None => {
+                if Self::has_multiple_active_accounts_for_agent(credentials_config, account).await {
+                    tracing::debug!(
+                        account = %account.name,
+                        agent = ?account.agent,
+                        "Agent-home credential projection marker is missing and multiple active accounts exist; registry credentials will be projected"
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+
+        if !Self::credential_shapes_compatible(
+            account.agent,
+            candidate.registry_credentials,
+            candidate.agent_home_credentials,
+        ) {
+            tracing::warn!(
+                account = %account.name,
+                agent = ?account.agent,
+                "Ignoring newer-looking agent-home credentials because their provider/auth shape differs from the registry account"
+            );
+            return Ok(false);
+        }
+
+        let Some(home_mtime) = Self::modified_time(candidate.agent_home_credential_path).await
+        else {
+            return Ok(false);
+        };
+        let Some(registry_mtime) = Self::modified_time(candidate.registry_credential_path).await
+        else {
+            return Ok(false);
+        };
+
+        if home_mtime <= registry_mtime {
+            return Ok(false);
+        }
+
+        if account.encrypted {
+            tracing::warn!(
+                account = %account.name,
+                agent = ?account.agent,
+                storage = %credentials_config.storage_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "<unresolved>".to_string()),
+                "Agent-home credentials are newer than encrypted registry credentials, but automatic re-import requires an unlock passphrase; using them for this launch only"
+            );
+            return Ok(true);
+        }
+
+        ah_credentials::storage::write_account_credentials(
+            credentials_config,
+            account,
+            candidate.agent_home_credentials,
+            None,
+            None,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to re-import refreshed credentials from '{}' into account '{}'",
+                candidate.agent_home_credential_path.display(),
+                account.name
+            )
+        })?;
+
+        tracing::info!(
+            account = %account.name,
+            agent = ?account.agent,
+            source = %candidate.agent_home_credential_path.display(),
+            "Re-imported refreshed credentials from AH-managed agent home"
+        );
+
+        Ok(true)
+    }
+
+    async fn read_stored_account_credentials_for_launch(
+        &self,
+        credentials_config: &ah_credentials::CredentialsConfig,
+        account: &ah_credentials::Account,
+    ) -> anyhow::Result<StoredAccountCredentialMaterial> {
+        let registry_credentials =
+            ah_credentials::storage::read_account_credentials(credentials_config, account, None)
+                .await
+                .context("Failed to read credentials from registry")?;
+        let registry_credential_path = ah_credentials::storage::credential_file_path(
+            credentials_config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+        )
+        .context("Failed to resolve registry credential file path")?;
+
+        if !self.home_isolation.enabled() {
+            return Ok(StoredAccountCredentialMaterial {
+                credentials: registry_credentials,
+                origin: StoredAccountCredentialOrigin::Registry,
+            });
+        }
+
+        let agent_home = self.build_home_dir(account.agent)?;
+        let agent_home_credential_path =
+            Self::agent_home_credential_path(&agent_home, account.agent);
+        let agent_home_credentials = match Self::read_json_file_if_present(
+            &agent_home_credential_path,
+        )
+        .await
+        {
+            Ok(Some(credentials)) => credentials,
+            Ok(None) => {
+                return Ok(StoredAccountCredentialMaterial {
+                    credentials: registry_credentials,
+                    origin: StoredAccountCredentialOrigin::Registry,
+                });
+            }
+            Err(error) => {
+                tracing::warn!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    path = %agent_home_credential_path.display(),
+                    error = %error,
+                    "Ignoring unreadable AH-managed agent-home credentials and projecting registry credentials"
+                );
+                return Ok(StoredAccountCredentialMaterial {
+                    credentials: registry_credentials,
+                    origin: StoredAccountCredentialOrigin::Registry,
+                });
+            }
+        };
+
+        if Self::should_prefer_agent_home_credentials(
+            credentials_config,
+            account,
+            AgentHomeCredentialCandidate {
+                registry_credentials: &registry_credentials,
+                agent_home_credentials: &agent_home_credentials,
+                agent_home: &agent_home,
+                agent_home_credential_path: &agent_home_credential_path,
+                registry_credential_path: &registry_credential_path,
+            },
+        )
+        .await?
+        {
+            return Ok(StoredAccountCredentialMaterial {
+                credentials: agent_home_credentials,
+                origin: StoredAccountCredentialOrigin::AgentHome(agent_home_credential_path),
+            });
+        }
+
+        Ok(StoredAccountCredentialMaterial {
+            credentials: registry_credentials,
+            origin: StoredAccountCredentialOrigin::Registry,
+        })
+    }
+
+    /// Project credentials from the registry to the agent's home directory.
     ///
-    /// This writes the stored credentials to the appropriate location in the agent's
-    /// home directory so the agent can use them for authentication.
+    /// If the same AH-managed home already contains a newer credential file for
+    /// the same projected account, the home copy is treated as authoritative and
+    /// re-imported into the registry. This preserves token refreshes performed by
+    /// third-party agents during earlier sessions while still keeping writes out
+    /// of the user's real HOME.
     async fn copy_registry_credentials(
         &self,
         account: &ah_credentials::Account,
         agent_home: &Path,
     ) -> anyhow::Result<PathBuf> {
-        use ah_credentials::storage::read_account_credentials;
         use tokio::fs;
 
         let credentials_config = self.load_credentials_config()?;
+        let material = self
+            .read_stored_account_credentials_for_launch(&credentials_config, account)
+            .await?;
 
-        // Read credentials from the registry (without passphrase for now - encrypted accounts
-        // would need passphrase handling via keychain or prompt)
-        let credentials = read_account_credentials(&credentials_config, account, None)
-            .await
-            .context("Failed to read credentials from registry")?;
+        let target_path = Self::agent_home_credential_path(agent_home, account.agent);
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
 
-        // Determine the target path based on agent type
-        let target_path = match account.agent {
-            AgentSoftware::Claude => {
-                let claude_dir = agent_home.join(".claude");
-                fs::create_dir_all(&claude_dir).await?;
-                claude_dir.join(".credentials.json")
-            }
-            AgentSoftware::Codex => {
-                // Codex stores credentials in a different location
-                let codex_dir = agent_home.join(".codex");
-                fs::create_dir_all(&codex_dir).await?;
-                codex_dir.join("auth.json")
-            }
-            AgentSoftware::CursorCli => {
-                let cursor_dir = agent_home.join(".cursor");
-                fs::create_dir_all(&cursor_dir).await?;
-                cursor_dir.join("credentials.json")
-            }
-            AgentSoftware::Copilot => {
-                // Copilot uses XDG directories or similar
-                let copilot_dir = agent_home.join(".config").join("github-copilot");
-                fs::create_dir_all(&copilot_dir).await?;
-                copilot_dir.join("hosts.json")
+        match material.origin {
+            StoredAccountCredentialOrigin::AgentHome(path) if path == target_path => {
+                Self::set_owner_read_write_permissions(&target_path).await?;
             }
             _ => {
-                // For other agents, use a generic location
-                let agent_dir = agent_home.join(".credentials");
-                fs::create_dir_all(&agent_dir).await?;
-                agent_dir.join(format!("{}.json", account.agent.cli_arg()))
+                let credentials_json = serde_json::to_string_pretty(&material.credentials)
+                    .context("Failed to serialize credentials")?;
+
+                fs::write(&target_path, credentials_json)
+                    .await
+                    .context("Failed to write credentials to agent home")?;
+                Self::set_owner_read_write_permissions(&target_path).await?;
             }
-        };
-
-        // Write credentials to target path
-        let credentials_json = serde_json::to_string_pretty(&credentials)
-            .context("Failed to serialize credentials")?;
-
-        fs::write(&target_path, credentials_json)
-            .await
-            .context("Failed to write credentials to agent home")?;
-
-        // Set restrictive permissions on Unix
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&target_path).await?.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&target_path, perms).await?;
         }
+
+        Self::write_agent_home_projection_marker(agent_home, account, &target_path).await?;
 
         tracing::info!(
             account = %account.name,
             agent = ?account.agent,
             target = %target_path.display(),
-            "Copied registry credentials to agent home"
+            "Projected stored account credentials to AH-managed agent home"
         );
 
         Ok(target_path)
@@ -5449,6 +5810,111 @@ mod tests {
         )
         .expect("copied credentials should be valid JSON");
         assert_eq!(copied_credentials, stored_credentials);
+    }
+
+    /// Verifies an agent-refreshed subscription credential in AH's persistent
+    /// managed HOME is not overwritten by stale registry state on the next
+    /// launch of the same stored account.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn stored_account_preserves_refreshed_agent_home_credentials() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("stored-account-preserves-agent-home-refresh");
+        let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Codex);
+        let stored_credentials = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "stale-access-token",
+                "id_token": "stale-id-token",
+                "refresh_token": "stale-refresh-token",
+                "account_id": "acct-work"
+            }
+        });
+        let refreshed_credentials = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "refreshed-access-token",
+                "id_token": "refreshed-id-token",
+                "refresh_token": "refreshed-refresh-token",
+                "account_id": "acct-work"
+            }
+        });
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            &stored_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("stored account credentials should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let first_config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::Account(Box::new(account.clone())),
+            )
+            .await
+            .expect("first config builds and stored credentials are projected");
+
+        let projected_path = first_config.home_dir.join(".codex").join("auth.json");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::fs::write(
+            &projected_path,
+            serde_json::to_string_pretty(&refreshed_credentials).unwrap(),
+        )
+        .await
+        .expect("agent refresh should update the managed home credential file");
+
+        let second_config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::Account(Box::new(account.clone())),
+            )
+            .await
+            .expect("second config preserves refreshed agent-home credentials");
+        assert_eq!(second_config.home_dir, first_config.home_dir);
+
+        let projected_credentials: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&projected_path)
+                .await
+                .expect("projected Codex credentials should still exist"),
+        )
+        .expect("projected credentials should be valid JSON");
+        assert_eq!(projected_credentials, refreshed_credentials);
+
+        let registry_credentials = ah_credentials::storage::read_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            None,
+        )
+        .await
+        .expect("refreshed credentials should be re-imported into the registry");
+        assert_eq!(registry_credentials, refreshed_credentials);
     }
 
     #[tokio::test]

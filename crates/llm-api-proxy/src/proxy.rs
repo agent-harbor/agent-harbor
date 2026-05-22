@@ -165,9 +165,158 @@ pub struct DynamicCredentialSource {
     pub auth_mode: AuthMode,
     /// Concrete credentials storage directory to read on each refresh.
     pub credentials_storage_path: PathBuf,
+    /// Native credential file in the AH-managed home for the launch's primary
+    /// account. Third-party agents may refresh subscription tokens there while
+    /// a session is running; the proxy checks this file before rotating away
+    /// from the primary account.
+    #[serde(default)]
+    pub primary_credential_path: Option<PathBuf>,
 }
 
 impl DynamicCredentialSource {
+    async fn load_primary_home_credential(
+        &self,
+        credentials_config: &ah_credentials::CredentialsConfig,
+        primary_account: &ah_credentials::Account,
+    ) -> Result<Option<CredentialSet>> {
+        let Some(path) = &self.primary_credential_path else {
+            return Ok(None);
+        };
+
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                warn!(
+                    account = %primary_account.name,
+                    agent = ?primary_account.agent,
+                    path = %path.display(),
+                    error = %error,
+                    "Could not read primary credential from AH-managed agent home"
+                );
+                return Ok(None);
+            }
+        };
+
+        let credentials: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                warn!(
+                    account = %primary_account.name,
+                    agent = ?primary_account.agent,
+                    path = %path.display(),
+                    error = %error,
+                    "Skipping primary agent-home credential because it is not valid JSON"
+                );
+                return Ok(None);
+            }
+        };
+
+        let registry_credentials = ah_credentials::storage::read_account_credentials(
+            credentials_config,
+            primary_account,
+            None,
+        )
+        .await
+        .ok();
+        let registry_path = ah_credentials::storage::credential_file_path(
+            credentials_config,
+            &primary_account.name,
+            &primary_account.agent,
+            primary_account.encrypted,
+        )
+        .ok();
+        let home_is_newer_than_registry = match registry_path.as_ref() {
+            Some(registry_path) => {
+                let home_mtime = tokio::fs::metadata(path)
+                    .await
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok());
+                let registry_mtime = tokio::fs::metadata(registry_path)
+                    .await
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok());
+                matches!((home_mtime, registry_mtime), (Some(home), Some(registry)) if home > registry)
+            }
+            None => true,
+        };
+
+        if registry_credentials
+            .as_ref()
+            .is_some_and(|registry_credentials| registry_credentials != &credentials)
+            && !home_is_newer_than_registry
+        {
+            warn!(
+                account = %primary_account.name,
+                agent = ?primary_account.agent,
+                path = %path.display(),
+                "Skipping primary agent-home credential because the registry credential is newer"
+            );
+            return Ok(None);
+        }
+
+        let Some((provider_name, credential_info)) =
+            stored_credential_from_agent(primary_account.agent, &credentials)
+        else {
+            warn!(
+                account = %primary_account.name,
+                agent = ?primary_account.agent,
+                path = %path.display(),
+                "Skipping primary agent-home credential because its stored format is not proxy-compatible"
+            );
+            return Ok(None);
+        };
+
+        if !provider_name.eq_ignore_ascii_case(&self.provider_name)
+            || credential_info.auth_mode != self.auth_mode
+        {
+            warn!(
+                account = %primary_account.name,
+                agent = ?primary_account.agent,
+                path = %path.display(),
+                primary_provider = %self.provider_name,
+                account_provider = %provider_name,
+                primary_auth_mode = ?self.auth_mode,
+                account_auth_mode = ?credential_info.auth_mode,
+                "Skipping primary agent-home credential because provider or auth mode differs from the active credential"
+            );
+            return Ok(None);
+        }
+
+        if primary_account.encrypted {
+            warn!(
+                account = %primary_account.name,
+                agent = ?primary_account.agent,
+                path = %path.display(),
+                "Primary agent-home credentials are usable for this switch but cannot be re-imported into encrypted registry storage without a passphrase"
+            );
+        } else if home_is_newer_than_registry {
+            if let Err(error) = ah_credentials::storage::write_account_credentials(
+                credentials_config,
+                primary_account,
+                &credentials,
+                None,
+                None,
+            )
+            .await
+            {
+                warn!(
+                    account = %primary_account.name,
+                    agent = ?primary_account.agent,
+                    path = %path.display(),
+                    error = %error,
+                    "Could not re-import primary agent-home credentials into the registry"
+                );
+            }
+        }
+
+        Ok(Some(CredentialSet {
+            account_name: primary_account.name.clone(),
+            headers: headers_for_stored_credential(&provider_name, &credential_info),
+            priority: 0,
+        }))
+    }
+
     async fn load_alternate_credentials(&self) -> Result<Vec<CredentialSet>> {
         let credentials_config = ah_credentials::CredentialsConfig {
             storage_path: Some(self.credentials_storage_path.clone()),
@@ -182,6 +331,21 @@ impl DynamicCredentialSource {
         })?;
 
         let mut alternates = Vec::new();
+        if let Some(primary_account) = registry
+            .active_accounts_for_agent(&self.agent)
+            .await
+            .into_iter()
+            .find(|account| {
+                account.name == self.primary_account_name && account.agent == self.agent
+            })
+        {
+            if let Some(primary_credential) =
+                self.load_primary_home_credential(&credentials_config, &primary_account).await?
+            {
+                alternates.push(primary_credential);
+            }
+        }
+
         for account in registry.active_accounts_for_agent(&self.agent).await {
             if account.name == self.primary_account_name && account.agent == self.agent {
                 continue;
@@ -3218,6 +3382,7 @@ mod tests {
             provider_name: "openai".to_string(),
             auth_mode: AuthMode::ApiKey,
             credentials_storage_path: storage_path,
+            primary_credential_path: None,
         }
     }
 
@@ -3444,6 +3609,64 @@ mod tests {
                 "Bearer primary-token".to_string(),
                 "Bearer alt-token".to_string()
             ]
+        );
+    }
+
+    /// Test: dynamic credential refresh checks the primary account's AH-managed
+    /// home before rotating to other accounts, so token refreshes performed by
+    /// the third-party agent become usable by the proxy immediately.
+    #[tokio::test]
+    async fn test_dynamic_credentials_pick_up_refreshed_primary_home() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let credentials_storage_path = temp_dir.path().join("credentials");
+        let credentials_config = ah_credentials::CredentialsConfig {
+            storage_path: Some(credentials_storage_path.clone()),
+            ..Default::default()
+        };
+        let primary_account =
+            write_codex_account(&credentials_config, "primary", "registry-primary-token").await;
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let primary_credential_path = temp_dir.path().join("agent-home/.codex/auth.json");
+        tokio::fs::create_dir_all(primary_credential_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            &primary_credential_path,
+            serde_json::to_vec(&serde_json::json!({ "OPENAI_API_KEY": "alt-token" })).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let mut dynamic_source = codex_dynamic_source(credentials_storage_path);
+        dynamic_source.primary_credential_path = Some(primary_credential_path);
+
+        let (base_url, seen_authorizations) = spawn_switching_provider(false).await;
+        let (proxy, session_api_key) =
+            proxy_with_dynamic_source(base_url, dynamic_source, vec![]).await;
+
+        let response = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer alt-token".to_string()
+            ]
+        );
+
+        let synced_credentials = ah_credentials::storage::read_account_credentials(
+            &credentials_config,
+            &primary_account,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            synced_credentials,
+            serde_json::json!({ "OPENAI_API_KEY": "alt-token" })
         );
     }
 
