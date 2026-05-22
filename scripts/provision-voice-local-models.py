@@ -23,6 +23,7 @@ import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -169,6 +170,20 @@ ASSETS: tuple[VoiceAsset, ...] = (
         platforms=("linux-x86_64",),
         source="https://github.com/rhasspy/piper/releases/tag/2023.11.14-2",
     ),
+    VoiceAsset(
+        asset_id="piper-runtime-windows-x86_64",
+        url="https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip",
+        sha256="f3c58906402b24f3a96d92145f58acba6d86c9b5db896d207f78dc80811efcea",
+        archive=True,
+        # The zip ships a single top-level `piper/` directory; after the
+        # single-directory strip in extract_archive the runtime lands directly
+        # under windows-x86_64/, so piper.exe and its onnxruntime/espeak-ng
+        # DLLs sit at the root of the extract directory.
+        extract_dir="piper/runtime/windows-x86_64",
+        executable_paths=("piper.exe",),
+        platforms=("windows-x86_64",),
+        source="https://github.com/rhasspy/piper/releases/tag/2023.11.14-2",
+    ),
 )
 
 PROFILES: dict[str, tuple[str, ...]] = {
@@ -194,6 +209,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
         "sherpa-kitten-nano-en-v0.8-int8",
     ),
     "generic-linux-runtime": ("piper-runtime-linux-x86_64",),
+    "generic-windows-runtime": ("piper-runtime-windows-x86_64",),
 }
 
 
@@ -349,8 +365,14 @@ def extract_archive(archive_path: Path, extract_dir: Path) -> None:
     extract_dir.parent.mkdir(parents=True, exist_ok=True)
     temp_dir = Path(tempfile.mkdtemp(prefix=f"{extract_dir.name}.", dir=extract_dir.parent))
     try:
-        with tarfile.open(archive_path) as archive:
-            archive.extractall(temp_dir, filter="data")
+        # Most assets are tar.* archives; the Windows Piper runtime ships as a
+        # .zip. Pick the extractor by suffix so both platforms work.
+        if archive_path.suffix.lower() == ".zip":
+            with zipfile.ZipFile(archive_path) as archive:
+                archive.extractall(temp_dir)
+        else:
+            with tarfile.open(archive_path) as archive:
+                archive.extractall(temp_dir, filter="data")
         entries = list(temp_dir.iterdir())
         source = entries[0] if len(entries) == 1 and entries[0].is_dir() else temp_dir
         if extract_dir.exists():

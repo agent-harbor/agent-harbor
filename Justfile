@@ -1079,9 +1079,20 @@ voice-samples config="configs/voice/local-models.toml" output-dir=".ah/voice-sam
     cargo run -p ah-cli --bin ah -- voice samples --config "{{root-dir}}/{{config}}" --output-dir "{{root-dir}}/{{output-dir}}" {{args}}
 
 # Run the real local TTS-to-ASR loop against provisioned Piper and Whisper models.
+# The nextest `-E` filterset uses `(` and `/` which a shell parses as syntax if
+# the argument is ever re-evaluated as a script. The previous form wrapped the
+# command in `bash -c '... -E "test(...)" ...'`; the inner double quotes were
+# stripped by the windows-shell -> env.ps1 -> `bash -lc` -> run-test-suite.sh
+# -> `bash -c` layering, leaving a bare `test(...)` that bash rejected with
+# "syntax error near unexpected token `('". The fix: drop the `bash -c` wrapper
+# entirely and pass the command to run-test-suite.sh as plain argv via `env`
+# (run-test-suite.sh execs "$@" directly). The single-quoted filterset is then
+# parsed by exactly one shell as a single literal word and handed to nextest
+# as one argv element — it is never re-parsed as a script, so the parens are
+# safe. `env` carries the CI_SKIP_TRACKER and cargo-debug env vars.
 test-voice-local-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile real-loop
-    "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-voice --features local-whisper --profile single -E "test(/provisioned_real_loop_model_cache_is_complete|local_piper_tts_audio_is_recognized_by_local_whisper/)" {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-voice --features local-whisper --profile single -E 'test(/provisioned_real_loop_model_cache_is_complete|local_piper_tts_audio_is_recognized_by_local_whisper/)' {{args}}
 
 # Run TUI in-process harness tests (fast, parallelizable)
 # Exercises the render→hit-test→click cycle via DashboardTestHarness

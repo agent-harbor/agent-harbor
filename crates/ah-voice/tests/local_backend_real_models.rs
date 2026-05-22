@@ -1,7 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![cfg(all(feature = "local-whisper", target_os = "linux"))]
+// Real Piper-TTS -> local-Whisper loop. Gated only on the `local-whisper`
+// feature: the test needs a real `piper` binary plus the provisioned Whisper
+// and Piper voice models. Both Linux (Nix dev-shell `piper-tts`) and Windows
+// (DIY env's pinned piper_windows_amd64 runtime) provide these, so there is
+// no longer a `target_os = "linux"` restriction.
+#![cfg(feature = "local-whisper")]
 
 use ah_voice::backend::{AsrBackend, AudioInput, TtsBackend, TtsOptions};
 use ah_voice::model_manager::WhisperModel;
