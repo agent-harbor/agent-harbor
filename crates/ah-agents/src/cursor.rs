@@ -111,10 +111,11 @@ impl CursorAgent {
     /// Force Cursor's bundled credential helper to use file credentials.
     ///
     /// Cursor's macOS build uses the Keychain for `--auth-token` by default,
-    /// which is unavailable in isolated automated homes. The hidden
-    /// `AH_CURSOR_FORCE_FILE_CREDENTIALS=1` flag is used only by tests/mock
-    /// launches and preloads this tiny Node.js shim before Cursor's bundled CLI
-    /// code runs.
+    /// which is unavailable in isolated automated homes. Current Cursor builds
+    /// also probe Keychain writability during startup before they choose an
+    /// auth backend. The hidden `AH_CURSOR_FORCE_FILE_CREDENTIALS=1` flag is
+    /// used only by tests/mock launches and preloads this Node.js shim before
+    /// Cursor's bundled CLI code runs.
     fn configure_file_credentials_preload(home_dir: &Path, cmd: &mut Command) -> AgentResult<()> {
         let cursor_dir = home_dir.join(".cursor");
         std::fs::create_dir_all(&cursor_dir).map_err(|e| {
@@ -127,7 +128,26 @@ impl CursorAgent {
         let preload_path = cursor_dir.join("agent-harbor-file-credentials-preload.cjs");
         std::fs::write(
             &preload_path,
-            "const os = require(\"node:os\");\nos.platform = () => \"linux\";\n",
+            r#"const os = require("node:os");
+os.platform = () => "linux";
+
+const childProcess = require("node:child_process");
+const originalExecFileSync = childProcess.execFileSync;
+childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
+  if (
+    file === "/usr/bin/security" &&
+    Array.isArray(args) &&
+    (args[0] === "add-generic-password" || args[0] === "delete-generic-password") &&
+    args.includes("-a") &&
+    args.includes("cursor-keychain-probe") &&
+    args.includes("-s") &&
+    args.includes("cursor-keychain-probe")
+  ) {
+    return Buffer.alloc(0);
+  }
+  return originalExecFileSync.apply(this, arguments);
+};
+"#,
         )
         .map_err(|e| {
             AgentError::ConfigCreationFailed(format!(
@@ -1296,6 +1316,13 @@ mod tests {
                 .join(".cursor/agent-harbor-file-credentials-preload.cjs")
                 .exists()
         );
+        let preload = std::fs::read_to_string(
+            temp_dir.path().join(".cursor/agent-harbor-file-credentials-preload.cjs"),
+        )
+        .unwrap();
+        assert!(preload.contains("os.platform = () => \"linux\""));
+        assert!(preload.contains("cursor-keychain-probe"));
+        assert!(preload.contains("execFileSync"));
 
         let cli_config_path = temp_dir.path().join(".cursor/cli-config.json");
         let cli_config: serde_json::Value =
