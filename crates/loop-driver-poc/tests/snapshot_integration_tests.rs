@@ -483,11 +483,16 @@ async fn test_snapshot_rate_limiting() {
         .current_dir(&workspace)
         .output();
 
-    // Create manager with 1000ms rate limit
+    // Create manager with a large rate-limit window.
+    // The two create_snapshot calls below run back-to-back, so the gap between
+    // them is exactly the wall-clock cost of the first git snapshot. On Windows
+    // a git snapshot can take well over a second, so a 1000ms window would let
+    // the "immediate" second call slip past the rate limiter. Use a 60s window
+    // that comfortably exceeds the cost of two sequential git snapshots.
     // Use Git provider explicitly to avoid AgentFS detection which can hang
     // when the daemon is in a contested state during parallel test runs.
     let config = SnapshotConfig::new(SnapshotProviderKind::Git, workspace.clone())
-        .with_min_interval_ms(1000);
+        .with_min_interval_ms(60_000);
 
     let manager: SnapshotManager = match SnapshotManager::new(config) {
         Ok(m) => m,
