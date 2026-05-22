@@ -100,6 +100,19 @@ const TRANSPARENT_AHR_CASES: &[AhrCaptureCase] = &[
     },
 ];
 
+// Genuinely platform-incompatible: this test depends on the command-trace
+// shim transparently redirecting the child's outbound TCP `connect(2)` to the
+// local MITM proxy (`--inject-curl-ca` plus connect redirection). That
+// redirection is implemented by interposing the libc `connect`/`connectx`
+// syscalls via `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` (see
+// `ah-command-trace-shim/src/net_redirect.rs`), which is a POSIX-only
+// mechanism. The Windows shim explicitly does not yet implement a
+// Detours-based `WSAConnect`/`connect` redirection backend (see the
+// `connect-redirect-only mode (not yet implemented on windows)` branch in
+// `ah-command-trace-shim/src/platform/windows.rs`). The sibling
+// `connect_redirect` / `connect_redirect_mitm` e2e tests are gated to
+// macOS/Linux for the same reason. Re-enable on Windows once the Windows
+// connect-redirection backend lands.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn transparent_request_capture_ahr_matrix_records_llm_requests() {
@@ -113,13 +126,25 @@ async fn transparent_request_capture_ahr_matrix_records_llm_requests() {
     }
 }
 
-#[cfg_attr(windows, ignore)]
 #[tokio::test]
 async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
     let temp = tempdir().expect("tempdir");
     let ah = ah_path();
     let ahr_path = temp.path().join("no-monitoring.ahr");
     let log_path = temp.path().join("no-monitoring.log");
+
+    // This test exercises `ah agent record` itself, not the shim/MITM/connect
+    // redirection path, so it is platform-portable: only the recorded command
+    // differs. Use the platform shell to print a fixed marker — `cmd /c` on
+    // Windows, `/bin/sh -c` on POSIX. The PTY recorder runs the same code path
+    // on all platforms (the Windows ConPTY child-exit handling is covered by
+    // ah-recorder), so the AHR monitoring-capability assertions below hold
+    // identically.
+    let (shell, shell_flag, shell_cmd): (&str, &str, &str) = if cfg!(windows) {
+        ("cmd", "/c", "echo|set /p=no-monitoring")
+    } else {
+        ("/bin/sh", "-c", "printf no-monitoring")
+    };
 
     let output = timeout(
         RECORD_TIMEOUT,
@@ -135,9 +160,9 @@ async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
             .arg("--rows")
             .arg("40")
             .arg("--")
-            .arg("/bin/sh")
-            .arg("-c")
-            .arg("printf no-monitoring")
+            .arg(shell)
+            .arg(shell_flag)
+            .arg(shell_cmd)
             .output(),
     )
     .await
