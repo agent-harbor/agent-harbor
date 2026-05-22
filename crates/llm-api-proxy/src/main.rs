@@ -554,6 +554,14 @@ enum Commands {
         #[arg(long = "node-connect-shim")]
         node_connect_shim: Option<PathBuf>,
 
+        /// Override how many macOS exec hops keep the native preload before hiding it from descendants.
+        #[arg(long = "native-hide-preload-skip-count")]
+        native_hide_preload_skip_count: Option<usize>,
+
+        /// Child environment assignment template. Supports {mitm_addr}, {mitm_host}, {mitm_port}, and {mitm_url}.
+        #[arg(long = "child-env-template", value_name = "KEY=VALUE", action = clap::ArgAction::Append)]
+        child_env_templates: Vec<String>,
+
         /// Inject NODE_EXTRA_CA_CERTS pointing at the per-session MITM CA.
         #[arg(long = "inject-node-extra-ca")]
         inject_node_extra_ca: bool,
@@ -706,6 +714,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             notification_socket,
             shim,
             node_connect_shim,
+            native_hide_preload_skip_count,
+            child_env_templates,
             inject_node_extra_ca,
             inject_curl_ca,
             inject_codex_ca,
@@ -721,6 +731,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 notification_socket,
                 shim,
                 node_connect_shim,
+                native_hide_preload_skip_count,
+                child_env_templates,
                 inject_node_extra_ca,
                 inject_curl_ca,
                 inject_codex_ca,
@@ -796,6 +808,8 @@ async fn run_raw_tls_mitm_launch(
     notification_socket: Option<PathBuf>,
     shim: Option<PathBuf>,
     node_connect_shim: Option<PathBuf>,
+    native_hide_preload_skip_count_override: Option<usize>,
+    child_env_templates: Vec<String>,
     inject_node_extra_ca: bool,
     inject_curl_ca: bool,
     inject_codex_ca: bool,
@@ -983,6 +997,9 @@ async fn run_raw_tls_mitm_launch(
         .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
         .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir);
+    for assignment in expand_child_env_templates(&child_env_templates, mitm_addr)? {
+        child.env(assignment.0, assignment.1);
+    }
     // AH_CMDTRACE_SOCKET / AH_CMDTRACE_LOG are propagated from the recorder
     // through this wrapper so the agent's shim can report CommandStart/Chunk
     // events back to the AHR event fusion layer. Stripping them here was a
@@ -1005,7 +1022,9 @@ async fn run_raw_tls_mitm_launch(
     if matches!(redirector, Redirector::Native { .. }) {
         child.env(
             HIDE_PRELOAD_SKIP_COUNT_ENV,
-            native_hide_preload_skip_count(&command[0]).to_string(),
+            native_hide_preload_skip_count_override
+                .unwrap_or_else(|| native_hide_preload_skip_count(&command[0]))
+                .to_string(),
         );
     }
     redirector.inject(&mut child);
@@ -1059,6 +1078,35 @@ async fn run_raw_tls_mitm_launch(
     capture_task.await??;
 
     Ok(status.code().unwrap_or(128))
+}
+
+fn expand_child_env_templates(
+    templates: &[String],
+    mitm_addr: SocketAddr,
+) -> Result<Vec<(String, String)>, std::io::Error> {
+    let mut assignments = Vec::new();
+    for template in templates {
+        let (key, value) = template.split_once('=').ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid --child-env-template '{template}', expected KEY=VALUE"),
+            )
+        })?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid --child-env-template '{template}', environment key is empty"),
+            ));
+        }
+        let expanded = value
+            .replace("{mitm_addr}", &mitm_addr.to_string())
+            .replace("{mitm_host}", &mitm_addr.ip().to_string())
+            .replace("{mitm_port}", &mitm_addr.port().to_string())
+            .replace("{mitm_url}", &format!("https://{mitm_addr}"));
+        assignments.push((key.to_string(), expanded));
+    }
+    Ok(assignments)
 }
 
 enum Redirector {
@@ -5345,6 +5393,35 @@ mod tests {
                 "say hi",
             ])
             .expect("raw-tls-mitm-launch should accept --inject-codex-ca");
+    }
+
+    #[test]
+    fn raw_mitm_child_env_templates_expand_listener_placeholders() {
+        let addr: SocketAddr = "127.0.0.1:43123".parse().expect("socket addr");
+        let expanded = expand_child_env_templates(
+            &[
+                "ANTHROPIC_BASE_URL={mitm_url}".to_string(),
+                "AH_TEST_ADDR={mitm_addr}".to_string(),
+                "AH_TEST_HOST_PORT={mitm_host}:{mitm_port}".to_string(),
+            ],
+            addr,
+        )
+        .expect("expand child env templates");
+
+        assert_eq!(
+            expanded,
+            vec![
+                (
+                    "ANTHROPIC_BASE_URL".to_string(),
+                    "https://127.0.0.1:43123".to_string()
+                ),
+                ("AH_TEST_ADDR".to_string(), "127.0.0.1:43123".to_string()),
+                (
+                    "AH_TEST_HOST_PORT".to_string(),
+                    "127.0.0.1:43123".to_string()
+                ),
+            ]
+        );
     }
 
     #[test]
