@@ -44,10 +44,12 @@
 /** Session role in the orchestration loop. */
 export type SessionRole =
   | 'manager'
+  | 'startup'
   | 'implementation'
   | 'coordinator'
   | 'reviewer'
   | 'supervisor'
+  | 'synthesizer'
   | 'research'
   | 'planning';
 

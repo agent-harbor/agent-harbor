@@ -19,6 +19,7 @@ export const ROLE_COLOR: Record<SessionRole, string> = {
   coordinator: '#fb923c', // orange
   reviewer: '#4ade80', // green
   supervisor: '#facc15', // yellow
+  synthesizer: '#38bdf8',
   research: '#f472b6', // pink
   planning: '#93c5fd',
 };
@@ -31,6 +32,7 @@ export const ROLE_GLYPH: Record<SessionRole, string> = {
   coordinator: 'CO',
   reviewer: 'RV',
   supervisor: 'SV',
+  synthesizer: 'SY',
   research: 'RS',
   planning: 'PL',
 };
@@ -43,6 +45,7 @@ export const ROLE_LABEL: Record<SessionRole, string> = {
   coordinator: 'Coordinator',
   reviewer: 'Reviewer',
   supervisor: 'Supervisor',
+  synthesizer: 'Synthesizer',
   research: 'Research',
   planning: 'Planning',
 };
