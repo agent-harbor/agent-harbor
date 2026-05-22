@@ -3157,7 +3157,13 @@ deploy-fskit-extension-dev:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd
+    @if csrutil status 2>/dev/null | grep -q "disabled"; then \
+        sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd || \
+            echo "⚠️  Failed to kickstart fskitd (continuing anyway)"; \
+    else \
+        echo "⚠️  System Integrity Protection is enabled; skipping fskitd kickstart."; \
+        echo "    (Disable SIP from Recovery Mode if you need to clear the extension blacklist.)"; \
+    fi
     @sleep 2
     @echo "🔧 Enabling FSKit extension..."
     cargo run -p ah-cli -- system enable-extensions
@@ -3184,7 +3190,13 @@ deploy-fskit-extension:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd
+    @if csrutil status 2>/dev/null | grep -q "disabled"; then \
+        sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd || \
+            echo "⚠️  Failed to kickstart fskitd (continuing anyway)"; \
+    else \
+        echo "⚠️  System Integrity Protection is enabled; skipping fskitd kickstart."; \
+        echo "    (Disable SIP from Recovery Mode if you need to clear the extension blacklist.)"; \
+    fi
     @sleep 2
     @echo "🚀 Launching Agent Harbor..."
     open "/Applications/Agent Harbor.app"
