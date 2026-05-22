@@ -271,6 +271,9 @@ $jqVersion = $versions["DIY_JQ_VERSION"]
 $prekVersion = $versions["PREK_VERSION"]
 $neovimVersion = $versions["DIY_NEOVIM_VERSION"]
 $windowsTerminalVersion = $versions["DIY_WINDOWS_TERMINAL_VERSION"]
+$tmuxVersion = $versions["DIY_TMUX_VERSION"]
+$tmuxLibeventVersion = $versions["DIY_TMUX_LIBEVENT_VERSION"]
+$tmuxNcursesVersion = $versions["DIY_TMUX_NCURSES_VERSION"]
 $msvcToolsVersion = $versions["WINDOWS_VCTOOLS_VERSION"]
 $windowsSdkVersion = $versions["WINDOWS_SDK_VERSION"]
 $cargoSortVersion = $versions["DIY_CARGO_SORT_VERSION"]
@@ -320,6 +323,10 @@ $jqDir = Join-Path $InstallRoot "jq\$jqVersion"
 $prekDir = Join-Path $InstallRoot "prek\$prekVersion"
 $neovimDir = Join-Path $InstallRoot "neovim\$neovimVersion"
 $windowsTerminalDir = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
+# tmux: a single cache entry keyed by all three MSYS2 package versions so a
+# bump to any of tmux / libevent / ncurses produces a distinct, content-stable
+# install directory.
+$tmuxDir = Join-Path $InstallRoot "tmux\$tmuxVersion-libevent$tmuxLibeventVersion-ncurses$tmuxNcursesVersion"
 $corepackHome = Join-Path $InstallRoot "corepack"
 $nodeToolsDir = Join-Path $worktreeEnvDir "node-tools"
 $nodeToolsSourceDir = Join-Path $PSScriptRoot "node-tools"
@@ -347,6 +354,7 @@ Ensure-Dir $jqDir
 Ensure-Dir $prekDir
 Ensure-Dir $neovimDir
 Ensure-Dir $windowsTerminalDir
+Ensure-Dir $tmuxDir
 Ensure-Dir $corepackHome
 Ensure-Dir $worktreeEnvDir
 Ensure-Dir $nodeToolsDir
@@ -831,6 +839,70 @@ if ($Force -or -not $wtExe) {
 if (-not $wtExe) {
   throw "wt.exe not found under $windowsTerminalDir after Windows Terminal sync."
 }
+
+# ── tmux (MSYS2 terminal multiplexer) ────────────────────────────────────
+# tmux has no native Windows port; it runs on the MSYS2 POSIX layer. The DIY
+# dev env's Git Bash already provides msys-2.0.dll and msys-ncursesw6.dll, so
+# we only need the MSYS2 `tmux` package plus its libevent dependency. We also
+# pin ncurses for ABI determinism rather than relying on whatever ncurses
+# patch level Git for Windows happens to ship.
+#
+# The packages are MSYS2 `.pkg.tar.zst` archives. They are extracted with the
+# in-box Windows tar.exe (the same tool the LLVM step uses for `.tar.xz`),
+# then tmux.exe and the required msys-*.dll files are flattened into
+# $tmuxDir\bin so a single PATH entry resolves `tmux`.
+#
+# Verified runtime dependency set of tmux.exe (via `llvm-objdump -p`):
+#   msys-2.0.dll, msys-ncursesw6.dll, msys-event_core-2-1-7.dll, KERNEL32.dll.
+# We additionally ship msys-event-2-1-7.dll (msys-event_core depends on it).
+$tmuxBinDir = Join-Path $tmuxDir "bin"
+$tmuxExe = Join-Path $tmuxBinDir "tmux.exe"
+if ($Force -or -not (Test-Path $tmuxExe)) {
+  $msys2Base = "https://mirror.msys2.org/msys/x86_64"
+  $tmuxPackages = @(
+    @{ Name = "tmux"; File = "tmux-$tmuxVersion-x86_64.pkg.tar.zst"; ShaKey = "TMUX_SHA256_X86_64" },
+    @{ Name = "libevent"; File = "libevent-$tmuxLibeventVersion-x86_64.pkg.tar.zst"; ShaKey = "TMUX_LIBEVENT_SHA256_X86_64" },
+    @{ Name = "ncurses"; File = "ncurses-$tmuxNcursesVersion-x86_64.pkg.tar.zst"; ShaKey = "TMUX_NCURSES_SHA256_X86_64" }
+  )
+  $tarExe = Join-Path $env:WINDIR "System32\tar.exe"
+  if (-not (Test-Path $tarExe)) {
+    throw "Windows tar.exe not found at $tarExe (required to extract MSYS2 tmux packages)."
+  }
+  $tmuxExtractRoot = Join-Path $tempDir ("tmux-extract-" + [Guid]::NewGuid().ToString("N"))
+  Ensure-Dir $tmuxExtractRoot
+  foreach ($pkg in $tmuxPackages) {
+    $pkgArchive = Join-Path $tempDir ("tmux-pkg-" + [Guid]::NewGuid().ToString("N") + ".pkg.tar.zst")
+    Download-File -Url "$msys2Base/$($pkg.File)" -OutFile $pkgArchive
+    $pkgSha = Get-RequiredSha256 -Versions $versions -Key $pkg.ShaKey
+    Assert-FileSha256 -Path $pkgArchive -Expected $pkgSha -Label $pkg.File
+    & $tarExe -xf $pkgArchive -C $tmuxExtractRoot
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to extract MSYS2 package $($pkg.File)"
+    }
+  }
+  # Flatten tmux.exe and the required runtime DLLs into a single bin directory.
+  Ensure-Dir $tmuxBinDir
+  $extractedTmux = Join-Path $tmuxExtractRoot "usr\bin\tmux.exe"
+  if (-not (Test-Path $extractedTmux)) {
+    throw "tmux.exe not found in extracted MSYS2 tmux package."
+  }
+  Copy-Item -LiteralPath $extractedTmux -Destination $tmuxExe -Force
+  foreach ($dllName in @(
+      "msys-event-2-1-7.dll",
+      "msys-event_core-2-1-7.dll",
+      "msys-ncursesw6.dll"
+    )) {
+    $srcDll = Join-Path $tmuxExtractRoot "usr\bin\$dllName"
+    if (-not (Test-Path $srcDll)) {
+      throw "Required tmux runtime DLL '$dllName' not found in extracted MSYS2 packages."
+    }
+    Copy-Item -LiteralPath $srcDll -Destination (Join-Path $tmuxBinDir $dllName) -Force
+  }
+}
+if (-not (Test-Path $tmuxExe)) {
+  throw "tmux.exe not found at $tmuxExe after tmux sync."
+}
+
 if (-not (Test-Path $cspellCmd)) {
   throw "cspell.cmd not found at $cspellCmd after Node tool sync."
 }
@@ -1108,6 +1180,7 @@ Write-Host "jq: $jqVersion"
 Write-Host "Prek: $prekVersion"
 Write-Host "Neovim: $neovimVersion"
 Write-Host "Windows Terminal: $windowsTerminalVersion"
+Write-Host "tmux: $tmuxVersion (libevent $tmuxLibeventVersion, ncurses $tmuxNcursesVersion)"
 Write-Host "MSVC Tools: $msvcToolsVersion"
 Write-Host "Windows SDK: $windowsSdkVersion"
 Write-Host "Node hooks: cspell=$cspellVersion markdownlint-cli2=$markdownlintCli2Version prettier=$prettierVersion"

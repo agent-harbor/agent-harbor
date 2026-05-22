@@ -226,6 +226,7 @@ ensure_synced() {
   local addlicense_exe="$custom_tools_dir/addlicense.exe"
   local neovim_glob="$install_root/neovim/$DIY_NEOVIM_VERSION/**/nvim.exe"
   local wt_glob="$install_root/windows-terminal/$DIY_WINDOWS_TERMINAL_VERSION/**/wt.exe"
+  local tmux_exe="$install_root/tmux/$DIY_TMUX_VERSION-libevent$DIY_TMUX_LIBEVENT_VERSION-ncurses$DIY_TMUX_NCURSES_VERSION/bin/tmux.exe"
   if [[ "$sync" -eq 1 || ! -f "$rustc" ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
     return
@@ -236,7 +237,7 @@ ensure_synced() {
   local neovim_matches=($neovim_glob)
   local wt_matches=($wt_glob)
   shopt -u globstar nullglob
-  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
+  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -339,6 +340,11 @@ activate_env() {
     echo "Windows Terminal $DIY_WINDOWS_TERMINAL_VERSION not found under $install_root/windows-terminal/$DIY_WINDOWS_TERMINAL_VERSION" >&2
     return 1
   fi
+  local tmux_bin="$install_root/tmux/$DIY_TMUX_VERSION-libevent$DIY_TMUX_LIBEVENT_VERSION-ncurses$DIY_TMUX_NCURSES_VERSION/bin"
+  if [[ ! -f "$tmux_bin/tmux.exe" ]]; then
+    echo "tmux $DIY_TMUX_VERSION not found at $tmux_bin/tmux.exe" >&2
+    return 1
+  fi
   local neovim_bin
   neovim_bin="$(dirname "${neovim_matches[0]}")"
   local wt_bin
@@ -357,6 +363,7 @@ activate_env() {
     "$prek_dir"
     "$neovim_bin"
     "$wt_bin"
+    "$tmux_bin"
   )
   local path_prefix
   path_prefix="$(
