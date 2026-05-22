@@ -726,7 +726,9 @@ impl ToolProfiles {
                     name: "read".to_string(),
                     args: HashMap::from([(
                         "filePath".to_string(),
-                        serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                        serde_yaml::Value::String(
+                            self.resolve_workspace_relative_path_for_opencode(path),
+                        ),
                     )]),
                 })
             }
@@ -739,7 +741,9 @@ impl ToolProfiles {
                     args: HashMap::from([
                         (
                             "filePath".to_string(),
-                            serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                            serde_yaml::Value::String(
+                                self.resolve_workspace_relative_path_for_opencode(path),
+                            ),
                         ),
                         (
                             "content".to_string(),
@@ -755,7 +759,9 @@ impl ToolProfiles {
                 let mut args = HashMap::from([
                     (
                         "filePath".to_string(),
-                        serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                        serde_yaml::Value::String(
+                            self.resolve_workspace_relative_path_for_opencode(path),
+                        ),
                     ),
                     (
                         "oldString".to_string(),
@@ -777,7 +783,7 @@ impl ToolProfiles {
             }
             "agentEdits" => {
                 let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
-                let resolved_path = self.resolve_workspace_relative_path(path);
+                let resolved_path = self.resolve_workspace_relative_path_for_opencode(path);
                 if let Some(content) = Self::first_string_arg(scenario_args, &["content", "text"]) {
                     Some(super::ToolCall {
                         id,
@@ -894,6 +900,22 @@ impl ToolProfiles {
         };
 
         Self::join_workspace_relative_path(workspace_root, path)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string())
+    }
+
+    fn resolve_workspace_relative_path_for_opencode(&self, path: &str) -> String {
+        if path.is_empty() || path.contains('\0') || Path::new(path).is_absolute() {
+            return path.to_string();
+        }
+
+        let Some(workspace_root) = &self.workspace_root else {
+            return path.to_string();
+        };
+
+        let workspace_root = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| Self::lexically_normalize_path(workspace_root));
+        Self::join_workspace_relative_path(&workspace_root, path)
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string())
     }
@@ -2816,13 +2838,7 @@ mod tests {
     #[test]
     fn test_tool_profiles_opencode_file_tools_use_absolute_workspace_paths() {
         let temp_dir = tempfile::tempdir().expect("create temp workspace");
-        let var_root = PathBuf::from("/var");
-        let private_root = PathBuf::from("/private/var");
-        let workspace_root = if temp_dir.path().starts_with(&private_root) {
-            var_root.join(temp_dir.path().strip_prefix(&private_root).expect("strip /private/var"))
-        } else {
-            temp_dir.path().to_path_buf()
-        };
+        let workspace_root = temp_dir.path().to_path_buf();
         let profiles = ToolProfiles::with_workspace_root(&workspace_root);
 
         let mut read_args = HashMap::new();
@@ -2849,7 +2865,11 @@ mod tests {
             )
             .expect("editFile should map for OpenCode");
 
-        let expected = workspace_root.join("hello.py").to_string_lossy().into_owned();
+        let expected = std::fs::canonicalize(&workspace_root)
+            .unwrap_or(workspace_root)
+            .join("hello.py")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(read.args.get("filePath"), Some(&string_arg(&expected)));
         assert_eq!(edit.args.get("filePath"), Some(&string_arg(&expected)));
         assert_eq!(
@@ -2886,6 +2906,33 @@ mod tests {
                 "/var/folders/agent-harbor-test/workspace/src/lib.rs"
             ))
         );
+    }
+
+    #[test]
+    fn test_tool_profiles_opencode_canonicalizes_workspace_root_spelling() {
+        let temp_dir = tempfile::tempdir().expect("create temp workspace");
+        let private_root = PathBuf::from("/private/var");
+        let var_root = PathBuf::from("/var");
+        if !temp_dir.path().starts_with(&private_root) {
+            return;
+        }
+        let var_spelled_root =
+            var_root.join(temp_dir.path().strip_prefix(&private_root).expect("strip /private/var"));
+        let profiles = ToolProfiles::with_workspace_root(var_spelled_root);
+
+        let mut read_args = HashMap::new();
+        read_args.insert("path".to_string(), string_arg("Cargo.toml"));
+        let read = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Opencode,
+                "readFile",
+                &read_args,
+                Some("read-cargo-1"),
+            )
+            .expect("readFile should map for OpenCode");
+
+        let expected = temp_dir.path().join("Cargo.toml").to_string_lossy().into_owned();
+        assert_eq!(read.args.get("filePath"), Some(&string_arg(&expected)));
     }
 
     #[test]
