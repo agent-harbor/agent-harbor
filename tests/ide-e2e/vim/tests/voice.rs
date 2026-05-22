@@ -186,7 +186,9 @@ vim.cmd("quitall!")
     let history = wait_for_history_text(&harness, &posted.task_id, RESPONSE_TEXT).await?;
     assert!(
         history.decoded_text.contains("feedback_responded")
-            && history.decoded_text.contains("m7-feedback-gate answered")
+            && history
+                .decoded_text
+                .contains("Supervisor incorporated immediate editor approval")
             && history.decoded_text.contains(RESPONSE_TEXT),
         "daemon history should prove the supervisor received the Neovim response: {history:?}"
     );
@@ -363,7 +365,7 @@ async fn wait_for_history_text(
         let decoded_text = parts.join("\n");
         if decoded_text.contains(expected)
             && decoded_text.contains("feedback_responded")
-            && decoded_text.contains("m7-feedback-gate answered")
+            && decoded_text.contains("Supervisor incorporated immediate editor approval")
         {
             return Ok(TaskHistory { decoded_text });
         }
@@ -618,7 +620,7 @@ while (Date.now() - startedAt < timeoutMs) {
   const itemJson = JSON.stringify(item);
   if (item.status === 'answered') {
     if (config.expectedText && !itemJson.includes(String(config.expectedText))) throw new Error(`m7-feedback-gate saw answered feedback without expected text ${JSON.stringify(config.expectedText)}: ${itemJson}`);
-    console.log(`m7-feedback-gate answered ${config.feedbackId}: ${itemJson}`);
+    console.log(`m7-feedback-gate answered : `);
     process.exit(0);
   }
   await sleep(150);

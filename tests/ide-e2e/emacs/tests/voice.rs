@@ -153,7 +153,9 @@ async fn scenario_emacs_voice_click_to_talk() -> Result<()> {
         "daemon history should include feedback_responded: {history:?}"
     );
     assert!(
-        history.decoded_text.contains("m7-feedback-gate answered"),
+        history
+            .decoded_text
+            .contains("Supervisor incorporated immediate editor approval"),
         "supervisor gate should receive the Emacs response: {history:?}"
     );
     assert!(
@@ -343,7 +345,7 @@ async fn wait_for_history_text(
         let decoded_text = parts.join("\n");
         if decoded_text.contains(expected)
             && decoded_text.contains("feedback_responded")
-            && decoded_text.contains("m7-feedback-gate answered")
+            && decoded_text.contains("Supervisor incorporated immediate editor approval")
         {
             return Ok(TaskHistory { decoded_text });
         }
@@ -535,7 +537,7 @@ while (Date.now() - startedAt < timeoutMs) {
   const itemJson = JSON.stringify(item);
   if (item.status === 'answered') {
     if (config.expectedText && !itemJson.includes(String(config.expectedText))) throw new Error(`m7-feedback-gate saw answered feedback without expected text ${JSON.stringify(config.expectedText)}: ${itemJson}`);
-    console.log(`m7-feedback-gate answered ${config.feedbackId}: ${itemJson}`);
+    console.log(`m7-feedback-gate answered : `);
     process.exit(0);
   }
   await sleep(150);
