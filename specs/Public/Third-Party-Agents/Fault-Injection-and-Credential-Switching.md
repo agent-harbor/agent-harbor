@@ -52,6 +52,14 @@ then projects the AH-owned copy into the managed agent home. Unattributed host c
 closed when multiple active accounts exist until the credentials registry has a first-class
 pending-candidate state.
 
+Product implementation note (2026-05-22): persistent AH-managed homes do not imply retaining every
+native session artifact indefinitely. After supervised launches where AH regains control, AH prunes
+known redundant native transcript/session trees while preserving credential and configuration
+material needed for future token refreshes. The implemented cleanup covers Claude Code
+`.claude/projects`, Codex `.codex/sessions` and prompt history, Goose session/log directories, and
+OpenCode session/message/part storage. Pure exec launches cannot run post-exit cleanup until a
+later supervised launch regains control.
+
 ## Evidence Levels
 
 This document uses five evidence levels:
@@ -504,6 +512,11 @@ into the selected AH account only when explicit account identity, aliases, or la
 ambiguity make the attribution safe. Otherwise it must not replace the selected account; future work
 should persist those payloads as pending candidate credentials that can be verified or explicitly
 enabled without losing the original host credential material.
+
+Native session cleanup is deliberately allowlisted by agent/version evidence. Claude Code, Codex,
+Goose, and OpenCode have documented session artifact locations in AH's session watchers, so those
+paths are pruned after supervised runs. Agents without a known redundant transcript path keep their
+managed-home state until a future probe identifies which files are safe to remove.
 
 ### LLM API Proxy Switching
 

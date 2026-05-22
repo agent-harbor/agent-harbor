@@ -143,6 +143,12 @@ struct AgentHomeCredentialProjection {
     projected_at: String,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AgentHomeSessionPruneReport {
+    removed_paths: usize,
+    failed_paths: usize,
+}
+
 /// Agent Harbor isolation directory path patterns.
 ///
 /// These patterns identify paths that are already within an Agent Harbor
@@ -648,6 +654,7 @@ impl AgentStartArgs {
     async fn run_prepared_command_and_exit(
         mut cmd: tokio::process::Command,
         context: &'static str,
+        agent_home_cleanup: Option<(AgentSoftware, PathBuf)>,
     ) -> anyhow::Result<()> {
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
@@ -659,6 +666,9 @@ impl AgentStartArgs {
             .status()
             .await
             .with_context(|| format!("Failed to execute {context}"))?;
+        if let Some((agent, home_dir)) = agent_home_cleanup {
+            Self::prune_agent_home_session_artifacts(agent, &home_dir).await;
+        }
         std::process::exit(status.code().unwrap_or(1));
     }
 
@@ -668,6 +678,9 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
     ) -> anyhow::Result<()> {
+        let agent_home_cleanup = self
+            .agent_home_session_cleanup_target(agent_software, &config.home_dir)
+            .map(|home_dir| (agent_software, home_dir));
         if !self.request_capture_should_wrap_agent() {
             agent.exec(config).await?;
             unreachable!("exec() should replace the current process")
@@ -697,7 +710,12 @@ impl AgentStartArgs {
                 agent = %agent.name(),
                 "Request capture was requested but no transparent capture wrapper was available"
             );
-            return Self::run_prepared_command_and_exit(prepared, "agent command").await;
+            return Self::run_prepared_command_and_exit(
+                prepared,
+                "agent command",
+                agent_home_cleanup,
+            )
+            .await;
         };
 
         let mut wrapper = tokio::process::Command::new(proxy_program);
@@ -723,7 +741,12 @@ impl AgentStartArgs {
             "Executing agent through transparent request-capture wrapper"
         );
 
-        Self::run_prepared_command_and_exit(wrapper, "transparent request-capture wrapper").await
+        Self::run_prepared_command_and_exit(
+            wrapper,
+            "transparent request-capture wrapper",
+            agent_home_cleanup,
+        )
+        .await
     }
 
     /// Resolve a usable Python interpreter name.
@@ -1128,6 +1151,8 @@ impl AgentStartArgs {
                 config
             };
 
+            let agent_home_cleanup =
+                self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
             let result =
                 self.run_acp_with_socket_forwarding(config, prepared_workspace.as_ref()).await;
 
@@ -1201,6 +1226,14 @@ impl AgentStartArgs {
                 tracing::debug!("No prepared workspace to clean up (in-place mode)");
             }
 
+            if let Some(home_dir) = agent_home_cleanup {
+                self.prune_agent_home_session_artifacts_after_supervised_run(
+                    agent_software,
+                    &home_dir,
+                )
+                .await;
+            }
+
             tracing::info!(
                 target: "ah::agent::phases",
                 phase = "cleanup_done",
@@ -1229,10 +1262,19 @@ impl AgentStartArgs {
         // entirely inside a devcontainer with the REST access point managing execution.
         if self.sandbox && self.sandbox_type == "devcontainer" {
             tracing::info!("Devcontainer sandbox mode enabled");
+            let agent_home_cleanup =
+                self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
             let result = self.run_in_devcontainer(config, agent_software).await;
             // Clean up the prepared workspace after devcontainer execution completes
             if let Some(workspace) = prepared_workspace {
                 cleanup_prepared_workspace(&workspace);
+            }
+            if let Some(home_dir) = agent_home_cleanup {
+                self.prune_agent_home_session_artifacts_after_supervised_run(
+                    agent_software,
+                    &home_dir,
+                )
+                .await;
             }
             return result;
         }
@@ -1242,10 +1284,19 @@ impl AgentStartArgs {
         // virtual machine with the REST access point managing execution.
         if self.sandbox && self.sandbox_type == "vm" {
             tracing::info!("VM sandbox mode enabled");
+            let agent_home_cleanup =
+                self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
             let result = self.run_in_vm(config, agent_software).await;
             // Clean up the prepared workspace after VM execution completes
             if let Some(workspace) = prepared_workspace {
                 cleanup_prepared_workspace(&workspace);
+            }
+            if let Some(home_dir) = agent_home_cleanup {
+                self.prune_agent_home_session_artifacts_after_supervised_run(
+                    agent_software,
+                    &home_dir,
+                )
+                .await;
             }
             return result;
         }
@@ -1481,6 +1532,12 @@ impl AgentStartArgs {
                     }
                 }
 
+                self.prune_agent_home_session_artifacts_after_supervised_run(
+                    agent_software,
+                    &config.home_dir,
+                )
+                .await;
+
                 exec_result.context("Failed to execute agent in sandbox")?;
                 Ok(())
             }
@@ -1572,6 +1629,12 @@ impl AgentStartArgs {
                     }
                 }
 
+                self.prune_agent_home_session_artifacts_after_supervised_run(
+                    agent_software,
+                    &config.home_dir,
+                )
+                .await;
+
                 if exit_code != 0 {
                     anyhow::bail!("Sandboxed agent exited with code {}", exit_code);
                 }
@@ -1595,6 +1658,8 @@ impl AgentStartArgs {
             #[cfg(target_os = "linux")]
             if _desktop_lifecycle.is_some() {
                 tracing::info!("Using spawn+wait path (desktop session requires cleanup on exit)");
+                let agent_home_cleanup =
+                    self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
                 let mut child = agent.launch(config).await?;
                 let status = child.wait().await?;
                 // desktop_lifecycle drops here, killing sway
@@ -1602,6 +1667,13 @@ impl AgentStartArgs {
                 // Clean up workspace if needed
                 if let Some(workspace) = prepared_workspace {
                     cleanup_prepared_workspace(&workspace);
+                }
+                if let Some(home_dir) = agent_home_cleanup {
+                    self.prune_agent_home_session_artifacts_after_supervised_run(
+                        agent_software,
+                        &home_dir,
+                    )
+                    .await;
                 }
                 std::process::exit(status.code().unwrap_or(1));
             }
@@ -3617,6 +3689,223 @@ impl AgentStartArgs {
         );
 
         Ok(target_path)
+    }
+
+    fn agent_home_session_cleanup_target(
+        &self,
+        agent: AgentSoftware,
+        home_dir: &Path,
+    ) -> Option<PathBuf> {
+        if !self.home_isolation.enabled() {
+            return None;
+        }
+
+        let expected_home = match self.build_home_dir(agent) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(
+                    agent = ?agent,
+                    error = %error,
+                    "Could not resolve AH-managed agent home for native session cleanup"
+                );
+                return None;
+            }
+        };
+
+        if expected_home != home_dir {
+            tracing::warn!(
+                agent = ?agent,
+                expected = %expected_home.display(),
+                actual = %home_dir.display(),
+                "Skipping native session cleanup because launch HOME is not the AH-managed agent home"
+            );
+            return None;
+        }
+
+        Some(home_dir.to_path_buf())
+    }
+
+    async fn prune_agent_home_session_artifacts_after_supervised_run(
+        &self,
+        agent: AgentSoftware,
+        home_dir: &Path,
+    ) {
+        if self.agent_home_session_cleanup_target(agent, home_dir).is_none() {
+            return;
+        }
+
+        Self::prune_agent_home_session_artifacts(agent, home_dir).await;
+    }
+
+    fn agent_home_session_artifact_relative_paths(agent: AgentSoftware) -> Vec<PathBuf> {
+        match agent {
+            AgentSoftware::Claude => vec![PathBuf::from(".claude/projects")],
+            AgentSoftware::Codex => vec![
+                PathBuf::from(".codex/sessions"),
+                PathBuf::from(".codex/history.jsonl"),
+            ],
+            AgentSoftware::Goose => vec![
+                PathBuf::from(".local/share/goose/sessions"),
+                PathBuf::from(".local/state/goose/logs"),
+            ],
+            AgentSoftware::Opencode => vec![
+                PathBuf::from(".local/share/opencode/sessions"),
+                PathBuf::from(".local/share/opencode/storage/session"),
+                PathBuf::from(".local/share/opencode/storage/message"),
+                PathBuf::from(".local/share/opencode/storage/part"),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn agent_home_session_artifact_relative_path_is_safe(relative_path: &Path) -> bool {
+        let mut has_component = false;
+        for component in relative_path.components() {
+            match component {
+                std::path::Component::Normal(_) => has_component = true,
+                _ => return false,
+            }
+        }
+        has_component
+    }
+
+    async fn agent_home_session_artifact_has_symlink_ancestor(
+        home_dir: &Path,
+        relative_path: &Path,
+    ) -> std::io::Result<bool> {
+        let mut current = home_dir.to_path_buf();
+        let mut components = relative_path.components().peekable();
+
+        while let Some(component) = components.next() {
+            let std::path::Component::Normal(name) = component else {
+                return Ok(true);
+            };
+            if components.peek().is_none() {
+                break;
+            }
+
+            current.push(name);
+            match tokio::fs::symlink_metadata(&current).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => return Ok(true),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(false)
+    }
+
+    async fn prune_agent_home_session_artifacts(
+        agent: AgentSoftware,
+        home_dir: &Path,
+    ) -> AgentHomeSessionPruneReport {
+        let mut report = AgentHomeSessionPruneReport::default();
+
+        for relative_path in Self::agent_home_session_artifact_relative_paths(agent) {
+            if !Self::agent_home_session_artifact_relative_path_is_safe(&relative_path) {
+                report.failed_paths += 1;
+                tracing::warn!(
+                    agent = ?agent,
+                    path = %relative_path.display(),
+                    "Refusing to prune invalid native session artifact path"
+                );
+                continue;
+            }
+
+            let path = home_dir.join(&relative_path);
+            if !path.starts_with(home_dir) {
+                report.failed_paths += 1;
+                tracing::warn!(
+                    agent = ?agent,
+                    path = %path.display(),
+                    home = %home_dir.display(),
+                    "Refusing to prune native session artifact outside AH-managed home"
+                );
+                continue;
+            }
+
+            match Self::agent_home_session_artifact_has_symlink_ancestor(home_dir, &relative_path)
+                .await
+            {
+                Ok(true) => {
+                    report.failed_paths += 1;
+                    tracing::warn!(
+                        agent = ?agent,
+                        path = %path.display(),
+                        "Refusing to prune native session artifact through a symlinked ancestor"
+                    );
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    report.failed_paths += 1;
+                    tracing::warn!(
+                        agent = ?agent,
+                        path = %path.display(),
+                        error = %error,
+                        "Could not inspect native session artifact ancestors for cleanup"
+                    );
+                    continue;
+                }
+            }
+
+            let metadata = match tokio::fs::symlink_metadata(&path).await {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    report.failed_paths += 1;
+                    tracing::warn!(
+                        agent = ?agent,
+                        path = %path.display(),
+                        error = %error,
+                        "Could not inspect native session artifact for cleanup"
+                    );
+                    continue;
+                }
+            };
+
+            let remove_result = if metadata.file_type().is_symlink() || metadata.is_file() {
+                tokio::fs::remove_file(&path).await
+            } else if metadata.is_dir() {
+                tokio::fs::remove_dir_all(&path).await
+            } else {
+                continue;
+            };
+
+            match remove_result {
+                Ok(()) => {
+                    report.removed_paths += 1;
+                    tracing::debug!(
+                        agent = ?agent,
+                        path = %path.display(),
+                        "Pruned redundant native session artifact from AH-managed home"
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    report.failed_paths += 1;
+                    tracing::warn!(
+                        agent = ?agent,
+                        path = %path.display(),
+                        error = %error,
+                        "Failed to prune redundant native session artifact from AH-managed home"
+                    );
+                }
+            }
+        }
+
+        if report.removed_paths > 0 || report.failed_paths > 0 {
+            tracing::info!(
+                agent = ?agent,
+                home = %home_dir.display(),
+                removed = report.removed_paths,
+                failed = report.failed_paths,
+                "Native session artifact cleanup finished"
+            );
+        }
+
+        report
     }
 
     /// Build the home directory path for the agent
@@ -6633,6 +6922,137 @@ mod tests {
         .await
         .expect("selected registry credentials should remain unchanged");
         assert_eq!(registry_credentials, selected_credentials);
+    }
+
+    #[tokio::test]
+    async fn prunes_redundant_native_session_artifacts_without_removing_credentials() {
+        let _log = create_test_log("agent-home-session-artifact-prune");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let codex_auth = home.path().join(".codex/auth.json");
+        let codex_config = home.path().join(".codex/config.toml");
+        let codex_session = home.path().join(".codex/sessions/2026/05/22/session.rollout.jsonl");
+        let codex_history = home.path().join(".codex/history.jsonl");
+        tokio::fs::create_dir_all(codex_session.parent().unwrap())
+            .await
+            .expect("codex session parent should be created");
+        tokio::fs::write(&codex_auth, "{}").await.expect("codex auth should be written");
+        tokio::fs::write(&codex_config, "model = \"gpt-5\"\n")
+            .await
+            .expect("codex config should be written");
+        tokio::fs::write(&codex_session, "{}\n")
+            .await
+            .expect("codex session should be written");
+        tokio::fs::write(&codex_history, "prompt\n")
+            .await
+            .expect("codex history should be written");
+
+        let report =
+            AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::Codex, home.path())
+                .await;
+
+        assert_eq!(report.failed_paths, 0);
+        assert_eq!(report.removed_paths, 2);
+        assert!(codex_auth.exists(), "credential file must be preserved");
+        assert!(codex_config.exists(), "config file must be preserved");
+        assert!(
+            !home.path().join(".codex/sessions").exists(),
+            "Codex native session tree should be pruned"
+        );
+        assert!(
+            !codex_history.exists(),
+            "Codex prompt history should be pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn prunes_multifile_opencode_session_artifacts_without_removing_auth() {
+        let _log = create_test_log("opencode-session-artifact-prune");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let auth_path = home.path().join(".local/share/opencode/auth.json");
+        let model_path = home.path().join(".local/state/opencode/model.json");
+        let session_path =
+            home.path().join(".local/share/opencode/storage/session/global/ses_test.json");
+        let message_path =
+            home.path().join(".local/share/opencode/storage/message/ses_test/msg_test.json");
+        let part_path =
+            home.path().join(".local/share/opencode/storage/part/msg_test/prt_test.json");
+        let legacy_session_path = home.path().join(".local/share/opencode/sessions/ses_old.json");
+
+        for path in [
+            &auth_path,
+            &model_path,
+            &session_path,
+            &message_path,
+            &part_path,
+            &legacy_session_path,
+        ] {
+            tokio::fs::create_dir_all(path.parent().unwrap())
+                .await
+                .expect("opencode parent should be created");
+            tokio::fs::write(path, "{}")
+                .await
+                .expect("opencode fixture file should be written");
+        }
+
+        let report = AgentStartArgs::prune_agent_home_session_artifacts(
+            AgentSoftware::Opencode,
+            home.path(),
+        )
+        .await;
+
+        assert_eq!(report.failed_paths, 0);
+        assert_eq!(report.removed_paths, 4);
+        assert!(auth_path.exists(), "OpenCode auth must be preserved");
+        assert!(
+            model_path.exists(),
+            "OpenCode selected model must be preserved"
+        );
+        assert!(
+            !home.path().join(".local/share/opencode/storage/session").exists(),
+            "OpenCode session metadata should be pruned"
+        );
+        assert!(
+            !home.path().join(".local/share/opencode/storage/message").exists(),
+            "OpenCode message metadata should be pruned"
+        );
+        assert!(
+            !home.path().join(".local/share/opencode/storage/part").exists(),
+            "OpenCode part content should be pruned"
+        );
+        assert!(
+            !home.path().join(".local/share/opencode/sessions").exists(),
+            "legacy OpenCode session files should be pruned"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_session_cleanup_does_not_follow_symlinked_ancestors() {
+        let _log = create_test_log("agent-home-session-artifact-prune-symlink");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let outside = tempfile::TempDir::new().expect("outside temp dir should be created");
+        let outside_session = outside.path().join("sessions/keep.jsonl");
+        tokio::fs::create_dir_all(outside_session.parent().unwrap())
+            .await
+            .expect("outside session parent should be created");
+        tokio::fs::write(&outside_session, "{}\n")
+            .await
+            .expect("outside session should be written");
+        std::os::unix::fs::symlink(outside.path(), home.path().join(".codex"))
+            .expect("symlinked codex directory should be created");
+
+        let report =
+            AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::Codex, home.path())
+                .await;
+
+        assert_eq!(report.removed_paths, 0);
+        assert_eq!(report.failed_paths, 2);
+        assert!(
+            outside_session.exists(),
+            "cleanup must not follow symlinked ancestors outside the managed home"
+        );
     }
 
     #[tokio::test]

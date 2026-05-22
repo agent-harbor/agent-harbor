@@ -346,9 +346,9 @@ The persistent AH-managed home solves that race while preserving the original is
   or other host locations.
 - The native credential file in the AH-managed home is allowed to carry forward the agent's own
   multi-session token refresh behavior.
-- Native session transcripts remain redundant with AHR capture and should be pruned from the
-  AH-managed home after supervised sessions where AH regains control. Credential files, account
-  projection markers, and minimal agent configuration must be preserved.
+- Native session transcripts remain redundant with AHR capture and are pruned from the AH-managed
+  home after supervised sessions where AH regains control. Credential files, account projection
+  markers, selected-model state, skills, and minimal agent configuration must be preserved.
 
 Credential authority rules:
 
@@ -382,6 +382,12 @@ Credential authority rules:
    credential file in the AH-managed home before switching accounts. If the third-party agent has
    refreshed the primary token since launch, that refreshed primary credential is retried and
    re-imported into the registry. Only then does the proxy rotate to a compatible alternate.
+8. After supervised launches where AH waits for the agent process to exit, AH removes known
+   redundant native transcript/session artifacts from the persistent home. The current cleanup set
+   includes Claude Code `.claude/projects`, Codex `.codex/sessions` and prompt history, Goose
+   session/log directories, and OpenCode session/message/part storage. Pure exec launches that
+   replace the AH process cannot run post-exit cleanup; those homes are cleaned on the next
+   supervised launch for the same agent family.
 
 This design means AH does not need to trust a stale registry snapshot when the third-party agent has
 already refreshed its own subscription tokens. It also avoids relying on host-home symlinks or
