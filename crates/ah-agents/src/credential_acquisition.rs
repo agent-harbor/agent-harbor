@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tempfile::Builder;
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
@@ -29,6 +29,12 @@ pub struct AcquisitionOptions {
     pub cleanup: bool,
     /// Maximum time to wait for the agent login flow to finish.
     pub timeout: std::time::Duration,
+    /// Environment overrides passed only to the agent login process.
+    ///
+    /// This is primarily used by Agent Harbor web re-authentication to point
+    /// OAuth browser launches at a profile-scoped browser wrapper without
+    /// mutating the parent process environment.
+    pub env_overrides: Vec<(String, String)>,
 }
 
 impl AcquisitionOptions {
@@ -47,6 +53,7 @@ impl Default for AcquisitionOptions {
             temp_root: std::env::temp_dir().join("agent-harbor").join("credentials-temp"),
             cleanup: true,
             timeout: std::time::Duration::from_secs(300),
+            env_overrides: Vec::new(),
         }
     }
 }
@@ -77,6 +84,27 @@ pub trait CredentialAcquirer: Send + Sync {
 
     /// Launch the agent in interactive login mode using the provided HOME.
     async fn launch_for_login(&self, home_dir: &Path) -> AgentResult<Child>;
+
+    /// Launch the agent in interactive login mode with process-local environment overrides.
+    ///
+    /// Implementers that support web re-authentication should apply every
+    /// key/value pair to the spawned login process. The default implementation
+    /// deliberately fails when overrides are present so callers do not silently
+    /// fall back to the user's default browser.
+    async fn launch_for_login_with_env(
+        &self,
+        home_dir: &Path,
+        env_overrides: &[(String, String)],
+    ) -> AgentResult<Child> {
+        if env_overrides.is_empty() {
+            self.launch_for_login(home_dir).await
+        } else {
+            Err(AgentError::ConfigurationError(format!(
+                "{} credential acquisition does not support login environment overrides",
+                self.agent_kind()
+            )))
+        }
+    }
 
     /// Extract credentials produced by the agent under the provided HOME.
     async fn extract_credentials(&self, home_dir: &Path) -> AgentResult<Value>;
@@ -143,7 +171,7 @@ pub async fn run_acquisition<A: CredentialAcquirer>(
         }
     };
 
-    let mut child = acquirer.launch_for_login(&home_dir).await?;
+    let mut child = acquirer.launch_for_login_with_env(&home_dir, &options.env_overrides).await?;
 
     // Wait for completion with timeout handling.
     let status = match timeout(options.timeout, child.wait()).await {
@@ -184,6 +212,13 @@ pub async fn run_acquisition<A: CredentialAcquirer>(
         expires_at,
         temp_home: home_dir,
     })
+}
+
+/// Apply credential-acquisition environment overrides to a login command.
+pub fn apply_login_env_overrides(cmd: &mut Command, env_overrides: &[(String, String)]) {
+    for (key, value) in env_overrides {
+        cmd.env(key, value);
+    }
 }
 
 /// Extract an expiry timestamp from common credential shapes.

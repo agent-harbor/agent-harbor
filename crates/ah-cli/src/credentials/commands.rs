@@ -7,7 +7,7 @@
 use crate::config::{self, ConfigResult};
 use ah_agents::{
     AcquisitionOptions, CredentialAcquirer, claude::ClaudeAgent, codex::CodexAgent,
-    cursor::CursorAgent,
+    cursor::CursorAgent, gemini::GeminiAgent,
 };
 use ah_credentials::{
     AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
@@ -91,6 +91,15 @@ pub enum CredentialCommands {
         /// Passphrase for encrypted accounts
         #[arg(long)]
         passphrase: Option<String>,
+        /// Re-authentication workflow to use
+        #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
+        method: ReauthMethod,
+        /// Agent Harbor browser profile used by the web workflow
+        #[arg(long, default_value = "default")]
+        browser_profile: String,
+        /// Maximum time to wait for the login flow
+        #[arg(long, default_value_t = 1800)]
+        timeout_seconds: u64,
     },
     /// Encrypt an existing plaintext account
     Encrypt {
@@ -120,6 +129,15 @@ pub enum AgentKind {
     Codex,
     Claude,
     Cursor,
+    Gemini,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReauthMethod {
+    /// Run the agent's native login flow as before
+    Native,
+    /// Route browser-based login through an Agent Harbor browser profile
+    Web,
 }
 
 impl CredentialsArgs {
@@ -183,11 +201,17 @@ impl CredentialsArgs {
             CredentialCommands::Reauth {
                 account,
                 passphrase,
+                method,
+                browser_profile,
+                timeout_seconds,
             } => {
                 reauth_account(
                     &credentials_config,
                     &account,
                     passphrase.as_deref(),
+                    method,
+                    &browser_profile,
+                    timeout_seconds,
                     self.json,
                 )
                 .await
@@ -302,6 +326,16 @@ async fn add_account(
             )
             .await?
         }
+        AgentKind::Gemini => {
+            acquire(
+                &GeminiAgent::new(),
+                &account_name,
+                encrypted,
+                passphrase,
+                config,
+            )
+            .await?
+        }
     };
 
     print_add_output(&acquisition.account, &acquisition.credential_file, false);
@@ -315,8 +349,19 @@ async fn acquire<A: CredentialAcquirer>(
     passphrase: Option<&str>,
     config: &CredentialsConfig,
 ) -> Result<crate::credentials::StoredAcquisition> {
-    let service = crate::credentials::AcquisitionService::new(config.clone());
     let opts = AcquisitionOptions::with_temp_root(config.temp_dir()?);
+    acquire_with_options(acquirer, account_name, encrypted, passphrase, config, opts).await
+}
+
+async fn acquire_with_options<A: CredentialAcquirer>(
+    acquirer: &A,
+    account_name: &str,
+    encrypted: bool,
+    passphrase: Option<&str>,
+    config: &CredentialsConfig,
+    opts: AcquisitionOptions,
+) -> Result<crate::credentials::StoredAcquisition> {
+    let service = crate::credentials::AcquisitionService::new(config.clone());
     let stored = service
         .acquire_and_store(acquirer, account_name, encrypted, passphrase, Some(opts))
         .await?;
@@ -332,6 +377,7 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Codex => ah_credentials::AgentSoftware::Codex,
         AgentKind::Claude => ah_credentials::AgentSoftware::Claude,
         AgentKind::Cursor => ah_credentials::AgentSoftware::CursorCli,
+        AgentKind::Gemini => ah_credentials::AgentSoftware::Gemini,
     }
 }
 
@@ -407,6 +453,17 @@ async fn import_account(
                 )
             })?;
             (creds, ah_credentials::AgentSoftware::CursorCli)
+        }
+        AgentKind::Gemini => {
+            let agent = GeminiAgent::new();
+            let creds = agent.read_system_credentials().await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to read Gemini credentials from system: {}\n\
+                     Hint: Ensure you are logged in via 'gemini' using Sign in with Google.",
+                    e
+                )
+            })?;
+            (creds, ah_credentials::AgentSoftware::Gemini)
         }
     };
 
@@ -578,6 +635,9 @@ async fn reauth_account(
     config: &CredentialsConfig,
     identifier: &str,
     passphrase: Option<&str>,
+    method: ReauthMethod,
+    browser_profile: &str,
+    timeout_seconds: u64,
     json: bool,
 ) -> Result<()> {
     let registry = AccountRegistry::new(config.clone());
@@ -588,34 +648,61 @@ async fn reauth_account(
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
+    let web_options = match method {
+        ReauthMethod::Native => None,
+        ReauthMethod::Web => Some(
+            crate::credentials::web_reauth::build_web_acquisition_options(
+                config,
+                &existing.name,
+                existing.agent,
+                browser_profile,
+                timeout_seconds,
+            )?,
+        ),
+    };
+
     let acq = match existing.agent {
         AgentSoftware::Codex => {
-            acquire(
+            acquire_reauth(
                 &CodexAgent::new(),
                 &existing.name,
                 existing.encrypted,
                 passphrase,
                 config,
+                web_options.clone(),
             )
             .await?
         }
         AgentSoftware::Claude => {
-            acquire(
+            acquire_reauth(
                 &ClaudeAgent::new(),
                 &existing.name,
                 existing.encrypted,
                 passphrase,
                 config,
+                web_options.clone(),
             )
             .await?
         }
         AgentSoftware::CursorCli => {
-            acquire(
+            acquire_reauth(
                 &CursorAgent::new(),
                 &existing.name,
                 existing.encrypted,
                 passphrase,
                 config,
+                web_options.clone(),
+            )
+            .await?
+        }
+        AgentSoftware::Gemini => {
+            acquire_reauth(
+                &GeminiAgent::new(),
+                &existing.name,
+                existing.encrypted,
+                passphrase,
+                config,
+                web_options.clone(),
             )
             .await?
         }
@@ -644,13 +731,39 @@ async fn reauth_account(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "account": updated.name,
-                "status": format!("{:?}", updated.status)
+                "status": format!("{:?}", updated.status),
+                "method": format!("{:?}", method),
+                "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None }
             }))?
         );
     } else {
-        println!("Re-authenticated {}", updated.name.as_str().green());
+        if method == ReauthMethod::Web {
+            println!(
+                "Re-authenticated {} via browser profile {}",
+                updated.name.as_str().green(),
+                browser_profile.green()
+            );
+        } else {
+            println!("Re-authenticated {}", updated.name.as_str().green());
+        }
     }
     Ok(())
+}
+
+async fn acquire_reauth<A: CredentialAcquirer>(
+    acquirer: &A,
+    account_name: &str,
+    encrypted: bool,
+    passphrase: Option<&str>,
+    config: &CredentialsConfig,
+    options: Option<AcquisitionOptions>,
+) -> Result<crate::credentials::StoredAcquisition> {
+    match options {
+        Some(opts) => {
+            acquire_with_options(acquirer, account_name, encrypted, passphrase, config, opts).await
+        }
+        None => acquire(acquirer, account_name, encrypted, passphrase, config).await,
+    }
 }
 
 async fn encrypt_account(

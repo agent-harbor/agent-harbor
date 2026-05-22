@@ -112,7 +112,10 @@ impl AgentSoftware {
     pub fn supports_credentials(&self) -> bool {
         matches!(
             self,
-            AgentSoftware::Codex | AgentSoftware::Claude | AgentSoftware::CursorCli
+            AgentSoftware::Codex
+                | AgentSoftware::Claude
+                | AgentSoftware::CursorCli
+                | AgentSoftware::Gemini
         )
     }
 
@@ -122,6 +125,7 @@ impl AgentSoftware {
             AgentSoftware::Codex,
             AgentSoftware::Claude,
             AgentSoftware::CursorCli,
+            AgentSoftware::Gemini,
         ]
     }
 

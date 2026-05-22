@@ -72,9 +72,13 @@ Goal: Implement the Credentials Management system described in [Credentials-Mana
   - [x] `ah credentials remove` - Remove accounts with confirmation prompts
   - [x] `ah credentials verify` - Verify credential validity
   - [x] `ah credentials reauth` - Re-authenticate expired accounts
+  - [x] `ah credentials reauth --method web` - Route subscription-provider login through an
+        Agent Harbor browser profile (Codex, Claude Code, Cursor Agent, Gemini CLI; implemented
+        2026-05-22)
   - [x] `ah credentials encrypt/decrypt/encrypt-status` - Encryption management
   - [x] Hierarchical storage layout: `keys/{account}/{agent}.json`
   - [x] Account uniqueness by (name, agent) pair - same name can be reused across agents
+  - [x] Gemini CLI acquisition/import support for Google OAuth credential files
 - **Verification:**
   - [x] Snapshot tests for help/usage output and list rendering (standard + `--compact`).
   - [x] Command integration tests covering happy paths and error handling (missing account, double-remove, expired).

@@ -5,6 +5,7 @@
 
 pub mod acquisition_service;
 pub mod commands;
+pub mod web_reauth;
 
 pub use acquisition_service::{AcquisitionService, StoredAcquisition};
 pub use commands::{CredentialCommands, CredentialsArgs};

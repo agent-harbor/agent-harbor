@@ -3,7 +3,7 @@
 
 use crate::common::AgentStatus;
 /// Cursor CLI agent implementation
-use crate::credential_acquisition::CredentialAcquirer;
+use crate::credential_acquisition::{CredentialAcquirer, apply_login_env_overrides};
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
 use ah_domain_types::OutputFormat;
@@ -899,6 +899,14 @@ impl CredentialAcquirer for CursorAgent {
     }
 
     async fn launch_for_login(&self, home_dir: &Path) -> AgentResult<Child> {
+        self.launch_for_login_with_env(home_dir, &[]).await
+    }
+
+    async fn launch_for_login_with_env(
+        &self,
+        home_dir: &Path,
+        env_overrides: &[(String, String)],
+    ) -> AgentResult<Child> {
         use std::process::Stdio;
         use tracing::info;
 
@@ -930,6 +938,7 @@ impl CredentialAcquirer for CursorAgent {
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);
         cmd.env("XDG_CONFIG_HOME", home_dir.join(".config"));
+        apply_login_env_overrides(&mut cmd, env_overrides);
 
         // Set working directory
         cmd.current_dir(home_dir);

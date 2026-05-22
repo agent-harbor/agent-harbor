@@ -4,6 +4,8 @@ status: Draft
 last_updated: 2026-05-22
 ---
 
+<!-- cspell:ignore claudeai -->
+
 # Third-Party Agent Fault Injection and Credential Switching
 
 ## Scope
@@ -59,6 +61,14 @@ material needed for future token refreshes. The implemented cleanup covers Claud
 `.claude/projects`, Codex `.codex/sessions` and prompt history, Goose session/log directories, and
 OpenCode session/message/part storage. Pure exec launches cannot run post-exit cleanup until a
 later supervised launch regains control.
+
+Product implementation note (2026-05-22): provider web re-authentication is now a first-class
+credential acquisition path for subscription agents. `ah credentials reauth <account> --method web`
+runs the third-party agent's native login command while pointing `BROWSER` at an Agent
+Harbor-owned browser-profile wrapper. This preserves provider subscription semantics while letting
+AH control the browser profile used for ChatGPT/OpenAI, Claude.ai, Cursor, and Google OAuth login.
+It also gives onboarding a path to ask the user for password, SSO, 2FA, CAPTCHA, or account
+selection only when the provider requires it.
 
 ## Evidence Levels
 
@@ -151,6 +161,25 @@ installed binary did not match the bounded retry behavior seen in the upstream `
 AH should preserve the original provider fault in `LlmRequest` metadata, emit a normalized
 credential-health update, and record the exact agent version and fault payload that drove each
 retry-or-halt decision.
+
+## Provider Web Re-auth Findings (2026-05-22)
+
+The first productized re-auth path covers subscription login acquisition. These findings answer how
+AH should open provider login without steering users into metered API-key setup:
+
+| Agent        | Native command               | Subscription login path AH must preserve                                      | AH implementation status                                                                   |
+| ------------ | ---------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Codex CLI    | `codex login`                | ChatGPT/OpenAI plan login; Codex docs distinguish ChatGPT plan auth from keys | `--method web` routes browser opens through AH profile; runtime tokens remain cached.      |
+| Claude Code  | `claude /login`              | Claude.ai subscription OAuth                                                  | AH writes temporary `forceLoginMethod = "claudeai"` and routes browser opens via profile.  |
+| Cursor Agent | `cursor-agent login`         | Cursor browser login, separate from `CURSOR_API_KEY`                          | AH routes browser opens via profile; proxy auth remains fixed-version bearer emulation.    |
+| Gemini CLI   | `gemini` with OAuth selected | Google `oauth-personal` login for AI Pro/Ultra subscriptions                  | AH preselects `oauth-personal`, extracts OAuth files, and keeps runtime OAuth fail-closed. |
+
+The web re-auth path is acquisition only. It does not by itself prove that a running agent re-reads
+fresh credentials after a proxy-induced retry. The credential-reread matrix above remains the
+source of truth for whether AH can switch a local file/helper and rely on the client to reload it.
+For Codex, Cursor, and Gemini, current evidence says the running process keeps using cached
+credentials, so runtime recovery must happen in the proxy. For Claude Code, `apiKeyHelper` can be
+used for dynamic reread, but the proxy still has to tolerate at least one stale retry.
 
 ## Dynamic Credential Reread Experiments
 

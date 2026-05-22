@@ -439,9 +439,10 @@ async fn tunnel_open_for_unknown_session_returns_error() {
 
     spawn_daemon_with_resolver(daemon_sock.clone(), map_resolver(HashMap::new())).await;
 
-    let err = open_session_socket_tunnel_via_daemon(&daemon_sock, "nope", "nope")
-        .await
-        .expect_err("expected resolver-failure error");
+    let err = match open_session_socket_tunnel_via_daemon(&daemon_sock, "nope", "nope").await {
+        Ok(_) => panic!("expected resolver-failure error"),
+        Err(err) => err,
+    };
     assert!(
         err.contains("no session-socket registered"),
         "unexpected error message: {err}"

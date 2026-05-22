@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::common::AgentStatus;
+use crate::credential_acquisition::{CredentialAcquirer, apply_login_env_overrides};
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
 use ah_domain_types::OutputFormat;
@@ -779,6 +780,92 @@ impl AgentExecutor for GeminiAgent {
     }
 }
 
+#[async_trait]
+impl CredentialAcquirer for GeminiAgent {
+    fn agent_kind(&self) -> &'static str {
+        "gemini"
+    }
+
+    async fn launch_for_login(&self, home_dir: &Path) -> AgentResult<tokio::process::Child> {
+        self.launch_for_login_with_env(home_dir, &[]).await
+    }
+
+    async fn launch_for_login_with_env(
+        &self,
+        home_dir: &Path,
+        env_overrides: &[(String, String)],
+    ) -> AgentResult<tokio::process::Child> {
+        use std::process::Stdio;
+
+        info!(
+            "Launching Gemini CLI OAuth login flow with isolated HOME: {:?}",
+            home_dir
+        );
+
+        // Preselect the Google OAuth subscription path so re-authentication does
+        // not fall back to API-key prompts. The Gemini CLI refresh path opens the
+        // browser when this selected type has no valid cached credentials.
+        self.setup_onboarding_skip(home_dir, home_dir, Some("oauth-personal")).await?;
+
+        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        cmd.env("HOME", home_dir);
+        cmd.env("USERPROFILE", home_dir);
+        cmd.current_dir(home_dir);
+        apply_login_env_overrides(&mut cmd, env_overrides);
+
+        cmd.stdin(Stdio::inherit());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
+
+        let child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AgentError::AgentNotFound(self.binary_path.clone())
+            } else {
+                AgentError::ProcessSpawnFailed(e)
+            }
+        })?;
+
+        Ok(child)
+    }
+
+    async fn extract_credentials(&self, home_dir: &Path) -> AgentResult<serde_json::Value> {
+        let config_dir = self.config_dir(home_dir);
+        let mut payload = serde_json::Map::new();
+
+        for file_name in ["google_accounts.json", "oauth_creds.json", "settings.json"] {
+            let path = config_dir.join(file_name);
+            if !path.exists() {
+                continue;
+            }
+
+            let content = tokio::fs::read_to_string(&path).await.map_err(|e| {
+                AgentError::CredentialCopyFailed(format!(
+                    "Failed to read Gemini credential file {}: {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+            let value = serde_json::from_str(&content).map_err(|e| {
+                AgentError::OutputParsingFailed(format!(
+                    "Failed to parse Gemini credential file {}: {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+            payload.insert(file_name.to_string(), value);
+        }
+
+        if payload.is_empty() {
+            return Err(AgentError::CredentialCopyFailed(format!(
+                "No Gemini credential files found under {}",
+                config_dir.display()
+            )));
+        }
+
+        Ok(serde_json::Value::Object(payload))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,6 +1014,45 @@ mod tests {
         assert!(paths.contains(&PathBuf::from(".gemini/google_accounts.json")));
         assert!(paths.contains(&PathBuf::from(".gemini/oauth_creds.json")));
         assert!(paths.contains(&PathBuf::from(".gemini/settings.json")));
+    }
+
+    /// Verifies OAuth acquisition extraction preserves every native Gemini credential file.
+    #[tokio::test]
+    async fn test_extract_credentials_collects_oauth_files() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let gemini_dir = temp_dir.path().join(".gemini");
+        tokio::fs::create_dir_all(&gemini_dir).await.unwrap();
+
+        tokio::fs::write(
+            gemini_dir.join("google_accounts.json"),
+            r#"{"active":"user@example.com"}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            gemini_dir.join("oauth_creds.json"),
+            r#"{"refresh_token":"r"}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            gemini_dir.join("settings.json"),
+            r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#,
+        )
+        .await
+        .unwrap();
+
+        let extracted = agent.extract_credentials(temp_dir.path()).await.unwrap();
+        assert_eq!(
+            extracted["settings.json"]["security"]["auth"]["selectedType"],
+            "oauth-personal"
+        );
+        assert_eq!(
+            extracted["google_accounts.json"]["active"],
+            "user@example.com"
+        );
+        assert_eq!(extracted["oauth_creds.json"]["refresh_token"], "r");
     }
 
     // Tests for detect_auth_details_sync method

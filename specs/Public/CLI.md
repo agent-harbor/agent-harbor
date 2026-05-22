@@ -1514,7 +1514,7 @@ GLOBAL OPTIONS
 ##### ah credentials add
 
 ```text
-ah credentials add <codex|claude|cursor> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   Launch agent-specific acquisition in an isolated temp HOME, extract credentials, write registry entry, and mark status active/expired based on extraction metadata.
@@ -1558,10 +1558,20 @@ DESCRIPTION
 ##### ah credentials reauth
 
 ```text
-ah credentials reauth <ACCOUNT> [--passphrase <P>] [--json]
+ah credentials reauth <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--json]
 
 DESCRIPTION
-  Re-run acquisition for an existing account, replacing stored credentials and refreshing `last_used`/status.
+  Re-run acquisition for an existing account, replacing stored credentials and refreshing `last_used`/status. `--method native` runs the agent's normal login flow; `--method web` routes browser-based subscription login through an Agent Harbor browser profile.
+
+OPTIONS
+  --passphrase <P>              Passphrase for encrypted accounts.
+  --method <native|web>         Re-authentication workflow (default: native).
+  --browser-profile <PROFILE>   Agent Browser Profile for `--method web` (default: default).
+  --timeout-seconds <SECONDS>   Login timeout in seconds (default: 1800).
+
+EXAMPLES
+  ah credentials reauth codex-work --method web --browser-profile work-chatgpt
+  ah credentials reauth gemini-personal --method web --timeout-seconds 2400
 ```
 
 ##### ah credentials encrypt

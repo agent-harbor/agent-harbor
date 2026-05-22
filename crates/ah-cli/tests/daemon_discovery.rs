@@ -401,7 +401,10 @@ async fn production_entry_refuses_when_inproc_env_set() {
         None => std::env::remove_var(INPROC_ENV_VAR),
     }
 
-    let err = res.expect_err("production entry must refuse with INPROC env set");
+    let err = match res {
+        Ok(_) => panic!("production entry must refuse with INPROC env set"),
+        Err(err) => err,
+    };
     let msg = format!("{err:#}");
     assert!(
         msg.contains(INPROC_ENV_VAR),

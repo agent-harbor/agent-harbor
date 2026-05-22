@@ -81,6 +81,7 @@ async fn acquires_and_cleans_temp_home() {
             temp_root: temp_root.path().to_path_buf(),
             cleanup: true,
             timeout: Duration::from_secs(5),
+            env_overrides: Vec::new(),
         },
     )
     .await
@@ -110,6 +111,7 @@ async fn detects_expiry_metadata() {
             temp_root: temp_root.path().to_path_buf(),
             cleanup: true,
             timeout: Duration::from_secs(5),
+            env_overrides: Vec::new(),
         },
     )
     .await
@@ -140,6 +142,7 @@ async fn concurrent_acquisitions_are_isolated() {
         temp_root: temp_root.path().to_path_buf(),
         cleanup: true,
         timeout: Duration::from_secs(5),
+        env_overrides: Vec::new(),
     };
 
     let (r1, r2) = tokio::try_join!(
@@ -189,6 +192,7 @@ async fn surfaces_launch_failures() {
             temp_root: temp_root.path().to_path_buf(),
             cleanup: true,
             timeout: Duration::from_secs(1),
+            env_overrides: Vec::new(),
         },
     )
     .await

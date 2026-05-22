@@ -202,6 +202,7 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 | POST   | `/api/onboard/system-setup`       | Install daemon and/or create CLI symlink (macOS)  |
 | POST   | `/api/onboard/select-tools`       | Persist multiplexer and agent selections          |
 | POST   | `/api/onboard/import-credentials` | Import credentials from system locations          |
+| POST   | `/api/onboard/reauth-provider`    | Start provider web re-auth for a credential       |
 | GET    | `/api/onboard/browser-profiles`   | Discover browser profiles with AI service cookies |
 | POST   | `/api/onboard/migrate-cookies`    | Migrate browser cookies to agent profile          |
 | POST   | `/api/onboard/complete`           | Mark onboarding as completed                      |
@@ -244,6 +245,21 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 {
   "success": true,
   "imported_from": "/Users/alice/.codex/auth.json"
+}
+
+// POST /api/onboard/reauth-provider
+// Request:
+{
+  "agent": "codex",
+  "account_name": "blocksense",
+  "browser_profile": "blocksense-chatgpt",
+  "timeout_seconds": 1800
+}
+// Response:
+{
+  "success": true,
+  "method": "web",
+  "browser_profile": "blocksense-chatgpt"
 }
 
 // GET /api/onboard/browser-profiles
@@ -454,17 +470,27 @@ multiplexer = "zellij"
 **Behavior:**
 
 - Detect agents via `detect_agents()` (checks both installation and authentication)
-- **Only authenticated agents are selectable** - this is critical
-- Installed but not authenticated agents are shown but grayed out
+- Authenticated agents are selectable immediately
+- Installed but not authenticated agents are selectable only after a successful import or
+  provider re-auth action in this step
 - Multi-select with Space bar (checkboxes)
 - At least one agent must be selected to proceed
 - Enter with no selection shows error: "Please select at least one agent (use Space to toggle)"
 - Backspace returns to Step 1
-- Cursor navigation skips non-selectable (unauthenticated/not installed) agents
+- Cursor navigation skips not-installed agents; unauthenticated installed agents remain reachable so
+  the user can import or authenticate credentials
 
-**Authentication Requirement:**
+**Authentication Workflow:**
 
-Agents must be authenticated **before** running `ah onboard`. The wizard does not handle authentication itself. If no authenticated agents are found, the command fails with:
+Onboarding must no longer require users to pre-authenticate agents outside Agent Harbor. If no
+authenticated agents are found, the wizard lists installed unauthenticated agents and offers:
+
+1. Import from the user's system credential locations.
+2. Re-authenticate through the provider web flow.
+3. Skip the agent for now.
+
+If no authenticated agents remain after the user skips or fails all authentication options, the
+command fails with:
 
 ```text
 Error: No authenticated coding agent found.
@@ -473,7 +499,8 @@ The following agents are installed but not authenticated:
   • Codex
   • Gemini
 
-Please authenticate at least one agent and re-run `ah onboard`.
+Use Import or Authenticate in the onboarding wizard, or run:
+  ah credentials reauth <account> --method web
 ```
 
 **Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_agent_step()`, `is_agent_selectable()`
@@ -882,8 +909,13 @@ macOS security model prevents programmatic activation of system extensions. Even
     - Codex: Check `~/.codex/auth.json` or `$CODEX_HOME`
     - Claude: Check macOS Keychain or `~/.config/claude/`
     - Cursor: Check application database
+    - Gemini: Check `~/.gemini/google_accounts.json`, `~/.gemini/oauth_creds.json`, and
+      `~/.gemini/settings.json`
   - **Authenticate**: Shows if agent not authenticated and no system credentials
-    - Opens external authentication flow (browser, agent's native login)
+    - Starts `ah credentials reauth <account> --method web --browser-profile <profile>` through
+      `POST /api/onboard/reauth-provider`
+    - Shows a provider-auth browser window when the user is not logged in or a 2FA/CAPTCHA/account
+      selection step is required
 
 - **Bottom Bar:**
   - Selected count: "2 agents selected"
@@ -900,7 +932,8 @@ macOS security model prevents programmatic activation of system extensions. Even
      - Success: Updates checkbox to show "Authenticated ✓"
      - Failure: Shows error dialog with manual auth instructions
    - **Authenticate** button: Opens agent's authentication flow
-     - Implementation-defined per agent (launches agent CLI, opens browser, etc.)
+     - Runs the agent's native login command in an isolated acquisition HOME
+     - Routes provider browser pages through the selected Agent Harbor browser profile
      - On return: Re-query `GET /api/onboard/agents` to check if now authenticated
 5. User clicks "Continue": Validate at least one agent selected
 6. Call `POST /api/onboard/select` with selected agent list
@@ -908,11 +941,12 @@ macOS security model prevents programmatic activation of system extensions. Even
 
 **Credential Import Details:**
 
-| Agent  | Import Source                                   | Command Equivalent             |
-| ------ | ----------------------------------------------- | ------------------------------ |
-| Codex  | `$CODEX_HOME/auth.json` or `~/.codex/auth.json` | `ah credentials import codex`  |
-| Claude | macOS Keychain or `~/.config/claude/`           | `ah credentials import claude` |
-| Cursor | Application SQLite database                     | `ah credentials import cursor` |
+| Agent  | Import Source                                                            | Command Equivalent             |
+| ------ | ------------------------------------------------------------------------ | ------------------------------ |
+| Codex  | `$CODEX_HOME/auth.json` or `~/.codex/auth.json`                          | `ah credentials import codex`  |
+| Claude | macOS Keychain or `~/.claude/.credentials.json`                          | `ah credentials import claude` |
+| Cursor | Application SQLite database                                              | `ah credentials import cursor` |
+| Gemini | `~/.gemini/google_accounts.json`, `~/.gemini/oauth_creds.json`, settings | `ah credentials import gemini` |
 
 **Validation:**
 
@@ -920,6 +954,34 @@ macOS security model prevents programmatic activation of system extensions. Even
 | -------------------- | ------------------------------------------------ |
 | Zero agents selected | "Please select at least one agent to continue."  |
 | No agents installed  | "No AI coding agents found. Please install one." |
+
+#### Provider Auth Windows and Browser Profiles
+
+The GUI onboarding flow must own provider login windows instead of delegating to the user's default
+browser. The backend web re-auth command already exposes the same contract through
+`ah credentials reauth --method web`: run the native agent login in an isolated HOME, set `BROWSER`
+to an AH wrapper, and open the provider URL in a selected Agent Browser Profile.
+
+Electron support for this is sufficient, but the right primitive is a dedicated provider-auth
+`BrowserWindow`, not a generic embedded webview:
+
+- `BrowserWindow` can be created with a `webPreferences.session` or `webPreferences.partition`;
+  persistent `persist:` partitions share cookies across windows using the same partition.
+- `session.fromPath(<absolute-path>)` can create an Electron session rooted in a specific storage
+  path, which matches AH's need to bind provider auth to an Agent Browser Profile directory.
+- `<webview partition="persist:name">` can also use a persistent partition, but the partition must
+  be set before first navigation and webviews add extra embedding risk. Use webviews only for
+  renderer-local previews, not as the primary credential surface.
+
+For multiple alternative credentials, onboarding should either ask the user which account/profile
+pair is being authenticated or create a new profile per account. A profile must not be silently
+shared between unrelated provider accounts, because cookies can make the provider issue tokens for
+the wrong subscription account.
+
+When the selected profile is already logged in, the provider-auth window may remain hidden and
+close automatically after the native login callback succeeds. When the provider requires password,
+SSO, 2FA, CAPTCHA, account selection, or consent, the same window is shown to the user and remains
+interactive until the native login command exits or the timeout elapses.
 
 **State Persistence:**
 
@@ -1132,6 +1194,7 @@ Onboarding integrates with Agent Harbor's credential management system (see [Cre
 | Codex       | `$CODEX_HOME/auth.json` or `~/.codex/auth.json`     | `ah credentials import codex`  |
 | Claude Code | macOS Keychain (`claude.ai`) or `~/.config/claude/` | `ah credentials import claude` |
 | Cursor      | Application SQLite database in app data directory   | `ah credentials import cursor` |
+| Gemini CLI  | `~/.gemini/google_accounts.json` and OAuth files    | `ah credentials import gemini` |
 
 ### Onboarding Workflow
 
@@ -1163,6 +1226,21 @@ ah credentials import claude-code default
 # On failure: Offers option 2 or 3
 ```
 
+**Option 2 behavior:**
+
+```bash
+# Internally runs:
+ah credentials reauth claude-code-default --method web --browser-profile default
+
+# On success: Extracts native subscription credentials, imports them into AH storage, proceeds
+# On timeout/failure: Keeps the agent unauthenticated and offers retry or skip
+```
+
+Provider web re-auth is required during onboarding because subscription-limit recovery depends on
+the native subscription credential path. API keys can be imported or added later, but onboarding
+must not steer users toward metered API-key setup when they intend to use Codex ChatGPT, Claude.ai,
+Cursor, or Gemini subscription entitlements.
+
 #### GUI Onboarding
 
 In Agent Setup step, each unauthenticated agent shows:
@@ -1181,6 +1259,18 @@ In Agent Setup step, each unauthenticated agent shows:
 5. On failure:
    - Show error dialog: "Could not import credentials. Authenticate manually?"
    - Offer "Authenticate Now" or "Skip"
+
+**Authenticate flow:**
+
+1. User clicks "Authenticate".
+2. UI chooses or creates an Agent Browser Profile for the account being authenticated.
+3. Call `POST /api/onboard/reauth-provider` with `{ "agent": "...", "account_name": "...",
+"browser_profile": "...", "timeout_seconds": 1800 }`.
+4. Backend delegates to `ah credentials reauth <account> --method web --browser-profile
+<profile>`.
+5. Electron opens a provider-auth `BrowserWindow` bound to the requested profile/session if user
+   interaction is required.
+6. On success, re-query `GET /api/onboard/agents` and mark the agent authenticated.
 
 ### Benefits
 

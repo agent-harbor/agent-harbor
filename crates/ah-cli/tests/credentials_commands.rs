@@ -186,7 +186,13 @@ fn help_credentials_verify_contains_passphrase_option() {
     let log_path = write_test_log("help_credentials_verify", &output);
     let help = String::from_utf8_lossy(&output);
 
-    for item in ["account", "--passphrase"] {
+    for item in [
+        "account",
+        "--passphrase",
+        "--method",
+        "--browser-profile",
+        "--timeout-seconds",
+    ] {
         if !help.to_lowercase().contains(&item.to_lowercase()) {
             report_log_on_failure(&log_path);
             panic!(

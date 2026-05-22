@@ -509,7 +509,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             move |stream| {
                 let agg = aggregator.clone();
                 async move {
-                    if let Err(err) = agg.handle_connection(stream).await {
+                    if let Err(err) = agg.handle_connection(Box::new(stream)).await {
                         warn!(?err, "task_manager_sock session ended with error");
                     }
                 }

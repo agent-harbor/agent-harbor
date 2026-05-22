@@ -81,3 +81,49 @@ When full-desktop visibility is needed (e.g., for debugging window management is
 | Login / CAPTCHA intervention   | CDP Screencast     | Lightweight, cross-platform, shows the page content the user needs |
 | Debugging automation issues    | VNC + noVNC        | Full desktop view including compositor, window positioning, etc.   |
 | Recording / streaming sessions | VNC or wf-recorder | Full-fidelity capture of the compositor output                     |
+
+### Provider Re-authentication Automation
+
+As of 2026-05-22, subscription-provider credential re-authentication uses the same Agent Browser
+Profile concept as cloud task automation. `ah credentials reauth <account> --method web` runs the
+third-party agent's native login command in an isolated acquisition HOME while setting `BROWSER` to
+an Agent Harbor wrapper. The wrapper opens the provider login URL in the selected profile and lets
+the native agent receive its normal localhost/OAuth callback.
+
+This workflow is intentionally different from configuring a custom LLM endpoint. Codex, Claude
+Code, Cursor Agent, and Gemini CLI all have provider-specific subscription login paths that differ
+from API-key authentication. Re-authentication must exercise those native paths so usage limits,
+token refresh, account selection, and subscription entitlement handling match production.
+
+Provider mapping:
+
+| Agent        | Login origin(s)                            | Notes                                                                                         |
+| ------------ | ------------------------------------------ | --------------------------------------------------------------------------------------------- |
+| Codex        | `chatgpt.com`, `auth.openai.com`           | Uses Codex ChatGPT plan login, not OpenAI API-key setup.                                      |
+| Claude Code  | `claude.ai`                                | AH forces the Claude.ai login method for acquisition so Console API-key auth is not selected. |
+| Cursor Agent | `cursor.com`                               | Runs `cursor-agent login`, which Cursor documents as browser authentication.                  |
+| Gemini CLI   | `gemini.google.com`, `accounts.google.com` | Preselects `oauth-personal`, the documented Google login path for AI Pro/Ultra subscribers.   |
+
+The current CLI bridge uses the repository's `BrowserLauncher` Playwright helper so the feature is
+easy to run from the Nix development shell. Production packaging must keep the same external
+contract but should route the wrapper to the Electron browser host described above, because the
+Electron host is the long-term anti-bot and cookie-encryption-compatible browser runtime.
+
+### Electron Profile Model
+
+Electron can create provider-login windows tied to explicit sessions:
+
+- `BrowserWindow` accepts either a `session` object or a `partition` string in `webPreferences`.
+  Electron documents `persist:` partitions as persistent sessions shared by windows using the same
+  partition (<https://www.electronjs.org/docs/latest/api/browser-window>).
+- `session.fromPartition()` returns a named Electron session, and `session.fromPath()` can create a
+  session backed by an absolute storage path (<https://www.electronjs.org/docs/latest/api/session>).
+- `<webview>` also supports a `partition` attribute, but it must be set before first navigation and
+  webviews add renderer-sandbox and embedding risk
+  (<https://www.electronjs.org/docs/latest/api/webview-tag>).
+
+Agent Harbor should use dedicated provider-auth `BrowserWindow` instances rather than embedded
+webviews as the primary onboarding and re-auth surface. The window can be hidden for already-valid
+profiles and shown when the provider requires user action. For multiple alternative credentials,
+each account/profile pair should map to a distinct Electron session partition or `session.fromPath`
+root, so cookies and provider account state do not bleed across accounts.
