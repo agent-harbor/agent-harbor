@@ -172,7 +172,8 @@ suites = ["asr"]
 id = "missing-model"
 text = "AgentFS checks WebUI"
 "#,
-        temp_dir.path().display()
+        // Escape backslashes so Windows temp paths are valid TOML basic strings.
+        temp_dir.path().display().to_string().replace('\\', "\\\\")
     );
     let voice_config = VoiceConfig::from_toml_str(&config_text).expect("parse voice config");
     let bench_config =

@@ -165,7 +165,8 @@ kind = "local"
 model = "tiny"
 cache_dir = "{}"
 "#,
-        temp_dir.path().display()
+        // Escape backslashes so Windows temp paths are valid TOML basic strings.
+        temp_dir.path().display().to_string().replace('\\', "\\\\")
     ))
     .expect("whisper-local config parses");
     let err = match VoiceBackendRegistry::from_config(&config) {

@@ -96,10 +96,21 @@ id = "onnx-vad"
 kind = "local"
 model = "{}"
 "#,
-        temp_dir.path().display(),
-        piper_model.display(),
-        temp_dir.path().join("missing-piper-bin").display(),
-        temp_dir.path().join("missing-vad.onnx").display(),
+        // Escape backslashes so Windows temp paths are valid TOML basic strings.
+        temp_dir.path().display().to_string().replace('\\', "\\\\"),
+        piper_model.display().to_string().replace('\\', "\\\\"),
+        temp_dir
+            .path()
+            .join("missing-piper-bin")
+            .display()
+            .to_string()
+            .replace('\\', "\\\\"),
+        temp_dir
+            .path()
+            .join("missing-vad.onnx")
+            .display()
+            .to_string()
+            .replace('\\', "\\\\"),
     ))
     .expect("parse voice config");
 

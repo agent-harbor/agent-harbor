@@ -137,7 +137,8 @@ kind = "local"
 model = "tiny"
 cache_dir = "{}"
 "#,
-        missing_model_cache.path().display()
+        // Escape backslashes so Windows temp paths are valid TOML basic strings.
+        missing_model_cache.path().display().to_string().replace('\\', "\\\\")
     ))
     .expect("missing model config parses");
     let missing_model =
