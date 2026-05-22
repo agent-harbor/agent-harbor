@@ -39,7 +39,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "binary(region_monitoring_test)",
     "package(ah-core) & test(/local_task_manager::tests::tmux_/)",
     "package(ah-tui)",
-    "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+    "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
     "test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)",
     "package(ah-cli)",
     "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon",
@@ -212,7 +212,7 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "crates/ah-tui/src/record.rs",
         filter_fragments: &[
             "package(ah-tui)",
-            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
         ],
     },
     CoveredPtySource {
@@ -223,28 +223,46 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "crates/ah-tui/tests/dashboard_integration_tests.rs",
         filter_fragments: &[
             "package(ah-tui)",
-            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
+        ],
+    },
+    CoveredPtySource {
+        // Unix-only tests that drive the real `Command::new("tmux")` spawn path
+        // via a fake-tmux script on PATH; terminal-heavy under nextest scheduling.
+        path: "crates/ah-tui/tests/prd_input_tests.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
+        ],
+    },
+    CoveredPtySource {
+        // Unix-only file that substitutes a fake-tmux script on PATH and drives
+        // the real `Command::new("tmux")` spawn path.
+        path: "crates/ah-tui/tests/task_window_focus_keyboard_tests.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
         ],
     },
     CoveredPtySource {
         path: "crates/ah-tui/tests/pty_input_integration_tests.rs",
         filter_fragments: &[
             "package(ah-tui)",
-            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
         ],
     },
     CoveredPtySource {
         path: "crates/ah-tui/tests/scenario_render.rs",
         filter_fragments: &[
             "package(ah-tui)",
-            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
         ],
     },
     CoveredPtySource {
         path: "crates/ah-tui/tests/snapshot_indicator_integration.rs",
         filter_fragments: &[
             "package(ah-tui)",
-            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
         ],
     },
     CoveredPtySource {
