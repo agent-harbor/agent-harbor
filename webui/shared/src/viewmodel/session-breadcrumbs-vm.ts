@@ -49,6 +49,7 @@ export type SessionRole =
   | 'coordinator'
   | 'reviewer'
   | 'supervisor'
+  | 'synthesizer'
   | 'research'
   | 'planning';
 
