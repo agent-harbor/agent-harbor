@@ -435,7 +435,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         return None;
     }
 
-    let routes = request_capture_routes(agent);
+    let mut routes = request_capture_routes(agent);
+    if matches!(agent, AgentSoftware::Claude) {
+        append_loopback_mitm_route(&mut routes, "api.anthropic.com", "127.0.0.1");
+    }
     if routes.is_empty() {
         return None;
     }
@@ -478,6 +481,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     if inject_codex_ca {
         wrapper_args.push("--inject-codex-ca".to_string());
     }
+    if matches!(agent, AgentSoftware::Claude) {
+        wrapper_args.push("--child-env-template".to_string());
+        wrapper_args.push("ANTHROPIC_BASE_URL={mitm_url}".to_string());
+    }
     if let Some(upstream_ca_cert) = std::env::var_os("AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT")
         .map(PathBuf::from)
         .filter(|path| path.is_file())
@@ -497,6 +504,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args.push("--node-connect-shim".to_string());
         wrapper_args.push(path.to_string_lossy().to_string());
     } else if let Some(path) = native_shim {
+        if matches!(agent, AgentSoftware::Claude) {
+            wrapper_args.push("--native-hide-preload-skip-count".to_string());
+            wrapper_args.push("2".to_string());
+        }
         wrapper_args.push("--shim".to_string());
         wrapper_args.push(path.to_string_lossy().to_string());
     }
@@ -509,6 +520,23 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args,
         notification_socket.to_string_lossy().to_string(),
     ))
+}
+
+fn append_loopback_mitm_route(routes: &mut Vec<String>, source_host: &str, loopback_host: &str) {
+    if routes
+        .iter()
+        .filter_map(|route| route.split_once('=').map(|(host, _)| host.trim()))
+        .any(|host| host.eq_ignore_ascii_case(loopback_host))
+    {
+        return;
+    }
+    let Some((_, route_value)) = routes.iter().find_map(|route| {
+        let (host, value) = route.split_once('=')?;
+        host.trim().eq_ignore_ascii_case(source_host).then_some((host, value))
+    }) else {
+        return;
+    };
+    routes.push(format!("{loopback_host}={route_value}"));
 }
 
 fn transparent_request_capture_requested() -> bool {
@@ -1041,17 +1069,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
-    fn request_capture_wrapper_uses_node_connect_shim_for_cursor() {
+    fn request_capture_wrapper_uses_node_connect_shim_for_node_agents() {
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
         let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
         let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
         let _native_shim = EnvGuard::unset("AH_CMDTRACE_SHIM_PATH");
-        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
-        let _route = EnvGuard::set(
-            "AH_REQUEST_CAPTURE_ROUTE",
-            "api2.cursor.sh=https://api2.cursor.sh",
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTES",
+            "api2.cursor.sh=https://api2.cursor.sh;api.anthropic.com=https://api.anthropic.com",
         );
         let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
 
@@ -1065,6 +1093,56 @@ mod tests {
 
         assert!(args.iter().any(|arg| arg == "--node-connect-shim"));
         assert!(!args.iter().any(|arg| arg == "--shim"));
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Gemini,
+            "gemini".to_string(),
+            vec!["--prompt".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        assert!(args.iter().any(|arg| arg == "--node-connect-shim"));
+        assert!(!args.iter().any(|arg| arg == "--shim"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_keeps_native_redirect_for_claude_wrapper_chain() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTES",
+            "api.anthropic.com=https://api.anthropic.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Claude,
+            "claude".to_string(),
+            vec!["--print".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        assert!(args.iter().any(|arg| arg == "--shim"));
+        assert!(!args.iter().any(|arg| arg == "--node-connect-shim"));
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair[0] == "--native-hide-preload-skip-count" && pair[1] == "2" })
+        );
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--child-env-template" && pair[1] == "ANTHROPIC_BASE_URL={mitm_url}"
+        }));
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair[0] == "--route" && pair[1].starts_with("127.0.0.1=") })
+        );
     }
 
     // Unix-only: transparent request capture wraps agents with the raw-TLS
