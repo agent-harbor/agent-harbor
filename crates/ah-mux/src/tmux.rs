@@ -55,7 +55,22 @@ pub fn resolve_tmux_socket() -> String {
             "resolve_tmux_socket() called inside cargo-nextest without TMUX_TEST_SOCKET; \
              using isolated socket 'ah-test-guard' to protect production sessions"
         );
-        return "ah-test-guard".to_string();
+        // Derive a *process-local* socket so every nextest test process gets
+        // its own tmux server. nextest runs each test in a separate process,
+        // so a per-process socket means tmux test cleanup (`kill-server`)
+        // cannot disturb a concurrently-running sibling test, and a server
+        // left behind by one test process is never shared with another.
+        // Without this, all concurrent nextest processes share a single
+        // `ah-test-guard` server. This mirrors the `TMUX_TEST_SOCKET` branch
+        // above and is test-only (the fallback is only reached under NEXTEST).
+        #[cfg(test)]
+        {
+            return format!("ah-test-guard-p{}", std::process::id());
+        }
+        #[cfg(not(test))]
+        {
+            return "ah-test-guard".to_string();
+        }
     }
     if let Ok(socket) = std::env::var("AH_TMUX_SOCKET") {
         return socket;
@@ -1509,6 +1524,110 @@ mod tests {
         }
     }
 
+    /// Reaps the tmux *server* on a given socket when dropped.
+    ///
+    /// tmux tests create sessions on an isolated per-process socket (see
+    /// [`resolve_tmux_socket`]). Killing a session does not necessarily kill
+    /// the server: under heavy parallel load tmux can keep the server process
+    /// alive (e.g. a detached/best-effort-attached session lingers, or another
+    /// test on the same per-process socket still has a session). A surviving
+    /// tmux server is a leaked child process — nextest flags it as a LEAK.
+    ///
+    /// Constructing this guard at the top of a tmux test and letting it drop
+    /// at the end of the test guarantees `tmux -L <socket> kill-server` runs
+    /// regardless of how the test exits (success, assertion panic, early
+    /// return). `kill-server` is idempotent: it is a no-op (non-zero exit,
+    /// ignored) when no server is running on the socket.
+    struct TmuxServerGuard {
+        socket: String,
+    }
+
+    impl TmuxServerGuard {
+        /// Capture the socket that the current test process will use and arm
+        /// the guard. Must be called before any tmux session is created so the
+        /// socket recorded here matches the one the test operates on.
+        fn new() -> Self {
+            Self { socket: resolve_tmux_socket() }
+        }
+    }
+
+    impl Drop for TmuxServerGuard {
+        fn drop(&mut self) {
+            reap_tmux_server(&self.socket);
+        }
+    }
+
+    /// Kill the tmux server on `socket` and block until it is actually gone.
+    ///
+    /// `kill-server` is asynchronous: the `tmux` CLI returns as soon as the
+    /// shutdown request is delivered, but the daemonized server process needs
+    /// a moment to tear down its panes and exit. If the test function returns
+    /// while that server is still alive, nextest flags the test as a LEAK
+    /// (a surviving tmux server is a leaked child process). So after issuing
+    /// `kill-server` we poll `has-session` until the server stops responding,
+    /// guaranteeing no tmux process outlives the test.
+    ///
+    /// All steps tolerate failure: `kill-server` is a no-op when no server is
+    /// running, and the poll simply exits once the socket is dead.
+    fn reap_tmux_server(socket: &str) {
+        let _ = new_tmux_command()
+            .args(["-L", socket, "kill-server"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        // Poll until the server is unreachable (up to ~5s). `has-session`
+        // without `-t` fails fast once the server is down.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = new_tmux_command()
+                .args(["-L", socket, "has-session"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive || std::time::Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Poll a tmux pane until `marker` appears in its captured content.
+    ///
+    /// Replaces the brittle "fixed `sleep` then a single `capture-pane`"
+    /// pattern: under full-suite parallel load on Windows/MSYS2 an in-pane
+    /// `echo` may not have rendered within a fixed sleep window. This
+    /// re-captures the pane every `step` until either the marker is found or
+    /// `timeout` elapses. The caller still asserts on the returned content, so
+    /// the test fails (loudly) if the marker never appears — the assertion is
+    /// not weakened, only made resilient to scheduling jitter.
+    ///
+    /// Returns the most recent pane content captured (so the caller can
+    /// include it in an assertion message on failure).
+    fn wait_for_pane_marker(pane_target: &str, marker: &str, timeout: Duration) -> String {
+        let step = Duration::from_millis(200);
+        let deadline = std::time::Instant::now() + timeout;
+        let mut pane_content = String::new();
+        loop {
+            let capture =
+                tmux_command().args(["capture-pane", "-t", pane_target, "-p"]).output();
+            pane_content = capture
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            if pane_content.contains(marker) {
+                return pane_content;
+            }
+            if std::time::Instant::now() >= deadline {
+                return pane_content;
+            }
+            thread::sleep(step);
+        }
+    }
+
     struct TestLog {
         file: std::fs::File,
         path: std::path::PathBuf,
@@ -1659,6 +1778,11 @@ mod tests {
                 post_stop.map(|o| !o.status.success()).unwrap_or(true),
                 "session must be killed on the test socket after stop_session"
             );
+
+            // Reap the tmux server on the isolated test socket. `stop_session`
+            // only kills the session; the server process can survive and would
+            // be flagged as a leaked child process by nextest.
+            reap_tmux_server(&expected_socket);
         } else {
             // tmux may not be available in CI — skip gracefully.
             let _ = writeln!(
@@ -1877,6 +2001,7 @@ mod tests {
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
+        let _server_guard = TmuxServerGuard::new();
         let session_name = unique_session_name("test-session-create");
         let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
         if tmux.is_available() {
@@ -1906,6 +2031,7 @@ mod tests {
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
+        let _server_guard = TmuxServerGuard::new();
         let session_name = unique_session_name("test-session-idempotent");
         let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
         if tmux.is_available() {
@@ -1934,6 +2060,7 @@ mod tests {
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
+        let _server_guard = TmuxServerGuard::new();
         let session_name = unique_session_name("test-win-create");
         let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
         if tmux.is_available() {
@@ -1969,6 +2096,7 @@ mod tests {
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
+        let _server_guard = TmuxServerGuard::new();
         let session_name = unique_session_name("test-win-focus");
         let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
         if tmux.is_available() {
@@ -2009,6 +2137,7 @@ mod tests {
             .unwrap()
             .as_millis();
         let session_name = format!("test-split-h-{}", timestamp);
+        let _server_guard = TmuxServerGuard::new();
         if TmuxMultiplexer::default().is_available() {
             let use_snapshot_session = use_snapshot_tmux_session();
             if use_snapshot_session {
@@ -2115,6 +2244,7 @@ mod tests {
         skip_in_ci!("tmux not available in CI environment");
 
         let mut log = TestLog::new("tmux_test_split_pane_vertical");
+        let _server_guard = TmuxServerGuard::new();
         let session_name = unique_session_name("test-split-v");
         let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
         if tmux.is_available() {
@@ -2176,6 +2306,7 @@ mod tests {
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
+        let _server_guard = TmuxServerGuard::new();
         let tmux = TmuxMultiplexer::with_session_name("test-split-cmd".to_string());
         if tmux.is_available() {
             // Clean up
@@ -2230,6 +2361,7 @@ mod tests {
             .unwrap()
             .as_millis();
         let session_name = format!("test-cmd-{}", timestamp);
+        let _server_guard = TmuxServerGuard::new();
         if TmuxMultiplexer::default().is_available() {
             let use_snapshot_session = use_snapshot_tmux_session();
             if use_snapshot_session {
@@ -2300,6 +2432,7 @@ mod tests {
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
+        let _server_guard = TmuxServerGuard::new();
         let session_name = unique_session_name("test-focus");
         let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
         if tmux.is_available() {
@@ -2369,6 +2502,7 @@ mod tests {
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
+        let _server_guard = TmuxServerGuard::new();
         let session_name = unique_session_name("test-list-win");
         let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
         if tmux.is_available() {
@@ -2448,6 +2582,7 @@ mod tests {
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
         let mut log = TestLog::new("test_error_handling_invalid_pane");
+        let _server_guard = TmuxServerGuard::new();
 
         let session_name = unique_session_name("test-error-pane");
         let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
@@ -2502,6 +2637,7 @@ mod tests {
             .as_millis();
         let session_name = format!("test-complex-{}", timestamp);
         let _ = writeln!(log.file, "session_name={session_name}");
+        let _server_guard = TmuxServerGuard::new();
         if TmuxMultiplexer::default().is_available() {
             let use_snapshot_session = use_snapshot_tmux_session();
             let _ = writeln!(log.file, "use_snapshot_session={use_snapshot_session}");
@@ -2644,6 +2780,7 @@ mod tests {
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
+        let _server_guard = TmuxServerGuard::new();
         let session1 = unique_session_name("session1");
         let session2 = unique_session_name("session2");
         let tmux1 = TmuxMultiplexer::with_session_name(session1.clone());
@@ -2731,6 +2868,9 @@ mod tests {
             return;
         }
 
+        // Reap the tmux server on this process's socket when the test ends.
+        let _server_guard = TmuxServerGuard::new();
+
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2806,6 +2946,9 @@ mod tests {
         if !tmux_check.is_available() {
             return;
         }
+
+        // Reap the tmux server on this process's socket when the test ends.
+        let _server_guard = TmuxServerGuard::new();
 
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2883,6 +3026,10 @@ mod tests {
             return;
         }
 
+        // Reap the tmux server on this process's socket when the test ends,
+        // regardless of how it exits, so no server is leaked into nextest.
+        let _server_guard = TmuxServerGuard::new();
+
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2936,17 +3083,12 @@ mod tests {
             panic!("Session was not created — cannot verify command sending");
         }
 
-        // Allow the echo command time to execute.
-        thread::sleep(Duration::from_millis(500));
-
-        // Capture pane content.
+        // Poll the pane until the echo'd marker renders. A fixed sleep is not
+        // reliable: under full-suite parallel load on Windows/MSYS2 the shell
+        // inside the pane may not have run the `echo` within any fixed window.
         let pane_target = format!("{}:0.0", session_name);
-        let capture = tmux_command().args(["capture-pane", "-t", &pane_target, "-p"]).output();
-
-        let pane_content = capture
-            .as_ref()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
+        let pane_content =
+            wait_for_pane_marker(&pane_target, &marker, Duration::from_secs(10));
 
         assert!(
             pane_content.contains(&marker),
@@ -3129,6 +3271,9 @@ esac
             return;
         }
 
+        // Reap the tmux server on this process's socket when the test ends.
+        let _server_guard = TmuxServerGuard::new();
+
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3195,23 +3340,13 @@ esac
             "start_session should succeed when already inside target session"
         );
 
-        // Poll for the marker to appear in the pane content.
-        // The shell inside the tmux session may take a while to
-        // initialise (especially under Nix/direnv), so a fixed sleep
-        // is not reliable.
+        // Poll for the marker to appear in the pane content. The shell inside
+        // the tmux session may take a while to initialise (especially under
+        // Nix/direnv) and may be starved under full-suite parallel load, so a
+        // fixed sleep is not reliable.
         let pane_target = format!("{}:0.0", session_name);
-        let mut pane_content = String::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(500));
-            let capture = tmux_command().args(["capture-pane", "-t", &pane_target, "-p"]).output();
-            pane_content = capture
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_default();
-            if pane_content.contains(&marker) {
-                break;
-            }
-        }
+        let pane_content =
+            wait_for_pane_marker(&pane_target, &marker, Duration::from_secs(15));
 
         assert!(
             pane_content.contains(&marker),
@@ -3234,6 +3369,9 @@ esac
         if !tmux_check.is_available() {
             return;
         }
+
+        // Reap the tmux server on this process's socket when the test ends.
+        let _server_guard = TmuxServerGuard::new();
 
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3344,9 +3482,17 @@ esac
         let socket = format!("ah-test-detect-{}", std::process::id());
         let session = "detect-test";
 
-        // Create a detached session on an isolated socket.
+        // Create a detached session on an isolated socket. Redirect all stdio
+        // to null: `new-session -d` daemonizes a tmux *server* that inherits
+        // the spawning process's file descriptors. If it inherited the test's
+        // stdout/stderr pipe, the server would keep that pipe open after the
+        // test returns and nextest would flag the test as a LEAK. With null
+        // stdio the server holds no handle to the test process.
         let status = new_tmux_command()
             .args(["-L", &socket, "new-session", "-d", "-s", session])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
         let _ = writeln!(log.file, "new-session status: {status:?}");
 
@@ -3372,10 +3518,9 @@ esac
             "is_session_attached must return false for a detached session"
         );
 
-        // Clean up.
-        let _ = new_tmux_command()
-            .args(["-L", &socket, "kill-session", "-t", session])
-            .output();
+        // Clean up: reap the whole server on the isolated socket, not just the
+        // session, and wait for it to exit so no tmux process is leaked.
+        reap_tmux_server(&socket);
     }
 
     /// Guard for tests that mutate environment variables.
@@ -3702,8 +3847,38 @@ set-environment -g ZDOTDIR ""
             .args(["-L", &socket, "kill-session", "-t", session_name])
             .output();
 
-        // Give it a moment to die
-        std::thread::sleep(Duration::from_millis(100));
+        // Finally reap the tmux *server* on the isolated snapshot socket.
+        // `start_continuous_session` starts a server (`new-session -d`) and an
+        // optional best-effort attach; killing only the named session can
+        // leave the server process alive (the attach may have failed leaving a
+        // detached session, or another snapshot test reused the socket). A
+        // surviving server is a leaked child process that nextest flags as a
+        // LEAK, so explicitly `kill-server` here. It is idempotent — a no-op
+        // when no server is running on the socket.
+        let _ = new_tmux_command()
+            .args(["-L", &socket, "kill-server"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        // `kill-server` is asynchronous — poll until the server is actually
+        // gone so it cannot outlive the test and be flagged as a LEAK.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = new_tmux_command()
+                .args(["-L", &socket, "has-session"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
 
         Ok(())
     }
