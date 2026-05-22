@@ -284,7 +284,15 @@ mod tests {
 
         let content = std::fs::read_to_string(&wrapper).unwrap();
         assert!(content.contains("provider-reauth-browser.ts"));
-        assert!(content.contains("--service 'chatgpt'"));
+        // write_browser_wrapper quotes args per platform: a `cmd` wrapper on
+        // Windows (double quotes), a POSIX `sh` wrapper elsewhere (shell_quote,
+        // single quotes). Assert whichever form this platform emits.
+        let expected_service = if cfg!(windows) {
+            "--service \"chatgpt\""
+        } else {
+            "--service 'chatgpt'"
+        };
+        assert!(content.contains(expected_service));
         assert!(!content.contains("Authorization"));
         assert!(!content.contains("Bearer"));
 

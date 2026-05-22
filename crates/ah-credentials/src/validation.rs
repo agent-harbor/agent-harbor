@@ -213,17 +213,19 @@ mod tests {
 
     #[test]
     fn test_validate_agent_type_supported() {
-        // Credential-capable agents should pass validation
+        // Credential-capable agents should pass validation. This set must stay
+        // in sync with AgentSoftware::supports_credentials (Codex, Claude,
+        // CursorCli, Gemini).
         assert!(validate_agent_type(&AgentSoftware::Codex).is_ok());
         assert!(validate_agent_type(&AgentSoftware::Claude).is_ok());
         assert!(validate_agent_type(&AgentSoftware::CursorCli).is_ok());
+        assert!(validate_agent_type(&AgentSoftware::Gemini).is_ok());
     }
 
     #[test]
     fn test_validate_agent_type_unsupported() {
-        // Non-credential-capable agents should fail validation
+        // Agents without credential support should fail validation.
         assert!(validate_agent_type(&AgentSoftware::Opencode).is_err());
         assert!(validate_agent_type(&AgentSoftware::Goose).is_err());
-        assert!(validate_agent_type(&AgentSoftware::Gemini).is_err());
     }
 }
