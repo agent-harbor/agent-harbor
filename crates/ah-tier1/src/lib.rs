@@ -614,6 +614,7 @@ pub struct LauncherController {
     animation: Arc<Mutex<LauncherAnimationController>>,
     visible: Arc<AtomicBool>,
     audio_controller: Arc<Mutex<Option<AudioEntryController>>>,
+    configure_native_window: bool,
 }
 
 #[doc(hidden)]
@@ -635,6 +636,7 @@ impl LauncherController {
             LauncherViewModel::current_workspace_fixture(),
             Arc::new(DaemonRpcLaunchClient),
             false,
+            true,
         )
     }
 
@@ -644,18 +646,20 @@ impl LauncherController {
             LauncherViewModel::fixture(),
             Arc::new(TestNoopLaunchClient),
             true,
+            false,
         )
     }
 
     #[doc(hidden)]
     pub fn new_for_test_with_client(client: Arc<dyn Tier1LaunchClient>) -> anyhow::Result<Self> {
-        Self::with_view_model_and_client(LauncherViewModel::fixture(), client, true)
+        Self::with_view_model_and_client(LauncherViewModel::fixture(), client, true, false)
     }
 
     fn with_view_model_and_client(
         view_model: LauncherViewModel,
         launch_client: Arc<dyn Tier1LaunchClient>,
         submit_inline: bool,
+        configure_native_window: bool,
     ) -> anyhow::Result<Self> {
         let ui = LauncherWindow::new().context("failed to create Slint launcher window")?;
         let view_model = Arc::new(Mutex::new(view_model));
@@ -1172,6 +1176,7 @@ impl LauncherController {
             animation,
             visible,
             audio_controller,
+            configure_native_window,
         })
     }
 
@@ -1188,13 +1193,23 @@ impl LauncherController {
 
     /// Show the launcher window.
     pub fn show(&self) -> anyhow::Result<()> {
-        show_launcher(&self.ui, &self.visible, &self.animation)
+        show_launcher(
+            &self.ui,
+            &self.visible,
+            &self.animation,
+            self.configure_native_window,
+        )
     }
 
     /// Show the launcher directly in the requested entry mode.
     pub fn show_entry_mode(&self, mode: LauncherMode) -> anyhow::Result<()> {
         set_launcher_mode_and_focus_prompt(&self.ui, &self.view_model, mode);
-        show_launcher(&self.ui, &self.visible, &self.animation)
+        show_launcher(
+            &self.ui,
+            &self.visible,
+            &self.animation,
+            self.configure_native_window,
+        )
     }
 
     /// Hide the launcher window.
@@ -1211,7 +1226,12 @@ impl LauncherController {
 
     /// Toggle visibility. This is the action bound to the global hotkey.
     pub fn toggle(&self) -> anyhow::Result<()> {
-        toggle_launcher(&self.ui, &self.visible, &self.animation)
+        toggle_launcher(
+            &self.ui,
+            &self.visible,
+            &self.animation,
+            self.configure_native_window,
+        )
     }
 
     /// Synthetic hotkey entry point used by tests and by the global hotkey
@@ -1229,6 +1249,7 @@ impl LauncherController {
             &self.visible,
             &self.animation,
             mode,
+            self.configure_native_window,
         )
     }
 
@@ -2010,7 +2031,7 @@ fn hide_launcher(
     animation: &Arc<Mutex<LauncherAnimationController>>,
 ) {
     let effect = animation.lock().expect("launcher animation mutex poisoned").hide();
-    if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, effect) {
+    if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, effect, false) {
         write_diagnostic(format_args!(
             "ah-tier1 failed to hide launcher window: {err:#}"
         ));
@@ -2023,7 +2044,7 @@ fn hide_launcher_immediately(
     animation: &Arc<Mutex<LauncherAnimationController>>,
 ) {
     let effect = animation.lock().expect("launcher animation mutex poisoned").complete_hide_now();
-    if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, effect) {
+    if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, effect, false) {
         write_diagnostic(format_args!(
             "ah-tier1 failed to hide launcher window: {err:#}"
         ));
@@ -2034,18 +2055,20 @@ fn toggle_launcher(
     ui: &LauncherWindow,
     visible: &AtomicBool,
     animation: &Arc<Mutex<LauncherAnimationController>>,
+    configure_native_window: bool,
 ) -> anyhow::Result<()> {
     let effect = animation.lock().expect("launcher animation mutex poisoned").toggle();
-    apply_launcher_animation_effect(ui, visible, animation, effect)
+    apply_launcher_animation_effect(ui, visible, animation, effect, configure_native_window)
 }
 
 fn show_launcher(
     ui: &LauncherWindow,
     visible: &AtomicBool,
     animation: &Arc<Mutex<LauncherAnimationController>>,
+    configure_native_window: bool,
 ) -> anyhow::Result<()> {
     let effect = animation.lock().expect("launcher animation mutex poisoned").show();
-    apply_launcher_animation_effect(ui, visible, animation, effect)
+    apply_launcher_animation_effect(ui, visible, animation, effect, configure_native_window)
 }
 
 fn set_launcher_mode_and_focus_prompt(
@@ -2067,6 +2090,7 @@ fn apply_launcher_hotkey_activation(
     visible: &AtomicBool,
     animation: &Arc<Mutex<LauncherAnimationController>>,
     mode: LauncherMode,
+    configure_native_window: bool,
 ) -> anyhow::Result<()> {
     if visible.load(Ordering::SeqCst) && lock_view_model(view_model).launcher_mode() == mode {
         hide_launcher(ui, visible, animation);
@@ -2074,7 +2098,7 @@ fn apply_launcher_hotkey_activation(
     }
 
     set_launcher_mode_and_focus_prompt(ui, view_model, mode);
-    show_launcher(ui, visible, animation)
+    show_launcher(ui, visible, animation, configure_native_window)
 }
 
 fn apply_launcher_animation_effect(
@@ -2082,6 +2106,7 @@ fn apply_launcher_animation_effect(
     visible: &AtomicBool,
     animation: &Arc<Mutex<LauncherAnimationController>>,
     effect: LauncherAnimationEffect,
+    configure_native_window: bool,
 ) -> anyhow::Result<()> {
     visible.store(effect.logical_visible, Ordering::SeqCst);
     match effect.kind {
@@ -2096,9 +2121,11 @@ fn apply_launcher_animation_effect(
                 return Err(err).context("failed to show launcher window");
             }
             configure_launcher_visuals(ui);
-            if let Err(err) = native_window::configure_launcher_window(ui.window()) {
-                recover_hidden_after_animation_error(ui, visible, animation);
-                return Err(err);
+            if configure_native_window {
+                if let Err(err) = native_window::configure_launcher_window(ui.window()) {
+                    recover_hidden_after_animation_error(ui, visible, animation);
+                    return Err(err);
+                }
             }
             ui.window().request_redraw();
             ui.set_animation_duration(duration_to_slint_ms(effect.duration));
@@ -2142,7 +2169,7 @@ fn recover_hidden_after_animation_error(
     animation: &Arc<Mutex<LauncherAnimationController>>,
 ) {
     let recovery = animation.lock().expect("launcher animation mutex poisoned").complete_hide_now();
-    if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, recovery) {
+    if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, recovery, false) {
         write_diagnostic(format_args!(
             "ah-tier1 failed to recover hidden launcher state: {err:#}"
         ));
@@ -2714,11 +2741,35 @@ fn apply_visual_capture_scenario(
 
 fn write_window_snapshot(window: &slint::Window, path: &PathBuf) -> anyhow::Result<()> {
     let buffer = window.take_snapshot().context("taking Slint window snapshot")?;
+    let resized_bytes;
+    let (snapshot_bytes, width, height) = if buffer.width() == DEFAULT_WINDOW_WIDTH
+        && buffer.height() == DEFAULT_WINDOW_HEIGHT
+    {
+        (buffer.as_bytes(), buffer.width(), buffer.height())
+    } else {
+        let image =
+            image::RgbaImage::from_raw(buffer.width(), buffer.height(), buffer.as_bytes().to_vec())
+                .ok_or_else(|| {
+                    anyhow!("Slint snapshot buffer dimensions do not match RGBA byte length")
+                })?;
+        let resized = image::imageops::resize(
+            &image,
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            image::imageops::FilterType::Lanczos3,
+        );
+        resized_bytes = resized.into_raw();
+        (
+            resized_bytes.as_slice(),
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        )
+    };
     image::save_buffer_with_format(
         path,
-        buffer.as_bytes(),
-        buffer.width(),
-        buffer.height(),
+        snapshot_bytes,
+        width,
+        height,
         image::ExtendedColorType::Rgba8,
         image::ImageFormat::Png,
     )
@@ -2835,8 +2886,8 @@ fn apply_launcher_action(
     action: TrayAction,
 ) -> anyhow::Result<()> {
     match action {
-        TrayAction::ShowWindow => show_launcher(ui, visible, animation),
-        TrayAction::ToggleWindow => toggle_launcher(ui, visible, animation),
+        TrayAction::ShowWindow => show_launcher(ui, visible, animation, true),
+        TrayAction::ToggleWindow => toggle_launcher(ui, visible, animation, true),
         TrayAction::Quit => {
             hide_launcher_immediately(ui, visible, animation);
             slint::quit_event_loop().context("failed to quit Slint event loop")
@@ -3506,7 +3557,7 @@ fn invoke_show_for_measurement(
             .upgrade()
             .ok_or_else(|| "launcher window was dropped".to_owned())
             .and_then(|ui| {
-                show_launcher(&ui, &visible, &animation).map_err(|err| format!("{err:#}"))?;
+                show_launcher(&ui, &visible, &animation, true).map_err(|err| format!("{err:#}"))?;
                 ui.window().request_redraw();
                 Ok(())
             });
@@ -3688,6 +3739,7 @@ impl RegisteredLauncherHotKeys {
                             &visible,
                             &animation,
                             mode,
+                            true,
                         ) {
                             write_diagnostic(format_args!(
                                 "ah-tier1 direct hotkey activation failed: {err:#}"
@@ -3886,7 +3938,7 @@ fn queue_direct_entry_activation(
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = launcher.upgrade() {
             if let Err(err) =
-                apply_launcher_hotkey_activation(&ui, &view_model, &visible, &animation, mode)
+                apply_launcher_hotkey_activation(&ui, &view_model, &visible, &animation, mode, true)
             {
                 write_diagnostic(format_args!(
                     "ah-tier1 portal hotkey activation failed: {err:#}"

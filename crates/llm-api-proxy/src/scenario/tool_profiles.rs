@@ -906,9 +906,7 @@ impl ToolProfiles {
         } else {
             workspace_root
         };
-        std::fs::canonicalize(&absolute_root)
-            .map(|path| Self::lexically_normalize_path(&path))
-            .unwrap_or_else(|_| Self::lexically_normalize_path(&absolute_root))
+        Self::lexically_normalize_path(&absolute_root)
     }
 
     fn join_workspace_relative_path(workspace_root: &Path, relative_path: &str) -> Option<PathBuf> {
@@ -2778,11 +2776,7 @@ mod tests {
     fn test_tool_profiles_claude_file_tools_resolve_workspace_relative_paths() {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let profiles = ToolProfiles::with_workspace_root(workspace.path());
-        let expected_path = std::fs::canonicalize(workspace.path())
-            .expect("canonicalize temp workspace")
-            .join("hello.py")
-            .to_string_lossy()
-            .into_owned();
+        let expected_path = workspace.path().join("hello.py").to_string_lossy().into_owned();
 
         let mut read_args = HashMap::new();
         read_args.insert("file_path".to_string(), string_arg("hello.py"));
@@ -2820,7 +2814,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_profiles_opencode_file_tools_use_canonical_workspace_paths() {
+    fn test_tool_profiles_opencode_file_tools_use_absolute_workspace_paths() {
         let temp_dir = tempfile::tempdir().expect("create temp workspace");
         let var_root = PathBuf::from("/var");
         let private_root = PathBuf::from("/private/var");
@@ -2855,11 +2849,7 @@ mod tests {
             )
             .expect("editFile should map for OpenCode");
 
-        let expected = std::fs::canonicalize(temp_dir.path())
-            .expect("canonicalize temp workspace")
-            .join("hello.py")
-            .to_string_lossy()
-            .into_owned();
+        let expected = workspace_root.join("hello.py").to_string_lossy().into_owned();
         assert_eq!(read.args.get("filePath"), Some(&string_arg(&expected)));
         assert_eq!(edit.args.get("filePath"), Some(&string_arg(&expected)));
         assert_eq!(
@@ -2869,6 +2859,32 @@ mod tests {
         assert_eq!(
             edit.args.get("newString"),
             Some(&string_arg("Hello, Agent!"))
+        );
+    }
+
+    #[test]
+    fn test_tool_profiles_preserve_workspace_root_spelling_for_native_file_paths() {
+        let profiles =
+            ToolProfiles::with_workspace_root("/var/folders/agent-harbor-test/workspace");
+
+        let mut write_args = HashMap::new();
+        write_args.insert("file_path".to_string(), string_arg("src/lib.rs"));
+        write_args.insert("content".to_string(), string_arg("pub fn example() {}"));
+
+        let write = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Claude,
+                "writeFile",
+                &write_args,
+                Some("write-lib-1"),
+            )
+            .expect("writeFile should map for Claude");
+
+        assert_eq!(
+            write.args.get("file_path"),
+            Some(&string_arg(
+                "/var/folders/agent-harbor-test/workspace/src/lib.rs"
+            ))
         );
     }
 
