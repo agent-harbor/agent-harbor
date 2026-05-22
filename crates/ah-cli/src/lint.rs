@@ -70,7 +70,18 @@ pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
     // Try to find the linter binary
     let linter = find_linter_binary(repo_root)?;
 
-    let status = std::process::Command::new(&linter).args(&cmd_args).status()?;
+    let status = if linter.file_name().and_then(|name| name.to_str()) == Some("cargo") {
+        std::process::Command::new(&linter)
+            .current_dir(repo_root)
+            .args(["run", "-q", "-p", "ah-status-lint", "--"])
+            .args(&cmd_args)
+            .status()?
+    } else {
+        std::process::Command::new(&linter)
+            .current_dir(repo_root)
+            .args(&cmd_args)
+            .status()?
+    };
 
     if !status.success() {
         anyhow::bail!(
@@ -145,6 +156,10 @@ fn find_linter_binary(repo_root: &Path) -> anyhow::Result<PathBuf> {
                 return Ok(path);
             }
         }
+    }
+
+    if Path::new("crates/ah-status-lint/Cargo.toml").exists() {
+        return Ok(PathBuf::from("cargo"));
     }
 
     anyhow::bail!("Linter binary not found. Build it with: cargo build -p ah-status-lint")
