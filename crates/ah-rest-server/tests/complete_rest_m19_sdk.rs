@@ -588,10 +588,10 @@ fn repo_root() -> PathBuf {
 }
 
 fn write_ts_driver(path: &Path, repo_root: &Path) -> anyhow::Result<()> {
-    let module = format!(
-        "file://{}",
-        repo_root.join("js-libs/sdk/src/index.ts").display()
-    );
+    // Build a proper file:// URL: on Windows a raw `file://` + native path yields
+    // an invalid URL (backslashes, missing drive slash), so let `url` encode it.
+    let module = url::Url::from_file_path(repo_root.join("js-libs/sdk/src/index.ts"))
+        .map_err(|_| anyhow::anyhow!("failed to build file:// URL for SDK module"))?;
     fs::write(
         path,
         format!(
@@ -673,7 +673,10 @@ async fn run_ts_driver(
     result: &Path,
     log: &mut TestLog,
 ) -> anyhow::Result<()> {
-    let output = Command::new("yarn")
+    // On Windows the Yarn launcher installed on PATH is the `yarn.cmd` shim;
+    // the bare `yarn` name does not resolve via CreateProcess.
+    let yarn = if cfg!(windows) { "yarn.cmd" } else { "yarn" };
+    let output = Command::new(yarn)
         .arg("tsx")
         .arg(driver)
         .current_dir(repo_root())
@@ -758,7 +761,10 @@ async fn run_python_driver(
     log: &mut TestLog,
 ) -> anyhow::Result<()> {
     let sdk_path = repo_root().join("python-libs/agent-harbor-sdk");
-    let output = Command::new("python3")
+    // Windows ships the interpreter as `python`/`python.exe`; the POSIX-style
+    // `python3` name is not reliably present on PATH there.
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let output = Command::new(python)
         .arg(driver)
         .env("PYTHONPATH", sdk_path)
         .env("AH_SDK_BASE_URL", sdk_base_url)

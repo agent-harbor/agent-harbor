@@ -1,6 +1,13 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Windows: AHR export/import materialization reads the imported repo through the
+// AgentFS import filesystem mount, which is FUSE/FSKit-based. The server returns
+// 501 "AgentFS import filesystem mounts are implemented on Linux and macOS"
+// because the WinFSP port does not yet cover it, so this suite is gated off on
+// Windows.
+#![cfg(not(target_os = "windows"))]
+
 use std::{
     collections::BTreeMap,
     fs::{self, File, metadata},

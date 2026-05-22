@@ -1,6 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Windows: the AgentFS import filesystem mount is FUSE/FSKit-based and the
+// server returns 501 "AgentFS import filesystem mounts are implemented on Linux
+// and macOS"; the WinFSP port does not yet cover it, so the whole suite (every
+// test here exercises the import mount) is gated off on Windows.
+#![cfg(not(target_os = "windows"))]
+
 use std::{
     fs::{self, File, metadata},
     io::Write,

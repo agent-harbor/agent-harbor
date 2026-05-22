@@ -225,6 +225,12 @@ async fn export_slim(base_url: &str, session_id: &str, out: PathBuf) -> anyhow::
     .await
 }
 
+// Windows: the slim round-trip reads the imported branch through the AgentFS
+// import filesystem mount, which is FUSE/FSKit-based. The server returns 501
+// "AgentFS import filesystem mounts are implemented on Linux and macOS" because
+// the WinFSP port does not yet cover it. (`e2e_ahr_slim_size_budget` below only
+// exercises slim export and still runs on Windows.)
+#[cfg(not(target_os = "windows"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_ahr_slim_round_trip() -> anyhow::Result<()> {
     let mut log = TestLog::new("round-trip");
