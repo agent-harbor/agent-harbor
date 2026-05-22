@@ -133,6 +133,12 @@ impl ProxyHandle {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
+        // Backstop cleanup: if the handle is dropped without an explicit
+        // kill() (e.g. a test panics before its cleanup runs), tokio
+        // terminates the child. Windows has no signal-based shutdown, so the
+        // drop path is the only cross-platform safety net for the child.
+        cmd.kill_on_drop(true);
+
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn llm-api-proxy at {:?}", bin))?;
@@ -202,8 +208,16 @@ impl ProxyHandle {
     }
 
     /// Kill the proxy process.
+    ///
+    /// On Unix a graceful `SIGTERM` is attempted first so the proxy can flush
+    /// and shut down cleanly. On Windows there is no `SIGTERM`, and if the
+    /// proxy ignores `SIGTERM` on Unix, the process is force-killed. Either
+    /// way the child is awaited to completion so it cannot linger as an
+    /// orphan — an orphaned `test-server` keeps inherited stdio handles open
+    /// and wedges the test runner.
     pub async fn kill(&mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
+            // Try a graceful shutdown first so the proxy can flush.
             #[cfg(unix)]
             {
                 if let Some(pid) = child.id() {
@@ -212,7 +226,31 @@ impl ProxyHandle {
                     let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
                 }
             }
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+
+            // On Windows, terminate the whole process tree. There is no
+            // SIGTERM, and the proxy can spawn helper children that
+            // `child.kill()` (TerminateProcess on the direct child only)
+            // would leave orphaned, holding inherited stdio handles open and
+            // stalling test-runner exit. `taskkill /T` walks the tree.
+            #[cfg(windows)]
+            {
+                if let Some(pid) = child.id() {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+
+            if tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .is_err()
+            {
+                // Graceful shutdown did not complete in time — force-kill the
+                // direct child and reap it so it cannot linger as an orphan.
+                let _ = child.kill().await;
+            }
         }
         Ok(())
     }
@@ -221,6 +259,16 @@ impl ProxyHandle {
 impl Drop for ProxyHandle {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            // Kill the whole process tree on Windows — see the rationale in
+            // `kill()`. Prevents proxy helper children from orphaning.
+            #[cfg(windows)]
+            if let Some(pid) = child.id() {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
             let _ = child.start_kill();
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < deadline {
