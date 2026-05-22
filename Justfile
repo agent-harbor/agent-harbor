@@ -162,9 +162,13 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_LLM_API_PROXY
 
 # Windows test exclusions:
-# - ah-mux-ah is Unix-only (uses PTY, fork, and other POSIX APIs).
 # - unified-e2e requires Mutagen and full E2E infrastructure not yet available on Windows.
-RUST_TEST_EXCLUDES_WINDOWS := "--exclude ah-mux-ah --exclude unified-e2e"
+#
+# ah-mux-ah is NOT excluded: although its PTY backend (fork/openpty/ioctl) is
+# Unix-only, that code is already behind `#[cfg(unix)]` with `#[cfg(not(unix))]`
+# stubs, and its 31 unit tests exercise only the platform-agnostic layout,
+# tab, render, and vt100 terminal-state logic.
+RUST_TEST_EXCLUDES_WINDOWS := "--exclude unified-e2e"
 
 # macOS FUSE package exclusions
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).

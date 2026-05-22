@@ -55,6 +55,5 @@ tracing = { workspace = true }
 which = "8.0"
 
 [dev-dependencies]
-ci-skip-tracker = { path = "../ci-skip-tracker" }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
