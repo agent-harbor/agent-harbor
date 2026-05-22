@@ -86,20 +86,48 @@ pub fn is_in_ah_tmux() -> bool {
     socket_path.ends_with(&format!("/{ah_socket}"))
 }
 
+/// Build a bare `Command` for the `tmux` executable, with the Windows MSYS2
+/// runtime quirk neutralised.
+///
+/// On Windows the only working tmux is the MSYS2 build (tmux has no native
+/// Windows port). When an MSYS2 program is spawned by a *non*-MSYS2 parent —
+/// which is exactly what Rust's `std::process::Command` is — the MSYS2 runtime
+/// re-parses the Windows command line and applies shell-style globbing to each
+/// argument. tmux format strings such as `#{session_name}:#{window_index}` use
+/// brace syntax; the globber treats `{...}` as a brace-expansion pattern and,
+/// finding no filesystem match, silently strips the braces. tmux then receives
+/// `#session_name:#window_index` and fails with `can't find session`.
+///
+/// Setting `MSYS=noglob` in the child environment disables that command-line
+/// globbing for the spawned tmux process (and only that process), so format
+/// strings and target specs reach tmux verbatim. It is a no-op on non-Windows
+/// hosts, where the variable is simply unused.
+///
+/// Every tmux invocation in this module — production and tests — must go
+/// through this helper (or [`tmux_command`], which calls it) instead of a bare
+/// `Command::new("tmux")`.
+pub fn new_tmux_command() -> Command {
+    let mut cmd = Command::new("tmux");
+    #[cfg(windows)]
+    cmd.env("MSYS", "noglob");
+    cmd
+}
+
 /// Create a `Command` for tmux that targets the correct Agent Harbor socket.
 ///
 /// All tmux invocations within Agent Harbor should use this helper (or the
-/// [`TmuxMultiplexer`] methods, which call it internally) instead of bare
-/// `Command::new("tmux")`. This guarantees the `-L <socket>` flag is always
-/// present, preventing cross-dashboard interference.
+/// [`TmuxMultiplexer`] methods, which call it internally). This guarantees the
+/// `-L <socket>` flag is always present, preventing cross-dashboard
+/// interference.
 ///
 /// **Exception**: functions that query the *outer* tmux environment (e.g.
-/// `tmux_client_termname`, `tmux_client_version`) should use bare
-/// `Command::new("tmux")` because they need to talk to whatever tmux server
-/// the user is currently attached to, not our private Agent Harbor server.
+/// `tmux_client_termname`, `tmux_client_version`) should use
+/// [`new_tmux_command`] directly because they need to talk to whatever tmux
+/// server the user is currently attached to, not our private Agent Harbor
+/// server.
 pub fn tmux_command() -> Command {
     let socket = resolve_tmux_socket();
-    let mut cmd = Command::new("tmux");
+    let mut cmd = new_tmux_command();
     cmd.args(["-L", &socket]);
     cmd
 }
@@ -118,7 +146,7 @@ pub fn is_session_attached(socket: &str, session_name: &str) -> bool {
     };
 
     #[cfg(windows)]
-    let output = Command::new("tmux")
+    let output = new_tmux_command()
         .args([
             "-L",
             socket,
@@ -161,7 +189,7 @@ pub fn has_session_on_socket(socket: &str) -> bool {
     }
 
     #[cfg(windows)]
-    Command::new("tmux")
+    new_tmux_command()
         .args(["-L", socket, "has-session"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -245,7 +273,7 @@ fn tmux_command_output_with_timeout_on_socket(
     socket: &str,
     args: &[&str],
 ) -> Result<std::process::Output, TimedCommandError> {
-    let mut command = Command::new("tmux");
+    let mut command = new_tmux_command();
     command.args(["-L", socket]);
     command.args(args);
     command_output_with_timeout(command, None, tmux_command_timeout())
@@ -448,7 +476,7 @@ impl TmuxMultiplexer {
 
             #[cfg(windows)]
             let ready = {
-                let mut cmd = Command::new("tmux");
+                let mut cmd = new_tmux_command();
                 cmd.args(["-L", socket]);
                 cmd.args(["has-session", "-t", session_name])
                     .output()
@@ -602,7 +630,7 @@ impl TmuxMultiplexer {
 
         #[cfg(windows)]
         {
-            let mut cmd = Command::new("tmux");
+            let mut cmd = new_tmux_command();
             cmd.args(["-L", self.socket.as_str()]);
             let unique = format!(
                 "{}-{}",
@@ -794,7 +822,7 @@ impl Multiplexer for TmuxMultiplexer {
 
     #[instrument(skip(self), fields(component = "ah_mux", operation = "is_available"))]
     fn is_available(&self) -> bool {
-        let available = std::process::Command::new("tmux")
+        let available = new_tmux_command()
             .arg("-V")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -809,7 +837,7 @@ impl Multiplexer for TmuxMultiplexer {
     fn version(&self) -> Option<String> {
         // Run tmux -V to get version
         // Output is like "tmux 3.5a" or "tmux 3.4"
-        std::process::Command::new("tmux").arg("-V").output().ok().and_then(|output| {
+        new_tmux_command().arg("-V").output().ok().and_then(|output| {
             if output.status.success() {
                 let version_str = String::from_utf8_lossy(&output.stdout);
                 // Extract version number after "tmux "
@@ -1175,7 +1203,7 @@ impl Multiplexer for TmuxMultiplexer {
 
             #[cfg(windows)]
             {
-                let mut cmd = Command::new("tmux");
+                let mut cmd = new_tmux_command();
                 cmd.args(["-L", &self.socket]);
                 cmd.args(["has-session", "-t", session_name])
                     .stdout(Stdio::null())
@@ -1227,7 +1255,7 @@ impl Multiplexer for TmuxMultiplexer {
         // Attach to the session.  We use `Command::status()` which inherits
         // the current process's stdin/stdout/stderr, giving the user full
         // interactive control of the tmux session.
-        let mut attach_cmd = Command::new("tmux");
+        let mut attach_cmd = new_tmux_command();
         attach_cmd.args(["-L", &self.socket]);
         attach_cmd.args(["attach-session", "-t", session_name]);
 
@@ -1283,20 +1311,19 @@ impl Multiplexer for TmuxMultiplexer {
 
 impl TestMultiplexer for TmuxMultiplexer {
     fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
-        use std::process::Command;
         use std::thread;
         use std::time::Duration;
 
         // Check if tmux is available
         #[cfg(not(windows))]
         let version_check = {
-            let mut command = Command::new("tmux");
+            let mut command = new_tmux_command();
             command.arg("-V");
             command_output_with_timeout(command, None, tmux_command_timeout()).ok()?
         };
 
         #[cfg(windows)]
-        let version_check = Command::new("tmux").arg("-V").output().ok()?;
+        let version_check = new_tmux_command().arg("-V").output().ok()?;
 
         if !version_check.status.success() {
             return None;
@@ -1320,7 +1347,7 @@ impl TestMultiplexer for TmuxMultiplexer {
             tmux_command_output_with_timeout_on_socket(&socket_name, &["kill-session", "-t", name]);
 
         #[cfg(windows)]
-        let _ = Command::new("tmux")
+        let _ = new_tmux_command()
             .args(["-L", &socket_name, "kill-session", "-t", name])
             .output();
 
@@ -1336,7 +1363,7 @@ impl TestMultiplexer for TmuxMultiplexer {
         .ok()?;
 
         #[cfg(windows)]
-        let create_output = Command::new("tmux")
+        let create_output = new_tmux_command()
             .args(["-L", &socket_name, "new-session", "-d", "-s", name])
             .output()
             .ok()?;
@@ -1360,7 +1387,7 @@ impl TestMultiplexer for TmuxMultiplexer {
                 .ok()?;
 
         #[cfg(windows)]
-        let verify_output = Command::new("tmux")
+        let verify_output = new_tmux_command()
             .args(["-L", &socket_name, "has-session", "-t", name])
             .output()
             .ok()?;
@@ -1380,9 +1407,6 @@ impl TestMultiplexer for TmuxMultiplexer {
     }
 
     fn stop_session(session_id: &str) {
-        #[cfg(windows)]
-        use std::process::Command;
-
         // Determine the socket name: prefer TMUX_TEST_SOCKET env var (set by
         // start_session), fall back to the convention "test-<session_id>".
         // IMPORTANT: We NEVER target the default tmux server — only isolated
@@ -1398,7 +1422,7 @@ impl TestMultiplexer for TmuxMultiplexer {
         );
 
         #[cfg(windows)]
-        let _ = Command::new("tmux")
+        let _ = new_tmux_command()
             .args(["-L", &socket_name, "kill-session", "-t", session_id])
             .output();
     }
@@ -1451,7 +1475,7 @@ mod tests {
 
             #[cfg(windows)]
             {
-                let _ = Command::new("tmux")
+                let _ = new_tmux_command()
                     .args(["-L", &self.socket, "kill-session", "-t", &self.session_name])
                     .output();
             }
@@ -1468,7 +1492,7 @@ mod tests {
 
             #[cfg(windows)]
             {
-                Command::new("tmux")
+                new_tmux_command()
                     .args(["-L", &self.socket, "has-session", "-t", &self.session_name])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -1572,7 +1596,6 @@ mod tests {
     /// target an isolated test socket (never the bare default socket).
     #[test]
     fn test_multiplexer_never_contacts_default_server() {
-        use std::process::Command;
         let mut log = TestLog::new("test_multiplexer_never_contacts_default_server");
 
         let test_name = "ds156-isolation-test";
@@ -1595,7 +1618,7 @@ mod tests {
             );
 
             // Verify that the session exists on the test socket.
-            let check = Command::new("tmux")
+            let check = new_tmux_command()
                 .args(["-L", &expected_socket, "has-session", "-t", test_name])
                 .output();
             let _ = writeln!(
@@ -1609,7 +1632,7 @@ mod tests {
             );
 
             // Verify session does NOT exist on the default socket (agent-harbor).
-            let default_check = Command::new("tmux")
+            let default_check = new_tmux_command()
                 .args(["-L", DEFAULT_TMUX_SOCKET, "has-session", "-t", test_name])
                 .output();
             let _ = writeln!(
@@ -1629,7 +1652,7 @@ mod tests {
             std::env::remove_var("TMUX_TEST_SOCKET");
 
             // Verify session is gone after stop.
-            let post_stop = Command::new("tmux")
+            let post_stop = new_tmux_command()
                 .args(["-L", &expected_socket, "has-session", "-t", test_name])
                 .output();
             assert!(
@@ -1807,7 +1830,7 @@ mod tests {
         let version = mux.version();
 
         // If tmux is installed, we should get a version
-        if Command::new("tmux").arg("-V").output().is_ok() {
+        if new_tmux_command().arg("-V").output().is_ok() {
             assert!(
                 version.is_some(),
                 "version() should return Some when tmux is available"
@@ -3322,7 +3345,7 @@ esac
         let session = "detect-test";
 
         // Create a detached session on an isolated socket.
-        let status = Command::new("tmux")
+        let status = new_tmux_command()
             .args(["-L", &socket, "new-session", "-d", "-s", session])
             .status();
         let _ = writeln!(log.file, "new-session status: {status:?}");
@@ -3350,7 +3373,7 @@ esac
         );
 
         // Clean up.
-        let _ = Command::new("tmux")
+        let _ = new_tmux_command()
             .args(["-L", &socket, "kill-session", "-t", session])
             .output();
     }
@@ -3479,6 +3502,7 @@ esac
 /// Strategic snapshot testing utilities for tmux integration tests
 #[cfg(test)]
 mod snapshot_testing {
+    use super::new_tmux_command;
     use expectrl::session::Session;
     use std::time::Duration;
     use vt100::Parser;
@@ -3511,7 +3535,7 @@ mod snapshot_testing {
             let socket = test_socket_name(session_name);
 
             // Kill any existing session first (on the isolated test socket)
-            let _ = std::process::Command::new("tmux")
+            let _ = new_tmux_command()
                 .args(["-L", &socket, "kill-session", "-t", session_name])
                 .output();
 
@@ -3572,7 +3596,7 @@ set-environment -g ZDOTDIR ""
             // First create the session detached so tmux doesn't need our controlling TTY
             // (important for headless/CI test runs). Then attach via expectrl so we can
             // capture deterministic snapshots from the pseudo-terminal.
-            let create_cmd = std::process::Command::new("tmux")
+            let create_cmd = new_tmux_command()
                 .args([
                     "-L",
                     &socket,
@@ -3619,7 +3643,7 @@ set-environment -g ZDOTDIR ""
             });
             #[cfg(not(windows))]
             let attached_session = Session::spawn({
-                let mut cmd = std::process::Command::new("tmux");
+                let mut cmd = new_tmux_command();
                 cmd.args([
                     "-L",
                     &socket,
@@ -3674,7 +3698,7 @@ set-environment -g ZDOTDIR ""
         let socket = test_socket_name(session_name);
 
         // Then kill any remaining session by name (on the isolated test socket)
-        let _ = std::process::Command::new("tmux")
+        let _ = new_tmux_command()
             .args(["-L", &socket, "kill-session", "-t", session_name])
             .output();
 
