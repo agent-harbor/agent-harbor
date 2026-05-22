@@ -518,6 +518,8 @@ $windowsTerminalVersion = $versions["DIY_WINDOWS_TERMINAL_VERSION"]
 $tmuxVersion = $versions["DIY_TMUX_VERSION"]
 $tmuxLibeventVersion = $versions["DIY_TMUX_LIBEVENT_VERSION"]
 $tmuxNcursesVersion = $versions["DIY_TMUX_NCURSES_VERSION"]
+$wixVersion = $versions["DIY_WIX_VERSION"]
+$piperVersion = $versions["DIY_PIPER_VERSION"]
 $msvcToolsVersion = $versions["WINDOWS_VCTOOLS_VERSION"]
 $windowsSdkVersion = $versions["WINDOWS_SDK_VERSION"]
 $opencodeVersion = $versions["DIY_OPENCODE_VERSION"]
@@ -554,6 +556,18 @@ $neovimRoot = Join-Path $InstallRoot "neovim\$neovimVersion"
 $windowsTerminalRoot = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
 $tmuxBinDir = Join-Path $InstallRoot "tmux\$tmuxVersion-libevent$tmuxLibeventVersion-ncurses$tmuxNcursesVersion\bin"
 $tmuxExe = Join-Path $tmuxBinDir "tmux.exe"
+# WiX toolset: the 7z archive extracts flat, so $wixBinDir *is* the install
+# directory; candle.exe / light.exe sit directly under it.
+$wixBinDir = Join-Path $InstallRoot "wix\$wixVersion"
+$wixCandleExe = Join-Path $wixBinDir "candle.exe"
+$wixLightExe = Join-Path $wixBinDir "light.exe"
+# Piper TTS Windows runtime: piper.exe and its DLLs are flattened into this
+# directory; an extension-less `piper` copy lives alongside so PATH lookups
+# for the literal name `piper` (ah-voice find_on_path / the real-models test)
+# resolve. Exposed on PATH so crates/ah-voice's real audio tests run.
+$piperBinDir = if (-not [string]::IsNullOrWhiteSpace($piperVersion)) { Join-Path $InstallRoot "piper\$piperVersion" } else { $null }
+$piperExe = if ($piperBinDir) { Join-Path $piperBinDir "piper.exe" } else { $null }
+$piperMarker = if ($piperBinDir) { Join-Path $piperBinDir "piper" } else { $null }
 $nodeToolsDir = Join-Path $worktreeEnvDir "node-tools"
 $customToolsDir = Join-Path $InstallRoot "bin"
 $hostArch = Get-HostArch
@@ -619,7 +633,8 @@ Ensure-VisualStudioBuildTools -VswherePath $vswherePath
 $vsRequires = Get-VsRequiredComponents -HostArch $hostArch
 Ensure-VisualStudioComponents -RequiresComponents $vsRequires
 
-if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not (Test-Path $neovimExe) -or -not $wtExe -or -not (Test-Path $wtExe) -or -not (Test-Path $tmuxExe) -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $ahStatusLintExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe) -or -not $winfspInstalled -or -not (Test-Path $opencodeShim) -or -not (Test-Path $codexShim) -or -not (Test-Path $codexAcpShim) -or -not (Test-Path $claudeShim) -or -not (Test-Path $claudeCodeAcpShim) -or -not (Test-Path $gooseShim)) {
+$piperNeedsSync = ($piperBinDir -ne $null) -and ((-not (Test-Path $piperExe)) -or (-not (Test-Path $piperMarker)))
+if ($Sync -or $piperNeedsSync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not (Test-Path $neovimExe) -or -not $wtExe -or -not (Test-Path $wtExe) -or -not (Test-Path $tmuxExe) -or -not (Test-Path $wixCandleExe) -or -not (Test-Path $wixLightExe) -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $ahStatusLintExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe) -or -not $winfspInstalled -or -not (Test-Path $opencodeShim) -or -not (Test-Path $codexShim) -or -not (Test-Path $codexAcpShim) -or -not (Test-Path $claudeShim) -or -not (Test-Path $claudeCodeAcpShim) -or -not (Test-Path $gooseShim)) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-sync.ps1") -InstallRoot $InstallRoot
   $nodeDir = Join-Path $nodeRoot "node-v$nodeVersion-$nodeTarget"
   $yarnCmd = Join-Path $nodeDir "yarn.cmd"
@@ -659,6 +674,12 @@ if (-not $wtExe) {
 if (-not (Test-Path $tmuxExe)) {
   throw "tmux $tmuxVersion not found at $tmuxExe. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
+if (-not (Test-Path $wixCandleExe) -or -not (Test-Path $wixLightExe)) {
+  throw "WiX toolset $wixVersion not found under $wixBinDir (candle.exe/light.exe). Run scripts/windows-devenv/windows-diy-sync.ps1."
+}
+if ($piperBinDir -and ((-not (Test-Path $piperExe)) -or (-not (Test-Path $piperMarker)))) {
+  throw "Piper TTS runtime $piperVersion not found under $piperBinDir (piper.exe/piper). Run scripts/windows-devenv/windows-diy-sync.ps1."
+}
 if (-not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd)) {
   throw "Node hook tools not found under $nodeToolsDir. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
@@ -696,7 +717,8 @@ $llvmBin = Join-Path $clangDir.FullName "bin"
 $neovimBin = Split-Path -Parent $neovimExe.FullName
 $wtBin = Split-Path -Parent $wtExe.FullName
 $playwrightBrowsersDir = Join-Path $worktreeEnvDir "playwright-browsers"
-$pathDirs = @($customToolsDir, $nodeToolsBinDir, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin, $tmuxBinDir)
+$pathDirs = @($customToolsDir, $nodeToolsBinDir, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin, $tmuxBinDir, $wixBinDir)
+if ($piperBinDir) { $pathDirs += $piperBinDir }
 if ($winfspBinDir) { $pathDirs += $winfspBinDir }
 $env:PATH = ($pathDirs -join ";") + ";" + $env:PATH
 New-Item -ItemType Directory -Force -Path $playwrightBrowsersDir | Out-Null

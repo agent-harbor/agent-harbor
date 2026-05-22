@@ -274,6 +274,8 @@ $windowsTerminalVersion = $versions["DIY_WINDOWS_TERMINAL_VERSION"]
 $tmuxVersion = $versions["DIY_TMUX_VERSION"]
 $tmuxLibeventVersion = $versions["DIY_TMUX_LIBEVENT_VERSION"]
 $tmuxNcursesVersion = $versions["DIY_TMUX_NCURSES_VERSION"]
+$wixVersion = $versions["DIY_WIX_VERSION"]
+$piperVersion = $versions["DIY_PIPER_VERSION"]
 $msvcToolsVersion = $versions["WINDOWS_VCTOOLS_VERSION"]
 $windowsSdkVersion = $versions["WINDOWS_SDK_VERSION"]
 $cargoSortVersion = $versions["DIY_CARGO_SORT_VERSION"]
@@ -327,6 +329,12 @@ $windowsTerminalDir = Join-Path $InstallRoot "windows-terminal\$windowsTerminalV
 # bump to any of tmux / libevent / ncurses produces a distinct, content-stable
 # install directory.
 $tmuxDir = Join-Path $InstallRoot "tmux\$tmuxVersion-libevent$tmuxLibeventVersion-ncurses$tmuxNcursesVersion"
+# WiX toolset: content-addressable cache keyed by the electron-builder-binaries
+# packaging version so a bump produces a distinct install directory.
+$wixDir = Join-Path $InstallRoot "wix\$wixVersion"
+# Piper TTS Windows runtime: content-addressable cache keyed by the upstream
+# release tag.
+$piperDir = if (-not [string]::IsNullOrWhiteSpace($piperVersion)) { Join-Path $InstallRoot "piper\$piperVersion" } else { $null }
 $corepackHome = Join-Path $InstallRoot "corepack"
 $nodeToolsDir = Join-Path $worktreeEnvDir "node-tools"
 $nodeToolsSourceDir = Join-Path $PSScriptRoot "node-tools"
@@ -355,6 +363,8 @@ Ensure-Dir $prekDir
 Ensure-Dir $neovimDir
 Ensure-Dir $windowsTerminalDir
 Ensure-Dir $tmuxDir
+Ensure-Dir $wixDir
+if ($piperDir) { Ensure-Dir $piperDir }
 Ensure-Dir $corepackHome
 Ensure-Dir $worktreeEnvDir
 Ensure-Dir $nodeToolsDir
@@ -903,6 +913,111 @@ if (-not (Test-Path $tmuxExe)) {
   throw "tmux.exe not found at $tmuxExe after tmux sync."
 }
 
+# ── WiX toolset (Windows MSI installer) ──────────────────────────────────
+# The electron-builder `msi` target (app-builder-lib 25.1.8) compiles the MSI
+# with the WiX 3.x command-line tools candle.exe and light.exe. We install the
+# exact artifact electron-builder downloads — electron-builder-binaries
+# wix-<DIY_WIX_VERSION>.7z — so a real MSI build uses the byte-identical
+# toolset instead of an ad-hoc download. The archive is a flat `.7z` (no bin
+# subdir); the in-box Windows tar.exe (libarchive >= 3.8 supports 7z) extracts
+# it directly into $wixDir, which then becomes the WiX `bin` directory on PATH.
+# The WiX 3.x binaries are x86 PE images that run on x64 and ARM64 alike, so a
+# single artifact serves every host architecture.
+$wixCandleExe = Join-Path $wixDir "candle.exe"
+$wixLightExe = Join-Path $wixDir "light.exe"
+if ($Force -or -not (Test-Path $wixCandleExe) -or -not (Test-Path $wixLightExe)) {
+  $wixAsset = "wix-$wixVersion.7z"
+  $wixUrl = "https://github.com/electron-userland/electron-builder-binaries/releases/download/wix-$wixVersion/$wixAsset"
+  $wixArchive = Join-Path $tempDir ("wix-" + [Guid]::NewGuid().ToString("N") + ".7z")
+  Download-File -Url $wixUrl -OutFile $wixArchive
+  $wixSha = Get-RequiredSha256 -Versions $versions -Key "WIX_SHA256_7Z"
+  Assert-FileSha256 -Path $wixArchive -Expected $wixSha -Label $wixAsset
+  $tarExe = Join-Path $env:WINDIR "System32\tar.exe"
+  if (-not (Test-Path $tarExe)) {
+    throw "Windows tar.exe not found at $tarExe (required to extract the WiX 7z archive)."
+  }
+  & $tarExe -xf $wixArchive -C $wixDir
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to extract WiX toolset archive $wixAsset"
+  }
+}
+if (-not (Test-Path $wixCandleExe)) {
+  throw "candle.exe not found at $wixCandleExe after WiX sync."
+}
+if (-not (Test-Path $wixLightExe)) {
+  throw "light.exe not found at $wixLightExe after WiX sync."
+}
+
+# ── Piper TTS Windows runtime (voice subsystem) ──────────────────────────
+# rhasspy/piper ships piper_windows_amd64.zip on the pinned release. The zip
+# contains a single top-level `piper/` directory holding piper.exe plus its
+# bundled ONNX Runtime / espeak-ng DLLs and espeak-ng-data. We flatten that
+# directory into $piperDir so piper.exe and the DLLs it dynamically loads sit
+# side by side, and additionally drop an extension-less `piper` copy.
+#
+# Why the extension-less copy: crates/ah-voice resolves the TTS binary with
+# find_on_path("piper") (tts.rs) and the real-models test calls
+# command_available("piper") — both look for a file *literally* named `piper`
+# on PATH. Windows CreateProcess then appends `.exe` when spawning, so the
+# extension-less marker satisfies the lookup while the real piper.exe (next to
+# it, with its DLLs) is what actually runs. This mirrors the Nix dev-shell,
+# where `piper` is a real executable name.
+if ($piperDir) {
+  $piperExe = Join-Path $piperDir "piper.exe"
+  $piperMarker = Join-Path $piperDir "piper"
+  if ($Force -or -not (Test-Path $piperExe) -or -not (Test-Path $piperMarker)) {
+    $piperAsset = "piper_windows_amd64.zip"
+    $piperUrl = "https://github.com/rhasspy/piper/releases/download/$piperVersion/$piperAsset"
+    $piperArchive = Join-Path $tempDir ("piper-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    Download-File -Url $piperUrl -OutFile $piperArchive
+    $piperSha = Get-RequiredSha256 -Versions $versions -Key "PIPER_SHA256_WINDOWS_AMD64"
+    Assert-FileSha256 -Path $piperArchive -Expected $piperSha -Label $piperAsset
+    $piperExtractRoot = Join-Path $tempDir ("piper-extract-" + [Guid]::NewGuid().ToString("N"))
+    Ensure-Dir $piperExtractRoot
+    Expand-Archive -Path $piperArchive -DestinationPath $piperExtractRoot -Force
+    # The zip nests everything under a single `piper/` directory; flatten it.
+    $piperInner = Join-Path $piperExtractRoot "piper"
+    $piperPayload = if (Test-Path $piperInner) { $piperInner } else { $piperExtractRoot }
+    Get-ChildItem -LiteralPath $piperPayload -Force | ForEach-Object {
+      $dest = Join-Path $piperDir $_.Name
+      if (Test-Path $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+      Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force
+    }
+    if (-not (Test-Path $piperExe)) {
+      throw "piper.exe not found under $piperDir after Piper sync."
+    }
+    # Extension-less copy so PATH lookups for the literal name `piper` resolve.
+    Copy-Item -LiteralPath $piperExe -Destination $piperMarker -Force
+  }
+  if (-not (Test-Path $piperExe)) {
+    throw "piper.exe not found at $piperExe after Piper sync."
+  }
+  if (-not (Test-Path $piperMarker)) {
+    throw "piper marker not found at $piperMarker after Piper sync."
+  }
+}
+
+# ── Voice model provisioning (real Piper -> Whisper loop) ────────────────
+# crates/ah-voice/tests/local_backend_real_models.rs needs the Whisper GGML
+# model plus the Piper voice model + config provisioned under
+# resources/voice-models. provision-voice-local-models.py is the pinned,
+# SHA-verified source of truth for those downloads. We invoke it with the
+# `real-loop` profile (whisper-tiny + en_US-lessac-medium voice/config) using
+# the DIY python3, so the real voice tests can run straight after a sync
+# without a separate manual step. The script is idempotent: a file whose
+# SHA256 already matches is left untouched. resources/voice-models is
+# gitignored, so this only populates the local cache.
+$provisionVoiceScript = Join-Path $repoRoot "scripts\provision-voice-local-models.py"
+if (Test-Path $provisionVoiceScript) {
+  Write-Host "Provisioning local voice models (real-loop profile)..."
+  & $python3Exe $provisionVoiceScript --profile real-loop | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to provision local voice models (real-loop profile) via $provisionVoiceScript"
+  }
+} else {
+  throw "Voice model provisioning script not found at $provisionVoiceScript"
+}
+
 if (-not (Test-Path $cspellCmd)) {
   throw "cspell.cmd not found at $cspellCmd after Node tool sync."
 }
@@ -1181,6 +1296,10 @@ Write-Host "Prek: $prekVersion"
 Write-Host "Neovim: $neovimVersion"
 Write-Host "Windows Terminal: $windowsTerminalVersion"
 Write-Host "tmux: $tmuxVersion (libevent $tmuxLibeventVersion, ncurses $tmuxNcursesVersion)"
+Write-Host "WiX toolset: $wixVersion"
+if (-not [string]::IsNullOrWhiteSpace($piperVersion)) {
+  Write-Host "Piper TTS runtime: $piperVersion"
+}
 Write-Host "MSVC Tools: $msvcToolsVersion"
 Write-Host "Windows SDK: $windowsSdkVersion"
 Write-Host "Node hooks: cspell=$cspellVersion markdownlint-cli2=$markdownlintCli2Version prettier=$prettierVersion"

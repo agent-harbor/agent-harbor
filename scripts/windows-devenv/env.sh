@@ -227,6 +227,14 @@ ensure_synced() {
   local neovim_glob="$install_root/neovim/$DIY_NEOVIM_VERSION/**/nvim.exe"
   local wt_glob="$install_root/windows-terminal/$DIY_WINDOWS_TERMINAL_VERSION/**/wt.exe"
   local tmux_exe="$install_root/tmux/$DIY_TMUX_VERSION-libevent$DIY_TMUX_LIBEVENT_VERSION-ncurses$DIY_TMUX_NCURSES_VERSION/bin/tmux.exe"
+  local wix_candle_exe="$install_root/wix/$DIY_WIX_VERSION/candle.exe"
+  local wix_light_exe="$install_root/wix/$DIY_WIX_VERSION/light.exe"
+  local piper_exe=""
+  local piper_marker=""
+  if [[ -n "${DIY_PIPER_VERSION:-}" ]]; then
+    piper_exe="$install_root/piper/$DIY_PIPER_VERSION/piper.exe"
+    piper_marker="$install_root/piper/$DIY_PIPER_VERSION/piper"
+  fi
   if [[ "$sync" -eq 1 || ! -f "$rustc" ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
     return
@@ -237,7 +245,7 @@ ensure_synced() {
   local neovim_matches=($neovim_glob)
   local wt_matches=($wt_glob)
   shopt -u globstar nullglob
-  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" ]]; then
+  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" || ! -f "$wix_candle_exe" || ! -f "$wix_light_exe" || (-n "$piper_exe" && (! -f "$piper_exe" || ! -f "$piper_marker")) ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -345,6 +353,23 @@ activate_env() {
     echo "tmux $DIY_TMUX_VERSION not found at $tmux_bin/tmux.exe" >&2
     return 1
   fi
+  # WiX toolset: the 7z extracts flat, so candle.exe/light.exe live directly
+  # under wix/<version>; that directory is the WiX bin dir.
+  local wix_bin="$install_root/wix/$DIY_WIX_VERSION"
+  if [[ ! -f "$wix_bin/candle.exe" || ! -f "$wix_bin/light.exe" ]]; then
+    echo "WiX toolset $DIY_WIX_VERSION not found under $wix_bin (candle.exe/light.exe)" >&2
+    return 1
+  fi
+  # Piper TTS Windows runtime: piper.exe + DLLs flattened here, with an
+  # extension-less `piper` copy so PATH lookups for the literal name resolve.
+  local piper_bin=""
+  if [[ -n "${DIY_PIPER_VERSION:-}" ]]; then
+    piper_bin="$install_root/piper/$DIY_PIPER_VERSION"
+    if [[ ! -f "$piper_bin/piper.exe" || ! -f "$piper_bin/piper" ]]; then
+      echo "Piper TTS runtime $DIY_PIPER_VERSION not found under $piper_bin (piper.exe/piper)" >&2
+      return 1
+    fi
+  fi
   local neovim_bin
   neovim_bin="$(dirname "${neovim_matches[0]}")"
   local wt_bin
@@ -364,7 +389,11 @@ activate_env() {
     "$neovim_bin"
     "$wt_bin"
     "$tmux_bin"
+    "$wix_bin"
   )
+  if [[ -n "$piper_bin" ]]; then
+    path_entries+=("$piper_bin")
+  fi
   local path_prefix
   path_prefix="$(
     IFS=':'
