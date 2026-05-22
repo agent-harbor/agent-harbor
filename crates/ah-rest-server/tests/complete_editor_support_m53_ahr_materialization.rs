@@ -260,6 +260,10 @@ fn assert_payload_carries_all_manifest_blobs(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_ahr_export_import_materializes_native_git_repo() -> anyhow::Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!("AgentFS AHR import mount tests require loaded macFUSE on macOS");
+    }
+
     let mut log = TestLog::new("native-git");
     let temp = tempfile::tempdir()?;
     let source_server = server_for_temp(&temp.path().join("source")).await?;

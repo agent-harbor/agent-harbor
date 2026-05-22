@@ -138,6 +138,12 @@ async fn create_source_branch(client: &RestClient, workspace: &Path) -> anyhow::
 
 #[tokio::test]
 async fn e2e_branchfs_remote_write_capability() -> anyhow::Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "AgentFS remote branch import tests require loaded macFUSE on macOS"
+        );
+    }
+
     let mut log = TestLog::new("readonly-import-limitation");
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("source-workspace");

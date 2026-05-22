@@ -199,6 +199,36 @@ pub struct AgentFsSnapshotService {
     rendezvous_url: Option<Url>,
 }
 
+impl Drop for AgentFsSnapshotService {
+    fn drop(&mut self) {
+        let imports = match self.state.get_mut() {
+            Ok(state) => {
+                state.imports_by_branch.clear();
+                state.imports.drain().map(|(_, imported)| imported).collect::<Vec<_>>()
+            }
+            Err(poisoned) => {
+                let state = poisoned.into_inner();
+                state.imports_by_branch.clear();
+                state.imports.drain().map(|(_, imported)| imported).collect::<Vec<_>>()
+            }
+        };
+
+        for imported in imports {
+            for hash in imported.runtime.manifest_blob_hashes() {
+                if let Err(err) = self.cas.unpin_blob(&hash, &imported.import_id) {
+                    tracing::debug!(
+                        import_id = %imported.import_id,
+                        hash = %hash,
+                        error = %err,
+                        "failed to unpin AgentFS import blob during snapshot service shutdown"
+                    );
+                }
+            }
+            stop_import_mount(imported._mount_session, &imported.mount_path);
+        }
+    }
+}
+
 #[derive(Default)]
 struct SnapshotServiceState {
     workspaces: HashMap<PathBuf, WorkspaceGraph>,
@@ -651,7 +681,18 @@ impl AgentFsSnapshotService {
     }
 
     fn import_mount_path(&self, import_id: &str) -> PathBuf {
-        self.storage_root.join("imports").join(import_id).join("mount")
+        #[cfg(target_os = "macos")]
+        {
+            PathBuf::from("/tmp")
+                .join("agent-harbor-agentfs-imports")
+                .join(import_id)
+                .join("mount")
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.storage_root.join("imports").join(import_id).join("mount")
+        }
     }
 
     fn content_path(&self, local_id: &str) -> PathBuf {
@@ -2649,6 +2690,17 @@ fn spawn_import_mount(
     spawn_import_mount_platform(runtime, mount_path)
 }
 
+/// Returns whether the current host can run AgentFS import FUSE mounts.
+///
+/// macOS support depends on macFUSE's system extension being installed and
+/// loaded. On modern macOS this is an explicit host setup step and attempting
+/// the mount when it is not ready can block inside the macFUSE mount helper
+/// before our filesystem receives any request. Tests use this to record a
+/// tracked prerequisite skip instead of hanging on machines without macFUSE.
+pub fn agentfs_import_mounts_available() -> bool {
+    agentfs_import_mounts_available_platform()
+}
+
 fn stop_import_mount(session: ImportMountSession, mount_path: &Path) {
     stop_import_mount_platform(session, mount_path);
 }
@@ -2658,11 +2710,20 @@ fn spawn_import_mount_platform(
     runtime: Arc<ImportedBranchRuntime>,
     mount_path: &Path,
 ) -> ServerResult<ImportMountSession> {
+    if !agentfs_import_mounts_available() {
+        return Err(ServerError::Internal(
+            "AgentFS import mounts require a loaded macFUSE system extension on macOS".to_string(),
+        ));
+    }
+
     let options = [
-        fuser::MountOption::FSName(format!("agentfs-import-{}", runtime.import_id)),
-        fuser::MountOption::Subtype("agentfs-import".to_string()),
-        fuser::MountOption::RO,
-        fuser::MountOption::AutoUnmount,
+        fuser::MountOption::FSName("agentfs-import".to_string()),
+        // ImportedBranchFs enforces read-only opens itself. Avoid AutoUnmount
+        // here because this fuser fork injects allow_other for auto-unmount
+        // mounts, and macFUSE/libfuse2 can block indefinitely in
+        // fuse_kern_mount before the filesystem starts serving requests. Import
+        // mounts are explicitly unmounted when an import is deleted or when the
+        // snapshot service is dropped.
     ];
     fuser::spawn_mount2(ImportedBranchFs { runtime }, mount_path, &options).map_err(|err| {
         ServerError::Internal(format!(
@@ -2670,6 +2731,34 @@ fn spawn_import_mount_platform(
             mount_path.display()
         ))
     })
+}
+
+#[cfg(target_os = "macos")]
+fn agentfs_import_mounts_available_platform() -> bool {
+    macos_command_output_contains_macfuse("kmutil", &["showloaded"])
+        || macos_command_output_contains_macfuse("kextstat", &[])
+}
+
+#[cfg(target_os = "macos")]
+fn macos_command_output_contains_macfuse(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .output()
+        .map(|output| {
+            macos_loaded_extensions_include_macfuse(&String::from_utf8_lossy(&output.stdout))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_loaded_extensions_include_macfuse(output: &str) -> bool {
+    let output = output.to_ascii_lowercase();
+    output.contains("macfuse") || output.contains("osxfuse")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn agentfs_import_mounts_available_platform() -> bool {
+    true
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4963,5 +5052,19 @@ mod tests {
             headers.get("X-Agent-Harbor-Proxy-Mode").and_then(|value| value.to_str().ok()),
             Some("relay")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_macfuse_loaded_detection_matches_extension_names() {
+        assert!(macos_loaded_extensions_include_macfuse(
+            "com.github.osxfuse.filesystems.osxfuse 4.8.3"
+        ));
+        assert!(macos_loaded_extensions_include_macfuse(
+            "io.macfuse.filesystems.macfuse 5.0.0"
+        ));
+        assert!(!macos_loaded_extensions_include_macfuse(
+            "com.apple.filesystems.apfs"
+        ));
     }
 }
