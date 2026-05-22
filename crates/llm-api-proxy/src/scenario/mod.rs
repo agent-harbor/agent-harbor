@@ -920,6 +920,15 @@ impl ScenarioPlayer {
     /// 1. Global config `agent_version` (explicit override, when not "unknown")
     /// 2. User-Agent header (e.g. `claude-cli/2.1.2`)
     /// 3. `"unknown"`
+    ///
+    /// The archive base directory is resolved from the
+    /// `LLM_API_PROXY_AGENT_REQUESTS_DIR` environment variable when set, and
+    /// otherwise falls back to `<cwd>/agent-requests`. E2E test harnesses
+    /// (`launcher-commands`, `acp-client-runs-scenario`) set this variable to a
+    /// throwaway temp directory so test runs never create or mutate
+    /// git-tracked request fixtures. Developers who *want* to refresh the
+    /// committed archive simply leave the variable unset (or point it at the
+    /// repo path).
     fn save_agent_request(
         &self,
         request_body: &serde_json::Value,
@@ -936,12 +945,20 @@ impl ScenarioPlayer {
                 .unwrap_or_else(|| config_agent_version.to_string())
         };
 
-        // Create directory structure: agent-requests/{agent_name}/{version}/
-        let base_dir = std::env::current_dir()
-            .map_err(|e| Error::Scenario {
-                message: format!("Failed to get current directory: {}", e),
-            })?
-            .join("agent-requests");
+        // Create directory structure: <base>/{agent_name}/{version}/
+        //
+        // `LLM_API_PROXY_AGENT_REQUESTS_DIR` overrides the base directory; this
+        // is how test harnesses redirect the archive away from the git-tracked
+        // repo location. Only fall back to `<cwd>/agent-requests` when it is
+        // unset.
+        let base_dir = match std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR") {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => std::env::current_dir()
+                .map_err(|e| Error::Scenario {
+                    message: format!("Failed to get current directory: {}", e),
+                })?
+                .join("agent-requests"),
+        };
 
         // Get agent type from config for directory structure
         let agent_type = {
