@@ -1065,7 +1065,7 @@ impl TestMultiplexer for KittyMultiplexer {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
-    use ci_skip_tracker::{skip_in_ci, skip_void};
+    use ci_skip_tracker::{record_skipped_test, skip_in_ci, skip_void};
     use std::path::Path;
     use std::sync::Mutex;
     use std::thread;
@@ -1369,6 +1369,19 @@ mod tests {
         *TEST_KITTY_SOCKET.lock().unwrap() = Some(socket_path);
         *kitty_guard = Some(child);
         Ok(())
+    }
+
+    fn start_test_kitty_or_skip() -> Option<String> {
+        match start_test_kitty() {
+            Ok(()) => Some(test_kitty_socket()),
+            Err(error) => {
+                let reason = format!("Kitty remote-control test instance unavailable: {error}");
+                let test_name = ci_skip_tracker::current_test_name();
+                tracing::warn!(test = %test_name, reason = %reason, "Skipping Kitty integration test");
+                record_skipped_test(&test_name, &reason);
+                None
+            }
+        }
     }
 
     /// Stop the test Kitty instance
@@ -1693,11 +1706,11 @@ mod tests {
             return;
         }
 
-        if start_test_kitty().is_err() {
+        let Some(socket_path) = start_test_kitty_or_skip() else {
             return;
-        }
+        };
         let _cleanup = KittyCleanupGuard;
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
         let opts = WindowOptions {
             env: None,
@@ -1746,11 +1759,11 @@ mod tests {
             return;
         }
 
-        if start_test_kitty().is_err() {
+        let Some(socket_path) = start_test_kitty_or_skip() else {
             return;
-        }
+        };
         let _cleanup = KittyCleanupGuard;
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
         let opts = WindowOptions {
             env: None,
@@ -1808,11 +1821,11 @@ mod tests {
             return;
         }
 
-        if start_test_kitty().is_err() {
+        let Some(socket_path) = start_test_kitty_or_skip() else {
             return;
-        }
+        };
         let _cleanup = KittyCleanupGuard;
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
         // Get initial window count
         let initial_windows = kitty.list_windows_detailed().unwrap_or_default();
@@ -1920,11 +1933,11 @@ mod tests {
             return;
         }
 
-        if start_test_kitty().is_err() {
+        let Some(socket_path) = start_test_kitty_or_skip() else {
             return;
-        }
+        };
         let _cleanup = KittyCleanupGuard;
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
         let window_opts = WindowOptions {
             env: None,
@@ -1967,8 +1980,11 @@ mod tests {
             return;
         }
 
-        let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let Some(socket_path) = start_test_kitty_or_skip() else {
+            return;
+        };
+        let _cleanup = KittyCleanupGuard;
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
         let window_opts = WindowOptions {
             env: None,
@@ -2027,7 +2043,6 @@ mod tests {
             }
             Err(e) => panic!("Unexpected error creating window: {:?}", e),
         }
-        stop_test_kitty();
     }
 
     #[test]
@@ -2039,8 +2054,11 @@ mod tests {
             return;
         }
 
-        let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let Some(socket_path) = start_test_kitty_or_skip() else {
+            return;
+        };
+        let _cleanup = KittyCleanupGuard;
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
         let window_opts1 = WindowOptions {
             env: None,
@@ -2127,7 +2145,6 @@ mod tests {
                 // Can't test focusing if we can't create windows
             }
         }
-        stop_test_kitty();
     }
 
     #[test]
@@ -2139,8 +2156,11 @@ mod tests {
             return;
         }
 
-        let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let Some(socket_path) = start_test_kitty_or_skip() else {
+            return;
+        };
+        let _cleanup = KittyCleanupGuard;
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
         // Create test windows
         let window_opts = vec![
@@ -2250,7 +2270,6 @@ mod tests {
             }
             Err(e) => panic!("Unexpected error listing nonexistent windows: {:?}", e),
         }
-        stop_test_kitty();
     }
 
     #[test]
@@ -2262,8 +2281,11 @@ mod tests {
             return;
         }
 
-        let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let Some(socket_path) = start_test_kitty_or_skip() else {
+            return;
+        };
+        let _cleanup = KittyCleanupGuard;
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
         // Try to focus a non-existent window
         let invalid_window = "99999".to_string();
         let result = kitty.focus_window(&invalid_window);
@@ -2277,7 +2299,6 @@ mod tests {
             }
             Err(e) => panic!("Unexpected error: {:?}", e),
         }
-        stop_test_kitty();
     }
 
     #[test]
@@ -2289,8 +2310,11 @@ mod tests {
             return;
         }
 
-        let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let Some(socket_path) = start_test_kitty_or_skip() else {
+            return;
+        };
+        let _cleanup = KittyCleanupGuard;
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
         // Try to focus a non-existent pane
         let invalid_pane = "99999".to_string();
@@ -2316,7 +2340,6 @@ mod tests {
             }
             Err(e) => panic!("Unexpected error: {:?}", e),
         }
-        stop_test_kitty();
     }
 
     #[test]
@@ -2328,8 +2351,11 @@ mod tests {
             return;
         }
 
-        let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+        let Some(socket_path) = start_test_kitty_or_skip() else {
+            return;
+        };
+        let _cleanup = KittyCleanupGuard;
+        let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
         // Get initial window count
         let initial_windows = kitty.list_windows_detailed().unwrap_or_default();
@@ -2451,7 +2477,6 @@ mod tests {
             }
             Err(e) => panic!("Unexpected error creating main window: {:?}", e),
         }
-        stop_test_kitty();
     }
 
     #[test]
@@ -2751,10 +2776,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_open_window_with_title_and_cwd() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
             let opts = WindowOptions {
                 title: Some("my-test-window-001"),
@@ -2791,10 +2817,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_open_window_focus() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
             let opts = WindowOptions {
                 title: Some("focus-test-002"),
@@ -2832,10 +2859,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_split_pane() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
             // Get initial window count
             let initial_windows = kitty.list_windows_detailed().unwrap_or_default();
@@ -2917,10 +2945,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_split_pane_with_initial_command() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
             let window_opts = WindowOptions {
                 title: Some("split-cmd-test"),
@@ -2954,10 +2983,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_run_command_and_send_text() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
             let window_opts = WindowOptions {
                 title: Some("cmd-text-test"),
@@ -3027,10 +3057,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_focus_window_and_pane() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
             let window_opts1 = WindowOptions {
                 title: Some("window1-005"),
@@ -3125,10 +3156,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_list_windows_filtering() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
             // Create test windows
             let window_opts = vec![
@@ -3246,10 +3278,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_error_handling_invalid_window() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
             // Try to focus a non-existent window
             let invalid_window = "99999".to_string();
             let result = kitty.focus_window(&invalid_window);
@@ -3271,10 +3304,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_error_handling_invalid_pane() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
             // Try to focus a non-existent pane
             let invalid_pane = "99999".to_string();
@@ -3308,10 +3342,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_complex_layout_creation() {
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
-            start_test_kitty().expect(
-                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
-            );
-            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
+            let Some(socket_path) = start_test_kitty_or_skip() else {
+                return;
+            };
+            let _cleanup = KittyCleanupGuard;
+            let kitty = KittyMultiplexer::with_socket_path(socket_path);
 
             // Get initial window count
             let initial_windows = kitty.list_windows_detailed().unwrap_or_default();

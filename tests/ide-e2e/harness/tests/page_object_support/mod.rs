@@ -624,7 +624,6 @@ pub async fn task_history_observing(
 
         let mut session_ids = Vec::new();
         let mut branch_ids = HashSet::new();
-        let mut terminal_session_count = 0usize;
         for session in sessions["sessions"]
             .as_array()
             .context("task sessions did not contain sessions[]")?
@@ -638,15 +637,11 @@ pub async fn task_history_observing(
             {
                 branch_ids.insert(branch.to_owned());
             }
-            if session["status"].as_str().is_some_and(|status| {
-                matches!(status, "completed" | "failed" | "cancelled" | "stopped")
-            }) {
-                terminal_session_count += 1;
-            }
         }
 
         let mut decoded_text_parts = Vec::new();
         let mut statuses = Vec::new();
+        let mut terminal_session_count = 0usize;
         let mut total_events = 0usize;
         let mut event_count_by_session = HashMap::new();
         let mut text_by_session = HashMap::new();
@@ -670,6 +665,7 @@ pub async fn task_history_observing(
             total_events += count;
 
             let mut session_text_parts = Vec::new();
+            let mut session_reached_terminal_status = false;
             for event in history["events"].as_array().into_iter().flatten() {
                 collect_decoded_text(event, &mut decoded_text_parts);
                 collect_decoded_text(event, &mut session_text_parts);
@@ -678,8 +674,13 @@ pub async fn task_history_observing(
                         if !statuses.iter().any(|existing| existing == status) {
                             statuses.push(status.to_owned());
                         }
+                        session_reached_terminal_status |=
+                            matches!(status, "completed" | "failed" | "cancelled" | "stopped");
                     }
                 }
+            }
+            if session_reached_terminal_status {
+                terminal_session_count += 1;
             }
             text_by_session.insert(session_id.clone(), session_text_parts.join("\n"));
         }

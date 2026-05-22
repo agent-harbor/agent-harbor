@@ -208,6 +208,11 @@ async fn scenario_emacs_branchfs_tree_operations() -> Result<()> {
 
 #[tokio::test]
 async fn scenario_emacs_neovim_remote_branchfs_read_only_import() -> Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "Remote BranchFS read-only import tests require loaded macFUSE on macOS"
+        );
+    }
     configure_short_socket_dir()?;
     let mut source = ScenarioHarness::start(fixture_path("empty.yaml")).await?;
     let mut receiver = ScenarioHarness::start(fixture_path("empty.yaml")).await?;
