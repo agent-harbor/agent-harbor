@@ -30,6 +30,18 @@ asarUnpack:
 # Removing afterPack or signIgnore will break FSKit extension activation.
 afterPack: ./build-resources/afterPack.cjs
 
+# Windows MSI: inject the WinFsp prerequisite check into the WiX project.
+# electron-builder's `msi` target compiles a single hard-coded WiX template
+# (app-builder-lib/templates/msi/template.xml) with no option to supply a
+# custom .wxs. The supported extension point is the `msiProjectCreated` hook,
+# which receives the generated `project.wxs` before WiX compiles it. The hook
+# splices in a <RegistrySearch> for HKLM\SOFTWARE\WinFsp\InstallDir plus a
+# non-fatal warning dialog (winfsp.dev URL) — bringing the MSI to parity with
+# the NSIS installer's WinFsp check in build-resources/installer.nsh.
+# `.cjs` because electron-app/package.json is `type: module` and the hook is
+# CommonJS. This key is ignored by every non-MSI target.
+msiProjectCreated: ./build-resources/msiWinFsp.cjs
+
 # macOS configuration
 # We build arch-specific bundles (one for arm64, one for x64) rather than
 # universal binaries. Each bundle only contains binaries for its target arch.
@@ -255,6 +267,13 @@ msi:
   oneClick: false
   createDesktopShortcut: always
   createStartMenuShortcut: true
+  # WinFsp prerequisite detection is injected into the WiX project by the
+  # top-level `msiProjectCreated: build-resources/msiWinFsp.cjs` hook above.
+  # The MSI cannot reference a custom .wxs directly (electron-builder uses a
+  # fixed template), so the hook patches the generated project.wxs at build
+  # time. The check is non-fatal — it warns the user with the winfsp.dev URL
+  # under an attended install and is suppressed under silent MDM/Intune
+  # deployments, matching the NSIS installer.nsh behavior.
 
 # Linux configuration
 # Reference: https://www.electron.build/linux

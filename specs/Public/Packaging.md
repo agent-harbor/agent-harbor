@@ -1312,14 +1312,27 @@ which fails CI if any required entry is removed from the
 WinFsp is **not** bundled in the installer (it is a kernel-mode driver with
 its own signed installer maintained upstream at <https://winfsp.dev/>).
 
-The NSIS installer detects WinFsp at install time via
-`build-resources/installer.nsh`:
+Both Windows installers detect WinFsp at install time:
 
-- Reads `HKLM\SOFTWARE\WinFsp\InstallDir` on both the 64-bit and 32-bit
-  registry views.
-- If missing, shows a clear dialog with the official download URL and lets
-  the user choose whether to continue (default Yes — so the GUI can still
-  guide the user through manual WinFsp installation post-install).
+- **NSIS** — `build-resources/installer.nsh` reads
+  `HKLM\SOFTWARE\WinFsp\InstallDir` on both the 64-bit and 32-bit registry
+  views. If missing, it shows a clear dialog with the official download URL
+  and lets the user choose whether to continue (default Yes — so the GUI can
+  still guide the user through manual WinFsp installation post-install).
+- **MSI** — electron-builder's `msi` target compiles a fixed WiX template
+  with no option for a custom `.wxs`, so the WinFsp check is injected into the
+  generated `project.wxs` by the top-level `msiProjectCreated` hook
+  `build-resources/msiWinFsp.cjs`. The hook adds a WiX `<RegistrySearch>` for
+  `HKLM\SOFTWARE\WinFsp\InstallDir` (64-bit and 32-bit views) plus a
+  non-fatal JScript custom action that warns the user — with the
+  <https://winfsp.dev/> URL — when WinFsp is absent. The warning runs only
+  under an attended install (`UILevel >= 4`) and uses `Return="ignore"` so it
+  never aborts the install; silent MDM/Intune deployments (`/qn`) skip the
+  dialog so the push never hangs. This matches the NSIS "warn, don't
+  hard-block" behavior.
+
+Both checks are locked in by the packaging contract test
+(`windows_packaging_contract_tests.rs`).
 
 ### Code Signing
 
@@ -1369,6 +1382,7 @@ Linux AppImage, and Windows NSIS/MSI.
 | ---------------------------------------------------------- | ------------------------------------------------------------ |
 | `electron-app/electron-builder.yml` (`win:`/`nsis:`/`msi:`) | Windows packaging config — NSIS + MSI targets, extraResources |
 | `electron-app/build-resources/installer.nsh`               | NSIS include script — WinFsp prerequisite check              |
+| `electron-app/build-resources/msiWinFsp.cjs`               | MSI `msiProjectCreated` hook — injects the WinFsp check into the WiX project |
 | `electron-app/build-resources/customSign.cjs`              | Production code-signing hook (Azure Artifact Signing)        |
 | `scripts/sign-windows-local.sh`                            | Local build + sign + verify pipeline                         |
 | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS include, sign hook, publish |
