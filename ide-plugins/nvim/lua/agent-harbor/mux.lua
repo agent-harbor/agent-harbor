@@ -83,6 +83,14 @@ end
 
 local function selected_task(task_id_override)
   local panel = require("agent-harbor.panel")
+  if task_id_override then
+    panel.select_task(task_id_override)
+    for _, task in ipairs(panel.state.tasks or {}) do
+      if task_id(task) == task_id_override then
+        return task
+      end
+    end
+  end
   panel.refresh()
   if task_id_override then
     panel.select_task(task_id_override)
