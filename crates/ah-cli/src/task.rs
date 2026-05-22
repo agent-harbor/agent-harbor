@@ -1493,8 +1493,12 @@ impl TaskCreateArgs {
             return Ok(corrected);
         }
 
+        // Resolve whichever Whisper model is available: a model bundled with
+        // the installed desktop package (discovered relative to ah.exe) takes
+        // precedence; developer builds fall back to the tiny model in the
+        // per-user cache.
         let model_path =
-            ah_voice::model_manager::ensure_model(ah_voice::model_manager::WhisperModel::Tiny)
+            ah_voice::model_manager::ensure_model(ah_voice::model_manager::default_local_model())
                 .context("Whisper model not available")?;
 
         #[cfg(feature = "local-whisper")]

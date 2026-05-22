@@ -22,9 +22,30 @@ path = "src/main.rs"
 # - zfs: Linux, macOS (where ZFS is installed)
 # - btrfs: Linux only (where Btrfs is available)
 default = ["zfs", "btrfs"]
-local-whisper = ["ah-voice/local-whisper"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
+
+# Voice backends. These re-expose the corresponding `ah-voice` Cargo features
+# so a release `ah.exe` can be built with voice support compiled in. They are
+# NOT in `default` because they pull native toolchain dependencies
+# (whisper.cpp via whisper-rs needs CMake + libclang; ONNX Runtime via `ort`)
+# that not every developer build environment provides.
+#
+# `voice` is the end-user shippable bundle used by the Windows package
+# (see specs/Public/Packaging.md §Voice and `just build-cli-windows-x64`):
+#   - local-whisper:  offline STT, whisper.cpp statically linked into ah.exe.
+#   - cloud-whisper:  cloud STT via an HTTP transcription API (links reqwest).
+#   - neural-vad-onnx: ONNX Runtime neural voice-activity detection.
+# Local TTS is Piper, an external executable discovered at runtime — it is not
+# a Cargo feature. Sherpa-ONNX backends (streaming ASR / Kokoro / Kitten TTS)
+# are intentionally excluded from `voice`: per
+# specs/Public/Voice-Backend-System.md they are opt-in "higher-quality local
+# candidates", and `sherpa-onnx-sys`'s build script downloads unpinned native
+# archives, which is unacceptable for a reproducible release build.
+local-whisper = ["ah-voice/local-whisper"]
+cloud-whisper = ["ah-voice/cloud-whisper"]
+neural-vad-onnx = ["ah-voice/neural-vad-onnx"]
+voice = ["local-whisper", "cloud-whisper", "neural-vad-onnx"]
 
 [dependencies]
 
