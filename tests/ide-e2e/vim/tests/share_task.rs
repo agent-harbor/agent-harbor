@@ -23,6 +23,9 @@ const SHARED_CONTENT: &str = "neovim share import ok\nsource=sidebar-row\n";
 
 #[tokio::test]
 async fn scenario_neovim_share_task() -> Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!("Neovim AgentFS share import tests require loaded macFUSE on macOS");
+    }
     configure_short_socket_dir()?;
     let mut source = ScenarioHarness::start(scenario_path("remote-branch-import.yaml")).await?;
     let mut receiver = ScenarioHarness::start(scenario_path("remote-branch-import.yaml")).await?;

@@ -97,6 +97,9 @@ struct ProxyState {
 
 #[tokio::test]
 async fn e2e_rendezvous_resolves_host() -> Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!("AgentFS rendezvous import tests require loaded macFUSE on macOS");
+    }
     let mut log = TestLog::new("rendezvous-resolves-host");
     let mut source = ScenarioHarness::start(scenario_path()).await?;
     source.health_check().await?;

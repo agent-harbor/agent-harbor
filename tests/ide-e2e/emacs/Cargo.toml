@@ -9,10 +9,13 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dev-dependencies]
+ah-rest-server = { workspace = true }
 anyhow = { workspace = true }
+ci-skip-tracker = { workspace = true }
 ide-e2e-harness = { path = "../harness" }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 urlencoding = "2.1"

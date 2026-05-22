@@ -25,6 +25,11 @@ static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
 async fn scenario_neovim_remote_branch_import() -> Result<()> {
+    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "Neovim remote AgentFS import tests require loaded macFUSE on macOS"
+        );
+    }
     configure_short_socket_dir()?;
     let mut source = ScenarioHarness::start(scenario_path("remote-branch-import.yaml")).await?;
     let mut receiver = ScenarioHarness::start(scenario_path("remote-branch-import.yaml")).await?;
