@@ -8,7 +8,6 @@
 //! the form, tray, and Tier-2 RPC integration.
 
 use std::{
-    cell::RefCell,
     collections::VecDeque,
     env,
     ffi::OsString,
@@ -16,7 +15,6 @@ use std::{
     path::PathBuf,
     pin::Pin,
     process::Command,
-    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -2327,7 +2325,7 @@ fn capture_visuals(output_dir: PathBuf) -> anyhow::Result<()> {
 
     let scenarios = visual_capture_scenarios();
 
-    let controller = Rc::new(LauncherController::new_for_test()?);
+    let controller = LauncherController::new_for_test()?;
     controller.show()?;
     controller.ui.set_animation_duration(0);
     controller.ui.set_animation_opacity(1.0);
@@ -2335,36 +2333,25 @@ fn capture_visuals(output_dir: PathBuf) -> anyhow::Result<()> {
     controller.ui.window().request_redraw();
 
     let backend = visual_capture_backend_label();
-    let scenarios = Rc::new(RefCell::new(scenarios));
-    let captured_paths = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
-    let result = Rc::new(RefCell::new(None::<Result<Vec<PathBuf>, String>>));
+    let mut captured_paths = Vec::new();
+    for scenario in scenarios {
+        apply_visual_capture_scenario(&controller, scenario.kind)
+            .with_context(|| format!("applying visual capture scenario {}", scenario.slug))?;
+        controller.ui.window().request_redraw();
 
-    schedule_visual_capture(
-        Rc::clone(&controller),
-        output_dir,
-        backend,
-        Rc::clone(&scenarios),
-        Rc::clone(&captured_paths),
-        Rc::clone(&result),
-    );
-
-    slint::run_event_loop_until_quit().context("Slint event loop failed during visual capture")?;
-
-    let capture_result = result.borrow_mut().take();
-    match capture_result {
-        Some(Ok(paths)) => {
-            write_diagnostic(format_args!(
-                "ah-tier1 capture-visuals: wrote {} screenshots",
-                paths.len()
-            ));
-            for path in paths {
-                write_diagnostic(format_args!("ah-tier1 capture-visuals: {}", path.display()));
-            }
-            Ok(())
-        }
-        Some(Err(err)) => Err(anyhow!(err)),
-        None => Err(anyhow!("visual capture event loop exited without a result")),
+        let path = output_dir.join(visual_capture_file_name(scenario.slug, backend));
+        write_window_snapshot(controller.ui.window(), &path)?;
+        captured_paths.push(path);
     }
+
+    write_diagnostic(format_args!(
+        "ah-tier1 capture-visuals: wrote {} screenshots",
+        captured_paths.len()
+    ));
+    for path in captured_paths {
+        write_diagnostic(format_args!("ah-tier1 capture-visuals: {}", path.display()));
+    }
+    Ok(())
 }
 
 fn visual_capture_scenarios() -> VecDeque<VisualCaptureScenario> {
@@ -2450,60 +2437,6 @@ fn visual_capture_scenarios() -> VecDeque<VisualCaptureScenario> {
             kind: VisualCaptureScenarioKind::ChatUnavailable,
         },
     ])
-}
-
-type VisualCaptureResultCell = Rc<RefCell<Option<Result<Vec<PathBuf>, String>>>>;
-
-fn schedule_visual_capture(
-    controller: Rc<LauncherController>,
-    output_dir: PathBuf,
-    backend: &'static str,
-    scenarios: Rc<RefCell<VecDeque<VisualCaptureScenario>>>,
-    captured_paths: Rc<RefCell<Vec<PathBuf>>>,
-    result: VisualCaptureResultCell,
-) {
-    slint::Timer::single_shot(Duration::from_millis(120), move || {
-        let Some(scenario) = scenarios.borrow_mut().pop_front() else {
-            let paths = captured_paths.borrow().clone();
-            *result.borrow_mut() = Some(Ok(paths));
-            let _ = slint::quit_event_loop();
-            return;
-        };
-
-        if let Err(err) = apply_visual_capture_scenario(&controller, scenario.kind) {
-            *result.borrow_mut() = Some(Err(format!("{err:#}")));
-            let _ = slint::quit_event_loop();
-            return;
-        }
-        controller.ui.window().request_redraw();
-
-        let snapshot_controller = Rc::clone(&controller);
-        let snapshot_output_dir = output_dir.clone();
-        let snapshot_scenarios = Rc::clone(&scenarios);
-        let snapshot_paths = Rc::clone(&captured_paths);
-        let snapshot_result = Rc::clone(&result);
-        slint::Timer::single_shot(Duration::from_millis(160), move || {
-            let file_name = visual_capture_file_name(scenario.slug, backend);
-            let path = snapshot_output_dir.join(file_name);
-            match write_window_snapshot(snapshot_controller.ui.window(), &path) {
-                Ok(()) => snapshot_paths.borrow_mut().push(path),
-                Err(err) => {
-                    *snapshot_result.borrow_mut() = Some(Err(format!("{err:#}")));
-                    let _ = slint::quit_event_loop();
-                    return;
-                }
-            }
-
-            schedule_visual_capture(
-                snapshot_controller,
-                snapshot_output_dir,
-                backend,
-                snapshot_scenarios,
-                snapshot_paths,
-                snapshot_result,
-            );
-        });
-    });
 }
 
 fn visual_capture_file_name(slug: &str, backend: &str) -> String {
