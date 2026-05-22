@@ -42,6 +42,16 @@ credential fault, the proxy checks that home path first; a refreshed primary tok
 the proxy rotates to another account. The design keeps the user's real HOME untouched while
 preserving third-party agents' own multi-session token-refresh behavior.
 
+Product implementation note (2026-05-22): startup also checks the user's real-home native
+credential files as import sources, because a user may have run Codex, Claude, Cursor, or another
+agent outside Agent Harbor and refreshed local subscription tokens there. AH treats those files as
+source material only: it does not mutate host credential files in place. When the candidate is
+fresher by explicit credential timestamps or mtime fallback, has the same provider/auth/billing
+shape, and can be attributed to the selected account, AH imports it into the selected AH account and
+then projects the AH-owned copy into the managed agent home. Unattributed host credentials fail
+closed when multiple active accounts exist until the credentials registry has a first-class
+pending-candidate state.
+
 ## Evidence Levels
 
 This document uses five evidence levels:
@@ -468,14 +478,14 @@ launch. The home is persistent AH state, not a per-session throwaway directory. 
 subscription token refreshes happen through the third-party agent's native credential file, and
 discarding that file at session end can resurrect an expired registry token on the next launch.
 
-| Agent/account path                     | Current projection behavior                                                                                                                                                                | On-the-fly implication                                                                                                                      |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude stored account                  | Projects the selected account to `$HOME/.claude/.credentials.json`, records a projection marker, preserves newer same-account home credentials, and installs an AH-managed `apiKeyHelper`. | Dynamic helper can pick up a switched token during retries, with one stale retry observed in Claude Code `2.1.137`.                         |
-| Codex stored account                   | Projects the selected account to `$HOME/.codex/auth.json`, records a projection marker, and re-imports newer same-account home credentials before launch.                                  | Static for the running process, but native token refreshes survive into the next session and are visible to the proxy on credential faults. |
-| Cursor stored account                  | Projects the selected account to `$HOME/.cursor/credentials.json`, records a projection marker, and re-imports newer same-account home credentials before launch.                          | Static for the running process; fixed-version proxy impersonation should read refreshed home credentials before rotating.                   |
-| Other stored accounts                  | Projects registry JSON under `$HOME/.credentials/<agent>.json`, with the same marker and freshness rules.                                                                                  | Only useful if that agent actually reads this generic path; proxy-side auth remains the reliable active-run path.                           |
-| Claude ambient fallback                | Symlinks/copies real-home Claude credential files into session HOME and refreshes expired OAuth before launch.                                                                             | Better for token refresh, but not a general registry-account switch.                                                                        |
-| Codex/OpenCode/Gemini ambient fallback | Copies current real-home files into session HOME.                                                                                                                                          | Static copy for the running process.                                                                                                        |
+| Agent/account path                     | Current projection behavior                                                                                                                                                                                                               | On-the-fly implication                                                                                                                      |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude stored account                  | Imports fresher attributable host credentials, projects the selected account to `$HOME/.claude/.credentials.json`, records a projection marker, preserves newer same-account home credentials, and installs an AH-managed `apiKeyHelper`. | Dynamic helper can pick up a switched token during retries, with one stale retry observed in Claude Code `2.1.137`.                         |
+| Codex stored account                   | Imports fresher attributable host credentials, projects the selected account to `$HOME/.codex/auth.json`, records a projection marker, and re-imports newer same-account home credentials before launch.                                  | Static for the running process, but native token refreshes survive into the next session and are visible to the proxy on credential faults. |
+| Cursor stored account                  | Imports fresher attributable host credentials, projects the selected account to `$HOME/.cursor/credentials.json`, records a projection marker, and re-imports newer same-account home credentials before launch.                          | Static for the running process; fixed-version proxy impersonation should read refreshed home credentials before rotating.                   |
+| Other stored accounts                  | Projects registry JSON under `$HOME/.credentials/<agent>.json`, with the same marker and freshness rules.                                                                                                                                 | Only useful if that agent actually reads this generic path; proxy-side auth remains the reliable active-run path.                           |
+| Claude ambient fallback                | Symlinks/copies real-home Claude credential files into session HOME and refreshes expired OAuth before launch.                                                                                                                            | Better for token refresh, but not a general registry-account switch.                                                                        |
+| Codex/OpenCode/Gemini ambient fallback | Copies current real-home files into session HOME.                                                                                                                                                                                         | Static copy for the running process.                                                                                                        |
 
 Therefore dynamic credential-file switching needs a session credential projector per supported
 agent. The first implemented projector is Claude's AH-managed `apiKeyHelper`; other agents still
@@ -488,6 +498,12 @@ different account, the next launch projects the requested registry credential in
 that home credential as fresh data for the wrong account. If the marker is missing and multiple
 active accounts exist for the agent, AH prefers the registry copy until the home has been marked by
 a launch under the new projection scheme.
+
+Host-home imports use the same safety principle. A host credential refreshed outside AH is imported
+into the selected AH account only when explicit account identity, aliases, or lack of multi-account
+ambiguity make the attribution safe. Otherwise it must not replace the selected account; future work
+should persist those payloads as pending candidate credentials that can be verified or explicitly
+enabled without losing the original host credential material.
 
 ### LLM API Proxy Switching
 

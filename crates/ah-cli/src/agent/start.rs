@@ -5,7 +5,7 @@
 
 use clap::Args;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
@@ -116,12 +116,14 @@ struct ProxyCredentialSessionMaterials {
 enum StoredAccountCredentialOrigin {
     Registry,
     AgentHome(PathBuf),
+    HostHome(PathBuf),
 }
 
 #[derive(Debug, Clone)]
 struct StoredAccountCredentialMaterial {
     credentials: serde_json::Value,
     origin: StoredAccountCredentialOrigin,
+    credential_path: PathBuf,
 }
 
 struct AgentHomeCredentialCandidate<'a> {
@@ -2849,6 +2851,183 @@ impl AgentStartArgs {
         tokio::fs::metadata(path).await.ok()?.modified().ok()
     }
 
+    fn external_host_credential_candidate_paths(agent: AgentSoftware) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+
+        if agent == AgentSoftware::Codex {
+            if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+                let codex_home = codex_home.trim();
+                if !codex_home.is_empty() {
+                    paths.push(PathBuf::from(codex_home).join("auth.json"));
+                }
+            }
+        }
+
+        if let Some(real_home) = ah_core::user_home::resolve_real_user_home() {
+            match agent {
+                AgentSoftware::Claude => {
+                    paths.push(real_home.join(".claude/.credentials.json"));
+                    paths.push(real_home.join(".claude/credentials.json"));
+                    paths.push(real_home.join(".config/claude/.credentials.json"));
+                    paths.push(real_home.join(".config/claude/credentials.json"));
+                }
+                AgentSoftware::Codex => {
+                    paths.push(real_home.join(".codex/auth.json"));
+                }
+                AgentSoftware::CursorCli => {
+                    paths.push(real_home.join(".config/cursor/auth.json"));
+                    paths.push(real_home.join(".cursor/credentials.json"));
+                }
+                AgentSoftware::Copilot => {
+                    paths.push(real_home.join(".config/github-copilot/hosts.json"));
+                }
+                AgentSoftware::Gemini => {
+                    paths.push(real_home.join(".gemini/oauth_creds.json"));
+                    paths.push(real_home.join(".gemini/settings.json"));
+                }
+                _ => {
+                    paths.push(real_home.join(Self::agent_home_credential_relative_path(agent)));
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        paths.into_iter().filter(|path| seen.insert(path.clone())).collect()
+    }
+
+    fn json_timestamp_at(credentials: &serde_json::Value, path: &[&str]) -> Option<i64> {
+        let mut value = credentials;
+        for segment in path {
+            value = value.get(*segment)?;
+        }
+        Self::parse_credential_timestamp(value)
+    }
+
+    fn parse_credential_timestamp(value: &serde_json::Value) -> Option<i64> {
+        match value {
+            serde_json::Value::Number(number) => number
+                .as_i64()
+                .or_else(|| number.as_u64().and_then(|value| i64::try_from(value).ok()))
+                .or_else(|| number.as_f64().map(|value| value as i64))
+                .map(Self::normalise_epoch_timestamp),
+            serde_json::Value::String(value) => {
+                let value = value.trim();
+                if value.is_empty() {
+                    return None;
+                }
+
+                if let Ok(number) = value.parse::<i64>() {
+                    return Some(Self::normalise_epoch_timestamp(number));
+                }
+
+                chrono::DateTime::parse_from_rfc3339(value)
+                    .ok()
+                    .map(|timestamp| timestamp.timestamp())
+            }
+            _ => None,
+        }
+    }
+
+    fn normalise_epoch_timestamp(timestamp: i64) -> i64 {
+        // Values past year 2286 in seconds are almost certainly millisecond
+        // epochs (Claude stores `expiresAt` this way).
+        if timestamp.abs() > 10_000_000_000 {
+            timestamp / 1_000
+        } else {
+            timestamp
+        }
+    }
+
+    fn credential_logical_freshness(
+        agent: AgentSoftware,
+        credentials: &serde_json::Value,
+    ) -> Option<i64> {
+        let agent_paths: &[&[&str]] = match agent {
+            AgentSoftware::Claude => &[
+                &["claudeAiOauth", "expiresAt"],
+                &["claudeAiOauth", "expires_at"],
+                &["expiresAt"],
+                &["expires_at"],
+                &["updatedAt"],
+                &["lastRefresh"],
+            ],
+            AgentSoftware::Codex => &[
+                &["tokens", "expires_at"],
+                &["tokens", "expiresAt"],
+                &["oauth", "expires_at"],
+                &["oauth", "expiresAt"],
+                &["expires_at"],
+                &["expiresAt"],
+                &["last_refresh"],
+                &["lastRefresh"],
+            ],
+            AgentSoftware::CursorCli => &[
+                &["cursorAuth", "expiresAt"],
+                &["cursorAuth", "expires_at"],
+                &["cursorAuth/expiresAt"],
+                &["cursorAuth/expires_at"],
+                &["expiresAt"],
+                &["expires_at"],
+                &["updatedAt"],
+                &["lastRefresh"],
+            ],
+            AgentSoftware::Copilot => &[
+                &["expiresAt"],
+                &["expires_at"],
+                &["updatedAt"],
+                &["last_used_at"],
+                &["lastRefresh"],
+            ],
+            _ => &[],
+        };
+
+        agent_paths
+            .iter()
+            .chain(
+                [
+                    &["expires_at"][..],
+                    &["expiresAt"][..],
+                    &["expiry"][..],
+                    &["expiration"][..],
+                    &["expirationTime"][..],
+                    &["expiration_time"][..],
+                    &["updated_at"][..],
+                    &["updatedAt"][..],
+                    &["last_refresh"][..],
+                    &["lastRefresh"][..],
+                ]
+                .iter(),
+            )
+            .filter_map(|path| Self::json_timestamp_at(credentials, path))
+            .max()
+    }
+
+    async fn credential_candidate_is_fresher(
+        agent: AgentSoftware,
+        candidate_credentials: &serde_json::Value,
+        baseline_credentials: &serde_json::Value,
+        candidate_path: &Path,
+        baseline_path: &Path,
+    ) -> bool {
+        let candidate_freshness = Self::credential_logical_freshness(agent, candidate_credentials);
+        let baseline_freshness = Self::credential_logical_freshness(agent, baseline_credentials);
+
+        if let (Some(candidate), Some(baseline)) = (candidate_freshness, baseline_freshness) {
+            if candidate != baseline {
+                return candidate > baseline;
+            }
+        }
+
+        let Some(candidate_mtime) = Self::modified_time(candidate_path).await else {
+            return false;
+        };
+        let Some(baseline_mtime) = Self::modified_time(baseline_path).await else {
+            return false;
+        };
+
+        candidate_mtime > baseline_mtime
+    }
+
     async fn has_multiple_active_accounts_for_agent(
         credentials_config: &ah_credentials::CredentialsConfig,
         account: &ah_credentials::Account,
@@ -2891,6 +3070,282 @@ impl AgentStartArgs {
             (None, None) => true,
             _ => false,
         }
+    }
+
+    fn insert_json_identity(
+        identities: &mut HashSet<String>,
+        credentials: &serde_json::Value,
+        path: &[&str],
+    ) {
+        if let Some(value) = Self::json_string_at(credentials, path) {
+            let value = value.trim().to_ascii_lowercase();
+            if !value.is_empty() {
+                identities.insert(value);
+            }
+        }
+    }
+
+    fn credential_account_identities(
+        agent: AgentSoftware,
+        credentials: &serde_json::Value,
+    ) -> HashSet<String> {
+        let mut identities = HashSet::new();
+
+        let common_paths: &[&[&str]] = &[
+            &["account_id"],
+            &["accountId"],
+            &["user_id"],
+            &["userId"],
+            &["email"],
+            &["login"],
+            &["account", "id"],
+            &["account", "email"],
+            &["user", "id"],
+            &["user", "email"],
+        ];
+        for path in common_paths {
+            Self::insert_json_identity(&mut identities, credentials, path);
+        }
+
+        match agent {
+            AgentSoftware::Claude => {
+                for path in [
+                    &["oauthAccount", "accountUuid"][..],
+                    &["oauthAccount", "uuid"][..],
+                    &["oauthAccount", "id"][..],
+                    &["oauthAccount", "emailAddress"][..],
+                    &["oauthAccount", "email"][..],
+                    &["claudeAiOauth", "accountUuid"][..],
+                    &["claudeAiOauth", "emailAddress"][..],
+                    &["claudeAiOauth", "email"][..],
+                ] {
+                    Self::insert_json_identity(&mut identities, credentials, path);
+                }
+            }
+            AgentSoftware::Codex => {
+                for path in [
+                    &["chatgpt_account_id"][..],
+                    &["oauth", "chatgpt_account_id"][..],
+                    &["oauth", "account_id"][..],
+                    &["tokens", "chatgpt_account_id"][..],
+                    &["tokens", "account_id"][..],
+                    &["tokens", "email"][..],
+                    &["user", "email"][..],
+                ] {
+                    Self::insert_json_identity(&mut identities, credentials, path);
+                }
+            }
+            AgentSoftware::CursorCli => {
+                for path in [
+                    &["cursorAuth", "accountId"][..],
+                    &["cursorAuth", "userId"][..],
+                    &["cursorAuth", "email"][..],
+                    &["cursorAuth/accountId"][..],
+                    &["cursorAuth/userId"][..],
+                    &["cursorAuth/email"][..],
+                ] {
+                    Self::insert_json_identity(&mut identities, credentials, path);
+                }
+            }
+            AgentSoftware::Copilot => {
+                for path in [
+                    &["last_logged_in_user"][..],
+                    &["last_logged_in_user", "login"][..],
+                    &["last_logged_in_user", "email"][..],
+                ] {
+                    Self::insert_json_identity(&mut identities, credentials, path);
+                }
+            }
+            _ => {}
+        }
+
+        identities
+    }
+
+    fn account_identifier_matches(account: &ah_credentials::Account, identity: &str) -> bool {
+        let identity = identity.trim();
+        account
+            .all_identifiers()
+            .iter()
+            .any(|identifier| identifier.eq_ignore_ascii_case(identity))
+    }
+
+    async fn external_host_candidate_matches_account(
+        credentials_config: &ah_credentials::CredentialsConfig,
+        account: &ah_credentials::Account,
+        baseline_credentials: &serde_json::Value,
+        candidate_credentials: &serde_json::Value,
+    ) -> bool {
+        let candidate_identities =
+            Self::credential_account_identities(account.agent, candidate_credentials);
+        let baseline_identities =
+            Self::credential_account_identities(account.agent, baseline_credentials);
+
+        if !candidate_identities.is_empty()
+            && !baseline_identities.is_empty()
+            && candidate_identities.is_disjoint(&baseline_identities)
+        {
+            tracing::debug!(
+                account = %account.name,
+                agent = ?account.agent,
+                "Ignoring host credential candidate because its account identity differs from the selected account"
+            );
+            return false;
+        }
+
+        if candidate_identities
+            .iter()
+            .any(|identity| Self::account_identifier_matches(account, identity))
+        {
+            return true;
+        }
+
+        if !candidate_identities.is_empty()
+            && !baseline_identities.is_empty()
+            && !candidate_identities.is_disjoint(&baseline_identities)
+        {
+            return true;
+        }
+
+        if Self::has_multiple_active_accounts_for_agent(credentials_config, account).await {
+            tracing::debug!(
+                account = %account.name,
+                agent = ?account.agent,
+                "Ignoring unattributed host credential candidate because multiple active accounts exist for this agent"
+            );
+            return false;
+        }
+
+        true
+    }
+
+    async fn read_external_host_credentials_if_fresher(
+        &self,
+        credentials_config: &ah_credentials::CredentialsConfig,
+        account: &ah_credentials::Account,
+        current: &StoredAccountCredentialMaterial,
+    ) -> anyhow::Result<Option<StoredAccountCredentialMaterial>> {
+        let mut selected: Option<(PathBuf, serde_json::Value)> = None;
+        let ah_home = if self.home_isolation.enabled() {
+            Some(self.build_home_dir(account.agent)?)
+        } else {
+            None
+        };
+
+        for candidate_path in Self::external_host_credential_candidate_paths(account.agent) {
+            if candidate_path == current.credential_path {
+                continue;
+            }
+            if ah_home.as_ref().is_some_and(|home| candidate_path.starts_with(home)) {
+                continue;
+            }
+
+            let candidate_credentials = match Self::read_json_file_if_present(&candidate_path).await
+            {
+                Ok(Some(credentials)) => credentials,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        account = %account.name,
+                        agent = ?account.agent,
+                        path = %candidate_path.display(),
+                        error = %error,
+                        "Ignoring unreadable host credential candidate"
+                    );
+                    continue;
+                }
+            };
+
+            let (baseline_path, baseline_credentials) = selected.as_ref().map_or(
+                (&current.credential_path, &current.credentials),
+                |(path, credentials)| (path, credentials),
+            );
+
+            if candidate_credentials == *baseline_credentials {
+                continue;
+            }
+
+            if !Self::credential_shapes_compatible(
+                account.agent,
+                baseline_credentials,
+                &candidate_credentials,
+            ) {
+                tracing::warn!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    path = %candidate_path.display(),
+                    "Ignoring host credential candidate because its provider/auth shape differs from the selected account"
+                );
+                continue;
+            }
+
+            if !Self::external_host_candidate_matches_account(
+                credentials_config,
+                account,
+                baseline_credentials,
+                &candidate_credentials,
+            )
+            .await
+            {
+                continue;
+            }
+
+            if !Self::credential_candidate_is_fresher(
+                account.agent,
+                &candidate_credentials,
+                baseline_credentials,
+                &candidate_path,
+                baseline_path,
+            )
+            .await
+            {
+                continue;
+            }
+
+            selected = Some((candidate_path, candidate_credentials));
+        }
+
+        let Some((candidate_path, candidate_credentials)) = selected else {
+            return Ok(None);
+        };
+
+        if account.encrypted {
+            tracing::warn!(
+                account = %account.name,
+                agent = ?account.agent,
+                source = %candidate_path.display(),
+                "Host credentials are fresher than encrypted registry credentials, but automatic import requires an unlock passphrase; using them for this launch only"
+            );
+        } else {
+            ah_credentials::storage::write_account_credentials(
+                credentials_config,
+                account,
+                &candidate_credentials,
+                None,
+                None,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to import refreshed host credentials from '{}' into account '{}'",
+                    candidate_path.display(),
+                    account.name
+                )
+            })?;
+
+            tracing::info!(
+                account = %account.name,
+                agent = ?account.agent,
+                source = %candidate_path.display(),
+                "Imported fresher host credentials into selected Agent Harbor account"
+            );
+        }
+
+        Ok(Some(StoredAccountCredentialMaterial {
+            credentials: candidate_credentials,
+            origin: StoredAccountCredentialOrigin::HostHome(candidate_path.clone()),
+            credential_path: candidate_path,
+        }))
     }
 
     async fn should_prefer_agent_home_credentials(
@@ -2938,16 +3393,15 @@ impl AgentStartArgs {
             return Ok(false);
         }
 
-        let Some(home_mtime) = Self::modified_time(candidate.agent_home_credential_path).await
-        else {
-            return Ok(false);
-        };
-        let Some(registry_mtime) = Self::modified_time(candidate.registry_credential_path).await
-        else {
-            return Ok(false);
-        };
-
-        if home_mtime <= registry_mtime {
+        if !Self::credential_candidate_is_fresher(
+            account.agent,
+            candidate.agent_home_credentials,
+            candidate.registry_credentials,
+            candidate.agent_home_credential_path,
+            candidate.registry_credential_path,
+        )
+        .await
+        {
             return Ok(false);
         }
 
@@ -3005,10 +3459,18 @@ impl AgentStartArgs {
         .context("Failed to resolve registry credential file path")?;
 
         if !self.home_isolation.enabled() {
-            return Ok(StoredAccountCredentialMaterial {
+            let material = StoredAccountCredentialMaterial {
                 credentials: registry_credentials,
                 origin: StoredAccountCredentialOrigin::Registry,
-            });
+                credential_path: registry_credential_path,
+            };
+            if let Some(host_material) = self
+                .read_external_host_credentials_if_fresher(credentials_config, account, &material)
+                .await?
+            {
+                return Ok(host_material);
+            }
+            return Ok(material);
         }
 
         let agent_home = self.build_home_dir(account.agent)?;
@@ -3021,10 +3483,22 @@ impl AgentStartArgs {
         {
             Ok(Some(credentials)) => credentials,
             Ok(None) => {
-                return Ok(StoredAccountCredentialMaterial {
+                let material = StoredAccountCredentialMaterial {
                     credentials: registry_credentials,
                     origin: StoredAccountCredentialOrigin::Registry,
-                });
+                    credential_path: registry_credential_path,
+                };
+                if let Some(host_material) = self
+                    .read_external_host_credentials_if_fresher(
+                        credentials_config,
+                        account,
+                        &material,
+                    )
+                    .await?
+                {
+                    return Ok(host_material);
+                }
+                return Ok(material);
             }
             Err(error) => {
                 tracing::warn!(
@@ -3034,14 +3508,26 @@ impl AgentStartArgs {
                     error = %error,
                     "Ignoring unreadable AH-managed agent-home credentials and projecting registry credentials"
                 );
-                return Ok(StoredAccountCredentialMaterial {
+                let material = StoredAccountCredentialMaterial {
                     credentials: registry_credentials,
                     origin: StoredAccountCredentialOrigin::Registry,
-                });
+                    credential_path: registry_credential_path,
+                };
+                if let Some(host_material) = self
+                    .read_external_host_credentials_if_fresher(
+                        credentials_config,
+                        account,
+                        &material,
+                    )
+                    .await?
+                {
+                    return Ok(host_material);
+                }
+                return Ok(material);
             }
         };
 
-        if Self::should_prefer_agent_home_credentials(
+        let material = if Self::should_prefer_agent_home_credentials(
             credentials_config,
             account,
             AgentHomeCredentialCandidate {
@@ -3054,16 +3540,29 @@ impl AgentStartArgs {
         )
         .await?
         {
-            return Ok(StoredAccountCredentialMaterial {
+            StoredAccountCredentialMaterial {
                 credentials: agent_home_credentials,
-                origin: StoredAccountCredentialOrigin::AgentHome(agent_home_credential_path),
-            });
+                origin: StoredAccountCredentialOrigin::AgentHome(
+                    agent_home_credential_path.clone(),
+                ),
+                credential_path: agent_home_credential_path,
+            }
+        } else {
+            StoredAccountCredentialMaterial {
+                credentials: registry_credentials,
+                origin: StoredAccountCredentialOrigin::Registry,
+                credential_path: registry_credential_path,
+            }
+        };
+
+        if let Some(host_material) = self
+            .read_external_host_credentials_if_fresher(credentials_config, account, &material)
+            .await?
+        {
+            return Ok(host_material);
         }
 
-        Ok(StoredAccountCredentialMaterial {
-            credentials: registry_credentials,
-            origin: StoredAccountCredentialOrigin::Registry,
-        })
+        Ok(material)
     }
 
     /// Project credentials from the registry to the agent's home directory.
@@ -3092,6 +3591,9 @@ impl AgentStartArgs {
 
         match material.origin {
             StoredAccountCredentialOrigin::AgentHome(path) if path == target_path => {
+                Self::set_owner_read_write_permissions(&target_path).await?;
+            }
+            StoredAccountCredentialOrigin::HostHome(path) if path == target_path => {
                 Self::set_owner_read_write_permissions(&target_path).await?;
             }
             _ => {
@@ -5915,6 +6417,222 @@ mod tests {
         .await
         .expect("refreshed credentials should be re-imported into the registry");
         assert_eq!(registry_credentials, refreshed_credentials);
+    }
+
+    /// Verifies startup can import a host-home credential refreshed outside AH
+    /// even when file mtimes alone would make the registry copy look newer.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn stored_account_imports_fresher_host_credentials_on_startup() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("stored-account-imports-host-refresh");
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Codex);
+        let host_credentials = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "host-refreshed-access-token",
+                "refresh_token": "host-refreshed-refresh-token",
+                "account_id": "acct-work",
+                "expires_at": 4_102_444_800_u64
+            }
+        });
+        let host_auth_path = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth_path.parent().unwrap())
+            .await
+            .expect("host Codex credential parent should be created");
+        tokio::fs::write(
+            &host_auth_path,
+            serde_json::to_string_pretty(&host_credentials).unwrap(),
+        )
+        .await
+        .expect("host Codex credentials should be written");
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let stale_registry_credentials = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "stale-registry-access-token",
+                "refresh_token": "stale-registry-refresh-token",
+                "account_id": "acct-work",
+                "expires_at": 1_735_689_600_u64
+            }
+        });
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            &stale_registry_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("stale registry credentials should be written after host file");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::Account(Box::new(account.clone())),
+            )
+            .await
+            .expect("config builds and imports fresher host credentials");
+
+        let projected_path = config.home_dir.join(".codex/auth.json");
+        let projected_credentials: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&projected_path)
+                .await
+                .expect("projected Codex credentials should exist"),
+        )
+        .expect("projected credentials should be valid JSON");
+        assert_eq!(projected_credentials, host_credentials);
+
+        let registry_credentials = ah_credentials::storage::read_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            None,
+        )
+        .await
+        .expect("host credentials should be imported into the registry");
+        assert_eq!(registry_credentials, host_credentials);
+    }
+
+    /// Verifies an unattributed host credential is not imported when it could
+    /// belong to another active account for the same agent.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn stored_account_skips_ambiguous_host_credentials_with_multiple_accounts() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("stored-account-skips-ambiguous-host-refresh");
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Codex);
+        let other_account = ah_credentials::Account::new(
+            "personal".to_string(),
+            ah_credentials::AgentSoftware::Codex,
+        );
+        let registry =
+            ah_credentials::AccountRegistry::new(ah_credentials::CredentialsConfig::default());
+        registry.load().await.expect("registry should load");
+        registry
+            .add_account(account.clone())
+            .await
+            .expect("selected account should be registered");
+        registry
+            .add_account(other_account)
+            .await
+            .expect("second active account should be registered");
+        registry.save().await.expect("registry should be saved");
+
+        let selected_credentials = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "selected-access-token",
+                "refresh_token": "selected-refresh-token",
+                "expires_at": 1_735_689_600_u64
+            }
+        });
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            &selected_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("selected registry credentials should be written");
+
+        let ambiguous_host_credentials = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "ambiguous-host-access-token",
+                "refresh_token": "ambiguous-host-refresh-token",
+                "expires_at": 4_102_444_800_u64
+            }
+        });
+        let host_auth_path = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth_path.parent().unwrap())
+            .await
+            .expect("host Codex credential parent should be created");
+        tokio::fs::write(
+            &host_auth_path,
+            serde_json::to_string_pretty(&ambiguous_host_credentials).unwrap(),
+        )
+        .await
+        .expect("ambiguous host credentials should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::Account(Box::new(account.clone())),
+            )
+            .await
+            .expect("config builds without importing ambiguous host credentials");
+
+        let projected_path = config.home_dir.join(".codex/auth.json");
+        let projected_credentials: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&projected_path)
+                .await
+                .expect("projected Codex credentials should exist"),
+        )
+        .expect("projected credentials should be valid JSON");
+        assert_eq!(projected_credentials, selected_credentials);
+
+        let registry_credentials = ah_credentials::storage::read_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            None,
+        )
+        .await
+        .expect("selected registry credentials should remain unchanged");
+        assert_eq!(registry_credentials, selected_credentials);
     }
 
     #[tokio::test]

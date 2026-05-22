@@ -357,12 +357,28 @@ Credential authority rules:
 2. AH writes a projection marker recording the `(agent, account)` that owns that native credential
    file. When another account is selected later, the marker causes registry credentials for the new
    account to be projected instead of accidentally reusing the previous account's refreshed token.
-3. On later launches of the same marked account, if the AH-managed native credential file is newer
-   than the registry copy and has the same provider/auth/billing shape, AH treats the home copy as
-   authoritative and re-imports it into the credential registry before launch.
-4. If the registry copy is newer, such as after `ah credentials reauth` or `ah credentials import`,
+3. On later launches of the same marked account, AH compares explicit freshness fields when the
+   credential format exposes them (`expiresAt`, `expires_at`, `last_refresh`, and related
+   agent-specific fields) and otherwise falls back to file modification time. If the AH-managed
+   native credential file is fresher than the registry copy and has the same provider/auth/billing
+   shape, AH treats the home copy as authoritative and re-imports it into the credential registry
+   before launch.
+4. At startup, AH also reads the user's real-home native credential locations as import sources.
+   These host files are source-only: AH must not mutate `~/.codex`, `~/.claude`,
+   `~/.config/cursor`, or similar native paths directly. If a host credential is fresher, has a
+   compatible auth shape, and can be attributed to the selected account (or no multi-account
+   ambiguity exists), AH imports it into the selected AH account and then projects the AH-owned copy
+   into the managed home. This covers the case where the user ran the same agent outside Agent
+   Harbor and refreshed local subscription tokens there.
+5. If a host credential conflicts with the selected account identity, AH must not replace the
+   selected account. If a host credential is fresher but unattributed while multiple active accounts
+   exist for the same agent, AH must fail closed rather than silently use it for the wrong account.
+   The desired next capability is a first-class "candidate credential" account state: import the
+   payload under AH-owned storage, mark it as pending verification/attribution, and make it
+   available only to explicit verification or a policy that allows trying unattributed alternates.
+6. If the registry copy is fresher, such as after `ah credentials reauth` or `ah credentials import`,
    AH projects the registry copy into the persistent home.
-5. When the proxy observes a production credential fault, it checks the primary account's native
+7. When the proxy observes a production credential fault, it checks the primary account's native
    credential file in the AH-managed home before switching accounts. If the third-party agent has
    refreshed the primary token since launch, that refreshed primary credential is retried and
    re-imported into the registry. Only then does the proxy rotate to a compatible alternate.
@@ -373,13 +389,16 @@ custom provider configuration, both of which can bypass normal subscription-hand
 
 ## Runtime Credential Switching
 
-As of 2026-05-22, credential selection has three runtime layers:
+As of 2026-05-22, credential selection has four runtime layers:
 
 1. **Session-start selection** chooses the initial stored account using explicit `--account`, config
    defaults, recency, round-robin, or highest-limit telemetry.
 2. **Persistent-home refresh import** reconciles the selected account's native credential file from
    AH's managed agent home before launch and before proxy credential rotation.
-3. **Runtime switching** handles production provider faults after a session is already running.
+3. **Host refresh import** reconciles fresher native credentials from the user's real HOME into AH
+   storage before launch when the credential can be safely attributed. This is an import step, not
+   host-file management: after import, AH owns the copy it may invalidate, promote, or project.
+4. **Runtime switching** handles production provider faults after a session is already running.
    Agent Harbor must choose one of three mechanisms per agent/version:
    - **Proxy-side auth switching**: the proxy rebuilds provider authentication with an alternate
      account and retries upstream without forwarding the credential fault to the local agent.
@@ -498,13 +517,17 @@ For every supported third-party agent version bump:
    refreshing the native credential file in AH's managed home; verify that the next launch and the
    next proxy credential fault both prefer the refreshed home credential for the same projected
    account and do not apply it to another account.
-7. For open-source agents, review the local source for credential loading, client construction,
+7. Simulate a user running the same agent outside Agent Harbor by writing a fresher real-home
+   native credential file before launch. Verify that startup imports it into AH storage when it
+   matches the selected account or when no ambiguity exists, and verify that an unattributed
+   candidate does not overwrite the selected account when multiple active accounts exist.
+8. For open-source agents, review the local source for credential loading, client construction,
    retry classification, and provider SDK defaults.
-8. For closed-source agents, compare request headers, auth placement, user agent, endpoints, and
+9. For closed-source agents, compare request headers, auth placement, user agent, endpoints, and
    retry timing to the previous fixed-version impersonation profile.
-9. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
-   the same change as any code or config that depends on the new behavior.
-10. Add or update automated regression tests for provider detection, alternate filtering, billing
+10. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
+    the same change as any code or config that depends on the new behavior.
+11. Add or update automated regression tests for provider detection, alternate filtering, billing
     model preservation, header construction, credential projection, transient retry, credential
     switching, and fail-closed behavior before enabling the capability in production.
 

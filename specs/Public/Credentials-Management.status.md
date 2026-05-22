@@ -94,6 +94,9 @@ Goal: Implement the Credentials Management system described in [Credentials-Mana
   - [x] Account implies agent type derivation
   - [x] Credential copying to agent HOME with proper permissions
   - [x] Persistent AH-managed agent homes preserve same-account native token refreshes and re-import newer home credentials into the registry before launch
+  - [x] Startup imports fresher real-home native credentials into the selected AH account when the
+        candidate has compatible auth shape and can be safely attributed; ambiguous host candidates
+        fail closed rather than overwriting the selected account
   - [x] `ah health` credential status reporting (per-agent counts, per-account status, recommendations)
 - **Verification:**
   - [x] Integration tests for `ah agent start` selecting correct account across combinations of flags/config/defaults.
@@ -277,6 +280,10 @@ When a user has multiple accounts for the same agent (e.g., two Claude Max subsc
   - [x] Integration tests for dynamic proxy credential refresh: account added after session
         preparation is used on the next credential fault; account removed after session preparation
         is not used even if it was seeded as a static alternate.
+  - [x] Integration tests for startup host-credential reconciliation: a fresher externally refreshed
+        Codex credential is imported even when the registry file mtime is newer, and an unattributed
+        host credential is not applied over the selected account when multiple active Codex accounts
+        exist.
   - [x] Integration test for proxy 429 handling: mock upstream returns 429 with rate-limit headers, proxy switches to next credential.
   - [x] Integration test for all-credentials-exhausted: proxy returns clear error when no accounts remain.
   - [x] Config parsing tests for `selection-strategy` and `proxy-auto-switch` options.
