@@ -50,9 +50,12 @@ impl ScenarioHarness {
         let scenario_path = scenario_path.as_ref().to_path_buf();
         let scenario = Scenario::from_file(&scenario_path)
             .with_context(|| format!("loading scenario YAML {}", scenario_path.display()))?;
+        // Keep runtime sockets under a short pathname without sharing state:
+        // tempdir_in still creates a fresh per-harness directory, and the daemon
+        // below receives isolated HOME/XDG/AH_SOCKET_DIR values inside it.
         let temp_dir = tempfile::Builder::new()
             .prefix("ah-ide-e2e-")
-            .tempdir()
+            .tempdir_in(short_temp_base())
             .context("creating ScenarioHarness temp dir")?;
         let runtime_dir = temp_dir.path().join("runtime");
         let evidence_root = workspace_root()?.join("target").join("ide-e2e-evidence");
@@ -200,6 +203,29 @@ impl ScenarioHarness {
         daemon_result?;
         llm_result
     }
+}
+
+fn short_temp_base() -> PathBuf {
+    // This selects only the parent directory for a later unique TempDir. The
+    // short path avoids Unix socket-length failures on macOS and Linux while
+    // preserving isolation from the user's environment and other suite runs.
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let path = PathBuf::from(runtime_dir);
+        if path.is_dir() && path.as_os_str().len() < 64 {
+            return path;
+        }
+    }
+
+    if cfg!(target_os = "linux") {
+        if let Ok(uid) = std::env::var("UID") {
+            let path = PathBuf::from(format!("/run/user/{uid}"));
+            if path.is_dir() && path.as_os_str().len() < 64 {
+                return path;
+            }
+        }
+    }
+
+    PathBuf::from("/tmp")
 }
 
 fn sanitize_filename(name: &str) -> String {

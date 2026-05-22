@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -386,6 +387,11 @@ fn start_zellij_fixture(socket_dir: &Path, session: &str, cwd: &Path) -> Result<
 
 fn zellij(socket_dir: &Path) -> Command {
     let mut command = Command::new("zellij");
+    // Keep test zellij servers in their own socket namespace. Zellij itself
+    // reads ZELLIJ_SOCKET_DIR, while Agent Harbor's zellij launcher reads
+    // ZELLIJ_TEST_SOCKET_DIR and maps it back to ZELLIJ_SOCKET_DIR for child
+    // commands. Setting both prevents tests from attaching to the user's
+    // zellij server and prevents concurrent suite runs from seeing each other.
     command
         .env("ZELLIJ_SOCKET_DIR", socket_dir)
         .env("ZELLIJ_TEST_SOCKET_DIR", socket_dir)
@@ -522,23 +528,52 @@ fn prepare_workspace(root: &Path, name: &str) -> Result<PathBuf> {
 }
 
 fn short_socket_dir(prefix: &str) -> Result<PathBuf> {
-    let base = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        if cfg!(target_os = "linux") {
-            std::env::var("UID")
-                .map(|uid| PathBuf::from(format!("/run/user/{uid}")))
-                .ok()
-                .filter(|path| path.is_dir())
-                .unwrap_or_else(|| {
-                    std::fs::canonicalize(std::env::temp_dir())
-                        .unwrap_or_else(|_| std::env::temp_dir())
-                })
-        } else {
-            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
-        }
-    });
-    let dir = base.join(format!("{prefix}-{}", std::process::id()));
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let base = short_socket_base_dir();
+    // Unix-domain socket paths have a small platform limit. Use a short base,
+    // but still create a test-owned directory that is unique per process and
+    // per helper call so parallel tests cannot cross-fire through zellij.
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!("{prefix}-{}-{counter}", std::process::id()));
+    ensure!(
+        dir.as_os_str().len() < 80,
+        "zellij socket directory must leave room for zellij's socket suffix: {}",
+        dir.display()
+    );
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+fn short_socket_base_dir() -> PathBuf {
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let path = PathBuf::from(runtime_dir);
+        if path.is_dir() && path.as_os_str().len() < 64 {
+            return path;
+        }
+    }
+
+    if cfg!(target_os = "linux") {
+        if let Ok(uid) = std::env::var("UID") {
+            let path = PathBuf::from(format!("/run/user/{uid}"));
+            if path.is_dir() && path.as_os_str().len() < 64 {
+                return path;
+            }
+        }
+    }
+
+    PathBuf::from("/tmp")
+}
+
+#[test]
+fn zellij_socket_dir_stays_below_unix_socket_limit() -> Result<()> {
+    let dir = short_socket_dir("zm18-test")?;
+    assert!(
+        dir.as_os_str().len() < 80,
+        "socket dir should be short enough for zellij IPC sockets: {}",
+        dir.display()
+    );
+    Ok(())
 }
 
 fn resolve_workspace_binary(
