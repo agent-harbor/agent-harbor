@@ -329,61 +329,11 @@ test-nix-install-native-tmux:
 # Update install.nix with current store path for the local system
 # This updates the default path for the current architecture (or sets to null if not built)
 test-nix-install-update:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    INSTALL_NIX="{{root-dir}}/tests/nix-install-test/install.nix"
-    echo "Building .#ah and extracting store path..."
-    STORE_PATH=$({{nix}} build .#ah --print-out-paths 2>/dev/null | head -1 || echo "")
-    if [[ -z "$STORE_PATH" ]]; then
-        echo "Warning: No store path available (package not built yet)"
-        STORE_PATH="null"
-    else
-        echo "Found store path: $STORE_PATH"
-        # Escape for sed
-        STORE_PATH="\"${STORE_PATH}\""
-    fi
-
-    # Detect system and determine which param to update
-    SYSTEM=$({{nix}} eval --impure --expr 'builtins.currentSystem' 2>/dev/null || echo "unknown")
-    case "$SYSTEM" in
-        x86_64-linux)
-            PARAM="x86_64_linux_path"
-            ;;
-        aarch64-linux)
-            PARAM="aarch64_linux_path"
-            ;;
-        x86_64-darwin)
-            PARAM="x86_64_darwin_path"
-            ;;
-        aarch64-darwin)
-            PARAM="aarch64_darwin_path"
-            ;;
-        *)
-            echo "Warning: Unknown system '$SYSTEM', updating x86_64_linux_path as default"
-            PARAM="x86_64_linux_path"
-            ;;
-    esac
-
-    # Update the install.nix file - replace the default value (null or previous path)
-    # Pattern: param ? "..." or param ? null
-    sed -i -E "s|, ${PARAM} \? (\"[^\"]*\"|null)|, ${PARAM} ? ${STORE_PATH}|" "$INSTALL_NIX"
-
-    echo "Updated $PARAM in $INSTALL_NIX"
-    echo "New default: ${STORE_PATH}"
-
-    # Show git diff
-    git diff --no-color "$INSTALL_NIX" 2>/dev/null || true
+    ./scripts/test-nix-install-update.sh
 
 # Reset all store paths to null in install.nix (useful before releases)
 test-nix-install-reset:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    INSTALL_NIX="{{root-dir}}/tests/nix-install-test/install.nix"
-    for param in x86_64_linux_path aarch64_linux_path x86_64_darwin_path aarch64_darwin_path; do
-        sed -i -E "s|, ${param} \? (\"[^\"]*\"|null)|, ${param} ? null|" "$INSTALL_NIX"
-    done
-    echo "Reset all store paths to null in $INSTALL_NIX"
-    git diff --no-color "$INSTALL_NIX" 2>/dev/null || true
+    ./scripts/test-nix-install-reset.sh
 
 # ============================================================================
 # Local Nix Profile Installation
@@ -413,67 +363,7 @@ test-nix-install-reset:
 
 [doc('Build and install Agent Harbor into the local Nix profile')]
 install-to-local-nix-profile:
-    #!/usr/bin/env bash
-    set -euo pipefail
-
-    echo "==> Installing Agent Harbor to Nix profile from local source..."
-    nix profile install .#agent-harbor
-
-    # Resolve the daemon binary from the freshly installed profile
-    DAEMON_BIN="$(command -v ah-fs-snapshots-daemon 2>/dev/null || true)"
-    if [[ -z "$DAEMON_BIN" ]]; then
-        echo "Warning: ah-fs-snapshots-daemon not found in PATH after install."
-        echo "You may need to restart your shell or add ~/.nix-profile/bin to PATH."
-        exit 0
-    fi
-    # Resolve through symlinks to get the Nix store path (stable across GC)
-    DAEMON_BIN="$(readlink -f "$DAEMON_BIN")"
-    echo "==> Daemon binary: $DAEMON_BIN"
-
-    # Only set up the systemd unit on Linux
-    if [[ "$(uname -s)" != "Linux" ]]; then
-        echo "==> Not Linux — skipping systemd setup."
-        echo "    On macOS, run: sudo ah-fs-snapshots-daemon install"
-        exit 0
-    fi
-
-    # Generate the unit file — using printf to avoid just heredoc parsing issues
-    UNIT_FILE="$(mktemp)"
-    printf '%s\n' \
-        "[Unit]" \
-        "Description=Agent Harbor Filesystem Snapshots Daemon" \
-        "After=network.target local-fs.target" \
-        "Wants=zfs.target" \
-        "" \
-        "[Service]" \
-        "Type=simple" \
-        "ExecStart=$DAEMON_BIN" \
-        "Restart=on-failure" \
-        "RestartSec=5" \
-        "TimeoutStopSec=30" \
-        "NoNewPrivileges=no" \
-        "ProtectSystem=strict" \
-        "ProtectHome=read-only" \
-        "PrivateTmp=yes" \
-        "ReadWritePaths=/mnt /var/lib/agent-harbor /run/agent-harbor" \
-        "RestrictAddressFamilies=AF_UNIX AF_LOCAL" \
-        "StandardOutput=journal" \
-        "StandardError=journal" \
-        "SyslogIdentifier=ah-fs-snapshots-daemon" \
-        "" \
-        "[Install]" \
-        "WantedBy=multi-user.target" \
-        > "$UNIT_FILE"
-
-    UNIT_PATH="/etc/systemd/system/ah-fs-snapshots-daemon.service"
-    echo "==> Installing systemd unit to $UNIT_PATH (requires sudo)..."
-    sudo cp "$UNIT_FILE" "$UNIT_PATH"
-    sudo chmod 0644 "$UNIT_PATH"
-    rm -f "$UNIT_FILE"
-    sudo systemctl daemon-reload
-
-    echo "==> Done. Enable and start the daemon with:"
-    echo "    sudo systemctl enable --now ah-fs-snapshots-daemon"
+    ./scripts/install-to-local-nix-profile.sh
 
 
 [doc('Run a command to clean the repository of untracked files')]
@@ -512,483 +402,7 @@ setup-git-spell:
 # See env.sample for all configurable variables and
 # docs/contributors/how-to-set-up-code-signing-for-fskit-development.md for the full guide.
 user-setup:
-    #!/usr/bin/env bash
-    set -euo pipefail
-
-    CONFIG_DIR="${HOME}/.config/agent-harbor-dev"
-    CONFIG_FILE="${CONFIG_DIR}/env"
-
-    # ---- Windows: self-signed Authenticode certificate ----
-    case "$(uname -s)" in
-      MINGW*|MSYS*|CYGWIN*)
-        echo "Setting up Windows Authenticode code signing..."
-        echo ""
-
-        PFX_PATH="${CONFIG_DIR}/codesign.pfx"
-
-        # Check if a certificate already exists
-        if [ -f "$PFX_PATH" ]; then
-            echo "Found existing certificate: $PFX_PATH"
-            echo ""
-            read -rp "Regenerate certificate? [y/N]: " REGEN
-            if [ "${REGEN,,}" != "y" ]; then
-                echo "Keeping existing certificate."
-                exit 0
-            fi
-        fi
-
-        mkdir -p "$CONFIG_DIR"
-
-        # Generate a random password for the PFX
-        PFX_PASSWORD=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
-
-        # Generate self-signed Authenticode certificate via PowerShell
-        # Use pwsh.exe (PowerShell 7) because the Cert: drive may not be
-        # available in Windows PowerShell 5.1 when PS7 modules shadow
-        # the built-in Security module.
-        echo "Generating self-signed Authenticode certificate..."
-        PWSH=$(command -v pwsh.exe 2>/dev/null || command -v powershell.exe)
-        "$PWSH" -NoProfile -ExecutionPolicy Bypass -Command "
-          \$ErrorActionPreference = 'Stop'
-
-          # Create a code-signing certificate valid for 3 years
-          \$cert = New-SelfSignedCertificate \`
-            -Type CodeSigningCert \`
-            -Subject 'CN=Agent Harbor Developer (Self-Signed)' \`
-            -FriendlyName 'Agent Harbor Dev Signing' \`
-            -CertStoreLocation Cert:\CurrentUser\My \`
-            -NotAfter (Get-Date).AddYears(3) \`
-            -KeyAlgorithm RSA \`
-            -KeyLength 4096 \`
-            -HashAlgorithm SHA256
-
-          Write-Host \"Certificate thumbprint: \$(\$cert.Thumbprint)\"
-
-          # Export to PFX
-          \$pfxPassword = ConvertTo-SecureString -String '${PFX_PASSWORD}' -Force -AsPlainText
-          Export-PfxCertificate -Cert \$cert -FilePath '$(cygpath -w "$PFX_PATH")' -Password \$pfxPassword | Out-Null
-
-          Write-Host 'Certificate exported to PFX.'
-
-          # Also add to Trusted Root (for local testing) — requires elevation
-          # We try but don't fail if the user isn't admin
-          try {
-            \$rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','CurrentUser')
-            \$rootStore.Open('ReadWrite')
-            \$rootStore.Add(\$cert)
-            \$rootStore.Close()
-            Write-Host 'Certificate added to CurrentUser Trusted Root store.'
-          } catch {
-            Write-Host 'Note: Could not add to trusted root store. Builds will be signed but not trusted locally.'
-          }
-        "
-
-        if [ $? -ne 0 ]; then
-            echo "Error: Certificate generation failed."
-            exit 1
-        fi
-
-        # Convert the PFX path to a format that works for electron-builder
-        # electron-builder on Windows expects a Windows-style path
-        WIN_PFX_PATH=$(cygpath -w "$PFX_PATH")
-
-        # Write/update the env file
-        if [ -f "$CONFIG_FILE" ]; then
-            # Preserve existing settings that aren't related to Windows signing
-            EXISTING=$(grep -v '^WIN_CSC_LINK=' "$CONFIG_FILE" | grep -v '^WIN_CSC_KEY_PASSWORD=' | grep -v '^# Windows Authenticode' | grep -v '^# Auto-generated by.*user-setup.*Windows' || true)
-            if [ -n "$EXISTING" ]; then
-                echo "$EXISTING" > "$CONFIG_FILE"
-            else
-                : > "$CONFIG_FILE"
-            fi
-        fi
-
-        {
-            echo "# Auto-generated by 'just user-setup' on $(date -Iseconds) (Windows)"
-            echo "# Windows Authenticode self-signed certificate for local dev builds"
-            echo "WIN_CSC_LINK='${WIN_PFX_PATH}'"
-            echo "WIN_CSC_KEY_PASSWORD='${PFX_PASSWORD}'"
-        } >> "$CONFIG_FILE"
-
-        echo ""
-        echo "Written to $CONFIG_FILE:"
-        echo "   WIN_CSC_LINK=${WIN_PFX_PATH}"
-        echo "   WIN_CSC_KEY_PASSWORD=<hidden>"
-        echo ""
-        echo "Run 'direnv reload' or 'ah-env reload' to pick up the new values."
-        echo "Then build with: just build-electron-windows-nsis"
-        exit 0
-        ;;
-    esac
-
-    # ---- macOS: Apple Development certificate ----
-    if [ "$(uname -s)" != "Darwin" ]; then
-        echo "Code signing setup is only available on macOS and Windows."
-        echo "No configuration file created."
-        exit 0
-    fi
-
-    echo "🔍 Detecting macOS code signing identities..."
-    echo ""
-
-    # Query the keychain for valid codesigning certificates.
-    # The -v flag shows only valid (non-expired, trusted) identities.
-    IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
-
-    if [ -z "$IDENTITIES" ]; then
-        # Check if certificates exist but are invalid (missing intermediate cert).
-        # This commonly happens when a new Apple Development certificate is created
-        # but the Apple WWDR G3 intermediate certificate is not in the keychain.
-        ALL_IDENTITIES=$(security find-identity -p codesigning 2>/dev/null || true)
-        if echo "$ALL_IDENTITIES" | grep -q '"Apple Development'; then
-            echo "⚠️  Found Apple Development certificate(s) but they are not valid."
-            echo "   Installing Apple WWDR G3 intermediate certificate..."
-            WWDR_CERT=$(mktemp /tmp/AppleWWDRCAG3.XXXXXX.cer)
-            if curl -sfSL -o "$WWDR_CERT" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer; then
-                security add-certificates "$WWDR_CERT" 2>/dev/null || true
-                rm -f "$WWDR_CERT"
-                echo "✅ Intermediate certificate installed."
-                echo ""
-                # Re-check for valid identities
-                IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
-            else
-                rm -f "$WWDR_CERT"
-                echo "❌ Failed to download WWDR certificate."
-                echo "   Download manually from: https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer"
-                echo "   Then run: security add-certificates AppleWWDRCAG3.cer"
-                exit 1
-            fi
-        fi
-    fi
-
-    if [ -z "$IDENTITIES" ]; then
-        echo "❌ No valid codesigning identities found in your keychain."
-        echo ""
-        echo "To create one:"
-        echo "  1. Open Xcode > Settings > Accounts"
-        echo "  2. Sign in with your Apple ID (must be a member of team 22N368X833)"
-        echo "  3. Click 'Manage Certificates...' > '+' > 'Apple Development'"
-        echo ""
-        echo "See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
-        exit 1
-    fi
-
-    # Filter for "Apple Development" certificates (exclude "Developer ID", etc.).
-    # Each line from security find-identity looks like:
-    #   1) SHA1HASH "Apple Development: name@email.com (TEAMID)"
-    DEV_LINES=$(echo "$IDENTITIES" | grep '"Apple Development' || true)
-
-    if [ -z "$DEV_LINES" ]; then
-        echo "⚠️  Found codesigning identities, but none are 'Apple Development' certificates:"
-        echo "$IDENTITIES"
-        echo ""
-        echo "For FSKit development you need an 'Apple Development' certificate."
-        echo "See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
-        exit 1
-    fi
-
-    # Count matching certificates
-    NUM_CERTS=$(echo "$DEV_LINES" | wc -l | tr -d ' ')
-
-    if [ "$NUM_CERTS" -eq 1 ]; then
-        # Exactly one match — use it automatically
-        SHA1=$(echo "$DEV_LINES" | awk '{print $2}')
-        CERT_NAME=$(echo "$DEV_LINES" | sed 's/.*"\(.*\)"/\1/')
-        echo "✅ Found Apple Development certificate:"
-        echo "   $CERT_NAME"
-        echo "   SHA-1: $SHA1"
-    else
-        # Multiple matches — prompt user to select
-        echo "Found $NUM_CERTS Apple Development certificates:"
-        echo ""
-        INDEX=1
-        while IFS= read -r line; do
-            SHA=$(echo "$line" | awk '{print $2}')
-            NAME=$(echo "$line" | sed 's/.*"\(.*\)"/\1/')
-            echo "  $INDEX) $NAME"
-            echo "     SHA-1: $SHA"
-            INDEX=$((INDEX + 1))
-        done <<< "$DEV_LINES"
-        echo ""
-        read -rp "Select certificate number [1-$NUM_CERTS]: " SELECTION
-
-        if ! [[ "$SELECTION" =~ ^[0-9]+$ ]] || [ "$SELECTION" -lt 1 ] || [ "$SELECTION" -gt "$NUM_CERTS" ]; then
-            echo "❌ Invalid selection."
-            exit 1
-        fi
-
-        SELECTED_LINE=$(echo "$DEV_LINES" | sed -n "${SELECTION}p")
-        SHA1=$(echo "$SELECTED_LINE" | awk '{print $2}')
-        CERT_NAME=$(echo "$SELECTED_LINE" | sed 's/.*"\(.*\)"/\1/')
-        echo ""
-        echo "✅ Selected: $CERT_NAME"
-    fi
-
-    # Create config directory
-    mkdir -p "$CONFIG_DIR"
-
-    # Preserve existing non-signing settings if the file exists
-    if [ -f "$CONFIG_FILE" ]; then
-        EXISTING=$(grep -v '^CODESIGN_IDENTITY=' "$CONFIG_FILE" | grep -v '^CSC_NAME=' "$CONFIG_FILE" | grep -v '^# Auto-detected by' | grep -v '^# Certificate:' || true)
-        if [ -n "$EXISTING" ]; then
-            echo "$EXISTING" > "$CONFIG_FILE"
-        else
-            : > "$CONFIG_FILE"
-        fi
-    fi
-
-    # Append the detected identity.
-    # CSC_NAME is the certificate common name — electron-builder uses it to
-    # select the signing identity. Without it, electron-builder auto-discovers
-    # from keychain and may pick a different cert type (e.g. Developer ID)
-    # than CODESIGN_IDENTITY, causing a host/extension signing mismatch that
-    # prevents FSKit extension activation.
-    CERT_NAME_ESCAPED=$(printf "%s" "$CERT_NAME" | sed "s/'/'\\\\''/g")
-    {
-        echo "# Auto-detected by 'just user-setup' on $(date -Iseconds)"
-        echo "# Certificate: $CERT_NAME"
-        echo "CODESIGN_IDENTITY=$SHA1"
-        echo "CSC_NAME='$CERT_NAME_ESCAPED'"
-    } >> "$CONFIG_FILE"
-
-    echo ""
-    echo "📝 Written to $CONFIG_FILE:"
-    echo "   CODESIGN_IDENTITY=$SHA1"
-    echo "   CSC_NAME=$CERT_NAME"
-
-    # ---- Verify provisioning profiles ----
-    # Xcode 16+ stores profiles in a new directory with UUID-based filenames.
-    # The build system searches by the profile's internal Name field.
-    #
-    # We check three things for each expected profile:
-    #   1. The profile exists on disk
-    #   2. The developer's certificate is included in the profile's
-    #      DeveloperCertificates list (AMFI enforces this at launch time)
-    #   3. This Mac's Provisioning UDID is in the profile's ProvisionedDevices
-    #      list (development profiles are device-bound)
-    echo ""
-    echo "🔍 Checking provisioning profiles..."
-
-    PROFILE_DIRS=(
-        "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-        "$HOME/Library/MobileDevice/Provisioning Profiles"
-    )
-
-    # Get the developer's certificate SHA-1 fingerprint in colon-separated format
-    # for comparison with profile certificate fingerprints.
-    CERT_FP=$(security find-certificate -c "Apple Development" -a -p 2>/dev/null | \
-        while IFS= read -r line || [ -n "$line" ]; do
-            if [ "$line" = "-----BEGIN CERTIFICATE-----" ]; then
-                CERT_PEM="$line"$'\n'
-            elif [ "$line" = "-----END CERTIFICATE-----" ]; then
-                CERT_PEM="$CERT_PEM$line"$'\n'
-                FP=$(echo "$CERT_PEM" | openssl x509 -noout -fingerprint -sha1 2>/dev/null | sed 's/sha1 Fingerprint=//')
-                # Check if this is the selected certificate
-                FP_NOCOLON=$(echo "$FP" | tr -d ':')
-                if [ "$FP_NOCOLON" = "$SHA1" ]; then
-                    echo "$FP"
-                    break
-                fi
-            else
-                CERT_PEM="$CERT_PEM$line"$'\n'
-            fi
-        done)
-
-    # Get the Mac's Provisioning UDID (different from Hardware UUID on Apple Silicon).
-    # This is the device identifier that Apple uses in provisioning profiles.
-    PROV_UDID=$(system_profiler SPHardwareDataType 2>/dev/null | awk '/Provisioning UDID/{print $NF}')
-    if [ -n "$PROV_UDID" ]; then
-        echo "   Device Provisioning UDID: $PROV_UDID"
-    fi
-
-    # Expected profiles, identified by application-identifier (not name, since
-    # Xcode automatic signing uses different names like "Mac Team Provisioning
-    # Profile: <bundle-id>"). We search all installed profiles for ones whose
-    # com.apple.application-identifier matches, then pick the best candidate
-    # (preferring profiles that include both the developer's cert and device).
-    EXPECTED_APPIDS=(
-        "22N368X833.com.agentharbor.AgentHarbor:host app"
-        "22N368X833.com.agentharbor.AgentHarbor.AgentHarborFS:FSKit extension"
-    )
-
-    PROFILE_ISSUES=false
-    CERT_MISMATCH=false
-    DEVICE_MISSING=false
-
-    # Extract all SHA-1 fingerprints from a profile's DeveloperCertificates array.
-    # Uses plutil by-index extraction to handle multi-line base64 data correctly.
-    _profile_cert_fps() {
-        local plist="$1"
-        local count
-        count=$(echo "$plist" | plutil -extract DeveloperCertificates raw -o - - 2>/dev/null || echo 0)
-        for (( ci=0; ci<count; ci++ )); do
-            local data
-            data=$(echo "$plist" | plutil -extract "DeveloperCertificates.$ci" raw -o - - 2>/dev/null || true)
-            [ -n "$data" ] || continue
-            echo "$data" | base64 -d 2>/dev/null | \
-                openssl x509 -inform DER -noout -fingerprint -sha1 2>/dev/null | \
-                sed 's/sha1 Fingerprint=//'
-        done
-    }
-
-    # Collect all profiles into parallel arrays for efficient lookup.
-    # We also pre-compute cert fingerprints (newline-separated) per profile.
-    ALL_PROFILE_FILES=()
-    ALL_PROFILE_PLISTS=()
-    ALL_PROFILE_APPIDS=()
-    ALL_PROFILE_CERTFPS=()
-    for dir in "${PROFILE_DIRS[@]}"; do
-        [ -d "$dir" ] || continue
-        for f in "$dir"/*.provisionprofile; do
-            [ -f "$f" ] || continue
-            PLIST=$(security cms -D -i "$f" 2>/dev/null || true)
-            [ -n "$PLIST" ] || continue
-            APPID=$(echo "$PLIST" | plutil -extract 'Entitlements.com\.apple\.application-identifier' raw -o - - 2>/dev/null || true)
-            [ -n "$APPID" ] || continue
-            ALL_PROFILE_FILES+=("$f")
-            ALL_PROFILE_PLISTS+=("$PLIST")
-            ALL_PROFILE_APPIDS+=("$APPID")
-            ALL_PROFILE_CERTFPS+=("$(_profile_cert_fps "$PLIST")")
-        done
-    done
-
-    for entry in "${EXPECTED_APPIDS[@]}"; do
-        TARGET_APPID="${entry%%:*}"
-        PDESC="${entry#*:}"
-        FOUND=false
-
-        # Find the best matching profile for this app-id.
-        # If multiple profiles match, prefer the one with both cert + device.
-        BEST_IDX=-1
-        BEST_SCORE=-1
-        for i in "${!ALL_PROFILE_APPIDS[@]}"; do
-            [ "${ALL_PROFILE_APPIDS[$i]}" = "$TARGET_APPID" ] || continue
-            SCORE=0
-            PLIST="${ALL_PROFILE_PLISTS[$i]}"
-
-            # Score: +2 for matching cert, +1 for matching device
-            if [ -n "$CERT_FP" ]; then
-                if echo "${ALL_PROFILE_CERTFPS[$i]}" | grep -qF "$CERT_FP"; then
-                    SCORE=$((SCORE + 2))
-                fi
-            fi
-            if [ -n "$PROV_UDID" ]; then
-                PDEVS=$(echo "$PLIST" | plutil -extract ProvisionedDevices json -o - - 2>/dev/null || echo "[]")
-                if echo "$PDEVS" | grep -qF "$PROV_UDID"; then
-                    SCORE=$((SCORE + 1))
-                fi
-            fi
-
-            if [ "$SCORE" -gt "$BEST_SCORE" ]; then
-                BEST_SCORE=$SCORE
-                BEST_IDX=$i
-            fi
-        done
-
-        if [ "$BEST_IDX" -ge 0 ]; then
-            FOUND=true
-            PLIST="${ALL_PROFILE_PLISTS[$BEST_IDX]}"
-            PNAME=$(echo "$PLIST" | plutil -extract Name raw -o - - 2>/dev/null || echo "$TARGET_APPID")
-
-            STATUS_PARTS=()
-            THIS_CERT_OK=true
-            THIS_DEV_OK=true
-
-            # Check certificate (uses pre-cached fingerprints)
-            if [ -n "$CERT_FP" ]; then
-                if echo "${ALL_PROFILE_CERTFPS[$BEST_IDX]}" | grep -qF "$CERT_FP"; then
-                    STATUS_PARTS+=("cert ✅")
-                else
-                    STATUS_PARTS+=("cert ❌")
-                    CERT_MISMATCH=true
-                    THIS_CERT_OK=false
-                fi
-            fi
-
-            # Check device
-            if [ -n "$PROV_UDID" ]; then
-                PROFILE_DEVICES=$(echo "$PLIST" | plutil -extract ProvisionedDevices json -o - - 2>/dev/null || echo "[]")
-                if echo "$PROFILE_DEVICES" | grep -qF "$PROV_UDID"; then
-                    STATUS_PARTS+=("device ✅")
-                elif [ "$PROFILE_DEVICES" = "[]" ]; then
-                    STATUS_PARTS+=("device n/a")
-                else
-                    STATUS_PARTS+=("device ❌")
-                    DEVICE_MISSING=true
-                    THIS_DEV_OK=false
-                fi
-            fi
-
-            STATUS=$(IFS=', '; echo "${STATUS_PARTS[*]}")
-            if [ "$THIS_CERT_OK" = true ] && [ "$THIS_DEV_OK" = true ]; then
-                echo "   ✅ $PDESC — $PNAME ($STATUS)"
-            else
-                echo "   ⚠️  $PDESC — $PNAME ($STATUS)"
-            fi
-        fi
-
-        if [ "$FOUND" = false ]; then
-            echo "   ❌ $PDESC — no profile with app-id $TARGET_APPID"
-            PROFILE_ISSUES=true
-        fi
-    done
-
-    if [ "$DEVICE_MISSING" = true ]; then
-        echo ""
-        echo "⚠️  This Mac is not registered in one or more provisioning profiles."
-        echo "   Provisioning UDID: $PROV_UDID"
-        echo ""
-        echo "   Quickest fix — register via Xcode (handles device + profile automatically):"
-        echo "   1. Run: just setup-agent-harbor-xcode"
-        echo "   2. Open the project: open apps/macos/AgentHarbor/AgentHarbor.xcodeproj"
-        echo "   3. Select the AgentHarbor target > Signing & Capabilities"
-        echo "   4. Check 'Automatically manage signing', select team 22N368X833"
-        echo "   5. Xcode registers this Mac and regenerates profiles automatically"
-        echo "   6. Re-run: just user-setup"
-        echo ""
-        echo "   Manual alternative — via the Apple Developer portal:"
-        echo "   1. Go to https://developer.apple.com/account/resources/devices/list"
-        echo "   2. Click '+' to register a new device (Platform: macOS)"
-        echo "   3. Enter this Mac's Provisioning UDID: $PROV_UDID"
-        echo "   4. Then regenerate each affected profile at:"
-        echo "      https://developer.apple.com/account/resources/profiles/list"
-        echo "   5. Download the updated .provisionprofile(s) and double-click to install"
-        echo ""
-        echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
-    fi
-    if [ "$CERT_MISMATCH" = true ]; then
-        echo ""
-        echo "⚠️  One or more provisioning profiles do not include your certificate."
-        echo "   macOS will refuse to launch the app (AMFI error -413)."
-        echo ""
-        echo "   To fix this, a team Admin must regenerate the profile(s):"
-        echo "   1. Go to https://developer.apple.com/account/resources/profiles/list"
-        echo "   2. Edit each affected profile"
-        echo "   3. Ensure your certificate is checked, then click Generate"
-        echo "   4. Download the updated .provisionprofile and double-click to install"
-        echo ""
-        echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
-    fi
-    if [ "$PROFILE_ISSUES" = true ]; then
-        echo ""
-        echo "⚠️  Some provisioning profiles are missing."
-        echo ""
-        echo "   To install profiles, either:"
-        echo "   a) Open the Xcode project with automatic signing:"
-        echo "      just setup-agent-harbor-xcode"
-        echo "      Then open in Xcode, select team 22N368X833, enable automatic signing."
-        echo "   b) Download from the Apple Developer portal and double-click to install."
-        echo ""
-        echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
-    fi
-    if [ "$CERT_MISMATCH" = false ] && [ "$DEVICE_MISSING" = false ] && [ "$PROFILE_ISSUES" = false ]; then
-        echo ""
-        echo "✅ All provisioning profiles valid (certificate + device included)."
-    fi
-
-    echo ""
-    echo "💡 Run 'direnv reload' or re-enter the directory to pick up the new value."
-    echo "   Then you can build with: just build-fskit-test-host"
+    ./scripts/user-setup.sh
 
 # Check Rust code for compilation errors
 check:
@@ -2178,30 +1592,7 @@ test-cgroups:
 # Note: CI uses nix-pkg-build.sh metadata to get store paths from build artifacts.
 # This recipe is for local development, evaluating paths directly from the flake.
 generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    echo "Generating bundled install script with embedded store paths..."
-    mkdir -p "{{OUTPUT_DIR}}"
-
-    # Evaluate store paths using nix-pkg-build.sh eval (outputs STORE_PATH_* format)
-    echo "Evaluating install payload store paths..."
-    # Linux installer payload must include both `ah` and `ah-fs-snapshots-daemon`.
-    eval "$("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env -p x86_64-linux '.#packages.{system}.agent-harbor-cli')"
-    # macOS installer payload remains `ah`.
-    eval "$("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env -p aarch64-darwin '.#packages.{system}.ah')"
-
-    echo "Evaluating ah-agents store paths..."
-    # Rename STORE_PATH_* to STORE_PATH_AGENTS_* for agents bundle
-    while IFS='=' read -r key val; do
-        export "STORE_PATH_AGENTS_${key#STORE_PATH_}=$val"
-    done < <("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env '.#packages.{system}.ah-agents')
-
-    # Bundle the install script with store paths injected
-    "{{root-dir}}/scripts/bundle-install-script.sh" "{{OUTPUT_DIR}}"
-
-    echo ""
-    echo "All files generated in {{OUTPUT_DIR}}:"
-    ls -la "{{OUTPUT_DIR}}/"*.sh 2>/dev/null || true
+    ./scripts/generate-install-script.sh "{{OUTPUT_DIR}}"
 
 # Agent Harbor Dev Site Development Targets
 # ==========================================
@@ -2291,39 +1682,7 @@ webui-mock-server:
 # on a dynamically allocated port. Re-running the command when
 # Storybook is already alive just opens the browser.
 webui-storybook: webui-build-libs
-    #!/usr/bin/env bash
-    set -euo pipefail
-    pidfile="{{root-dir}}/.storybook.pid"
-    # Check for an existing live instance
-    if [[ -f "$pidfile" ]]; then
-        read -r pid port < "$pidfile"
-        if kill -0 "$pid" 2>/dev/null; then
-            echo "Storybook already running (pid $pid) at http://localhost:$port"
-            open "http://localhost:$port" 2>/dev/null || xdg-open "http://localhost:$port" 2>/dev/null || true
-            exit 0
-        fi
-        rm -f "$pidfile"
-    fi
-    # Pick a free port
-    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')
-    echo "Starting Storybook on port $port …"
-    # Launch in background, record PID
-    yarn workspace ah-webui-ssr-sidecar exec storybook dev --port "$port" --no-open &
-    sb_pid=$!
-    echo "$sb_pid $port" > "$pidfile"
-    # Clean up PID file on exit
-    trap 'rm -f "$pidfile"' EXIT
-    # Wait for Storybook to be ready, then open browser
-    for i in $(seq 1 60); do
-        if curl -s -o /dev/null "http://localhost:$port" 2>/dev/null; then
-            echo "Storybook is ready at http://localhost:$port"
-            open "http://localhost:$port" 2>/dev/null || xdg-open "http://localhost:$port" 2>/dev/null || true
-            break
-        fi
-        sleep 1
-    done
-    # Keep running in foreground so Ctrl-C stops it
-    wait "$sb_pid"
+    ./scripts/webui-storybook-dev.sh
 
 # Capture Storybook screenshots for visual design review
 webui-screenshot-stories *args:
@@ -2502,49 +1861,7 @@ webui-test-failed:
 # Usage: just webui-test-storybook              # Run all story tests
 #        just webui-test-storybook --junit      # Generate JUnit XML output for CI
 webui-test-storybook *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    STORYBOOK_PORT=6099
-    STORYBOOK_URL="http://localhost:${STORYBOOK_PORT}"
-    STORYBOOK_PID=""
-    cleanup() {
-        if [ -n "${STORYBOOK_PID}" ] && kill -0 "${STORYBOOK_PID}" 2>/dev/null; then
-            echo "Stopping Storybook server (PID ${STORYBOOK_PID})..."
-            kill "${STORYBOOK_PID}" 2>/dev/null || true
-            wait "${STORYBOOK_PID}" 2>/dev/null || true
-        fi
-    }
-    trap cleanup EXIT INT TERM
-    # Check if Storybook is already running on the target port
-    if curl -s --max-time 2 "${STORYBOOK_URL}" > /dev/null 2>&1; then
-        echo "Storybook already running at ${STORYBOOK_URL}"
-    else
-        echo "Starting Storybook on port ${STORYBOOK_PORT}..."
-        yarn workspace ah-webui-ssr-sidecar run storybook --ci --port "${STORYBOOK_PORT}" &
-        STORYBOOK_PID=$!
-        # Wait for Storybook to be ready (up to 120 seconds)
-        echo "Waiting for Storybook to be ready..."
-        for i in $(seq 1 120); do
-            if curl -s --max-time 2 "${STORYBOOK_URL}" > /dev/null 2>&1; then
-                echo "Storybook is ready after ${i}s"
-                break
-            fi
-            if ! kill -0 "${STORYBOOK_PID}" 2>/dev/null; then
-                echo "ERROR: Storybook process exited unexpectedly"
-                exit 1
-            fi
-            sleep 1
-        done
-        if ! curl -s --max-time 2 "${STORYBOOK_URL}" > /dev/null 2>&1; then
-            echo "ERROR: Storybook failed to start within 120 seconds"
-            exit 1
-        fi
-    fi
-    echo "Running Storybook test-runner..."
-    yarn workspace ah-webui-ssr-sidecar run test-storybook \
-        --url "${STORYBOOK_URL}" \
-        --testTimeout 30000 \
-        {{args}}
+    ./scripts/webui-test-storybook.sh {{args}}
 
 # WebUI include patterns as a multiline string
 REPOMIX_WEBUI_PATTERNS := replace("""
@@ -3157,13 +2474,7 @@ deploy-fskit-extension-dev:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    @if csrutil status 2>/dev/null | grep -q "disabled"; then \
-        sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd || \
-            echo "⚠️  Failed to kickstart fskitd (continuing anyway)"; \
-    else \
-        echo "⚠️  System Integrity Protection is enabled; skipping fskitd kickstart."; \
-        echo "    (Disable SIP from Recovery Mode if you need to clear the extension blacklist.)"; \
-    fi
+    ./scripts/fskitd-kickstart.sh
     @sleep 2
     @echo "🔧 Enabling FSKit extension..."
     cargo run -p ah-cli -- system enable-extensions
@@ -3190,13 +2501,7 @@ deploy-fskit-extension:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    @if csrutil status 2>/dev/null | grep -q "disabled"; then \
-        sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd || \
-            echo "⚠️  Failed to kickstart fskitd (continuing anyway)"; \
-    else \
-        echo "⚠️  System Integrity Protection is enabled; skipping fskitd kickstart."; \
-        echo "    (Disable SIP from Recovery Mode if you need to clear the extension blacklist.)"; \
-    fi
+    ./scripts/fskitd-kickstart.sh
     @sleep 2
     @echo "🚀 Launching Agent Harbor..."
     open "/Applications/Agent Harbor.app"
@@ -4593,26 +3898,12 @@ verify-rpm path distro="fedora:40":
 # Verify .deb package across all supported distros
 # Usage: just verify-deb-all-distros <path-to-deb>
 verify-deb-all-distros path:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    distros=("ubuntu:24.04" "ubuntu:22.04" "debian:12" "debian:11")
-    for distro in "${distros[@]}"; do
-        echo "=== Testing on $distro ==="
-        ./scripts/verify-deb-install.sh --distro "$distro" "{{path}}"
-    done
-    echo "=== All distros passed ==="
+    ./scripts/verify-deb-all-distros.sh "{{path}}"
 
 # Verify .rpm package across all supported distros
 # Usage: just verify-rpm-all-distros <path-to-rpm>
 verify-rpm-all-distros path:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    distros=("fedora:40" "fedora:41" "rockylinux:9" "almalinux:9")
-    for distro in "${distros[@]}"; do
-        echo "=== Testing on $distro ==="
-        ./scripts/verify-rpm-install.sh --distro "$distro" "{{path}}"
-    done
-    echo "=== All distros passed ==="
+    ./scripts/verify-rpm-all-distros.sh "{{path}}"
 
 # Verify an AppImage runs correctly in an Ubuntu container
 # Usage: just verify-appimage <path-to-appimage>
@@ -4843,23 +4134,7 @@ verify-install-script-e2e-all repo_url="http://host.docker.internal:8080":
 # Builds test repos, starts server, tests on a single distro, stops server
 # Usage: just test-install-script-e2e ubuntu:24.04
 test-install-script-e2e distro="ubuntu:24.04":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    echo "=== Building test repositories ==="
-    ./scripts/build-test-repos.sh -i dist -o dist/test-repos
-    echo ""
-    echo "=== Starting test repository server ==="
-    ./scripts/serve-test-repos.sh -d dist/test-repos -p 8080 --background
-    sleep 2
-    echo ""
-    echo "=== Testing install.sh on {{distro}} ==="
-    ./scripts/verify-install-script-e2e.sh --repo-url http://host.docker.internal:8080 "{{distro}}" || {
-      ./scripts/serve-test-repos.sh --stop
-      exit 1
-    }
-    echo ""
-    echo "=== Stopping test repository server ==="
-    ./scripts/serve-test-repos.sh --stop
+    ./scripts/test-install-script-e2e.sh "{{distro}}"
 
 # ============================================================================
 # Docker Image (requires Nix; Linux builder needed for full build)
@@ -4892,18 +4167,7 @@ verify-docker image="result-docker":
 # Note: You must be logged in to ghcr.io first:
 #   echo $GITHUB_TOKEN | docker login ghcr.io -u USERNAME --password-stdin
 push-docker version:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [[ ! -f result-docker ]]; then
-        echo "Error: result-docker not found. Run 'just build-docker' first." >&2
-        exit 1
-    fi
-    docker load < result-docker
-    docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/blocksense-network/agent-harbor:{{version}}"
-    docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/blocksense-network/agent-harbor:latest"
-    docker push "ghcr.io/blocksense-network/agent-harbor:{{version}}"
-    docker push "ghcr.io/blocksense-network/agent-harbor:latest"
-    @echo "Pushed ghcr.io/blocksense-network/agent-harbor:{{version}} and :latest"
+    ./scripts/push-docker.sh "{{version}}"
 
 # Build Admin API Docker image via Nix (outputs a tarball)
 build-docker-admin-api:
@@ -4920,17 +4184,7 @@ load-docker-admin-api: build-docker-admin-api
 # Push Admin API Docker image to GHCR (requires authentication)
 # Usage: just push-docker-admin-api <version>
 push-docker-admin-api version:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [[ ! -f result-docker-admin-api ]]; then
-        echo "Error: result-docker-admin-api not found. Run 'just build-docker-admin-api' first." >&2
-        exit 1
-    fi
-    docker load < result-docker-admin-api
-    docker tag ghcr.io/blocksense-network/ah-admin-api:latest "ghcr.io/blocksense-network/ah-admin-api:{{version}}"
-    docker push "ghcr.io/blocksense-network/ah-admin-api:{{version}}"
-    docker push "ghcr.io/blocksense-network/ah-admin-api:latest"
-    @echo "Pushed ghcr.io/blocksense-network/ah-admin-api:{{version}} and :latest"
+    ./scripts/push-docker-admin-api.sh "{{version}}"
 
 # ============================================================================
 # Binary and Package Size Metrics
@@ -5677,21 +4931,7 @@ set-version version:
 # Create a git tag for the current version and push it
 # This triggers the release workflow in CI
 create-version-tag:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    version=$(./scripts/bump-version.sh --show)
-    tag="v${version}"
-    echo "Creating tag: ${tag}"
-    if git rev-parse "${tag}" >/dev/null 2>&1; then
-        echo "Error: Tag ${tag} already exists"
-        exit 1
-    fi
-    git tag -a "${tag}" -m "Release ${tag}"
-    echo ""
-    echo "Tag created: ${tag}"
-    echo ""
-    echo "To trigger release workflow, push the tag:"
-    echo "  git push origin ${tag}"
+    ./scripts/create-version-tag.sh
 
 # Build all local documentation docsets
 build-local-docs *args:
