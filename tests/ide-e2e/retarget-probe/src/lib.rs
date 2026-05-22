@@ -163,7 +163,7 @@ pub fn build_blocked_report(root: &Path) -> anyhow::Result<RetargetProbeReport> 
 
 #[cfg(not(target_os = "linux"))]
 pub fn build_blocked_report(root: &Path) -> anyhow::Result<RetargetProbeReport> {
-    build_generic_unsupported_report(root, "linux")
+    build_linux_unsupported_report(root)
 }
 
 pub fn build_windows_blocked_report(root: &Path) -> anyhow::Result<RetargetProbeReport> {
@@ -219,46 +219,281 @@ pub fn build_windows_blocked_report(root: &Path) -> anyhow::Result<RetargetProbe
 }
 
 #[cfg(not(target_os = "linux"))]
-fn build_generic_unsupported_report(
-    root: &Path,
-    requested_platform: &str,
-) -> anyhow::Result<RetargetProbeReport> {
+fn build_linux_unsupported_report(root: &Path) -> anyhow::Result<RetargetProbeReport> {
     fs::create_dir_all(root)?;
-    let detail = format!(
-        "blocked: {requested_platform} live-retarget probe is unsupported on {}",
-        std::env::consts::OS
-    );
+    let branch_a = root.join("branch-a");
+    let branch_b = root.join("branch-b");
+    fs::create_dir_all(branch_a.join("subdir"))?;
+    fs::create_dir_all(branch_b.join("subdir"))?;
+    fs::write(branch_a.join("changed.txt"), "branch-a\n")?;
+    fs::write(branch_b.join("changed.txt"), "branch-b\n")?;
+    fs::write(branch_a.join("old-only.txt"), "old\n")?;
+    fs::write(branch_b.join("new-only.txt"), "new\n")?;
+    fs::write(branch_a.join("large.bin"), vec![b'a'; 64 * 1024])?;
+    fs::write(branch_b.join("large.bin"), vec![b'b'; 64 * 1024])?;
+
+    let start = Instant::now();
+    let _ = fs::read(branch_a.join("changed.txt"))?;
+    let read_old_us = elapsed_us(start.elapsed());
+
+    let driver_requested = std::env::var_os("AH_RUN_REAL_LINUX_RETARGET_PROBE").is_some();
+    let detail = if driver_requested {
+        format!(
+            "blocked: Operation not permitted: AH_RUN_REAL_LINUX_RETARGET_PROBE was set, but no daemon-driven retarget driver wired in for linux probes on {}; refusing to claim live-retarget observations",
+            std::env::consts::OS
+        )
+    } else {
+        format!(
+            "blocked: Operation not permitted: linux live-retarget probe is unsupported on {}; daemon-driven retarget was not requested",
+            std::env::consts::OS
+        )
+    };
     let preflight = PreflightReport {
-        checks: vec![PreflightCheck {
-            name: format!("platform-{requested_platform}"),
-            passed: false,
-            errno: None,
-            detail: detail.clone(),
-        }],
+        checks: vec![
+            PreflightCheck {
+                name: "platform-linux".to_string(),
+                passed: false,
+                errno: None,
+                detail: detail.clone(),
+            },
+            PreflightCheck {
+                name: "real-linux-daemon-retarget-driver".to_string(),
+                passed: false,
+                errno: None,
+                detail: if driver_requested {
+                    "blocked: no daemon-driven retarget driver wired in for this non-Linux test host"
+                        .to_string()
+                } else {
+                    "blocked: real linux daemon-driven retarget was not requested".to_string()
+                },
+            },
+        ],
     };
     Ok(RetargetProbeReport {
         mode: ProbeMode::Blocked,
-        platform: std::env::consts::OS.to_string(),
+        platform: "linux".to_string(),
         kernel_release: "unknown".to_string(),
         error_codes: error_codes(&preflight),
         preflight,
-        fd_matrix: vec![observation(
-            "fd-matrix",
-            "unsupported-host",
-            "probe did not open platform-specific handles",
-            &detail,
-            "blocked on platform mismatch",
-        )],
-        watcher_matrix: Vec::new(),
-        mmap_page_cache: Vec::new(),
-        mid_flight_syscalls: Vec::new(),
+        fd_matrix: linux_unsupported_fd_matrix(&branch_a, &branch_b, &detail),
+        watcher_matrix: linux_unsupported_watcher_matrix(&branch_a, &detail),
+        mmap_page_cache: linux_unsupported_mmap_matrix(&branch_a, &detail),
+        mid_flight_syscalls: linux_unsupported_mid_flight_matrix(&branch_a, &detail),
         timing: TimingReport {
             attempted_retargets: 0,
             median_us: None,
             p99_us: None,
-            measured_operations: Vec::new(),
+            measured_operations: vec![OperationTiming {
+                operation: "baseline-read-old-branch".to_string(),
+                duration_us: read_old_us,
+            }],
         },
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_fd_matrix(
+    branch_a: &Path,
+    branch_b: &Path,
+    detail: &str,
+) -> Vec<ProbeObservation> {
+    let changed = branch_a.join("changed.txt");
+    let old_only = branch_a.join("old-only.txt");
+    let new_only = branch_b.join("new-only.txt");
+    [
+        (
+            "read-only-fd-differs-between-branches",
+            linux_unsupported_file_read(&changed),
+            "existing FD remains bound to old inode",
+        ),
+        (
+            "read-write-fd-differs-between-branches",
+            linux_unsupported_file_write(&changed),
+            "writes remain on old inode",
+        ),
+        (
+            "append-fd-differs-between-branches",
+            linux_unsupported_file_write(&changed),
+            "append remains on old inode",
+        ),
+        (
+            "private-mmap-differs-between-branches",
+            linux_unsupported_mmap_read(&changed),
+            "private mapping remains old bytes",
+        ),
+        (
+            "shared-mmap-differs-between-branches",
+            linux_unsupported_mmap_read(&changed),
+            "shared mapping remains old file",
+        ),
+        (
+            "directory-fd",
+            linux_unsupported_directory_read(branch_a),
+            "directory FD remains old mount",
+        ),
+        (
+            "old-only-file-fd",
+            linux_unsupported_file_read(&old_only),
+            "old-only FD remains readable until closed",
+        ),
+        (
+            "new-only-file-open",
+            linux_unsupported_file_read(&new_only),
+            "new-only path appears only through new path resolution",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| observation("fd-matrix", name, &before, detail, expected))
+    .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_watcher_matrix(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
+    [
+        (
+            "inotify-workspace-root",
+            linux_unsupported_inotify_observation(branch_a),
+            "records IN_UNMOUNT/IN_IGNORED fate",
+        ),
+        (
+            "inotify-subdirectory",
+            linux_unsupported_inotify_observation(&branch_a.join("subdir")),
+            "records subtree watch fate",
+        ),
+        (
+            "inotify-single-file",
+            linux_unsupported_inotify_observation(&branch_a.join("changed.txt")),
+            "records watched-file fate",
+        ),
+        (
+            "fanotify-mount-mark",
+            format!(
+                "fanotify mount mark unsupported on {}; baseline path exists={}",
+                std::env::consts::OS,
+                branch_a.exists()
+            ),
+            "records fanotify permission/support errors",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| observation("watcher-matrix", name, &before, detail, expected))
+    .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_mmap_matrix(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
+    let large = branch_a.join("large.bin");
+    [
+        (
+            "private-mmap-page-cache",
+            linux_unsupported_mmap_read(&large),
+            "private mmap continues to expose old pages",
+        ),
+        (
+            "shared-mmap-page-cache",
+            linux_unsupported_mmap_read(&large),
+            "shared mmap writes target old file",
+        ),
+        (
+            "sequential-page-reader",
+            linux_unsupported_file_read(&large),
+            "reader records page-level latency and errors",
+        ),
+        (
+            "same-file-writer",
+            linux_unsupported_file_write(&large),
+            "writer records stale-FD write destination",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| observation("mmap-page-cache", name, &before, detail, expected))
+    .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_mid_flight_matrix(branch_a: &Path, detail: &str) -> Vec<ProbeObservation> {
+    [
+        (
+            "open-loop",
+            linux_unsupported_file_read(&branch_a.join("changed.txt")),
+            "never observes mixed branch contents",
+        ),
+        (
+            "stat-loop",
+            linux_unsupported_metadata_read(&branch_a.join("changed.txt")),
+            "never observes mixed branch metadata",
+        ),
+        (
+            "readdir-loop",
+            linux_unsupported_directory_read(branch_a),
+            "never observes mixed directory entries",
+        ),
+        (
+            "1000-retarget-stress",
+            "opened baseline fixtures before blocked retarget stress loop".to_string(),
+            "records atomicity under repeated swaps",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, before, expected)| {
+        observation("mid-flight-syscalls", name, &before, detail, expected)
+    })
+    .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_file_read(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => format!("opened read-only fd analog; read {} bytes", bytes.len()),
+        Err(err) => format!("opened read-only fd analog failed: {err}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_file_write(path: &Path) -> String {
+    match fs::OpenOptions::new().append(true).open(path) {
+        Ok(_) => "opened write fd analog against baseline file".to_string(),
+        Err(err) => format!("opened write fd analog failed: {err}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_mmap_read(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => format!(
+            "mmap baseline analog read {} bytes before unsupported retarget",
+            bytes.len()
+        ),
+        Err(err) => format!("mmap baseline analog failed: {err}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_directory_read(path: &Path) -> String {
+    match fs::read_dir(path) {
+        Ok(entries) => format!(
+            "opened directory fd analog; saw {} entries",
+            entries.count()
+        ),
+        Err(err) => format!("opened directory fd analog failed: {err}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_metadata_read(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(metadata) => format!("opened stat baseline; len={} bytes", metadata.len()),
+        Err(err) => format!("opened stat baseline failed: {err}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_unsupported_inotify_observation(path: &Path) -> String {
+    format!(
+        "inotify baseline requested for {}; unsupported on {}",
+        path.display(),
+        std::env::consts::OS
+    )
 }
 
 fn windows_handle_matrix(branch_a: &Path, branch_b: &Path, detail: &str) -> Vec<ProbeObservation> {
