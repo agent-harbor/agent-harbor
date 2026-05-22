@@ -1553,39 +1553,36 @@ impl<'a> FeedbackRequestStore<'a> {
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
 
-        let id: i64 = {
-            let row = sqlx::query(
-                r#"
+        let row = sqlx::query(
+            r#"
             INSERT INTO feedback_requests (
                 tenant_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) RETURNING id
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+            RETURNING id, task_id, feedback_type, question, options,
+                      attachments, context, session_id, content_dir, timeout,
+                      status, response, response_comment, created_at, updated_at, expires_at
             "#,
-            )
-            .bind(self.tenant.tenant_id().as_str())
-            .bind(&params.task_id)
-            .bind(params.feedback_type.to_string())
-            .bind(&params.question)
-            .bind(&options_json)
-            .bind(&attachments_json)
-            .bind(&context_json)
-            .bind(&params.session_id)
-            .bind(&params.content_dir)
-            .bind(&params.timeout)
-            .bind(&now)
-            .bind(&now)
-            .bind(&params.expires_at)
-            .fetch_one(self.pool)
-            .await?;
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(&params.task_id)
+        .bind(params.feedback_type.to_string())
+        .bind(&params.question)
+        .bind(&options_json)
+        .bind(&attachments_json)
+        .bind(&context_json)
+        .bind(&params.session_id)
+        .bind(&params.content_dir)
+        .bind(&params.timeout)
+        .bind(&now)
+        .bind(&now)
+        .bind(&params.expires_at)
+        .fetch_one(self.pool)
+        .await?;
 
-            row.try_get(0)?
-        };
-        let id = FeedbackRequestId(id);
-        self.get(id)
-            .await?
-            .ok_or_else(|| crate::Error::generic("Failed to retrieve created feedback request"))
+        Self::map_row(&row)
     }
 
     /// Get a feedback request by its ID.
