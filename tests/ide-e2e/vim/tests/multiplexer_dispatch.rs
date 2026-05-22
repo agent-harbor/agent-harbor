@@ -559,9 +559,20 @@ fn prepare_workspace(root: &Path, name: &str) -> Result<PathBuf> {
 }
 
 fn short_socket_dir(prefix: &str) -> Result<PathBuf> {
-    let base = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/dev/shm"));
+    let base = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+        if cfg!(target_os = "linux") {
+            std::env::var("UID")
+                .map(|uid| PathBuf::from(format!("/run/user/{uid}")))
+                .ok()
+                .filter(|path| path.is_dir())
+                .unwrap_or_else(|| {
+                    std::fs::canonicalize(std::env::temp_dir())
+                        .unwrap_or_else(|_| std::env::temp_dir())
+                })
+        } else {
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+        }
+    });
     let dir = base.join(format!("{prefix}-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)

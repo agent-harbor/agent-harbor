@@ -594,8 +594,23 @@ fn workspace_root(name: &str) -> Result<PathBuf> {
 
 fn configure_short_socket_dir() -> Result<()> {
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-        .or_else(|_| std::env::var("UID").map(|uid| format!("/run/user/{uid}")))
-        .unwrap_or_else(|_| "/dev/shm".to_string());
+        .or_else(|_| {
+            if cfg!(target_os = "linux") {
+                std::env::var("UID")
+                    .map(|uid| format!("/run/user/{uid}"))
+                    .ok()
+                    .filter(|path| std::path::Path::new(path).is_dir())
+                    .ok_or(std::env::VarError::NotPresent)
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        })
+        .unwrap_or_else(|_| {
+            std::fs::canonicalize(std::env::temp_dir())
+                .unwrap_or_else(|_| std::env::temp_dir())
+                .to_string_lossy()
+                .into_owned()
+        });
     let socket_dir = PathBuf::from(runtime_dir).join("ahs");
     std::fs::create_dir_all(&socket_dir)
         .with_context(|| format!("creating {}", socket_dir.display()))?;
