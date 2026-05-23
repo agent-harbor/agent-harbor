@@ -1,6 +1,15 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Windows: the FFI library only has a real socket implementation on Unix —
+// `crates/libah-expected-events-notifier/src/lib.rs` defines
+// `type NotifierSocket = std::os::unix::net::UnixStream` on Unix and a
+// stub `std::io::Cursor<Vec<u8>>` on Windows, with the corresponding
+// `connect_socket` returning `ErrorKind::Unsupported`. These integration
+// tests stand up a `UnixListener` and round-trip real bytes, so they
+// cannot pass on Windows until a Named-Pipe (or AF_UNIX/SOCK_STREAM
+// Windows backend) is wired through both the library and the test
+// helper. Re-enable once a Windows transport lands.
 #![cfg(unix)]
 
 //! Integration tests for the expected events notifier FFI library.
