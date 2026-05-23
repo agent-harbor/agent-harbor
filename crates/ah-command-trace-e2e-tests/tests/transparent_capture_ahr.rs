@@ -34,6 +34,7 @@ use tokio_rustls::{
 const RECORD_TIMEOUT: Duration = Duration::from_secs(45);
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN_ACCEPT_TIMEOUT: Duration = Duration::from_millis(800);
+const LOOPBACK_UPSTREAM_HOST: &str = "127.0.0.1";
 
 fn isolated_agent_harbor_dirs(root: &Path) -> (PathBuf, PathBuf) {
     let fake_home = root.join(".test-home");
@@ -217,7 +218,7 @@ async fn run_transparent_ahr_case(
     let upstream_leaf = issue_server_certificate(
         &upstream_ca.cert_pem,
         &upstream_ca.key_pem,
-        &["localhost".to_string()],
+        &[LOOPBACK_UPSTREAM_HOST.to_string()],
     )
     .expect("issue upstream leaf");
     let upstream_ca_path = temp.path().join(format!("{}-upstream-ca.pem", case.agent));
@@ -236,8 +237,9 @@ async fn run_transparent_ahr_case(
     let (backend_addr, mut backend_rx) = start_backend_http(case.response_body.as_bytes()).await;
 
     let route = format!(
-        "{}=https://localhost:{},backend=http://127.0.0.1:{}",
+        "{}=https://{}:{},backend=http://127.0.0.1:{}",
         case.origin_host,
+        LOOPBACK_UPSTREAM_HOST,
         upstream_addr.port(),
         backend_addr.port()
     );
