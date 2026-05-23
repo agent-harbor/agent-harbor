@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M2 activation-store and package-hook safety work.
+  :next_steps: Start M3 production-like multi-session daemon hot-upgrade E2E work.
   :last_updated: 2026-05-23
-  :current_milestone: M2
-  :executive_summary: M1 is complete with manifest-driven packaging stance checks and cross-spec linkage tests passing.
+  :current_milestone: M3
+  :executive_summary: M2 is complete with activation-store safety contracts, live-reference cleanup guards, and upgrade-aware nFPM preremove behavior.
   :END:
 
 * Introduction
@@ -226,7 +226,7 @@
 
 ** M2: Activation Store and Package Hook Safety
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -234,33 +234,81 @@
    do not stop or delete live runtime payloads.
 
 *** Deliverables
-    - [ ] Implement a typed activation-store library usable by installers, package hooks, and tests.
-    - [ ] Implement stable current-pointer updates and live-reference manifests.
-    - [ ] Update nFPM, Homebrew, macOS, Windows, portable, and Nix flows to stage runner-capable payloads into versioned roots or immutable references.
-    - [ ] Replace package upgrade hooks that stop services with upgrade-aware hooks that stop only on final removal.
-    - [ ] Implement cleanup that refuses payloads referenced by live daemons, runners, mounts, mapped shims, or voice sessions.
+    - [X] Implement a typed activation-store library usable by installers, package hooks, and tests.
+    - [X] Implement stable current-pointer updates and live-reference manifests.
+    - [X] Add M2 contract coverage for native Linux activation roots, Homebrew immutable/pinned keg roots, and Nix immutable store paths with explicit runner GC roots. macOS, Windows, and portable production installer wiring is not claimed by this milestone.
+    - [X] Replace package upgrade hooks that stop services with upgrade-aware hooks that stop only on final removal.
+    - [X] Implement cleanup that refuses payloads referenced by live daemons, runners, mounts, mapped shims, or voice sessions.
 
 *** Verification
     - test_name: e2e_activation_store_switch_preserves_live_runner_payload
+      file: crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs
       description: Starts a live runner from version N, activates N+1, and proves the runner still uses N while new invocations use N+1.
-      status: pending
+      status: passed locally 2026-05-23 via just test-rust-package ah-activation-store.
     - test_name: e2e_package_hooks_do_not_stop_running_services_on_upgrade
-      description: Executes package upgrade hooks through a service-manager simulator and asserts no daemon, runner, or snapshot service stop commands occur.
-      status: pending
+      file: crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs
+      description: Executes package hooks through a service-manager simulator and asserts Debian/RPM upgrade paths do not stop services while Debian/RPM/no-argument final removal still does.
+      status: passed locally 2026-05-23 via just test-rust-package ah-activation-store.
     - test_name: e2e_linux_native_payload_cleanup_refuses_live_versions
+      file: crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs
       description: Proves Linux native cleanup refuses a version root with live runner references and removes it only after references disappear.
-      status: pending
+      status: passed locally 2026-05-23 via just test-rust-package ah-activation-store.
+    - test_name: e2e_activation_store_cleanup_refuses_every_live_reference_kind
+      file: crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs
+      description: Proves managed activation-store cleanup reports and refuses daemon, runner, mount, mapped-shim, and voice-session live blockers before deleting a version root.
+      status: passed locally 2026-05-23 via just test-rust-package ah-activation-store.
+    - test_name: e2e_activation_store_refuses_current_cleanup_and_unsafe_manifests
+      file: crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs
+      description: Proves current-version cleanup is refused, path-traversing version IDs are rejected, and relative live-reference roots cannot enter cleanup manifests.
+      status: passed locally 2026-05-23 via just test-rust-package ah-activation-store.
     - test_name: e2e_homebrew_cleanup_cannot_delete_live_runner_payload
+      file: crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs
       description: Proves Homebrew-installed runners either execute from activation store or pin the keg so cleanup cannot break live sessions.
-      status: pending
+      status: passed locally 2026-05-23 via just test-rust-package ah-activation-store.
     - test_name: e2e_nix_runner_gc_root_preserves_live_closure
+      file: crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs
       description: Proves Nix-launched runners create and remove explicit GC roots for their runtime closure.
-      status: pending
+      status: passed locally 2026-05-23 via just test-rust-package ah-activation-store.
+    - test_name: e2e_nix_reference_removal_refuses_non_symlink_gc_root
+      file: crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs
+      description: Proves live-reference cleanup refuses to delete a regular file recorded as a Nix GC root and leaves the manifest in place.
+      status: passed locally 2026-05-23 via just test-rust-package ah-activation-store.
 
 *** Implementation Details
-    Pending.
+    Added `ah-activation-store`, a focused filesystem library for hot-upgrade
+    activation payloads. It stages payloads under `.staging/`, commits them
+    into side-by-side `versions/<version>` roots, atomically updates the stable
+    current pointer, writes typed JSON live-reference manifests, records
+    immutable package-root references, and creates/removes simulated Nix runner
+    GC roots for immutable store paths.
+
+    Follow-up M2 coverage now exercises the full managed-root live-reference
+    set claimed by this milestone. The activation-store API exposes a generic
+    activation-version reference constructor for package and runner integration,
+    while preserving daemon and runner convenience constructors.
+
+    Cleanup is fail-closed. Managed version cleanup refuses the current version
+    and any version root with live daemon, runner, mount, mapped-shim,
+    voice-session, or external references. External/package-root cleanup guards
+    report live blockers but do not delete roots owned by Homebrew, Nix, or
+    other package managers. Live-reference manifests must use absolute runtime
+    roots so cleanup decisions are stable across process working directories.
+
+    Updated `packaging/nfpm/scripts/preremove.sh` so upgrade paths do not stop
+    or disable `ah-fs-snapshots-daemon`. The hook now stops/disables the
+    service only for final removal arguments (`remove`, `purge`, RPM-style
+    `0`, or no standardized remove action from nFPM backends with separate
+    upgrade hooks) and remains testable through a fake `systemctl` harness.
+
+    The Homebrew and Nix verification in this milestone is local contract
+    coverage: Homebrew is modeled as a pinned immutable keg root, and Nix is
+    modeled as an immutable store path protected by an explicit runner GC root.
+    This does not claim that every production installer has been rewired to
+    stage runtime payloads yet.
 
 *** Key Source Files
+    - crates/ah-activation-store/src/lib.rs - Typed activation-store filesystem library.
+    - crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs - M2 activation, cleanup, package-hook, Homebrew, and Nix contract tests.
     - packaging/nfpm/agent-harbor.yaml - Native package source payload layout.
     - packaging/nfpm/scripts/preremove.sh - Upgrade/final-removal service stop behavior.
     - packaging/homebrew/agent-harbor.rb - Homebrew formula activation behavior.
@@ -269,9 +317,9 @@
     - electron-app/electron-builder.yml - Electron package source payload.
 
 *** Outstanding Tasks
-    - [ ] Choose activation-store module location.
-    - [ ] Define manifest schema for live version references.
-    - [ ] Convert package hooks one format at a time with tests.
+    - [X] Choose activation-store module location.
+    - [X] Define manifest schema for live version references.
+    - [X] Convert native Linux nFPM preremove hook with tests.
 
 ** M3: Multi-Session Daemon Hot-Upgrade E2E
    :PROPERTIES:

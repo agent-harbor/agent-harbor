@@ -31,6 +31,7 @@ members = [
   "crates/agentfs-winfsp-host",
   "crates/ah-access-pointd",
   "crates/ah-acp-bridge",
+  "crates/ah-activation-store",
   "crates/ah-admin-api",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
@@ -233,6 +234,7 @@ agentfs-test-helper = { path = "./crates/agentfs-test-helper" }
 agentfs-winfsp-host = { path = "./crates/agentfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
+ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-cli = { path = "./crates/ah-cli" }

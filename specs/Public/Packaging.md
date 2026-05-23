@@ -211,9 +211,12 @@ The following repository paths do not yet satisfy the hot-upgrade layout:
 
 - `packaging/nfpm/agent-harbor.yaml` installs binaries directly into
   `/usr/bin`. It needs a stable launcher plus activation-store payload staging.
-- `packaging/nfpm/scripts/preremove.sh` currently stops
-  `ah-fs-snapshots-daemon` unconditionally. It must stop only on final removal,
-  not package upgrade.
+- `packaging/nfpm/scripts/preremove.sh` is upgrade-aware and stops
+  `ah-fs-snapshots-daemon` only for final package removal, including Debian
+  `remove`, RPM `0`, and nFPM backends that do not pass a standardized removal
+  action. Native Linux package post-install activation into
+  `/var/lib/agent-harbor/versions` still needs to be wired before native
+  packages can claim full interruption-free daemon hot upgrades.
 - `install/install-native.sh` removes an existing
   `/Applications/Agent Harbor.app` before copying the new app bundle. It must
   switch to side-by-side app or activation-store staging before claiming
