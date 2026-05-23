@@ -373,23 +373,28 @@ fn test_null_byte_injection_blocked() {
 /// @tag integration
 #[test]
 fn test_symlink_escape_detection() {
-    use ci_skip_tracker::skip_void;
     use std::fs;
 
-    // Use the test filesystem to avoid writing to system temp directories.
-    // This ensures tests write to a known location that is regularly cleaned up.
-    let test_root = match ah_cli::test_config::get_preferred_test_filesystem_root() {
-        Some(root) => root,
-        None => {
-            skip_void!("Test filesystem not available - run `just create-test-filesystems`");
-        }
+    // Prefer the shared test filesystem (created by `just
+    // create-test-filesystems`) when it is available, so test artifacts
+    // land on the dedicated ZFS/Btrfs root that the test infrastructure
+    // can clean up. Fall back to the OS temp directory otherwise — this
+    // test only exercises symlink-resolution behaviour in
+    // `validate_workspace_path`, which is independent of the backing
+    // filesystem. The system temp dir works fine on Windows / macOS /
+    // Linux dev environments that do not have the shared test pool.
+    let temp = if let Some(test_root) = ah_cli::test_config::get_preferred_test_filesystem_root()
+    {
+        tempfile::Builder::new()
+            .prefix("symlink_escape_test_")
+            .tempdir_in(&test_root)
+            .expect("create temp dir in test filesystem")
+    } else {
+        tempfile::Builder::new()
+            .prefix("symlink_escape_test_")
+            .tempdir()
+            .expect("create temp dir")
     };
-
-    // Create a unique temp directory inside the test filesystem for this test run
-    let temp = tempfile::Builder::new()
-        .prefix("symlink_escape_test_")
-        .tempdir_in(&test_root)
-        .expect("create temp dir in test filesystem");
     let temp_path = temp.path().to_path_buf();
 
     // Create allowed workspace
