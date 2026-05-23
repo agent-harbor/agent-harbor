@@ -239,14 +239,37 @@ mod tests {
     use tokio_util::codec::LinesCodec;
 
     /// Helper to create a mock SharedAgentProcess for testing
+    ///
+    /// `kill_on_drop(true)` is essential here: without it, the spawned
+    /// `sleep 1000` (or its Windows equivalent `cmd /C ping -n 1000 ...`)
+    /// outlives the test, nextest flags it as a LEAK, and on Windows the
+    /// grandchild may persist for the full 1000-second timeout.
     fn create_mock_process() -> Arc<SharedAgentProcess> {
         use tokio::process::Command;
         use tokio_util::codec::FramedWrite;
 
-        // Spawn a simple no-op process for testing
+        // Spawn a long-sleep process for testing. We use a process that
+        // accepts stdin so we can wire up the stdin_writer the wrapper needs.
+        #[cfg(unix)]
         let mut child = Command::new("sleep")
             .arg("1000")
             .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Failed to spawn test process");
+
+        // On Windows we use `ping` directly (not via `cmd /C`) so we have a
+        // single process whose direct termination cleans everything up.
+        // `cmd /C ping` would leave `ping.exe` as a grandchild that
+        // `kill_on_drop` (which only calls TerminateProcess on the direct
+        // child cmd.exe) would NOT reap.
+        #[cfg(windows)]
+        let mut child = Command::new("ping")
+            .args(["-n", "1000", "127.0.0.1"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .expect("Failed to spawn test process");
 

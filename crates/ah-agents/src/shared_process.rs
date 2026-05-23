@@ -531,16 +531,45 @@ mod tests {
     use serde_json::json;
     use tokio::process::Command;
 
+    /// Spawn a short-lived child process for tests that just need a valid
+    /// `Child` + stdin handle.
+    ///
+    /// `kill_on_drop(true)` is critical: nextest flags any child process that
+    /// outlives the test as a LEAK. On Windows we use `ping` directly (not
+    /// via `cmd /C`) so the direct child is the only process — `cmd /C ping`
+    /// would leave `ping.exe` as a grandchild that `kill_on_drop`
+    /// (TerminateProcess on the direct child only) cannot reap.
+    fn spawn_short_sleep() -> tokio::process::Child {
+        #[cfg(unix)]
+        {
+            Command::new("sleep")
+                .arg("1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn sleep")
+        }
+        #[cfg(windows)]
+        {
+            // `-w 1` sets a 1 ms per-ping timeout and `-n 60` ensures the
+            // process lives long enough to complete the test even on a slow
+            // box.  `kill_on_drop(true)` reaps it when the wrapper is dropped.
+            Command::new("ping")
+                .args(["-n", "60", "-w", "1", "127.0.0.1"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn ping")
+        }
+    }
+
     /// Verifies session add/remove and count tracking.
     #[tokio::test]
     async fn test_session_management() {
-        // Spawn a simple process (sleep is available on Unix systems)
-        let mut child = Command::new("sleep")
-            .arg("1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = spawn_short_sleep();
 
         let stdin = child.stdin.take().expect("stdin");
         let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
@@ -570,12 +599,7 @@ mod tests {
     /// Verifies activity timestamp updates correctly.
     #[tokio::test]
     async fn test_activity_tracking() {
-        let mut child = Command::new("sleep")
-            .arg("1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = spawn_short_sleep();
 
         let stdin = child.stdin.take().expect("stdin");
         let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
@@ -595,12 +619,7 @@ mod tests {
     /// Verifies pending request registration and completion.
     #[tokio::test]
     async fn test_pending_request_tracking() {
-        let mut child = Command::new("sleep")
-            .arg("1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = spawn_short_sleep();
 
         let stdin = child.stdin.take().expect("stdin");
         let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
@@ -633,12 +652,7 @@ mod tests {
     /// Verifies request-to-session mapping registration and retrieval.
     #[tokio::test]
     async fn test_request_session_mapping() {
-        let mut child = Command::new("sleep")
-            .arg("1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = spawn_short_sleep();
 
         let stdin = child.stdin.take().expect("stdin");
         let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
@@ -662,12 +676,7 @@ mod tests {
     /// Verifies command key stored and retrieved correctly.
     #[tokio::test]
     async fn test_command_key() {
-        let mut child = Command::new("sleep")
-            .arg("1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = spawn_short_sleep();
 
         let stdin = child.stdin.take().expect("stdin");
         let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
@@ -680,12 +689,7 @@ mod tests {
     /// Verifies stdout can be taken once and returns None after.
     #[tokio::test]
     async fn test_take_stdout() {
-        let mut child = Command::new("sleep")
-            .arg("1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = spawn_short_sleep();
 
         let stdin = child.stdin.take().expect("stdin");
         let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
