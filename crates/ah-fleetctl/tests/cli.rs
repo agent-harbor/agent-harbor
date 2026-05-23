@@ -85,9 +85,6 @@ fn exec_emits_request_and_outcome() -> Result<()> {
 /// ensuring flags can override env vars and env vars can override repo-level settings.
 #[test]
 fn config_precedence_respects_flag_over_env_over_repo() -> Result<()> {
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Real exec shells out via WSL which is not available on Windows CI");
-    }
 
     let tmp = TempDir::new()?;
     let repo = tmp.path().join("repo");
