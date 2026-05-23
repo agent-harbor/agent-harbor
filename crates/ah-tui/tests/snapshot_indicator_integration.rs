@@ -66,6 +66,7 @@ const CODEX_ALL_EVENTS_PROMPT: &str = "Create a data validation module for the p
 const CURSOR_ALL_EVENTS_PROMPT: &str =
     "Create a file named test.txt with content hello, then update it to hello cursor";
 const OPENCODE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
+const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(240);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkspaceBinary {
@@ -2842,39 +2843,14 @@ async fn wait_for_headless_structural_snapshot_validation(
     let deadline = Instant::now() + timeout;
 
     loop {
-        let result = (|| -> anyhow::Result<()> {
-            let state = replay_terminal_state_from_recording(recording_path)?;
-            let observed_snapshot_count = state.all_snapshots().len();
-            anyhow::ensure!(
-                observed_snapshot_count >= expected_min_snapshots,
-                "AHR replay for headless {agent_name} recording {} should contain at least {} snapshots, found {}",
-                recording_path.display(),
-                expected_min_snapshots,
-                observed_snapshot_count
-            );
-
-            if let Some(validation) = shim_trace_validation {
-                let trace_log_path = trace_log_path.with_context(|| {
-                    format!("{agent_name} requested shim trace validation without a trace log path")
-                })?;
-                validate_shim_trace_log(
-                    trace_log_path,
-                    expected_min_snapshots,
-                    observed_snapshot_count,
-                    validation,
-                )?;
-            }
-
-            if let Some(validation) = recording_position_validation {
-                validate_recording_snapshot_positions(
-                    recording_path,
-                    expected_min_snapshots,
-                    validation,
-                )?;
-            }
-
-            Ok(())
-        })();
+        let result = validate_headless_structural_snapshot(
+            agent_name,
+            recording_path,
+            trace_log_path,
+            expected_min_snapshots,
+            shim_trace_validation,
+            recording_position_validation,
+        );
 
         match result {
             Ok(()) => return Ok(()),
@@ -2891,6 +2867,93 @@ async fn wait_for_headless_structural_snapshot_validation(
             }
         }
     }
+}
+
+async fn wait_for_headless_structural_snapshot_validation_with_output_pump(
+    agent_name: &str,
+    h: &mut TestHarness,
+    expected_min_snapshots: usize,
+    shim_trace_validation: Option<ShimTraceValidation>,
+    recording_position_validation: Option<RecordingPositionValidation>,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        shim_trace_validation.is_some() || recording_position_validation.is_some(),
+        "{agent_name} produced no live viewer render, but no structural trace or replay validation is configured"
+    );
+
+    let recording_path = h.recording_path.clone().with_context(|| {
+        format!("{agent_name} requested headless structural validation without an AHR path")
+    })?;
+    let trace_log_path = h.trace_log_path.clone();
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if let Err(err) = h.recorder.drain_output(50).await {
+            eprintln!("headless structural validation output drain failed: {err:#}");
+        }
+
+        let result = validate_headless_structural_snapshot(
+            agent_name,
+            &recording_path,
+            trace_log_path.as_deref(),
+            expected_min_snapshots,
+            shim_trace_validation,
+            recording_position_validation,
+        );
+
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) if Instant::now() >= deadline => {
+                anyhow::bail!(
+                    "timed out after {:?} waiting for headless {} recording {} to pass structural snapshot validation while draining output: {err:#}",
+                    timeout,
+                    agent_name,
+                    recording_path.display()
+                );
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+}
+
+fn validate_headless_structural_snapshot(
+    agent_name: &str,
+    recording_path: &Path,
+    trace_log_path: Option<&Path>,
+    expected_min_snapshots: usize,
+    shim_trace_validation: Option<ShimTraceValidation>,
+    recording_position_validation: Option<RecordingPositionValidation>,
+) -> anyhow::Result<()> {
+    let state = replay_terminal_state_from_recording(recording_path)?;
+    let observed_snapshot_count = state.all_snapshots().len();
+    anyhow::ensure!(
+        observed_snapshot_count >= expected_min_snapshots,
+        "AHR replay for headless {agent_name} recording {} should contain at least {} snapshots, found {}",
+        recording_path.display(),
+        expected_min_snapshots,
+        observed_snapshot_count
+    );
+
+    if let Some(validation) = shim_trace_validation {
+        let trace_log_path = trace_log_path.with_context(|| {
+            format!("{agent_name} requested shim trace validation without a trace log path")
+        })?;
+        validate_shim_trace_log(
+            trace_log_path,
+            expected_min_snapshots,
+            observed_snapshot_count,
+            validation,
+        )?;
+    }
+
+    if let Some(validation) = recording_position_validation {
+        validate_recording_snapshot_positions(recording_path, expected_min_snapshots, validation)?;
+    }
+
+    Ok(())
 }
 
 fn validate_claude_hook_snapshots(
@@ -5543,6 +5606,31 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
     let force_non_interactive = config.force_non_interactive;
     let mut h = TestHarness::start_agent(config, 120, 40).await?;
 
+    if force_non_interactive
+        && (shim_trace_validation.is_some() || recording_position_validation.is_some())
+    {
+        eprintln!(
+            "{} runs headless in non-interactive mode; validating AHR/trace output directly",
+            agent_name
+        );
+        wait_for_headless_structural_snapshot_validation_with_output_pump(
+            &agent_name,
+            &mut h,
+            expected_min_snapshots,
+            shim_trace_validation,
+            recording_position_validation,
+            HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
+        )
+        .await?;
+        validate_transparent_recording_if_needed(
+            transparent_request_capture,
+            &agent_name,
+            h.recording_path.as_deref(),
+        )?;
+        h.shutdown().await;
+        return Ok(());
+    }
+
     // Wait for TUI to render with status bar visible.
     let status_bar_found = match h.wait_for_status_bar().await {
         Ok(found) => found,
@@ -5561,7 +5649,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 expected_min_snapshots,
                 shim_trace_validation,
                 recording_position_validation,
-                Duration::from_secs(120),
+                HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
             )
             .await?;
             validate_transparent_recording_if_needed(
@@ -5589,7 +5677,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 expected_min_snapshots,
                 shim_trace_validation,
                 recording_position_validation,
-                Duration::from_secs(120),
+                HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
             )
             .await?;
             validate_transparent_recording_if_needed(

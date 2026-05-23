@@ -123,12 +123,6 @@ test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# Snapshot indicator scenarios spawn real agent CLIs and nested command-trace
-# workloads; keep the binary serialized under the workspace-wide run.
-filter = 'package(ah-tui) & binary(snapshot_indicator_integration)'
-test-group = 'snapshot-indicator-heavy'
-
-[[profile.default.overrides]]
 filter = 'package(ah-tui) & binary(remote_smoke_tests)'
 test-group = 'manual-remote-smoke'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
@@ -492,6 +486,14 @@ package(ah-mux) & (
 '''
 test-group = 'pty-terminal-sessions'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Keep this after the broad PTY override so snapshot indicator scenarios stay
+# serialized and have enough time for nested real-agent work before the durable
+# AHR stream reaches the expected tool boundary count.
+filter = 'package(ah-tui) & binary(snapshot_indicator_integration)'
+test-group = 'snapshot-indicator-heavy'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The editor E2E suites drive real Emacs/Neovim instances and terminal

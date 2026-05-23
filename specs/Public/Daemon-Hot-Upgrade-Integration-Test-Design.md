@@ -17,6 +17,15 @@ wire protocol, filesystem isolation, package activation logic, and installer
 hook behavior run as production code or through package-faithful local
 simulators.
 
+## Related Specs
+
+The daemon handoff architecture is specified in
+[Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md). Package payload layout and
+component upgrade stance are specified in
+[Packaging.md](Packaging.md#packaged-component-upgrade-stance). This document
+defines the production-like tests that prove those two specifications match the
+packaged behavior.
+
 ## Non-Negotiable Test Rules
 
 - No ignored tests, new graceful skips, weakened assertions, or substring-only

@@ -36,6 +36,14 @@ The daemon owns coordination, persistence, REST/ACP/control listeners, and
 subscriptions. This makes daemon replacement a reconnection problem rather
 than a process-transplant problem.
 
+## Related Specs
+
+Package payload and activation-store requirements are normative in
+[Packaging.md](Packaging.md#upgrade-compatible-runtime-layout), especially the
+[Packaged Component Upgrade Stance](Packaging.md#packaged-component-upgrade-stance)
+table. Production-like validation requirements are specified in
+[Daemon-Hot-Upgrade-Integration-Test-Design.md](Daemon-Hot-Upgrade-Integration-Test-Design.md).
+
 ## Prior Art
 
 The design follows established hot-restart patterns, with adjustments for

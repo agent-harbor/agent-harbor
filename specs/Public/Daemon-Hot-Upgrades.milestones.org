@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Run the independent M0 review before starting M1.
+  :next_steps: Start M2 activation-store and package-hook safety work.
   :last_updated: 2026-05-23
-  :current_milestone: M0
-  :executive_summary: Planning is complete and M0 has restored the Rust test, lint, and pre-commit suite; independent review remains before hot-upgrade implementation starts.
+  :current_milestone: M2
+  :executive_summary: M1 is complete with manifest-driven packaging stance checks and cross-spec linkage tests passing.
   :END:
 
 * Introduction
@@ -129,7 +129,7 @@
 
 ** M1: Finalize Upgrade Strategy and Component Inventory
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
@@ -137,32 +137,92 @@
    inventory synchronized with package manifests and the hot-upgrade design.
 
 *** Deliverables
-    - [ ] Keep `Packaging.md` component upgrade stance synchronized with every component in Nix, nFPM, Homebrew, Electron, Windows, portable, and Docker packaging.
-    - [ ] Add a manifest-driven package inventory test that fails when a runner-capable payload lacks an upgrade stance.
-    - [ ] Add a spec linkage test proving the hot-upgrade design references the production-like integration test design.
-    - [ ] Update this milestone with any component stance corrections discovered during implementation.
+    - [X] Keep `Packaging.md` component upgrade stance synchronized with every component in Nix, nFPM, Homebrew, Electron, Windows, portable, and Docker packaging.
+    - [X] Add a manifest-driven package inventory test that fails when a runner-capable payload lacks an upgrade stance.
+    - [X] Add a spec linkage test proving the hot-upgrade design references the production-like integration test design.
+    - [X] Update this milestone with any component stance corrections discovered during implementation.
 
 *** Verification
     - test_name: verify_hot_upgrade_component_stance_is_complete
+      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
       description: Compares package manifests to the documented component stance and fails for missing upgrade policies.
-      status: pending
+      status: passed locally 2026-05-23 via just test-rust-single.
     - test_name: verify_hot_upgrade_test_design_links_architecture
+      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
       description: Verifies the hot-upgrade spec, packaging spec, and integration-test design cross-reference each other.
-      status: pending
+      status: passed locally 2026-05-23 via just test-rust-single.
+    - test_name: unknown_executable_and_hook_payloads_are_not_silently_filtered
+      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
+      description: Proves new executable payloads and lifecycle hooks fail closed until documented or explicitly classified.
+      status: passed locally 2026-05-23 via just test-rust-single.
+    - test_name: unknown_portable_payloads_are_discovered_from_manifests
+      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
+      description: Proves portable Nix runCommand and symlinkJoin payloads are discovered from manifests rather than a fixed allowlist.
+      status: passed locally 2026-05-23 via just test-rust-single.
+    - test_name: unknown_docker_payloads_are_discovered_from_copy_to_root
+      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
+      description: Proves Docker copyToRoot runtime payloads are discovered from the image manifest rather than a fixed allowlist.
+      status: passed locally 2026-05-23 via just test-rust-single.
+    - test_name: test_instance_id_matches_static_id
+      file: crates/ah-mux/src/tilix.rs
+      description: Keeps the Tilix ID consistency regression test independent of whether Tilix is installed on the test host.
+      status: passed locally 2026-05-23 via just test-rust-single.
+    - test_name: snapshot_indicator_codex_agent_start_transparent_request_capture
+      file: crates/ah-tui/tests/snapshot_indicator_integration.rs
+      description: Proves headless transparent request-capture snapshot validation drains runner output until the durable AHR stream contains the required tool-boundary snapshots.
+      status: passed locally 2026-05-23 via just test-rust-single.
 
 *** Implementation Details
-    Pending.
+    Added a manifest-driven Rust integration test in `ah-status-lint` that
+    scans the packaged payload surface for Nix, nFPM, Homebrew, Electron,
+    Windows installer, portable/AppImage, and Docker packaging. The test maps
+    runner-capable and lifecycle-sensitive payloads to the
+    `Packaging.md` Packaged Component Upgrade Stance table, verifies each row
+    has a non-empty upgrade stance, and fails when the table does not name the
+    packaging channel that ships the component.
+
+    The first run exposed stale stance coverage for portable `agentfs-fuse`,
+    portable and Docker `ah-fs-snapshots-daemon`, portable and nFPM bundled AI
+    tools, portable sandbox tools, and nFPM Electron assets. `Packaging.md` now
+    names those channels explicitly and adds stance rows for package hooks,
+    installer scripts, fleet follower payloads, Nix/Docker server services, and
+    Node.js runtime ownership.
+
+    Follow-up review found that portable and Docker extraction were still too
+    dependent on known component names. The inventory test now parses portable
+    Nix derivations, portable shell package scripts, and Docker `copyToRoot`
+    path lists so newly added payloads stay visible and fail closed until their
+    upgrade stance is reviewed.
+
+    The linkage test now proves `Daemon-Hot-Upgrades.md`, `Packaging.md`, and
+    `Daemon-Hot-Upgrade-Integration-Test-Design.md` cross-reference each other
+    so future edits cannot separate the architecture, package contract, and
+    production-like test design.
+
+    The review run also exposed two full-suite regressions from recently merged
+    work: a Tilix ID unit test that did no assertion when Tilix was absent, and
+    a headless snapshot request-capture scenario that could stop draining
+    output before the durable AHR stream reached the required snapshot count.
+    M1 fixes both without weakening assertions or adding skips.
 
 *** Key Source Files
     - specs/Public/Packaging.md - Normative packaged component upgrade stance.
     - specs/Public/Daemon-Hot-Upgrades.md - Daemon handoff and runner adoption strategy.
     - specs/Public/Daemon-Hot-Upgrade-Integration-Test-Design.md - Production-like test design.
+    - crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs - Manifest-driven package stance and spec-linkage tests.
     - packaging/nfpm/agent-harbor.yaml - Native Linux full package manifest.
+    - packaging/nfpm/agent-harbor-cli.yaml - Native Linux CLI package manifest.
+    - packaging/nfpm/agent-harbor-fs.yaml - Native Linux AgentFS package manifest.
+    - packaging/nfpm/agent-harbor-ai-tools.yaml - Native Linux bundled agent package manifest.
+    - packaging/homebrew/agent-harbor.rb - Homebrew formula payload manifest.
+    - packaging/homebrew/agent-harbor.rb.cask - Homebrew cask payload manifest.
+    - nix/packages.nix - Nix package, portable, and Docker payload definitions.
     - electron-app/electron-builder.yml - macOS and Windows Electron package payloads.
 
 *** Outstanding Tasks
-    - [ ] Implement package inventory extraction for each packaging channel.
-    - [ ] Add doc/spec tests that fail on missing hot-upgrade stance coverage.
+    - [X] Implement package inventory extraction for each packaging channel.
+    - [X] Add doc/spec tests that fail on missing hot-upgrade stance coverage.
+    - [X] Add fail-closed regression tests for unknown executable, hook, portable, and Docker payloads.
 
 ** M2: Activation Store and Package Hook Safety
    :PROPERTIES:

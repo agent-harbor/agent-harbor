@@ -444,11 +444,8 @@ mod tests {
     /// Test multiplexer ID method consistency
     #[test]
     fn test_instance_id_matches_static_id() {
-        // Only run if tilix is available
-        if TilixMultiplexer::is_available() {
-            let mux = TilixMultiplexer::new().expect("Failed to create TilixMultiplexer");
-            assert_eq!(mux.id(), TilixMultiplexer::id());
-        }
+        let mux = TilixMultiplexer;
+        assert_eq!(mux.id(), TilixMultiplexer::id());
     }
 
     /// Test availability detection
