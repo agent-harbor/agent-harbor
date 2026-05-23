@@ -292,12 +292,6 @@ async fn e2e_starting_points_local_workflow() {
 ///            increments an external counter.
 #[tokio::test]
 async fn e2e_multi_agent_starting_point_sharing() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!(
-            "Build command uses Unix shell features (cat, /tmp paths) not available on Windows"
-        );
-    }
-
     let log_path = setup_test_log("e2e_multi_agent_starting_point_sharing");
     log_to_file(&log_path, "=== e2e_multi_agent_starting_point_sharing ===");
 
@@ -307,14 +301,23 @@ async fn e2e_multi_agent_starting_point_sharing() {
     let provider = create_provider(work_dir.path());
     let repo_url = repo_dir.path().to_str().unwrap();
 
-    // The external counter file lives in /tmp, outside any workspace or
-    // snapshot, so it persists across build invocations and is NOT captured
-    // in the git snapshot. If the build command ran more than once, the
-    // counter would exceed 1.
-    let counter_file = format!(
-        "/tmp/ah-e2e-build-counter-{}-multi-agent-sharing",
+    // The external counter file lives in the OS temp dir, outside any
+    // workspace or snapshot, so it persists across build invocations and is
+    // NOT captured in the git snapshot. If the build command ran more than
+    // once, the counter would exceed 1.
+    //
+    // We embed the path into a `sh -c` command string (the build provider
+    // shells out via `sh -c`, which on Windows is MSYS bash). MSYS bash
+    // accepts native Windows paths with forward slashes, so normalise the
+    // separators before splicing the path in. Wrap the path in
+    // double-quotes so spaces in user names (`C:\Users\First Last\...`)
+    // don't break the shell parse.
+    let counter_path = std::env::temp_dir().join(format!(
+        "ah-e2e-build-counter-{}-multi-agent-sharing",
         std::process::id()
-    );
+    ));
+    let counter_file = counter_path.to_string_lossy().to_string();
+    let counter_file_for_shell = counter_file.replace('\\', "/");
     // Clean up any stale counter from a previous test run.
     let _ = std::fs::remove_file(&counter_file);
 
@@ -331,7 +334,7 @@ async fn e2e_multi_agent_starting_point_sharing() {
         "Step 1: creating clean build with marker and external counter",
     );
     let build_command = format!(
-        r#"COUNTER_FILE="{counter_file}"; COUNT=$(($(cat "$COUNTER_FILE" 2>/dev/null || echo 0) + 1)); echo $COUNT > "$COUNTER_FILE"; echo "marker-$COUNT" > build-marker.txt"#
+        r#"COUNTER_FILE="{counter_file_for_shell}"; COUNT=$(($(cat "$COUNTER_FILE" 2>/dev/null || echo 0) + 1)); echo $COUNT > "$COUNTER_FILE"; echo "marker-$COUNT" > build-marker.txt"#
     );
     let build_config = BuildConfig {
         build_command,
