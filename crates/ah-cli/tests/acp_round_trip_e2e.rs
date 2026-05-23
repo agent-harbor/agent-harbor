@@ -8,7 +8,10 @@
 use ah_core::task_manager::SessionEvent;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
 use serde_json::Value;
-use std::{path::PathBuf, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn scenario_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -32,6 +35,19 @@ fn create_test_run_dir(test_name: &str) -> PathBuf {
     let test_run_dir = repo_root.join(format!("test-runs/{test_name}_{run_id}"));
     std::fs::create_dir_all(&test_run_dir).expect("create test-runs dir");
     test_run_dir
+}
+
+fn isolated_agent_harbor_dirs(test_run_dir: &Path) -> (PathBuf, PathBuf) {
+    let fake_home = test_run_dir.join(".test-home");
+    let ah_state = test_run_dir.join(".test-ah-state");
+    std::fs::create_dir_all(&fake_home).expect("create isolated test home");
+    std::fs::create_dir_all(&ah_state).expect("create isolated AH_HOME");
+    (fake_home, ah_state)
+}
+
+fn apply_isolated_agent_harbor_env(cmd: &mut Command, test_run_dir: &Path) {
+    let (fake_home, ah_state) = isolated_agent_harbor_dirs(test_run_dir);
+    cmd.env("_AH_TEST_HOME", fake_home).env("AH_HOME", ah_state);
 }
 
 fn parse_task_events_from_stdout(stdout: &str) -> Vec<SessionEvent> {
@@ -108,8 +124,8 @@ fn acp_round_trip_json_normalized() {
     let scenario = scenario_path("acp_round_trip");
     let test_run_dir = create_test_run_dir("acp_round_trip_json_normalized");
 
-    let output = Command::new(&ah_bin)
-        .arg("tui")
+    let mut cmd = Command::new(&ah_bin);
+    cmd.arg("tui")
         .arg("acp-client")
         .arg("--acp-agent-cmd")
         .arg(format!(
@@ -120,9 +136,10 @@ fn acp_round_trip_json_normalized() {
         .arg("--prompt")
         .arg("ping the system")
         .current_dir(&test_run_dir)
-        .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "15000")
-        .output()
-        .expect("failed to run acp client");
+        .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "15000");
+    apply_isolated_agent_harbor_env(&mut cmd, &test_run_dir);
+
+    let output = cmd.output().expect("failed to run acp client");
 
     assert!(
         output.status.success(),
@@ -205,6 +222,7 @@ fn acp_round_trip_recording() {
         .arg("--prompt")
         .arg("ping the system")
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "60000");
+    apply_isolated_agent_harbor_env(&mut cmd, &test_run_dir);
 
     let output = cmd.output().expect("failed to run recorder");
     if !output.status.success() {

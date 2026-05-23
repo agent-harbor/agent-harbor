@@ -35,6 +35,19 @@ const RECORD_TIMEOUT: Duration = Duration::from_secs(45);
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN_ACCEPT_TIMEOUT: Duration = Duration::from_millis(800);
 
+fn isolated_agent_harbor_dirs(root: &Path) -> (PathBuf, PathBuf) {
+    let fake_home = root.join(".test-home");
+    let ah_state = root.join(".test-ah-state");
+    std::fs::create_dir_all(&fake_home).expect("create isolated test home");
+    std::fs::create_dir_all(&ah_state).expect("create isolated AH_HOME");
+    (fake_home, ah_state)
+}
+
+fn apply_isolated_agent_harbor_env(cmd: &mut Command, root: &Path) {
+    let (fake_home, ah_state) = isolated_agent_harbor_dirs(root);
+    cmd.env("_AH_TEST_HOME", fake_home).env("AH_HOME", ah_state);
+}
+
 #[derive(Clone, Copy, Debug)]
 struct AhrCaptureCase {
     agent: &'static str,
@@ -146,28 +159,27 @@ async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
         ("/bin/sh", "-c", "printf no-monitoring")
     };
 
-    let output = timeout(
-        RECORD_TIMEOUT,
-        Command::new(ah)
-            .arg("agent")
-            .arg("record")
-            .arg("--headless")
-            .arg("--no-monitoring")
-            .arg("--out-file")
-            .arg(&ahr_path)
-            .arg("--cols")
-            .arg("120")
-            .arg("--rows")
-            .arg("40")
-            .arg("--")
-            .arg(shell)
-            .arg(shell_flag)
-            .arg(shell_cmd)
-            .output(),
-    )
-    .await
-    .expect("ah record no-monitoring timed out")
-    .expect("run ah record no-monitoring");
+    let mut cmd = Command::new(ah);
+    cmd.arg("agent")
+        .arg("record")
+        .arg("--headless")
+        .arg("--no-monitoring")
+        .arg("--out-file")
+        .arg(&ahr_path)
+        .arg("--cols")
+        .arg("120")
+        .arg("--rows")
+        .arg("40")
+        .arg("--")
+        .arg(shell)
+        .arg(shell_flag)
+        .arg(shell_cmd);
+    apply_isolated_agent_harbor_env(&mut cmd, temp.path());
+
+    let output = timeout(RECORD_TIMEOUT, cmd.output())
+        .await
+        .expect("ah record no-monitoring timed out")
+        .expect("run ah record no-monitoring");
     write_command_log(&log_path, &output);
     assert!(
         output.status.success(),
@@ -230,55 +242,54 @@ async fn run_transparent_ahr_case(
         backend_addr.port()
     );
 
-    let output = timeout(
-        RECORD_TIMEOUT,
-        Command::new(ah)
-            .arg("agent")
-            .arg("record")
-            .arg("--headless")
-            .arg("--out-file")
-            .arg(&ahr_path)
-            .arg("--notification-socket")
-            .arg(&socket_path)
-            .arg("--env")
-            .arg("AH_HTTPS_ORIGIN_CLIENT_INITIAL_DELAY_MS=1000")
-            .arg("--session-id")
-            .arg(format!("transparent-capture-{}", case.agent))
-            .arg("--cols")
-            .arg("120")
-            .arg("--rows")
-            .arg("40")
-            .arg("--")
-            .arg(proxy)
-            .arg("raw-tls-mitm-launch")
-            .arg("--origin")
-            .arg(origin_addr.to_string())
-            .arg("--out-dir")
-            .arg(&out_dir)
-            .arg("--route")
-            .arg(route)
-            .arg("--upstream-ca-cert")
-            .arg(&upstream_ca_path)
-            .arg("--notification-socket")
-            .arg(&socket_path)
-            .arg("--shim")
-            .arg(shim)
-            .arg("--inject-curl-ca")
-            .arg("--")
-            .arg(helper)
-            .arg(origin_addr.to_string())
-            .arg(case.origin_host)
-            .arg("-")
-            .arg("/agent-harbor/non-llm-probe")
-            .arg(case.request_path)
-            .env("AH_TUI_MINIMAL_TERMINAL", "1")
-            .env("AH_CMDTRACE_LOG", "0")
-            .env("STACKABLE_HOOKS_LOG", "0")
-            .output(),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("transparent AHR case {} timed out", case.agent))
-    .unwrap_or_else(|error| panic!("run transparent AHR case {}: {error}", case.agent));
+    let mut cmd = Command::new(ah);
+    cmd.arg("agent")
+        .arg("record")
+        .arg("--headless")
+        .arg("--out-file")
+        .arg(&ahr_path)
+        .arg("--notification-socket")
+        .arg(&socket_path)
+        .arg("--env")
+        .arg("AH_HTTPS_ORIGIN_CLIENT_INITIAL_DELAY_MS=1000")
+        .arg("--session-id")
+        .arg(format!("transparent-capture-{}", case.agent))
+        .arg("--cols")
+        .arg("120")
+        .arg("--rows")
+        .arg("40")
+        .arg("--")
+        .arg(proxy)
+        .arg("raw-tls-mitm-launch")
+        .arg("--origin")
+        .arg(origin_addr.to_string())
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .arg("--route")
+        .arg(route)
+        .arg("--upstream-ca-cert")
+        .arg(&upstream_ca_path)
+        .arg("--notification-socket")
+        .arg(&socket_path)
+        .arg("--shim")
+        .arg(shim)
+        .arg("--inject-curl-ca")
+        .arg("--")
+        .arg(helper)
+        .arg(origin_addr.to_string())
+        .arg(case.origin_host)
+        .arg("-")
+        .arg("/agent-harbor/non-llm-probe")
+        .arg(case.request_path)
+        .env("AH_TUI_MINIMAL_TERMINAL", "1")
+        .env("AH_CMDTRACE_LOG", "0")
+        .env("STACKABLE_HOOKS_LOG", "0");
+    apply_isolated_agent_harbor_env(&mut cmd, temp.path());
+
+    let output = timeout(RECORD_TIMEOUT, cmd.output())
+        .await
+        .unwrap_or_else(|_| panic!("transparent AHR case {} timed out", case.agent))
+        .unwrap_or_else(|error| panic!("run transparent AHR case {}: {error}", case.agent));
     write_command_log(&log_path, &output);
     assert!(
         output.status.success(),

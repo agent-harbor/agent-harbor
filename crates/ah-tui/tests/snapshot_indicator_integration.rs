@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #![cfg(unix)]
-
 // Integration test: eprintln! is appropriate for test diagnostics
 #![allow(clippy::disallowed_methods)]
 

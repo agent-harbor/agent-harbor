@@ -80,6 +80,18 @@ pty-terminal-sessions = { max-threads = 4 }
 # - we just cap parallelism so the host is not flooded with proxy/agent forks
 # during the full-workspace run.
 acp-spawn-heavy = { max-threads = 4 }
+# UltimateTestOrchestrator starts an LLM proxy, an in-process REST server, and
+# follower workspace sync. Its Mutagen-backed setup mutates process/system state
+# enough that concurrent orchestrators can deadlock during workspace sync setup.
+unified-e2e-orchestrator = { max-threads = 1 }
+# The snapshot indicator binary drives full agent sessions, nested tool calls,
+# command tracing, request-capture shims, and live PTY recording. Running several
+# of these scenarios together makes Codex/OpenCode scenarios contend on nested
+# Cargo work and can truncate expected tool-result snapshot sequences.
+snapshot-indicator-heavy = { max-threads = 1 }
+# Manual remote smoke tests launch real REST/mock servers and set their own
+# 90-second orchestration timeout; nextest must not terminate them first.
+manual-remote-smoke = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -88,6 +100,37 @@ acp-spawn-heavy = { max-threads = 4 }
 # under full workspace load. Extend timeout to prevent false timeouts.
 filter = 'package(agentfs) & test(/case_[2345]_/)'
 test-group = 'agentfs-shared-mount'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# ah-starting-point host_fs_agentfs tests exercise a shared AgentFS daemon/FUSE
+# mount, like the AgentFS provider tests above.
+filter = 'package(ah-starting-point) & binary(host_fs_agentfs)'
+test-group = 'agentfs-shared-mount'
+
+[[profile.default.overrides]]
+# UltimateTestOrchestrator owns global env vars and follower workspace sync
+# processes; schedule these tests one at a time across binaries.
+filter = '''
+package(unified-e2e) & (
+  binary(complete_rest_harness)
+  | binary(orchestrator_lifecycle)
+  | binary(ultimate_e2e)
+  | binary(voice_audio_channels)
+)
+'''
+test-group = 'unified-e2e-orchestrator'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Snapshot indicator scenarios spawn real agent CLIs and nested command-trace
+# workloads; keep the binary serialized under the workspace-wide run.
+filter = 'package(ah-tui) & binary(snapshot_indicator_integration)'
+test-group = 'snapshot-indicator-heavy'
+
+[[profile.default.overrides]]
+filter = 'package(ah-tui) & binary(remote_smoke_tests)'
+test-group = 'manual-remote-smoke'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]

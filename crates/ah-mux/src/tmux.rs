@@ -122,9 +122,17 @@ pub fn is_in_ah_tmux() -> bool {
 /// through this helper (or [`tmux_command`], which calls it) instead of a bare
 /// `Command::new("tmux")`.
 pub fn new_tmux_command() -> Command {
-    let mut cmd = Command::new("tmux");
-    #[cfg(windows)]
+    configure_tmux_command(Command::new("tmux"))
+}
+
+#[cfg(windows)]
+fn configure_tmux_command(mut cmd: Command) -> Command {
     cmd.env("MSYS", "noglob");
+    cmd
+}
+
+#[cfg(not(windows))]
+fn configure_tmux_command(cmd: Command) -> Command {
     cmd
 }
 
@@ -1570,7 +1578,9 @@ mod tests {
         /// the guard. Must be called before any tmux session is created so the
         /// socket recorded here matches the one the test operates on.
         fn new() -> Self {
-            Self { socket: resolve_tmux_socket() }
+            Self {
+                socket: resolve_tmux_socket(),
+            }
         }
     }
 
@@ -1634,11 +1644,9 @@ mod tests {
     fn wait_for_pane_marker(pane_target: &str, marker: &str, timeout: Duration) -> String {
         let step = Duration::from_millis(200);
         let deadline = std::time::Instant::now() + timeout;
-        let mut pane_content = String::new();
         loop {
-            let capture =
-                tmux_command().args(["capture-pane", "-t", pane_target, "-p"]).output();
-            pane_content = capture
+            let capture = tmux_command().args(["capture-pane", "-t", pane_target, "-p"]).output();
+            let pane_content = capture
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_default();
             if pane_content.contains(marker) {
@@ -3131,8 +3139,7 @@ mod tests {
         // reliable: under full-suite parallel load on Windows/MSYS2 the shell
         // inside the pane may not have run the `echo` within any fixed window.
         let pane_target = format!("{}:0.0", session_name);
-        let pane_content =
-            wait_for_pane_marker(&pane_target, &marker, Duration::from_secs(10));
+        let pane_content = wait_for_pane_marker(&pane_target, &marker, Duration::from_secs(10));
 
         assert!(
             pane_content.contains(&marker),
@@ -3389,8 +3396,7 @@ esac
         // Nix/direnv) and may be starved under full-suite parallel load, so a
         // fixed sleep is not reliable.
         let pane_target = format!("{}:0.0", session_name);
-        let pane_content =
-            wait_for_pane_marker(&pane_target, &marker, Duration::from_secs(15));
+        let pane_content = wait_for_pane_marker(&pane_target, &marker, Duration::from_secs(15));
 
         assert!(
             pane_content.contains(&marker),

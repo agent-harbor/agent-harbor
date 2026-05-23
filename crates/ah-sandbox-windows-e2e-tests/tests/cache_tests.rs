@@ -423,8 +423,7 @@ mod windows_cache_tests {
             output.status.code()
         );
         assert!(
-            stderr.contains("CreateFileW failed")
-                || stderr.contains("Access is denied"),
+            stderr.contains("CreateFileW failed") || stderr.contains("Access is denied"),
             "helper must report CreateFileW denial. exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
         );

@@ -102,8 +102,7 @@ async fn prewarm_opencode(config_path: &Path, home: &Path, cwd: &Path) -> Result
 
     // Resolve via `which::which` so `Command::new` finds the Windows `.cmd`
     // shim (std doesn't traverse `PATHEXT`).
-    let opencode_path =
-        which::which("opencode-local").context("opencode-local not on PATH")?;
+    let opencode_path = which::which("opencode-local").context("opencode-local not on PATH")?;
     let mut cmd = Command::new(opencode_path);
     cmd.arg("acp")
         .arg("--print-logs")
@@ -197,7 +196,10 @@ fn test_opencode_acp_command_matches_current_cli_and_isolates_xdg_dirs() {
     assert!(command.contains(&format!("XDG_CONFIG_HOME={xdg_config}")));
     assert!(command.contains(&format!("XDG_DATA_HOME={xdg_data}")));
     assert!(command.contains(&format!("XDG_STATE_HOME={xdg_state}")));
-    assert!(command.contains(&format!("OPENCODE_CONFIG={}", config_path.to_string_lossy())));
+    assert!(command.contains(&format!(
+        "OPENCODE_CONFIG={}",
+        config_path.to_string_lossy()
+    )));
     assert!(command.contains("opencode-local acp"));
     assert!(command.contains("--print-logs"));
     assert!(

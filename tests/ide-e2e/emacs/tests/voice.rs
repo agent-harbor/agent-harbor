@@ -576,7 +576,10 @@ fn resolve_workspace_binary(
     if let Ok(configured) = std::env::var(env_name) {
         return Ok(configured);
     }
-    let candidate = repo.join("target").join("debug").join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
+    let candidate = repo
+        .join("target")
+        .join("debug")
+        .join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
     if !candidate.exists() {
         let status = StdCommand::new("cargo")
             .args(["build", "-p", package_name, "--bin", binary_name])

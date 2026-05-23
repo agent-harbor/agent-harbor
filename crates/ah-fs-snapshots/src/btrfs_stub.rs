@@ -46,21 +46,15 @@ impl FsSnapshotProvider for BtrfsProvider {
         _repo: &Path,
         _mode: WorkingCopyMode,
     ) -> Result<PreparedWorkspace> {
-        Err(Error::provider(
-            "Btrfs is not supported on this platform",
-        ))
+        Err(Error::provider("Btrfs is not supported on this platform"))
     }
 
     fn snapshot_now(&self, _ws: &PreparedWorkspace, _label: Option<&str>) -> Result<SnapshotRef> {
-        Err(Error::provider(
-            "Btrfs is not supported on this platform",
-        ))
+        Err(Error::provider("Btrfs is not supported on this platform"))
     }
 
     fn mount_readonly(&self, _snap: &SnapshotRef) -> Result<PathBuf> {
-        Err(Error::provider(
-            "Btrfs is not supported on this platform",
-        ))
+        Err(Error::provider("Btrfs is not supported on this platform"))
     }
 
     fn branch_from_snapshot(
@@ -68,20 +62,14 @@ impl FsSnapshotProvider for BtrfsProvider {
         _snap: &SnapshotRef,
         _mode: WorkingCopyMode,
     ) -> Result<PreparedWorkspace> {
-        Err(Error::provider(
-            "Btrfs is not supported on this platform",
-        ))
+        Err(Error::provider("Btrfs is not supported on this platform"))
     }
 
     fn list_snapshots(&self, _directory: &Path) -> Result<Vec<SnapshotInfo>> {
-        Err(Error::provider(
-            "Btrfs is not supported on this platform",
-        ))
+        Err(Error::provider("Btrfs is not supported on this platform"))
     }
 
     fn cleanup(&self, _token: &str) -> Result<()> {
-        Err(Error::provider(
-            "Btrfs is not supported on this platform",
-        ))
+        Err(Error::provider("Btrfs is not supported on this platform"))
     }
 }

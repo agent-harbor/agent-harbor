@@ -68,7 +68,7 @@ pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
     }
 
     // Try to find the linter binary
-    let linter = find_linter_binary()?;
+    let linter = find_linter_binary(repo_root)?;
 
     let status = std::process::Command::new(&linter).args(&cmd_args).status()?;
 
@@ -118,7 +118,19 @@ fn discover_recursive(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn find_linter_binary() -> anyhow::Result<PathBuf> {
+fn find_linter_binary(repo_root: &Path) -> anyhow::Result<PathBuf> {
+    for var in &[
+        "CARGO_BIN_EXE_ah-status-lint",
+        "CARGO_BIN_EXE_ah_status_lint",
+    ] {
+        if let Ok(path) = std::env::var(var) {
+            let path = PathBuf::from(path);
+            if path.exists() {
+                return Ok(path);
+            }
+        }
+    }
+
     // Try ah-status-lint (current name) or ah-milestone-lint (future name)
     for name in &["ah-status-lint", "ah-milestone-lint"] {
         if let Ok(path) = which::which(name) {
@@ -126,13 +138,43 @@ fn find_linter_binary() -> anyhow::Result<PathBuf> {
         }
     }
 
-    // Try in target/debug and target/release
-    for profile in &["debug", "release"] {
-        let path = PathBuf::from(format!("target/{}/ah-status-lint", profile));
-        if path.exists() {
-            return Ok(path);
+    for dir in linter_search_dirs(repo_root) {
+        for name in linter_binary_names() {
+            let path = dir.join(name);
+            if path.exists() {
+                return Ok(path);
+            }
         }
     }
 
     anyhow::bail!("Linter binary not found. Build it with: cargo build -p ah-status-lint")
+}
+
+fn linter_search_dirs(repo_root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+
+    dirs.push(repo_root.join("target/debug"));
+    dirs.push(repo_root.join("target/release"));
+    dirs.push(PathBuf::from("target/debug"));
+    dirs.push(PathBuf::from("target/release"));
+    dirs
+}
+
+fn linter_binary_names() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &[
+            "ah-status-lint.exe",
+            "ah-milestone-lint.exe",
+            "ah-status-lint",
+            "ah-milestone-lint",
+        ]
+    } else {
+        &["ah-status-lint", "ah-milestone-lint"]
+    }
 }

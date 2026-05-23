@@ -1813,21 +1813,27 @@ impl TaskExecutor {
             return Ok(());
         };
 
-        if matches!(
+        let terminal = matches!(
             session.session.status,
             SessionStatus::Completed
                 | SessionStatus::Failed
                 | SessionStatus::Cancelled
                 | SessionStatus::Stopped
-        ) {
-            return Ok(());
-        }
+        );
 
-        self.transition_session_status(session_id, SessionStatus::Stopping, None)
-            .await?;
+        if !terminal {
+            self.transition_session_status(session_id, SessionStatus::Stopping, None)
+                .await?;
+        }
 
         if let Some(handle) = self.running_tasks.write().await.remove(session_id) {
             handle.abort();
+        }
+
+        if terminal {
+            self.cleanup_session_socket(session_id).await;
+            self.cleanup_command_trace_bridge(session_id).await;
+            return Ok(());
         }
 
         self.transition_session_status(
@@ -1851,24 +1857,34 @@ impl TaskExecutor {
             return Ok(());
         };
 
-        if matches!(
+        let terminal = matches!(
             session.session.status,
             SessionStatus::Completed
                 | SessionStatus::Failed
                 | SessionStatus::Cancelled
                 | SessionStatus::Stopped
-        ) {
-            return Ok(());
+        );
+
+        if !terminal {
+            self.transition_session_status(session_id, SessionStatus::Stopping, None)
+                .await?;
         }
 
-        self.transition_session_status(session_id, SessionStatus::Stopping, None)
-            .await?;
-
         #[cfg(unix)]
-        let _runtime_signalled = self.send_runtime_signal(session_id, libc::SIGTERM as u32).await?;
+        let _runtime_signalled = if terminal {
+            false
+        } else {
+            self.send_runtime_signal(session_id, libc::SIGTERM as u32).await?
+        };
 
         if let Some(handle) = self.running_tasks.write().await.remove(session_id) {
             handle.abort();
+        }
+
+        if terminal {
+            self.cleanup_session_socket(session_id).await;
+            self.cleanup_command_trace_bridge(session_id).await;
+            return Ok(());
         }
 
         self.transition_session_status(
@@ -3770,6 +3786,36 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Stopped)),
             "stop_task should persist a terminal stopped status event: {events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_task_aborts_lingering_handle_for_terminal_session() -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Completed).await?;
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await?;
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+
+        executor.stop_task(&session_id).await?;
+
+        assert!(
+            !executor.running_tasks.read().await.contains_key(&session_id),
+            "stop_task should remove a stale running handle even when session status is terminal"
+        );
+        let session =
+            store.get_session(&session_id).await?.expect("session should remain persisted");
+        assert_eq!(
+            session.session.status,
+            SessionStatus::Completed,
+            "cleanup of a terminal session should not rewrite its final status"
         );
 
         Ok(())

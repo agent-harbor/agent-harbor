@@ -2547,9 +2547,7 @@ impl ToolProfiles {
         match tool {
             "exec_command" => Some("cmd"),
             "shell_command" | "Bash" | "PowerShell" | "shell" | "run_command"
-            | "run_terminal_cmd" | "run_shell_command" | "bash" | "execute_bash" => {
-                Some("command")
-            }
+            | "run_terminal_cmd" | "run_shell_command" | "bash" | "execute_bash" => Some("command"),
             _ => None,
         }
     }
@@ -3225,7 +3223,10 @@ mod tests {
             .map_tool_call(AgentSoftware::Qwen, "writeFile", &write_args)
             .expect("writeFile should map for Qwen");
         assert_eq!(write.name, "write_file");
-        assert_eq!(write.args.get("file_path"), Some(&string_arg(&expected_path)));
+        assert_eq!(
+            write.args.get("file_path"),
+            Some(&string_arg(&expected_path))
+        );
 
         let mut edit_args = HashMap::new();
         edit_args.insert("file_path".to_string(), string_arg("./src/test.txt"));
@@ -3235,7 +3236,10 @@ mod tests {
             .map_tool_call(AgentSoftware::Qwen, "editFile", &edit_args)
             .expect("editFile should map for Qwen");
         assert_eq!(edit.name, "edit");
-        assert_eq!(edit.args.get("file_path"), Some(&string_arg(&expected_path)));
+        assert_eq!(
+            edit.args.get("file_path"),
+            Some(&string_arg(&expected_path))
+        );
         assert_eq!(edit.args.get("old_string"), Some(&string_arg("hello")));
         assert_eq!(edit.args.get("new_string"), Some(&string_arg("hello qwen")));
     }
@@ -3388,7 +3392,10 @@ mod tests {
             .map_tool_call(AgentSoftware::Copilot, "readFile", &read_args)
             .expect("readFile should map for Copilot");
         assert_eq!(read.name, "view");
-        assert_eq!(read.args.get("path"), Some(&string_arg(&expected_read_path)));
+        assert_eq!(
+            read.args.get("path"),
+            Some(&string_arg(&expected_read_path))
+        );
 
         let mut edit_args = HashMap::new();
         edit_args.insert("path".to_string(), string_arg("notes/test.txt"));

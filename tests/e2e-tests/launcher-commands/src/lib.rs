@@ -243,10 +243,7 @@ impl ProxyHandle {
                 }
             }
 
-            if tokio::time::timeout(Duration::from_secs(5), child.wait())
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
                 // Graceful shutdown did not complete in time — force-kill the
                 // direct child and reap it so it cannot linger as an orphan.
                 let _ = child.kill().await;

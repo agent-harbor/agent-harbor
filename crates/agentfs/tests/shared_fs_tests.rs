@@ -100,8 +100,7 @@ fn find_test_helper_path() -> Result<PathBuf, String> {
 macro_rules! require_test_helper {
     ($transport:expr) => {
         if find_test_helper_path().is_err() {
-            let msg =
-                "agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)";
+            let msg = "agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)";
             assert!(
                 !transport_is_mandatory($transport),
                 "{msg} — required for the mandatory WinFSP transport on Windows"

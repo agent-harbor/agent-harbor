@@ -324,8 +324,54 @@ pub async fn create_task_manager_no_recording() -> Result<Arc<dyn TaskManager>, 
 mod tests {
     use super::*;
 
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, path: &std::path::Path) -> Self {
+            let original = std::env::var(key).ok();
+            std::env::set_var(key, path);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(value) = &self.original {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    struct TestAgentHarborHome {
+        _test_home: EnvVarGuard,
+        _ah_home: EnvVarGuard,
+        _root: tempfile::TempDir,
+    }
+
+    impl TestAgentHarborHome {
+        fn new() -> Self {
+            let root = tempfile::TempDir::new().expect("create isolated Agent Harbor test root");
+            let fake_home = root.path().join(".test-home");
+            let ah_state = root.path().join(".test-ah-state");
+            std::fs::create_dir_all(&fake_home).expect("create isolated test home");
+            std::fs::create_dir_all(&ah_state).expect("create isolated AH_HOME");
+
+            Self {
+                _test_home: EnvVarGuard::set_path("_AH_TEST_HOME", &fake_home),
+                _ah_home: EnvVarGuard::set_path("AH_HOME", &ah_state),
+                _root: root,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_explicit_tmux_selection() {
+        let _agent_harbor_home = TestAgentHarborHome::new();
         let config = TaskManagerConfig {
             recording_disabled: true,
             config_file: None,
@@ -350,6 +396,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_auto_detection_works() {
+        let _agent_harbor_home = TestAgentHarborHome::new();
         let config = TaskManagerConfig {
             recording_disabled: true,
             config_file: None,
@@ -368,6 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_all_multiplexer_variants_handled() {
+        let _agent_harbor_home = TestAgentHarborHome::new();
         let config = TaskManagerConfig {
             recording_disabled: true,
             config_file: None,

@@ -1,0 +1,257 @@
+<!-- cspell:words AHR ACP AppImage Cellar FSKit Homebrew LaunchDaemon NSIS Piper PTY SSE WebUI WinFsp WinFSP ggml -->
+
+# Daemon Hot Upgrade Integration Test Design
+
+## Purpose
+
+The hot-upgrade test suite must prove the production claim:
+
+An Agent Harbor package upgrade can activate a new daemon and runtime payload
+while multiple long-running third-party agent sessions continue running, keep
+their terminal/session state, and reconnect to the upgraded daemon without
+event loss. New sessions must start from the newly activated payload.
+
+The tests follow the existing unified E2E principle: the LLM server is the only
+mocked component. The daemon, CLI, session runners, recorder, task manager
+wire protocol, filesystem isolation, package activation logic, and installer
+hook behavior run as production code or through package-faithful local
+simulators.
+
+## Non-Negotiable Test Rules
+
+- No ignored tests, new graceful skips, weakened assertions, or substring-only
+  evidence for the hot-upgrade guarantee.
+- Missing required binaries in an enabled test profile are test failures.
+- Each test writes a unique log/evidence directory and prints only the path on
+  failure.
+- All upgrade tests must run after the ordinary suite is green. The first
+  milestone for this initiative is restoring the full test suite after the
+  Windows/macOS packaging merge.
+- The test harness may fake only the LLM provider. Package managers and service
+  managers may be represented by local simulators only when the simulator
+  executes the same scripts, file moves, locking checks, and process lifecycle
+  decisions the real package path uses.
+
+## Architecture Under Test
+
+The current daemon and session ownership split drives the test shape:
+
+- `ah daemon serve` binds `control_sock`, `acp_sock`, `task_manager_sock`, hosts
+  REST, writes `daemon.pid`, and owns daemon accept loops.
+- `RecordingAggregator` accepts producer connections on `task_manager_sock`,
+  handles `RegisterSession { last_event_seq }`, accepts `SessionEventSeq`, and
+  writes `events.ahr`.
+- `DaemonSessionClient` already retries and replays sequenced events after a
+  daemon restart.
+- `GenericLocalTaskManager` prepares sessions and accepts runner/recorder
+  connections, but local task manager sockets still use the older session-id
+  opening frame for non-daemon launches.
+- `SessionLauncher` spawns prepared sessions inside a multiplexer pane, then
+  calls `register_external_session`.
+- `ah agent record` and `PassthroughRecorder` own the PTY, input injection,
+  follower socket, and session backlog for a running session.
+- `AcpAgentSession` is safe only when it is nested inside a runner or has an
+  equivalent runner process. Direct daemon-owned ACP sessions are not a valid
+  hot-upgrade target until wrapped.
+
+The core assertion is therefore not "move an agent process from daemon A to
+daemon B." The assertion is "the runner remains alive, pins its versioned
+payload, reconnects to daemon B, and daemon B reconstructs coordination state."
+
+## Test Harness Shape
+
+### Process Topology
+
+A representative hot-upgrade test starts:
+
+1. A scenario-driven `llm-api-proxy` mock server.
+2. Version N activation store with real `ah`, `llm-api-proxy`, `ah-lib`, helpers,
+   bundled agents, and platform resources.
+3. Daemon generation N through the stable launcher.
+4. At least three concurrent sessions:
+   - A native TUI/PTY session launched through `ah agent record`.
+   - An ACP session launched through `ah agent record -- ah agent start --agent acp`
+     or the equivalent direct launcher path that still has a runner.
+   - A terminal-heavy session that emits PTY data, command chunks, resize events,
+     and follow-up prompts over the task manager socket.
+5. One follower connected to a runner session socket before upgrade and one
+   follower that attaches after upgrade.
+6. Version N+1 activation store staged in the same filesystem as the current
+   pointer.
+7. The production upgrade command or package hook entry point that activates
+   N+1 and asks the daemon to hot-upgrade.
+
+The harness observes daemon PID files, runner manifests, `events.ahr`, REST/SSE
+streams, ACP reconnect behavior, follower socket output, package hook logs, and
+process image paths.
+
+### Version Markers
+
+The tests need deterministic proof of which payload executed without building
+two unrelated product versions. Use a test-only activation payload wrapper that
+points at the same built binaries but injects version markers through:
+
+- A version manifest file next to the activated payload.
+- Environment variables inherited by `ah` and runners.
+- A small helper binary or script used only for package contract checks.
+
+The product code must not rely on those markers. They exist only so tests can
+assert:
+
+- Existing runners keep version N after activation.
+- New daemon and new sessions run version N+1.
+- Cleanup refuses to delete version N while runners reference it.
+
+### Evidence Model
+
+Each test writes an evidence directory containing:
+
+- `processes.json`: daemon, runner, proxy, agent, filesystem host, and helper
+  PIDs plus image paths.
+- `versions.json`: current pointer history and per-runner pinned roots.
+- `events-before.ahr` and `events-after.ahr` or decoded projections.
+- `rest-sse.jsonl`, `acp.jsonl`, and follower socket transcripts.
+- Package hook stdout/stderr and service-manager simulator decisions.
+- A final `assertions.json` with exact counts, cursors, and version markers.
+
+Console output should stay small and point to this directory on failure.
+
+## Core Scenarios
+
+### Multi-Session Daemon Handoff
+
+The main scenario drives concurrent sessions while the daemon is upgraded:
+
+1. Start daemon N and wait until all advertised sockets are ready.
+2. Start three production sessions and confirm each runner has emitted a
+   runner manifest with version N.
+3. Send initial prompts through the mock LLM server and collect exact event
+   cursors.
+4. Connect a follower to at least one session socket and leave it attached.
+5. Stage activation payload N+1.
+6. Execute the hot-upgrade entry point.
+7. While handoff is in progress, send one follow-up prompt and one PTY input
+   injection to different sessions.
+8. Confirm daemon N+1 publishes `state = active` and daemon N exits only after
+   drain.
+9. Confirm all old runner PIDs are still alive, still point at version N, and
+   have re-registered or reconnected to daemon N+1.
+10. Launch a fourth session after upgrade and assert it runs version N+1.
+11. Decode every session's event stream and assert no gaps, duplicates, or
+    out-of-order sequenced events.
+12. Confirm pre-upgrade and post-upgrade followers see a contiguous PTY
+    transcript.
+
+This scenario is the production readiness gate for the daemon protocol.
+
+### Activation Store and Cleanup
+
+This scenario proves package upgrades are compatible with live sessions:
+
+1. Create N and N+1 activation payloads under a temporary root using the same
+   directory names as the target platform.
+2. Start a runner from N and make it hold open payload files that mirror real
+   late-loaded assets: `ah-lib`, bundled ACP adapter, voice model file, and
+   interpose shim or DLL where supported.
+3. Activate N+1 through the production activation API.
+4. Assert the current pointer changes atomically.
+5. Attempt cleanup.
+6. Assert cleanup refuses N and reports the blocking runner references.
+7. Stop the runner normally.
+8. Assert cleanup then removes N after the retention rule is satisfied.
+
+The test must fail if cleanup silently deletes a referenced version or if the
+current pointer update is non-atomic.
+
+### Package Hook Upgrade vs Final Removal
+
+This scenario executes package scripts in a fake root and service-manager
+simulator:
+
+- Debian/RPM/APK/Arch hooks must activate N+1 and may reload metadata, but must
+  not stop `ah-fs-snapshots-daemon`, user daemons, or session runners during an
+  upgrade action.
+- Final removal hooks may stop services, but must still leave live activation
+  payloads and user state unless the action is explicitly forced.
+- nFPM-generated package metadata must place runner-capable files under package
+  source locations, not directly under `/usr/bin` as long-lived payloads.
+
+The simulator records every `systemctl`, `launchctl`, file removal, and current
+pointer mutation. Assertions compare exact command intent, not broad log text.
+
+### Filesystem Host Survival
+
+Filesystem components have different lifecycle owners from the daemon:
+
+- Linux FUSE host and Windows WinFsp host processes stay alive across activation
+  switches when mounts are active.
+- macOS FSKit extension upgrades are staged and deferred until mounts drain.
+- `ah-fs-snapshots-daemon` is not stopped by ordinary package upgrade hooks.
+- Interpose shims and mapped DLLs remain under their original version root until
+  no process maps them.
+
+The test harness should use real AgentFS modes on platforms where CI supports
+them. Where privileged mounts are unavailable locally, the package-safety test
+still has to run a real process that opens/maps the payload file and proves
+cleanup refuses it.
+
+### Platform Package Matrix
+
+The platform package tests prove the component stance from `Packaging.md`:
+
+- Nix: live runners create explicit GC roots for their store closure and remove
+  them on clean exit.
+- Native Linux packages: package-owned source is staged into
+  `/var/lib/agent-harbor/versions/<version>` and `/usr/bin/ah` is only a stable
+  launcher.
+- Homebrew: runners do not execute from an old Cellar keg that `brew cleanup`
+  may remove unless that keg is explicitly pinned.
+- macOS app/cask: app bundle replacement does not remove active CLI or
+  privileged helper payloads.
+- Windows NSIS/MSI: installer source under `resources` activates into
+  `%ProgramData%` or `%LOCALAPPDATA%`; locked EXE/DLL/model files are not
+  overwritten; WinFsp detection remains enforced.
+- Docker: the in-place hot-upgrade command reports that Docker deployments need
+  rolling replacement or host-side runners.
+
+## Assertions
+
+The hot-upgrade suite must assert all of the following:
+
+- Old runner PIDs survive daemon replacement.
+- New sessions use the N+1 activated payload.
+- Old sessions keep version N payload references until they exit.
+- `events.ahr` for each active session has exact contiguous event sequences.
+- REST/SSE and ACP clients reconnect from a cursor and do not duplicate visible
+  events.
+- PTY input, resize, follower attach, and session socket backlog still work
+  after upgrade.
+- Package upgrade hooks never stop daemons, runners, mounts, or privileged
+  services outside the explicit final-removal path.
+- Cleanup refuses every live referenced payload root and prints the blocker.
+- Rollback leaves daemon N active and leaves the current pointer on N when
+  adoption or listener handoff fails before commit.
+
+## Implementation Notes
+
+Reuse existing E2E patterns instead of creating a one-off shell harness:
+
+- Build the Rust harness as an integration crate or module near
+  `tests/unified-e2e` so it can share process orchestration, evidence capture,
+  and scenario files.
+- Reuse `LlmMockServer` from `llm-api-proxy` for deterministic LLM responses.
+- Reuse `RecorderHandle` only after strengthening its tests so recorder spawn
+  failures fail the suite instead of being accepted during development.
+- Reuse daemon reconnect tests as unit/integration coverage, but do not treat
+  them as sufficient for package hot-upgrade readiness. They prove event replay,
+  not multi-session process survival or package safety.
+- Prefer a small typed activation-store library over shell-only installers so
+  Linux, macOS, Windows, Homebrew, and Nix tests exercise the same logic.
+
+## Milestone Relationship
+
+The implementation milestones are tracked in
+[Daemon-Hot-Upgrades.milestones.org](Daemon-Hot-Upgrades.milestones.org).
+M0 restores the full suite. Later milestones add the activation-store library,
+production-like multi-session hot-upgrade E2E tests, platform package tests,
+rollback tests, cleanup tests, and final full-suite gates.

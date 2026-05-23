@@ -91,6 +91,31 @@ impl Drop for EnvVarGuard {
     }
 }
 
+struct TestAgentHarborHome {
+    _test_home: EnvVarGuard,
+    _ah_home: EnvVarGuard,
+    _root: tempfile::TempDir,
+}
+
+impl TestAgentHarborHome {
+    fn new() -> Self {
+        let root = tempfile::TempDir::new().expect("create isolated Agent Harbor test root");
+        let fake_home = root.path().join(".test-home");
+        let ah_state = root.path().join(".test-ah-state");
+        std::fs::create_dir_all(&fake_home).expect("create isolated test home");
+        std::fs::create_dir_all(&ah_state).expect("create isolated AH_HOME");
+
+        let fake_home = fake_home.to_string_lossy().into_owned();
+        let ah_state = ah_state.to_string_lossy().into_owned();
+
+        Self {
+            _test_home: EnvVarGuard::new("_AH_TEST_HOME", Some(&fake_home)),
+            _ah_home: EnvVarGuard::new("AH_HOME", Some(&ah_state)),
+            _root: root,
+        }
+    }
+}
+
 // NOTE: These regression tests drive `SessionLauncher` against in-test mock
 // multiplexers (`RecordingMux`, `EnvCaptureMux`, `FailingSplitMux`); they never
 // spawn a real tmux. They were briefly skipped on Windows during the M13c
@@ -98,7 +123,8 @@ impl Drop for EnvVarGuard {
 // platform-independent and the tests pass deterministically on Windows. The
 // skip is therefore removed.
 
-async fn make_manager() -> Arc<GenericLocalTaskManager> {
+async fn make_manager() -> (TestAgentHarborHome, Arc<GenericLocalTaskManager>) {
+    let agent_harbor_home = TestAgentHarborHome::new();
     let manager = GenericLocalTaskManager::new(
         AgentExecutionConfig {
             config_file: None,
@@ -109,7 +135,7 @@ async fn make_manager() -> Arc<GenericLocalTaskManager> {
     )
     .await
     .expect("create local task manager");
-    Arc::new(manager)
+    (agent_harbor_home, Arc::new(manager))
 }
 
 #[tokio::test]
@@ -216,7 +242,7 @@ async fn tmux_multi_session_launch_uses_dedicated_task_window() {
     }
 
     let mux = RecordingMux::default();
-    let manager = make_manager().await;
+    let (_agent_harbor_home, manager) = make_manager().await;
     let launcher = SessionLauncher::new(mux.clone(), None);
 
     let cwd = std::env::current_dir().expect("current_dir");
@@ -382,7 +408,7 @@ async fn tmux_per_task_windows_avoid_stale_split_targets() {
     }
 
     let mux = PerTaskMux::default();
-    let manager = make_manager().await;
+    let (_agent_harbor_home, manager) = make_manager().await;
     let launcher = SessionLauncher::new(mux.clone(), None);
 
     let cwd = std::env::current_dir().expect("current_dir");
@@ -526,7 +552,7 @@ async fn tmux_per_task_windows_no_shared_rotation_needed() {
     }
 
     let mux = PerTaskMux::default();
-    let manager = make_manager().await;
+    let (_agent_harbor_home, manager) = make_manager().await;
     let launcher = SessionLauncher::new(mux.clone(), None);
 
     let cwd = std::env::current_dir().expect("current_dir");
@@ -717,7 +743,7 @@ async fn tmux_single_launch_succeeds_after_arena_launch() {
     }
 
     let mux = SequenceMux::default();
-    let manager = make_manager().await;
+    let (_agent_harbor_home, manager) = make_manager().await;
     let launcher = SessionLauncher::new(mux.clone(), None);
 
     let cwd = std::env::current_dir().expect("current_dir");
@@ -977,7 +1003,7 @@ async fn tmux_repeated_single_launches_succeed_without_arena() {
     }
 
     let mux = RepeatMux::default();
-    let manager = make_manager().await;
+    let (_agent_harbor_home, manager) = make_manager().await;
     let launcher = SessionLauncher::new(mux.clone(), None);
 
     let cwd = std::env::current_dir().expect("current_dir");
@@ -1112,7 +1138,7 @@ async fn arena_like_launch_fails_when_second_session_does_not_start() {
         }
     }
 
-    let manager = make_manager().await;
+    let (_agent_harbor_home, manager) = make_manager().await;
     let launcher = SessionLauncher::new(FailingSplitMux, None);
 
     let cwd = std::env::current_dir().expect("current_dir");
@@ -1265,7 +1291,7 @@ async fn tmux_launch_injects_selected_env_vars_into_panes() {
 
     let mux = EnvCaptureMux::default();
     let captured = mux.captured();
-    let manager = make_manager().await;
+    let (_agent_harbor_home, manager) = make_manager().await;
     let launcher = SessionLauncher::new(mux, None);
 
     let cwd = std::env::current_dir().expect("current_dir");

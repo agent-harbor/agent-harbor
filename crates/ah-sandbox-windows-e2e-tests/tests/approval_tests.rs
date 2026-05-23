@@ -172,8 +172,7 @@ mod windows_approval_tests {
             output.status.code()
         );
         assert!(
-            stderr.contains("CreateFileW failed")
-                || stderr.contains("Access is denied"),
+            stderr.contains("CreateFileW failed") || stderr.contains("Access is denied"),
             "helper must report CreateFileW denial (proves the shim, not the runtime, denied the path). exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
         );
@@ -380,8 +379,7 @@ mod windows_approval_tests {
             output.status.code()
         );
         assert!(
-            stderr.contains("CreateFileW failed")
-                || stderr.contains("Access is denied"),
+            stderr.contains("CreateFileW failed") || stderr.contains("Access is denied"),
             "helper must report CreateFileW denial. exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
         );
@@ -451,8 +449,7 @@ mod windows_approval_tests {
             output.status.code()
         );
         assert!(
-            stderr.contains("CreateFileW failed")
-                || stderr.contains("Access is denied"),
+            stderr.contains("CreateFileW failed") || stderr.contains("Access is denied"),
             "helper must report CreateFileW denial. exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
         );

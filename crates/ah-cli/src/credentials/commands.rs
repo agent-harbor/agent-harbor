@@ -83,6 +83,15 @@ pub enum CredentialCommands {
         /// Passphrase for encrypted accounts
         #[arg(long)]
         passphrase: Option<String>,
+        /// Verification workflow to use
+        #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
+        method: ReauthMethod,
+        /// Agent Harbor browser profile used by the web workflow
+        #[arg(long, default_value = "default")]
+        browser_profile: String,
+        /// Maximum time to wait for the web verification flow
+        #[arg(long, default_value_t = 1800)]
+        timeout_seconds: u64,
     },
     /// Re-authenticate an account by re-running acquisition
     Reauth {
@@ -189,11 +198,17 @@ impl CredentialsArgs {
             CredentialCommands::Verify {
                 account,
                 passphrase,
+                method,
+                browser_profile,
+                timeout_seconds,
             } => {
                 verify_account(
                     &credentials_config,
                     &account,
                     passphrase.as_deref(),
+                    method,
+                    &browser_profile,
+                    timeout_seconds,
                     self.json,
                 )
                 .await
@@ -592,6 +607,9 @@ async fn verify_account(
     config: &CredentialsConfig,
     identifier: &str,
     passphrase: Option<&str>,
+    method: ReauthMethod,
+    browser_profile: &str,
+    timeout_seconds: u64,
     json: bool,
 ) -> Result<()> {
     let registry = AccountRegistry::new(config.clone());
@@ -601,6 +619,16 @@ async fn verify_account(
         .find_account(identifier)
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
+
+    if method == ReauthMethod::Web {
+        crate::credentials::web_reauth::build_web_acquisition_options(
+            config,
+            &account.name,
+            account.agent,
+            browser_profile,
+            timeout_seconds,
+        )?;
+    }
 
     let data = read_account_credentials(config, &account, passphrase).await?;
     // A simple verification: ensure we can parse JSON and bump last_used/status.
@@ -616,7 +644,9 @@ async fn verify_account(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "account": account.name,
-                    "status": "active"
+                    "status": "active",
+                    "method": format!("{:?}", method),
+                    "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None }
                 }))?
             );
         } else {

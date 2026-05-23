@@ -4072,17 +4072,6 @@ impl MeasurementHotKey {
         }
     }
 
-    fn trigger(&self) -> anyhow::Result<()> {
-        match self {
-            #[cfg(target_os = "macos")]
-            Self::GlobalHotKey(_) => Ok(()),
-            #[cfg(not(target_os = "macos"))]
-            Self::GlobalHotKey(registration) => platform::trigger_hotkey(registration.hotkey),
-            #[cfg(target_os = "linux")]
-            Self::KwinWayland(registration) => registration.trigger(),
-        }
-    }
-
     /// Build a `Send` closure that re-triggers the measurement hotkey.
     ///
     /// `MeasurementHotKey` itself owns thread-affine OS resources — on Windows
@@ -4215,16 +4204,6 @@ impl KwinWaylandMeasurementHotKey {
             script_path,
             monitor,
         })
-    }
-
-    fn trigger(&self) -> anyhow::Result<()> {
-        run_qdbus([
-            "org.kde.kglobalaccel",
-            "/component/kwin",
-            "org.kde.kglobalaccel.Component.invokeShortcut",
-            &self.action_name,
-        ])
-        .with_context(|| format!("failed to invoke KWin shortcut {}", self.action_name))
     }
 }
 

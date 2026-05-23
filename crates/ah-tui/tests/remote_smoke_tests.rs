@@ -42,6 +42,14 @@ fn pick_free_port() -> u16 {
         .port()
 }
 
+fn isolated_agent_harbor_dirs(root: &Path) -> (PathBuf, PathBuf) {
+    let fake_home = root.join(".test-home");
+    let ah_state = root.join(".test-ah-state");
+    std::fs::create_dir_all(&fake_home).expect("create isolated test home");
+    std::fs::create_dir_all(&ah_state).expect("create isolated AH_HOME");
+    (fake_home, ah_state)
+}
+
 fn extract_path(label: &str, output: &str) -> PathBuf {
     output
         .lines()
@@ -83,6 +91,8 @@ fn manual_remote_smoke_rest() {
 
     // Use a dedicated port to avoid collisions with developer machines.
     let port = pick_free_port();
+    let state_dir = tempfile::TempDir::new().expect("create isolated state dir");
+    let (fake_home, ah_state) = isolated_agent_harbor_dirs(state_dir.path());
 
     let output = Command::new(python)
         .arg(&script)
@@ -95,6 +105,8 @@ fn manual_remote_smoke_rest() {
         .arg("--timeout")
         .arg("90")
         .current_dir(&root)
+        .env("_AH_TEST_HOME", fake_home)
+        .env("AH_HOME", ah_state)
         .output()
         .expect("failed to invoke manual-test-remote.py");
     assert!(
@@ -144,6 +156,8 @@ fn manual_remote_smoke_mock() {
     assert!(script.exists(), "expected script at {}", script.display());
 
     let port = pick_free_port();
+    let state_dir = tempfile::TempDir::new().expect("create isolated state dir");
+    let (fake_home, ah_state) = isolated_agent_harbor_dirs(state_dir.path());
 
     let python = find_python_command().expect("Python is required for manual_remote_smoke_mock");
 
@@ -158,6 +172,8 @@ fn manual_remote_smoke_mock() {
         .arg("--timeout")
         .arg("90")
         .current_dir(&root)
+        .env("_AH_TEST_HOME", fake_home)
+        .env("AH_HOME", ah_state)
         .output()
         .expect("failed to invoke manual-test-remote.py");
     assert!(

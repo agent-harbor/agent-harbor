@@ -35,9 +35,9 @@ use ah_rest_server::tray_metrics::TokenRateAggregator;
 use anyhow::{Context, Result, bail};
 
 use crate::uploader::{AhrUploader, EncodedFrame};
+use ah_ipc::BoxedIpcStream;
 use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
-use ah_ipc::BoxedIpcStream;
 use tracing::{debug, warn};
 
 /// Owns the shared `AhrEventWriterRegistry` and dispatches incoming

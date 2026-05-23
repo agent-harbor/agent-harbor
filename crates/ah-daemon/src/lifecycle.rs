@@ -318,6 +318,7 @@ mod tests {
     use tempfile::tempdir;
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream as TokioUnixStream;
+    use tokio::sync::Notify;
 
     #[tokio::test]
     async fn idle_timeout_fires_when_no_connection() {
@@ -436,14 +437,18 @@ mod tests {
 
         let count_a = Arc::new(AtomicUsize::new(0));
         let count_b = Arc::new(AtomicUsize::new(0));
+        let accepted_a = Arc::new(Notify::new());
 
         let count_a_h = count_a.clone();
         let count_b_h = count_b.clone();
+        let accepted_a_h = accepted_a.clone();
 
         let listener_a = DaemonListener::new(sock_a.clone(), move |_stream| {
             let c = count_a_h.clone();
+            let accepted = accepted_a_h.clone();
             async move {
                 c.fetch_add(1, Ordering::SeqCst);
+                accepted.notify_one();
             }
         });
         let listener_b = DaemonListener::new(sock_b.clone(), move |_stream| {
@@ -455,39 +460,49 @@ mod tests {
 
         let connect_a = sock_a.clone();
         let connect_b = sock_b.clone();
+        let wait_for_accept_a = accepted_a.clone();
         let connector = tokio::spawn(async move {
-            for _ in 0..40 {
+            for _ in 0..200 {
                 if connect_a.exists() && connect_b.exists() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            if let Ok(mut s) = TokioUnixStream::connect(&connect_a).await {
-                let _ = s.write_all(b"x").await;
-                let _ = s.shutdown().await;
-            }
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            if let Ok(mut s) = TokioUnixStream::connect(&connect_b).await {
-                let _ = s.write_all(b"y").await;
-                let _ = s.shutdown().await;
-            }
+            assert!(
+                connect_a.exists() && connect_b.exists(),
+                "daemon sockets were not created before connector timeout"
+            );
+
+            let mut s = TokioUnixStream::connect(&connect_a).await.expect("connect to listener A");
+            s.write_all(b"x").await.expect("write listener A");
+            s.shutdown().await.expect("shutdown listener A");
+
+            tokio::time::timeout(Duration::from_secs(2), wait_for_accept_a.notified())
+                .await
+                .expect("listener A handler did not run");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let mut s = TokioUnixStream::connect(&connect_b).await.expect("connect to listener B");
+            s.write_all(b"y").await.expect("write listener B");
+            s.shutdown().await.expect("shutdown listener B");
         });
 
         let started = std::time::Instant::now();
+        let idle_timeout = Duration::from_millis(1000);
         let result = tokio::time::timeout(
-            Duration::from_millis(2000),
-            run_multi(vec![listener_a, listener_b], Duration::from_millis(200)),
+            Duration::from_millis(4000),
+            run_multi(vec![listener_a, listener_b], idle_timeout),
         )
         .await
         .expect("run_multi did not return within outer timeout");
         result.expect("run_multi returned error");
         let elapsed = started.elapsed();
-        let _ = connector.await;
+        connector.await.expect("connector task panicked");
 
         assert_eq!(count_a.load(Ordering::SeqCst), 1);
         assert_eq!(count_b.load(Ordering::SeqCst), 1);
         assert!(
-            elapsed >= Duration::from_millis(280),
+            elapsed >= idle_timeout + Duration::from_millis(50),
             "idle timer should have been reset by the second accept, elapsed {:?}",
             elapsed
         );

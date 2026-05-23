@@ -261,17 +261,28 @@ impl L0Classifier {
             evidence_strings.push(format!("Stdin type: {}", fd_type.description()));
         }
 
-        // Sleeping processes can race syscall/wchan sampling in short polling
-        // loops. Preserve that L0 evidence as a low-confidence waiting
+        // Process-state-only samples can race syscall/wchan sampling in short
+        // polling loops. Preserve that L0 evidence as a low-confidence
         // classification instead of collapsing to a zero-confidence unknown.
-        if category == BlockedCategory::Unknown
-            && confidence == 0.0
-            && evidence.process_state == Some(ProcessState::Sleeping)
-        {
-            category = BlockedCategory::WaitingForEvent;
-            confidence = 0.5;
-            evidence_strings
-                .push("Process state: sleeping -> waiting for timer, I/O, or event".to_string());
+        if category == BlockedCategory::Unknown && confidence == 0.0 {
+            match evidence.process_state {
+                Some(ProcessState::Sleeping) => {
+                    category = BlockedCategory::WaitingForEvent;
+                    confidence = 0.5;
+                    evidence_strings.push(
+                        "Process state: sleeping -> waiting for timer, I/O, or event".to_string(),
+                    );
+                }
+                Some(ProcessState::Running) => {
+                    category = BlockedCategory::BusyLoop;
+                    confidence = 0.5;
+                    evidence_strings.push(
+                        "Process state: running with no syscall/wchan evidence -> possible CPU-bound loop"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
         } else if let Some(process_state) = evidence.process_state {
             evidence_strings.push(format!("Process state: {}", process_state.description()));
         }
@@ -457,6 +468,33 @@ mod tests {
         );
         assert!(
             result.evidence.iter().any(|line| line.contains("Process state: sleeping")),
+            "fallback evidence should explain the state-derived classification"
+        );
+    }
+
+    #[test]
+    fn test_synthesize_running_state_without_syscall_evidence() {
+        let classifier = L0Classifier::new();
+        let evidence = L0Evidence {
+            process_state: Some(ProcessState::Running),
+            syscall: None,
+            wchan: None,
+            stdin_type: None,
+        };
+
+        let result = classifier.synthesize_classification(1234, evidence);
+
+        assert_eq!(result.category, BlockedCategory::BusyLoop);
+        assert!(
+            result.confidence >= 0.5,
+            "running process state fallback must satisfy polling-loop CD-1 confidence"
+        );
+        assert!(
+            !result.requires_intervention(),
+            "process-state-only busy-loop evidence must remain below the intervention threshold"
+        );
+        assert!(
+            result.evidence.iter().any(|line| line.contains("Process state: running")),
             "fallback evidence should explain the state-derived classification"
         );
     }

@@ -556,10 +556,6 @@ fn nsis_disables_one_click_install() {
 fn actual_unpacked_build_has_required_binaries_when_present() {
     let release_dir = workspace_root().join("electron-app").join("release");
     if !release_dir.exists() {
-        eprintln!(
-            "release dir not present at {} — skipping physical asset check",
-            release_dir.display()
-        );
         return;
     }
 
@@ -575,11 +571,6 @@ fn actual_unpacked_build_has_required_binaries_when_present() {
     }
 
     if cli_dirs.is_empty() {
-        eprintln!(
-            "no win-unpacked/resources/cli directory found under {} — \
-             skipping physical asset check",
-            release_dir.display()
-        );
         return;
     }
 
@@ -616,10 +607,6 @@ fn actual_unpacked_build_has_required_binaries_when_present() {
 fn actual_unpacked_build_has_required_voice_resources_when_present() {
     let release_dir = workspace_root().join("electron-app").join("release");
     if !release_dir.exists() {
-        eprintln!(
-            "release dir not present at {} — skipping physical voice-asset check",
-            release_dir.display()
-        );
         return;
     }
 
@@ -635,11 +622,6 @@ fn actual_unpacked_build_has_required_voice_resources_when_present() {
     }
 
     if resource_dirs.is_empty() {
-        eprintln!(
-            "no win-unpacked/resources directory found under {} — \
-             skipping physical voice-asset check",
-            release_dir.display()
-        );
         return;
     }
 

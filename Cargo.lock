@@ -2137,6 +2137,7 @@ dependencies = [
  "ci-skip-tracker",
  "fs-snapshots-test-harness",
  "serde",
+ "serial_test",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

@@ -827,10 +827,7 @@ async fn send(writer: &Arc<Mutex<ControlWriter>>, response: ControlResponse) {
     }
 }
 
-async fn try_send(
-    writer: &Arc<Mutex<ControlWriter>>,
-    response: ControlResponse,
-) -> bool {
+async fn try_send(writer: &Arc<Mutex<ControlWriter>>, response: ControlResponse) -> bool {
     let mut guard = writer.lock().await;
     response.write_to(&mut *guard).await.is_ok()
 }

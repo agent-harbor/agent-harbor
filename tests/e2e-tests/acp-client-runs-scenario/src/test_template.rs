@@ -43,7 +43,6 @@ use crate::agent_types::AgentType;
 use crate::assertions_matrix::assert_stop_reason_for_agent;
 use crate::client::TestAcpClient;
 use crate::orchestrator::TestOrchestrator;
-use crate::port_allocator::allocate_port;
 use crate::{TestConfig, TestContext};
 use agent_client_protocol as acp;
 use agent_client_protocol::Agent;
@@ -134,24 +133,21 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
     // 4-5. Spawn proxy (if needed) and agent
     // MockAgent doesn't need the proxy because it replays scenarios directly
     let agent = if agent_type.requires_proxy() {
-        // Production agents: spawn proxy then agent
-        let port = allocate_port().await.context("Failed to allocate port")?;
-        info!("Allocated port: {}", port);
-
         info!("Spawning LLM API Proxy for {:?}...", agent_type);
         let proxy_request_log = proxy_request_log_path(agent_type, scenario_path)
             .context("Failed to prepare proxy request log path")?;
-        let _proxy = orchestrator
+        let proxy = orchestrator
             .spawn_proxy_for_agent_with_options(
                 scenario_path,
-                port,
+                0,
                 agent_type,
                 None,
                 proxy_request_log.as_deref(),
             )
             .await
             .context("Failed to spawn proxy")?;
-        info!("Proxy spawned successfully");
+        let port = proxy.port();
+        info!("Proxy spawned successfully on port {}", port);
 
         info!("Spawning agent {:?}...", agent_type);
         let agent = orchestrator

@@ -1,8 +1,9 @@
 #+TITLE: Cross-Platform Packaging Status
+# cspell:words abuild libappindicator libnotify libsecret preremove ralismark shellcheck stalonetray sysext
 
 * Document
   :PROPERTIES:
-  :next_steps: M27: Install script macOS daemon integration; M28: Centralize onboarding logic in ah-core; M29: REST API endpoints for onboarding; M30: Electron multi-step onboarding wizard; M26: Binary portability verification (Linux portion remaining); M21: Separate AI coding agents package; M22: Linux system dependencies and systemd service; M25: install.sh AI tools and package selection; OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
+  :next_steps: M31: Hot-upgrade-safe activation store and package hooks; M27: Install script macOS daemon integration; M28: Centralize onboarding logic in ah-core; M29: REST API endpoints for onboarding; M30: Electron multi-step onboarding wizard; M26: Binary portability verification (Linux portion remaining); M21: Separate AI coding agents package; M22: Linux system dependencies and systemd service; M25: install.sh AI tools and package selection; OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
   :last_updated: 2026-03-12
   :current_milestone: M26
   :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
@@ -99,6 +100,19 @@
    | REQ-TST9  | Install script CI verification       | Test install.sh with PR-specific temporary repos    |
    | REQ-TST10 | Arch package installs                | Verify .pkg.tar.zst installs on Arch container      |
    | REQ-TST11 | Alpine package installs              | Verify .apk installs on Alpine container            |
+   | REQ-TST12 | Hot upgrade package tests            | Upgrade package while fake session runners continue |
+
+** Hot Upgrade Requirements
+
+   | ID       | Requirement                         | Notes                                                     |
+   |----------+-------------------------------------+-----------------------------------------------------------|
+   | REQ-HU1  | Activation store                    | Long-lived runners execute from side-by-side payloads     |
+   | REQ-HU2  | Stable launchers                    | ~ah~ resolves current version at process start            |
+   | REQ-HU3  | Upgrade-safe package hooks          | Upgrade hooks do not stop daemons, services, or runners   |
+   | REQ-HU4  | Deferred cleanup                    | Old payloads remain while runner manifests reference them |
+   | REQ-HU5  | Windows side-by-side execution      | NSIS/MSI never overwrite active runner executables/DLLs   |
+   | REQ-HU6  | macOS app replacement safety        | Install script does not remove active app resources first |
+   | REQ-HU7  | Nix/Homebrew cleanup protection     | Active runners pin or copy payloads before cleanup        |
 
 ** CI/CD Requirements
 
@@ -3642,6 +3656,41 @@
     - electron-app/src/renderer/onboarding/tool-selection-screen.tsx
     - electron-app/src/renderer/onboarding/completion-screen.tsx
     - electron-app/tests/e2e/onboarding-wizard.spec.ts
+
+** M31: Hot-upgrade-safe activation store and package hooks
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Update every installer and package format so daemon hot upgrades can happen
+   without interrupting existing ~ah agent record~ runners. The package manager
+   may replace package-owned files, but active runners must execute from an
+   activation store or an immutable package root with an explicit live reference.
+
+   *Addresses:* REQ-HU1, REQ-HU2, REQ-HU3, REQ-HU4, REQ-HU5, REQ-HU6, REQ-HU7, REQ-TST12
+
+*** Deliverables
+    - [ ] Add stable launcher implementation for ~ah~.
+    - [ ] Add activation-store staging for Linux native packages.
+    - [ ] Change nfpm package scripts so upgrade paths never stop services or runners.
+    - [ ] Change macOS install script to stage and activate payloads before replacing app bundles.
+    - [ ] Change Homebrew formula/cask to run daemon and runners from activation store or pinned keg.
+    - [ ] Change Windows NSIS/MSI flow to activate ~resources/cli~ into side-by-side runtime directories.
+    - [ ] Add cleanup command that removes only unreferenced activation payloads.
+
+*** Verification
+    - test_name: package_upgrade_keeps_runner_alive
+      description: Upgrade from version N to N+1 while a fake runner from N continues producing frames
+      status: pending
+    - test_name: nfpm_upgrade_does_not_stop_services
+      description: DEB/RPM upgrade script path avoids stopping services; final removal still cleans package-owned services
+      status: pending
+    - test_name: macos_install_does_not_rm_active_bundle
+      description: macOS install script stages new app and activation payload before removing or moving the old bundle
+      status: pending
+    - test_name: windows_runner_uses_activation_store
+      description: Windows prepared sessions launch from ProgramData/LocalAppData activation store, not installer resources
+      status: pending
 
 * References
 

@@ -510,6 +510,10 @@ async fn start_webui(
     task_id: &str,
 ) -> Result<RunningWebUi> {
     let port = free_port()?;
+    let webui_home = evidence_dir.join("webui-home");
+    let webui_test_home = evidence_dir.join("webui-test-home");
+    fs::create_dir_all(&webui_home)?;
+    fs::create_dir_all(&webui_test_home)?;
     let stdout = File::create(evidence_dir.join("webui.stdout.log"))?;
     let stderr = File::create(evidence_dir.join("webui.stderr.log"))?;
     let mut child = tokio::process::Command::new("yarn")
@@ -529,8 +533,11 @@ async fn start_webui(
         .env("SSR_SERVER_URL", rest_base_url)
         .env("PORT", port.to_string())
         .env("QUIET_MODE", "true")
+        .env("AH_HOME", &webui_home)
+        .env("_AH_TEST_HOME", &webui_test_home)
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
+        .kill_on_drop(true)
         .spawn()
         .context("spawn WebUI SSR dev server")?;
 
@@ -695,6 +702,7 @@ fn run_ah_json<const N: usize>(
     let output = Command::new(ah)
         .args(args)
         .env("AH_HOME", ah_home)
+        .env("_AH_TEST_HOME", ah_home)
         .env("HOME", ah_home)
         .env("XDG_CONFIG_HOME", ah_home.join(".config"))
         .env_remove("AH_REMOTE_SERVER")

@@ -1,0 +1,405 @@
+#+TITLE: Daemon Hot Upgrades Milestones
+
+# cspell:words AHR ACP AppImage Cellar FSKit Homebrew LaunchDaemon NSIS Piper PTY SSE WebUI WinFsp WinFSP ggml nfpm preremove winfsp
+
+* Document
+  :PROPERTIES:
+  :next_steps: Run the independent M0 review before starting M1.
+  :last_updated: 2026-05-23
+  :current_milestone: M0
+  :executive_summary: Planning is complete and M0 has restored the Rust test, lint, and pre-commit suite; independent review remains before hot-upgrade implementation starts.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement daemon hot upgrades that preserve live agent sessions, pin runtime payloads, and prove package upgrades are safe across supported formats.
+  :related_specs: Daemon-Hot-Upgrades.md, Daemon-Hot-Upgrade-Integration-Test-Design.md, Packaging.md, Milestones-Files.md, ../tests/unified-e2e/Unified-E2E-Test-Design.md, ../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md
+  :END:
+
+  This initiative turns daemon replacement into a production-safe generation
+  handoff. Runners own live third-party agent processes, daemon generations
+  reconnect and adopt them, package activation is side by side, and cleanup is
+  blocked by live references. The test suite must prove this under realistic
+  multi-session load with only the LLM provider mocked.
+
+* Milestones
+
+** M0: Restore Full Suite After Packaging Merge
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+   Before implementing hot-upgrade code, repair any regressions introduced by
+   the recent Windows/macOS packaging merge and rebase. No tests may be
+   disabled, ignored, gracefully skipped, or weakened.
+
+*** Deliverables
+    - [X] Run the full required validation suite and capture exact failures.
+    - [X] Fix every failing Rust test, lint, formatting, spec, packaging, and pre-commit issue even when it appears pre-existing.
+    - [X] Remove or strengthen any tests that currently pass after accepting recorder or package failures as expected development behavior.
+    - [X] Update this milestone with the exact passing verification commands and relevant source files.
+
+*** Verification
+    - test_name: just test-rust
+      file: Justfile
+      description: Runs the complete Rust test suite in the configured Nix dev shell.
+      status: passed 2026-05-23; 13397 passed, 0 failed, 0 timed out.
+    - test_name: just lint-rust
+      file: Justfile
+      description: Runs the repository Rust lint suite without suppressing lints.
+      status: passed 2026-05-23.
+    - test_name: prek run --all-files
+      description: Runs all configured pre-commit checks after tests and lints are green.
+      status: passed 2026-05-23.
+
+*** Implementation Details
+    The full suite initially exposed several unrelated regressions that had to
+    be fixed before hot-upgrade work could begin:
+
+    - Built `ah-status-lint` for the normal and Windows Rust test binary sets,
+      and taught `ah lint-status` to find the linter through Cargo test binary
+      env vars, PATH, the current executable directory, and target debug/release
+      layouts.
+    - Restored `ah credentials verify` CLI coverage by adding the expected
+      method, browser-profile, timeout, and JSON reporting options.
+    - Synchronized Gemini credential validation tests with the credential-capable
+      agent catalog instead of hard-coding stale unsupported variants.
+    - Fixed `ah-hang-diag` Linux process-state fallback so a running process is
+      classified as a low-confidence busy loop rather than unclassified.
+    - Cleaned tmux multiplexer lint failures and removed dead tier1 trigger
+      wrappers that were failing the merged lint surface.
+    - Removed disallowed direct test diagnostics in Windows packaging contract
+      tests while preserving the physical artifact assertions.
+    - Isolated command-based ACP/AHR/manual-remote tests with per-test
+      `_AH_TEST_HOME` and `AH_HOME` directories so parallel nextest runs cannot
+      contend on a developer or CI default SQLite database.
+    - Isolated in-process `ah-tui-multiplexer` task-manager tests with held
+      per-test Agent Harbor home guards so local task-manager construction and
+      launch assertions use private state.
+    - Regenerated affected frontend/rest-client outputs and applied formatting
+      churn from rustfmt, cargo-sort, and prettier without changing test
+      assertions or adding new skips.
+    - Hardened full-suite resource scheduling for shared AgentFS mounts,
+      unified E2E orchestrator instances, snapshot-indicator agent runs, and
+      manual remote smoke tests so production-like subprocess tests pass under
+      realistic workspace-wide load.
+    - Synchronized the daemon lifecycle idle-reset test on the first accepted
+      handler instead of relying on a 200 ms sleep window, preserving the same
+      reset assertion under full-suite scheduler pressure.
+    - Stopped lingering REST executor handles for terminal sessions without
+      rewriting final session status, and added regression coverage for stale
+      handle cleanup.
+    - Ensured REST matrix harnesses stop in-process servers and child agent
+      runners before the next matrix cell while preserving workspaces for
+      filesystem assertions.
+    - Gave AgentFS starting-point tests unique FUSE repo directories and a file
+      lock so the running daemon and shared mount can be exercised safely in the
+      full suite.
+
+*** Key Source Files
+    - Justfile - Test and lint entry points required by repository policy.
+    - crates/ah-cli/src/lint.rs - Status-linter binary discovery used by tests and local CLI runs.
+    - crates/ah-cli/src/credentials/commands.rs - Credential verification CLI surface restored to match tests.
+    - crates/ah-cli/tests/acp_round_trip_e2e.rs - ACP recording E2E isolated from shared Agent Harbor state.
+    - crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs - Transparent AHR capture E2E isolated from shared state.
+    - crates/ah-tui/tests/remote_smoke_tests.rs - Manual remote smoke scripts isolated from shared state.
+    - .config/nextest.toml - Resource scheduling for full-suite shared-daemon and subprocess-heavy tests.
+    - crates/ah-daemon/src/lifecycle.rs - Idle-reset lifecycle test synchronized with accepted handler events.
+    - crates/ah-rest-server/src/executor.rs - Terminal-session cleanup removes stale running handles without changing final status.
+    - crates/ah-starting-point/tests/host_fs_agentfs.rs - AgentFS FUSE starting-point tests use isolated repos and a file lock.
+    - tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs - REST E2E harness isolates Agent Harbor state and exposes runtime shutdown.
+    - tests/e2e-tests/acp-client-runs-scenario/src/sandboxed_matrix_runner.rs - Matrix cells stop REST/runtime processes before verification continues.
+    - tests/ide-e2e/vim/tests/multiplexer_dispatch.rs - Zellij Neovim dispatch test runs a controlled headless driver process.
+    - tests/unified-e2e/tests/complete_rest_harness.rs - Complete REST harness tests are serialized around shared orchestrator setup.
+    - tests/unified-e2e/tests/complete_rest_m16_final_gate.rs - WebUI and CLI subprocesses use isolated Agent Harbor state.
+    - tests/unified-e2e/tests/recording_replay_e2e.rs - Recording replay REST server passes isolated Agent Harbor state to child agents.
+    - crates/ah-tui-multiplexer/src/task_manager_init.rs - In-process task-manager tests isolated from shared state.
+    - crates/ah-tui-multiplexer/tests/session_launcher_integration.rs - Session launcher integration tests isolated from shared state.
+    - crates/ah-hang-diag/src/linux/l0_quick.rs - Linux running-process classification fix.
+    - crates/ah-mux/src/tmux.rs - tmux lint cleanups.
+    - crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs - Windows packaging contract diagnostics cleanup.
+    - webui/shared/src/viewmodel/session-breadcrumbs-vm.ts - Startup role surfaced in the session breadcrumb order.
+
+*** Outstanding Tasks
+    - [X] Run `just test-rust` and triage failures from JUnit logs.
+    - [X] Run `just lint-rust` and fix root causes.
+    - [X] Run `prek run --all-files` and fix remaining hooks.
+    - [X] Update this milestone status only after verification is actually passing.
+
+** M1: Finalize Upgrade Strategy and Component Inventory
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Make the upgrade stance executable by keeping the packaged component
+   inventory synchronized with package manifests and the hot-upgrade design.
+
+*** Deliverables
+    - [ ] Keep `Packaging.md` component upgrade stance synchronized with every component in Nix, nFPM, Homebrew, Electron, Windows, portable, and Docker packaging.
+    - [ ] Add a manifest-driven package inventory test that fails when a runner-capable payload lacks an upgrade stance.
+    - [ ] Add a spec linkage test proving the hot-upgrade design references the production-like integration test design.
+    - [ ] Update this milestone with any component stance corrections discovered during implementation.
+
+*** Verification
+    - test_name: verify_hot_upgrade_component_stance_is_complete
+      description: Compares package manifests to the documented component stance and fails for missing upgrade policies.
+      status: pending
+    - test_name: verify_hot_upgrade_test_design_links_architecture
+      description: Verifies the hot-upgrade spec, packaging spec, and integration-test design cross-reference each other.
+      status: pending
+
+*** Implementation Details
+    Pending.
+
+*** Key Source Files
+    - specs/Public/Packaging.md - Normative packaged component upgrade stance.
+    - specs/Public/Daemon-Hot-Upgrades.md - Daemon handoff and runner adoption strategy.
+    - specs/Public/Daemon-Hot-Upgrade-Integration-Test-Design.md - Production-like test design.
+    - packaging/nfpm/agent-harbor.yaml - Native Linux full package manifest.
+    - electron-app/electron-builder.yml - macOS and Windows Electron package payloads.
+
+*** Outstanding Tasks
+    - [ ] Implement package inventory extraction for each packaging channel.
+    - [ ] Add doc/spec tests that fail on missing hot-upgrade stance coverage.
+
+** M2: Activation Store and Package Hook Safety
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Implement the side-by-side activation store and prove package upgrade hooks
+   do not stop or delete live runtime payloads.
+
+*** Deliverables
+    - [ ] Implement a typed activation-store library usable by installers, package hooks, and tests.
+    - [ ] Implement stable current-pointer updates and live-reference manifests.
+    - [ ] Update nFPM, Homebrew, macOS, Windows, portable, and Nix flows to stage runner-capable payloads into versioned roots or immutable references.
+    - [ ] Replace package upgrade hooks that stop services with upgrade-aware hooks that stop only on final removal.
+    - [ ] Implement cleanup that refuses payloads referenced by live daemons, runners, mounts, mapped shims, or voice sessions.
+
+*** Verification
+    - test_name: e2e_activation_store_switch_preserves_live_runner_payload
+      description: Starts a live runner from version N, activates N+1, and proves the runner still uses N while new invocations use N+1.
+      status: pending
+    - test_name: e2e_package_hooks_do_not_stop_running_services_on_upgrade
+      description: Executes package upgrade hooks through a service-manager simulator and asserts no daemon, runner, or snapshot service stop commands occur.
+      status: pending
+    - test_name: e2e_linux_native_payload_cleanup_refuses_live_versions
+      description: Proves Linux native cleanup refuses a version root with live runner references and removes it only after references disappear.
+      status: pending
+    - test_name: e2e_homebrew_cleanup_cannot_delete_live_runner_payload
+      description: Proves Homebrew-installed runners either execute from activation store or pin the keg so cleanup cannot break live sessions.
+      status: pending
+    - test_name: e2e_nix_runner_gc_root_preserves_live_closure
+      description: Proves Nix-launched runners create and remove explicit GC roots for their runtime closure.
+      status: pending
+
+*** Implementation Details
+    Pending.
+
+*** Key Source Files
+    - packaging/nfpm/agent-harbor.yaml - Native package source payload layout.
+    - packaging/nfpm/scripts/preremove.sh - Upgrade/final-removal service stop behavior.
+    - packaging/homebrew/agent-harbor.rb - Homebrew formula activation behavior.
+    - packaging/homebrew/agent-harbor.rb.cask - Homebrew cask launcher behavior.
+    - install/install-native.sh - macOS app installation flow.
+    - electron-app/electron-builder.yml - Electron package source payload.
+
+*** Outstanding Tasks
+    - [ ] Choose activation-store module location.
+    - [ ] Define manifest schema for live version references.
+    - [ ] Convert package hooks one format at a time with tests.
+
+** M3: Multi-Session Daemon Hot-Upgrade E2E
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   Build the main production-like E2E test where multiple real sessions survive
+   daemon generation replacement while only the LLM server is mocked.
+
+*** Deliverables
+    - [ ] Implement a hot-upgrade E2E harness using real `ah daemon serve`, real runners, real task-manager sockets, real REST/SSE, and `LlmMockServer`.
+    - [ ] Add runner manifests and adoption protocol support required by the test.
+    - [ ] Add hot-upgrade drain/reconnect behavior for REST, SSE, ACP, task-manager, and follower paths.
+    - [ ] Launch a new post-upgrade session and prove it uses the N+1 activated payload.
+
+*** Verification
+    - test_name: e2e_hot_upgrade_multi_session_runner_survival
+      description: Runs concurrent PTY, ACP, and terminal-heavy sessions through daemon upgrade and proves old runner PIDs survive.
+      status: pending
+    - test_name: e2e_hot_upgrade_new_sessions_use_new_runner_version
+      description: Proves sessions created after activation execute from version N+1 while existing runners keep N.
+      status: pending
+    - test_name: e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors
+      description: Proves REST/SSE/ACP clients reconnect after drain using exact cursors with no visible duplicate events.
+      status: pending
+    - test_name: e2e_hot_upgrade_follower_socket_survives_daemon_handoff
+      description: Proves pre-upgrade and post-upgrade followers receive contiguous PTY output from runner-owned session sockets.
+      status: pending
+
+*** Implementation Details
+    Pending.
+
+*** Key Source Files
+    - crates/ah-cli/src/daemon.rs - Daemon serve, socket binding, PID file, and accept loop.
+    - crates/ah-daemon/src/recorder.rs - Recording aggregator and producer reconnect.
+    - crates/ah-core/src/task_manager_wire.rs - Task manager and runner wire protocol.
+    - crates/ah-core/src/local_task_manager.rs - Session prepare/register and recorder connection handling.
+    - crates/ah-tui-multiplexer/src/session_launcher.rs - Production session launch path.
+    - crates/ah-recorder/src/passthrough_recorder.rs - Runner-owned PTY and follower socket behavior.
+    - tests/unified-e2e - Existing production-like E2E process orchestration patterns.
+
+*** Outstanding Tasks
+    - [ ] Define runner manifest format and control socket.
+    - [ ] Add daemon generation drain events and client retry logic.
+    - [ ] Add exact event projection assertions for multi-session upgrade.
+
+** M4: Filesystem, Sandbox, and Privileged Helper Upgrade Safety
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   Prove filesystem hosts, sandbox shims, and privileged helpers are not broken
+   by package activation or cleanup.
+
+*** Deliverables
+    - [ ] Add live-reference tracking for AgentFS FUSE and WinFsp hosts.
+    - [ ] Add cleanup protection for interpose shims and mapped DLLs.
+    - [ ] Make `ah-fs-snapshots-daemon` package/service upgrade behavior explicit and tested.
+    - [ ] Stage macOS FSKit extension upgrades without claiming hot swap under active mounts.
+
+*** Verification
+    - test_name: e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch
+      description: Proves an active Linux AgentFS FUSE mount continues after activation switch and blocks cleanup of its version root.
+      status: pending
+    - test_name: e2e_hot_upgrade_winfsp_host_payload_is_not_overwritten
+      description: Proves Windows WinFsp host payloads are side-by-side and not overwritten while a host process is live.
+      status: pending
+    - test_name: e2e_hot_upgrade_interpose_shim_cleanup_refuses_mapped_dll
+      description: Proves cleanup refuses mapped interpose shims or DLLs until the owning process exits.
+      status: pending
+    - test_name: e2e_hot_upgrade_snapshot_daemon_not_stopped_by_package_upgrade
+      description: Proves native package upgrade hooks do not stop `ah-fs-snapshots-daemon`.
+      status: pending
+    - test_name: e2e_hot_upgrade_fskit_upgrade_defers_until_mount_drain
+      description: Proves macOS FSKit upgrade is staged and not treated as active-mount hot swap.
+      status: pending
+
+*** Implementation Details
+    Pending.
+
+*** Key Source Files
+    - crates/agentfs/src/modes/fuse.rs - Linux AgentFS FUSE host lifecycle.
+    - crates/agentfs/src/modes/winfsp.rs - Windows WinFsp host lifecycle.
+    - crates/ah-fs-snapshots-daemon/src/install.rs - macOS LaunchDaemon install behavior.
+    - packaging/systemd/ah-fs-snapshots-daemon.service - Linux privileged service metadata.
+    - electron-app/build-resources/msiWinFsp.cjs - Windows MSI WinFsp prerequisite hook.
+
+*** Outstanding Tasks
+    - [ ] Decide which filesystem tests are ordinary local tests and which require platform CI.
+    - [ ] Add process-image and mapped-file reference collection helpers.
+
+** M5: Platform Package Matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+   Prove each supported package format follows its documented upgrade stance.
+
+*** Deliverables
+    - [ ] Add native Linux package contract tests for nFPM outputs and scripts.
+    - [ ] Add macOS app/cask activation tests that do not delete active bundles or activated payloads.
+    - [ ] Add Windows NSIS/MSI activation tests for locked EXE, DLL, voice model, and WinFsp prerequisite behavior.
+    - [ ] Add Docker tests or command behavior proving in-place hot upgrade is outside the Docker guarantee.
+    - [ ] Add portable/AppImage side-by-side extraction tests where applicable.
+
+*** Verification
+    - test_name: e2e_macos_app_upgrade_activates_side_by_side_payload
+      description: Proves macOS app upgrades stage CLI and privileged helper payloads into versioned support directories before cleanup.
+      status: pending
+    - test_name: e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets
+      description: Proves Windows upgrades activate side-by-side and do not overwrite locked CLI, DLL, Whisper, or Piper files.
+      status: pending
+    - test_name: e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers
+      description: Verifies Electron bundles contain every source payload needed for activation on macOS, Linux, and Windows.
+      status: pending
+    - test_name: e2e_docker_upgrade_strategy_requires_rolling_replacement
+      description: Proves Docker deployments do not advertise in-place daemon hot upgrade without host-side runners.
+      status: pending
+    - test_name: e2e_portable_and_appimage_side_by_side_upgrade
+      description: Proves portable/AppImage upgrades require side-by-side paths or report that overwriting live paths voids the guarantee.
+      status: pending
+
+*** Implementation Details
+    Pending.
+
+*** Key Source Files
+    - packaging/nfpm - Native Linux package manifests and hooks.
+    - packaging/homebrew - Homebrew formula and cask.
+    - electron-app/electron-builder.yml - Electron packaging matrix.
+    - install - Native install scripts.
+    - packaging/docker - Docker packaging behavior.
+
+*** Outstanding Tasks
+    - [ ] Add format-specific fake roots and service-manager simulators.
+    - [ ] Add Windows locked-file process fixture.
+    - [ ] Add macOS package activation fixture.
+
+** M6: Rollback, Cleanup, and Final Production Gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   Finish the failure-mode coverage and require the full suite before the
+   hot-upgrade feature can be considered production-ready.
+
+*** Deliverables
+    - [ ] Implement rollback when new daemon initialization, listener handoff, or adoption fails before commit.
+    - [ ] Implement cleanup of unreferenced activation roots with visible blockers for live roots.
+    - [ ] Add compatibility tests for old runners inside the supported adoption window.
+    - [ ] Re-run the full repository validation suite and update this file with passing results.
+
+*** Verification
+    - test_name: e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption
+      description: Injects adoption failure before commit and proves daemon N remains active, current stays on N, and runners survive.
+      status: pending
+    - test_name: e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions
+      description: Proves cleanup removes old activation roots only after no daemon, runner, mount, mapped shim, or voice session references them.
+      status: pending
+    - test_name: e2e_hot_upgrade_old_runner_compatibility_window
+      description: Proves daemon N+1 adopts supported old runner protocol versions and rejects unsupported versions without killing them.
+      status: pending
+    - test_name: just test-rust
+      file: Justfile
+      description: Final full Rust test suite after hot-upgrade implementation.
+      status: pending
+    - test_name: just lint-rust
+      file: Justfile
+      description: Final Rust lint gate after hot-upgrade implementation.
+      status: pending
+    - test_name: prek run
+      description: Final pre-commit gate after hot-upgrade implementation.
+      status: pending
+
+*** Implementation Details
+    Pending.
+
+*** Key Source Files
+    - crates/ah-daemon - Daemon generation handoff, rollback, and adoption.
+    - crates/ah-cli - CLI upgrade command and package entry points.
+    - crates/ah-core - Task manager protocol and session state contracts.
+    - specs/Public/Daemon-Hot-Upgrades.md - Normative behavior.
+    - specs/Public/Daemon-Hot-Upgrade-Integration-Test-Design.md - Required production-like tests.
+
+*** Outstanding Tasks
+    - [ ] Add fault injection for every handoff phase.
+    - [ ] Add cleanup blocker reporting tests.
+    - [ ] Run final full-suite validation and update all verification statuses.

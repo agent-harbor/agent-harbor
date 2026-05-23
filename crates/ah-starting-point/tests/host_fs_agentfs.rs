@@ -92,7 +92,7 @@ fn run_git(dir: &Path, args: &[&str]) {
 ///
 /// The returned `FuseRepoGuard` holds a directory on the FUSE mount where the
 /// test's git repository should be created.
-fn try_init_fuse_harness() -> Option<(FuseHarness, FuseRepoGuard)> {
+fn try_init_fuse_harness(repo_name: &str) -> Option<(FuseHarness, FuseRepoGuard)> {
     let harness = match FuseHarness::new() {
         Ok(h) => h,
         Err(e) => {
@@ -123,7 +123,7 @@ fn try_init_fuse_harness() -> Option<(FuseHarness, FuseRepoGuard)> {
     }
 
     // Prepare a directory on the FUSE mount for the test's git repository.
-    let repo_guard = match harness.prepare_repo("host-fs-agentfs-test") {
+    let repo_guard = match harness.prepare_repo(repo_name) {
         Ok(guard) => guard,
         Err(e) => {
             let _ = writeln!(
@@ -144,8 +144,9 @@ fn try_init_fuse_harness() -> Option<(FuseHarness, FuseRepoGuard)> {
 /// Verify that `list()` starts empty and reflects a newly created clean clone
 /// on an AgentFS FUSE mount.
 #[tokio::test]
+#[serial_test::file_serial(agentfs)]
 async fn test_host_fs_provider_list_agentfs() {
-    let (_harness, repo_guard) = match try_init_fuse_harness() {
+    let (_harness, repo_guard) = match try_init_fuse_harness("host-fs-agentfs-list") {
         Some(pair) => pair,
         None => return,
     };
@@ -173,8 +174,9 @@ async fn test_host_fs_provider_list_agentfs() {
 
 /// Create a clean clone starting point backed by AgentFS and verify metadata.
 #[tokio::test]
+#[serial_test::file_serial(agentfs)]
 async fn test_host_fs_provider_create_clean_clone_agentfs() {
-    let (_harness, repo_guard) = match try_init_fuse_harness() {
+    let (_harness, repo_guard) = match try_init_fuse_harness("host-fs-agentfs-create-clean-clone") {
         Some(pair) => pair,
         None => return,
     };
@@ -206,8 +208,9 @@ async fn test_host_fs_provider_create_clean_clone_agentfs() {
 /// Uses `CowOverlay` mode which is the native working-copy mode for AgentFS
 /// FUSE (it does not support `Worktree` mode directly).
 #[tokio::test]
+#[serial_test::file_serial(agentfs)]
 async fn test_host_fs_provider_prepare_workspace_agentfs() {
-    let (_harness, repo_guard) = match try_init_fuse_harness() {
+    let (_harness, repo_guard) = match try_init_fuse_harness("host-fs-agentfs-prepare-workspace") {
         Some(pair) => pair,
         None => return,
     };

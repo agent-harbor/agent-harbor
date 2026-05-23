@@ -473,6 +473,13 @@ async fn start_rest_server_with_recording(
     Vec<AbortHandle>,
     std::sync::Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>,
 )> {
+    let isolation_root =
+        recordings_dir.parent().unwrap_or(recordings_dir).join("agent-harbor-isolated");
+    let ah_home = isolation_root.join("ah-home");
+    let test_home = isolation_root.join("test-home");
+    std::fs::create_dir_all(&ah_home).context("Failed to create isolated AH_HOME")?;
+    std::fs::create_dir_all(&test_home).context("Failed to create isolated _AH_TEST_HOME")?;
+
     let mut config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
         enable_cors: true,
@@ -482,6 +489,13 @@ async fn start_rest_server_with_recording(
     };
 
     config.execution.default_llm_provider_url = Some(default_llm_provider_url.to_string());
+    config.execution.agent_env_overrides = vec![
+        ("AH_HOME".to_string(), ah_home.to_string_lossy().to_string()),
+        (
+            "_AH_TEST_HOME".to_string(),
+            test_home.to_string_lossy().to_string(),
+        ),
+    ];
 
     let deps = DefaultServerDependencies::new(config.clone())
         .await

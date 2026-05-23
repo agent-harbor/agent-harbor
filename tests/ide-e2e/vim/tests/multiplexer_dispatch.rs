@@ -8,7 +8,7 @@
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -72,28 +72,24 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
         )
     })?;
 
-    let command = format!(
-        "env -u TMUX -u TMUX_PANE AH_WEBUI_PID_FILE={} TMPDIR={} ZELLIJ=0 ZELLIJ_SESSION_NAME={} ZELLIJ_TEST_SOCKET_DIR={} {} --headless --clean -u NONE -l {}",
-        shell_quote(&harness.webui_pid_file().to_string_lossy()),
-        shell_quote(&tmp_dir.to_string_lossy()),
-        shell_quote(&session),
-        shell_quote(&socket_dir.to_string_lossy()),
-        shell_quote("nvim"),
-        shell_quote(&script.to_string_lossy())
-    );
-    let output = zellij(&socket_dir)
-        .args(["--session", &session, "run", "--cwd"])
-        .arg(&workspace)
-        .args(["--", "sh", "-lc", &command])
-        .output()
-        .context("launching Neovim under zellij")?;
-    if !output.status.success() {
-        bail!(
-            "zellij run nvim failed:\n{}\n{}",
-            format_command_output(&output),
-            zellij_state(&socket_dir, &session)
-        );
-    }
+    let nvim_stdout = std::fs::File::create(harness.evidence_dir().join("nvim.stdout.log"))?;
+    let nvim_stderr = std::fs::File::create(harness.evidence_dir().join("nvim.stderr.log"))?;
+    let mut nvim = NvimChildGuard::spawn(
+        tokio::process::Command::new("nvim")
+            .args(["--headless", "--clean", "-u", "NONE", "-l"])
+            .arg(&script)
+            .current_dir(&workspace)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
+            .env("TMPDIR", &tmp_dir)
+            .env("ZELLIJ", "0")
+            .env("ZELLIJ_SESSION_NAME", &session)
+            .env("ZELLIJ_TEST_SOCKET_DIR", &socket_dir)
+            .stdout(Stdio::from(nvim_stdout))
+            .stderr(Stdio::from(nvim_stderr)),
+    )
+    .context("launching Neovim mux driver")?;
 
     wait_for_file(&ready_path, Duration::from_secs(30)).with_context(|| {
         format!(
@@ -116,6 +112,12 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
             )
         },
     )?;
+    nvim.wait(Duration::from_secs(15)).await.with_context(|| {
+        format!(
+            "waiting for Neovim mux driver to exit\n{}",
+            zellij_state(&socket_dir, &session)
+        )
+    })?;
     wait_for_file(&marker, Duration::from_secs(30)).with_context(|| {
         format!(
             "waiting for client cwd marker\n{}",
@@ -165,6 +167,41 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
 
     harness.shutdown().await?;
     Ok(())
+}
+
+struct NvimChildGuard {
+    child: Option<tokio::process::Child>,
+}
+
+impl NvimChildGuard {
+    fn spawn(command: &mut tokio::process::Command) -> Result<Self> {
+        let child = command.kill_on_drop(true).spawn().context("spawn nvim")?;
+        Ok(Self { child: Some(child) })
+    }
+
+    async fn wait(&mut self, timeout: Duration) -> Result<()> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        let status = match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(status) => status.context("wait for nvim")?,
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                bail!("nvim did not exit within {timeout:?}");
+            }
+        };
+        ensure!(status.success(), "nvim exited with {status}");
+        Ok(())
+    }
+}
+
+impl Drop for NvimChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
 }
 
 struct PostedTask {
@@ -545,7 +582,10 @@ fn resolve_workspace_binary(
         ensure_executable(&configured, &cargo_env, package_name, binary_name)?;
         return Ok(configured.to_string_lossy().into_owned());
     }
-    let candidate = repo.join("target").join("debug").join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
+    let candidate = repo
+        .join("target")
+        .join("debug")
+        .join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
     ensure_executable(
         &candidate,
         &format!("target/debug/{binary_name}"),

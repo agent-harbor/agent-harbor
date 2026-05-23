@@ -115,9 +115,9 @@ bundled under `resources/cli/`.
 **Deliverables:**
 
 - [~] Rust test suite passes on Windows (`just test-rust`) — 8863/8879
-      passing; the remaining 16 are live-agent integration tests
-      (`acp-client-runs-scenario` / `launcher-commands-e2e`) under active
-      repair (agent state-dir env-var handling on Windows).
+  passing; the remaining 16 are live-agent integration tests
+  (`acp-client-runs-scenario` / `launcher-commands-e2e`) under active
+  repair (agent state-dir env-var handling on Windows).
 - [ ] Port TUI snapshot tests to Windows
 - [ ] Port recorder integration tests to Windows
 - [ ] Electron e2e tests on Windows
@@ -126,5 +126,5 @@ bundled under `resources/cli/`.
 **Verification:**
 
 - [~] `just test-rust` — 8863/8879 tests pass, 55 platform-gated skips,
-      16 live-agent tests still failing (tracked separately)
+  16 live-agent tests still failing (tracked separately)
 - [ ] Windows CI matrix covering CLI/unit/integration suites

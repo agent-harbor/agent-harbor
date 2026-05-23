@@ -1875,11 +1875,13 @@ async fn run_scenario_via_rest_api(
     // Get the effective working directory where the agent actually wrote files
     let effective_workspace = harness.effective_working_dir().to_path_buf();
 
-    // NOTE: Do NOT call harness.cleanup() here!
-    // The caller (run_matrix_cell) needs to verify the marker file exists before cleanup.
-    // The harness will be dropped when it goes out of scope, but that's OK because we've
-    // already captured the workspace path. The worktree cleanup in run_matrix_cell will
-    // handle the actual cleanup AFTER verification.
+    // Stop the REST server and child agent process before the next matrix cell
+    // starts, while leaving the workspace in place for filesystem assertions.
+    // Full workspace cleanup still happens in run_matrix_cell after verification.
+    harness
+        .shutdown_runtime()
+        .await
+        .context("Failed to shut down REST harness runtime")?;
 
     Ok((events, effective_workspace))
 }

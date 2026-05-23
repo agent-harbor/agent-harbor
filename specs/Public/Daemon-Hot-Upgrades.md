@@ -1,0 +1,1110 @@
+---
+title: Daemon Hot Upgrades
+status: Draft, Needs-Implementation
+last_updated: 2026-05-22
+---
+
+# Daemon Hot Upgrades
+
+## Summary
+
+Agent Harbor's per-user daemon must be upgradeable without interrupting
+long-running third-party agent work. A package upgrade must be able to start
+the new daemon binary, hand off daemon-owned listeners and adopt active
+sessions, then shut down the old daemon only after the new daemon is serving.
+
+The design is a generation-based hot upgrade protocol:
+
+1. The installer or CLI starts the new daemon with an `--upgrade-from` target.
+2. The new daemon initializes against the existing config and persistent state.
+3. The new daemon connects to the old daemon's upgrade socket and negotiates a
+   compatible handoff protocol.
+4. The old daemon transfers listener ownership where the OS supports it, and
+   publishes the new generation atomically.
+5. Existing short-lived RPCs drain. Long-lived REST/SSE/WebSocket/ACP clients
+   reconnect to the new generation from replayable cursors.
+6. Session runner processes reconnect to the new daemon and resume event
+   streaming from durable sequence numbers.
+7. The old daemon exits after all adoptable sessions have been observed by the
+   new daemon, or after a bounded drain timeout.
+
+The most important architectural rule is that the daemon must not be the
+irreplaceable owner of third-party agent process I/O. Each running session
+needs a survivable session runner/recorder process that owns the agent
+subprocess, PTY or stdio pipes, follower session socket, and replay backlog.
+The daemon owns coordination, persistence, REST/ACP/control listeners, and
+subscriptions. This makes daemon replacement a reconnection problem rather
+than a process-transplant problem.
+
+## Prior Art
+
+The design follows established hot-restart patterns, with adjustments for
+Agent Harbor's local-agent workloads:
+
+- Envoy hot restart starts the new process, fully initializes it, passes
+  listener sockets from old to new, then drains old accepted connections. It
+  explicitly does not move existing accepted connections to the new process
+  (<https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/operations/hot_restart.html>).
+- nginx supports executable upgrades by starting a new master and workers,
+  letting old and new workers coexist, then gracefully shutting down old
+  workers after the upgrade is accepted
+  (<https://nginx.org/en/docs/control.html>).
+- HAProxy hitless reloads transfer listening sockets from the old instance to
+  the new one using its Runtime API, avoiding a bind gap for new connections
+  (<https://www.haproxy.com/blog/hitless-reloads-with-haproxy-howto>).
+- systemd socket activation keeps sockets owned by the service manager and
+  passes listening file descriptors to service processes; with `Accept=no`,
+  the service receives the listening sockets, and pending buffers are normally
+  preserved across service restarts
+  (<https://www.freedesktop.org/software/systemd/man/247/systemd.socket.html>).
+- launchd provides the corresponding macOS model: it registers sockets and
+  file descriptors before launching daemons or per-user agents, and launches
+  jobs on demand as requests arrive
+  (<https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html>).
+- On Unix, Unix-domain sockets support passing file descriptors and process
+  credentials through ancillary data, which is the primitive needed for
+  internal listener handoff (<https://www.man7.org/linux/man-pages/man7/unix.7.html>).
+- On Windows, socket sharing across processes uses `WSADuplicateSocket` and
+  requires explicit coordination between source and target processes
+  (<https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaduplicatesocketa>).
+  Named pipes support multiple server instances but do not map cleanly to Unix
+  listener file descriptor handoff
+  (<https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-instances>).
+- Windows installers must not rely on overwriting files used by running
+  processes. Windows file APIs document that files must be closed before being
+  moved, and `MoveFileEx` only provides a delayed-until-reboot escape hatch
+  (<https://learn.microsoft.com/en-us/windows/win32/fileio/moving-and-replacing-files>,
+  <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexa>).
+
+## Current Architecture Constraints
+
+The current unified daemon work is specified in
+[Auto-Daemonization](Auto-Daemonization.md) and implemented across these
+entry points:
+
+- `crates/ah-cli/src/daemon.rs` starts `ah daemon serve`, binds
+  `control_sock`, `acp_sock`, and `task_manager_sock`, hosts REST, writes
+  `daemon.pid`, and owns the accept loop.
+- `crates/ah-daemon/src/lifecycle.rs` binds Unix-domain sockets, creates
+  cleanup guards, and runs the accept-vs-idle loop.
+- `crates/ah-daemon/src/rpc/server.rs` serves the control-plane SSZ RPC used
+  by CLI/TUI clients.
+- `crates/ah-daemon/src/recorder.rs` accepts recorder connections on
+  `task_manager_sock`, writes `events.ahr`, and already has reconnect with
+  `RegisterSession { last_event_seq }`.
+- `crates/ah-core/src/control_plane_wire.rs` defines the control socket
+  request/response envelope.
+- `crates/ah-core/src/task_manager_wire.rs` defines recorder and follower
+  frames such as `RegisterSession`, `SessionEventSeq`, `PtyData`,
+  `PtyResize`, and `InjectInput`.
+- `crates/ah-core/src/task_manager.rs` and
+  `crates/ah-core/src/local_task_manager.rs` implement the prepare/register
+  split: the daemon prepares a session and registers it, while the TUI or
+  multiplexer launches the agent process.
+- `crates/ah-tui-multiplexer/src/session_launcher.rs` creates multiplexer
+  panes, starts the agent command, then calls
+  `register_external_session`.
+
+This split is valuable for upgrades. A terminal-owned or runner-owned agent
+continues running when the daemon process exits. The upgrade design must
+preserve that property and avoid reintroducing direct daemon ownership of
+agent stdio or PTY state.
+
+## Existing Runner-like Components
+
+Agent Harbor already has most of the machinery a session runner needs, but it
+is split across several process and socket contracts.
+
+### `ah agent record`
+
+The full recorder command in `crates/ah-tui/src/record.rs` is the closest
+existing match for a session runner. When a dashboard launch is recorded, the
+prepared command is an outer `ah agent record --session-id ... --headless ...`
+process wrapping an inner agent command.
+
+That outer recorder already owns runner-critical state:
+
+- The third-party agent child process, through `PtyRecorder::spawn`.
+- The PTY master and writer used for input injection.
+- The `.ahr` writer, terminal state, snapshot records, and fusion buffer.
+- The recorder IPC socket used by snapshot hooks and `ah agent fs snapshot`.
+- The command-trace bridge and shim environment.
+- The optional session socket and backlog used by follower terminals.
+- The connection to the task-manager socket for PTY/control frames.
+- A `DaemonSessionClient` for reconnecting `SessionEvent` traffic to the
+  unified daemon.
+
+This means the first implementation should not create a separate runner binary.
+It should turn `ah agent record` into a formal runner by adding a manifest,
+runner control socket, daemon uplink, and generation-aware reconnect.
+
+### `PassthroughRecorder`
+
+`crates/ah-recorder/src/passthrough_recorder.rs` is the reusable core for PTY
+capture and follower sockets. It can spawn a command, accept an externally
+created PTY master, broadcast PTY output, retain a bounded backlog, receive
+follower keystrokes/resizes, and optionally write `.ahr` output.
+
+It is a runner library, not a survivable runner process by itself. When
+`PassthroughRecorder` runs inside `ah agent record`, it is safe for daemon hot
+upgrade because the recorder process survives. When it runs in a daemon-owned
+thread or an ACP process that the daemon directly owns, it is not hot-upgrade
+safe. Those call sites must either be wrapped in an `ah agent record` runner or
+moved behind a dedicated runner process before they can be considered
+upgrade-safe.
+
+### Daemon Recording Aggregator
+
+`crates/ah-daemon/src/recorder.rs` is the daemon-side AHR aggregator. It already
+has the seed of the reconnect protocol:
+
+- Producers register with `TaskManagerMessage::RegisterSession`.
+- Producers send `SessionEventSeq` frames.
+- The daemon deduplicates by sequence number on reconnect.
+- `DaemonSessionClient` discovers the daemon from the PID file and reconnects
+  after daemon loss.
+
+This path currently covers `SessionEvent` persistence and upload, but it does
+not cover PTY bytes, resize frames, prompt delivery, stop signals, follower
+socket ownership, or the ACP prompt side channel. Hot upgrade needs a broader
+runner uplink that generalizes this reconnect model to every observable session
+frame.
+
+### Local Task-Manager Socket
+
+`GenericLocalTaskManager` in `crates/ah-core/src/local_task_manager.rs` also has
+a separate per-instance socket. Its protocol is different from the daemon
+aggregator:
+
+- The opening handshake is a length-prefixed session id, not
+  `RegisterSession`.
+- The daemon stores an in-memory `recorder_senders` entry for the connection.
+- `InjectInput`, `Signal`, and `SendPrompt` are written back on that accepted
+  stream.
+- `prompt:`-prefixed side connections are used by ACP clients to receive
+  `SendPrompt` frames.
+- PTY bytes are converted into dashboard log/status events in daemon memory.
+
+This socket is currently baked into `PreparedSession.recorder_socket_path`.
+Existing recorders will keep trying to use the old generation's socket path
+after a daemon upgrade. A runner-capable design must remove that hard
+dependency. The old socket can remain as a compatibility path, but new sessions
+should use a runner-owned local bus plus a generation-discovered daemon uplink.
+
+### Session Launcher and Multiplexer Ownership
+
+`crates/ah-tui-multiplexer/src/session_launcher.rs` already implements the
+prepare/spawn/register split. The daemon prepares a `PreparedSession`, the TUI
+creates a multiplexer pane and spawns the prepared argv, then calls
+`register_external_session`.
+
+For hot upgrade this is the right ownership boundary. The multiplexer and
+runner process keep the visible session alive while daemon generations come and
+go. The daemon should treat the registered pane/window identifiers as diagnostic
+metadata, not as the mechanism for controlling the agent.
+
+### ACP Client and Terminal Commands
+
+ACP has two relevant paths:
+
+- `ah acp client` forwards structured ACP events through
+  `DaemonSessionClient` or the direct task-manager socket, and opens a
+  `prompt:` side connection for `SendPrompt`.
+- `AcpAgentSession` can own a standalone ACP subprocess and can start terminal
+  commands through `TerminalCommandExecutor`, which itself uses
+  `PassthroughRecorder`.
+
+When ACP is launched inside `ah agent record`, the outer recorder can become
+the session runner and the ACP client becomes a child helper. When ACP is
+started directly by the daemon, the daemon owns JSON-RPC process state and
+subprocess handles; that path must be converted to a runner process before it
+can participate in interruption-free daemon upgrades.
+
+## Goals
+
+- Replace the per-user daemon binary while active agent sessions continue.
+- Avoid a gap for new CLI control, recorder, ACP, and REST connections where
+  the operating system supports listener handoff or socket activation.
+- Preserve all session events with no duplicates visible to consumers.
+- Preserve interactive control of running sessions: prompts, PTY input,
+  terminal resize, stop signals, and follower attach.
+- Let UI and API clients reconnect after a bounded, explicit drain signal.
+- Support Linux, macOS, Windows, Nix installs, native package managers,
+  Homebrew, app-bundle installs, and Windows NSIS/MSI installers.
+- Make rollback possible until the new daemon has committed the generation.
+- Keep the protocol testable with fake listeners, fake session runners, and
+  deterministic fault injection.
+
+## Non-goals
+
+- Moving arbitrary accepted HTTP, SSE, WebSocket, or ACP connections into the
+  new process. Those connections must drain or reconnect.
+- Hot-patching Rust tasks, Tokio `JoinHandle`s, `Arc` graphs, or in-process
+  memory.
+- Replacing session runner binaries for already-running sessions. Old runners
+  may keep running until their session ends.
+- Replacing OS service managers. When systemd or launchd socket activation is
+  available, Agent Harbor should integrate with it; otherwise it uses the
+  internal handoff protocol.
+- Upgrading the privileged filesystem snapshot daemon in the same protocol.
+  That daemon has different privilege, service-manager, and security
+  constraints and needs a separate spec.
+
+## Design Principles
+
+### Durable State First
+
+Any state required to adopt a session after daemon replacement must live in
+durable storage or in the session runner, not only in daemon memory.
+
+Durable or replayable state includes:
+
+- SQLite task/session/draft metadata.
+- `events.ahr` session event files.
+- Per-session event sequence cursors.
+- Upstream upload cursors.
+- Session runner manifests.
+- Follower backlog retained by the session runner.
+- Session socket paths, runner process IDs, and protocol versions.
+
+Daemon-local state that can be rebuilt includes:
+
+- REST/SSE/WebSocket subscribers.
+- Control socket pending request maps.
+- Broadcast channel handles.
+- In-memory token-rate windows, if enough event history exists to rebuild an
+  approximate value.
+- Per-connection ACP JSON-RPC dispatcher state.
+
+Daemon-local state that must be eliminated before hot upgrades are considered
+complete:
+
+- Agent subprocess stdio pipes owned only by the daemon.
+- PTY masters owned only by the daemon.
+- Unpersisted `PtyData` backlog owned only by `TaskSocketHub`.
+- Stop/prompt control channels that cannot be rediscovered through a runner.
+
+### Listeners Transfer, Accepted Streams Reconnect
+
+Listener transfer preserves availability for new connections. Accepted stream
+transfer is a poor fit for Agent Harbor because each accepted stream carries
+library-specific async state: HTTP body state, SSE filters, ACP request
+dispatch, subscription IDs, and Tokio tasks. The upgrade protocol therefore
+requires:
+
+- Short control RPCs complete on the old daemon when already in flight.
+- Long-lived streams receive a draining signal where the protocol allows it,
+  then reconnect to the new generation.
+- Clients include enough cursor state to replay missed updates.
+- Mutating RPCs that may be retried across reconnects carry idempotency keys.
+
+This mirrors Envoy's accepted-connection drain model while still using
+HAProxy-style listener handoff where it helps.
+
+### Session Runners Survive Daemons
+
+Every long-running third-party agent session must have one stable process that
+survives daemon restarts. The current recorder/passthrough process is the
+natural base for this role. This spec calls that process the session runner.
+
+A session runner owns:
+
+- The third-party agent subprocess or the command that starts it.
+- The agent PTY or stdio pipes.
+- The per-session follower socket.
+- The PTY/command backlog needed by late followers.
+- Monotonic frame sequence numbers for all event and stream frames.
+- Reconnect logic to the daemon's `task_manager_sock`.
+- A small manifest describing how the daemon can adopt the session.
+
+The daemon owns:
+
+- Global listener sockets.
+- Task/session metadata and indexing.
+- REST, WebUI, ACP, and control-plane serving.
+- Aggregation, persistence, and upload.
+- Routing control frames to runners.
+
+## Process Model
+
+### Runner Definition
+
+A session runner is the outermost long-lived process for one user-visible agent
+session. Initially, that process is `ah agent record`. A future `ah agent
+runner` subcommand can share the same library, but the first migration should
+reuse the existing recorder path.
+
+The runner owns session-local state that cannot be reconstructed from daemon
+memory:
+
+- Child process or process tree handles.
+- PTY master, PTY writer, or stdio pipe handles.
+- Recorder IPC socket for snapshot notifications.
+- Command-trace bridge socket and shim environment.
+- Session follower socket and backlog.
+- ACP prompt side-channel fan-out for ACP child helpers.
+- Pending input, resize, signal, prompt, and stop commands.
+- Frame sequencing and replay buffers.
+- `.ahr` output and snapshot sidecars when recording output locally.
+
+The daemon owns global indexing and serving:
+
+- Control, ACP, REST, and daemon task-manager listeners.
+- Task/session/draft database rows.
+- REST/SSE/WebSocket subscribers.
+- Tray metrics and upstream upload.
+- Routing from user-facing APIs to the active runner control socket.
+
+The runner must never need the daemon's in-memory `recorder_senders` map to
+keep the agent alive. That map can be rebuilt after adoption by connecting to
+the runner control socket and by receiving a fresh runner registration.
+
+### Runner Internal Components
+
+The runner is a small supervisor around existing recorder components:
+
+| Component       | Existing base                                                 | Runner responsibility                                                                       |
+| --------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Child owner     | `PtyRecorder`, `AcpAgentSession`, agent launcher process      | Own process handles and termination policy.                                                 |
+| PTY adapter     | `RecordingSession`, `PassthroughRecorder`                     | Capture output, write input, apply resize, detect exit.                                     |
+| Recorder IPC    | `ah_recorder::ipc::IpcServer`                                 | Keep snapshot hooks working across daemon generations.                                      |
+| Session socket  | `SessionSocket`, `SessionHub`                                 | Serve followers and retain bounded backlog.                                                 |
+| Local bus       | new wrapper around current task-manager side-channel patterns | Let child helpers publish events or subscribe to prompts without knowing daemon generation. |
+| Daemon uplink   | `DaemonSessionClient` generalized beyond `SessionEventSeq`    | Discover active daemon, register runner, stream sequenced frames, receive acks.             |
+| Control server  | new runner-owned socket                                       | Accept daemon adoption and control commands.                                                |
+| Manifest writer | new helper in `ah-recorder` or `ah-core`                      | Publish enough state for daemon adoption and crash recovery.                                |
+
+The local bus is intentionally runner-owned. ACP child helpers and command
+trace/event forwarders should connect to the runner bus, not to the daemon's
+per-generation task-manager socket. The runner then forwards durable,
+sequenced frames to the active daemon. This removes the current problem where
+`PreparedSession.recorder_socket_path` points at a socket owned by the old
+daemon generation.
+
+### Launch Shapes
+
+#### Native TUI Agents
+
+For Codex, Claude Code, Goose, OpenCode, and similar TUI agents, the prepared
+argv remains:
+
+```text
+ah agent record --session-id <id> --headless \
+  --runner-manifest <path> \
+  --runner-control-socket <path> \
+  --runner-local-bus <path> \
+  -- <agent command ...>
+```
+
+The multiplexer launches this argv. `ah agent record` writes the manifest,
+starts the child agent in a PTY, starts its session socket, and registers with
+the daemon. The inner agent never connects directly to the daemon unless it is
+using a protocol that already has its own durable reconnect path.
+
+#### ACP Agents Wrapped by Recorder
+
+When the prepared argv launches `ah acp client` inside `ah agent record`, the
+outer recorder remains the runner. The ACP client should connect to the
+runner-local bus for event forwarding and `SendPrompt` delivery. The runner
+then maps ACP events into sequenced daemon frames and maps daemon `SendPrompt`
+control commands back to the ACP prompt subscriber.
+
+This preserves the existing ACP side-channel behavior while making it
+generation-independent.
+
+#### Direct ACP Sessions
+
+Direct daemon-owned `AcpAgentSession` is not hot-upgrade-safe because it owns
+the ACP subprocess, stdin/stdout framing, pending JSON-RPC request state, and
+terminal command executors in daemon memory. Upgrade-safe direct ACP execution
+must be moved into a runner process. The daemon may still expose ACP APIs, but
+the live ACP session state must be controlled through the runner control
+socket.
+
+#### Terminal Commands Spawned by ACP
+
+`TerminalCommandExecutor` already uses `PassthroughRecorder` and session sockets
+for ACP `terminal/create`. If the executor runs inside an ACP child process
+that is itself under a runner, daemon upgrades do not interrupt the terminal
+command. If a future daemon path owns terminal executors directly, those
+executors must become child runners or be hosted by the session runner.
+
+### Session Runner Manifest
+
+Each runner writes a manifest before it starts the third-party agent:
+
+```json
+{
+  "schema": 1,
+  "session_id": "01JZ...",
+  "runner_pid": 12345,
+  "runner_generation": 7,
+  "runner_version": "1.4.0",
+  "daemon_generation": 12,
+  "started_at": "2026-05-22T12:00:00Z",
+  "agent": {
+    "software": "claude-code",
+    "display_name": "Claude Code",
+    "argv": ["claude", "..."]
+  },
+  "workspace_path": "/path/to/workspace",
+  "recording_path": "/path/to/events.ahr",
+  "session_socket": "/run/user/1000/ah/sessions/01JZ.sock",
+  "runner_control_socket": "/run/user/1000/ah/runners/01JZ.sock",
+  "runner_local_bus_socket": "/run/user/1000/ah/runners/01JZ.bus.sock",
+  "last_emitted_frame_seq": 1842,
+  "last_daemon_ack_frame_seq": 1839,
+  "protocol": {
+    "runner_control": 1,
+    "runner_local_bus": 1,
+    "task_manager_wire": 2
+  }
+}
+```
+
+Default path:
+
+- Linux: `${XDG_RUNTIME_DIR}/ah/runners/{session_id}.json`
+- macOS: `${TMPDIR}/ah/runners/{session_id}.json`
+- Windows: `%LOCALAPPDATA%\AgentHarbor\run\runners\{session_id}.json`
+- `AH_SOCKET_DIR` overrides the runtime directory for tests.
+
+The manifest is advisory and recoverable. The daemon validates runner liveness
+by connecting to `runner_control_socket` and checking the process ID.
+
+### Runner Registration
+
+Runner to daemon registration should be a new opening handshake. It can live in
+`TaskManagerMessage` for wire compatibility, but it must be semantically
+different from the current event-only `RegisterSession`:
+
+```rust
+RegisterRunner {
+    session_id: Vec<u8>,
+    runner_pid: u32,
+    runner_generation: u64,
+    daemon_generation_seen: u64,
+    manifest_path: Vec<u8>,
+    runner_control_endpoint: Vec<u8>,
+    session_socket_endpoint: Vec<u8>,
+    runner_local_bus_endpoint: Vec<u8>,
+    last_daemon_ack_frame_seq: u64,
+    capabilities_json: Vec<u8>,
+}
+```
+
+The existing `RegisterSession { last_event_seq }` remains supported for older
+recorders, but hot upgrades require a frame sequence that covers every frame
+type, not only `SessionEventSeq`.
+
+### Frame Sequencing
+
+All runner-to-daemon frames that affect observable session state must carry a
+monotonic `frame_seq`:
+
+- `SessionEvent`
+- `PtyData`
+- `PtyResize`
+- `CommandChunk`
+- `PtyExit`
+- `ExitStatus`
+- `SessionFileEvent`
+- future stream frames
+
+The daemon persists the highest acknowledged `frame_seq` per session. On
+reconnect the runner starts at `last_daemon_ack_frame_seq + 1`. The daemon
+deduplicates frames with sequence numbers less than or equal to its durable
+cursor.
+
+The current `SessionEventSeq` mechanism in `crates/ah-core/src/task_manager_wire.rs`
+is the seed for this, but it is not sufficient because it excludes PTY and
+follower stream state.
+
+Unlike `DaemonSessionClient`'s current producer-side confirmation model
+("bytes flushed = durable enough"), hot-upgrade runners need explicit daemon
+acks. The daemon should acknowledge the highest frame sequence it has durably
+handled. The runner updates `last_daemon_ack_frame_seq` only after receiving
+that ack, then persists the manifest. If the daemon dies after reading a frame
+but before acknowledging it, the runner sends the frame again and the new daemon
+deduplicates by `frame_seq`.
+
+### Runner Control
+
+The daemon sends interactive control to a runner through the runner control
+socket, not through daemon-local task handles:
+
+- `QueryRunner`
+- `AdoptByDaemon`
+- `SendPrompt`
+- `InjectInput`
+- `PtyResize`
+- `Signal`
+- `Stop`
+- `QueryStatus`
+- `DrainForDaemonUpgrade`
+
+The runner answers with explicit acknowledgements and includes its current
+`frame_seq` cursor. This makes `stop_task`, follow-up prompt delivery, and
+follower attach work after daemon adoption.
+
+Runner control must be generation-aware. The runner tracks the controlling
+daemon generation in its manifest. During upgrade, the old daemon sends
+`DrainForDaemonUpgrade`, then the new daemon sends `AdoptByDaemon`. After
+adoption succeeds, the runner rejects mutating control requests from the old
+generation with `StaleDaemonGeneration`.
+
+### Compatibility with the Current Local Task-Manager Socket
+
+During migration, a runner may still open the old per-daemon
+`PreparedSession.recorder_socket_path` for compatibility. That connection
+should become best-effort and disposable:
+
+- Session survival must not depend on it staying connected.
+- `SendPrompt`, input injection, resize, and stop must also work through the
+  runner control socket.
+- Structured session events must route through the runner daemon uplink.
+- PTY-derived dashboard log/status events should be produced by the daemon from
+  runner frames, not only from the old local socket handler.
+
+Once runner control and sequenced frames are implemented, new prepared sessions
+should stop exposing the daemon's per-instance task-manager socket to child
+helpers. They should expose the runner-local bus instead. The daemon can keep
+the old local socket for tests and older recorders, but it must not be required
+for hot upgrade.
+
+## Handoff Protocol
+
+### Persistent Daemon Identity
+
+The daemon PID file gains generation and upgrade fields:
+
+```json
+{
+  "pid": 1234,
+  "version": "1.4.0",
+  "generation": 12,
+  "state": "active",
+  "started_at": "2026-05-22T12:00:00Z",
+  "control_sock": "/run/user/1000/agentharbor/daemon.sock",
+  "task_manager_sock": "/run/user/1000/ah/task-manager.sock",
+  "acp_sock": "/run/user/1000/agentharbor/acp.sock",
+  "rest": { "host": "127.0.0.1", "port": 3001 },
+  "upgrade_sock": "/run/user/1000/agentharbor/upgrade-12.sock",
+  "capabilities": {
+    "hot_upgrade": 1,
+    "fd_passing": true,
+    "runner_adoption": true
+  }
+}
+```
+
+`state` values:
+
+- `starting`: listeners may be bound, but the daemon is not ready.
+- `active`: clients should connect to this generation.
+- `draining`: clients should reconnect to the active generation.
+- `rollback_only`: the new daemon failed before commit and the old daemon is
+  serving again.
+
+PID file updates are atomic write plus rename, as in
+`crates/ah-daemon/src/pidfile.rs`.
+
+### Phase 0: Installer Stages the New Binary
+
+The installer places the new version into the activation store described in
+[Packaging.md](Packaging.md#upgrade-compatible-runtime-layout) and updates a
+stable launcher or `current` pointer only after the new files are complete. It
+does not delete the old activation payload while any daemon or runner process
+from that version is still alive.
+
+Package-manager-owned files are only a source payload unless the package
+manager already provides immutable side-by-side execution paths. Session
+runners should execute from the activation store or an immutable package root,
+not from files that an installer may overwrite or remove during upgrade.
+
+The per-component policy is maintained in
+[Packaging.md](Packaging.md#packaged-component-upgrade-stance). Any component
+that can be loaded or executed by a long-running session must either be part of
+the versioned activation payload or explicitly excluded from the uninterrupted
+upgrade guarantee.
+
+### Phase 1: New Daemon Initialization
+
+The new daemon starts as:
+
+```text
+ah daemon serve --upgrade-from <old-pid> --expected-generation <old-generation>
+```
+
+Before contacting the old daemon, it must:
+
+- Load configuration.
+- Open the database in a migration-safe mode.
+- Validate wire protocol compatibility.
+- Construct REST/ACP/control handlers.
+- Bind only private upgrade bootstrap endpoints, not public endpoints, unless
+  the platform requires early bind for socket activation.
+
+Database migrations during hot upgrade must be backward compatible with the
+old daemon until commit. Destructive or non-backward-compatible migrations are
+blocked while an old daemon is still active.
+
+### Phase 2: Handoff Negotiation
+
+The new daemon connects to `upgrade_sock` and sends:
+
+```json
+{
+  "type": "hello",
+  "new_pid": 5678,
+  "new_version": "1.5.0",
+  "expected_old_generation": 12,
+  "max_handoff_protocol": 1,
+  "capabilities": {
+    "fd_passing": true,
+    "runner_adoption": true,
+    "client_drain_signal": true
+  }
+}
+```
+
+The old daemon validates:
+
+- Same user identity. Unix uses peer credentials on the UDS; Windows uses a
+  user-scoped named pipe ACL plus a nonce from the PID file.
+- Expected generation matches.
+- New process executable path is under an allowed install root.
+- Handoff protocol version is compatible.
+- The old daemon is not already handing off to another process.
+
+The old daemon replies with:
+
+```json
+{
+  "type": "handoff_plan",
+  "old_generation": 12,
+  "new_generation": 13,
+  "listeners": ["control", "task_manager", "acp", "rest"],
+  "sessions": [
+    {
+      "session_id": "01JZ...",
+      "runner_control_endpoint": "/run/user/1000/ah/runners/01JZ.sock",
+      "last_ack_frame_seq": 1839
+    }
+  ],
+  "drain_timeout_ms": 30000
+}
+```
+
+### Phase 3: Listener Handoff
+
+Platform behavior:
+
+- Linux and macOS internal handoff: old daemon pauses accept, sends listener
+  file descriptors over the upgrade UDS, and keeps its accepted connections
+  alive for drain. New daemon wraps each received descriptor as the matching
+  listener type and starts accepting only after all expected listeners arrive.
+- Linux managed install: prefer systemd user socket activation when installed.
+  In that mode the service manager owns `control_sock`, `task_manager_sock`,
+  `acp_sock`, and optionally REST. Daemon generations receive inherited
+  descriptors, so internal fd passing is unnecessary.
+- macOS managed install: prefer a LaunchAgent with `Sockets` entries for
+  user-level deployments. The daemon must not double-fork when launched by
+  launchd.
+- Windows: do not require listener handle transfer for named pipes. The new
+  daemon creates a new generation of named pipe instances on the same logical
+  endpoint after the old daemon enters drain, and clients use bounded retry.
+  If TCP listener handoff becomes necessary, use `WSADuplicateSocket` for the
+  REST socket only, guarded by a capability bit. The default Windows path is
+  reconnect and retry, not handle duplication.
+
+Listener handoff is all-or-nothing. If any required listener fails to transfer
+or bind, the new daemon aborts and the old daemon resumes accepting.
+
+### Phase 4: Session Adoption
+
+After listeners are ready, the new daemon adopts runners:
+
+1. Load active sessions from SQLite and runner manifests.
+2. Connect to each runner control socket.
+3. Send `AdoptByDaemon { generation, last_ack_frame_seq }`.
+4. Runner starts or continues streaming to the new `task_manager_sock`.
+5. New daemon persists each runner's ack cursor.
+6. New daemon rebuilds session socket resolver entries from runner manifests.
+
+The old daemon remains in drain until the new daemon has either adopted every
+active runner or marked a runner as unreachable. Unreachable runners are not
+killed during daemon upgrade. They remain visible as `reconnecting` until they
+return or their normal session timeout policy applies.
+
+### Phase 5: Client Drain
+
+The old daemon handles existing accepted streams by protocol:
+
+| Protocol                | Old daemon behavior                                                                                                         |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Control RPC             | Finish requests already executing. Reject new requests with `DaemonDraining { generation, retry_after_ms }`.                |
+| Recorder/task manager   | Send `DrainForDaemonUpgrade` if the runner supports it, otherwise close after flushing. Runner reconnects with `frame_seq`. |
+| REST one-shot           | Finish in-flight handlers when cheap; otherwise return `503` with retry metadata.                                           |
+| SSE                     | Emit a drain event containing the new generation and last event cursor, then close.                                         |
+| WebSocket ACP           | Send a protocol-level drain notification when possible, then close. Client reconnects and reattaches by session id.         |
+| Follower session socket | Owned by runner, not daemon, so it is not interrupted.                                                                      |
+
+New clients discover the active generation through the PID file and connect to
+the new daemon.
+
+### Phase 6: Commit
+
+The new daemon atomically writes the PID file with `state = "active"` and the
+new generation. It then sends `CommitGeneration` to the old daemon.
+
+The old daemon:
+
+- Writes no further durable session state except final drain markers.
+- Stops accepting.
+- Closes or drains accepted client connections.
+- Removes only generation-specific upgrade sockets. It must not unlink
+  listener paths now owned by the new daemon.
+- Exits before the drain deadline.
+
+### Phase 7: Rollback
+
+Rollback is allowed until `CommitGeneration`.
+
+Rollback cases:
+
+- New daemon initialization fails: old daemon never entered drain.
+- Listener handoff fails: old daemon resumes accept and leaves PID file
+  `active` at the old generation.
+- Session adoption fails for some runners: new daemon may still commit if
+  listener handoff succeeded and unreachable runners are marked
+  `reconnecting`.
+- New daemon exits before commit: old daemon marks itself `active` again.
+- New daemon exits after commit: normal daemon discovery starts another daemon;
+  runners reconnect through their retry loop.
+
+The installer must report rollback status but should not kill active runners
+unless explicitly uninstalling Agent Harbor.
+
+## Client Reconnect Contracts
+
+### Control RPC
+
+Control requests that mutate state need stable idempotency keys. The existing
+connection-local `request_id` is not enough for retry after reconnect because
+it is scoped to one stream.
+
+Add an optional `operation_id` to mutating requests:
+
+- `SaveDraft`
+- `PrepareSession`
+- `RegisterExternalSession`
+- `LaunchCommands` if it starts reserving resources
+- `PrepareWorkspace`
+- `CleanupWorkspace`
+- `StopTask`
+- `SendPrompt`
+
+The daemon stores completed `operation_id` results for a short TTL and returns
+the same result if a client retries after a drain close.
+
+### REST and SSE
+
+REST clients must treat daemon upgrade as a retryable local service event.
+SSE clients must reconnect with a `since` cursor or `Last-Event-Id`
+equivalent. Session event streams replay from `events.ahr` plus runner backlog.
+
+### ACP
+
+ACP clients reconnect to `acp_sock` and reattach to known sessions. The daemon
+must not rely on a per-WebSocket in-memory ACP session object as the only
+record of active work. Session identity, permissions, and terminal handles must
+be reconstructible from durable state plus runner manifests.
+
+### GUI and WebUI
+
+The GUI reads the PID file generation. When it receives a drain event or loses
+the REST connection, it re-reads the PID file and reconnects. The WebUI may show
+sessions as `reconnecting` during the adoption window but must not mark them
+failed solely because the daemon changed generation.
+
+## Platform and Installer Requirements
+
+### All Platforms
+
+- Install or activate each version into a side-by-side runtime payload.
+- Treat package-manager-owned files as package source unless the package
+  manager already provides immutable runtime roots.
+- Expose `ah` through a stable launcher, symlink, shim, or package-manager
+  wrapper that resolves the current version at process start.
+- Keep old activation payloads until no daemon or session runner process is
+  executing files from them.
+- Record active process references in runner manifests and a small install
+  manifest so cleanup can be retried later.
+- Package post-install should run `ah daemon upgrade --from-package` when an
+  active daemon advertises hot-upgrade support.
+- If the old daemon does not support hot upgrade, the installer must leave old
+  runners alone and perform a regular daemon restart only when no direct
+  daemon-owned sessions would be killed.
+- Package pre-remove hooks must distinguish upgrade from final uninstall and
+  must not stop services or runners during upgrade.
+- Final uninstall should leave active activation payloads and user state behind
+  when live runners still reference them, unless the user explicitly requests a
+  forced destructive uninstall.
+- The component inventory in
+  [Packaging.md](Packaging.md#packaged-component-upgrade-stance) is normative
+  for upgrade behavior. New package payloads must add their stance and tests
+  before release packaging can claim hot-upgrade safety.
+
+### Nix
+
+Nix already installs immutable side-by-side store paths. The profile switch
+updates the `ah` path for new invocations while old processes continue running
+from the old store path. The hot-upgrade hook should be a best-effort
+post-switch command.
+
+Running processes are not sufficient Nix GC roots. A runner started from a Nix
+store path should create a temporary GC root for its runtime closure, record
+that root in its manifest, and remove the root on clean exit. If the root cannot
+be created, the runner should still continue but should mark its manifest as
+`gc_unpinned` so diagnostics can explain why manual `nix-collect-garbage` may
+break late helper execution for that runner.
+
+### Linux Native Packages
+
+Recommended layout:
+
+```text
+/usr/lib/agent-harbor/pkg/<version>/          # package-owned source
+/var/lib/agent-harbor/versions/<version>/     # activation payload
+  bin/ah
+  bin/llm-api-proxy
+  share/agent-harbor/ah-lib
+/var/lib/agent-harbor/current -> versions/<version>
+/usr/bin/ah                                  # stable launcher
+```
+
+For systemd-managed per-user daemon installs, package a user `.socket` and
+`.service` pair. Use socket activation for `control_sock`, `task_manager_sock`,
+and `acp_sock` where available. The `.service` `ExecStart` should call the
+stable current launcher, but old processes may keep running from old version
+paths until drained.
+
+DEB/RPM/APK/Arch package hooks must activate the new package source into
+`/var/lib/agent-harbor/versions/<version>` before requesting daemon handoff.
+They must not stop `ah-fs-snapshots-daemon`, the user daemon, or session
+runners during an upgrade. Stopping services belongs only to final removal or
+an explicit service-upgrade command.
+
+### macOS
+
+The app bundle can be updated independently from active daemons and runners
+only if the runtime CLI payload is materialized into a versioned user support
+directory and the privileged daemon payload is materialized into a separate
+root-owned support directory:
+
+```text
+~/Library/Application Support/Agent Harbor/versions/<version>/
+  bin/ah
+  bin/llm-api-proxy
+  share/agent-harbor/ah-lib
+~/Library/Application Support/Agent Harbor/current -> versions/<version>
+/usr/local/bin/ah                            # stable launcher
+
+/Library/Application Support/Agent Harbor/privileged/versions/<version>/
+  bin/ah-fs-snapshots-daemon
+/Library/Application Support/Agent Harbor/privileged/current -> versions/<version>
+```
+
+The LaunchAgent, if installed, should use launchd `Sockets` entries and must
+not use double-fork daemonization. If no LaunchAgent is installed, the existing
+CLI-spawned daemon path can use internal fd passing on Unix-domain sockets.
+
+The DMG/app bundle is the activation source. The install script must not
+`rm -rf` the existing `/Applications/Agent Harbor.app` as its normal upgrade
+path while active processes may still refer to files in it. It should stage the
+new app bundle, activate the CLI and privileged payloads, update the stable
+launcher, and defer old bundle cleanup.
+
+### Windows
+
+Windows versioned installs are mandatory because running executables and DLLs
+cannot be assumed replaceable in place.
+
+Recommended layout:
+
+```text
+<install dir>\resources\                       # installer-owned source
+
+%ProgramData%\Agent Harbor\versions\<version>\ # per-machine activation
+  resources\cli\ah.exe
+  resources\cli\llm-api-proxy.exe
+  resources\cli\agentfs-winfsp-host.exe
+  resources\cli\ah_sandbox_interpose_shim.dll
+%ProgramData%\Agent Harbor\current.json
+<install dir>\ah.exe                           # stable launcher
+```
+
+For per-user installs, the activation store may live under
+`%LOCALAPPDATA%\Agent Harbor\versions\<version>\` instead. The stable launcher
+reads `current.json` and starts the selected version. MSI/NSIS updates install
+or update the package source, activate the new version directory, update
+`current.json` atomically, then ask the old daemon to hot-upgrade.
+
+Old version cleanup is deferred until no live process has an image path under
+that version directory. If cleanup still fails, the uninstaller may schedule
+cleanup using the Windows delayed move/delete mechanism, but normal upgrades
+should not require reboot.
+
+The hot-upgrade guarantee on Windows starts after runners are launched from the
+activation store. Older packages that launched `ah agent record` directly from
+installer-owned `resources\cli\ah.exe` cannot be made fully interruption-free
+because MSI/NSIS may attempt to replace or remove that file.
+
+Named pipe reconnect is the default Windows transport strategy. TCP REST socket
+sharing through `WSADuplicateSocket` is optional and must be capability-gated;
+the protocol must work correctly without it.
+
+## Security
+
+- Handoff endpoints are per-user and mode `0600` on Unix.
+- Unix handoff validates peer credentials and refuses cross-UID handoff.
+- Windows named pipes use user-scoped ACLs and a high-entropy nonce published
+  only in the PID file readable by the owning user.
+- The old daemon validates that the new executable comes from a trusted install
+  root and, where available, a signed package or code-signing identity.
+- A new daemon cannot request arbitrary file descriptors. It can request only
+  named listeners that the old daemon already advertises in the PID file.
+- Runner adoption validates session id, runner PID, manifest path, and protocol
+  compatibility.
+- Backward compatibility windows must be bounded. A daemon may adopt older
+  runners for active sessions, but new sessions use the new runner version.
+
+## Observability
+
+Emit structured events for:
+
+- `daemon.upgrade.requested`
+- `daemon.upgrade.negotiated`
+- `daemon.upgrade.listener_handoff_started`
+- `daemon.upgrade.listener_handoff_failed`
+- `daemon.upgrade.session_adopted`
+- `daemon.upgrade.session_unreachable`
+- `daemon.upgrade.client_drain_started`
+- `daemon.upgrade.committed`
+- `daemon.upgrade.rolled_back`
+- `daemon.upgrade.old_generation_exited`
+
+Expose metrics:
+
+- Current daemon generation.
+- Handoff duration.
+- Number of active runners at start and after adoption.
+- Number of unreachable runners.
+- Number of client drain closes by protocol.
+- Last successful upgrade timestamp.
+- Last rollback reason.
+
+## Implementation Plan
+
+### M1: Protocol Skeleton
+
+- Extend the PID file schema with generation, state, and upgrade socket.
+- Add `ah daemon upgrade` and `ah daemon serve --upgrade-from`.
+- Add an upgrade socket handler with hello/version negotiation.
+- Test same-user validation, generation mismatch rejection, and rollback before
+  any listener transfer.
+
+### M2: Runner Manifest and Adoption
+
+- Formalize the session runner manifest.
+- Make the recorder/session runner write the manifest before agent start.
+- Add runner control socket and `AdoptByDaemon`.
+- Rebuild session socket resolver entries from manifests.
+- Test daemon restart with an active fake runner and no agent process kill.
+
+### M3: Sequenced Runner Frames
+
+- Generalize `SessionEventSeq` into a sequenced frame envelope covering PTY,
+  resize, command chunk, exit, and session-file frames.
+- Persist per-session `frame_seq` ack cursors.
+- Add replay from runner backlog on reconnect.
+- Test lossless reconnect with duplicate and missing frame injection.
+
+### M4: Client Drain and Retry
+
+- Add `DaemonDraining` responses to control RPC.
+- Add idempotency keys for mutating control requests.
+- Add SSE drain event and reconnect cursor tests.
+- Add ACP reconnect and session reattach tests.
+
+### M5: Unix Listener Handoff
+
+- Add SCM_RIGHTS listener passing for UDS listeners.
+- Support inherited listener wrapping in `ah_daemon::lifecycle`.
+- Test handoff of `control_sock`, `task_manager_sock`, and `acp_sock` with
+  pending connects queued before the new daemon starts accepting.
+
+### M6: Service Manager Integration
+
+- Add systemd user `.socket` and `.service` templates for Linux packages.
+- Add LaunchAgent socket configuration for macOS.
+- Ensure launchd-managed daemons do not double-fork.
+- Test socket activation with fake control and task-manager sockets.
+
+### M7: Packaging Upgrade Hooks
+
+- Add the activation-store layout from `Packaging.md` where missing.
+- Add stable launchers for `ah` and service-managed helpers.
+- Add package post-install hooks that activate the payload and trigger daemon
+  hot upgrade.
+- Add package pre-remove scripts that distinguish upgrade from final uninstall.
+- Add old-version refcount or process-path cleanup.
+- Test old-to-new package upgrade while fake sessions continue running.
+- Test migration from older packages that still launched runners from
+  package-owned paths.
+
+### M8: Windows Reconnect Path
+
+- Add Windows daemon serve support over named pipes.
+- Add generation-aware pipe reconnect and retry.
+- Add versioned Windows install roots and deferred cleanup.
+- Optional: prototype `WSADuplicateSocket` for REST listener handoff, but keep
+  reconnect as the required behavior.
+
+## Test Strategy
+
+- Unit-test handoff protocol messages with malformed versions, wrong
+  generation, wrong user, missing listener, and rollback.
+- Integration-test Unix fd passing with temporary UDS listeners and queued
+  clients.
+- Integration-test runner adoption with a fake runner that keeps producing
+  sequenced frames while the daemon changes generation.
+- Integration-test REST/SSE reconnect with a stream open across upgrade.
+- Integration-test ACP reconnect and `session/attach` across upgrade.
+- Package-test Linux, macOS, and Windows upgrades from version N to N+1 while
+  a fake session runner continues running from version N.
+- Package-test DEB/RPM upgrade scripts to prove they do not stop services or
+  user daemons during upgrade.
+- Package-test final removal to prove active activation payloads are retained
+  while live runner references exist.
+- Package-test macOS install script behavior to prove it does not remove the
+  existing app bundle before activation succeeds.
+- Package-test Windows NSIS/MSI behavior to prove runners execute from the
+  activation store, not installer-owned `resources\cli`.
+- Fault-inject new daemon crash before listener handoff, during listener
+  handoff, during session adoption, and after commit.
+- Verify old version directories are retained while old runners are alive and
+  cleaned after they exit.
+
+## Open Questions
+
+- Should the session runner be a distinct binary, an `ah agent record` mode, or
+  a library embedded in existing launch commands?
+- Which REST/SSE clients need cursor support beyond session events?
+- Should the daemon provide an explicit `session/attach` ACP method, or map
+  reattach onto existing ACP session listing and prompt flows?
+- How long should old daemon drain remain configurable before it becomes a
+  support burden?
+- Do we need a dedicated hot-upgrade compatibility policy for old runners, such
+  as "daemon supports adopting runners from the previous two minor versions"?

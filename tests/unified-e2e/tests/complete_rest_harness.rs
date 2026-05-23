@@ -31,6 +31,7 @@ fn foundation_scenario() -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[serial_test::file_serial(complete_rest_harness)]
 async fn e2e_complete_rest_harness_loads_scenario() {
     let harness = CompleteRestHarness::new(fixture_dir());
     let run = harness
@@ -121,6 +122,7 @@ fn complete_rest_m13_does_not_define_open_ide_endpoint() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[serial_test::file_serial(complete_rest_harness)]
 async fn e2e_complete_rest_harness_captures_evidence_bundle() {
     let failing = r#"
 name: complete-rest-intentional-failure

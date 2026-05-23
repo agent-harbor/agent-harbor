@@ -61,6 +61,7 @@ use async_trait::async_trait;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
+use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -251,9 +252,6 @@ pub struct RestTaskHarness {
     /// variables for the specified LLM provider (base URL, API key, etc.).
     llm_provider: Option<LlmProviderConfig>,
 
-    /// REST server instance (spawned when needed)
-    server: Option<Server>,
-
     /// Server address (host:port)
     server_addr: Option<SocketAddr>,
 
@@ -274,6 +272,57 @@ pub struct RestTaskHarness {
 
     /// Last stop reason observed
     last_stop_reason: Option<StopReason>,
+
+    /// Per-harness Agent Harbor state root used by child agent processes.
+    ///
+    /// REST E2E cells run in parallel under nextest. If spawned `ah agent
+    /// record` wrappers inherit the developer/worktree default state root they
+    /// contend on recordings and daemon state from unrelated tests. Keeping the
+    /// tempdir alive here ensures `AH_HOME` and `_AH_TEST_HOME` overrides passed
+    /// through `ServerConfig.execution.agent_env_overrides` remain valid for the
+    /// whole harness lifetime.
+    _isolated_agent_harbor: Option<IsolatedAgentHarborEnv>,
+}
+
+struct IsolatedAgentHarborEnv {
+    _root: TempDir,
+    fake_home: PathBuf,
+    ah_home: PathBuf,
+}
+
+impl IsolatedAgentHarborEnv {
+    fn new() -> Result<Self> {
+        let root = tempfile::Builder::new()
+            .prefix("ah-rest-task-harness-")
+            .tempdir()
+            .context("create isolated Agent Harbor state root")?;
+        let fake_home = root.path().join(".test-home");
+        let ah_home = root.path().join(".test-ah-state");
+        std::fs::create_dir_all(&fake_home).context("create isolated test home")?;
+        std::fs::create_dir_all(&ah_home).context("create isolated AH_HOME")?;
+        Ok(Self {
+            _root: root,
+            fake_home,
+            ah_home,
+        })
+    }
+
+    fn env_overrides(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "_AH_TEST_HOME".to_string(),
+                self.fake_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_HOME".to_string(),
+                self.ah_home.to_string_lossy().into_owned(),
+            ),
+        ]
+    }
+
+    fn recordings_dir(&self) -> PathBuf {
+        self.ah_home.join("recordings")
+    }
 }
 
 impl std::fmt::Debug for RestTaskHarness {
@@ -326,7 +375,6 @@ impl RestTaskHarness {
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
-            server: None,
             server_addr: None,
             abort_handles: Vec::new(),
             rest_client: None,
@@ -334,6 +382,7 @@ impl RestTaskHarness {
             session_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
+            _isolated_agent_harbor: None,
         }
     }
 
@@ -363,7 +412,6 @@ impl RestTaskHarness {
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
-            server: None,
             server_addr: None,
             abort_handles: Vec::new(),
             rest_client: None,
@@ -371,6 +419,7 @@ impl RestTaskHarness {
             session_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
+            _isolated_agent_harbor: None,
         }
     }
 
@@ -435,7 +484,7 @@ impl RestTaskHarness {
 
     /// Spawn the REST server if not already running
     async fn ensure_server_started(&mut self) -> Result<()> {
-        if self.server.is_some() {
+        if self.server_addr.is_some() {
             // Already started
             return Ok(());
         }
@@ -454,12 +503,15 @@ impl RestTaskHarness {
             "ah_test_db_{}.sqlite",
             uuid::Uuid::new_v4().as_simple()
         ));
-        let config = ServerConfig {
+        let isolated_env = IsolatedAgentHarborEnv::new()?;
+        let mut config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
             enable_cors: true, // Enable CORS for testing
             database_path: unique_db_path.to_string_lossy().to_string(),
             ..Default::default()
         };
+        config.recordings_dir = Some(isolated_env.recordings_dir());
+        config.execution.agent_env_overrides = isolated_env.env_overrides();
 
         // Use DefaultServerDependencies to exercise the production code path.
         //
@@ -497,6 +549,7 @@ impl RestTaskHarness {
 
         // Store server address
         self.server_addr = Some(bind_addr);
+        self._isolated_agent_harbor = Some(isolated_env);
 
         // Give server a moment to fully start accepting connections
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1008,10 +1061,7 @@ impl TestHarness for RestTaskHarness {
     async fn cleanup(&mut self) -> Result<()> {
         info!("RestTaskHarness: cleanup");
 
-        // Drop the task manager and client to trigger cleanup
-        self.task_manager = None;
-        self.rest_client = None;
-        self.session_id = None;
+        self.shutdown_runtime().await?;
 
         // Clean up git worktree if one was created
         if let Some(ref worktree_path) = self.worktree_path {
@@ -1054,12 +1104,6 @@ impl TestHarness for RestTaskHarness {
             }
         }
 
-        // Abort background tasks (server accept loop, executor poll loop) so the
-        // tokio runtime can shut down cleanly when the test returns.
-        for handle in self.abort_handles.drain(..) {
-            handle.abort();
-        }
-
         Ok(())
     }
 }
@@ -1099,6 +1143,34 @@ impl RestTaskHarness {
     /// For in_place mode, this returns the original working_dir.
     pub fn effective_working_dir(&self) -> &PathBuf {
         self.worktree_path.as_ref().unwrap_or(&self.working_dir)
+    }
+
+    /// Stop the REST executor and agent process without removing provisioned workspaces.
+    ///
+    /// Matrix callers need the workspace to remain available for post-run
+    /// filesystem assertions, but they still need the in-process REST server and
+    /// any `ah agent record` wrapper to be stopped before the next cell starts.
+    pub async fn shutdown_runtime(&mut self) -> Result<()> {
+        if let (Some(client), Some(session_id)) = (&self.rest_client, &self.session_id) {
+            if let Err(error) = client.stop_session(session_id, Some("test cleanup")).await {
+                warn!(
+                    session_id = %session_id,
+                    error = %error,
+                    "failed to stop REST session during harness cleanup"
+                );
+            }
+        }
+
+        self.task_manager = None;
+        self.rest_client = None;
+        self.session_id = None;
+
+        for handle in self.abort_handles.drain(..) {
+            handle.abort();
+        }
+
+        self.server_addr = None;
+        Ok(())
     }
 }
 
@@ -1447,7 +1519,6 @@ impl RestTaskHarnessBuilder {
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
                     llm_provider: self.llm_provider,
-                    server: None,
                     server_addr: None,
                     abort_handles: Vec::new(),
                     rest_client: None,
@@ -1455,6 +1526,7 @@ impl RestTaskHarnessBuilder {
                     session_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
+                    _isolated_agent_harbor: None,
                 })
             }
             SpawnMode::RealAgent {
@@ -1482,7 +1554,6 @@ impl RestTaskHarnessBuilder {
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
                     llm_provider: self.llm_provider,
-                    server: None,
                     server_addr: None,
                     abort_handles: Vec::new(),
                     rest_client: None,
@@ -1490,6 +1561,7 @@ impl RestTaskHarnessBuilder {
                     session_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
+                    _isolated_agent_harbor: None,
                 })
             }
         }
@@ -1499,6 +1571,7 @@ impl RestTaskHarnessBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use tempfile::TempDir;
 
     fn scenarios_dir() -> PathBuf {
@@ -1511,6 +1584,33 @@ mod tests {
             .unwrap()
             .join("tests")
             .join("scenarios")
+    }
+
+    #[test]
+    fn isolated_agent_harbor_env_points_recordings_under_ah_home() -> Result<()> {
+        let env = IsolatedAgentHarborEnv::new()?;
+        let overrides = env.env_overrides();
+        let ah_home = overrides
+            .iter()
+            .find_map(|(key, value)| (key == "AH_HOME").then_some(Path::new(value)))
+            .context("AH_HOME override should be present")?;
+        let test_home = overrides
+            .iter()
+            .find_map(|(key, value)| (key == "_AH_TEST_HOME").then_some(Path::new(value)))
+            .context("_AH_TEST_HOME override should be present")?;
+
+        assert!(
+            ah_home.is_dir(),
+            "AH_HOME should exist: {}",
+            ah_home.display()
+        );
+        assert!(
+            test_home.is_dir(),
+            "_AH_TEST_HOME should exist: {}",
+            test_home.display()
+        );
+        assert_eq!(env.recordings_dir(), ah_home.join("recordings"));
+        Ok(())
     }
 
     /// Tests RestTaskHarness builder sets timeout and working directory in simulation mode.
