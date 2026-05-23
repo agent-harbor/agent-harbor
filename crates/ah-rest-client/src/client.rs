@@ -1063,6 +1063,15 @@ impl RestClient {
         SessionEventStream::connect(&self.base_url, session_id, &self.auth).await
     }
 
+    /// Stream session events via SSE after a durable event cursor.
+    pub async fn stream_session_events_after(
+        &self,
+        session_id: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<SessionEventStream> {
+        SessionEventStream::connect_after(&self.base_url, session_id, &self.auth, after).await
+    }
+
     /// Append a batch of length-prefixed AHR record frames to the
     /// upstream session recording (M10).
     pub async fn recording_append(

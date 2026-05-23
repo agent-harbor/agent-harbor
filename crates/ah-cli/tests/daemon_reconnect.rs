@@ -69,6 +69,7 @@ impl TestEnv {
             recordings_dir: Some(self.recordings_dir.clone()),
             remote_server: None,
             target_tokens_per_sec: None,
+            upgrade_from: None,
         }
     }
 }
@@ -149,6 +150,7 @@ fn make_inproc_daemon(
                 recordings_dir: Some(recordings_dir.clone()),
                 remote_server: None,
                 target_tokens_per_sec: None,
+                upgrade_from: None,
             };
             // Race the serve future against the stop_flag.
             tokio::select! {

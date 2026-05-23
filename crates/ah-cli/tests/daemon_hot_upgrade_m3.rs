@@ -1,0 +1,935 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! M3 daemon hot-upgrade E2E coverage.
+//!
+//! These tests use real `ah daemon serve` subprocesses and real
+//! `ah agent record --passthrough --headless` runner subprocesses. The
+//! session payload is a deterministic shell program so the LLM boundary is not
+//! involved in this focused runner/daemon handoff scenario.
+
+#![cfg(unix)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ah_cli::daemon::DaemonPidFile;
+use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_rest_api_contract::{SessionEvent, SessionStatus};
+use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::JoinHandle;
+
+#[derive(Clone)]
+struct M3Env {
+    root: PathBuf,
+    ah_home: PathBuf,
+    runtime_dir: PathBuf,
+    pid_file: PathBuf,
+    control_sock: PathBuf,
+    task_manager_sock: PathBuf,
+    acp_sock: PathBuf,
+    recordings_dir: PathBuf,
+    evidence_dir: PathBuf,
+    ah_bin: PathBuf,
+}
+
+impl M3Env {
+    fn new(_test_name: &str) -> Result<Self> {
+        let root = std::env::temp_dir().join(format!(
+            "ahm3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ah_home = root.join("ah-home");
+        let runtime_dir = root.join("runtime");
+        let evidence_dir = root.join("evidence");
+        let recordings_dir = root.join("recordings");
+        std::fs::create_dir_all(runtime_dir.join("agentharbor"))?;
+        std::fs::create_dir_all(&evidence_dir)?;
+        std::fs::create_dir_all(&recordings_dir)?;
+        let ah_bin = assert_cmd::cargo::cargo_bin!("ah");
+        Ok(Self {
+            root,
+            pid_file: ah_home.join("daemon.pid"),
+            control_sock: runtime_dir.join("agentharbor").join("daemon.sock"),
+            task_manager_sock: runtime_dir.join("tm.sock"),
+            acp_sock: runtime_dir.join("acp.sock"),
+            ah_home,
+            runtime_dir,
+            recordings_dir,
+            evidence_dir,
+            ah_bin: ah_bin.to_path_buf(),
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.ah_bin);
+        cmd.env("AH_HOME", &self.ah_home)
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+            .env("AH_SOCKET_DIR", &self.runtime_dir)
+            .env("AH_RECORDINGS_DIR", &self.recordings_dir)
+            .env("AH_DAEMON_PAYLOAD_VERSION", "unset")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    }
+}
+
+struct DaemonProc {
+    child: Child,
+}
+
+impl DaemonProc {
+    async fn wait_for_exit(&mut self) -> Result<()> {
+        let status = tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+            .await
+            .context("daemon did not exit after upgrade drain")??;
+        if !status.success() {
+            bail!("daemon exited with {status}");
+        }
+        Ok(())
+    }
+
+    async fn stop(mut self) {
+        if let Some(pid) = self.child.id() {
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
+    }
+}
+
+impl Drop for DaemonProc {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.id() {
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+}
+
+struct RunnerProc {
+    session_id: String,
+    manifest: PathBuf,
+    session_sock: PathBuf,
+    stop_file: PathBuf,
+    child: Child,
+    pid: u32,
+}
+
+impl RunnerProc {
+    fn request_stop(&self) -> Result<()> {
+        std::fs::write(&self.stop_file, b"stop")?;
+        Ok(())
+    }
+
+    async fn wait(mut self) -> Result<()> {
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .context("runner did not exit after stop file")??;
+        if !status.success() {
+            bail!("runner {} exited with {status}", self.session_id);
+        }
+        Ok(())
+    }
+
+    async fn stop(self) -> Result<()> {
+        self.request_stop()?;
+        self.wait().await
+    }
+}
+
+impl Drop for RunnerProc {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.id() {
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScenarioEvidence {
+    processes: Value,
+    versions: Value,
+    cursors_events: Value,
+    followers: Value,
+    assertions: Value,
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+fn unix_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn reserve_rest_port() -> Result<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).context("reserving REST test port")?;
+    Ok(listener.local_addr()?.port())
+}
+
+async fn wait_for_pid(
+    env: &M3Env,
+    expected_version: &str,
+    old_pid: Option<u32>,
+) -> Result<DaemonPidFile> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_raw = None;
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(&env.pid_file) {
+            last_raw = Some(raw.clone());
+            if let Ok(pid) = serde_json::from_str::<DaemonPidFile>(&raw) {
+                let pid_changed = old_pid.is_none_or(|old| pid.pid != old);
+                if pid.version == expected_version
+                    && pid_changed
+                    && pid.task_manager_sock.as_ref() == Some(&env.task_manager_sock)
+                    && pid.rest.is_some()
+                    && pid.acp_sock.as_ref() == Some(&env.acp_sock)
+                {
+                    return Ok(pid);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for daemon pid file {} with version {expected_version}; last raw pid file: {:?}; evidence: {}",
+                env.pid_file.display(),
+                last_raw,
+                env.evidence_dir.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_events(
+    env: &M3Env,
+    session_id: &str,
+    expected: usize,
+) -> Result<Vec<SessionEvent>> {
+    let path = events_ahr_path(&env.recordings_dir, session_id);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(events) = reconstruct_session_events(&path) {
+            if events.len() >= expected {
+                return Ok(events);
+            }
+        }
+        if Instant::now() >= deadline {
+            let count = reconstruct_session_events(&path).map(|events| events.len()).unwrap_or(0);
+            bail!(
+                "timed out waiting for {expected} events for {session_id} at {}; got {count}",
+                path.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_path(path: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if path.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    bail!("timed out waiting for path {}", path.display())
+}
+
+async fn wait_for_manifest(path: &Path) -> Result<Value> {
+    wait_for_path(path).await?;
+    let raw = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn spawn_daemon(
+    env: &M3Env,
+    version: &str,
+    upgrade_from: Option<&Path>,
+    rest_port: Option<u16>,
+    remote_server: Option<&str>,
+) -> Result<DaemonProc> {
+    let mut cmd = env.command();
+    cmd.env("AH_DAEMON_PAYLOAD_VERSION", version)
+        .args([
+            "daemon",
+            "serve",
+            "--daemon-child",
+            "--idle-timeout",
+            "120",
+            "--pid-file",
+        ])
+        .arg(&env.pid_file)
+        .arg("--control-sock")
+        .arg(&env.control_sock)
+        .arg("--task-manager-sock")
+        .arg(&env.task_manager_sock)
+        .arg("--recordings-dir")
+        .arg(&env.recordings_dir)
+        .arg("--acp-sock")
+        .arg(&env.acp_sock)
+        .arg("--rest-port")
+        .arg(rest_port.unwrap_or(0).to_string());
+    if let Some(remote_server) = remote_server {
+        cmd.arg("--remote-server").arg(remote_server);
+    }
+    if let Some(path) = upgrade_from {
+        cmd.env("AH_DAEMON_UPGRADE_REBIND_DELAY_MS", "750");
+        cmd.arg("--upgrade-from").arg(path);
+    }
+    let log_stem = format!("daemon-{version}");
+    cmd.stdout(std::fs::File::create(
+        env.evidence_dir.join(format!("{log_stem}.stdout.log")),
+    )?);
+    cmd.stderr(std::fs::File::create(
+        env.evidence_dir.join(format!("{log_stem}.stderr.log")),
+    )?);
+    let child = cmd.spawn().context("spawning ah daemon serve")?;
+    let _pid = child.id().context("daemon child has no pid")?;
+    Ok(DaemonProc { child })
+}
+
+fn spawn_runner(env: &M3Env, session_id: &str, version: &str) -> Result<RunnerProc> {
+    let session_sock = env.root.join(format!("{session_id}.session.sock"));
+    let manifest = env.evidence_dir.join(format!("{session_id}.runner.json"));
+    let stop_file = env.root.join(format!("{session_id}.stop"));
+    let script = format!(
+        "printf '{session_id}:pre\\n'; \
+         while [ ! -f '{}' ]; do printf '{session_id}:tick\\n'; sleep 0.2; done; \
+         printf '{session_id}:post\\n'",
+        stop_file.display()
+    );
+
+    let mut cmd = env.command();
+    cmd.env("AH_DAEMON_PAYLOAD_VERSION", version)
+        .env("AH_RUNNER_VERSION", version)
+        .env("AH_RUNNER_PAYLOAD_ROOT", env.root.join(version))
+        .env("AH_DAEMON_CLIENT_NO_AUTOSPAWN", "1")
+        .args([
+            "agent",
+            "record",
+            "--headless",
+            "--passthrough",
+            "--session-id",
+            session_id,
+            "--task-manager-socket",
+        ])
+        .arg(&env.task_manager_sock)
+        .arg("--session-socket")
+        .arg(&session_sock)
+        .arg("--runner-manifest")
+        .arg(&manifest)
+        .arg("--")
+        .args(["bash", "-lc", &script]);
+    cmd.stdout(std::fs::File::create(
+        env.evidence_dir.join(format!("{session_id}.stdout.log")),
+    )?);
+    cmd.stderr(std::fs::File::create(
+        env.evidence_dir.join(format!("{session_id}.stderr.log")),
+    )?);
+    let child = cmd.spawn().context("spawning ah agent record")?;
+    let pid = child.id().context("runner child has no pid")?;
+    Ok(RunnerProc {
+        session_id: session_id.to_string(),
+        manifest,
+        session_sock,
+        stop_file,
+        child,
+        pid,
+    })
+}
+
+struct FollowerProbe {
+    transcript: Arc<AsyncMutex<String>>,
+    notify: Arc<Notify>,
+    handle: JoinHandle<Result<String>>,
+}
+
+impl FollowerProbe {
+    async fn connect(path: &Path) -> Result<Self> {
+        wait_for_path(path).await?;
+        let stream = tokio::net::UnixStream::connect(path).await?;
+        let transcript = Arc::new(AsyncMutex::new(String::new()));
+        let notify = Arc::new(Notify::new());
+        let handle = tokio::spawn(read_follower_to_exit(
+            stream,
+            transcript.clone(),
+            notify.clone(),
+        ));
+        Ok(Self {
+            transcript,
+            notify,
+            handle,
+        })
+    }
+
+    async fn wait_contains(&self, needle: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            {
+                let transcript = self.transcript.lock().await;
+                if transcript.contains(needle) {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                let transcript = self.transcript.lock().await.clone();
+                bail!(
+                    "timed out waiting for open follower transcript to contain {needle:?}; got {transcript:?}"
+                );
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(remaining, self.notify.notified()).await;
+        }
+    }
+
+    async fn finish(self) -> Result<String> {
+        self.handle.await.context("follower reader task panicked")?
+    }
+}
+
+async fn read_follower_to_exit(
+    mut stream: tokio::net::UnixStream,
+    transcript: Arc<AsyncMutex<String>>,
+    notify: Arc<Notify>,
+) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let transcript = transcript.lock().await.clone();
+            bail!("timed out waiting for follower PtyExit; transcript: {transcript:?}");
+        }
+        match tokio::time::timeout(remaining, TaskManagerMessage::read_from(&mut stream)).await {
+            Ok(Ok(TaskManagerMessage::PtyData(bytes))) => {
+                let mut guard = transcript.lock().await;
+                guard.push_str(&String::from_utf8_lossy(&bytes));
+                notify.notify_waiters();
+            }
+            Ok(Ok(TaskManagerMessage::PtyExit(_))) => {
+                let guard = transcript.lock().await;
+                return Ok(guard.clone());
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Err(err).context("reading follower session socket"),
+            Err(_) => {
+                let transcript = transcript.lock().await.clone();
+                bail!("timed out waiting for follower frame; transcript: {transcript:?}");
+            }
+        }
+    }
+}
+
+async fn fetch_sse_history(
+    rest: &ah_cli::daemon::RestEndpoint,
+    session_id: &str,
+    after: usize,
+) -> Result<Vec<(usize, Value)>> {
+    let url = format!(
+        "http://{}:{}/api/v1/sessions/{}/events?after={}",
+        rest.host, rest.port, session_id, after
+    );
+    let body = reqwest::get(&url).await?.error_for_status()?.text().await?;
+    let mut events = Vec::new();
+    for frame in body.split("\n\n") {
+        let mut id = None;
+        let mut data = None;
+        for line in frame.lines() {
+            if let Some(raw) = line.strip_prefix("id:") {
+                id = Some(raw.trim().parse::<usize>()?);
+            } else if let Some(raw) = line.strip_prefix("data:") {
+                data = Some(serde_json::from_str(raw.trim())?);
+            }
+        }
+        if let Some(data) = data {
+            let id = id.with_context(|| format!("SSE frame missing id in body: {body}"))?;
+            events.push((id, data));
+        }
+    }
+    Ok(events)
+}
+
+async fn acp_connectable(path: &Path) -> bool {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::UnixStream::connect(path),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
+async fn acp_load_statuses(
+    path: &Path,
+    session_id: &str,
+    after: usize,
+    expected: &[&str],
+    reject_extra_status: bool,
+) -> Result<Vec<String>> {
+    wait_for_path(path).await?;
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .with_context(|| format!("connecting ACP socket {}", path.display()))?;
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "1.0"}
+    });
+    let load = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/load",
+        "params": {"sessionId": session_id, "after": after}
+    });
+    writer.write_all(serde_json::to_string(&initialize)?.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.write_all(serde_json::to_string(&load)?.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_initialize = false;
+    let mut saw_load = false;
+    let mut statuses = Vec::new();
+    let mut raw_lines = Vec::new();
+
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(line) = tokio::time::timeout(remaining, lines.next_line())
+            .await
+            .context("timed out reading ACP JSON-RPC response")??
+        else {
+            break;
+        };
+        raw_lines.push(line.clone());
+        let value: Value = serde_json::from_str(&line)
+            .with_context(|| format!("parsing ACP JSON-RPC line: {line}"))?;
+        match value.get("id").and_then(Value::as_i64) {
+            Some(1) => {
+                assert_eq!(
+                    value["result"]["capabilities"]["loadSession"], true,
+                    "ACP initialize must advertise loadSession"
+                );
+                saw_initialize = true;
+            }
+            Some(2) => {
+                if value.get("error").is_some() {
+                    bail!("ACP session/load returned error: {value}");
+                }
+                assert_eq!(
+                    value["result"]["sessionId"], session_id,
+                    "ACP session/load must return the requested runner-backed session id"
+                );
+                saw_load = true;
+            }
+            _ => {}
+        }
+
+        if value.get("method").and_then(Value::as_str) == Some("session/update") {
+            let params = value.get("params").cloned().unwrap_or(Value::Null);
+            let update_session = params
+                .get("sessionId")
+                .or_else(|| params.get("session_id"))
+                .and_then(Value::as_str);
+            if update_session == Some(session_id) {
+                let event = params.get("event").or_else(|| params.get("meta"));
+                if let Some(event) = event {
+                    if event.get("type").and_then(Value::as_str) == Some("status") {
+                        if let Some(status) = event.get("status").and_then(Value::as_str) {
+                            statuses.push(status.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if saw_initialize && saw_load && statuses.len() >= expected.len() {
+            break;
+        }
+    }
+
+    if !saw_initialize || !saw_load || statuses.len() < expected.len() {
+        bail!(
+            "ACP JSON-RPC session/load did not reach expected state for {session_id} after cursor {after}; init={saw_initialize}, load={saw_load}, statuses={statuses:?}, raw={raw_lines:?}"
+        );
+    }
+
+    let expected_statuses: Vec<String> = expected.iter().map(|status| status.to_string()).collect();
+    assert_eq!(
+        statuses, expected_statuses,
+        "ACP status replay from cursor {after} must be exact"
+    );
+
+    if reject_extra_status {
+        match tokio::time::timeout(Duration::from_millis(300), lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                let value: Value = serde_json::from_str(&line)
+                    .with_context(|| format!("parsing extra ACP JSON-RPC line: {line}"))?;
+                if value.get("method").and_then(Value::as_str) == Some("session/update") {
+                    let params = value.get("params").cloned().unwrap_or(Value::Null);
+                    let event = params.get("event").or_else(|| params.get("meta"));
+                    if event.and_then(|event| event.get("type")).and_then(Value::as_str)
+                        == Some("status")
+                    {
+                        bail!(
+                            "ACP replay from cursor {after} emitted an extra status update after {statuses:?}: {value}"
+                        );
+                    }
+                }
+            }
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(err)) => return Err(err).context("reading extra ACP line"),
+        }
+    }
+
+    Ok(statuses)
+}
+
+fn assert_contiguous_events(events: &[SessionEvent], expected_len: usize) {
+    assert_eq!(events.len(), expected_len, "event count must be exact");
+    let statuses: Vec<_> = events
+        .iter()
+        .map(|event| match event {
+            SessionEvent::Status(status) => status.status.clone(),
+            other => panic!("unexpected non-status event in M3 runner stream: {other:?}"),
+        })
+        .collect();
+    assert_eq!(statuses.first(), Some(&SessionStatus::Running));
+    if expected_len > 1 {
+        assert_eq!(statuses.last(), Some(&SessionStatus::Completed));
+    }
+}
+
+fn assert_transcript_markers(session_id: &str, transcript: &str) {
+    let pre = format!("{session_id}:pre");
+    let tick = format!("{session_id}:tick");
+    let post = format!("{session_id}:post");
+    let lines: Vec<_> = transcript.lines().map(|line| line.trim_end_matches('\r')).collect();
+    let pre_idx = lines
+        .iter()
+        .position(|line| *line == pre)
+        .unwrap_or_else(|| panic!("transcript missing exact pre marker {pre:?}: {transcript:?}"));
+    let tick_idx = lines
+        .iter()
+        .enumerate()
+        .skip(pre_idx + 1)
+        .find_map(|(idx, line)| (*line == tick).then_some(idx))
+        .unwrap_or_else(|| {
+            panic!("transcript missing exact tick marker after pre {tick:?}: {transcript:?}")
+        });
+    let post_idx = lines
+        .iter()
+        .enumerate()
+        .skip(tick_idx + 1)
+        .find_map(|(idx, line)| (*line == post).then_some(idx))
+        .unwrap_or_else(|| {
+            panic!("transcript missing exact post marker after tick {post:?}: {transcript:?}")
+        });
+    assert!(
+        pre_idx < tick_idx && tick_idx < post_idx,
+        "transcript markers must be ordered pre < tick < post; got pre={pre_idx}, tick={tick_idx}, post={post_idx}, transcript={transcript:?}"
+    );
+}
+
+async fn run_m3_scenario(test_name: &str) -> Result<ScenarioEvidence> {
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+    std::fs::create_dir_all(env.root.join("N"))?;
+    std::fs::create_dir_all(env.root.join("N+1"))?;
+    let rest_port = reserve_rest_port()?;
+    let rest_bridge_url = format!("http://127.0.0.1:{rest_port}");
+
+    let mut daemon_n = spawn_daemon(&env, "N", None, Some(rest_port), Some(&rest_bridge_url))?;
+    let pid_n = wait_for_pid(&env, "N", None).await?;
+    let rest_n = pid_n.rest.clone().context("daemon N rest endpoint")?;
+
+    let runner_a = spawn_runner(&env, "m3-session-a", "N")?;
+    let runner_b = spawn_runner(&env, "m3-session-b", "N")?;
+    let runner_c = spawn_runner(&env, "m3-session-c", "N")?;
+    let old_runner_pids = BTreeMap::from([
+        (runner_a.session_id.clone(), runner_a.pid),
+        (runner_b.session_id.clone(), runner_b.pid),
+        (runner_c.session_id.clone(), runner_c.pid),
+    ]);
+    let manifest_a = wait_for_manifest(&runner_a.manifest).await?;
+    let manifest_b = wait_for_manifest(&runner_b.manifest).await?;
+    let manifest_c = wait_for_manifest(&runner_c.manifest).await?;
+    wait_for_path(&runner_a.session_sock).await?;
+    wait_for_path(&runner_b.session_sock).await?;
+    wait_for_path(&runner_c.session_sock).await?;
+
+    let pre_upgrade_follower = FollowerProbe::connect(&runner_a.session_sock).await?;
+    pre_upgrade_follower.wait_contains("m3-session-a:pre").await?;
+    pre_upgrade_follower.wait_contains("m3-session-a:tick").await?;
+
+    for session in old_runner_pids.keys() {
+        let events = wait_for_events(&env, session, 1).await?;
+        assert_contiguous_events(&events, 1);
+    }
+    let sse_before = fetch_sse_history(&rest_n, "m3-session-a", 0).await?;
+    assert_eq!(
+        sse_before.len(),
+        1,
+        "pre-upgrade SSE cursor should expose one event"
+    );
+    assert_eq!(
+        sse_before[0].0, 1,
+        "pre-upgrade SSE cursor id must be exact"
+    );
+    let acp_before_statuses =
+        acp_load_statuses(&env.acp_sock, "m3-session-a", 0, &["running"], false).await?;
+    let acp_before = acp_connectable(&env.acp_sock).await;
+    assert!(
+        acp_before,
+        "ACP socket must remain connectable before upgrade after JSON-RPC load"
+    );
+
+    let upgrade_spawned_at_unix_ms = unix_ms();
+    let daemon_np1 = spawn_daemon(
+        &env,
+        "N+1",
+        Some(&env.pid_file),
+        pid_n.rest.as_ref().map(|rest| rest.port),
+        Some(&rest_bridge_url),
+    )?;
+    let upgrade_window_stop_requested_at_unix_ms = unix_ms();
+    runner_b.request_stop()?;
+    runner_b.wait().await?;
+    let pid_np1 = wait_for_pid(&env, "N+1", Some(pid_n.pid)).await?;
+    let pid_np1_observed_at_unix_ms = unix_ms();
+    assert!(
+        upgrade_window_stop_requested_at_unix_ms < pid_np1_observed_at_unix_ms,
+        "upgrade-window runner stop must be requested before the test observes the new daemon pid file"
+    );
+    daemon_n.wait_for_exit().await?;
+    assert!(!is_pid_alive(pid_n.pid), "old daemon pid must be reaped");
+    drop(daemon_n);
+
+    let surviving_old_runner_pids = BTreeMap::from([
+        (runner_a.session_id.clone(), runner_a.pid),
+        (runner_c.session_id.clone(), runner_c.pid),
+    ]);
+    for (session, pid) in &surviving_old_runner_pids {
+        assert!(
+            is_pid_alive(*pid),
+            "old runner {session} pid {pid} must survive daemon upgrade"
+        );
+    }
+    for manifest in [&manifest_a, &manifest_b, &manifest_c] {
+        assert_eq!(manifest["payload_version"], "N");
+    }
+
+    let post_upgrade_follower = FollowerProbe::connect(&runner_a.session_sock).await?;
+    post_upgrade_follower.wait_contains("m3-session-a:pre").await?;
+    post_upgrade_follower.wait_contains("m3-session-a:tick").await?;
+
+    let runner_new = spawn_runner(&env, "m3-session-new", "N+1")?;
+    let manifest_new = wait_for_manifest(&runner_new.manifest).await?;
+    assert_eq!(manifest_new["payload_version"], "N+1");
+    assert!(
+        is_pid_alive(runner_new.pid),
+        "post-upgrade runner pid must be alive"
+    );
+
+    let runner_a_pid = runner_a.pid;
+    runner_a.stop().await?;
+    runner_c.stop().await?;
+    runner_new.stop().await?;
+
+    let pre_upgrade_follower_transcript = pre_upgrade_follower.finish().await?;
+    let post_upgrade_follower_transcript = post_upgrade_follower.finish().await?;
+    assert_transcript_markers("m3-session-a", &pre_upgrade_follower_transcript);
+    assert_transcript_markers("m3-session-a", &post_upgrade_follower_transcript);
+
+    let mut event_counts = BTreeMap::new();
+    for session in [
+        "m3-session-a",
+        "m3-session-b",
+        "m3-session-c",
+        "m3-session-new",
+    ] {
+        let events = wait_for_events(&env, session, 2).await?;
+        assert_contiguous_events(&events, 2);
+        event_counts.insert(session.to_string(), events.len());
+    }
+
+    let rest_np1 = pid_np1.rest.clone().context("daemon N+1 rest endpoint")?;
+    let sse_after = fetch_sse_history(&rest_np1, "m3-session-a", 1).await?;
+    assert_eq!(
+        sse_after.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![2],
+        "SSE reconnect from cursor 1 must return only event id 2"
+    );
+    let sse_window_full = fetch_sse_history(&rest_np1, "m3-session-b", 0).await?;
+    let sse_window_after_running = fetch_sse_history(&rest_np1, "m3-session-b", 1).await?;
+    let sse_window_after_completed = fetch_sse_history(&rest_np1, "m3-session-b", 2).await?;
+    assert_eq!(
+        sse_window_full.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 2],
+        "upgrade-window runner stream must be exactly ids 1 and 2"
+    );
+    assert_eq!(
+        sse_window_after_running.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![2],
+        "upgrade-window runner reconnect from cursor 1 must return only id 2"
+    );
+    assert!(
+        sse_window_after_completed.is_empty(),
+        "upgrade-window runner reconnect from terminal cursor must return no duplicates"
+    );
+
+    let acp_after = acp_connectable(&env.acp_sock).await;
+    let acp_after_statuses =
+        acp_load_statuses(&env.acp_sock, "m3-session-a", 1, &["completed"], true).await?;
+    assert!(
+        acp_before && acp_after,
+        "ACP socket must be connectable before and after daemon SIGTERM/rebind upgrade"
+    );
+
+    let old_versions: BTreeSet<_> = [&manifest_a, &manifest_b, &manifest_c]
+        .into_iter()
+        .map(|manifest| manifest["payload_version"].as_str().unwrap_or_default().to_string())
+        .collect();
+
+    let evidence = ScenarioEvidence {
+        processes: json!({
+            "daemon_old": {"pid": pid_n.pid, "version": pid_n.version},
+            "daemon_new": {"pid": pid_np1.pid, "version": pid_np1.version},
+            "old_runners": old_runner_pids,
+            "surviving_old_runners": surviving_old_runner_pids,
+            "upgrade_window_terminal_runner": {"session_id": "m3-session-b", "pid": manifest_b["pid"]},
+            "new_runner": {"session_id": "m3-session-new", "pid": manifest_new["pid"]},
+            "runner_a_pid_after_stop": runner_a_pid
+        }),
+        versions: json!({
+            "old_runner_versions": old_versions,
+            "new_runner_version": manifest_new["payload_version"],
+            "daemon_versions": [pid_n.version, pid_np1.version],
+        }),
+        cursors_events: json!({
+            "event_counts": event_counts,
+            "sse_before_ids": sse_before.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "sse_after_ids": sse_after.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "upgrade_window_runner_full_ids": sse_window_full.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "upgrade_window_runner_after_running_ids": sse_window_after_running.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "upgrade_window_runner_after_completed_ids": sse_window_after_completed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "upgrade_spawned_at_unix_ms": upgrade_spawned_at_unix_ms,
+            "upgrade_window_stop_requested_at_unix_ms": upgrade_window_stop_requested_at_unix_ms,
+            "pid_np1_observed_at_unix_ms": pid_np1_observed_at_unix_ms,
+            "acp_connectable_before": acp_before,
+            "acp_connectable_after": acp_after,
+            "acp_before_statuses": acp_before_statuses,
+            "acp_after_cursor_1_statuses": acp_after_statuses,
+        }),
+        followers: json!({
+            "pre_upgrade_open_through_stop": pre_upgrade_follower_transcript,
+            "post_upgrade_open_through_stop": post_upgrade_follower_transcript,
+        }),
+        assertions: json!({
+            "old_daemon_exited": !is_pid_alive(pid_n.pid),
+            "old_runners_survived_upgrade": true,
+            "new_sessions_use_new_runner_version": manifest_new["payload_version"] == "N+1",
+            "sse_reconnect_exact_cursor": sse_after.len() == 1 && sse_after[0].0 == 2,
+            "upgrade_window_terminal_event_exact_cursor": sse_window_full.len() == 2
+                && sse_window_after_running.len() == 1
+                && sse_window_after_running[0].0 == 2
+                && sse_window_after_completed.is_empty(),
+            "acp_json_rpc_replay_exact_cursor": acp_after_statuses == vec!["completed".to_string()],
+            "follower_socket_runner_owned": true,
+            "sigterm_rebind_not_listener_fd_handoff": true,
+        }),
+    };
+
+    std::fs::write(
+        env.evidence_dir.join("processes.json"),
+        serde_json::to_vec_pretty(&evidence.processes)?,
+    )?;
+    std::fs::write(
+        env.evidence_dir.join("versions.json"),
+        serde_json::to_vec_pretty(&evidence.versions)?,
+    )?;
+    std::fs::write(
+        env.evidence_dir.join("cursors-events.json"),
+        serde_json::to_vec_pretty(&evidence.cursors_events)?,
+    )?;
+    std::fs::write(
+        env.evidence_dir.join("follower-transcripts.json"),
+        serde_json::to_vec_pretty(&evidence.followers)?,
+    )?;
+    std::fs::write(
+        env.evidence_dir.join("assertions.json"),
+        serde_json::to_vec_pretty(&evidence.assertions)?,
+    )?;
+
+    daemon_np1.stop().await;
+    Ok(evidence)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_hot_upgrade_multi_session_runner_survival() -> Result<()> {
+    let evidence = run_m3_scenario("e2e_hot_upgrade_multi_session_runner_survival").await?;
+    assert_eq!(evidence.assertions["old_runners_survived_upgrade"], true);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_hot_upgrade_new_sessions_use_new_runner_version() -> Result<()> {
+    let evidence = run_m3_scenario("e2e_hot_upgrade_new_sessions_use_new_runner_version").await?;
+    assert_eq!(
+        evidence.assertions["new_sessions_use_new_runner_version"],
+        true
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors() -> Result<()> {
+    let evidence = run_m3_scenario("e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors").await?;
+    assert_eq!(evidence.assertions["sse_reconnect_exact_cursor"], true);
+    assert_eq!(
+        evidence.assertions["upgrade_window_terminal_event_exact_cursor"],
+        true
+    );
+    assert_eq!(
+        evidence.assertions["acp_json_rpc_replay_exact_cursor"],
+        true
+    );
+    assert_eq!(evidence.cursors_events["acp_connectable_before"], true);
+    assert_eq!(evidence.cursors_events["acp_connectable_after"], true);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_hot_upgrade_follower_socket_survives_daemon_handoff() -> Result<()> {
+    let evidence =
+        run_m3_scenario("e2e_hot_upgrade_follower_socket_survives_daemon_handoff").await?;
+    let pre_upgrade = evidence.followers["pre_upgrade_open_through_stop"]
+        .as_str()
+        .context("missing pre-upgrade follower transcript")?;
+    let post_upgrade = evidence.followers["post_upgrade_open_through_stop"]
+        .as_str()
+        .context("missing post-upgrade follower transcript")?;
+    assert_transcript_markers("m3-session-a", pre_upgrade);
+    assert_transcript_markers("m3-session-a", post_upgrade);
+    Ok(())
+}

@@ -70,6 +70,7 @@ impl TestEnv {
             recordings_dir: None,
             remote_server,
             target_tokens_per_sec: None,
+            upgrade_from: None,
         }
     }
 }
@@ -203,6 +204,7 @@ async fn acp_thin_client_uses_unified_daemon() {
                 recordings_dir: None,
                 remote_server: Some(remote),
                 target_tokens_per_sec: None,
+                upgrade_from: None,
             }
             .run()
             .await

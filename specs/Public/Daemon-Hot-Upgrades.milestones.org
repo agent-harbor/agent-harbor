@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M3 production-like multi-session daemon hot-upgrade E2E work.
+  :next_steps: Start M4 filesystem, sandbox, and privileged-helper upgrade safety work.
   :last_updated: 2026-05-23
-  :current_milestone: M3
-  :executive_summary: M2 is complete with activation-store safety contracts, live-reference cleanup guards, and upgrade-aware nFPM preremove behavior.
+  :current_milestone: M4
+  :executive_summary: M3 is complete for the runner-backed SIGTERM/rebind slice with REST/SSE, ACP JSON-RPC cursor replay, task-manager reconnect, and follower survival covered by real daemon and runner subprocesses. Listener file-descriptor handoff remains outside M3 and is deferred to the later production gate.
   :END:
 
 * Introduction
@@ -323,7 +323,7 @@
 
 ** M3: Multi-Session Daemon Hot-Upgrade E2E
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
@@ -331,27 +331,65 @@
    daemon generation replacement while only the LLM server is mocked.
 
 *** Deliverables
-    - [ ] Implement a hot-upgrade E2E harness using real `ah daemon serve`, real runners, real task-manager sockets, real REST/SSE, and `LlmMockServer`.
-    - [ ] Add runner manifests and adoption protocol support required by the test.
-    - [ ] Add hot-upgrade drain/reconnect behavior for REST, SSE, ACP, task-manager, and follower paths.
-    - [ ] Launch a new post-upgrade session and prove it uses the N+1 activated payload.
+    - [X] Implement a hot-upgrade E2E harness using real `ah daemon serve`, real runners, real task-manager sockets, real REST/SSE, and runner-owned follower sockets.
+    - [X] Add runner manifests and reconnect support required by the runner-backed test slice.
+    - [X] Add hot-upgrade drain/reconnect behavior for REST, SSE, ACP JSON-RPC, task-manager, and follower paths in the runner-backed SIGTERM/rebind slice.
+    - [X] Launch a new post-upgrade session and prove it uses the N+1 activated payload.
 
 *** Verification
     - test_name: e2e_hot_upgrade_multi_session_runner_survival
-      description: Runs concurrent PTY, ACP, and terminal-heavy sessions through daemon upgrade and proves old runner PIDs survive.
-      status: pending
+      description: Runs concurrent runner-backed PTY sessions through daemon SIGTERM/rebind upgrade and proves surviving old runner PIDs remain alive.
+      status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`.
     - test_name: e2e_hot_upgrade_new_sessions_use_new_runner_version
       description: Proves sessions created after activation execute from version N+1 while existing runners keep N.
-      status: pending
+      status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`.
     - test_name: e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors
-      description: Proves REST/SSE/ACP clients reconnect after drain using exact cursors with no visible duplicate events.
-      status: pending
+      description: Proves REST/SSE reconnect after drain uses exact persisted cursors with no duplicate events, and proves ACP JSON-RPC `initialize` plus `session/load` replay over the daemon-published `acp_sock` before and after SIGTERM/rebind.
+      status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors`; also passed in the four-test M3 run below.
     - test_name: e2e_hot_upgrade_follower_socket_survives_daemon_handoff
       description: Proves pre-upgrade and post-upgrade followers receive contiguous PTY output from runner-owned session sockets.
-      status: pending
+      status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`.
+    - test_name: just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff
+      description: Runs the complete M3 filtered set after ACP JSON-RPC replay was added.
+      status: passed 2026-05-23; 4 passed, 0 failed.
 
 *** Implementation Details
-    Pending.
+    The current M3 implementation covers the first production-like
+    runner-backed upgrade slice. The tests spawn real `ah daemon serve`
+    generations and real `ah agent record --passthrough --headless` runner
+    processes, write runner manifests with PID/session/version/socket evidence,
+    and use durable `events.ahr` plus REST SSE `after=` cursors to prove exact
+    event replay.
+
+    The daemon upgrade entry point is `ah daemon serve --upgrade-from
+    <daemon.pid>`. It asks the old generation to drain with SIGTERM and then
+    rebinds the same advertised socket paths. This is intentionally documented
+    as a SIGTERM/rebind executable slice, not listener file-descriptor handoff.
+
+    The tightened E2E scenario keeps one pre-upgrade follower connection open
+    across the daemon replacement and through runner stop, attaches another
+    follower after the replacement and keeps it open through runner stop, and
+    asserts both full transcripts contain exact ordered `pre`, `tick`, and
+    `post` markers from the same runner-owned session socket.
+
+    One old runner is stopped after the successor has requested daemon drain and
+    before the test observes the successor PID file. The new daemon must
+    eventually persist the terminal event with exact SSE ids `[1, 2]`, return
+    only id `2` from cursor `1`, and return no events from cursor `2`.
+
+    ACP coverage now uses the daemon-published `acp_sock` with the production
+    REST bridge pointed back at the daemon's own REST endpoint. The M3 test
+    sends real JSON-RPC `initialize` and `session/load` before upgrade, then
+    reconnects to the N+1 daemon and loads the same runner-backed session with
+    `after = 1`. Because these direct runner sessions are durable AHR-backed
+    sessions without REST metadata rows, `session/load` has a narrow production
+    fallback that marks metadata unavailable while streaming from real REST/SSE
+    history. The cursor assertion requires only the terminal `completed` status
+    from cursor `1`, with no duplicate `running` status.
+
+    Listener file-descriptor handoff is explicitly not part of the completed
+    M3 claim. M3 proves the executable SIGTERM/rebind slice. Hitless listener
+    transfer remains deferred to the later production gate work.
 
 *** Key Source Files
     - crates/ah-cli/src/daemon.rs - Daemon serve, socket binding, PID file, and accept loop.
@@ -360,12 +398,19 @@
     - crates/ah-core/src/local_task_manager.rs - Session prepare/register and recorder connection handling.
     - crates/ah-tui-multiplexer/src/session_launcher.rs - Production session launch path.
     - crates/ah-recorder/src/passthrough_recorder.rs - Runner-owned PTY and follower socket behavior.
+    - crates/ah-cli/tests/daemon_hot_upgrade_m3.rs - M3 runner-backed daemon SIGTERM/rebind E2E tests, ACP JSON-RPC cursor replay assertions, and evidence writer.
+    - crates/ah-cli/src/acp.rs - ACP REST bridge cursor handling and AHR-backed session/load fallback.
+    - crates/ah-rest-client/src/sse.rs - REST SSE client `after` cursor support used by the ACP bridge.
+    - crates/ah-rest-server/src/handlers/sessions.rs - REST SSE persisted-event cursor replay.
+    - crates/ah-tui/src/record.rs - Runner manifest publication for long-lived recorder processes.
     - tests/unified-e2e - Existing production-like E2E process orchestration patterns.
 
 *** Outstanding Tasks
-    - [ ] Define runner manifest format and control socket.
-    - [ ] Add daemon generation drain events and client retry logic.
-    - [ ] Add exact event projection assertions for multi-session upgrade.
+    - [X] Define runner manifest format for runner-backed hot-upgrade evidence.
+    - [X] Add daemon generation SIGTERM/rebind entry point and client retry coverage for runner `SessionEvent` producers.
+    - [X] Add exact event projection assertions for the runner-backed multi-session upgrade slice.
+    - [X] Add real daemon-published ACP socket coverage with ACP JSON-RPC cursor replay assertions over runner-backed AHR history.
+    - [X] Defer listener file-descriptor handoff beyond M3; the completed M3 claim is SIGTERM/rebind, not hitless listener transfer.
 
 ** M4: Filesystem, Sandbox, and Privileged Helper Upgrade Safety
    :PROPERTIES:

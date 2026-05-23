@@ -153,6 +153,46 @@ The main scenario drives concurrent sessions while the daemon is upgraded:
 
 This scenario is the production readiness gate for the daemon protocol.
 
+The M3 implementation narrows this scenario to the first runner-backed
+production slice and records the remaining surface explicitly in evidence:
+
+- The daemon generations are real `ah daemon serve` subprocesses. Generation
+  N+1 is started with `--upgrade-from <daemon.pid>`, signals generation N to
+  drain with SIGTERM, then rebinds the same control, ACP, REST, and task-manager
+  endpoint paths. This is an executable SIGTERM/rebind upgrade slice; it is not
+  listener file-descriptor handoff and must not be described as hitless listener
+  transfer.
+- The active sessions are real `ah agent record --passthrough --headless`
+  runner subprocesses. Their child payloads are deterministic shell workloads
+  for this milestone so the LLM boundary is not needed; the only mocked
+  production boundary remains available for later agent-driven variants.
+- Runner manifests are written by `ah agent record` before child execution and
+  include the runner PID, session id, task-manager socket, session socket,
+  executable path, payload root, and payload version marker. Tests assert the
+  old runner PIDs stay alive and pinned to version N while a post-upgrade
+  runner starts with version N+1. During this test slice, runner daemon-client
+  auto-spawn is disabled so a transient rebind gap cannot create an unintended
+  replacement daemon outside the upgrade entry point.
+- SSE replay for this milestone is cursor-based over durable `events.ahr`
+  history using exact numeric event ids. A reconnect from cursor 1 must return
+  only event id 2, not the whole historical stream. One old runner is stopped
+  after the successor has requested daemon drain and before the test observes
+  the successor PID file; the successor must eventually persist that terminal
+  event with exact ids `[1, 2]` and no duplicate from cursor 2.
+- ACP coverage in M3 uses the daemon-published `acp_sock` with the production
+  REST bridge wired back through the daemon's own REST/SSE endpoint. The test
+  sends real JSON-RPC `initialize` and `session/load` requests before and after
+  the SIGTERM/rebind upgrade. Runner-backed sessions do not yet have a REST
+  session metadata row, so `session/load` has a narrow AHR-backed fallback: the
+  response marks metadata as unavailable while the stream is served from durable
+  `events.ahr` history. Reconnecting to generation N+1 with `after = 1` must
+  emit only the terminal status event and no duplicate running status.
+- Follower coverage uses the runner-owned session socket directly. A follower
+  attached before upgrade and left open through runner stop, and a follower
+  attached after upgrade and left open through runner stop, must both see exact
+  ordered PTY output markers from the same runner-owned backlog/live stream:
+  `pre`, at least one `tick`, and `post`.
+
 ### Activation Store and Cleanup
 
 This scenario proves package upgrades are compatible with live sessions:

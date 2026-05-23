@@ -78,6 +78,7 @@ impl TestEnv {
             recordings_dir: Some(self.recordings_dir.clone()),
             remote_server: None,
             target_tokens_per_sec: None,
+            upgrade_from: None,
         }
     }
 }
@@ -308,6 +309,7 @@ async fn recorder_auto_spawns_daemon_when_absent() {
                 recordings_dir: Some(recordings_dir),
                 remote_server: None,
                 target_tokens_per_sec: None,
+                upgrade_from: None,
             }
             .run()
             .await

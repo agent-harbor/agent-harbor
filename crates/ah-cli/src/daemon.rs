@@ -44,7 +44,7 @@ pub struct DaemonArgs {
 #[derive(Subcommand, Debug, Clone)]
 pub enum DaemonSubcommands {
     /// Run the unified Agent Harbor daemon (M2 skeleton).
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Print whether the daemon is running based on the PID file.
     Status(StatusArgs),
     /// Measure the daemon's RSS, FD, thread, and idle CPU footprint at
@@ -113,6 +113,12 @@ pub struct ServeArgs {
     /// `ah_core::task_manager_wire` is used.
     #[arg(long, hide = true)]
     pub task_manager_sock: Option<PathBuf>,
+
+    /// Internal/test helper for daemon hot upgrades. When set, a live
+    /// daemon recorded in this PID file is asked to drain via SIGTERM and
+    /// this process takes over the same advertised sockets after it exits.
+    #[arg(long, hide = true)]
+    pub upgrade_from: Option<PathBuf>,
 
     /// Disable the recording aggregator's task-manager UDS listener.
     /// When set the daemon does not bind `task_manager_sock` and the PID
@@ -211,6 +217,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let pid_file_path = resolve_pid_file_path(args.pid_file.as_deref());
     let control_sock_path = resolve_control_socket_path(args.control_sock.as_deref());
+    let upgrade_from = args.upgrade_from.clone();
 
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
@@ -245,21 +252,39 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             .with_context(|| format!("creating parent dir for {}", tm.display()))?;
     }
 
-    // Reject startup if a live daemon already owns the PID file; otherwise
-    // unlink the stale file so we can claim it.
+    // Reject startup if a live daemon already owns the PID file unless this
+    // process is explicitly a hot-upgrade successor for that PID file.
     if let Some(existing) = read_pid_file_opt(&pid_file_path)? {
         if is_pid_alive(existing.pid) {
-            bail!(
-                "daemon already running at {} (pid {})",
-                pid_file_path.display(),
-                existing.pid
+            if upgrade_from.as_deref() == Some(pid_file_path.as_path()) {
+                request_upgrade_drain(existing.pid, &pid_file_path, Duration::from_secs(10))
+                    .await?;
+                if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
+                    let delay_ms = raw
+                        .parse::<u64>()
+                        .with_context(|| "parsing AH_DAEMON_UPGRADE_REBIND_DELAY_MS")?;
+                    if delay_ms > 0 {
+                        info!(
+                            delay_ms,
+                            "delaying daemon rebind for deterministic hot-upgrade tests"
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                }
+            } else {
+                bail!(
+                    "daemon already running at {} (pid {})",
+                    pid_file_path.display(),
+                    existing.pid
+                );
+            }
+        } else {
+            warn!(
+                pid = existing.pid,
+                path = %pid_file_path.display(),
+                "stale daemon PID file detected; replacing"
             );
         }
-        warn!(
-            pid = existing.pid,
-            path = %pid_file_path.display(),
-            "stale daemon PID file detected; replacing"
-        );
         let _ = fs::remove_file(&pid_file_path);
     }
 
@@ -315,6 +340,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             enable_cors: true,
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
+            recordings_dir: args
+                .recordings_dir
+                .clone()
+                .or_else(|| Some(ah_daemon::recorder::default_recordings_dir())),
             ..ah_rest_server::ServerConfig::default()
         };
 
@@ -479,7 +508,16 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // given AND it points at an HTTP(S) endpoint. WebSocket upstreams
         // are still consumed by the ACP gateway path; the M10 uploader is
         // strictly REST-based.
+        let self_rest_url =
+            rest_endpoint.as_ref().map(|rest| format!("http://{}:{}", rest.host, rest.port));
         let uploader = match args.remote_server.as_deref() {
+            Some(url) if Some(url) == self_rest_url.as_deref() => {
+                info!(
+                    remote = %url,
+                    "daemon ACP REST bridge points at this daemon; disabling upstream AHR uploader"
+                );
+                None
+            }
             Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
                 match ah_daemon::uploader::AhrUploader::new(url, recordings_dir.clone()) {
                     Ok(u) => {
@@ -554,7 +592,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     //     `wait_for_pid_file_with_rest`).
     let contents = DaemonPidFile {
         pid: std::process::id(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: std::env::var("AH_DAEMON_PAYLOAD_VERSION")
+            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
         started_at: pid_started_at.clone(),
         control_sock: control_sock_path.clone(),
         rest: rest_endpoint.clone(),
@@ -649,6 +688,43 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     drop(webui_cleanup);
     drop(cleanup);
     result
+}
+
+#[cfg(unix)]
+async fn request_upgrade_drain(pid: u32, pid_file: &Path, timeout: Duration) -> Result<()> {
+    info!(
+        old_pid = pid,
+        pid_file = %pid_file.display(),
+        "requesting daemon hot-upgrade drain"
+    );
+
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if is_pid_alive(pid) {
+            return Err(err).with_context(|| format!("signalling old daemon pid {pid}"));
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let live = is_pid_alive(pid);
+        let pid_file_still_refs_old = read_pid_file_opt(pid_file)
+            .ok()
+            .flatten()
+            .is_some_and(|current| current.pid == pid);
+        if !live || !pid_file_still_refs_old {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "old daemon pid {} did not drain within {:?} for hot upgrade",
+                pid,
+                timeout
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn load_daemon_rendezvous_url() -> Option<String> {

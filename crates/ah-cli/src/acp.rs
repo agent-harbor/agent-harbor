@@ -251,6 +251,7 @@ impl AcpServerArgs {
                 recordings_dir: None,
                 remote_server: self.remote_server.clone(),
                 target_tokens_per_sec: None,
+                upgrade_from: None,
             };
             return serve.run().await;
         }
@@ -866,6 +867,7 @@ mod tests {
         async fn stream_session_events(
             &self,
             session_id: &str,
+            _after: Option<usize>,
         ) -> Result<BoxStream<'static, Result<SessionEvent, String>>, String> {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             self.streams.lock().unwrap().insert(session_id.to_string(), tx);
@@ -1359,6 +1361,7 @@ trait BridgeClient: Clone + Send + Sync + 'static {
     async fn stream_session_events(
         &self,
         session_id: &str,
+        after: Option<usize>,
     ) -> Result<BoxStream<'static, Result<SessionEvent, String>>, String>;
 }
 
@@ -1407,8 +1410,9 @@ impl BridgeClient for RestClient {
     async fn stream_session_events(
         &self,
         session_id: &str,
+        after: Option<usize>,
     ) -> Result<BoxStream<'static, Result<SessionEvent, String>>, String> {
-        let stream = RestClient::stream_session_events(self, session_id)
+        let stream = RestClient::stream_session_events_after(self, session_id, after)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Box::pin(stream.map(|item| item.map_err(|e| e.to_string()))))
@@ -1435,6 +1439,7 @@ where
     if let Some(sess) = preload_session {
         spawn_session_stream(
             sess.to_string(),
+            None,
             client.clone(),
             writer.clone(),
             subscriptions.clone(),
@@ -1486,20 +1491,40 @@ where
             }
             Some("session/load") => {
                 if let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) {
-                    let session =
-                        client.get_session(session_id).await.map_err(anyhow::Error::msg)?;
+                    let after = params.get("after").and_then(|v| v.as_u64()).map(|v| v as usize);
                     spawn_session_stream(
                         session_id.to_string(),
+                        after,
                         client.clone(),
                         writer.clone(),
                         subscriptions.clone(),
                     )
                     .await
                     .ok();
-                    send_session_notification(&writer, session_snapshot_to_notification(&session))
-                        .await
-                        .ok();
-                    Ok(session_to_response(&session))
+                    match client.get_session(session_id).await {
+                        Ok(session) => {
+                            if after.unwrap_or(0) == 0 {
+                                send_session_notification(
+                                    &writer,
+                                    session_snapshot_to_notification(&session),
+                                )
+                                .await
+                                .ok();
+                            }
+                            Ok(session_to_response(&session))
+                        }
+                        Err(err) => Ok(json!({
+                            "sessionId": session_id,
+                            "status": "unknown",
+                            "_meta": {
+                                "_ah": {
+                                    "ahrBacked": true,
+                                    "after": after,
+                                    "metadataUnavailable": err,
+                                }
+                            }
+                        })),
+                    }
                 } else {
                     Err("missing sessionId".into())
                 }
@@ -1509,6 +1534,7 @@ where
                     let sid = resp.session_ids.first().cloned().unwrap_or_default();
                     tokio::spawn(spawn_session_stream(
                         sid.clone(),
+                        None,
                         client.clone(),
                         writer.clone(),
                         subscriptions.clone(),
@@ -1577,6 +1603,7 @@ where
 
 async fn spawn_session_stream<C, W>(
     session_id: String,
+    after: Option<usize>,
     client: C,
     writer: Arc<AsyncMutex<W>>,
     subscriptions: Arc<AsyncMutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -1585,7 +1612,7 @@ where
     C: BridgeClient,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    match client.stream_session_events(&session_id).await {
+    match client.stream_session_events(&session_id, after).await {
         Ok(mut stream) => {
             let writer_clone = writer.clone();
             let handle = tokio::spawn(async move {
@@ -1594,6 +1621,9 @@ where
                         Ok(event) => {
                             let notif = session_event_to_notification(&session_id, &event);
                             let _ = send_session_notification(&writer_clone, notif).await;
+                            if is_terminal_status_event(&event) {
+                                break;
+                            }
                         }
                         Err(err) => {
                             let _ = send_json_lines(
@@ -1617,6 +1647,20 @@ where
         }
     }
     Ok(())
+}
+
+fn is_terminal_status_event(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::Status(status)
+            if matches!(
+                status.status,
+                ah_rest_api_contract::SessionStatus::Completed
+                    | ah_rest_api_contract::SessionStatus::Failed
+                    | ah_rest_api_contract::SessionStatus::Cancelled
+                    | ah_rest_api_contract::SessionStatus::Stopped
+            )
+    )
 }
 
 fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {

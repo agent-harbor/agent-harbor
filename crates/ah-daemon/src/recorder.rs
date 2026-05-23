@@ -745,9 +745,35 @@ impl DaemonSessionClient {
     /// Try to flush any queued events one final time. Drops the
     /// connection regardless of outcome.
     pub async fn close(mut self) -> Result<()> {
-        let _ = self.flush_pending().await;
+        let deadline = std::time::Instant::now() + self.overall_timeout;
+        let mut last_err: Option<anyhow::Error> = None;
+        while !self.pending.is_empty() && std::time::Instant::now() < deadline {
+            match self.flush_pending().await {
+                Ok(()) => {}
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+            if !self.pending.is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         if let Some(mut s) = self.stream.take() {
             let _ = s.shutdown().await;
+        }
+        if !self.pending.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to flush {} pending daemon session event(s) before close",
+                        self.pending.len()
+                    )
+                });
+            }
+            bail!(
+                "timed out flushing {} pending daemon session event(s) before close",
+                self.pending.len()
+            );
         }
         Ok(())
     }

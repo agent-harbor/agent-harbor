@@ -279,6 +279,7 @@ impl DaemonRunner {
             recordings_dir: Some(env.recordings_dir.clone()),
             remote_server: None,
             target_tokens_per_sec: None,
+            upgrade_from: None,
         };
         let handle = tokio::spawn(async move { serve_args.run().await });
 

@@ -110,6 +110,7 @@ impl TestEnv {
             recordings_dir: Some(self.recordings_dir.clone()),
             remote_server: None,
             target_tokens_per_sec: target,
+            upgrade_from: None,
         }
     }
 }

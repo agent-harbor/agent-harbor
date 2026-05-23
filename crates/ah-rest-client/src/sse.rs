@@ -27,9 +27,22 @@ impl SessionEventStream {
         session_id: &str,
         auth: &AuthConfig,
     ) -> RestClientResult<Self> {
-        let url = base_url
-            .join(&format!("/api/v1/sessions/{}/events", session_id))
-            .map_err(RestClientError::from)?;
+        Self::connect_after(base_url, session_id, auth, None).await
+    }
+
+    /// Create a new SSE stream for session events after an optional
+    /// server-side event cursor.
+    pub async fn connect_after(
+        base_url: &url::Url,
+        session_id: &str,
+        auth: &AuthConfig,
+        after: Option<usize>,
+    ) -> RestClientResult<Self> {
+        let path = match after {
+            Some(after) => format!("/api/v1/sessions/{}/events?after={}", session_id, after),
+            None => format!("/api/v1/sessions/{}/events", session_id),
+        };
+        let url = base_url.join(&path).map_err(RestClientError::from)?;
 
         let mut builder = ClientBuilder::for_url(url.as_str())
             .map_err(|e| RestClientError::Sse(e.to_string()))?;

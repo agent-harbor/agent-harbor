@@ -646,6 +646,7 @@ macro_rules! define_agent_launcher {
                     cmd: None,
                     session_socket: None,
                     parent_recorder_socket: None,
+                    runner_manifest: None,
                     notification_socket,
                     initial_input,
                     initial_input_delay_ms: std::env::var("AH_RECORD_INITIAL_INPUT_DELAY_MS")

@@ -2309,6 +2309,7 @@ type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + S
 pub async fn stream_session_events(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> ServerResult<Sse<SessionSseStream>> {
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
 
@@ -2348,7 +2349,13 @@ pub async fn stream_session_events(
         }
     }
 
-    let history_stream = stream::iter(history.into_iter().map(session_event_to_sse));
+    let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+    let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
+        move |(idx, event)| {
+            let cursor = idx + 1;
+            (cursor > after).then_some(session_event_to_sse_with_id(cursor, event))
+        },
+    ));
 
     let stream: SessionSseStream = if let Some(receiver) = live_receiver {
         tracing::info!(
@@ -2435,8 +2442,23 @@ fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
 }
 
 fn session_event_to_sse(event: SessionEvent) -> Result<Event, Infallible> {
+    session_event_to_sse_inner(None, event)
+}
+
+fn session_event_to_sse_with_id(cursor: usize, event: SessionEvent) -> Result<Event, Infallible> {
+    session_event_to_sse_inner(Some(cursor), event)
+}
+
+fn session_event_to_sse_inner(
+    cursor: Option<usize>,
+    event: SessionEvent,
+) -> Result<Event, Infallible> {
     let payload = serde_json::to_string(&event).unwrap_or_else(|_| "{}".into());
-    Ok(Event::default().event("session").data(payload))
+    let event = Event::default().event("session").data(payload);
+    Ok(match cursor {
+        Some(cursor) => event.id(cursor.to_string()),
+        None => event,
+    })
 }
 
 fn pty_to_sse(msg: TaskManagerMessage) -> Result<Event, Infallible> {

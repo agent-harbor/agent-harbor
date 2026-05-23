@@ -84,6 +84,7 @@ fn serve_args_for(opts: &EnsureDaemonOptions) -> ServeArgs {
         recordings_dir: None,
         remote_server: None,
         target_tokens_per_sec: None,
+        upgrade_from: None,
     }
 }
 

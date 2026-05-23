@@ -33,6 +33,11 @@ use crate::pidfile::{is_pid_alive, read_pid_file_opt};
 /// use an in-process daemon entry instead of fork+exec. Generalized from
 /// the prior `AH_ACP_TEST_INPROC_DAEMON` flag.
 pub const INPROC_ENV_VAR: &str = "AH_DAEMON_INPROC";
+/// When set, daemon discovery waits for an existing daemon instead of
+/// fork-spawning one on missing/stale PID state. Runner processes use this
+/// during hot-upgrade adoption so a transient SIGTERM/rebind gap cannot create
+/// an unintended replacement daemon.
+pub const NO_AUTOSPAWN_ENV_VAR: &str = "AH_DAEMON_CLIENT_NO_AUTOSPAWN";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -140,6 +145,7 @@ async fn ensure_daemon_running_inner<S: Spawner>(
     spawner: S,
 ) -> Result<BoxedIpcStream> {
     let deadline = Instant::now() + opts.overall_timeout;
+    let no_autospawn = std::env::var_os(NO_AUTOSPAWN_ENV_VAR).is_some();
 
     let needs_spawn = match read_pid_file_opt(&opts.pid_file_path) {
         Ok(Some(pf)) => {
@@ -194,7 +200,15 @@ async fn ensure_daemon_running_inner<S: Spawner>(
         }
     }
 
-    spawner.spawn(&opts)?;
+    if no_autospawn {
+        debug!(
+            pid_file = %opts.pid_file_path.display(),
+            control_sock = %opts.control_sock_path.display(),
+            "daemon auto-spawn disabled; waiting for daemon to publish pid/control socket"
+        );
+    } else {
+        spawner.spawn(&opts)?;
+    }
 
     wait_for_pid_file(&opts.pid_file_path, deadline).await?;
     connect_with_retry(&opts.control_sock_path, deadline).await

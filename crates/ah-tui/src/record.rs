@@ -957,6 +957,12 @@ pub struct RecordArgs {
     #[arg(long, value_name = "PATH")]
     pub parent_recorder_socket: Option<String>,
 
+    /// Write a runner manifest once the recorder process has claimed
+    /// ownership of the session. Used by daemon hot-upgrade tests and
+    /// package hooks to prove the long-lived runner PID and payload root.
+    #[arg(long = "runner-manifest", value_name = "PATH", hide = true)]
+    pub runner_manifest: Option<PathBuf>,
+
     /// Path to the LLM proxy notification socket for receiving expected events.
     /// When set, the recorder connects to this socket to receive tool_use
     /// notifications from the LLM proxy, enabling deterministic shim snapshots
@@ -1024,6 +1030,43 @@ fn open_daemon_session_client(session_id: &str) -> ah_daemon::recorder::DaemonSe
         spawn_args,
         Vec::new(),
     )
+}
+
+fn write_runner_manifest(args: &RecordArgs) -> Result<()> {
+    let Some(path) = args.runner_manifest.as_ref() else {
+        return Ok(());
+    };
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating runner manifest directory {}", parent.display()))?;
+    }
+
+    let current_exe = std::env::current_exe().ok().map(|path| path.to_string_lossy().to_string());
+    let payload_root = std::env::var("AH_RUNNER_PAYLOAD_ROOT").ok();
+    let payload_version = std::env::var("AH_RUNNER_VERSION")
+        .or_else(|_| std::env::var("AH_DAEMON_PAYLOAD_VERSION"))
+        .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+    let manifest = serde_json::json!({
+        "schema": "agent-harbor.runner-manifest.v1",
+        "pid": std::process::id(),
+        "session_id": args.session_id,
+        "payload_version": payload_version,
+        "payload_root": payload_root,
+        "executable": current_exe,
+        "command": args.command,
+        "args": args.args,
+        "task_manager_socket": args.task_manager_socket,
+        "session_socket": args.session_socket,
+        "started_at_unix_ms": chrono::Utc::now().timestamp_millis(),
+    });
+
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)
+        .with_context(|| format!("writing temporary runner manifest {}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("publishing runner manifest {}", path.display()))?;
+    Ok(())
 }
 
 async fn send_sse_event(
@@ -1917,6 +1960,10 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         args.task_manager_socket, args.session_id
     );
 
+    // Publish the runner manifest before child execution so upgrade tests and
+    // package hooks can observe the process that owns the long-lived session.
+    write_runner_manifest(&args)?;
+
     // Parse environment variables
     let mut env_vars: Vec<(String, String)> = args
         .env_vars
@@ -2385,6 +2432,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     if let Some(ref session_id) = args.session_id {
         info!("Session ID: {}", session_id);
     }
+
+    write_runner_manifest(&args)?;
 
     let initial_input = args
         .initial_input

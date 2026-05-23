@@ -232,6 +232,7 @@ fn make_inproc_daemon(
                 recordings_dir: Some(recordings_dir.clone()),
                 remote_server: Some(remote_url.clone()),
                 target_tokens_per_sec: None,
+                upgrade_from: None,
             };
             tokio::select! {
                 res = serve_args.run() => res,
