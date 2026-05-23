@@ -1,4 +1,4 @@
-<!-- cspell:words AHR ACP AppImage Cellar FSKit Homebrew LaunchDaemon NSIS Piper PTY SSE WebUI WinFsp WinFSP ggml -->
+<!-- cspell:words AHR ACP AppImage Cellar deconfigure FSKit Homebrew LaunchDaemon NSIS Piper PTY SSE WebUI WinFsp WinFSP ggml preremove -->
 
 # Daemon Hot Upgrade Integration Test Design
 
@@ -243,6 +243,46 @@ The test harness should use real AgentFS modes on platforms where CI supports
 them. Where privileged mounts are unavailable locally, the package-safety test
 still has to run a real process that opens/maps the payload file and proves
 cleanup refuses it.
+
+M4 makes this split executable without overstating platform coverage:
+
+- `e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch` is a real
+  local Linux test. It talks to the already-running worktree
+  `ah-fs-snapshots-daemon` through `ah-fs-snapshots-daemonctl`, asserts the
+  reported FUSE state is `running`, the FUSE host PID is nonzero, and the
+  reported mount point is a usable directory before and after an activation
+  switch. The test stages version N and N+1 in an activation store, records a
+  `Mount` live reference against the old version root using the live FUSE host
+  PID, activates N+1, verifies the same mount remains usable, and asserts
+  cleanup of N is refused until the mount reference is removed. The test does
+  not start, stop, restart, or unmount the privileged helper.
+- `e2e_hot_upgrade_winfsp_host_payload_is_not_overwritten` is a side-by-side
+  package-layout contract test that runs on Linux. It stages distinct old and
+  new WinFsp host payload files under separate activation roots, records a
+  `Mount` live reference for the old host, switches current to N+1, and proves
+  the old payload bytes are not overwritten. Cleanup must remove only the old
+  version after the live mount reference is removed. This proves the activation
+  contract and cleanup protection; it does not claim native Windows driver
+  hot-swap until Windows platform CI executes the host.
+- `e2e_hot_upgrade_interpose_shim_cleanup_refuses_mapped_dll` maps a real file
+  under the old activation root in the current process, uses Linux
+  `/proc/<pid>/maps` collection to prove that a file from that root is mapped,
+  records a `MappedShim` live reference, and proves cleanup refuses the old
+  root. Only after the mapping is dropped and the reference is removed may
+  cleanup delete N.
+- `e2e_hot_upgrade_snapshot_daemon_not_stopped_by_package_upgrade` executes the
+  real nFPM `preremove.sh` and `postinstall.sh` scripts with a fake `systemctl`
+  and fake systemd runtime directory. Assertions compare the exact command
+  intent: upgrade, deconfigure, failed-upgrade, abort-upgrade, and RPM upgrade
+  invocations must emit an empty `systemctl` log; postinstall may only
+  `daemon-reload`; final removal
+  must still stop and disable the service.
+- `e2e_hot_upgrade_fskit_upgrade_defers_until_mount_drain` is a side-by-side
+  activation-store contract for macOS FSKit payloads that runs on Linux. It
+  stages old and new extension roots, records an active mount reference against
+  N, activates N+1 for new mounts, and asserts cleanup of N is blocked until
+  the old mount drains. This proves staged activation and retention semantics,
+  not native FSKit extension replacement under a mounted filesystem.
 
 ### Platform Package Matrix
 

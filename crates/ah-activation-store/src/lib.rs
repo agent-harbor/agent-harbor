@@ -10,7 +10,7 @@
 //! mentioned by a live reference manifest.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -427,6 +427,36 @@ impl LiveReference {
         )
     }
 
+    pub fn activation_mount(
+        reference_id: impl Into<String>,
+        pid: u32,
+        version: VersionId,
+        root: impl Into<PathBuf>,
+    ) -> Self {
+        Self::activation_version(
+            reference_id,
+            LiveReferenceKind::Mount,
+            Some(pid),
+            version,
+            root,
+        )
+    }
+
+    pub fn activation_mapped_shim(
+        reference_id: impl Into<String>,
+        pid: u32,
+        version: VersionId,
+        root: impl Into<PathBuf>,
+    ) -> Self {
+        Self::activation_version(
+            reference_id,
+            LiveReferenceKind::MappedShim,
+            Some(pid),
+            version,
+            root,
+        )
+    }
+
     pub fn immutable_package_root(
         reference_id: impl Into<String>,
         kind: LiveReferenceKind,
@@ -536,6 +566,50 @@ impl From<LiveReference> for CleanupBlocker {
 pub enum CleanupOutcome {
     RemovedVersion { version: VersionId, root: PathBuf },
     ExternalRootNotManaged { root: PathBuf },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcessFileReference {
+    pub pid: u32,
+    pub kind: ProcessFileReferenceKind,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ProcessFileReferenceKind {
+    Executable,
+    MappedFile,
+}
+
+/// Collects executable-image and mapped-file references for `pid` that point
+/// under `root`.
+///
+/// On Linux this reads `/proc/<pid>/exe` and `/proc/<pid>/maps`, which is the
+/// kernel source of truth for live process images and memory mappings. Other
+/// platforms currently return an empty vector because they need platform-native
+/// process inspection APIs; Linux tests must assert the expected references are
+/// present rather than treating an empty result as success.
+pub fn collect_process_file_references_under_root(
+    pid: u32,
+    root: impl AsRef<Path>,
+) -> Result<Vec<ProcessFileReference>, ActivationStoreError> {
+    let root = root.as_ref();
+    if !root.is_absolute() {
+        return Err(ActivationStoreError::RelativeRuntimeRoot {
+            path: root.to_path_buf(),
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        collect_linux_process_file_references_under_root(pid, root)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -798,4 +872,79 @@ fn canonical_or_absolute(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| {
         absolute_path(path.to_path_buf()).unwrap_or_else(|_| path.to_path_buf())
     })
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_process_file_references_under_root(
+    pid: u32,
+    root: &Path,
+) -> Result<Vec<ProcessFileReference>, ActivationStoreError> {
+    let root = canonical_or_absolute(root);
+    let proc_dir = PathBuf::from("/proc").join(pid.to_string());
+    let mut references = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let exe_path = proc_dir.join("exe");
+    let exe = fs::read_link(&exe_path).map_err(|source| ActivationStoreError::Io {
+        op: "read process executable link",
+        path: exe_path.clone(),
+        source,
+    })?;
+    if path_is_under_root(&exe, &root)
+        && seen.insert((ProcessFileReferenceKind::Executable, exe.clone()))
+    {
+        references.push(ProcessFileReference {
+            pid,
+            kind: ProcessFileReferenceKind::Executable,
+            path: exe,
+        });
+    }
+
+    let maps_path = proc_dir.join("maps");
+    let maps = fs::read_to_string(&maps_path).map_err(|source| ActivationStoreError::Io {
+        op: "read process maps",
+        path: maps_path.clone(),
+        source,
+    })?;
+    for line in maps.lines() {
+        let Some(path) = parse_linux_maps_path(line) else {
+            continue;
+        };
+        if !path_is_under_root(&path, &root) {
+            continue;
+        }
+        if seen.insert((ProcessFileReferenceKind::MappedFile, path.clone())) {
+            references.push(ProcessFileReference {
+                pid,
+                kind: ProcessFileReferenceKind::MappedFile,
+                path,
+            });
+        }
+    }
+
+    references.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then_with(|| format!("{:?}", left.kind).cmp(&format!("{:?}", right.kind)))
+    });
+    Ok(references)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_maps_path(line: &str) -> Option<PathBuf> {
+    let mut fields = line.split_whitespace();
+    for _ in 0..5 {
+        fields.next()?;
+    }
+    let pathname = fields.collect::<Vec<_>>().join(" ");
+    if pathname.is_empty() || !pathname.starts_with('/') {
+        return None;
+    }
+    let pathname = pathname.strip_suffix(" (deleted)").unwrap_or(pathname.as_str());
+    Some(PathBuf::from(pathname))
+}
+
+#[cfg(target_os = "linux")]
+fn path_is_under_root(path: &Path, root: &Path) -> bool {
+    canonical_or_absolute(path).starts_with(root)
 }

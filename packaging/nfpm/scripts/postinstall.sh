@@ -15,7 +15,9 @@
 if command -v systemctl >/dev/null 2>&1; then
   # Check if systemd is running (not just installed)
   # This handles chroot/container environments where systemctl exists but systemd isn't PID 1
-  if [ -d /run/systemd/system ]; then
+  # AH_NFPM_SYSTEMD_RUNTIME_DIR is test-only and defaults to systemd's normal runtime marker.
+  systemd_runtime_dir="${AH_NFPM_SYSTEMD_RUNTIME_DIR:-/run/systemd/system}"
+  if [ -d "$systemd_runtime_dir" ]; then
     systemctl daemon-reload || true
 
     # Inform the user how to enable and start the service

@@ -1,13 +1,13 @@
 #+TITLE: Daemon Hot Upgrades Milestones
 
-# cspell:words AHR ACP AppImage Cellar FSKit Homebrew LaunchDaemon NSIS Piper PTY SSE WebUI WinFsp WinFSP ggml nfpm preremove winfsp
+# cspell:words AHR ACP AppImage Cellar deconfigure FSKit Homebrew LaunchDaemon NSIS Piper PTY SSE WebUI WinFsp WinFSP ggml nfpm preremove winfsp
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M4 filesystem, sandbox, and privileged-helper upgrade safety work.
-  :last_updated: 2026-05-23
-  :current_milestone: M4
-  :executive_summary: M3 is complete for the runner-backed SIGTERM/rebind slice with REST/SSE, ACP JSON-RPC cursor replay, task-manager reconnect, and follower survival covered by real daemon and runner subprocesses. Listener file-descriptor handoff remains outside M3 and is deferred to the later production gate.
+  :next_steps: Start M5 platform package matrix work.
+  :last_updated: 2026-05-24
+  :current_milestone: M5
+  :executive_summary: M4 is complete for filesystem, sandbox, and privileged-helper upgrade safety. Linux FUSE mount survival is covered with the already-running worktree daemon, while WinFsp and FSKit are covered as side-by-side activation-store/package-layout contracts pending native platform CI for driver hot-swap claims.
   :END:
 
 * Introduction
@@ -414,7 +414,7 @@
 
 ** M4: Filesystem, Sandbox, and Privileged Helper Upgrade Safety
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :END:
 
@@ -422,41 +422,88 @@
    by package activation or cleanup.
 
 *** Deliverables
-    - [ ] Add live-reference tracking for AgentFS FUSE and WinFsp hosts.
-    - [ ] Add cleanup protection for interpose shims and mapped DLLs.
-    - [ ] Make `ah-fs-snapshots-daemon` package/service upgrade behavior explicit and tested.
-    - [ ] Stage macOS FSKit extension upgrades without claiming hot swap under active mounts.
+    - [X] Add live-reference tracking for AgentFS FUSE and WinFsp hosts.
+    - [X] Add cleanup protection for interpose shims and mapped DLLs.
+    - [X] Make `ah-fs-snapshots-daemon` package/service upgrade behavior explicit and tested.
+    - [X] Stage macOS FSKit extension upgrades without claiming hot swap under active mounts.
 
 *** Verification
     - test_name: e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch
+      file: crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs
       description: Proves an active Linux AgentFS FUSE mount continues after activation switch and blocks cleanup of its version root.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store.
     - test_name: e2e_hot_upgrade_winfsp_host_payload_is_not_overwritten
+      file: crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs
       description: Proves Windows WinFsp host payloads are side-by-side and not overwritten while a host process is live.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store.
     - test_name: e2e_hot_upgrade_interpose_shim_cleanup_refuses_mapped_dll
+      file: crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs
       description: Proves cleanup refuses mapped interpose shims or DLLs until the owning process exits.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store.
     - test_name: e2e_hot_upgrade_snapshot_daemon_not_stopped_by_package_upgrade
+      file: crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs
       description: Proves native package upgrade hooks do not stop `ah-fs-snapshots-daemon`.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store.
     - test_name: e2e_hot_upgrade_fskit_upgrade_defers_until_mount_drain
+      file: crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs
       description: Proves macOS FSKit upgrade is staged and not treated as active-mount hot swap.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store.
 
 *** Implementation Details
-    Pending.
+    M4 extends the activation-store live-reference model with explicit
+    constructors for mounted filesystem hosts and mapped shims. Cleanup already
+    fails closed on live references; the new tests exercise that behavior for
+    filesystem and privileged-helper payloads instead of relying on generic M2
+    coverage.
+
+    The activation store now exposes a Linux process-file collector backed by
+    `/proc/<pid>/exe` and `/proc/<pid>/maps`. The M4 mapped-shim test maps a
+    real old-version file in the current process, proves `/proc` reports a
+    mapped file under the old root, records a `MappedShim` reference, and proves
+    cleanup is blocked until the mapping and reference are gone. Non-Linux
+    process collection returns an empty result with documented limitations; the
+    Linux M4 test asserts the mapped reference exists and does not silently pass
+    when `/proc` evidence is missing.
+
+    Linux AgentFS FUSE coverage is a real local mount-survival test against the
+    already-running worktree `ah-fs-snapshots-daemon`. The test does not start,
+    stop, restart, or unmount the helper. It queries the worktree-specific
+    daemon socket through `ah-fs-snapshots-daemonctl`, asserts state `running`,
+    a nonzero FUSE host PID, and a usable mount point before and after switching
+    activation current from N to N+1. The old activation root is pinned by a
+    `Mount` live reference, and cleanup refuses N until the reference is
+    removed.
+
+    WinFsp and FSKit coverage is intentionally side-by-side contract coverage
+    executable on Linux. The WinFsp test stages distinct old and new host
+    payloads under separate version roots, proves the old host bytes are not
+    overwritten while a live mount pins N, and then proves cleanup removes only
+    the drained old root. The FSKit test stages old and new extension roots,
+    activates N+1 for new mounts, and proves cleanup of N is deferred until the
+    old active mount drains. These tests do not claim native WinFsp or FSKit
+    driver hot-swap until platform CI runs those hosts.
+
+    Package-hook coverage now executes the real nFPM `preremove.sh` and
+    `postinstall.sh` scripts with a fake `systemctl` and fake systemd runtime
+    marker. Upgrade-like invocations (`upgrade`, `deconfigure`,
+    `failed-upgrade`, `abort-upgrade`, and RPM `1`) emit an exactly empty
+    `systemctl` log. Postinstall emits exactly `daemon-reload`.
+    Final removal invocations still emit exactly stop and disable for
+    `ah-fs-snapshots-daemon`. `postinstall.sh` now honors the same
+    `AH_NFPM_SYSTEMD_RUNTIME_DIR` test hook as `preremove.sh` so this package
+    contract can be asserted without touching the host systemd instance.
 
 *** Key Source Files
-    - crates/agentfs/src/modes/fuse.rs - Linux AgentFS FUSE host lifecycle.
-    - crates/agentfs/src/modes/winfsp.rs - Windows WinFsp host lifecycle.
-    - crates/ah-fs-snapshots-daemon/src/install.rs - macOS LaunchDaemon install behavior.
-    - packaging/systemd/ah-fs-snapshots-daemon.service - Linux privileged service metadata.
-    - electron-app/build-resources/msiWinFsp.cjs - Windows MSI WinFsp prerequisite hook.
+    - specs/Public/Daemon-Hot-Upgrade-Integration-Test-Design.md - M4 test boundary and exact assertions.
+    - crates/ah-activation-store/src/lib.rs - Mount/mapped-shim live-reference constructors and Linux `/proc` process-file collection.
+    - crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs - M4 filesystem, shim, package-hook, WinFsp, and FSKit safety tests.
+    - packaging/nfpm/scripts/preremove.sh - Final-removal-only service stop/disable behavior under test.
+    - packaging/nfpm/scripts/postinstall.sh - Daemon-reload-only postinstall behavior under test.
 
 *** Outstanding Tasks
-    - [ ] Decide which filesystem tests are ordinary local tests and which require platform CI.
-    - [ ] Add process-image and mapped-file reference collection helpers.
+    - [X] Decide which filesystem tests are ordinary local tests and which require platform CI.
+    - [X] Add process-image and mapped-file reference collection helpers.
+    - [ ] Add native Windows WinFsp and macOS FSKit driver hot-swap CI before extending M4's claim beyond side-by-side activation-store contracts.
 
 ** M5: Platform Package Matrix
    :PROPERTIES:
