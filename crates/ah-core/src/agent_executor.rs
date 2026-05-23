@@ -974,6 +974,14 @@ impl AgentExecutor {
 
             let mut cmd = Command::new(&command_args[0]);
             cmd.args(&command_args[1..]);
+            // `kill_on_drop(true)` reaps the *direct* child if the surrounding
+            // future is cancelled.  On Windows that is not enough: the
+            // top-level `ah agent record …` we just spawned typically execs a
+            // grandchild agent (claude, codex, opencode, mock-agent, …).
+            // `kill_on_drop` calls TerminateProcess on the direct child only,
+            // so grandchildren are orphaned and nextest flags them as a LEAK.
+            // The drop guard below adds a Windows tree-kill via
+            // `taskkill /T /F` so the whole subtree is reaped.
             cmd.kill_on_drop(true);
 
             // Set additional environment variables for the spawned process
@@ -981,7 +989,53 @@ impl AgentExecutor {
                 cmd.env(key, value);
             }
 
-            match cmd.status().await {
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(
+                        "Failed to spawn agent process for session {}: {}",
+                        session_id, e
+                    );
+                    return;
+                }
+            };
+
+            let pid = child.id();
+
+            // RAII guard that tree-kills the spawned subtree on Windows if
+            // this task is dropped (e.g. when its JoinHandle is aborted in
+            // `stop_task` / `cancel_task` / test cleanup).  Without this,
+            // grandchildren keep running after the test "completes" and
+            // nextest reports a LEAK on Windows.
+            //
+            // The guard is a no-op when no PID is known (spawn returned a
+            // Child without a PID) or when the process has already exited
+            // (in which case taskkill simply prints a benign error).  On
+            // Unix `kill_on_drop` already handles the subtree via process
+            // groups, so the guard is intentionally Windows-only.
+            struct TreeKillGuard {
+                pid: Option<u32>,
+            }
+
+            impl Drop for TreeKillGuard {
+                fn drop(&mut self) {
+                    #[cfg(windows)]
+                    if let Some(pid) = self.pid {
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/T", "/F", "/PID", &pid.to_string()])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    #[cfg(not(windows))]
+                    let _ = self.pid;
+                }
+            }
+
+            let _guard = TreeKillGuard { pid };
+
+            match child.wait().await {
                 Ok(status) => {
                     if status.success() {
                         info!(
@@ -998,7 +1052,7 @@ impl AgentExecutor {
                 }
                 Err(e) => {
                     error!(
-                        "Failed to spawn agent process for session {}: {}",
+                        "Failed to wait for agent process for session {}: {}",
                         session_id, e
                     );
                 }
