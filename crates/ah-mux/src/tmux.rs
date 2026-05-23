@@ -485,22 +485,45 @@ impl TmuxMultiplexer {
         attempts: usize,
         delay_ms: u64,
     ) -> bool {
+        // Bound by wall-clock time as well as iteration count.  Each
+        // has-session call on a dead tmux server on Windows MSYS2 can take
+        // ~2 s before failing (`tmux` searches for the socket and writes a
+        // diagnostic).  If `attempts * (delay_ms + 2s_per_call)` is large
+        // (e.g. the default 50 × ~2.1s ≈ 100s), the original iteration-only
+        // loop turned a transient server outage into a multi-minute test
+        // hang.  Capping total elapsed time to roughly `attempts * delay_ms`
+        // plus a small slop keeps the worst case bounded even if every
+        // probe is slow.
+        let wall_deadline = std::time::Instant::now()
+            + Duration::from_millis(delay_ms.saturating_mul(attempts as u64).saturating_add(2_000));
         for _ in 0..attempts {
             #[cfg(not(windows))]
             let ready = tmux_command_status_success(socket, &["has-session", "-t", session_name]);
 
             #[cfg(windows)]
             let ready = {
+                // `status()` with stdio nulled is faster than `output()` on
+                // Windows: it avoids allocating stdout/stderr pipes for a
+                // call whose only signal we use is the exit status.  Under
+                // full-suite nextest load on Windows MSYS2 every avoided pipe
+                // allocation/teardown shaves measurable wall-clock time off a
+                // polling hot loop like this one.
                 let mut cmd = new_tmux_command();
                 cmd.args(["-L", socket]);
                 cmd.args(["has-session", "-t", session_name])
-                    .output()
-                    .map(|o| o.status.success())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
                     .unwrap_or(false)
             };
 
             if ready {
                 return true;
+            }
+            if std::time::Instant::now() >= wall_deadline {
+                return false;
             }
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
@@ -2905,13 +2928,18 @@ mod tests {
             )
         });
 
-        // Poll until the session appears (up to 5 seconds).
-        // Use tmux_command() to query the same socket the thread is using.
+        // Poll until the session appears.  Check FIRST then sleep, so a fast
+        // success path returns immediately rather than always burning a full
+        // 200 ms tick before the first check.  Under workspace-wide nextest
+        // load on Windows MSYS2 each tmux subprocess launch is slow (~tens to
+        // hundreds of ms), so a deadline-based loop is far more responsive
+        // than a fixed N-iteration loop with a leading sleep.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut found = false;
-        for _ in 0..25 {
-            thread::sleep(Duration::from_millis(200));
+        loop {
             let ok = tmux_command()
                 .args(["has-session", "-t", &session_name])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -2921,6 +2949,10 @@ mod tests {
                 found = true;
                 break;
             }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
 
         assert!(
@@ -2928,8 +2960,20 @@ mod tests {
             "start_session must create a detached tmux session before attempting attach"
         );
 
-        // Clean up: kill the session (unblocks attach if it's still running).
-        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
+        // Clean up: kill the whole server (not just the session). `kill-session`
+        // is enough on Unix where attached clients detach automatically when
+        // their session disappears, but on Windows MSYS2 tmux we have observed
+        // races where the worker thread's `start_session` is still in its
+        // setup phase (`new-session` -> `wait_for_session_ready` -> `send-keys`)
+        // at the moment the test issues cleanup.  Tearing the server down
+        // immediately frees any pending wait loop inside `start_session`
+        // via the bounded `wait_for_session_ready` timeout.
+        let _ = tmux_command()
+            .args(["kill-server"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
 
         // Join thread — the result is an error (attach failed) which is expected.
         let _ = handle.join().expect("start_session thread must not panic");
