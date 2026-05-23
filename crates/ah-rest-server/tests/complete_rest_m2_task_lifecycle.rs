@@ -686,15 +686,22 @@ fn long_running_child() -> anyhow::Result<Child> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?)
     }
     #[cfg(windows)]
     {
-        Ok(tokio::process::Command::new("cmd")
-            .args(["/C", "ping -n 60 127.0.0.1 > NUL"])
+        // Spawn `ping` directly (no `cmd /C` wrapper) so the registered Child
+        // IS the long-running process. If we wrapped it in `cmd /C`, the
+        // controller's `start_kill()` would TerminateProcess on cmd.exe and
+        // leave ping.exe orphaned — exactly the kind of grandchild leak that
+        // makes nextest flag this test as LEAK on Windows.
+        Ok(tokio::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?)
     }
 }
@@ -706,7 +713,29 @@ fn process_exists(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = pid;
-        false
+        // Open the process with PROCESS_QUERY_LIMITED_INFORMATION (works for
+        // both running and recently-exited zombie processes). If we cannot
+        // open it the process either does not exist or has been reaped, so
+        // for the purposes of this test we treat that as "gone".
+        // GetExitCodeProcess returns STILL_ACTIVE (259) while the process is
+        // running and the actual exit code afterwards.
+        use std::os::windows::raw::HANDLE;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+            fn GetExitCodeProcess(handle: HANDLE, code: *mut u32) -> i32;
+            fn CloseHandle(handle: HANDLE) -> i32;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code as *mut u32);
+            CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
     }
 }
