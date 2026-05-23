@@ -1471,6 +1471,38 @@ impl TestMultiplexer for TmuxMultiplexer {
         let _ = new_tmux_command()
             .args(["-L", &socket_name, "kill-session", "-t", session_id])
             .output();
+
+        // Reap the tmux server on the isolated test socket. `kill-session`
+        // alone leaves the server process running until it auto-exits, and
+        // nextest flags that lingering server as a leaked child process (the
+        // `integration_tests::tests::pty::test_tmux_comprehensive` LEAK).
+        // Send `kill-server` and poll until the socket is dead so every
+        // caller of `stop_session` (internal unit tests AND external
+        // integration tests via TestSession::Drop) exits cleanly. All steps
+        // tolerate failure: `kill-server` is a no-op when no server is
+        // running, and the poll simply exits once the socket is dead.
+        let _ = new_tmux_command()
+            .args(["-L", &socket_name, "kill-server"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let alive = new_tmux_command()
+                .args(["-L", &socket_name, "has-session"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
 
