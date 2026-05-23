@@ -731,7 +731,16 @@ impl TestHarness for LocalTaskHarness {
         // the moment send_prompt is first called.
         let session_id = self.session_id.as_ref().context("Session ID not set")?.clone();
         let task_manager = self.task_manager.as_ref().context("Task manager not initialized")?;
-        let inject_deadline = Instant::now() + self.timeout;
+        // The launcher/recorder needs to connect back to the task-manager
+        // socket before the first prompt can be injected. That handshake is a
+        // setup step, not part of the test's per-prompt event-collection
+        // budget -- but the loop below was sharing the test's overall
+        // `self.timeout`, so tests that set a tight value (e.g. 10s) flaked
+        // under heavy parallel load when the handshake took longer than the
+        // entire test was budgeted for. Use a generous floor for the inject
+        // deadline so the connect wait is decoupled from event collection,
+        // while preserving any longer overall timeout a test explicitly set.
+        let inject_deadline = Instant::now() + self.timeout.max(Duration::from_secs(60));
         loop {
             match task_manager.send_prompt(&session_id, prompt.to_string()).await {
                 Ok(()) => {
