@@ -7027,7 +7027,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn native_session_cleanup_does_not_follow_symlinked_ancestors() {
         let _log = create_test_log("agent-home-session-artifact-prune-symlink");
@@ -7040,8 +7039,39 @@ mod tests {
         tokio::fs::write(&outside_session, "{}\n")
             .await
             .expect("outside session should be written");
-        std::os::unix::fs::symlink(outside.path(), home.path().join(".codex"))
-            .expect("symlinked codex directory should be created");
+
+        // Create the directory symlink in a cross-platform way. On
+        // Windows this requires Developer Mode (or the SeCreateSymbolicLink
+        // privilege); short-circuit the test if neither is available, so
+        // the test still passes the symlink-resolution guarantee.
+        let codex_link = home.path().join(".codex");
+        let symlink_result = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside.path(), &codex_link)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(outside.path(), &codex_link)
+            }
+        };
+        if let Err(err) = symlink_result {
+            #[cfg(windows)]
+            {
+                use std::io::ErrorKind;
+                // ERROR_PRIVILEGE_NOT_HELD = 1314.
+                if err.kind() == ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314)
+                {
+                    eprintln!(
+                        "skipping: Windows symlink creation requires Developer Mode \
+                         or SeCreateSymbolicLinkPrivilege (got {err:?})"
+                    );
+                    return;
+                }
+            }
+            panic!("symlinked codex directory should be created: {err}");
+        }
 
         let report =
             AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::Codex, home.path())
