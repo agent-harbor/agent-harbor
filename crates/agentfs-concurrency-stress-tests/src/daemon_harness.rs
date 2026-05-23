@@ -254,7 +254,17 @@ impl DaemonHarness {
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
-                    Err(anyhow!("Unsupported platform for AgentFS"))
+                    // The stress-test daemon harness currently launches
+                    // either an Interpose (macOS DYLD_INSERT_LIBRARIES) or
+                    // FUSE (Linux) daemon. Neither backend exists on
+                    // Windows — AgentFS on Windows is served via WinFsp,
+                    // which is not yet wired into this harness. See
+                    // crates/agentfs/src/modes/winfsp.rs for the existing
+                    // Windows transport.
+                    Err(anyhow!(
+                        "AgentFS concurrency stress-test daemon harness is FUSE/Interpose only; \
+                         WinFsp-backed harness not yet implemented"
+                    ))
                 }
             }
             other => Ok(*other),

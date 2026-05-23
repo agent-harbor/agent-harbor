@@ -350,18 +350,23 @@ fn test_basic_concurrent_operations() {
     let mut harness = match StressTestHarness::with_managed_daemon(config, DaemonMode::Auto) {
         Ok(harness) => harness,
         Err(err) => {
-            // Skip gracefully if daemon infrastructure is not available
-            // Use Debug format to get the full error chain including context
+            // Skip gracefully if daemon infrastructure is not available.
+            // Use Debug format to get the full error chain including context.
             let err_debug = format!("{:?}", err);
             if err_debug.contains("ah-fs-snapshots-daemon")
                 || err_debug.contains("daemon not available")
                 || err_debug.contains("FUSE mode requires")
                 || err_debug.contains("failed to start managed daemon")
                 || err_debug.contains("failed to prepare AgentFS FUSE workspace")
+                || err_debug.contains("WinFsp-backed harness not yet implemented")
             {
+                // Include the full error chain so the skip reason names the
+                // actual missing component (FUSE bin / Interpose bin /
+                // Windows WinFsp harness / etc.) instead of just \"failed
+                // to start managed daemon\".
                 skip_void!(&format!(
                     "Skipping test: daemon infrastructure not available: {}",
-                    err
+                    err_debug
                 ));
             }
             panic!("Failed to create stress test harness: {}", err);
