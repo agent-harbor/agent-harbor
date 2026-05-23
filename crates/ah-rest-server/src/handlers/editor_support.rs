@@ -623,7 +623,6 @@ mod tests {
         assert_eq!(sanitize_stash_basename("../../.."), "buffer");
     }
 
-    #[cfg(unix)]
     #[test]
     fn stash_directory_rejects_symlinked_components() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -631,7 +630,39 @@ mod tests {
         let outside = temp.path().join("outside");
         fs::create_dir_all(&workspace).expect("create workspace");
         fs::create_dir_all(&outside).expect("create outside dir");
-        std::os::unix::fs::symlink(&outside, workspace.join(".ah")).expect("symlink .ah");
+
+        // Create the `.ah` symlink cross-platform. On Windows symlink
+        // creation requires Developer Mode or the
+        // SeCreateSymbolicLinkPrivilege; gracefully skip the assertion when
+        // neither is available so the test still exercises the symlink
+        // rejection path on every host that can create symlinks.
+        let link_target = workspace.join(".ah");
+        let symlink_result = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &link_target)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&outside, &link_target)
+            }
+        };
+        if let Err(err) = symlink_result {
+            #[cfg(windows)]
+            {
+                use std::io::ErrorKind;
+                if err.kind() == ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314)
+                {
+                    eprintln!(
+                        "skipping: Windows symlink creation requires Developer Mode \
+                         or SeCreateSymbolicLinkPrivilege (got {err:?})"
+                    );
+                    return;
+                }
+            }
+            panic!("symlink .ah: {err}");
+        }
 
         let err = stash_directory(&workspace, "task-1", "dirty.rs", true)
             .expect_err("symlinked stash component must be rejected");
