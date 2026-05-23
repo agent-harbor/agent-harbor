@@ -383,8 +383,7 @@ fn test_symlink_escape_detection() {
     // `validate_workspace_path`, which is independent of the backing
     // filesystem. The system temp dir works fine on Windows / macOS /
     // Linux dev environments that do not have the shared test pool.
-    let temp = if let Some(test_root) = ah_cli::test_config::get_preferred_test_filesystem_root()
-    {
+    let temp = if let Some(test_root) = ah_cli::test_config::get_preferred_test_filesystem_root() {
         tempfile::Builder::new()
             .prefix("symlink_escape_test_")
             .tempdir_in(&test_root)

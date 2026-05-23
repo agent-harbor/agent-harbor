@@ -460,7 +460,11 @@ mod tests {
         let (host, command) = if cfg!(windows) {
             (
                 test_host("localhost", OperatingSystem::Windows),
-                vec!["Start-Sleep".to_string(), "-Seconds".to_string(), "10".to_string()],
+                vec![
+                    "Start-Sleep".to_string(),
+                    "-Seconds".to_string(),
+                    "10".to_string(),
+                ],
             )
         } else {
             (

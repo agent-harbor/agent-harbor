@@ -651,9 +651,7 @@ mod tests {
             #[cfg(windows)]
             {
                 use std::io::ErrorKind;
-                if err.kind() == ErrorKind::PermissionDenied
-                    || err.raw_os_error() == Some(1314)
-                {
+                if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) {
                     eprintln!(
                         "skipping: Windows symlink creation requires Developer Mode \
                          or SeCreateSymbolicLinkPrivilege (got {err:?})"
