@@ -213,7 +213,6 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
 /// - 1: Lint violations found (expected for existing undocumented tests)
 /// - 2: Tool error (test failure)
 #[test]
-#[cfg_attr(not(unix), ignore = "just recipes use Unix-specific tooling")]
 fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-just-lint-test-catalog");
@@ -321,7 +320,6 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
 /// - `just` command available in PATH
 /// - Run from workspace root
 #[test]
-#[cfg_attr(not(unix), ignore = "just recipes use Unix-specific tooling")]
 fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-ci-lint-test-catalog");
@@ -413,7 +411,6 @@ fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
 ///
 /// This E2E test validates the list target with various options.
 #[test]
-#[cfg_attr(not(unix), ignore = "just recipes use Unix-specific tooling")]
 fn e2e_just_list_test_catalog_works() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-just-list-test-catalog");
@@ -477,7 +474,6 @@ fn e2e_just_list_test_catalog_works() -> anyhow::Result<()> {
 ///
 /// This E2E test validates the export target produces valid JSON output.
 #[test]
-#[cfg_attr(not(unix), ignore = "just recipes use Unix-specific tooling")]
 fn e2e_just_export_test_catalog_works() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-just-export-test-catalog");
