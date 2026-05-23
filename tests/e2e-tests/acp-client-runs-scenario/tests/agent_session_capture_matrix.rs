@@ -1032,6 +1032,16 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
 // ============================================================================
 // Test Matrix: Individual Agent Tests
 // ============================================================================
+//
+// Slowness note (Windows full-suite runs): these three tests routinely take
+// ~30 s standalone and 150-220 s under workspace-wide nextest load. The
+// fundamental cost is the full pipeline they drive — REST server boot,
+// mock-agent spawn, replay of a multi-hundred-line scenario YAML, SSE
+// event collection, AHR file flush and re-read, and paginated history —
+// not any single sleep we could shorten. The wall-clock blowup under load
+// comes from concurrent build/test contention on the workspace, not a bug
+// in the test loop, so leave the slow-timeout in `.config/nextest.toml`
+// (`acp-spawn-heavy` group, 60 s × 4) as-is.
 
 /// Session capture E2E test for Claude Code scenario.
 ///
