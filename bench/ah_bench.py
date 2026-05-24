@@ -873,14 +873,21 @@ def run_custom_script(
     ah_binary: Path,
     work_dir: Path,
     show_output: bool = False,
+    extra_env: dict[str, str] | None = None,
 ) -> RunResult:
     """Run a custom user script in a project repo via ah agent sandbox.
 
     For vanilla config, creates a git worktree and runs the script there.
     For AH configs, runs through ``ah agent sandbox --fs-snapshots <provider>``.
     The script receives the project repo as its working directory.
+
+    ``extra_env`` is merged into the child process environment for every
+    config path. Used by --snapshot-modes to toggle AH_BENCH_TAKE_SNAPSHOTS=1
+    so the same script run twice produces both with-snapshot and
+    without-snapshot measurements without duplicating the script.
     """
     script_abs = script_path.resolve()
+    extra_env = extra_env or {}
     # When showing output, let stdout/stderr inherit the terminal.
     # Stderr is always captured for AH sandbox configs (for phase extraction).
     out = None if show_output else subprocess.PIPE
@@ -889,9 +896,12 @@ def run_custom_script(
     if config.in_place:
         # Run directly in the repo.
         spawn_ns = time.time_ns()
+        in_place_env = os.environ.copy()
+        in_place_env.update(extra_env)
         result = subprocess.run(
             ["bash", str(script_abs)], cwd=str(repo_dir),
             stdout=out, stderr=err_in_place,
+            env=in_place_env,
             timeout=TIMEOUT_SEC,
         )
         wall_ns = time.time_ns() - spawn_ns
@@ -912,9 +922,12 @@ def run_custom_script(
             t1 = time.time_ns()
             phases["workspace_provision"] = round((t1 - spawn_ns) / 1e6, 2)
 
+            vanilla_env = os.environ.copy()
+            vanilla_env.update(extra_env)
             result = subprocess.run(
                 ["bash", str(script_abs)], cwd=str(wt_path),
                 stdout=out, stderr=err_in_place,
+                env=vanilla_env,
                 timeout=TIMEOUT_SEC,
             )
             t2 = time.time_ns()
@@ -952,6 +965,7 @@ def run_custom_script(
 
     env = os.environ.copy()
     env["RUST_LOG"] = "warn,ah::sandbox::phases=info,ah::agent::phases=info"
+    env.update(extra_env)
     if "AH_FS_SNAPSHOTS_DAEMON_SOCKET" not in env:
         socket = _find_daemon_socket(ah_binary)
         if socket:
@@ -1491,16 +1505,35 @@ def generate_html_report(
     detailed_json: dict[str, Any],
     benchmark_json: list[dict[str, Any]],
     output_path: Path,
+    *,
+    sidecar_data_url: str | None = None,
 ) -> None:
-    """Generate a self-contained HTML report."""
+    """Generate the HTML report.
+
+    Two modes:
+    - ``sidecar_data_url=None`` (default): inline the JSON into the HTML so
+      the file is self-contained and can be shared as a single artifact.
+    - ``sidecar_data_url="<relative-or-absolute-url>"``: write only
+      ``window.BENCH_DATA_URL = <url>``; the template fetches the JSON
+      at view time. This keeps the report and its data in lock-step
+      across re-runs without re-rendering, at the cost of needing to
+      serve the directory over http:// (most browsers block file://
+      fetch for security).
+    """
     template_path = BENCH_DIR / "report" / "index.html"
     if template_path.exists():
         template = template_path.read_text(encoding="utf-8")
-        html = template.replace(
-            "/* BENCH_DATA_PLACEHOLDER */",
-            f"window.BENCH_DATA = {json.dumps(detailed_json)};\n"
-            f"window.BENCH_SUMMARY = {json.dumps(benchmark_json)};",
-        )
+        if sidecar_data_url is not None:
+            replacement = (
+                f"window.BENCH_DATA_URL = {json.dumps(sidecar_data_url)};\n"
+                f"window.BENCH_SUMMARY = {json.dumps(benchmark_json)};"
+            )
+        else:
+            replacement = (
+                f"window.BENCH_DATA = {json.dumps(detailed_json)};\n"
+                f"window.BENCH_SUMMARY = {json.dumps(benchmark_json)};"
+            )
+        html = template.replace("/* BENCH_DATA_PLACEHOLDER */", replacement)
     else:
         html = (
             f"<!DOCTYPE html><html><head><title>Agent Harbor Benchmarks</title></head>"
@@ -2095,6 +2128,21 @@ def main() -> None:
         help="Show stdout/stderr from executed scripts (for --run-script).",
     )
     parser.add_argument(
+        "--snapshot-modes", default="none",
+        help=(
+            "Comma-separated snapshot-mode axis for --run-script. Each mode "
+            "produces a separate cell in the matrix and sets "
+            "AH_BENCH_TAKE_SNAPSHOTS in the child env to drive the script's "
+            "per-phase ah_snapshot helper. Values: 'none' (no snapshots "
+            "taken, AH_BENCH_TAKE_SNAPSHOTS=0), 'taken' "
+            "(AH_BENCH_TAKE_SNAPSHOTS=1). The default 'none' preserves "
+            "backward-compatible behaviour. Example: '--snapshot-modes "
+            "none,taken' runs every cell twice and tags results so you can "
+            "compare per-phase snapshot overhead head-to-head with vanilla "
+            "and sandbox-only baselines."
+        ),
+    )
+    parser.add_argument(
         "--no-rebuild", action="store_true",
         help="Skip rebuilding Rust binaries (use existing binaries as-is).",
     )
@@ -2237,8 +2285,27 @@ def main() -> None:
         # Build the warmup matrix.
         warmup_variants = _build_warmup_matrix(args)
 
+        # Build the snapshot-mode matrix.
+        # Each mode is a tuple (label, env-dict). The env-dict is merged
+        # into the child env of every config in that mode's run, so a
+        # benchmark script using AH_BENCH_TAKE_SNAPSHOTS toggles its
+        # per-phase ah_snapshot calls without any other harness changes.
+        snapshot_mode_names = [s.strip() for s in args.snapshot_modes.split(",") if s.strip()]
+        snapshot_modes: list[tuple[str, dict[str, str]]] = []
+        for name in snapshot_mode_names:
+            if name == "none":
+                snapshot_modes.append(("none", {"AH_BENCH_TAKE_SNAPSHOTS": "0"}))
+            elif name == "taken":
+                snapshot_modes.append(("taken", {"AH_BENCH_TAKE_SNAPSHOTS": "1"}))
+            else:
+                print(f"Error: unknown snapshot mode '{name}' (expected 'none' or 'taken')", file=sys.stderr)
+                sys.exit(1)
+        if not snapshot_modes:
+            snapshot_modes = [("none", {"AH_BENCH_TAKE_SNAPSHOTS": "0"})]
+
         print(f"Custom script: {script_path}")
         print(f"Warmup matrix: {[w.name for w in warmup_variants]}")
+        print(f"Snapshot modes: {[m[0] for m in snapshot_modes]}")
         print(f"Config matrix: {[c.name for c in script_configs]}")
         print()
 
@@ -2288,46 +2355,140 @@ def main() -> None:
                 if any(c.fs_snapshots == "agentfs-interpose" for c in script_configs):
                     warm_interpose_daemon(default_repo_dir, ah_binary)
 
-                for config in script_configs:
-                    if not _is_config_available(config):
-                        continue
+                # Iterate over snapshot modes × configs. The mode env is
+                # merged into the child env so the same script binary
+                # exercises both arms without script-side branching beyond
+                # AH_BENCH_TAKE_SNAPSHOTS.
+                for snap_name, snap_env in snapshot_modes:
+                    if len(snapshot_modes) > 1:
+                        print(f"  -- Snapshot mode: {snap_name} --")
+                    for config in script_configs:
+                        if not _is_config_available(config):
+                            continue
 
-                    fs_key = _fs_key_for_config(config) or "default"
-                    repo_dir = cloned_fs_dirs.get(fs_key)
-                    if repo_dir is None:
-                        continue
+                        fs_key = _fs_key_for_config(config) or "default"
+                        repo_dir = cloned_fs_dirs.get(fs_key)
+                        if repo_dir is None:
+                            continue
 
-                    result = run_custom_script(script_path, repo_dir, config, ah_binary, work_dir, args.show_output)
-                    key = f"{project_name}/{warmup.name}/{config.name}"
-                    all_script_results[key] = result
+                        # Skip the snapshot-taken arm for configs that
+                        # cannot meaningfully take snapshots: in-place,
+                        # vanilla, and AH-sandbox-with-snapshots-disabled
+                        # all have no AgentFS mount, so AH_BENCH_TAKE_SNAPSHOTS=1
+                        # is just a wasted no-op. Including them would
+                        # double the matrix and dilute the comparison.
+                        if snap_name == "taken" and (
+                            config.in_place
+                            or config.fs_snapshots is None
+                            or config.fs_snapshots == "disable"
+                        ):
+                            continue
 
-                    status = "OK" if result.exit_code == 0 else f"exit={result.exit_code}"
-                    disk_str = _format_bytes(result.disk_usage_bytes) if result.disk_usage_bytes else "--"
-                    phases_str = ""
-                    if result.phases:
-                        phases_str = " [" + ", ".join(f"{k}={v:.0f}" for k, v in result.phases.items()) + "]"
-                    print(f"    {config.name:<28} {result.wall_clock_ms:>8.0f}ms ({status})  disk={disk_str}{phases_str}")
+                        result = run_custom_script(
+                            script_path, repo_dir, config, ah_binary,
+                            work_dir, args.show_output, extra_env=snap_env,
+                        )
+                        key = f"{project_name}/{warmup.name}/{snap_name}/{config.name}"
+                        all_script_results[key] = result
 
-                    if result.workspace_dirty:
-                        print(f"      WARNING: {result.workspace_dirty}", file=sys.stderr)
+                        status = "OK" if result.exit_code == 0 else f"exit={result.exit_code}"
+                        disk_str = _format_bytes(result.disk_usage_bytes) if result.disk_usage_bytes else "--"
+                        phases_str = ""
+                        if result.phases:
+                            phases_str = " [" + ", ".join(f"{k}={v:.0f}" for k, v in result.phases.items()) + "]"
+                        snap_tag = f" snap={snap_name}" if len(snapshot_modes) > 1 else ""
+                        print(f"    {config.name:<28}{snap_tag:<14} {result.wall_clock_ms:>8.0f}ms ({status})  disk={disk_str}{phases_str}")
 
-                    # Reset repo if the run modified it. This covers in-place
-                    # configs and sandbox providers that leak changes (e.g.
-                    # sandbox-only, sandbox-git, agentfs-interpose).
-                    if result.workspace_dirty or config.in_place:
-                        _run_quiet(["git", "-C", str(repo_dir), "checkout", ".", "--force"])
-                        _run_quiet(["git", "-C", str(repo_dir), "clean", "-fdx"])
+                        if result.workspace_dirty:
+                            print(f"      WARNING: {result.workspace_dirty}", file=sys.stderr)
+
+                        # Reset repo if the run modified it. This covers in-place
+                        # configs and sandbox providers that leak changes (e.g.
+                        # sandbox-only, sandbox-git, agentfs-interpose).
+                        if result.workspace_dirty or config.in_place:
+                            _run_quiet(["git", "-C", str(repo_dir), "checkout", ".", "--force"])
+                            _run_quiet(["git", "-C", str(repo_dir), "clean", "-fdx"])
 
             print()
 
-        # Print summary table.
+        # Print summary table. Compute a baseline (vanilla / snap=none) and
+        # show each cell's wall time as both ms and a ratio vs that baseline,
+        # which is the direct answer to "what does AgentFS + snapshots cost
+        # me over a clean worktree?"
         print("=== Results ===\n")
-        print(f"{'Project/Warmup/Config':<50} {'Time':>10} {'Disk':>12} {'Status':>8}")
-        print("-" * 82)
+        header = f"{'Project/Warmup/Snap/Config':<60} {'Time':>10} {'Disk':>12} {'vsVanilla':>10} {'Status':>8}"
+        print(header)
+        print("-" * len(header))
+
+        # Group by project so vanilla baseline picks the right reference.
+        per_project_baseline: dict[str, float] = {}
+        for key, r in all_script_results.items():
+            # Key shape: "<project>/<warmup>/<snap>/<config>"
+            parts = key.split("/")
+            if len(parts) < 4:
+                continue
+            proj, _warmup, _snap, cfg = parts[0], parts[1], parts[2], "/".join(parts[3:])
+            if cfg.startswith("vanilla") and r.exit_code == 0 and proj not in per_project_baseline:
+                per_project_baseline[proj] = r.wall_clock_ms
+
         for key, r in sorted(all_script_results.items()):
             status = "OK" if r.exit_code == 0 else f"FAIL({r.exit_code})"
             disk_str = _format_bytes(r.disk_usage_bytes) if r.disk_usage_bytes else "--"
-            print(f"{key:<50} {r.wall_clock_ms:>9.0f}ms {disk_str:>12} {status:>8}")
+            proj = key.split("/", 1)[0]
+            baseline = per_project_baseline.get(proj)
+            ratio_str = "--"
+            if baseline and r.exit_code == 0:
+                ratio_str = f"{r.wall_clock_ms / baseline:.2f}x"
+            print(f"{key:<60} {r.wall_clock_ms:>9.0f}ms {disk_str:>12} {ratio_str:>10} {status:>8}")
+
+        # Reshape run-script results into the same nested dict the
+        # detailed/summary/HTML pipeline already understands:
+        #   project -> config_label -> [RunResult]
+        # where config_label encodes the (warmup × snapshot-mode × config)
+        # tuple as "<warmup>/<snap>/<config>". --run-script collects one
+        # run per cell (no --runs replication), so the list always has
+        # exactly one entry; the existing aggregator handles that fine.
+        script_results_nested: dict[str, dict[str, list[RunResult]]] = {}
+        for key, r in all_script_results.items():
+            parts = key.split("/", 3)
+            if len(parts) < 4:
+                continue
+            proj, warmup, snap, config_tail = parts
+            label = f"{warmup}/{snap}/{config_tail}"
+            script_results_nested.setdefault(proj, {}).setdefault(label, []).append(r)
+
+        benchmark_json = build_benchmark_json(script_results_nested)
+        detailed_json = build_detailed_json(script_results_nested)
+
+        output_path = Path(args.output)
+        output_path.write_text(json.dumps(benchmark_json, indent=2) + "\n", encoding="utf-8")
+        print(f"Benchmark JSON: {output_path}")
+
+        detailed_path = Path(args.detailed_output)
+        detailed_path.write_text(json.dumps(detailed_json, indent=2) + "\n", encoding="utf-8")
+        print(f"Detailed JSON: {detailed_path}")
+
+        if args.html:
+            # Embed the *relative* path to the detailed JSON so the report
+            # works when both files are served from the same directory.
+            # The template falls back to inline data if the fetch fails
+            # (e.g. file:// opens that block local fetch), so we also keep
+            # the inline data path available by passing sidecar_data_url
+            # only when the JSON sits next to the HTML.
+            html_path = Path(args.html)
+            try:
+                # If both outputs are in the same directory, prefer the
+                # bare filename so the report is portable.
+                if html_path.resolve().parent == detailed_path.resolve().parent:
+                    sidecar = detailed_path.name
+                else:
+                    sidecar = str(detailed_path.resolve())
+            except (OSError, ValueError):
+                sidecar = None
+            generate_html_report(
+                detailed_json, benchmark_json, html_path,
+                sidecar_data_url=sidecar,
+            )
 
         return
 

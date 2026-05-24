@@ -294,6 +294,14 @@ $codexAcpVersion = $versions["DIY_CODEX_ACP_VERSION"]
 $claudeCodeVersion = $versions["DIY_CLAUDE_CODE_VERSION"]
 $claudeCodeAcpVersion = $versions["DIY_CLAUDE_CODE_ACP_VERSION"]
 $gooseVersion = $versions["DIY_GOOSE_VERSION"]
+# Built-in compilation benchmarks: MinGW gcc (Nim csources), Ninja
+# (LLVM subset / Chromium autoninja), depot_tools (Chromium). These are
+# only required by `just bench-nim`, `bench-llvm-subset`, `bench-chromium`;
+# omitting the pins gracefully skips the install step so contributors who
+# don't run the bench suite don't pay for the (large) GCC download.
+$mingwGccVersion = $versions["DIY_MINGW_GCC_VERSION"]
+$ninjaVersion = $versions["DIY_NINJA_VERSION"]
+$depotToolsCommit = $versions["DIY_DEPOT_TOOLS_COMMIT"]
 if ([string]::IsNullOrWhiteSpace($rustupInitVersion)) {
   throw "RUSTUP_INIT_VERSION is missing from toolchain-versions.env"
 }
@@ -344,6 +352,10 @@ $tempDir = Join-Path $InstallRoot "tmp"
 # AI coding-agent CLIs (mirror the Nix dev-shell's aiCodingAgents).
 # Each agent is pinned and installed under $InstallRoot/<tool>/<version>/,
 # then exposed via `.cmd` shims under $InstallRoot/bin so they show up on PATH.
+$mingwGccDir = if (-not [string]::IsNullOrWhiteSpace($mingwGccVersion)) { Join-Path $InstallRoot "mingw-gcc\$mingwGccVersion" } else { $null }
+$ninjaDir = if (-not [string]::IsNullOrWhiteSpace($ninjaVersion)) { Join-Path $InstallRoot "ninja\$ninjaVersion" } else { $null }
+$depotToolsDir = if (-not [string]::IsNullOrWhiteSpace($depotToolsCommit)) { Join-Path $InstallRoot "depot_tools" } else { $null }
+
 $opencodeDir = if (-not [string]::IsNullOrWhiteSpace($opencodeVersion)) { Join-Path $InstallRoot "opencode\$opencodeVersion" } else { $null }
 $codexDir = if (-not [string]::IsNullOrWhiteSpace($codexVersion)) { Join-Path $InstallRoot "codex\$codexVersion" } else { $null }
 $codexAcpDir = if (-not [string]::IsNullOrWhiteSpace($codexAcpVersion)) { Join-Path $InstallRoot "codex-acp\$codexAcpVersion" } else { $null }
@@ -370,6 +382,12 @@ Ensure-Dir $worktreeEnvDir
 Ensure-Dir $nodeToolsDir
 Ensure-Dir $customToolsBinDir
 Ensure-Dir $tempDir
+if ($mingwGccDir) { Ensure-Dir $mingwGccDir }
+if ($ninjaDir) { Ensure-Dir $ninjaDir }
+# depot_tools is a self-managing git checkout; the parent dir is enough,
+# the inner .git layout is materialised by `git clone` below.
+if ($depotToolsDir) { Ensure-Dir (Split-Path -Parent $depotToolsDir) }
+
 if ($opencodeDir) { Ensure-Dir $opencodeDir }
 if ($codexDir) { Ensure-Dir $codexDir }
 if ($codexAcpDir) { Ensure-Dir $codexAcpDir }
@@ -1268,6 +1286,121 @@ if ($claudeCodeAcpDir -and (Test-Path $npmCmd)) {
   [System.IO.File]::WriteAllText($claudeAgentAcpShim, $shimContent, [System.Text.Encoding]::ASCII)
 }
 
+# ── MinGW gcc (Nim bootstrap benchmark) ──────────────────────────────────
+# nim-lang/csources_v3 builds the Nim stage0 compiler using gcc — its
+# build.bat hardcodes the gcc binary name and uses GCC-only flags
+# (-fno-math-errno, -fmax-errors=...). MSVC's cl.exe is not a drop-in
+# replacement. We install WinLibs MinGW-w64 (UCRT runtime, POSIX threads,
+# SEH unwind) which ships gcc.exe, ld.exe, ar.exe, and the MinGW-w64
+# headers — exactly the toolset Nim CI runs against on Windows. The
+# archive extracts a single `mingw64/` directory; we put bin/ on PATH
+# via a shim copy in $customToolsBinDir to match the rest of the env.
+if ($mingwGccDir) {
+  $mingwGccZipName = "winlibs-x86_64-posix-seh-gcc-$mingwGccVersion.zip"
+  # Map WinLibs version tag (e.g. "16.1.0posix-14.0.0-ucrt-r2") to the GCC
+  # major.minor.patch prefix used in the asset filename.
+  if ($mingwGccVersion -match "^([0-9]+\.[0-9]+\.[0-9]+)posix-([0-9]+\.[0-9]+\.[0-9]+)-(ucrt-r[0-9]+)$") {
+    $gccVer = $matches[1]
+    $mingwVer = $matches[2]
+    $relSuffix = $matches[3]
+    $mingwGccZipName = "winlibs-x86_64-posix-seh-gcc-$gccVer-mingw-w64ucrt-$mingwVer-$($relSuffix.Substring(5)).zip"
+    # WinLibs filename pattern uses "r<N>" not "ucrt-r<N>", strip the prefix.
+    $mingwGccZipName = "winlibs-x86_64-posix-seh-gcc-$gccVer-mingw-w64ucrt-$mingwVer-" + ($relSuffix -replace "^ucrt-","") + ".zip"
+  }
+  $mingwGccUrl = "https://github.com/brechtsanders/winlibs_mingw/releases/download/$mingwGccVersion/$mingwGccZipName"
+  $mingwGccExe = Join-Path $mingwGccDir "mingw64\bin\gcc.exe"
+  if ($Force -or -not (Test-Path $mingwGccExe)) {
+    $mingwGccArchive = Join-Path $tempDir ("mingw-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    Download-File -Url $mingwGccUrl -OutFile $mingwGccArchive
+    $mingwGccSha = Get-RequiredSha256 -Versions $versions -Key "MINGW_GCC_SHA256_X86_64"
+    Assert-FileSha256 -Path $mingwGccArchive -Expected $mingwGccSha -Label $mingwGccZipName
+    Expand-Archive -Path $mingwGccArchive -DestinationPath $mingwGccDir -Force
+  }
+  if (-not (Test-Path $mingwGccExe)) {
+    throw "gcc.exe not found at $mingwGccExe after MinGW sync."
+  }
+  $mingwBinDir = Split-Path -Parent $mingwGccExe
+  # Drop direct .exe shims under $customToolsBinDir/bin so callers don't
+  # need the mingw64/bin directory itself on PATH. We expose just the
+  # tools the benchmarks actually invoke (gcc, g++, ld, ar, mingw32-make).
+  foreach ($tool in @("gcc", "g++", "ld", "ar", "mingw32-make", "windres", "as")) {
+    $src = Join-Path $mingwBinDir ($tool + ".exe")
+    if (Test-Path $src) {
+      Install-ExeShim -ShimName $tool -TargetExe $src
+    }
+  }
+  # `make` is the canonical name used by build_all.sh / csources funs.sh.
+  # mingw32-make is the actual binary; create a `make.exe` alias so the
+  # POSIX bootstrap path resolves it.
+  $mingw32Make = Join-Path $mingwBinDir "mingw32-make.exe"
+  if (Test-Path $mingw32Make) {
+    Install-ExeShim -ShimName "make" -TargetExe $mingw32Make
+  }
+}
+
+# ── Ninja (LLVM subset + Chromium build benchmarks) ──────────────────────
+# Standalone single-exe build tool. Both LLVM (via cmake -G Ninja) and
+# Chromium (via autoninja) drive ninja directly. The pinned zips are
+# tiny (<400 KB) so this step is essentially free.
+if ($ninjaDir) {
+  $ninjaArchTag = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "winarm64" } else { "win" }
+  $ninjaShaKey = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "NINJA_SHA256_WIN_ARM64" } else { "NINJA_SHA256_WIN_X64" }
+  $ninjaAsset = "ninja-$ninjaArchTag.zip"
+  $ninjaUrl = "https://github.com/ninja-build/ninja/releases/download/v$ninjaVersion/$ninjaAsset"
+  $ninjaExe = Join-Path $ninjaDir "ninja.exe"
+  $ninjaSha = Get-RequiredSha256 -Versions $versions -Key $ninjaShaKey
+  Install-ZipAsset -Url $ninjaUrl -Sha256 $ninjaSha -Label $ninjaAsset -DestDir $ninjaDir -SentinelExe $ninjaExe
+  if (-not (Test-Path $ninjaExe)) {
+    throw "ninja.exe not found at $ninjaExe after Ninja sync."
+  }
+  Install-ExeShim -ShimName "ninja" -TargetExe $ninjaExe
+}
+
+# ── depot_tools (Chromium build benchmark) ───────────────────────────────
+# Chromium's tooling bundle. Unlike everything else, depot_tools has no
+# tagged releases and self-updates on first use; we git-clone it and pin
+# to a commit. The first run of `gclient` updates it past the pin — that
+# matches upstream guidance, the pin is a starting point for fresh syncs,
+# not a frozen state. Adds the depot_tools dir to PATH via a thin .cmd
+# shim so callers can invoke `gclient`, `fetch`, `gn`, `autoninja`, etc.
+# directly.
+if ($depotToolsDir) {
+  if (-not (Test-Path (Join-Path $depotToolsDir ".git"))) {
+    # Use git clone (no submodules — depot_tools has none) into the pinned dir.
+    & git clone --quiet https://chromium.googlesource.com/chromium/tools/depot_tools.git $depotToolsDir
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to clone depot_tools into $depotToolsDir"
+    }
+  }
+  # Reset to the pinned commit. Errors mean the commit doesn't exist yet
+  # locally — fetch and try again.
+  & git -C $depotToolsDir fetch --quiet origin $depotToolsCommit
+  if ($LASTEXITCODE -ne 0) {
+    & git -C $depotToolsDir fetch --quiet origin
+  }
+  & git -C $depotToolsDir checkout --quiet $depotToolsCommit
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "WARNING: could not check out depot_tools at pinned commit $depotToolsCommit; leaving on whatever HEAD git landed on."
+  }
+  # Default to host MSVC instead of Google's internal toolchain (the
+  # internal one only works for Google employees with auth tokens).
+  if (-not $env:DEPOT_TOOLS_WIN_TOOLCHAIN) {
+    $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
+  }
+  # depot_tools' binaries are .bat / .py files that need depot_tools/ on
+  # PATH (siblings find each other via path lookup). A simple .cmd shim
+  # would mis-locate sibling tools, so install proxies that prepend
+  # depot_tools to PATH before invoking the underlying batch file.
+  foreach ($tool in @("gclient", "fetch", "gn", "autoninja", "ninja")) {
+    $bat = Join-Path $depotToolsDir ($tool + ".bat")
+    if (Test-Path $bat) {
+      $shimPath = Join-Path $customToolsBinDir ($tool + ".cmd")
+      $shimContent = "@echo off`r`nset `"PATH=$depotToolsDir;%PATH%`"`r`ncall `"$bat`" %*`r`n"
+      [System.IO.File]::WriteAllText($shimPath, $shimContent, [System.Text.Encoding]::ASCII)
+    }
+  }
+}
+
 # ── goose (block/goose) ─────────────────────────────────────────────────
 # Upstream only ships x86_64 Windows. Under WoA we install the x86_64 build
 # anyway, which Windows-on-ARM runs through the x64 emulator. The Nix shim
@@ -1309,3 +1442,12 @@ if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
   Write-Host "WinFsp: $winfspVersion"
 }
 Write-Host "AI agents: opencode=$opencodeVersion codex=$codexVersion codex-acp=$codexAcpVersion claude-code=$claudeCodeVersion claude-code-acp=$claudeCodeAcpVersion goose=$gooseVersion"
+if (-not [string]::IsNullOrWhiteSpace($mingwGccVersion)) {
+  Write-Host "MinGW gcc (bench-nim): $mingwGccVersion"
+}
+if (-not [string]::IsNullOrWhiteSpace($ninjaVersion)) {
+  Write-Host "Ninja (bench-llvm-subset / bench-chromium): $ninjaVersion"
+}
+if (-not [string]::IsNullOrWhiteSpace($depotToolsCommit)) {
+  Write-Host "depot_tools (bench-chromium): $depotToolsCommit"
+}

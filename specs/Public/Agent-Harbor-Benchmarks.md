@@ -296,6 +296,99 @@ just bench-ah-report -- --warmup-level all
 just bench-ah -- --system-wide --repo-cache /path/on/zfs
 ```
 
+## Built-in Compilation Benchmarks
+
+In addition to the agent/sandbox matrix described above, the harness ships
+three **built-in compilation benchmarks** that target the same overhead
+question from a different angle: instead of driving a coding agent, they
+drive a long-running compilation workload through the same configurations
+and break it into per-phase timings. They are useful for two things in
+particular:
+
+1. **Per-phase CoW overlay overhead.** A multi-step build (clone → configure
+   → compile → link → test-tools) produces an ever-growing working set;
+   measuring the same phases under vanilla, AH-sandbox-only, and AH-sandbox
+   + AgentFS makes the CoW write-amplification (or savings) explicit.
+2. **AgentFS snapshot overhead.** Each script takes an optional AgentFS
+   snapshot after every phase. Running the matrix with
+   `--snapshot-modes none,taken` measures the per-phase snapshot cost
+   against an otherwise-identical AgentFS-without-snapshots baseline.
+
+### Scripts
+
+| Recipe              | Project                                   | Phases                                                                                 |
+| ------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------- |
+| `just bench-nim`    | `nim-lang/Nim` @ v2.2.10                  | csources-clone, csources-build, koch-compile, koch-boot, koch-tools                    |
+| `just bench-llvm-subset` | `llvm/llvm-project` @ llvmorg-21.1.7 | cmake-configure, build-llvm-support, build-llc, build-clang-driver                     |
+| `just bench-chromium` | `chromium/tools/depot_tools` (anchor)   | depot-tools-bootstrap, fetch (`--no-history`), runhooks, gn-gen, build (one target)    |
+
+Each script lives under `bench/scripts/builtin/` and sources
+`lib-ah-snapshot.sh` for the `ah_phase_begin` / `ah_phase_end` / `ah_snapshot`
+helpers. Phases emit machine-parseable `AH_BENCH_PHASE_START=<name>` and
+`AH_BENCH_PHASE_END=<name> elapsed=<seconds>` markers on stdout that the
+harness's `analyze.extract_phases_from_log` already understands.
+
+The shared helper makes `ah_snapshot` a no-op unless
+`AH_BENCH_TAKE_SNAPSHOTS=1` is set in the environment, so the same script
+runs unchanged in every cell of the matrix.
+
+### Matrix shape
+
+Each recipe drives `python3 bench/ah_bench.py --run-script` over:
+
+```
+sandbox ∈ {no, yes}              (≡ {vanilla worktree, AH sandbox})
+fs ∈ {disable, agentfs}          (sandbox-only baseline vs AgentFS overlay)
+snapshot-modes ∈ {none, taken}   (only meaningful when fs=agentfs)
+```
+
+The `--snapshot-modes` flag is the new axis added for these benchmarks
+(see `bench/ah_bench.py` argparse). It injects `AH_BENCH_TAKE_SNAPSHOTS`
+into the child environment for every cell. For `vanilla`, `in-place`, and
+`sandbox-only` (snapshots disabled) the `taken` arm is skipped because
+those configs have no AgentFS mount to snapshot.
+
+### Required toolchain
+
+The benchmarks assume the standard project shell prerequisites (`bash`,
+`git`, `python3`) plus:
+
+| Benchmark        | Extra tools                                                              |
+| ---------------- | ------------------------------------------------------------------------ |
+| `bench-nim`      | `gcc` (MinGW on Windows — pinned via `DIY_MINGW_GCC_VERSION`)             |
+| `bench-llvm-subset` | `cmake` (from VS Build Tools on Windows), `ninja` (pinned via `DIY_NINJA_VERSION`), `clang-cl` or `clang` |
+| `bench-chromium` | `depot_tools` (pinned via `DIY_DEPOT_TOOLS_COMMIT`), Visual Studio Build Tools with the Windows SDK, ~100 GB of free disk |
+
+The Windows DIY dev env (`scripts/windows-devenv/windows-diy-sync.ps1`)
+installs the MinGW gcc + Ninja + depot_tools toolchain alongside the
+existing toolset; on Linux/macOS the standard system packages are
+expected.
+
+### When to run
+
+These benchmarks are explicit-opt-in (`tier = "full"` in
+`bench/projects.toml`). Running `just bench-ah-ci` or
+`just bench-ah-report` will NOT pull them — a single Chromium run alone
+already exceeds the entire CI tier budget. Use `just bench-builtin` only
+when you have hours of wall time and tens of GB of free disk available.
+
+For quick local validation (each phase has its own marker, so a partial
+run is still informative):
+
+```bash
+# Just the Nim bootstrap — ~5–15 min cold, ~3 min with warm caches.
+just bench-nim
+
+# LLVM subset — 10–30 min cold; the `ninja … LLVMSupport` phase finishes
+# in <2 min so you can ^C after that phase if you only care about
+# configure cost.
+just bench-llvm-subset
+
+# Chromium — only run if you have time and disk. Override the target to
+# something smaller via the env var:
+AH_BENCH_CHROMIUM_TARGET=base just bench-chromium
+```
+
 ## License
 
 Copyright 2025 Schelling Point Labs Inc

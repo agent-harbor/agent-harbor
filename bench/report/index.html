@@ -236,11 +236,31 @@
     <script>
       /* BENCH_DATA_PLACEHOLDER */
 
-      (function () {
-        const data = window.BENCH_DATA;
+      // The HTML report is the renderer; the JSON file written alongside
+      // it is the source of truth. window.BENCH_DATA_URL points to that
+      // sidecar; if set, we fetch it at view time so re-running the
+      // benchmark and reloading the HTML always shows current numbers.
+      // When the data is inlined (single-file mode, no BENCH_DATA_URL),
+      // we use the embedded window.BENCH_DATA directly.
+      (async function () {
+        async function loadData() {
+          if (window.BENCH_DATA_URL) {
+            try {
+              const r = await fetch(window.BENCH_DATA_URL, { cache: 'no-store' });
+              if (r.ok) return await r.json();
+              console.warn('BENCH_DATA_URL fetch failed (' + r.status + '), falling back to inline data');
+            } catch (e) {
+              console.warn('BENCH_DATA_URL fetch threw, falling back to inline data:', e);
+            }
+          }
+          return window.BENCH_DATA || null;
+        }
+        const data = await loadData();
         if (!data) {
           document.getElementById('results-container').innerHTML =
-            '<div class="no-data">No benchmark data. Run <code>python3 bench/ah_bench.py --html report.html</code></div>';
+            '<div class="no-data">No benchmark data. Run <code>python3 bench/ah_bench.py --html report.html</code>. ' +
+            'When BENCH_DATA_URL is set but the JSON can’t be fetched (e.g. opening report.html via file:// in browsers that block local fetch), ' +
+            'serve the directory with <code>python3 -m http.server</code> and load via http://.</div>';
           return;
         }
 
@@ -282,8 +302,11 @@
         // Results
         const container = document.getElementById('results-container');
         const projects = data.projects || {};
-        const CONFIG_ORDER = [
-          // Sandbox benchmarks
+        // Known-good ordering for the legacy agent/sandbox benchmark configs.
+        // Anything not in this list (e.g. the run-script keys
+        // "<warmup>/<snap>/<config>" used by the built-in compilation
+        // benchmarks) is appended in JSON-discovery order at the end.
+        const KNOWN_CONFIG_ORDER = [
           'in-place',
           'vanilla',
           'ah-in-place',
@@ -292,7 +315,6 @@
           'ah-agentfs-interpose',
           'ah-zfs',
           'ah-btrfs',
-          // Agent benchmarks
           'agent-vanilla',
           'agent-ah-in-place',
           'agent-ah-git',
@@ -301,18 +323,74 @@
           'agent-ah-zfs',
           'agent-ah-btrfs',
         ];
+        function orderedConfigNames(configs) {
+          const seen = new Set();
+          const out = [];
+          for (const name of KNOWN_CONFIG_ORDER) {
+            if (name in configs) { out.push(name); seen.add(name); }
+          }
+          // Sort the unknown keys so the legend stays stable across reloads.
+          // For run-script keys the natural lex order is also the semantic
+          // order: "<warmup>/<snap>/<config>" — warmups together, then snap
+          // mode (none < taken), then configs alphabetically.
+          for (const name of Object.keys(configs).sort()) {
+            if (!seen.has(name)) out.push(name);
+          }
+          return out;
+        }
+        // For run-script keys, the "vanilla" baseline is the first
+        // entry whose config segment starts with "vanilla". For legacy
+        // entries the baselines stay 'vanilla' / 'agent-vanilla'.
+        function pickBaseline(configs, configName) {
+          if (configName.startsWith('agent-')) {
+            return configs['agent-vanilla']?.aggregate?.median_ms;
+          }
+          if (configs.vanilla) return configs.vanilla.aggregate?.median_ms;
+          // Run-script: find first entry whose terminal segment is a
+          // vanilla worktree (no sandbox).
+          for (const [name, cfg] of Object.entries(configs)) {
+            const tail = name.split('/').pop();
+            if (tail === 'vanilla-worktree' || tail === 'vanilla' || tail === 'in-place') {
+              return cfg.aggregate?.median_ms;
+            }
+          }
+          return null;
+        }
 
         for (const [projectName, configs] of Object.entries(projects).sort()) {
-          const vanillaMedian = configs.vanilla?.aggregate?.median_ms;
-          const agentVanillaMedian = configs['agent-vanilla']?.aggregate?.median_ms;
           let maxMedian = 0;
           for (const cfg of Object.values(configs)) {
             const m = cfg.aggregate?.median_ms;
             if (m && m > maxMedian) maxMedian = m;
           }
+          const orderedNames = orderedConfigNames(configs);
+
+          // Discover the union of phase names across all configs in this
+          // project. Legacy sandbox benchmarks have a fixed phase set
+          // (workspace_provision, dep_setup, sandbox_setup, command,
+          // cleanup); run-script benchmarks have project-specific phases
+          // (csources-build, koch-boot, cmake-configure, …). We render
+          // every phase the JSON exposes so the report is data-driven.
+          const phaseSet = new Set(PHASE_ORDER);
+          for (const cfg of Object.values(configs)) {
+            for (const phase of Object.keys(cfg.phases || {})) phaseSet.add(phase);
+          }
+          // Known phases first (legacy stable order), then any extras
+          // in JSON-discovery order so script-defined phases run left to
+          // right in the table the way they ran on the wire.
+          const projectPhases = [...PHASE_ORDER];
+          const projectPhaseExtras = [];
+          for (const cfg of Object.values(configs)) {
+            for (const phase of Object.keys(cfg.phases || {})) {
+              if (!PHASE_ORDER.includes(phase) && !projectPhaseExtras.includes(phase)) {
+                projectPhaseExtras.push(phase);
+              }
+            }
+          }
+          for (const p of projectPhaseExtras) projectPhases.push(p);
 
           let rows = '';
-          for (const configName of CONFIG_ORDER) {
+          for (const configName of orderedNames) {
             const cfg = configs[configName];
             if (!cfg) continue;
             const agg = cfg.aggregate || {};
@@ -321,15 +399,13 @@
             const phases = cfg.phases || {};
             const disk = cfg.disk_usage_bytes;
 
-            const isVanilla = configName === 'vanilla' || configName === 'agent-vanilla';
-            const isInPlace = configName === 'in-place';
+            const tail = configName.split('/').pop();
+            const isVanilla = tail === 'vanilla' || tail === 'vanilla-worktree' || tail === 'agent-vanilla';
+            const isInPlace = tail === 'in-place';
             let ratioStr = '--',
               ratioClass = 'ratio-baseline';
 
-            // Use agent-vanilla as baseline for agent configs, vanilla for sandbox configs.
-            const baselineMedian = configName.startsWith('agent-')
-              ? agentVanillaMedian
-              : vanillaMedian;
+            const baselineMedian = pickBaseline(configs, configName);
             if (!isVanilla && !isInPlace && baselineMedian) {
               const ratio = median / baselineMedian;
               ratioStr = ratio.toFixed(2) + 'x';
@@ -338,43 +414,50 @@
               else ratioClass = 'ratio-bad';
             }
 
-            // Stacked bar segments
+            // Stacked bar: known PHASE_ORDER colored, extras grey.
             let barSegments = '';
-            for (const phase of PHASE_ORDER) {
+            for (const phase of projectPhases) {
               const ms = phases[phase] || 0;
               const pct = maxMedian > 0 ? (ms / maxMedian) * 100 : 0;
               if (pct > 0) {
-                barSegments += `<div class="bar-segment" style="width:${pct.toFixed(1)}%;background:${PHASE_COLORS[phase]}" title="${phase}: ${ms.toFixed(0)}ms"></div>`;
+                const color = PHASE_COLORS[phase] || 'var(--phase-command)';
+                barSegments += `<div class="bar-segment" style="width:${pct.toFixed(1)}%;background:${color}" title="${phase}: ${ms.toFixed(0)}ms"></div>`;
               }
             }
-            // If no phase data, show a solid bar
             if (!barSegments && median > 0) {
               const pct = maxMedian > 0 ? (median / maxMedian) * 100 : 0;
               barSegments = `<div class="bar-segment" style="width:${pct.toFixed(1)}%;background:var(--phase-command)"></div>`;
             }
 
+            // Build the per-phase cells. We always render the legacy 5
+            // known columns (for backward compat with existing reports)
+            // and then append script-defined phase columns after them.
+            const legacyCells = PHASE_ORDER.map(p => `<td class="num">${fmtMs(phases[p])}</td>`).join('');
+            const extraCells = projectPhaseExtras.map(p => `<td class="num" title="${p}">${fmtMs(phases[p])}</td>`).join('');
+
             const rowClass = isVanilla ? 'vanilla-row' : isInPlace ? 'inplace-row' : '';
             rows += `<tr class="${rowClass}">
         <td class="config-name">${configName}</td>
         <td class="num">${fmtMs(median)}</td>
-        <td class="num">${fmtMs(phases.workspace_provision)}</td>
-        <td class="num">${fmtMs(phases.dep_setup)}</td>
-        <td class="num">${fmtMs(phases.sandbox_setup)}</td>
-        <td class="num">${fmtMs(phases.command)}</td>
-        <td class="num">${fmtMs(phases.cleanup)}</td>
+        ${legacyCells}
+        ${extraCells}
         <td class="num">${fmtBytes(disk)}</td>
         <td class="ratio ${ratioClass}">${ratioStr}</td>
         <td class="bar-cell"><div class="bar-container">${barSegments}</div></td>
       </tr>`;
           }
 
+          // Header includes any script-defined phase columns dynamically.
+          const extraHeader = projectPhaseExtras.map(p => `<th class="num" title="${p}">${p}</th>`).join('');
           container.innerHTML += `<div class="project">
       <div class="project-header"><span class="project-name">${projectName}</span></div>
       <table><thead><tr>
         <th>Config</th><th class="num">Total (ms)</th>
         <th class="num">Workspace</th><th class="num">Deps</th>
         <th class="num">Sandbox</th><th class="num">Command</th>
-        <th class="num">Cleanup</th><th class="num">Disk</th>
+        <th class="num">Cleanup</th>
+        ${extraHeader}
+        <th class="num">Disk</th>
         <th class="ratio">vs Vanilla</th><th class="bar-cell"></th>
       </tr></thead><tbody>${rows}</tbody></table>
     </div>`;

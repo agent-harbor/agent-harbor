@@ -5799,6 +5799,78 @@ bench-ah-self-host-all *args:
       --detailed-output agent-harbor-bench-detailed.json \
       {{args}}
 
+# Built-in compilation benchmarks: Nim bootstrap, LLVM subset, Chromium.
+#
+# Each recipe drives `python3 bench/ah_bench.py --run-script` over the
+# canonical 3-way matrix from the spec:
+#
+#   • vanilla            — git worktree, no Agent Harbor at all
+#   • sandbox-only       — AH sandbox, snapshots disabled (no FS overlay)
+#   • sandbox-agentfs    — AH sandbox + AgentFS (WinFSP on Windows, FUSE
+#                          on Linux/macOS); ×2 cells via --snapshot-modes:
+#                          snap=none  — AgentFS overlay active, but no
+#                                       per-phase ah_snapshot calls
+#                          snap=taken — same as above, plus an
+#                                       `ah agent fs snapshot` after each
+#                                       phase of the build script
+#
+# Together these answer: (a) what does the AH sandbox cost over a clean
+# worktree, (b) what does AgentFS cost on top of the bare sandbox, and
+# (c) what does taking a per-phase snapshot cost on top of AgentFS.
+
+# Nim compiler bootstrap (Nim ≈ 5–15 min cold).
+# Recreates upstream's build_all.sh: csources clone, csources build (stage0
+# nim via gcc), koch compile, koch boot -d:release, koch tools.
+bench-nim *args:
+    python3 bench/ah_bench.py \
+      --projects nim-bootstrap \
+      --run-script bench/scripts/builtin/bench-nim-bootstrap.sh \
+      --sandbox both \
+      --fs disable,agentfs \
+      --snapshot-modes none,taken \
+      --warmup-level none \
+      --output bench-nim-bootstrap.json \
+      --detailed-output bench-nim-bootstrap-detailed.json \
+      --html bench-nim-bootstrap.html \
+      {{args}}
+
+# Subset of LLVM: clang front-end + X86 backend, Release with Ninja.
+# Phases: cmake configure, build LLVMSupport, build llc, build clang.
+# Expect 10–30 min cold on a modern multicore.
+bench-llvm-subset *args:
+    python3 bench/ah_bench.py \
+      --projects llvm-subset \
+      --run-script bench/scripts/builtin/bench-llvm-subset.sh \
+      --sandbox both \
+      --fs disable,agentfs \
+      --snapshot-modes none,taken \
+      --warmup-level none \
+      --output bench-llvm-subset.json \
+      --detailed-output bench-llvm-subset-detailed.json \
+      --html bench-llvm-subset.html \
+      {{args}}
+
+# Chromium: depot_tools bootstrap, gclient fetch --no-history, gn gen,
+# autoninja of a single target (base_unittests by default). Expect
+# 30–90 min cold on a modern multicore plus ~50 GB of disk per worktree.
+# Override the target via AH_BENCH_CHROMIUM_TARGET=<gn-target>.
+bench-chromium *args:
+    python3 bench/ah_bench.py \
+      --projects chromium-build \
+      --run-script bench/scripts/builtin/bench-chromium.sh \
+      --sandbox both \
+      --fs disable,agentfs \
+      --snapshot-modes none,taken \
+      --warmup-level none \
+      --output bench-chromium.json \
+      --detailed-output bench-chromium-detailed.json \
+      --html bench-chromium.html \
+      {{args}}
+
+# Run the full built-in benchmark suite sequentially. Each recipe writes
+# its own JSON pair (bench-<name>.json + bench-<name>-detailed.json).
+bench-builtin: bench-nim bench-llvm-subset bench-chromium
+
 # Full self-host bench: compile the entire workspace and run all rust tests
 # (`just test-rust`) under vanilla worktree vs. AgentFS-FUSE. The daemon
 # should be running with a backstore sized for the full target/ tree —

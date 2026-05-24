@@ -1,0 +1,135 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Shared helpers for the built-in `just bench` benchmarks (Nim bootstrap,
+# LLVM subset, Chromium). Source this file from any benchmark script:
+#
+#     . "$(dirname "$0")/lib-ah-snapshot.sh"
+#
+# The helpers split the benchmark into named phases, emit machine-parseable
+# AH_BENCH_PHASE_* markers on stdout for the harness, and (when running
+# inside an `ah agent sandbox --fs-snapshots agentfs` session with
+# AH_BENCH_TAKE_SNAPSHOTS=1) take an AgentFS snapshot at the end of each
+# phase. Outside a sandbox the snapshot call is a silent no-op so the
+# same script runs vanilla too.
+
+# --- Configuration ---------------------------------------------------------
+#
+# AH_BENCH_TAKE_SNAPSHOTS  When "1", ah_snapshot calls into `ah agent fs
+#                         snapshot --label <name>` after each phase. Any
+#                         other value (or unset) skips the call. The bench
+#                         harness sets this when running the "snapshot-taken"
+#                         arm of the matrix.
+#
+# AH_BENCH_PHASE_PREFIX   Optional prefix prepended to phase labels so the
+#                         harness can distinguish phases between scripts
+#                         when results are aggregated.
+#
+# AH_BENCH_SNAPSHOT_LOG   When set to a path, snapshot create/skip events
+#                         are appended there with timestamps. Useful for
+#                         debugging which snapshots were actually taken.
+
+: "${AH_BENCH_TAKE_SNAPSHOTS:=0}"
+: "${AH_BENCH_PHASE_PREFIX:=}"
+: "${AH_BENCH_SNAPSHOT_LOG:=}"
+
+_ah_bench_phase_name=""
+_ah_bench_phase_start_ns=""
+
+_ah_bench_now_ns() {
+  # `date +%s%N` works on GNU coreutils (Linux, MSYS2/Git Bash, Cygwin)
+  # but BSD date (macOS) lacks %N. Fall back to python3 — present on
+  # every supported platform.
+  local out
+  out=$(date +%s%N 2>/dev/null)
+  if [ -n "$out" ] && [ "${out%N}" = "$out" ]; then
+    printf '%s\n' "$out"
+    return
+  fi
+  python3 -c 'import time; print(time.time_ns())'
+}
+
+_ah_bench_log_snapshot() {
+  [ -z "$AH_BENCH_SNAPSHOT_LOG" ] && return 0
+  printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"$AH_BENCH_SNAPSHOT_LOG" 2>/dev/null || true
+}
+
+# ah_phase_begin <name>
+# Records the start time of a phase and emits the AH_BENCH_PHASE_START marker.
+ah_phase_begin() {
+  _ah_bench_phase_name="${AH_BENCH_PHASE_PREFIX}${1}"
+  _ah_bench_phase_start_ns=$(_ah_bench_now_ns)
+  printf 'AH_BENCH_PHASE_START=%s\n' "$_ah_bench_phase_name"
+  printf '\n=== phase: %s ===\n' "$_ah_bench_phase_name" >&2
+}
+
+# ah_phase_end
+# Emits AH_BENCH_PHASE_END=<name> elapsed=<seconds> and, when enabled, takes
+# an AgentFS snapshot. Idempotent if no phase is currently active.
+ah_phase_end() {
+  if [ -z "$_ah_bench_phase_name" ]; then
+    return 0
+  fi
+  local now elapsed_ms elapsed_s name
+  now=$(_ah_bench_now_ns)
+  name="$_ah_bench_phase_name"
+  # Compute elapsed ms in shell (avoid float arithmetic).
+  elapsed_ms=$(( (now - _ah_bench_phase_start_ns) / 1000000 ))
+  elapsed_s=$(python3 -c "print(f'{${elapsed_ms}/1000:.3f}')" 2>/dev/null || echo "$elapsed_ms ms")
+  printf 'AH_BENCH_PHASE_END=%s elapsed=%s\n' "$name" "$elapsed_s"
+  _ah_bench_phase_name=""
+  _ah_bench_phase_start_ns=""
+  ah_snapshot "$name"
+}
+
+# ah_snapshot <label>
+# Takes an AgentFS snapshot if AH_BENCH_TAKE_SNAPSHOTS=1 and `ah` is on PATH.
+# Errors are swallowed so a benchmark run never fails just because the
+# snapshot couldn't be taken (e.g. running outside a sandbox).
+ah_snapshot() {
+  local label="${1:-unnamed}"
+  if [ "${AH_BENCH_TAKE_SNAPSHOTS}" != "1" ]; then
+    _ah_bench_log_snapshot "skip (AH_BENCH_TAKE_SNAPSHOTS!=1): $label"
+    return 0
+  fi
+  if ! command -v ah >/dev/null 2>&1; then
+    _ah_bench_log_snapshot "skip (ah not on PATH): $label"
+    return 0
+  fi
+  # Capture both streams: snapshot failures are interesting for debugging
+  # but must not abort the benchmark.
+  local rc
+  if ah agent fs snapshot --label "$label" >/tmp/ah-bench-snap.out 2>/tmp/ah-bench-snap.err; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    _ah_bench_log_snapshot "ok: $label"
+  else
+    _ah_bench_log_snapshot "fail rc=$rc: $label :: $(head -c 200 /tmp/ah-bench-snap.err 2>/dev/null | tr -d '\n')"
+  fi
+  # Always succeed so the script keeps going even when snapshot creation
+  # failed for some environmental reason.
+  return 0
+}
+
+# ah_phase_step <name> <command...>
+# Convenience wrapper around begin/end so single-command phases stay terse.
+ah_phase_step() {
+  local name="$1"
+  shift
+  ah_phase_begin "$name"
+  "$@"
+  local rc=$?
+  ah_phase_end
+  return $rc
+}
+
+# When the script exits early, make sure we don't leave a half-printed
+# phase header dangling without an END marker — the harness expects each
+# START to be paired with an END.
+_ah_bench_emit_end_on_exit() {
+  ah_phase_end || true
+}
+trap _ah_bench_emit_end_on_exit EXIT

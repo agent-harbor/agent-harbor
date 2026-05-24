@@ -135,6 +135,67 @@ language = "c"
 category = "standalone-compiled"
 description = "C project with autotools build; moderate build time, real test suite"
 
+# ─────────────────────────────────────────────────────────────────────────
+# Built-in compilation benchmarks (Nim, LLVM subset, Chromium).
+#
+# These projects pair with the scripts under bench/scripts/builtin/ and the
+# Justfile recipes `bench-nim`, `bench-llvm-subset`, `bench-chromium`. Their
+# test_command is just a marker — the actual phases live in the per-project
+# script invoked through `python3 bench/ah_bench.py --run-script <script>.sh`.
+# Listing them here means the script can be run by the standard `ah_bench.py`
+# `--projects` selection without inventing a parallel manifest.
+#
+# They are tier="full" so a naïve `bench-ah-ci`/`bench-ah-report` will not
+# pick them up — these benchmarks measure compilation, not agent overhead,
+# and a single Chromium run alone can exceed the entire CI tier budget.
+# ─────────────────────────────────────────────────────────────────────────
+
+[projects.nim-bootstrap]
+tier = "full"
+repo_url = "https://github.com/nim-lang/Nim.git"
+# Pinned to v2.2.10 (latest stable as of 2026-05). The bootstrap consumes
+# `config/build_config.txt` to discover the matching csources_v3 commit, so
+# upgrading this pin pulls the right stage0 source automatically.
+commit_sha = "v2.2.10"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "bash bench/scripts/builtin/bench-nim-bootstrap.sh"
+language = "nim"
+category = "compiler-bootstrap"
+description = "Recreate Nim's build_all.sh sequence — csources clone, csources build, koch compile, koch boot, koch tools. Optional AgentFS snapshot per phase."
+
+[projects.llvm-subset]
+tier = "full"
+repo_url = "https://github.com/llvm/llvm-project.git"
+# Match the LLVM/Clang version the Windows DIY env already pins (21.1.7).
+# Bumping the toolchain (DIY_LLVM_VERSION in toolchain-versions.env) and
+# this pin together keeps host-toolchain ABI aligned with the source tree.
+commit_sha = "llvmorg-21.1.7"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "bash bench/scripts/builtin/bench-llvm-subset.sh"
+language = "cpp"
+category = "subset-build"
+description = "CMake/Ninja build of a small LLVM subset: clang front-end + X86 backend, Release. Phases: configure, build LLVMSupport, build llc, build clang."
+
+[projects.chromium-build]
+tier = "full"
+# We use depot_tools itself as the harness-cloned "anchor" repo. The
+# benchmark script detects this (presence of gclient.py at the root) and
+# uses the in-place clone as depot_tools, doing the chromium fetch into
+# .chromium-bench-workspace/chromium/src.
+repo_url = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
+# depot_tools doesn't tag releases; pin to the main HEAD at benchmark
+# authoring time. The script's first phase still runs `update_depot_tools`
+# so the resolved commit may advance — that is upstream-recommended.
+commit_sha = "main"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "bash bench/scripts/builtin/bench-chromium.sh"
+language = "cpp"
+category = "monorepo-build"
+description = "Build a single Chromium target (base_unittests by default) via depot_tools/gclient. Phases: depot_tools bootstrap, fetch --no-history, gclient runhooks, gn gen, autoninja."
+
 # Self-hosting benchmark: build and test agent-harbor itself under the sandbox.
 # Validates that AH's sandbox/AgentFS doesn't introduce compatibility issues
 # when agent-harbor is built and tested from inside its own isolation layers.
