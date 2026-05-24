@@ -5802,21 +5802,27 @@ bench-ah-self-host-all *args:
 # Built-in compilation benchmarks: Nim bootstrap, LLVM subset, Chromium.
 #
 # Each recipe drives `python3 bench/ah_bench.py --run-script` over the
-# canonical 3-way matrix from the spec:
+# canonical 3+1-way matrix from the spec:
 #
 #   • vanilla            — git worktree, no Agent Harbor at all
 #   • sandbox-only       — AH sandbox, snapshots disabled (no FS overlay)
-#   • sandbox-agentfs    — AH sandbox + AgentFS (WinFSP on Windows, FUSE
-#                          on Linux/macOS); ×2 cells via --snapshot-modes:
-#                          snap=none  — AgentFS overlay active, but no
-#                                       per-phase ah_snapshot calls
+#   • sandbox-agentfs    — AH sandbox + AgentFS FUSE/WinFsp mount; ×2 cells
+#                          via --snapshot-modes:
+#                          snap=none  — overlay active, but no per-phase
+#                                       ah_snapshot calls
 #                          snap=taken — same as above, plus an
 #                                       `ah agent fs snapshot` after each
 #                                       phase of the build script
+#   • sandbox-agentfs-interpose — AH sandbox + AgentFS in interpose mode
+#                                 (LD_PRELOAD on Linux, Detours DLL
+#                                 injection on Windows via
+#                                 agentfs-interpose-shim; same ×2 with
+#                                 snapshot modes as the FUSE arm).
 #
 # Together these answer: (a) what does the AH sandbox cost over a clean
-# worktree, (b) what does AgentFS cost on top of the bare sandbox, and
-# (c) what does taking a per-phase snapshot cost on top of AgentFS.
+# worktree, (b) what does the FUSE-style AgentFS cost on top of the bare
+# sandbox, (c) what does the interpose-style AgentFS cost, and (d) what
+# does taking a per-phase snapshot cost on top of either AgentFS mode.
 
 # Nim compiler bootstrap (Nim ≈ 5–15 min cold).
 # Recreates upstream's build_all.sh: csources clone, csources build (stage0
@@ -5826,7 +5832,7 @@ bench-nim *args:
       --projects nim-bootstrap \
       --run-script bench/scripts/builtin/bench-nim-bootstrap.sh \
       --sandbox both \
-      --fs disable,agentfs \
+      --fs disable,agentfs,agentfs-interpose \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-nim-bootstrap.json \
@@ -5842,7 +5848,7 @@ bench-llvm-subset *args:
       --projects llvm-subset \
       --run-script bench/scripts/builtin/bench-llvm-subset.sh \
       --sandbox both \
-      --fs disable,agentfs \
+      --fs disable,agentfs,agentfs-interpose \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-llvm-subset.json \
@@ -5859,7 +5865,7 @@ bench-chromium *args:
       --projects chromium-build \
       --run-script bench/scripts/builtin/bench-chromium.sh \
       --sandbox both \
-      --fs disable,agentfs \
+      --fs disable,agentfs,agentfs-interpose \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-chromium.json \

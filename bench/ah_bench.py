@@ -1765,8 +1765,20 @@ def _is_config_available(config: BenchConfig) -> bool:
         return IS_LINUX
     if config.fs_snapshots == "btrfs":
         return IS_LINUX
-    if config.fs_snapshots in ("agentfs-fuse", "agentfs-interpose"):
-        return IS_LINUX or IS_MACOS
+    if config.fs_snapshots == "agentfs-fuse":
+        # FUSE-style mount via libfuse (Linux), macFUSE (macOS), or
+        # WinFsp on Windows. agentfs.rs::effective_mode() picks Fuse
+        # for the Windows Auto path, so this is functional there too.
+        return IS_LINUX or IS_MACOS or IS_WINDOWS
+    if config.fs_snapshots == "agentfs-interpose":
+        # Interpose hooks syscalls in the sandboxed process and forwards
+        # to the daemon. Linux: LD_PRELOAD. Windows: Detours DLL
+        # injection via agentfs-interpose-shim. macOS: infrastructure
+        # exists (DYLD_INSERT_LIBRARIES) but the provider isn't wired
+        # up yet (workspace.rs bails).
+        return IS_LINUX or IS_WINDOWS
+    if config.fs_snapshots == "agentfs":
+        return IS_LINUX or IS_MACOS or IS_WINDOWS
     return True
 
 

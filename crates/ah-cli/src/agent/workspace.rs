@@ -281,19 +281,33 @@ impl WorkspacePrepareArgs {
                 }
             }
             FsSnapshotsType::AgentfsInterpose => {
+                // Interpose mode hooks the process's filesystem syscalls
+                // and forwards them to the AgentFS daemon. On Linux this
+                // is LD_PRELOAD; on Windows it's a Detours DLL injected
+                // via DetourCreateProcessWithDllsW (agentfs-interpose-shim).
+                // macOS has the infrastructure on paper (DYLD_INSERT_LIBRARIES)
+                // but the provider plumbing isn't wired up yet, so we
+                // still bail there.
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                {
+                    tracing::debug!("Selected AgentFS Interpose provider");
+                    Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
+                        ah_fs_snapshots::AgentFsMode::Interpose,
+                    ))
+                }
                 #[cfg(target_os = "macos")]
                 {
-                    tracing::error!("AgentFS Interpose provider not yet implemented for macOS");
+                    tracing::error!("AgentFS Interpose provider not yet wired up on macOS");
                     anyhow::bail!(
-                        "Provider 'agentfs-interpose' is not yet implemented. \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                        "Provider 'agentfs-interpose' is not yet wired up on macOS. \
+                         Try --fs-snapshots=agentfs-fskit or --fs-snapshots=auto"
                     );
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
-                    tracing::error!("AgentFS Interpose is only available on macOS");
+                    tracing::error!("AgentFS Interpose unavailable on this platform");
                     anyhow::bail!(
-                        "Provider 'agentfs-interpose' is only available on macOS. \
+                        "Provider 'agentfs-interpose' is unavailable on this platform. \
                          Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }

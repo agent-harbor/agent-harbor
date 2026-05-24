@@ -337,9 +337,11 @@ runs unchanged in every cell of the matrix.
 Each recipe drives `python3 bench/ah_bench.py --run-script` over:
 
 ```
-sandbox ∈ {no, yes}              (≡ {vanilla worktree, AH sandbox})
-fs ∈ {disable, agentfs}          (sandbox-only baseline vs AgentFS overlay)
-snapshot-modes ∈ {none, taken}   (only meaningful when fs=agentfs)
+sandbox ∈ {no, yes}                            (≡ {vanilla worktree, AH sandbox})
+fs ∈ {disable, agentfs, agentfs-interpose}     (sandbox-only baseline vs AgentFS
+                                                in FUSE/WinFsp mode vs AgentFS
+                                                in interpose/Detours mode)
+snapshot-modes ∈ {none, taken}                 (only meaningful when fs=agentfs* )
 ```
 
 The `--snapshot-modes` flag is the new axis added for these benchmarks
@@ -347,6 +349,16 @@ The `--snapshot-modes` flag is the new axis added for these benchmarks
 into the child environment for every cell. For `vanilla`, `in-place`, and
 `sandbox-only` (snapshots disabled) the `taken` arm is skipped because
 those configs have no AgentFS mount to snapshot.
+
+The `agentfs-interpose` arm uses the Detours-based interpose shim on
+Windows (`agentfs-interpose-shim` — injected into child processes via
+`DetourCreateProcessWithDllsW`) and `LD_PRELOAD` on Linux. Workspace
+provisioning for this arm should be ≈0 because the shim hooks the
+running process's filesystem syscalls and forwards them to the AgentFS
+daemon over the named pipe / Unix socket — no FUSE mount or kernel-side
+filesystem registration is performed at provisioning time. Eager
+upperization runs lazily on first write (see
+`agentfs-core/src/vfs.rs::eager_upperize_for_write`).
 
 ### Required toolchain
 
