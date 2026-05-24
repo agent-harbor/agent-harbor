@@ -8,6 +8,11 @@ use ah_activation_store::{
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+// `std::os::fd` is Unix-only; this trait is only used by the cfg(unix)-gated
+// tests below (the AgentFS-FUSE/interpose/snapshot-daemon Linux tests). Gating
+// the import lets the file compile on Windows so the WinFsp-payload and
+// FSKit-defer tests above can still run there.
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;

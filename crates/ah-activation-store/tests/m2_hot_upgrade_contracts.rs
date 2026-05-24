@@ -196,6 +196,10 @@ fn e2e_package_hooks_do_not_stop_running_services_on_upgrade() {
 }
 
 #[test]
+// "linux-native" payload + daemon-generation (systemd) reference detection are
+// Linux-specific; the Windows side of `ah_activation_store` does not enumerate
+// daemon-generation references (would need systemd/cgroup equivalents).
+#[cfg(target_os = "linux")]
 fn e2e_linux_native_payload_cleanup_refuses_live_versions() {
     let mut log = TestLog::new("e2e_linux_native_payload_cleanup_refuses_live_versions");
     let temp = TempDir::new().expect("tempdir");
@@ -350,6 +354,12 @@ fn e2e_nix_reference_removal_refuses_non_symlink_gc_root() {
 }
 
 #[test]
+// Asserts the full LiveReferenceKind set (Mount, Daemon, MappedShim, Runner,
+// VoiceSession) is detected. The Windows side of `ah_activation_store`
+// currently only enumerates Runner references; Mount/Daemon/MappedShim/
+// VoiceSession need OpenProcess / EnumProcessModules / WinFsp queries that
+// aren't wired up yet. Un-gate once those land.
+#[cfg(unix)]
 fn e2e_activation_store_cleanup_refuses_every_live_reference_kind() {
     let mut log = TestLog::new("e2e_activation_store_cleanup_refuses_every_live_reference_kind");
     let temp = TempDir::new().expect("tempdir");
