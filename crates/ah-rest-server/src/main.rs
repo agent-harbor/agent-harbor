@@ -79,6 +79,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    config = config.with_auth_env_fallbacks(
+        std::env::var("AH_JWT_SECRET").ok(),
+        std::env::var("AH_API_KEY").ok(),
+    );
+
     tracing::info!(
         bind_addr = %config.bind_addr,
         acp_enabled = config.acp.enabled,

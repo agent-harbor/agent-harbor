@@ -140,8 +140,24 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         || path.starts_with("/docs/")
         || path == "/openapi.json"
         || path == "/api/v1/openapi.json"
+        // Hosted platform public discovery and auth start routes.
+        || path == "/"
+        || path == "/api/v1/platform/capabilities"
+        || path == "/api/v1/auth/signup"
+        || path == "/api/v1/auth/signin"
+        || path == "/api/v1/auth/oauth/github"
+        || path == "/api/v1/auth/passkeys/authentication/options"
+        || path == "/api/v1/auth/passkeys/authentication/verify"
+        || is_public_sso_path(path)
         // Mock control for E2E tests
         || path.starts_with("/__mock__")
+}
+
+fn is_public_sso_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/auth/sso/") else {
+        return false;
+    };
+    rest.ends_with("/oidc/start") || rest.ends_with("/saml/start") || rest.ends_with("/saml/acs")
 }
 
 /// Resolve TenantContext from request based on deployment mode.

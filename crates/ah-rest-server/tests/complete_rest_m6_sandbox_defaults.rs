@@ -116,6 +116,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         manager_thinking_assistants: Arc::new(
             ah_rest_server::state::ManagerThinkingAssistantStore::new(),
         ),
+        hosted_platform: Arc::new(ah_rest_server::state::HostedPlatformStore::new()),
     };
 
     let server = Server::with_state(config, state).await?;
