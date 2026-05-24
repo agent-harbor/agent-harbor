@@ -16,10 +16,13 @@
 #   - Modular dependency management
 #
 # Contents:
-#   /usr/bin/codex              - OpenAI Codex CLI
-#   /usr/bin/codex-acp          - Codex with ACP support
-#   /usr/bin/claude-code-acp    - Claude Code with ACP support (Node.js)
-#   /usr/lib/agent-harbor/claude-code-acp/ - Claude Code npm package
+#   /usr/bin/codex              - Stable launcher for activated payload
+#   /usr/bin/codex-acp          - Stable launcher for activated payload
+#   /usr/bin/claude-code-acp    - Stable launcher for activated payload
+#   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
+#                                Versioned package-source AI tool binaries
+#   /usr/lib/agent-harbor/pkg/${VERSION}/lib/agent-harbor/claude-code-acp/
+#                                Versioned Claude Code npm package
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-ai-tools.yaml -p deb -t dist/
@@ -53,21 +56,39 @@ recommends:
 
 # Package contents
 contents:
-  # AI coding assistants (ELF binaries)
-  - src: ${BINDIR}/codex
+  # Stable launchers. These resolve /var/lib/agent-harbor/current first and
+  # fall back to the versioned package-source payload for bootstrap.
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/codex
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/codex-acp
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/codex-acp
     file_info:
       mode: 0755
 
-  # claude-code-acp (Node.js wrapper script)
-  # Requires nodejs to be installed. Uses system Node.js via /usr/bin/env node.
-  - src: ${BINDIR}/claude-code-acp
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/claude-code-acp
+    file_info:
+      mode: 0755
+
+  # AI coding assistants (ELF binaries), staged as versioned package source.
+  - src: ${BINDIR}/codex
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/codex
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/codex-acp
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/codex-acp
+    file_info:
+      mode: 0755
+
+  # claude-code-acp (Node.js wrapper script), staged as versioned package
+  # source. Requires nodejs to be installed. Uses system Node.js via
+  # /usr/bin/env node.
+  - src: ${BINDIR}/claude-code-acp
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/claude-code-acp
     file_info:
       mode: 0755
 
@@ -75,7 +96,7 @@ contents:
   # Note: For tree type, nfpm uses default directory permissions (0755).
   # File mode specified applies to regular files only.
   - src: ${LIBDIR}/claude-code-acp
-    dst: /usr/lib/agent-harbor/claude-code-acp
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/lib/agent-harbor/claude-code-acp
     type: tree
     file_info:
       mode: 0644

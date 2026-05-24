@@ -1,0 +1,42 @@
+#!/bin/sh
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Stable launcher for nFPM packages. Package-managed payloads are staged under
+# /usr/lib/agent-harbor/pkg/<version>/bin, while activated payloads live under
+# /var/lib/agent-harbor/versions/<version>/bin. Long-running daemons and
+# runners must execute from a versioned payload, never from a package manager
+# path that can be overwritten during upgrade.
+
+set -eu
+
+tool="$(basename "$0")"
+store="${AH_ACTIVATION_STORE:-/var/lib/agent-harbor}"
+
+if [ -x "${store}/current/bin/${tool}" ]; then
+  exec "${store}/current/bin/${tool}" "$@"
+fi
+
+if [ -f "${store}/current.json" ]; then
+  current_version="$(
+    sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+      "${store}/current.json" | head -n 1
+  )"
+  if [ -n "${current_version:-}" ] && [ -x "${store}/versions/${current_version}/bin/${tool}" ]; then
+    exec "${store}/versions/${current_version}/bin/${tool}" "$@"
+  fi
+fi
+
+pkg_root="${AH_PACKAGE_SOURCE_ROOT:-/usr/lib/agent-harbor/pkg}"
+latest_payload="$(
+  find "$pkg_root" -mindepth 3 -maxdepth 3 -path "*/bin/${tool}" -type f -perm -111 2>/dev/null |
+    sort |
+    tail -n 1
+)"
+
+if [ -n "${latest_payload:-}" ]; then
+  exec "$latest_payload" "$@"
+fi
+
+printf 'agent-harbor launcher: no activated or package payload for %s\n' "$tool" >&2
+exit 127

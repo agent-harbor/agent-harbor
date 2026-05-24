@@ -78,6 +78,13 @@ mac:
   # whose source file doesn't exist, so both arch entries can coexist.
   # Built by: just build-cli-darwin-arm64 (or build-cli-darwin-x64)
   extraResources:
+    # Stable CLI launcher. It resolves the activated payload in
+    # ~/Library/Application Support/Agent Harbor/current before falling back to
+    # the app bundle source for bootstrap.
+    - from: build-resources/ah-macos-launcher.sh
+      to: cli/ah-launcher
+      filter:
+        - '**/*'
     # M3: ah-lib standard library (review agents, skills, agent prompts, workflows)
     - from: ../ah-lib
       to: ah-lib
@@ -355,6 +362,24 @@ linux:
         - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/llm-api-proxy
       to: cli/llm-api-proxy
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-unknown-linux-gnu/release/agentfs-fuse
+      to: cli/agentfs-fuse
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/agentfs-fuse
+      to: cli/agentfs-fuse
+      filter:
+        - '**/*'
+    # Sandbox tools: portable helper binaries/libraries used by sandboxed
+    # sessions when package activation copies the Electron payload.
+    - from: ../nix-out/sandbox-tools/bin
+      to: sandbox-tools/bin
+      filter:
+        - '**/*'
+    - from: ../nix-out/sandbox-tools/lib
+      to: sandbox-tools/lib
       filter:
         - '**/*'
   maintainer: Agent Harbor Team <support@agent-harbor.com>

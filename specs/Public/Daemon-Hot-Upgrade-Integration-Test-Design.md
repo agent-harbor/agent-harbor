@@ -303,6 +303,64 @@ The platform package tests prove the component stance from `Packaging.md`:
 - Docker: the in-place hot-upgrade command reports that Docker deployments need
   rolling replacement or host-side runners.
 
+M5 makes this matrix executable in
+`crates/ah-activation-store/tests/m5_platform_package_matrix.rs`. Each test
+uses the shared activation-store cleanup model from M2/M4, writes a unique
+`target/test-logs/ah-activation-store/<test>-<pid>-<nonce>.log`, and keeps
+static packaging assertions paired with a side-by-side activation simulation.
+Static text/config checks are used only to verify that package sources and
+installer documentation still advertise the same contract the activation store
+executes.
+
+- `e2e_native_linux_nfpm_package_contract_stages_versioned_payloads` reads the
+  real nFPM manifests and hook scripts. It asserts native Linux package
+  manifests stage runner-capable payloads under versioned
+  `/usr/lib/agent-harbor/pkg/${VERSION}` package-source roots, install only
+  stable launchers under `/usr/bin`, keep `ah-lib` in the versioned source root,
+  and do not stop or restart services during upgrade hooks. It then stages two
+  native Linux activation roots under `/var/lib/agent-harbor/versions`, records
+  daemon, runner, mount, and `ah-lib` references against N, activates N+1, and
+  proves cleanup refuses N until all live references are removed.
+- `e2e_macos_app_upgrade_activates_side_by_side_payload` stages app-bundle
+  package sources for N and N+1, activates user and privileged payloads into the
+  macOS support-directory layouts, and records live runner plus privileged mount
+  references against N. The test replaces the package-source app bundle with
+  N+1, proves the active N payload bytes remain unchanged, selects N+1 for new
+  launches, and refuses cleanup until live references drain. It also asserts
+  the Homebrew cask and `install/install-native.sh` no longer claim that
+  `/Applications/Agent Harbor.app/Contents/Resources/cli/ah` is the hot-upgrade
+  runtime path; they must point at a stable launcher/current pointer or document
+  the remaining gap.
+- `e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets` stages
+  Windows NSIS/MSI package-source resources containing `cli/ah.exe`,
+  `ah_sandbox_interpose_shim.dll`, `agentfs-winfsp-host.exe`, Whisper, and
+  Piper assets, then activates N and N+1 into the ProgramData-style store. It
+  records live references for a locked CLI, mapped DLL, WinFsp host, Whisper
+  model, and Piper model under N, activates N+1, and proves neither installer
+  source replacement nor cleanup mutates the locked N payload. The static half
+  asserts the NSIS and MSI WinFsp prerequisite checks remain wired in.
+- `e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers` parses the
+  actual `electron-app/electron-builder.yml` platform blocks and requires the
+  activation-source resources needed by daemon and runner payloads:
+  `ah-lib`, CLI `ah`, `llm-api-proxy`, daemon/helper binaries, WinFsp host,
+  Windows interpose DLL, macOS sandbox tools, macOS FSKit extension resources,
+  and Windows voice models. This test is intentionally structural rather than
+  substring-only: each required `to:` path must appear in the correct platform
+  block.
+- `e2e_docker_upgrade_strategy_requires_rolling_replacement` verifies Docker
+  packaging is documented as immutable-image replacement, not in-place daemon
+  hot upgrade. The test checks `Packaging.md`, `packaging/docker/README.md`,
+  and `docker-compose.yml` for the rolling replacement or host-side runner
+  stance, then simulates a container image root as an immutable external
+  payload: cleanup can be blocked by live references, but Agent Harbor does not
+  manage an in-place current pointer inside a running container.
+- `e2e_portable_and_appimage_side_by_side_upgrade` stages portable tarball and
+  AppImage extraction roots side by side, records live runner references against
+  N, moves a current pointer to N+1, and proves cleanup refuses the active N
+  root. It also documents and tests the negative boundary: if a portable or
+  AppImage payload is overwritten in the same live extraction path, the
+  side-by-side guarantee is void and the package contract must say so.
+
 ## Assertions
 
 The hot-upgrade suite must assert all of the following:

@@ -27,7 +27,10 @@ cask "agent-harbor" do
 
   app "Agent Harbor.app"
 
-  binary "#{appdir}/Agent Harbor.app/Contents/Resources/cli/ah-#{arch arm: 'arm64', intel: 'x64'}",
+  # This is a stable launcher, not the runner payload. It resolves the active
+  # version under ~/Library/Application Support/Agent Harbor/current before
+  # falling back to the app bundle source for first-launch bootstrap.
+  binary "#{appdir}/Agent Harbor.app/Contents/Resources/cli/ah-launcher",
          target: "ah"
 
   postflight do

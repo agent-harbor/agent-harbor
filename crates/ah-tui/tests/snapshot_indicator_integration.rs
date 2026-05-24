@@ -66,7 +66,12 @@ const CODEX_ALL_EVENTS_PROMPT: &str = "Create a data validation module for the p
 const CURSOR_ALL_EVENTS_PROMPT: &str =
     "Create a file named test.txt with content hello, then update it to hello cursor";
 const OPENCODE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
-const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(240);
+// Keep this below the nextest timeout so headless validation failures return
+// artifact paths and cleanup instead of being killed by the test harness.
+const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(210);
+const HEADLESS_OUTPUT_PUMP_IDLE_MS: u64 = 50;
+const HEADLESS_OUTPUT_PUMP_MAX_WAIT: Duration = Duration::from_millis(500);
+const HEADLESS_CHILD_EXIT_VALIDATION_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkspaceBinary {
@@ -2869,6 +2874,25 @@ async fn wait_for_headless_structural_snapshot_validation(
     }
 }
 
+fn headless_artifact_for_failure(label: &str, path: Option<&Path>) -> String {
+    let Some(path) = path else {
+        return format!("{label}: <not configured>");
+    };
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    format!("{label}: {} ({size} bytes)", path.display())
+}
+
+fn headless_validation_diagnostics(h: &mut TestHarness) -> String {
+    let child_alive = h.recorder.child_is_alive();
+    let screen = h.recorder.screen_text();
+    format!(
+        "{}\n{}\nchild_alive={child_alive}\ncurrent screen prefix:\n{}",
+        headless_artifact_for_failure("AHR recording", h.recording_path.as_deref()),
+        headless_artifact_for_failure("trace log", h.trace_log_path.as_deref()),
+        screen_prefix(&screen, 1000),
+    )
+}
+
 async fn wait_for_headless_structural_snapshot_validation_with_output_pump(
     agent_name: &str,
     h: &mut TestHarness,
@@ -2887,10 +2911,41 @@ async fn wait_for_headless_structural_snapshot_validation_with_output_pump(
     })?;
     let trace_log_path = h.trace_log_path.clone();
     let deadline = Instant::now() + timeout;
+    let mut child_closed_at: Option<Instant> = None;
+    let mut bounded_drain_count = 0usize;
 
     loop {
-        if let Err(err) = h.recorder.drain_output(50).await {
-            eprintln!("headless structural validation output drain failed: {err:#}");
+        let drain = h
+            .recorder
+            .drain_output_bounded(HEADLESS_OUTPUT_PUMP_IDLE_MS, HEADLESS_OUTPUT_PUMP_MAX_WAIT)
+            .await;
+        let reached_idle = match drain {
+            Ok(drain) => {
+                if drain.reached_idle {
+                    bounded_drain_count = 0;
+                } else {
+                    bounded_drain_count += 1;
+                }
+                drain.reached_idle
+            }
+            Err(err) => {
+                bounded_drain_count = 0;
+                eprintln!("headless structural validation output drain failed: {err:#}");
+                true
+            }
+        };
+
+        let child_alive = h.recorder.child_is_alive();
+        if child_alive {
+            child_closed_at = None;
+        } else {
+            child_closed_at.get_or_insert_with(Instant::now);
+        }
+
+        if !reached_idle && !child_alive {
+            // The child closed while the PTY was still busy. Give the recorder
+            // a short grace period to flush the final AHR and trace writes.
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         let result = validate_headless_structural_snapshot(
@@ -2905,11 +2960,26 @@ async fn wait_for_headless_structural_snapshot_validation_with_output_pump(
         match result {
             Ok(()) => return Ok(()),
             Err(err) if Instant::now() >= deadline => {
+                let diagnostics = headless_validation_diagnostics(h);
                 anyhow::bail!(
-                    "timed out after {:?} waiting for headless {} recording {} to pass structural snapshot validation while draining output: {err:#}",
+                    "timed out after {:?} waiting for headless {} recording {} to pass structural snapshot validation while draining output: {err:#}\n{}\nbounded_output_drains_without_idle={bounded_drain_count}",
                     timeout,
                     agent_name,
-                    recording_path.display()
+                    recording_path.display(),
+                    diagnostics,
+                );
+            }
+            Err(err)
+                if child_closed_at.is_some_and(|closed_at| {
+                    closed_at.elapsed() >= HEADLESS_CHILD_EXIT_VALIDATION_GRACE
+                }) =>
+            {
+                let diagnostics = headless_validation_diagnostics(h);
+                anyhow::bail!(
+                    "headless {} child exited before recording {} passed structural snapshot validation: {err:#}\n{}\nbounded_output_drains_without_idle={bounded_drain_count}",
+                    agent_name,
+                    recording_path.display(),
+                    diagnostics,
                 );
             }
             Err(_) => {
@@ -5613,7 +5683,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             "{} runs headless in non-interactive mode; validating AHR/trace output directly",
             agent_name
         );
-        wait_for_headless_structural_snapshot_validation_with_output_pump(
+        let result = wait_for_headless_structural_snapshot_validation_with_output_pump(
             &agent_name,
             &mut h,
             expected_min_snapshots,
@@ -5621,14 +5691,16 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             recording_position_validation,
             HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
         )
-        .await?;
-        validate_transparent_recording_if_needed(
-            transparent_request_capture,
-            &agent_name,
-            h.recording_path.as_deref(),
-        )?;
+        .await
+        .and_then(|()| {
+            validate_transparent_recording_if_needed(
+                transparent_request_capture,
+                &agent_name,
+                h.recording_path.as_deref(),
+            )
+        });
         h.shutdown().await;
-        return Ok(());
+        return result;
     }
 
     // Wait for TUI to render with status bar visible.
@@ -5642,7 +5714,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 "{} produced no live viewer render in non-interactive mode; validating AHR/trace output directly: {err:#}",
                 agent_name
             );
-            wait_for_headless_structural_snapshot_validation(
+            let result = wait_for_headless_structural_snapshot_validation(
                 &agent_name,
                 h.recording_path.as_deref(),
                 h.trace_log_path.as_deref(),
@@ -5651,14 +5723,16 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 recording_position_validation,
                 HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
             )
-            .await?;
-            validate_transparent_recording_if_needed(
-                transparent_request_capture,
-                &agent_name,
-                h.recording_path.as_deref(),
-            )?;
+            .await
+            .and_then(|()| {
+                validate_transparent_recording_if_needed(
+                    transparent_request_capture,
+                    &agent_name,
+                    h.recording_path.as_deref(),
+                )
+            });
             h.shutdown().await;
-            return Ok(());
+            return result;
         }
     };
 
@@ -5670,7 +5744,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 "{} exited before a live viewer status bar; validating AHR/trace output directly",
                 agent_name
             );
-            wait_for_headless_structural_snapshot_validation(
+            let result = wait_for_headless_structural_snapshot_validation(
                 &agent_name,
                 h.recording_path.as_deref(),
                 h.trace_log_path.as_deref(),
@@ -5679,14 +5753,16 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 recording_position_validation,
                 HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
             )
-            .await?;
-            validate_transparent_recording_if_needed(
-                transparent_request_capture,
-                &agent_name,
-                h.recording_path.as_deref(),
-            )?;
+            .await
+            .and_then(|()| {
+                validate_transparent_recording_if_needed(
+                    transparent_request_capture,
+                    &agent_name,
+                    h.recording_path.as_deref(),
+                )
+            });
             h.shutdown().await;
-            return Ok(());
+            return result;
         }
 
         // Check if the agent is not yet implemented or exited with an error

@@ -210,6 +210,7 @@ build_package() {
   local BINDIR="${staging_dir}/bin"
   local LIBDIR="${staging_dir}/lib"
   local SCRIPTS_DIR="${PROJECT_ROOT}/packaging/nfpm/scripts"
+  local LAUNCHER_DIR="${PROJECT_ROOT}/packaging/nfpm/launchers"
   local SYSTEMD_DIR="${PROJECT_ROOT}/packaging/systemd"
   # M3: ah-lib standard library directory
   local AHLIB_DIR="${PROJECT_ROOT}/ah-lib"
@@ -226,6 +227,7 @@ build_package() {
     -e "s|\${BINDIR}|${BINDIR}|g" \
     -e "s|\${LIBDIR}|${LIBDIR}|g" \
     -e "s|\${SCRIPTS_DIR}|${SCRIPTS_DIR}|g" \
+    -e "s|\${LAUNCHER_DIR}|${LAUNCHER_DIR}|g" \
     -e "s|\${SYSTEMD_DIR}|${SYSTEMD_DIR}|g" \
     -e "s|\${AHLIB_DIR}|${AHLIB_DIR}|g" \
     -e "s|\${ELECTRON_DIR}|${ELECTRON_DIR}|g" \

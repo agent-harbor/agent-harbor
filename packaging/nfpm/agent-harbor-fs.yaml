@@ -7,7 +7,9 @@
 # Use this package when you only need FUSE mount support for agent workspaces.
 #
 # Contents:
-#   /usr/bin/agentfs-fuse - FUSE filesystem host for mounting agent workspaces
+#   /usr/bin/agentfs-fuse - Stable launcher for activated payload
+#   /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse
+#                          Versioned package-source FUSE host
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-fs.yaml -p deb -t dist/
@@ -40,8 +42,13 @@ depends:
 
 # Package contents
 contents:
-  - src: ${BINDIR}/agentfs-fuse
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/agentfs-fuse
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/agentfs-fuse
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse
     file_info:
       mode: 0755
 

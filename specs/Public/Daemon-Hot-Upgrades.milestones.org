@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M5 platform package matrix work.
+  :next_steps: Start M6 rollback, cleanup, and final production gate work.
   :last_updated: 2026-05-24
-  :current_milestone: M5
-  :executive_summary: M4 is complete for filesystem, sandbox, and privileged-helper upgrade safety. Linux FUSE mount survival is covered with the already-running worktree daemon, while WinFsp and FSKit are covered as side-by-side activation-store/package-layout contracts pending native platform CI for driver hot-swap claims.
+  :current_milestone: M6
+  :executive_summary: M5 is complete for the platform package matrix. Native Linux nFPM, macOS app/cask, Windows NSIS/MSI, Electron payload, Docker, portable, and AppImage package contracts now have activation-store-backed tests; remaining production work is wiring real installer activation commands and native platform CI beyond the side-by-side simulations.
   :END:
 
 * Introduction
@@ -507,38 +507,81 @@
 
 ** M5: Platform Package Matrix
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :END:
 
    Prove each supported package format follows its documented upgrade stance.
 
 *** Deliverables
-    - [ ] Add native Linux package contract tests for nFPM outputs and scripts.
-    - [ ] Add macOS app/cask activation tests that do not delete active bundles or activated payloads.
-    - [ ] Add Windows NSIS/MSI activation tests for locked EXE, DLL, voice model, and WinFsp prerequisite behavior.
-    - [ ] Add Docker tests or command behavior proving in-place hot upgrade is outside the Docker guarantee.
-    - [ ] Add portable/AppImage side-by-side extraction tests where applicable.
+    - [X] Add native Linux package contract tests for nFPM outputs and scripts.
+    - [X] Add macOS app/cask activation tests that do not delete active bundles or activated payloads.
+    - [X] Add Windows NSIS/MSI activation tests for locked EXE, DLL, voice model, and WinFsp prerequisite behavior.
+    - [X] Add Docker tests or command behavior proving in-place hot upgrade is outside the Docker guarantee.
+    - [X] Add portable/AppImage side-by-side extraction tests where applicable.
 
 *** Verification
     - test_name: e2e_macos_app_upgrade_activates_side_by_side_payload
       description: Proves macOS app upgrades stage CLI and privileged helper payloads into versioned support directories before cleanup.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
     - test_name: e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets
       description: Proves Windows upgrades activate side-by-side and do not overwrite locked CLI, DLL, Whisper, or Piper files.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
     - test_name: e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers
       description: Verifies Electron bundles contain every source payload needed for activation on macOS, Linux, and Windows.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
     - test_name: e2e_docker_upgrade_strategy_requires_rolling_replacement
       description: Proves Docker deployments do not advertise in-place daemon hot upgrade without host-side runners.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
     - test_name: e2e_portable_and_appimage_side_by_side_upgrade
       description: Proves portable/AppImage upgrades require side-by-side paths or report that overwriting live paths voids the guarantee.
-      status: pending
+      status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
 
 *** Implementation Details
-    Pending.
+    M5 adds `crates/ah-activation-store/tests/m5_platform_package_matrix.rs`
+    with six executable package-matrix contracts. The tests follow the M2/M4
+    `TestLog` pattern: each test writes a unique log file under
+    `target/test-logs/ah-activation-store/`, emits minimal success output, and
+    includes the log path in failure messages.
+
+    Native Linux package coverage parses the real nFPM YAML manifests with
+    `serde_yaml`, asserts `/usr/bin/*` entries are stable launchers, and asserts
+    runner-capable payloads stage under
+    `/usr/lib/agent-harbor/pkg/${VERSION}/`. The same test executes the real
+    nFPM `preremove.sh` and `postinstall.sh` with a fake `systemctl` and proves
+    upgrade hooks do not stop or restart services. It then stages native Linux
+    activation roots under `/var/lib/agent-harbor/versions`, activates N+1, and
+    proves daemon, runner, mount, and `ah-lib` live references block cleanup of
+    N.
+
+    macOS coverage stages app-bundle package sources separately from user and
+    privileged activation stores, moves the old app bundle aside instead of
+    deleting it, activates N+1, and proves live N user/privileged payloads
+    remain unchanged and block cleanup. The cask and native installer now point
+    the CLI at `ah-launcher`, a short launcher that resolves the
+    support-directory current pointer before falling back to the app bundle
+    source for bootstrap.
+
+    Windows coverage stages NSIS/MSI-style installer resources, opens simulated
+    locked payload files for `cli/ah.exe`, the interpose DLL, the WinFsp host,
+    Whisper, and Piper voice assets, records live references for each, activates
+    N+1, and proves the old payload bytes are unchanged and cleanup is refused.
+    The same test asserts the NSIS include and MSI `msiProjectCreated` WinFsp
+    prerequisite checks remain wired.
+
+    Electron payload coverage structurally parses `electron-builder.yml` and
+    requires macOS, Linux, and Windows activation-source resources: `ah-lib`,
+    CLI/proxy/daemon/helper payloads, WinFsp host, Windows interpose DLL,
+    macOS/Linux sandbox tools, macOS FSKit extension resources, and Windows
+    voice models. The test also stages a combined Electron activation root and
+    proves live payload references block cleanup.
+
+    Docker coverage documents and tests the immutable-image boundary:
+    Docker deployments are not in-place daemon hot upgrades. The supported
+    package stance is rolling replacement or host-side runners. Portable and
+    AppImage coverage stages side-by-side roots, moves a current manifest to
+    N+1, blocks cleanup of live N roots, and verifies same-path overwrite is
+    detected and documented as voiding the hot-upgrade guarantee.
 
 *** Key Source Files
     - packaging/nfpm - Native Linux package manifests and hooks.
@@ -546,11 +589,17 @@
     - electron-app/electron-builder.yml - Electron packaging matrix.
     - install - Native install scripts.
     - packaging/docker - Docker packaging behavior.
+    - crates/ah-activation-store/tests/m5_platform_package_matrix.rs - M5 package-matrix contract tests.
+    - packaging/nfpm/launchers/agent-harbor-launcher - Native Linux stable launcher for nFPM packages.
+    - electron-app/build-resources/ah-macos-launcher.sh - macOS stable CLI launcher resource.
 
 *** Outstanding Tasks
-    - [ ] Add format-specific fake roots and service-manager simulators.
-    - [ ] Add Windows locked-file process fixture.
-    - [ ] Add macOS package activation fixture.
+    - [X] Add format-specific fake roots and service-manager simulators.
+    - [X] Add Windows locked-file process fixture.
+    - [X] Add macOS package activation fixture.
+    - [ ] Wire production native Linux postinstall activation from `/usr/lib/agent-harbor/pkg/<version>` into `/var/lib/agent-harbor/versions`.
+    - [ ] Wire production macOS and Windows installer/app activation commands to copy package-source payloads into their activation stores before launching long-lived daemons or runners.
+    - [ ] Add native Windows NSIS/MSI and macOS app/cask CI runs before extending M5 beyond side-by-side activation-store simulations.
 
 ** M6: Rollback, Cleanup, and Final Production Gate
    :PROPERTIES:

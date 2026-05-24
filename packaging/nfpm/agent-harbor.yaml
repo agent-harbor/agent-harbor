@@ -16,12 +16,16 @@
 # AI tools (codex, codex-acp, claude-code-acp) are no longer bundled directly.
 #
 # Contents:
-#   /usr/bin/ah                        - Agent Harbor CLI (musl static)
-#   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon (musl static)
-#   /usr/bin/llm-api-proxy             - LLM API proxy (musl static)
-#   /usr/bin/agentfs-fuse              - FUSE filesystem host (musl static)
-#   /usr/share/agent-harbor/ah-lib/    - Standard library (review agents, skills, prompts)
-#   /opt/agent-harbor/electron/        - Electron app (when ELECTRON_DIR is set)
+#   /usr/bin/ah                        - Stable launcher for activated payload
+#   /usr/bin/ah-fs-snapshots-daemon    - Stable launcher for activated payload
+#   /usr/bin/llm-api-proxy             - Stable launcher for activated payload
+#   /usr/bin/agentfs-fuse              - Stable launcher for activated payload
+#   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
+#                                        Versioned package-source binaries
+#   /usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/ah-lib/
+#                                        Standard library (review agents, skills, prompts)
+#   /usr/lib/agent-harbor/pkg/${VERSION}/opt/agent-harbor/electron/
+#                                        Electron app (when ELECTRON_DIR is set)
 #
 # Dependencies (installed automatically):
 #   agent-harbor-ai-tools              - AI coding assistants (codex, codex-acp, claude-code-acp)
@@ -89,24 +93,48 @@ recommends:
 
 # Package contents
 contents:
-  # Agent Harbor binaries
-  - src: ${BINDIR}/ah
+  # Stable launchers. These are intentionally tiny and replaceable; long-lived
+  # daemons and runners execute from /var/lib/agent-harbor/current or the
+  # versioned package-source fallback below.
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/ah
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/ah-fs-snapshots-daemon
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/ah-fs-snapshots-daemon
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/llm-api-proxy
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/llm-api-proxy
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/agentfs-fuse
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/agentfs-fuse
+    file_info:
+      mode: 0755
+
+  # Versioned package source copied by activation into
+  # /var/lib/agent-harbor/versions/${VERSION}/.
+  - src: ${BINDIR}/ah
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/ah
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/ah-fs-snapshots-daemon
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/ah-fs-snapshots-daemon
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/llm-api-proxy
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/llm-api-proxy
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/agentfs-fuse
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse
     file_info:
       mode: 0755
 
@@ -118,14 +146,14 @@ contents:
 
   # M2: ah-lib standard library (review agents, skills, agent prompts, workflows)
   - src: ${AHLIB_DIR}/
-    dst: /usr/share/agent-harbor/ah-lib/
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/ah-lib/
     type: tree
 
   # M2: Electron app assets (browser-use and desktop GUI)
   # ELECTRON_DIR should point to the built electron-app output directory.
   # When building without Electron assets, set ELECTRON_DIR to an empty directory.
   - src: ${ELECTRON_DIR}/
-    dst: /opt/agent-harbor/electron/
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/opt/agent-harbor/electron/
     type: tree
 
   # M2: Desktop entry for Electron app

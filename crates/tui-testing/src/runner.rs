@@ -188,6 +188,16 @@ pub struct TuiTestRunner {
     exit_rx: tokio::sync::mpsc::UnboundedReceiver<i32>,
 }
 
+/// Result of a bounded PTY output drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainOutputResult {
+    /// Number of bytes processed into the terminal parser.
+    pub bytes: usize,
+    /// `true` when the drain ended because the PTY went idle or closed.
+    /// `false` when the caller-provided elapsed-time bound was reached first.
+    pub reached_idle: bool,
+}
+
 impl TuiTestRunner {
     /// Spawn a TUI test runner from a builder configuration
     async fn spawn_from_builder(builder: TestedTerminalProgram) -> Result<Self> {
@@ -493,6 +503,61 @@ impl TuiTestRunner {
             }
         }
         Ok(total)
+    }
+
+    /// Drain PTY output until the stream goes idle or `max_wait` elapses.
+    ///
+    /// This variant is useful for polling loops that must continue doing
+    /// out-of-band validation even when a child process produces continuous
+    /// output and never leaves the regular [`Self::drain_output`] idle gap.
+    pub async fn drain_output_bounded(
+        &mut self,
+        idle_ms: u64,
+        max_wait: Duration,
+    ) -> Result<DrainOutputResult> {
+        let idle = Duration::from_millis(idle_ms);
+        let deadline = tokio::time::Instant::now() + max_wait;
+        let mut total = 0;
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(DrainOutputResult {
+                    bytes: total,
+                    reached_idle: false,
+                });
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            let read_wait = idle.min(remaining);
+            let limited_by_deadline = read_wait < idle;
+            let mut buf = [0u8; 8192];
+
+            match tokio::time::timeout(read_wait, self.session.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    return Ok(DrainOutputResult {
+                        bytes: total,
+                        reached_idle: true,
+                    });
+                }
+                Err(_) if limited_by_deadline => {
+                    return Ok(DrainOutputResult {
+                        bytes: total,
+                        reached_idle: false,
+                    });
+                }
+                Err(_) => {
+                    return Ok(DrainOutputResult {
+                        bytes: total,
+                        reached_idle: true,
+                    });
+                }
+                Ok(Ok(n)) => {
+                    self.vt100_parser.process(&buf[..n]);
+                    total += n;
+                }
+            }
+        }
     }
 
     /// Wait for the TUI to render visible content, polling up to `max_wait_ms`.

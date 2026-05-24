@@ -372,18 +372,13 @@ install_macos() {
   local dmg_url
   dmg_url=$(get_macos_dmg_url "$arch")
 
-  # Map architecture to electron-builder convention for CLI binary path
-  local electron_arch
-  case "$arch" in
-  arm64) electron_arch="arm64" ;;
-  x86_64) electron_arch="x64" ;;
-  esac
-
   local commands="brew install tmux
 curl -fsSL ${dmg_url} -o /tmp/AgentHarbor.dmg
 hdiutil attach /tmp/AgentHarbor.dmg
-cp -R 'Agent Harbor.app' /Applications/
-ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-${electron_arch}' /usr/local/bin/ah"
+cp -R 'Agent Harbor.app' '/Applications/Agent Harbor.app.new'
+mv '/Applications/Agent Harbor.app' '/Applications/Agent Harbor.app.previous.<timestamp>' || true
+mv '/Applications/Agent Harbor.app.new' '/Applications/Agent Harbor.app'
+ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-launcher' /usr/local/bin/ah"
 
   if ! confirm_package_manager_install "macOS" "macOS native installer (DMG app bundle + Homebrew tmux)" "$commands"; then
     warn "macOS installation declined by user"
@@ -432,28 +427,36 @@ ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-${electron_arch
   local app_name
   app_name=$(basename "$app_path")
   local dest="/Applications/${app_name}"
+  local staged_dest="${dest}.new.$$"
+  local previous_dest="${dest}.previous.$(date +%Y%m%d%H%M%S)"
 
   info "Installing ${app_name} to /Applications/..."
-  if [[ -d "$dest" ]]; then
-    info "Removing existing installation..."
-  fi
+  [[ -d "$dest" ]] && info "Moving existing app bundle aside for deferred cleanup..."
 
   local SUDO
   SUDO=$(maybe_sudo)
   if [[ -w "/Applications" ]]; then
-    rm -rf "$dest"
-    cp -R "$app_path" "$dest"
+    rm -rf "$staged_dest"
+    cp -R "$app_path" "$staged_dest"
+    if [[ -d "$dest" ]]; then
+      mv "$dest" "$previous_dest"
+    fi
+    mv "$staged_dest" "$dest"
   else
     ensure_privileges
-    ${SUDO} rm -rf "$dest"
-    ${SUDO} cp -R "$app_path" "$dest"
+    ${SUDO} rm -rf "$staged_dest"
+    ${SUDO} cp -R "$app_path" "$staged_dest"
+    if [[ -d "$dest" ]]; then
+      ${SUDO} mv "$dest" "$previous_dest"
+    fi
+    ${SUDO} mv "$staged_dest" "$dest"
   fi
 
   info "Unmounting DMG..."
   hdiutil detach "$mount_point" -quiet || true
 
   # Create CLI symlink
-  local cli_bin="${dest}/Contents/Resources/cli/ah-${electron_arch}"
+  local cli_bin="${dest}/Contents/Resources/cli/ah-launcher"
   local symlink_dir="/usr/local/bin"
 
   if [[ -f "$cli_bin" ]]; then
@@ -473,7 +476,7 @@ ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-${electron_arch
       ensure_privileges
       ${SUDO} ln -sf "$cli_bin" "${symlink_dir}/ah"
     fi
-    info "Symlinked ah → ${cli_bin}"
+    info "Symlinked ah to stable launcher at ${cli_bin}"
   else
     warn "CLI binary not found at ${cli_bin} — skipping symlink"
   fi

@@ -98,7 +98,7 @@ pub mod runner;
 #[path = "runner_stub.rs"]
 pub mod runner;
 
-pub use runner::{TestedTerminalProgram, TuiTestRunner};
+pub use runner::{DrainOutputResult, TestedTerminalProgram, TuiTestRunner};
 pub mod protocol;
 
 #[cfg(all(test, unix))]

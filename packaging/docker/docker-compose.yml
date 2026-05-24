@@ -20,6 +20,12 @@
 #   - (default): Runs the WebUI on port 3000
 #   - cli: For running one-off CLI commands
 #
+# Upgrade strategy:
+#   Docker images are immutable package sources. Do not run in-place hot
+#   upgrades inside a live container. Roll out a new image with rolling
+#   replacement, or keep long-running Agent Harbor runners on the host and use
+#   containers only for replaceable service processes.
+#
 # Environment variables:
 #   - AH_DATA_DIR: Host directory for persistent data (default: ./ah-data)
 #   - AH_PORT: Port to expose the WebUI (default: 3000)

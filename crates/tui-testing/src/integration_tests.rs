@@ -5,6 +5,7 @@
 
 use crate::TestedTerminalProgram;
 use std::io::{self, Write};
+use std::time::Duration;
 
 /// Verifies that the basic TestedTerminalProgram components can be created and work together,
 /// including spawning a process, obtaining the endpoint URI, and accessing the screenshots map.
@@ -220,6 +221,33 @@ async fn test_spawn_preserves_space_containing_arg() -> anyhow::Result<()> {
     assert!(
         !screen.contains("<\"hello world\">"),
         "space-containing arg should not include literal quote characters, got {screen:?}"
+    );
+    Ok(())
+}
+
+/// Verifies that a bounded drain returns even when a child never leaves an idle gap.
+#[tokio::test]
+async fn test_bounded_drain_returns_for_continuous_output() -> anyhow::Result<()> {
+    let mut runner = crate::TestedTerminalProgram::new("/bin/sh")
+        .args(["-c", "while :; do printf x; done"])
+        .spawn()
+        .await?;
+    let mut drain = None;
+
+    for _ in 0..10 {
+        let current = runner.drain_output_bounded(1_000, Duration::from_millis(100)).await?;
+        if current.bytes > 0 {
+            drain = Some(current);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = runner.send_control('c').await;
+    let drain = drain.expect("continuous-output child should produce PTY bytes");
+    assert!(
+        !drain.reached_idle,
+        "bounded drain should stop on elapsed-time bound when output remains active"
     );
     Ok(())
 }

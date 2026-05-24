@@ -874,6 +874,10 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "Shell completions, desktop entries, URL handlers",
             aliases: &["desktop entries", "url handlers"],
         },
+        "ah-launcher" => ComponentRequirement {
+            canonical: "Stable launchers and current pointers",
+            aliases: &["stable launchers", "current pointers"],
+        },
         "appimage" => ComponentRequirement {
             canonical: "Portable tarball and AppImage",
             aliases: &["portable tarball", "appimage"],

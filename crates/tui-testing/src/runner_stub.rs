@@ -6,6 +6,7 @@
 use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct TestedTerminalProgram {
@@ -92,6 +93,12 @@ pub struct TuiTestRunner {
     screen: vt100::Parser,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainOutputResult {
+    pub bytes: usize,
+    pub reached_idle: bool,
+}
+
 impl TuiTestRunner {
     pub async fn wait_for_exit(self) -> Result<i32> {
         bail!("tui-testing runner is currently supported only on Unix platforms")
@@ -126,6 +133,14 @@ impl TuiTestRunner {
     }
 
     pub async fn drain_output(&mut self, _idle_ms: u64) -> Result<usize> {
+        bail!("tui-testing runner is currently supported only on Unix platforms")
+    }
+
+    pub async fn drain_output_bounded(
+        &mut self,
+        _idle_ms: u64,
+        _max_wait: Duration,
+    ) -> Result<DrainOutputResult> {
         bail!("tui-testing runner is currently supported only on Unix platforms")
     }
 

@@ -207,23 +207,23 @@ Format-specific requirements:
 
 ### Current Packaging Gaps
 
-The following repository paths do not yet satisfy the hot-upgrade layout:
+The following repository paths still need production wiring before every
+package format can claim fully automated interruption-free daemon hot upgrades:
 
-- `packaging/nfpm/agent-harbor.yaml` installs binaries directly into
-  `/usr/bin`. It needs a stable launcher plus activation-store payload staging.
-- `packaging/nfpm/scripts/preremove.sh` is upgrade-aware and stops
-  `ah-fs-snapshots-daemon` only for final package removal, including Debian
-  `remove`, RPM `0`, and nFPM backends that do not pass a standardized removal
-  action. Native Linux package post-install activation into
-  `/var/lib/agent-harbor/versions` still needs to be wired before native
-  packages can claim full interruption-free daemon hot upgrades.
-- `install/install-native.sh` removes an existing
-  `/Applications/Agent Harbor.app` before copying the new app bundle. It must
-  switch to side-by-side app or activation-store staging before claiming
-  interruption-free upgrades on macOS.
-- `packaging/homebrew/agent-harbor.rb` installs `ah` directly from the Cellar
-  and the cask exposes the app-bundle CLI directly. Both need activation-store
-  execution or explicit runner pinning before Homebrew cleanup is safe.
+- `packaging/nfpm/*.yaml` now install stable `/usr/bin/*` launchers and stage
+  package-source payloads under `/usr/lib/agent-harbor/pkg/<version>/`, and
+  `packaging/nfpm/scripts/preremove.sh` is upgrade-aware. Native Linux package
+  post-install activation from the package-source root into
+  `/var/lib/agent-harbor/versions` still needs a production command hook.
+- `install/install-native.sh` now moves an existing
+  `/Applications/Agent Harbor.app` aside instead of deleting it before copying
+  the new app bundle, and it points `/usr/local/bin/ah` at the app-bundled
+  stable launcher. Automated user and privileged activation-store staging from
+  the newly copied bundle still needs production app/CLI wiring.
+- `packaging/homebrew/agent-harbor.rb` installs `ah` directly from the Cellar.
+  It still needs activation-store execution or explicit runner pinning before
+  Homebrew formula cleanup is safe. The cask exposes the app-bundled stable
+  launcher rather than the runtime `ah` binary.
 - `electron-app/electron-builder.yml` places Windows runner-capable binaries
   under installer-owned `resources/cli/`. The app or installer must activate
   them into `%ProgramData%` or `%LOCALAPPDATA%` before launching daemon or
@@ -580,10 +580,9 @@ not directly from the app bundle. The privileged snapshot daemon should execute
 from `/Library/Application Support/Agent Harbor/privileged/versions/<version>/`
 after its `install` subcommand stages that payload with root-owned permissions.
 
-**Known gap:** `sandbox-tools` (non-SIP GNU binaries) are **not** currently included in the
-app bundle. The `ah` binary inside the DMG therefore cannot use `DYLD_INSERT_LIBRARIES`
-interpose shims for command tracing on system binaries. This gap needs resolution — see
-[Sandbox Tools Rationale](#sandbox-tools-rationale) for details.
+The app bundle includes `sandbox-tools` under `Contents/Resources/sandbox-tools/`
+so activated payloads can copy the non-SIP GNU binaries together with the CLI
+payload. See [Sandbox Tools Rationale](#sandbox-tools-rationale) for details.
 
 ### Sandbox Tools Rationale
 
@@ -613,10 +612,9 @@ interpose shims to work.
 
 - In the Nix flake: `sandbox-tools` is a `symlinkJoin` of the GNU packages above, and
   `ah-binary` is wrapped with `AH_SANDBOX_TOOLS_DIR` pointing to it
-- In the DMG: sandbox-tools are **not** included — this is a known gap
-  - The build script copies `ah` to `Resources/cli/` but does not copy sandbox-tools
-  - Resolving this requires deciding on the bundle location (e.g., `Resources/sandbox-tools/`)
-    and updating the build script and `ah` binary to discover them relative to the bundle
+- In the DMG: electron-builder copies `nix-out/sandbox-tools/bin` and
+  `nix-out/sandbox-tools/lib` into `Contents/Resources/sandbox-tools/`; the
+  activation step must preserve that relative layout for runners.
 
 ### What Goes in the DMG vs. What's Separate
 

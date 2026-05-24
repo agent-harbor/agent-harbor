@@ -46,6 +46,25 @@ The Docker image includes:
 
 The image is built using Nix's `dockerTools.buildImage`, which produces minimal, reproducible images.
 
+## Upgrade Strategy
+
+Docker images are immutable package sources. Agent Harbor does not claim an
+in-place daemon hot upgrade inside a running container because replacing image
+layers cannot preserve the process image and payload files used by live
+container-local daemons, runners, mounts, or voice sessions.
+
+Use one of these production upgrade patterns instead:
+
+- Rolling replacement: start containers from the new image, drain or stop old
+  containers after their sessions finish, then remove the old containers.
+- Host-side runners: keep long-running Agent Harbor runners and activation
+  stores on the host, and use containers only for stateless service processes
+  that can be replaced normally.
+
+An in-container package upgrade that overwrites live payload paths voids the
+hot-upgrade guarantee. The container runtime boundary is treated as a rolling
+deployment boundary, not as an activation-store current pointer.
+
 ## Exposed Ports
 
 - `3000/tcp` - WebUI HTTP server (default)

@@ -10,9 +10,11 @@
 # the separate agent-harbor-ai-tools package. Install that package for AI tools.
 #
 # Contents:
-#   /usr/bin/ah                        - Agent Harbor CLI (musl static)
-#   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon (musl static)
-#   /usr/bin/llm-api-proxy             - LLM API proxy (musl static)
+#   /usr/bin/ah                        - Stable launcher for activated payload
+#   /usr/bin/ah-fs-snapshots-daemon    - Stable launcher for activated payload
+#   /usr/bin/llm-api-proxy             - Stable launcher for activated payload
+#   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
+#                                        Versioned package-source binaries
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-cli.yaml -p deb -t dist/
@@ -52,19 +54,37 @@ recommends:
 
 # Package contents
 contents:
-  # Agent Harbor CLI binaries
-  - src: ${BINDIR}/ah
+  # Stable launchers. These resolve /var/lib/agent-harbor/current first and
+  # fall back to the versioned package-source payload for bootstrap.
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/ah
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/ah-fs-snapshots-daemon
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/ah-fs-snapshots-daemon
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/llm-api-proxy
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/llm-api-proxy
+    file_info:
+      mode: 0755
+
+  # Versioned package source copied by activation into
+  # /var/lib/agent-harbor/versions/${VERSION}/.
+  - src: ${BINDIR}/ah
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/ah
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/ah-fs-snapshots-daemon
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/ah-fs-snapshots-daemon
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/llm-api-proxy
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/llm-api-proxy
     file_info:
       mode: 0755
 

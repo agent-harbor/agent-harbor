@@ -3,6 +3,7 @@
 
 use futures::StreamExt;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tempfile::TempDir;
 
@@ -70,6 +71,32 @@ fn setup_git_repo() -> Result<(TempDir, TempDir), Box<dyn std::error::Error>> {
     // Don't add remote for now to avoid potential issues
 
     Ok((temp_home, repo_dir))
+}
+
+fn path_has_vcs_marker_in_ancestry(path: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        [".git", ".hg", ".bzr", ".fslckout", "_FOSSIL_"]
+            .iter()
+            .any(|marker| ancestor.join(marker).exists())
+    })
+}
+
+fn non_vcs_temp_parent() -> PathBuf {
+    for candidate in [Path::new("/tmp"), Path::new("/var/tmp")] {
+        if let Ok(canonical) = candidate.canonicalize() {
+            if canonical.is_dir() && !path_has_vcs_marker_in_ancestry(&canonical) {
+                return canonical;
+            }
+        }
+    }
+
+    let fallback = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+    assert!(
+        !path_has_vcs_marker_in_ancestry(&fallback),
+        "temporary directory {} is inside a VCS checkout; expected a non-repo parent",
+        fallback.display()
+    );
+    fallback
 }
 
 /// Verifies that VcsRepo detects git repository from nested directory.
@@ -255,9 +282,22 @@ fn test_default_remote_http_url() {
 /// Verifies that VcsRepo::new returns RepositoryNotFound for non-git dirs.
 #[test]
 fn test_repository_not_found() {
-    let temp_dir = TempDir::new().unwrap();
-    let result = VcsRepo::new(temp_dir.path());
-    assert!(matches!(result, Err(VcsError::RepositoryNotFound(_))));
+    let temp_dir = tempfile::Builder::new()
+        .prefix("ah-repo-not-found-")
+        .tempdir_in(non_vcs_temp_parent())
+        .unwrap();
+    let non_repo_path = temp_dir.path().canonicalize().unwrap();
+    assert!(
+        !path_has_vcs_marker_in_ancestry(&non_repo_path),
+        "test fixture {} unexpectedly has VCS metadata in its ancestry",
+        non_repo_path.display()
+    );
+
+    let result = VcsRepo::new(&non_repo_path);
+    assert!(matches!(
+        result,
+        Err(VcsError::RepositoryNotFound(path)) if path == non_repo_path.display().to_string()
+    ));
 }
 
 /// Verifies that start_branch returns InvalidBranchName for illegal names.
