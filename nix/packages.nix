@@ -1003,9 +1003,19 @@
         buildInputs = [
           pkgs.openssl
           pkgs.zlib
+          pkgs.onnxruntime
         ]
-        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
+        env = {
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
+        };
         cargoBuildFlags = [
+          "-p"
+          "ah-rest-server"
           "--bin"
           "ah-rest-server"
         ];
