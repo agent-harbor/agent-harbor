@@ -84,7 +84,7 @@ Expected output:
 ```
 name = "fuser"
 version = "0.16.0"
-source = "git+https://github.com/blocksense-network/fuser?branch=agent-harbor#53a2d7d..."
+source = "git+https://github.com/blocksense-network/fuser?branch=agent-harbor#342cb46..."
 ```
 
 #### 6. Get the SHA256 Hash
@@ -92,35 +92,35 @@ source = "git+https://github.com/blocksense-network/fuser?branch=agent-harbor#53
 Calculate the hash for the git repository at the specific commit:
 
 ```bash
-nix shell nixpkgs#nix-prefetch-git -c nix-prefetch-git --url https://github.com/blocksense-network/fuser --rev 53a2d7db5e52a998aff25d94b0955d7ec3bd4adb
+nix shell nixpkgs#nix-prefetch-git -c nix-prefetch-git --url https://github.com/blocksense-network/fuser --rev 342cb464cb9a66453467207d46593b26fd3bd8e8
 ```
 
 The output will include a `hash` field like:
 
 ```json
 {
-  "hash": "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=",
+  "hash": "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=",
   ...
 }
 ```
 
-#### 7. Update flake.nix
+#### 7. Update nix/packages.nix
 
-Add the hash to all `outputHashes` sections in `flake.nix`:
+Add the hash to the shared `gitDepHashes` set in `nix/packages.nix`:
 
 ```nix
 cargoLock = {
   lockFile = ./Cargo.lock;
   outputHashes = {
-    "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+    "fuser-0.16.0" = "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=";
     "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
     # ... other hashes ...
   };
 };
 ```
 
-Note: You must add the hash to **every** `cargoLock.outputHashes` section in `flake.nix`
-(e.g., `ah-binary`, `ah-fs-snapshot-daemon-binary`, etc.).
+Note: All workspace package builds share the `gitDepHashes` set, so a single update keeps
+their `cargoLock.outputHashes` values in sync.
 
 #### 8. Add Patch Section (Optional, for Local Development)
 
