@@ -517,6 +517,29 @@ fn build_report(label: &str, _started_at: Instant, events: &[TimedEvent]) -> Str
             to.event_kind.as_deref().unwrap_or("?"),
         );
     }
+
+    // Wall-clock span at the source stage. If the test's reported wall
+    // clock is much larger than this, the slowness is in subprocess
+    // startup, scenario-side sleeps, or post-test verification — not in
+    // the captured event flow.
+    if let (Some(first), Some(last)) = (source_events.first(), source_events.last()) {
+        let span = last.at.saturating_duration_since(first.at);
+        let sum_gap: Duration = gaps.iter().map(|(d, _, _)| *d).sum();
+        let avg_gap_ms = if !gaps.is_empty() {
+            sum_gap.as_secs_f64() * 1000.0 / gaps.len() as f64
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            &mut report,
+            "Event-flow span at {}: {:.3} ms across {} events ({:.3} ms avg gap)",
+            effective_source,
+            span.as_secs_f64() * 1000.0,
+            source_events.len(),
+            avg_gap_ms,
+        );
+    }
+
     let _ = writeln!(&mut report, "==== end ah_timing report [{}] ====", label);
     report
 }
