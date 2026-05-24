@@ -206,6 +206,15 @@ impl TimingAnalyzer {
     /// Subsequent calls re-use the global subscriber (Rust forbids
     /// replacing it) and only reset the buffer + start time. This makes it
     /// safe to call from each test.
+    ///
+    /// # Concurrency
+    ///
+    /// The analyzer's buffer is a process-global singleton, so two tests
+    /// running in parallel that both opt into the analyzer will clobber
+    /// each other's captures. Nextest's `--test-threads=1` (the `single`
+    /// profile in `.config/nextest.toml`) is the simplest way to avoid
+    /// that; the analyzer is gated behind `AH_TIMING_ANALYZER=1` so the
+    /// default parallel run is unaffected.
     pub fn install() -> Arc<TimingAnalyzer> {
         let analyzer = GLOBAL_ANALYZER
             .get_or_init(|| {
