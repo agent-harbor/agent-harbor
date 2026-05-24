@@ -4,7 +4,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M6 is complete and ready for independent review; carry listener-FD handoff phase rollback coverage into the future production handoff work.
+  :next_steps: M6 has passed independent review; carry listener-FD handoff phase rollback coverage into the future production handoff work.
   :last_updated: 2026-05-24
   :current_milestone: M6
   :executive_summary: M6 is complete. Rollback, cleanup, and runner compatibility-window coverage is implemented, the request-capture full-suite timeout did not reproduce on rerun, transient request-capture fixture drift was restored, and the final Rust, lint, whitespace, and pre-commit gates pass locally.
