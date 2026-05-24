@@ -361,6 +361,52 @@ executes.
   AppImage payload is overwritten in the same live extraction path, the
   side-by-side guarantee is void and the package contract must say so.
 
+### M6 Rollback, Cleanup, and Compatibility Gate
+
+M6 closes the remaining failure-mode coverage without claiming more than the
+current executable implementation provides. The daemon handoff path is still
+the M3 SIGTERM/rebind slice, so rollback coverage is a safe pre-drain
+validation gate rather than listener-FD handoff rollback. Generation N+1 reads
+activation-store live runner references, verifies referenced runner PIDs are
+alive, and checks their declared runner protocol versions before it may request
+generation N to drain. The deterministic M6 fault injection fails inside that
+validation gate, before N is signalled, before N+1 writes the daemon PID file,
+and before the activation current pointer is advanced. The test must prove
+daemon N is still the active PID-file owner, N runners keep their original PIDs
+and payload roots, `events.ahr` continues to receive runner status, N accepts a
+new runner after the failed upgrade attempt, and the staged N+1 activation root
+remains available for retry.
+
+`e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption` is the required
+rollback scenario. It starts daemon N and live runner-backed sessions through
+the existing M3 harness, stages N+1 in the activation store, launches N+1 with
+the M6 fault injection enabled, and asserts:
+
+- the N+1 daemon exits non-zero from the pre-drain runner adoption validation
+  gate, after seeing live runner references;
+- the old daemon PID file still points at generation N;
+- the activation store's current pointer remains on N;
+- old runner PIDs are still alive, still pinned to the N payload root, and can
+  finish normally with terminal session events persisted;
+- a runner started after the failed upgrade is accepted by daemon N and records
+  contiguous status events.
+
+`e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions` is the required
+cleanup scenario. It stages current N+1, a live old N, and an unrelated
+unreferenced version. Cleanup must remove only the unreferenced activation
+root. Cleanup of N must fail closed and report the exact live blockers for all
+hot-upgrade-owned resource classes: daemon, runner, filesystem mount, mapped
+shim, and voice session. After those live references are removed, cleanup may
+remove N and must leave current N+1 intact.
+
+`e2e_hot_upgrade_old_runner_compatibility_window` is the required old-runner
+compatibility scenario. The runner manifest and daemon registration handshake
+carry a bounded runner protocol version. Daemon N+1 must accept a runner that
+declares the oldest supported protocol version in the compatibility window and
+persist its session events. It must reject a runner that declares an unsupported
+older protocol version, surface the rejection in daemon logs/connection state,
+and leave the runner process alive until the test stops it explicitly.
+
 ## Assertions
 
 The hot-upgrade suite must assert all of the following:
@@ -377,7 +423,8 @@ The hot-upgrade suite must assert all of the following:
   services outside the explicit final-removal path.
 - Cleanup refuses every live referenced payload root and prints the blocker.
 - Rollback leaves daemon N active and leaves the current pointer on N when
-  adoption or listener handoff fails before commit.
+  pre-drain adoption validation fails before commit. Listener-FD handoff
+  rollback is future work because the current executable path is SIGTERM/rebind.
 
 ## Implementation Notes
 

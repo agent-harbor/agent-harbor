@@ -624,7 +624,7 @@ pub enum ActivationStoreError {
     VersionNotFound { version: VersionId },
     #[error("refusing to clean current activation version `{version}`")]
     CurrentVersion { version: VersionId },
-    #[error("refusing to clean `{root}` because live references still point at it")]
+    #[error("refusing to clean `{root}` because live references still point at it: {blockers:?}")]
     LiveReferences {
         root: PathBuf,
         blockers: Vec<CleanupBlocker>,

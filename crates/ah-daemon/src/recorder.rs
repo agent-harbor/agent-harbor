@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use ah_core::EventStoragePolicy;
 use ah_core::task_manager_wire::{
+    RUNNER_PROTOCOL_VERSION_CURRENT, RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED, RegisterRunnerPayload,
     RegisterSessionPayload, SessionEventSeqPayload, TaskManagerMessage,
+    runner_protocol_version_supported,
 };
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_recorder::writer::now_ns;
@@ -117,11 +119,32 @@ impl RecordingAggregator {
             .await
             .context("reading RegisterSession handshake from recorder")?;
 
-        let (session_id, claimed_last_seq) = match first {
+        let (session_id, claimed_last_seq, runner_protocol_version) = match first {
             TaskManagerMessage::RegisterSession(payload) => {
                 let session_id = String::from_utf8(payload.session_id)
                     .context("session id is not valid UTF-8")?;
-                (session_id, payload.last_event_seq)
+                (
+                    session_id,
+                    payload.last_event_seq,
+                    RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED,
+                )
+            }
+            TaskManagerMessage::RegisterRunner(payload) => {
+                let session_id = String::from_utf8(payload.session_id)
+                    .context("session id is not valid UTF-8")?;
+                if !runner_protocol_version_supported(payload.runner_protocol_version) {
+                    bail!(
+                        "runner {session_id} declared unsupported protocol version {}; supported range is {}..={}",
+                        payload.runner_protocol_version,
+                        ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED,
+                        ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT
+                    );
+                }
+                (
+                    session_id,
+                    payload.last_event_seq,
+                    payload.runner_protocol_version,
+                )
             }
             other => {
                 bail!(
@@ -141,6 +164,7 @@ impl RecordingAggregator {
         debug!(
             session_id = %session_id,
             claimed_last_seq,
+            runner_protocol_version,
             "RecordingAggregator: session registered (M9 resume)"
         );
 
@@ -344,6 +368,12 @@ impl RecordingAggregator {
                     "Discarding duplicate RegisterSession frame; one connection serves one session"
                 );
             }
+            TaskManagerMessage::RegisterRunner(_) => {
+                warn!(
+                    session_id = %session_id,
+                    "Discarding duplicate RegisterRunner frame; one connection serves one session"
+                );
+            }
         }
     }
 
@@ -410,6 +440,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::ExitStatus(_) => "ExitStatus",
         TaskManagerMessage::SessionFileEvent(_) => "SessionFileEvent",
         TaskManagerMessage::RegisterSession(_) => "RegisterSession",
+        TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
         TaskManagerMessage::SendPrompt(_) => "SendPrompt",
         TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
@@ -508,6 +539,7 @@ pub struct DaemonSessionClient {
     stream: Option<BoxedIpcStream>,
     backoff_ms: u64,
     overall_timeout: Duration,
+    runner_protocol_version: u16,
 }
 
 impl DaemonSessionClient {
@@ -534,6 +566,7 @@ impl DaemonSessionClient {
             stream: None,
             backoff_ms: 0,
             overall_timeout: Duration::from_secs(5),
+            runner_protocol_version: runner_protocol_version_from_env(),
         }
     }
 
@@ -568,6 +601,7 @@ impl DaemonSessionClient {
             stream: None,
             backoff_ms: 0,
             overall_timeout: Duration::from_secs(5),
+            runner_protocol_version: runner_protocol_version_from_env(),
         }
     }
 
@@ -713,8 +747,9 @@ impl DaemonSessionClient {
                 });
             }
         };
-        let frame = TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+        let frame = TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
             session_id: self.session_id.as_bytes().to_vec(),
+            runner_protocol_version: self.runner_protocol_version,
             last_event_seq: self.confirmed_seq,
         });
         let bytes = frame.to_length_prefixed_bytes();
@@ -790,6 +825,13 @@ impl DaemonSessionClient {
     pub fn force_disconnect_for_tests(&mut self) {
         self.stream = None;
     }
+}
+
+fn runner_protocol_version_from_env() -> u16 {
+    std::env::var("AH_RUNNER_PROTOCOL_VERSION")
+        .ok()
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .unwrap_or(RUNNER_PROTOCOL_VERSION_CURRENT)
 }
 
 /// Producer-side helper: ensure the unified daemon is running, then open a

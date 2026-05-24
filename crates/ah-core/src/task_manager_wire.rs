@@ -14,6 +14,18 @@ use ssz::{Decode, Encode};
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Current recorder/runner protocol version spoken by this build.
+pub const RUNNER_PROTOCOL_VERSION_CURRENT: u16 = 2;
+
+/// Oldest recorder/runner protocol version this daemon may adopt.
+pub const RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED: u16 = 1;
+
+/// Return whether a runner protocol version is inside the bounded adoption
+/// compatibility window.
+pub const fn runner_protocol_version_supported(version: u16) -> bool {
+    version >= RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED && version <= RUNNER_PROTOCOL_VERSION_CURRENT
+}
+
 /// Bidirectional socket message
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 #[ssz(enum_behaviour = "union")]
@@ -82,6 +94,10 @@ pub enum TaskManagerMessage {
     PassthroughPing(u64),
     /// Recorder → follower: latency probe response for predictive local echo.
     PassthroughPong(u64),
+    /// Recorder/runner → task manager: opening handshake that declares the
+    /// runner protocol version. Appended after every pre-M6 variant so older
+    /// SSZ union selectors remain stable.
+    RegisterRunner(RegisterRunnerPayload),
 }
 
 /// Payload for the M9 idempotent RegisterSession handshake.
@@ -89,6 +105,18 @@ pub enum TaskManagerMessage {
 pub struct RegisterSessionPayload {
     /// UTF-8 session id bytes.
     pub session_id: Vec<u8>,
+    /// 0 on first registration; on reconnect, the highest event_seq the
+    /// recorder has confirmed durable. Daemon resumes after this seq.
+    pub last_event_seq: u64,
+}
+
+/// Payload for the versioned M6 runner registration handshake.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RegisterRunnerPayload {
+    /// UTF-8 session id bytes.
+    pub session_id: Vec<u8>,
+    /// Runner protocol version declared by the producer.
+    pub runner_protocol_version: u16,
     /// 0 on first registration; on reconnect, the highest event_seq the
     /// recorder has confirmed durable. Daemon resumes after this seq.
     pub last_event_seq: u64,
@@ -328,6 +356,22 @@ mod tests {
         register_resume.write_to(&mut a).await.expect("write register resume");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read register resume");
         assert_eq!(decoded, register_resume);
+
+        let versioned_register = TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+            session_id: b"sess-7".to_vec(),
+            runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 42,
+        });
+        let (mut a, mut b) = duplex(1024);
+        versioned_register.write_to(&mut a).await.expect("write versioned register");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read versioned register");
+        assert_eq!(decoded, versioned_register);
+        assert!(runner_protocol_version_supported(
+            RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED
+        ));
+        assert!(!runner_protocol_version_supported(
+            RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED - 1
+        ));
 
         // SessionEventSeq round trip — wraps a typed SessionEvent in an
         // explicit sequence number.

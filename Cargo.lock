@@ -777,6 +777,7 @@ dependencies = [
  "agentfs-proto",
  "ah-access-pointd",
  "ah-acp-bridge",
+ "ah-activation-store",
  "ah-agents",
  "ah-config-types",
  "ah-connectivity",

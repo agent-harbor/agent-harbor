@@ -2544,6 +2544,15 @@ impl GenericLocalTaskManager {
                         "Ignoring RegisterSession frame on local task manager socket"
                     );
                 }
+                Ok(TaskManagerMessage::RegisterRunner(_)) => {
+                    // RegisterRunner is the versioned daemon-mediated
+                    // aggregator handshake; local task manager sockets should
+                    // not receive it.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring RegisterRunner frame on local task manager socket"
+                    );
+                }
                 Ok(TaskManagerMessage::SessionEventSeq(_)) => {
                     // M9 sequence-numbered session events are only consumed
                     // by the daemon-mediated aggregator. The local task

@@ -17,8 +17,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ah_cli::daemon::DaemonPidFile;
-use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_activation_store::{ActivationStore, LiveReference, VersionId};
+use ah_cli::daemon::{DaemonPidFile, read_pid_file};
+use ah_core::task_manager_wire::{
+    RUNNER_PROTOCOL_VERSION_CURRENT, RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED, TaskManagerMessage,
+};
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
 use anyhow::{Context, Result, bail};
@@ -39,6 +42,7 @@ struct M3Env {
     acp_sock: PathBuf,
     recordings_dir: PathBuf,
     evidence_dir: PathBuf,
+    activation_store: PathBuf,
     ah_bin: PathBuf,
 }
 
@@ -56,6 +60,7 @@ impl M3Env {
         let runtime_dir = root.join("runtime");
         let evidence_dir = root.join("evidence");
         let recordings_dir = root.join("recordings");
+        let activation_store = root.join("activation-store");
         std::fs::create_dir_all(runtime_dir.join("agentharbor"))?;
         std::fs::create_dir_all(&evidence_dir)?;
         std::fs::create_dir_all(&recordings_dir)?;
@@ -70,6 +75,7 @@ impl M3Env {
             runtime_dir,
             recordings_dir,
             evidence_dir,
+            activation_store,
             ah_bin: ah_bin.to_path_buf(),
         })
     }
@@ -80,6 +86,7 @@ impl M3Env {
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
             .env("AH_SOCKET_DIR", &self.runtime_dir)
             .env("AH_RECORDINGS_DIR", &self.recordings_dir)
+            .env("AH_ACTIVATION_STORE", &self.activation_store)
             .env("AH_DAEMON_PAYLOAD_VERSION", "unset")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -99,6 +106,16 @@ impl DaemonProc {
             .context("daemon did not exit after upgrade drain")??;
         if !status.success() {
             bail!("daemon exited with {status}");
+        }
+        Ok(())
+    }
+
+    async fn wait_for_failure(&mut self) -> Result<()> {
+        let status = tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+            .await
+            .context("fault-injected daemon did not exit")??;
+        if status.success() {
+            bail!("fault-injected daemon unexpectedly exited successfully");
         }
         Ok(())
     }
@@ -238,6 +255,27 @@ async fn wait_for_events(
     }
 }
 
+async fn assert_no_events_for(env: &M3Env, session_id: &str, duration: Duration) -> Result<()> {
+    let path = events_ahr_path(&env.recordings_dir, session_id);
+    let deadline = Instant::now() + duration;
+    loop {
+        if let Ok(events) = reconstruct_session_events(&path) {
+            if !events.is_empty() {
+                bail!(
+                    "session {session_id} unexpectedly persisted {} event(s) at {}; evidence: {}",
+                    events.len(),
+                    path.display(),
+                    env.evidence_dir.display()
+                );
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn wait_for_path(path: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -261,6 +299,17 @@ fn spawn_daemon(
     upgrade_from: Option<&Path>,
     rest_port: Option<u16>,
     remote_server: Option<&str>,
+) -> Result<DaemonProc> {
+    spawn_daemon_with_fault(env, version, upgrade_from, rest_port, remote_server, None)
+}
+
+fn spawn_daemon_with_fault(
+    env: &M3Env,
+    version: &str,
+    upgrade_from: Option<&Path>,
+    rest_port: Option<u16>,
+    remote_server: Option<&str>,
+    upgrade_fault: Option<&str>,
 ) -> Result<DaemonProc> {
     let mut cmd = env.command();
     cmd.env("AH_DAEMON_PAYLOAD_VERSION", version)
@@ -286,6 +335,9 @@ fn spawn_daemon(
     if let Some(remote_server) = remote_server {
         cmd.arg("--remote-server").arg(remote_server);
     }
+    if let Some(upgrade_fault) = upgrade_fault {
+        cmd.env("AH_DAEMON_UPGRADE_FAULT", upgrade_fault);
+    }
     if let Some(path) = upgrade_from {
         cmd.env("AH_DAEMON_UPGRADE_REBIND_DELAY_MS", "750");
         cmd.arg("--upgrade-from").arg(path);
@@ -303,6 +355,16 @@ fn spawn_daemon(
 }
 
 fn spawn_runner(env: &M3Env, session_id: &str, version: &str) -> Result<RunnerProc> {
+    spawn_runner_with_options(env, session_id, version, None, None)
+}
+
+fn spawn_runner_with_options(
+    env: &M3Env,
+    session_id: &str,
+    version: &str,
+    runner_protocol_version: Option<u16>,
+    payload_root: Option<&Path>,
+) -> Result<RunnerProc> {
     let session_sock = env.root.join(format!("{session_id}.session.sock"));
     let manifest = env.evidence_dir.join(format!("{session_id}.runner.json"));
     let stop_file = env.root.join(format!("{session_id}.stop"));
@@ -314,9 +376,11 @@ fn spawn_runner(env: &M3Env, session_id: &str, version: &str) -> Result<RunnerPr
     );
 
     let mut cmd = env.command();
+    let payload_root =
+        payload_root.map(Path::to_path_buf).unwrap_or_else(|| env.root.join(version));
     cmd.env("AH_DAEMON_PAYLOAD_VERSION", version)
         .env("AH_RUNNER_VERSION", version)
-        .env("AH_RUNNER_PAYLOAD_ROOT", env.root.join(version))
+        .env("AH_RUNNER_PAYLOAD_ROOT", payload_root)
         .env("AH_DAEMON_CLIENT_NO_AUTOSPAWN", "1")
         .args([
             "agent",
@@ -334,6 +398,9 @@ fn spawn_runner(env: &M3Env, session_id: &str, version: &str) -> Result<RunnerPr
         .arg(&manifest)
         .arg("--")
         .args(["bash", "-lc", &script]);
+    if let Some(version) = runner_protocol_version {
+        cmd.env("AH_RUNNER_PROTOCOL_VERSION", version.to_string());
+    }
     cmd.stdout(std::fs::File::create(
         env.evidence_dir.join(format!("{session_id}.stdout.log")),
     )?);
@@ -647,6 +714,43 @@ fn assert_transcript_markers(session_id: &str, transcript: &str) {
     );
 }
 
+fn stage_activation_payload(store: &ActivationStore, version: &VersionId) -> Result<PathBuf> {
+    let staged = store.stage_version(version.clone())?;
+    std::fs::create_dir_all(staged.path().join("bin"))?;
+    std::fs::create_dir_all(staged.path().join("share/agent-harbor/ah-lib"))?;
+    std::fs::write(
+        staged.path().join("bin/ah"),
+        format!("activation payload {version}\n"),
+    )?;
+    std::fs::write(
+        staged.path().join("share/agent-harbor/ah-lib/version"),
+        format!("{version}\n"),
+    )?;
+    Ok(staged.commit()?)
+}
+
+fn write_runner_live_reference(
+    store: &ActivationStore,
+    runner: &RunnerProc,
+    version: &VersionId,
+    payload_root: &Path,
+    runner_protocol_version: u16,
+) -> Result<()> {
+    let mut reference = LiveReference::activation_runner(
+        format!("runner-{}", runner.session_id),
+        runner.pid,
+        version.clone(),
+        payload_root,
+    );
+    reference.metadata.insert("session_id".to_string(), runner.session_id.clone());
+    reference.metadata.insert(
+        "runner_protocol_version".to_string(),
+        runner_protocol_version.to_string(),
+    );
+    store.write_live_reference(&reference)?;
+    Ok(())
+}
+
 async fn run_m3_scenario(test_name: &str) -> Result<ScenarioEvidence> {
     let env = M3Env::new(test_name)?;
     std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
@@ -879,6 +983,222 @@ async fn run_m3_scenario(test_name: &str) -> Result<ScenarioEvidence> {
 
     daemon_np1.stop().await;
     Ok(evidence)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption() -> Result<()> {
+    let env = M3Env::new("e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption")?;
+    std::fs::write(
+        env.evidence_dir.join("test-name.txt"),
+        "e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption",
+    )?;
+
+    let store = ActivationStore::open(&env.activation_store)?;
+    let version_n = VersionId::new("N")?;
+    let version_np1 = VersionId::new("N-plus-1")?;
+    let root_n = stage_activation_payload(&store, &version_n)?;
+    let root_np1 = stage_activation_payload(&store, &version_np1)?;
+    store.activate_version(&version_n)?;
+
+    let rest_port = reserve_rest_port()?;
+    let rest_bridge_url = format!("http://127.0.0.1:{rest_port}");
+    let daemon_n = spawn_daemon(&env, "N", None, Some(rest_port), Some(&rest_bridge_url))?;
+    let pid_n = wait_for_pid(&env, "N", None).await?;
+
+    let runner_a = spawn_runner_with_options(&env, "m6-rollback-a", "N", None, Some(&root_n))?;
+    let runner_b = spawn_runner_with_options(&env, "m6-rollback-b", "N", None, Some(&root_n))?;
+    let manifest_a = wait_for_manifest(&runner_a.manifest).await?;
+    let manifest_b = wait_for_manifest(&runner_b.manifest).await?;
+    assert_eq!(
+        manifest_a["payload_root"],
+        root_n.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        manifest_b["payload_root"],
+        root_n.to_string_lossy().as_ref()
+    );
+    write_runner_live_reference(
+        &store,
+        &runner_a,
+        &version_n,
+        &root_n,
+        RUNNER_PROTOCOL_VERSION_CURRENT,
+    )?;
+    write_runner_live_reference(
+        &store,
+        &runner_b,
+        &version_n,
+        &root_n,
+        RUNNER_PROTOCOL_VERSION_CURRENT,
+    )?;
+    wait_for_events(&env, "m6-rollback-a", 1).await?;
+    wait_for_events(&env, "m6-rollback-b", 1).await?;
+    let pre_failure_follower = FollowerProbe::connect(&runner_a.session_sock).await?;
+    pre_failure_follower.wait_contains("m6-rollback-a:pre").await?;
+    pre_failure_follower.wait_contains("m6-rollback-a:tick").await?;
+
+    let mut daemon_np1 = spawn_daemon_with_fault(
+        &env,
+        "N+1",
+        Some(&env.pid_file),
+        Some(rest_port),
+        Some(&rest_bridge_url),
+        Some("before-adoption"),
+    )?;
+    daemon_np1.wait_for_failure().await?;
+    let fault_log = std::fs::read_to_string(env.evidence_dir.join("daemon-N+1.stderr.log"))?;
+    assert!(
+        fault_log.contains("pre-drain runner adoption validation"),
+        "fault-injected successor did not fail inside adoption validation; stderr: {fault_log}; evidence: {}",
+        env.evidence_dir.display()
+    );
+
+    let pid_after = read_pid_file(&env.pid_file)?;
+    assert_eq!(
+        pid_after.pid,
+        pid_n.pid,
+        "failed pre-commit adoption must leave daemon N as PID-file owner; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert_eq!(pid_after.version, "N");
+    assert_eq!(
+        store.current_version()?.as_ref(),
+        Some(&version_n),
+        "failed pre-commit adoption must leave activation current on N; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert!(
+        root_np1.exists(),
+        "staged N+1 payload should remain available for a later retry; evidence: {}",
+        env.evidence_dir.display()
+    );
+
+    assert!(is_pid_alive(pid_n.pid), "daemon N must remain alive");
+    assert!(is_pid_alive(runner_a.pid), "rollback runner A was killed");
+    assert!(is_pid_alive(runner_b.pid), "rollback runner B was killed");
+
+    let runner_after_failure =
+        spawn_runner_with_options(&env, "m6-rollback-after-failure", "N", None, Some(&root_n))?;
+    let manifest_after_failure = wait_for_manifest(&runner_after_failure.manifest).await?;
+    assert_eq!(
+        manifest_after_failure["payload_root"],
+        root_n.to_string_lossy().as_ref()
+    );
+    let after_failure_events = wait_for_events(&env, "m6-rollback-after-failure", 1).await?;
+    assert_contiguous_events(&after_failure_events, 1);
+
+    runner_a.stop().await?;
+    runner_b.stop().await?;
+    runner_after_failure.stop().await?;
+    let events_a = wait_for_events(&env, "m6-rollback-a", 2).await?;
+    let events_b = wait_for_events(&env, "m6-rollback-b", 2).await?;
+    let events_after_failure = wait_for_events(&env, "m6-rollback-after-failure", 2).await?;
+    assert_contiguous_events(&events_a, 2);
+    assert_contiguous_events(&events_b, 2);
+    assert_contiguous_events(&events_after_failure, 2);
+    let pre_failure_follower_transcript = pre_failure_follower.finish().await?;
+    assert_transcript_markers("m6-rollback-a", &pre_failure_follower_transcript);
+
+    std::fs::write(
+        env.evidence_dir.join("assertions.json"),
+        serde_json::to_vec_pretty(&json!({
+            "fault_injected_during_pre_drain_adoption_validation": true,
+            "old_daemon_pid": pid_n.pid,
+            "pid_after_failure": pid_after.pid,
+            "current_version_after_failure": store.current_version()?.map(|v| v.to_string()),
+            "runner_a_pid_survived": manifest_a["pid"],
+            "runner_b_pid_survived": manifest_b["pid"],
+            "post_failure_runner_recorded_by_old_daemon": true,
+            "pre_failure_follower_survived": true,
+            "validated_live_runner_references": store.live_references()?.len(),
+        }))?,
+    )?;
+
+    daemon_n.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_hot_upgrade_old_runner_compatibility_window() -> Result<()> {
+    let env = M3Env::new("e2e_hot_upgrade_old_runner_compatibility_window")?;
+    std::fs::write(
+        env.evidence_dir.join("test-name.txt"),
+        "e2e_hot_upgrade_old_runner_compatibility_window",
+    )?;
+
+    let daemon = spawn_daemon(&env, "N+1", None, None, None)?;
+    let _pid = wait_for_pid(&env, "N+1", None).await?;
+
+    let supported_protocol = RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED;
+    let unsupported_protocol = supported_protocol.saturating_sub(1);
+    let supported = spawn_runner_with_options(
+        &env,
+        "m6-supported-old-runner",
+        "N",
+        Some(supported_protocol),
+        None,
+    )?;
+    let unsupported = spawn_runner_with_options(
+        &env,
+        "m6-unsupported-old-runner",
+        "N",
+        Some(unsupported_protocol),
+        None,
+    )?;
+
+    let supported_manifest = wait_for_manifest(&supported.manifest).await?;
+    let unsupported_manifest = wait_for_manifest(&unsupported.manifest).await?;
+    assert_eq!(
+        supported_manifest["runner_protocol_version"],
+        supported_protocol
+    );
+    assert_eq!(
+        unsupported_manifest["runner_protocol_version"],
+        unsupported_protocol
+    );
+
+    let supported_events = wait_for_events(&env, "m6-supported-old-runner", 1).await?;
+    assert_contiguous_events(&supported_events, 1);
+    assert_no_events_for(
+        &env,
+        "m6-unsupported-old-runner",
+        Duration::from_millis(750),
+    )
+    .await?;
+    assert!(
+        is_pid_alive(supported.pid),
+        "supported old runner died during adoption"
+    );
+    assert!(
+        is_pid_alive(unsupported.pid),
+        "unsupported old runner must be rejected without being killed"
+    );
+
+    supported.stop().await?;
+    unsupported.stop().await?;
+    let supported_events = wait_for_events(&env, "m6-supported-old-runner", 2).await?;
+    assert_contiguous_events(&supported_events, 2);
+    assert_no_events_for(
+        &env,
+        "m6-unsupported-old-runner",
+        Duration::from_millis(300),
+    )
+    .await?;
+
+    std::fs::write(
+        env.evidence_dir.join("assertions.json"),
+        serde_json::to_vec_pretty(&json!({
+            "supported_protocol": supported_protocol,
+            "unsupported_protocol": unsupported_protocol,
+            "supported_runner_adopted": true,
+            "unsupported_runner_rejected_without_kill": true,
+        }))?,
+    )?;
+
+    daemon.stop().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2654,6 +2654,13 @@ async fn handle_recorder_connection(
                 // mistake; ignore it rather than corrupting the stream.
                 debug!(session = %session_id, "Received unexpected RegisterSession on REST executor socket; ignoring");
             }
+            Ok(TaskManagerMessage::RegisterRunner(_)) => {
+                // RegisterRunner is the M6 versioned daemon-mediated
+                // aggregator handshake. This socket is the REST executor
+                // recorder hub, so ignore it for the same reason as the
+                // legacy RegisterSession frame.
+                debug!(session = %session_id, "Received unexpected RegisterRunner on REST executor socket; ignoring");
+            }
             Ok(TaskManagerMessage::SessionEventSeq(payload)) => {
                 // M9 sequence-numbered events arrive on the daemon's
                 // task_manager_sock, not this REST executor socket. If one

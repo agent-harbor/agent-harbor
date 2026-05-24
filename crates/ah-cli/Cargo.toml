@@ -59,6 +59,7 @@ browser-credentials-migration = { workspace = true }
 agentfs-proto = { workspace = true }
 ah-access-pointd = { workspace = true }
 ah-acp-bridge = { workspace = true }
+ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }

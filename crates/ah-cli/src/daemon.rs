@@ -257,6 +257,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     if let Some(existing) = read_pid_file_opt(&pid_file_path)? {
         if is_pid_alive(existing.pid) {
             if upgrade_from.as_deref() == Some(pid_file_path.as_path()) {
+                validate_upgrade_before_drain()?;
+                if should_fail_upgrade_before_drain() {
+                    bail!("daemon hot-upgrade fault injection: failing before old daemon drain");
+                }
                 request_upgrade_drain(existing.pid, &pid_file_path, Duration::from_secs(10))
                     .await?;
                 if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
@@ -688,6 +692,97 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     drop(webui_cleanup);
     drop(cleanup);
     result
+}
+
+#[cfg(unix)]
+fn should_fail_upgrade_before_drain() -> bool {
+    matches!(
+        std::env::var("AH_DAEMON_UPGRADE_FAULT").ok().as_deref(),
+        Some("before-drain")
+    )
+}
+
+#[cfg(unix)]
+fn validate_upgrade_before_drain() -> Result<()> {
+    let store_path = std::env::var_os("AH_ACTIVATION_STORE").map(PathBuf::from);
+    let Some(store_path) = store_path else {
+        if matches!(
+            std::env::var("AH_DAEMON_UPGRADE_FAULT").ok().as_deref(),
+            Some("before-adoption") | Some("before-commit")
+        ) {
+            bail!(
+                "daemon hot-upgrade adoption validation fault requested without AH_ACTIVATION_STORE"
+            );
+        }
+        return Ok(());
+    };
+
+    let store = ah_activation_store::ActivationStore::open(&store_path)
+        .with_context(|| format!("opening activation store {}", store_path.display()))?;
+    let mut live_runner_count = 0usize;
+
+    for reference in store
+        .live_references()
+        .with_context(|| format!("reading live references from {}", store_path.display()))?
+    {
+        if !matches!(
+            &reference.kind,
+            ah_activation_store::LiveReferenceKind::Runner
+        ) {
+            continue;
+        }
+        live_runner_count += 1;
+
+        if let Some(pid) = reference.pid {
+            if !is_pid_alive(pid) {
+                bail!(
+                    "live runner reference {} points at dead pid {}",
+                    reference.reference_id,
+                    pid
+                );
+            }
+        }
+
+        let runner_protocol_version = reference
+            .metadata
+            .get("runner_protocol_version")
+            .map(|raw| {
+                raw.parse::<u16>().with_context(|| {
+                    format!(
+                        "parsing runner_protocol_version for live reference {}",
+                        reference.reference_id
+                    )
+                })
+            })
+            .transpose()?
+            .unwrap_or(ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED);
+        if !ah_core::task_manager_wire::runner_protocol_version_supported(runner_protocol_version) {
+            bail!(
+                "live runner reference {} declares unsupported protocol version {}; supported range is {}..={}",
+                reference.reference_id,
+                runner_protocol_version,
+                ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED,
+                ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT
+            );
+        }
+    }
+
+    if matches!(
+        std::env::var("AH_DAEMON_UPGRADE_FAULT").ok().as_deref(),
+        Some("before-adoption") | Some("before-commit")
+    ) {
+        if live_runner_count == 0 {
+            bail!(
+                "daemon hot-upgrade adoption validation fault requested but no live runner references were present in {}",
+                store_path.display()
+            );
+        }
+        bail!(
+            "daemon hot-upgrade fault injection: failing during pre-drain runner adoption validation after validating {live_runner_count} live runner(s)"
+        );
+    }
+
+    Ok(())
 }
 
 #[cfg(unix)]

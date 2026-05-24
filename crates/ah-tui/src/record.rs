@@ -1047,12 +1047,17 @@ fn write_runner_manifest(args: &RecordArgs) -> Result<()> {
     let payload_version = std::env::var("AH_RUNNER_VERSION")
         .or_else(|_| std::env::var("AH_DAEMON_PAYLOAD_VERSION"))
         .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+    let runner_protocol_version = std::env::var("AH_RUNNER_PROTOCOL_VERSION")
+        .ok()
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .unwrap_or(ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT);
     let manifest = serde_json::json!({
         "schema": "agent-harbor.runner-manifest.v1",
         "pid": std::process::id(),
         "session_id": args.session_id,
         "payload_version": payload_version,
         "payload_root": payload_root,
+        "runner_protocol_version": runner_protocol_version,
         "executable": current_exe,
         "command": args.command,
         "args": args.args,
@@ -2946,6 +2951,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::ExitStatus(_))
                                 | Ok(TaskManagerMessage::SessionFileEvent(_))
                                 | Ok(TaskManagerMessage::RegisterSession(_))
+                                | Ok(TaskManagerMessage::RegisterRunner(_))
                                 | Ok(TaskManagerMessage::PassthroughPing(_))
                                 | Ok(TaskManagerMessage::PassthroughPong(_)) => {
                                     // PTY recorder doesn't handle SendPrompt — that's
