@@ -232,6 +232,7 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
         manager_thinking_assistants: Arc::new(
             ah_rest_server::state::ManagerThinkingAssistantStore::new(),
         ),
+        hosted_platform: Arc::new(ah_rest_server::state::HostedPlatformStore::new()),
     };
 
     let server = Server::with_state(config, state).await?;

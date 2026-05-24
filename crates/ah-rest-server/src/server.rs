@@ -784,7 +784,72 @@ impl Server {
         // In M0 this is an empty router; subsequent milestones will add
         // auth, billing, teams, and managed executor endpoints.
         if config.platform.enabled {
-            let platform_router: Router<AppState> = Router::new();
+            let platform_router: Router<AppState> = Router::new()
+                .route(
+                    "/",
+                    get(handlers::hosted_platform::browser_entrypoint_redirect),
+                )
+                .route(
+                    "/api/v1/auth/signup",
+                    post(handlers::hosted_platform::signup),
+                )
+                .route(
+                    "/api/v1/auth/signin",
+                    post(handlers::hosted_platform::signin),
+                )
+                .route(
+                    "/api/v1/auth/oauth/github",
+                    post(handlers::hosted_platform::github_oauth_start),
+                )
+                .route(
+                    "/api/v1/auth/sso/:provider/oidc/start",
+                    post(handlers::hosted_platform::enterprise_oidc_start),
+                )
+                .route(
+                    "/api/v1/auth/sso/:provider/saml/start",
+                    post(handlers::hosted_platform::enterprise_saml_start),
+                )
+                .route(
+                    "/api/v1/auth/sso/:provider/saml/acs",
+                    post(handlers::hosted_platform::enterprise_saml_acs),
+                )
+                .route(
+                    "/api/v1/auth/passkeys/registration/options",
+                    post(handlers::hosted_platform::passkey_registration_options),
+                )
+                .route(
+                    "/api/v1/auth/passkeys/registration/verify",
+                    post(handlers::hosted_platform::passkey_registration_verify),
+                )
+                .route(
+                    "/api/v1/auth/passkeys/authentication/options",
+                    post(handlers::hosted_platform::passkey_authentication_options),
+                )
+                .route(
+                    "/api/v1/auth/passkeys/authentication/verify",
+                    post(handlers::hosted_platform::passkey_authentication_verify),
+                )
+                .route(
+                    "/api/v1/auth/2fa/challenge",
+                    post(handlers::hosted_platform::two_factor_challenge),
+                )
+                .route(
+                    "/api/v1/auth/2fa/verify",
+                    post(handlers::hosted_platform::two_factor_verify),
+                )
+                .route(
+                    "/api/v1/auth/2fa/totp/enroll",
+                    post(handlers::hosted_platform::totp_enroll),
+                )
+                .route(
+                    "/api/v1/auth/2fa/totp/verify",
+                    post(handlers::hosted_platform::totp_verify),
+                )
+                .route("/api/v1/orgs", post(handlers::hosted_platform::create_org))
+                .route(
+                    "/api/v1/orgs/:org_id",
+                    get(handlers::hosted_platform::get_org),
+                );
             router = router.merge(platform_router);
         }
 

@@ -653,6 +653,407 @@ pub struct ManagerThinkingIntervention {
     pub denial_reason: Option<String>,
 }
 
+/// In-memory state for the hosted-platform readiness surface.
+///
+/// This store is intentionally process-local: it backs local Incus readiness
+/// and focused regression tests until durable platform identity tables land.
+/// It still models meaningful per-user, per-tenant, and per-challenge state so
+/// hosted auth tokens exercise the same tenant middleware as the rest of the API.
+#[derive(Default)]
+pub struct HostedPlatformStore {
+    inner: Mutex<HostedPlatformState>,
+}
+
+#[derive(Default)]
+struct HostedPlatformState {
+    users_by_email: HashMap<String, HostedUser>,
+    users_by_id: HashMap<String, HostedUser>,
+    orgs_by_tenant: HashMap<String, HashMap<String, HostedOrganization>>,
+    passkeys_by_user: HashMap<String, Vec<HostedPasskey>>,
+    passkey_registration_challenges: HashMap<String, HostedChallenge>,
+    passkey_authentication_challenges: HashMap<String, HostedChallenge>,
+    second_factor_challenges: HashMap<String, HostedChallenge>,
+    totp_enrollments: HashMap<String, HostedTotpEnrollment>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostedUser {
+    pub id: String,
+    pub tenant_id: String,
+    pub email: String,
+    pub name: Option<String>,
+    pub password_salt: String,
+    pub password_hash: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct HostedOrganization {
+    pub id: String,
+    pub tenant_id: String,
+    pub name: String,
+    pub slug: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostedPasskey {
+    pub id: String,
+    pub user_id: String,
+    pub tenant_id: String,
+    pub credential: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostedChallenge {
+    pub id: String,
+    pub user_id: Option<String>,
+    pub tenant_id: Option<String>,
+    pub kind: HostedChallengeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostedChallengeKind {
+    PasskeyRegistration,
+    PasskeyAuthentication,
+    PasskeySecondFactor,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostedTotpEnrollment {
+    pub user_id: String,
+    pub tenant_id: String,
+    pub secret: String,
+    pub verified: bool,
+}
+
+impl HostedPlatformStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn create_user(
+        &self,
+        email: String,
+        name: Option<String>,
+        password: &str,
+    ) -> Result<HostedUser, String> {
+        let normalized_email = normalize_email(&email)?;
+        validate_password(password)?;
+        let mut guard = self.inner.lock().await;
+        if guard.users_by_email.contains_key(&normalized_email) {
+            return Err("user already exists".to_string());
+        }
+
+        let user_id = uuid::Uuid::new_v4().to_string();
+        let tenant_id = uuid::Uuid::new_v4().to_string();
+        let password_salt = uuid::Uuid::new_v4().to_string();
+        let password_hash = hash_hosted_password(&password_salt, password);
+        let user = HostedUser {
+            id: user_id.clone(),
+            tenant_id,
+            email: normalized_email.clone(),
+            name,
+            password_salt,
+            password_hash,
+        };
+        guard.users_by_email.insert(normalized_email, user.clone());
+        guard.users_by_id.insert(user_id, user.clone());
+        Ok(user)
+    }
+
+    pub async fn authenticate_user(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> Result<HostedUser, String> {
+        let normalized_email = normalize_email(email)?;
+        let guard = self.inner.lock().await;
+        let user = guard
+            .users_by_email
+            .get(&normalized_email)
+            .ok_or_else(|| "invalid email or password".to_string())?;
+        let candidate = hash_hosted_password(&user.password_salt, password);
+        if candidate != user.password_hash {
+            return Err("invalid email or password".to_string());
+        }
+        Ok(user.clone())
+    }
+
+    pub async fn user(&self, user_id: &str) -> Option<HostedUser> {
+        self.inner.lock().await.users_by_id.get(user_id).cloned()
+    }
+
+    pub async fn create_org(
+        &self,
+        tenant_id: &str,
+        name: String,
+        slug: String,
+    ) -> Result<HostedOrganization, String> {
+        let name = name.trim().to_string();
+        let slug = slug.trim().to_string();
+        if name.is_empty() {
+            return Err("organization name cannot be empty".to_string());
+        }
+        if slug.is_empty() {
+            return Err("organization slug cannot be empty".to_string());
+        }
+
+        let mut guard = self.inner.lock().await;
+        let orgs = guard.orgs_by_tenant.entry(tenant_id.to_string()).or_default();
+        if orgs.values().any(|org| org.slug == slug) {
+            return Err("organization slug already exists".to_string());
+        }
+        let org = HostedOrganization {
+            id: uuid::Uuid::new_v4().to_string(),
+            tenant_id: tenant_id.to_string(),
+            name,
+            slug,
+        };
+        orgs.insert(org.id.clone(), org.clone());
+        Ok(org)
+    }
+
+    pub async fn get_org(&self, tenant_id: &str, org_id: &str) -> Option<HostedOrganization> {
+        self.inner
+            .lock()
+            .await
+            .orgs_by_tenant
+            .get(tenant_id)
+            .and_then(|orgs| orgs.get(org_id))
+            .cloned()
+    }
+
+    pub async fn create_passkey_registration_challenge(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+    ) -> HostedChallenge {
+        let challenge = HostedChallenge {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: Some(user_id.to_string()),
+            tenant_id: Some(tenant_id.to_string()),
+            kind: HostedChallengeKind::PasskeyRegistration,
+        };
+        self.inner
+            .lock()
+            .await
+            .passkey_registration_challenges
+            .insert(challenge.id.clone(), challenge.clone());
+        challenge
+    }
+
+    pub async fn verify_passkey_registration(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        credential: String,
+        display_name: Option<String>,
+    ) -> Result<HostedPasskey, String> {
+        let credential = credential.trim().to_string();
+        if credential.is_empty() {
+            return Err("credential cannot be empty".to_string());
+        }
+        let mut guard = self.inner.lock().await;
+        let challenge_id = guard
+            .passkey_registration_challenges
+            .iter()
+            .find(|(_, challenge)| {
+                challenge.user_id.as_deref() == Some(user_id)
+                    && challenge.tenant_id.as_deref() == Some(tenant_id)
+                    && challenge.kind == HostedChallengeKind::PasskeyRegistration
+            })
+            .map(|(id, _)| id.clone())
+            .ok_or_else(|| "passkey registration challenge is required".to_string())?;
+        guard.passkey_registration_challenges.remove(&challenge_id);
+
+        let passkey = HostedPasskey {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            credential,
+            display_name,
+        };
+        guard
+            .passkeys_by_user
+            .entry(user_id.to_string())
+            .or_default()
+            .push(passkey.clone());
+        Ok(passkey)
+    }
+
+    pub async fn create_passkey_authentication_challenge(
+        &self,
+        user_hint: Option<String>,
+    ) -> Result<HostedChallenge, String> {
+        let mut guard = self.inner.lock().await;
+        let matched_user = user_hint
+            .as_ref()
+            .and_then(|hint| {
+                let hint = hint.to_ascii_lowercase();
+                guard
+                    .users_by_email
+                    .values()
+                    .find(|user| {
+                        user.email.contains(&hint)
+                            || user
+                                .name
+                                .as_ref()
+                                .is_some_and(|name| name.to_ascii_lowercase().contains(&hint))
+                    })
+                    .cloned()
+            })
+            .or_else(|| guard.users_by_id.values().next().cloned());
+
+        let challenge = HostedChallenge {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: matched_user.as_ref().map(|user| user.id.clone()),
+            tenant_id: matched_user.as_ref().map(|user| user.tenant_id.clone()),
+            kind: HostedChallengeKind::PasskeyAuthentication,
+        };
+        guard
+            .passkey_authentication_challenges
+            .insert(challenge.id.clone(), challenge.clone());
+        Ok(challenge)
+    }
+
+    pub async fn verify_passkey_authentication(
+        &self,
+        credential: String,
+    ) -> Result<HostedUser, String> {
+        let credential = credential.trim().to_string();
+        if credential.is_empty() {
+            return Err("credential cannot be empty".to_string());
+        }
+        let mut guard = self.inner.lock().await;
+        let (challenge_id, challenge) = guard
+            .passkey_authentication_challenges
+            .iter()
+            .find(|(_, challenge)| challenge.kind == HostedChallengeKind::PasskeyAuthentication)
+            .map(|(id, challenge)| (id.clone(), challenge.clone()))
+            .ok_or_else(|| "passkey authentication challenge is required".to_string())?;
+
+        let user_id = challenge
+            .user_id
+            .as_ref()
+            .ok_or_else(|| "passkey challenge is not bound to a user".to_string())?;
+        let registered =
+            guard.passkeys_by_user.get(user_id).is_some_and(|passkeys| !passkeys.is_empty());
+        if !registered {
+            return Err("no registered passkey for challenge user".to_string());
+        }
+        guard.passkey_authentication_challenges.remove(&challenge_id);
+        guard
+            .users_by_id
+            .get(user_id)
+            .cloned()
+            .ok_or_else(|| "challenge user no longer exists".to_string())
+    }
+
+    pub async fn create_second_factor_challenge(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+    ) -> HostedChallenge {
+        let challenge = HostedChallenge {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: Some(user_id.to_string()),
+            tenant_id: Some(tenant_id.to_string()),
+            kind: HostedChallengeKind::PasskeySecondFactor,
+        };
+        self.inner
+            .lock()
+            .await
+            .second_factor_challenges
+            .insert(challenge.id.clone(), challenge.clone());
+        challenge
+    }
+
+    pub async fn verify_second_factor(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        credential: String,
+    ) -> Result<(), String> {
+        if credential.trim().is_empty() {
+            return Err("credential cannot be empty".to_string());
+        }
+        let mut guard = self.inner.lock().await;
+        let challenge_id = guard
+            .second_factor_challenges
+            .iter()
+            .find(|(_, challenge)| {
+                challenge.user_id.as_deref() == Some(user_id)
+                    && challenge.tenant_id.as_deref() == Some(tenant_id)
+                    && challenge.kind == HostedChallengeKind::PasskeySecondFactor
+            })
+            .map(|(id, _)| id.clone())
+            .ok_or_else(|| "2fa challenge is required".to_string())?;
+        let has_passkey =
+            guard.passkeys_by_user.get(user_id).is_some_and(|passkeys| !passkeys.is_empty());
+        if !has_passkey {
+            return Err("passkey second factor is not enrolled".to_string());
+        }
+        guard.second_factor_challenges.remove(&challenge_id);
+        Ok(())
+    }
+
+    pub async fn enroll_totp(&self, user_id: &str, tenant_id: &str) -> HostedTotpEnrollment {
+        let enrollment = HostedTotpEnrollment {
+            user_id: user_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            secret: format!("AH{}", uuid::Uuid::new_v4().simple()),
+            verified: false,
+        };
+        self.inner
+            .lock()
+            .await
+            .totp_enrollments
+            .insert(user_id.to_string(), enrollment.clone());
+        enrollment
+    }
+
+    pub async fn verify_totp(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        code: &str,
+        expected_code: &str,
+    ) -> Result<(), String> {
+        if code != expected_code {
+            return Err("invalid totp code".to_string());
+        }
+        let mut guard = self.inner.lock().await;
+        let enrollment = guard
+            .totp_enrollments
+            .get_mut(user_id)
+            .ok_or_else(|| "totp enrollment is required".to_string())?;
+        if enrollment.tenant_id != tenant_id {
+            return Err("totp enrollment belongs to a different tenant".to_string());
+        }
+        enrollment.verified = true;
+        Ok(())
+    }
+}
+
+fn normalize_email(email: &str) -> Result<String, String> {
+    let email = email.trim().to_ascii_lowercase();
+    if email.is_empty() || !email.contains('@') {
+        return Err("valid email is required".to_string());
+    }
+    Ok(email)
+}
+
+fn validate_password(password: &str) -> Result<(), String> {
+    if password.len() < 8 {
+        return Err("password must be at least 8 characters".to_string());
+    }
+    Ok(())
+}
+
+fn hash_hosted_password(salt: &str, password: &str) -> String {
+    blake3::hash(format!("{salt}:{password}").as_bytes()).to_hex().to_string()
+}
+
 /// Shared server state
 #[derive(Clone)]
 pub struct AppState {
@@ -747,4 +1148,7 @@ pub struct AppState {
 
     /// Bounded store for manager thinking assistants spawned by live calls.
     pub manager_thinking_assistants: Arc<ManagerThinkingAssistantStore>,
+
+    /// Local hosted-platform identity, organization, and MFA readiness state.
+    pub hosted_platform: Arc<HostedPlatformStore>,
 }

@@ -551,6 +551,22 @@ pub struct TomlRendezvousConfig {
 }
 
 impl ServerConfig {
+    /// Fill authentication secrets from environment-derived values only when
+    /// no explicit configuration has already populated them.
+    pub fn with_auth_env_fallbacks(
+        mut self,
+        jwt_secret: Option<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        if self.jwt_secret.is_none() {
+            self.jwt_secret = jwt_secret;
+        }
+        if self.api_key.is_none() {
+            self.api_key = api_key;
+        }
+        self
+    }
+
     /// Load configuration from a TOML file and merge with the current config.
     ///
     /// Values from the TOML file override the current configuration.
@@ -787,6 +803,34 @@ mod toml_tests {
         // Other fields should retain defaults
         assert!(merged.execution.allowed_workspace_prefixes.is_none());
         assert!(merged.execution.fs_snapshots_enabled); // default is true
+    }
+
+    #[test]
+    fn auth_env_fallbacks_fill_missing_values() {
+        let merged = ServerConfig::default().with_auth_env_fallbacks(
+            Some("env-jwt-secret".to_string()),
+            Some("env-api-key".to_string()),
+        );
+
+        assert_eq!(merged.jwt_secret.as_deref(), Some("env-jwt-secret"));
+        assert_eq!(merged.api_key.as_deref(), Some("env-api-key"));
+    }
+
+    #[test]
+    fn auth_env_fallbacks_do_not_replace_explicit_values() {
+        let config = ServerConfig {
+            jwt_secret: Some("explicit-jwt-secret".to_string()),
+            api_key: Some("explicit-api-key".to_string()),
+            ..Default::default()
+        };
+
+        let merged = config.with_auth_env_fallbacks(
+            Some("env-jwt-secret".to_string()),
+            Some("env-api-key".to_string()),
+        );
+
+        assert_eq!(merged.jwt_secret.as_deref(), Some("explicit-jwt-secret"));
+        assert_eq!(merged.api_key.as_deref(), Some("explicit-api-key"));
     }
 
     #[test]

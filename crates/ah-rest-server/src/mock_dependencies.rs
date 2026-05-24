@@ -280,6 +280,7 @@ impl MockServerDependencies {
             manager_thinking_assistants: Arc::new(
                 crate::state::ManagerThinkingAssistantStore::new(),
             ),
+            hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
         };
 
         Ok(Self {
@@ -1491,6 +1492,7 @@ impl RealAgentDependencies {
             manager_thinking_assistants: Arc::new(
                 crate::state::ManagerThinkingAssistantStore::new(),
             ),
+            hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
         };
 
         Ok(Self {

@@ -14,6 +14,7 @@ pub mod executors;
 pub mod feedback;
 pub mod file_content;
 pub mod health;
+pub mod hosted_platform;
 pub mod manager_agent;
 pub mod manager_channels;
 pub mod manager_thinking;
