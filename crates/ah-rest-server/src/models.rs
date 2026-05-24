@@ -514,6 +514,16 @@ impl SessionStore for InMemorySessionStore {
 
 impl InMemorySessionStore {
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        let (event_kind, tool_id) = classify_event_for_timing(&event);
+        tracing::debug!(
+            target: "ah_timing",
+            stage = "rest_push",
+            session_id = %session_id,
+            event_kind = event_kind,
+            tool_execution_id = tool_id.as_deref().unwrap_or(""),
+            "REST session_store: push_event entered"
+        );
+
         // Store event in child session
         let mut sessions = self.sessions.write().await;
         let event_idx = if let Some(session) = sessions.get_mut(session_id) {
@@ -536,6 +546,14 @@ impl InMemorySessionStore {
         // Broadcast to child session subscribers
         if let Some(tx) = self.broadcasters.try_read().ok().and_then(|m| m.get(session_id).cloned())
         {
+            tracing::debug!(
+                target: "ah_timing",
+                stage = "rest_broadcast",
+                session_id = %session_id,
+                event_kind = event_kind,
+                tool_execution_id = tool_id.as_deref().unwrap_or(""),
+                "REST session_store: broadcasting event to SSE subscribers"
+            );
             let _ = tx.send(event.clone());
         }
 
@@ -571,6 +589,30 @@ impl InMemorySessionStore {
         }
 
         Ok(())
+    }
+}
+
+/// Classify a `SessionEvent` for the `ah_timing` instrumentation. Mirrors
+/// `classify_session_event_for_timing` in `ah-tui/src/acp_client.rs`. We
+/// keep them in lock-step so the cross-layer analyzer can pair events by
+/// `(session_id, event_kind, tool_execution_id?)`.
+fn classify_event_for_timing(event: &SessionEvent) -> (&'static str, Option<String>) {
+    match event {
+        SessionEvent::Status(_) => ("status", None),
+        SessionEvent::ToolUse(tu) => (
+            "tool_use",
+            Some(String::from_utf8_lossy(&tu.tool_execution_id).to_string()),
+        ),
+        SessionEvent::ToolResult(tr) => (
+            "tool_result",
+            Some(String::from_utf8_lossy(&tr.tool_execution_id).to_string()),
+        ),
+        SessionEvent::FileRead(_) => ("file_read", None),
+        SessionEvent::FileEdit(_) => ("file_edit", None),
+        SessionEvent::Thought(_) => ("thought", None),
+        SessionEvent::Log(_) => ("log", None),
+        SessionEvent::UserInput(_) => ("user_input", None),
+        _ => ("other", None),
     }
 }
 
@@ -881,6 +923,15 @@ impl DatabaseSessionStore {
     }
 
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        let (event_kind, tool_id) = classify_event_for_timing(&event);
+        tracing::debug!(
+            target: "ah_timing",
+            stage = "rest_push",
+            session_id = %session_id,
+            event_kind = event_kind,
+            tool_execution_id = tool_id.as_deref().unwrap_or(""),
+            "REST DatabaseSessionStore: push_event entered"
+        );
         tracing::debug!(
             session_id = %session_id,
             event = ?event,
@@ -908,6 +959,14 @@ impl DatabaseSessionStore {
                 session_id = %session_id,
                 receiver_count = receiver_count,
                 "DatabaseSessionStore: broadcasting to receivers"
+            );
+            tracing::debug!(
+                target: "ah_timing",
+                stage = "rest_broadcast",
+                session_id = %session_id,
+                event_kind = event_kind,
+                tool_execution_id = tool_id.as_deref().unwrap_or(""),
+                "REST DatabaseSessionStore: broadcasting event to SSE subscribers"
             );
             let _ = sender.send(event.clone());
         } else {

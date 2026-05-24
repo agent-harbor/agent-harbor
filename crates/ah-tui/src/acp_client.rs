@@ -992,6 +992,30 @@ fn task_event_to_activity_row(
     }
 }
 
+/// Classify a `SessionEvent` for the `ah_timing` instrumentation. The
+/// returned `event_kind` strings match the ones emitted at upstream
+/// stages so the in-test analyzer can pair events across layers.
+fn classify_session_event_for_timing(event: &SessionEvent) -> (&'static str, Option<String>) {
+    use ah_rest_api_contract::SessionEvent as E;
+    match event {
+        E::Status(_) => ("status", None),
+        E::ToolUse(tu) => (
+            "tool_use",
+            Some(String::from_utf8_lossy(&tu.tool_execution_id).to_string()),
+        ),
+        E::ToolResult(tr) => (
+            "tool_result",
+            Some(String::from_utf8_lossy(&tr.tool_execution_id).to_string()),
+        ),
+        E::FileRead(_) => ("file_read", None),
+        E::FileEdit(_) => ("file_edit", None),
+        E::Thought(_) => ("thought", None),
+        E::Log(_) => ("log", None),
+        E::UserInput(_) => ("user_input", None),
+        _ => ("other", None),
+    }
+}
+
 fn task_event_to_session_event(
     _session_id: &str,
     event: &CoreSessionEvent,
@@ -1724,6 +1748,15 @@ async fn spawn_direct_socket_forwarder(
 
         while let Some(event) = rx.recv().await {
             if let Some(api_event) = task_event_to_session_event(&session_id_for_task, &event) {
+                let (event_kind, tool_id) = classify_session_event_for_timing(&api_event);
+                tracing::debug!(
+                    target: "ah_timing",
+                    stage = "forward_socket",
+                    session_id = %session_id_for_task,
+                    event_kind = event_kind,
+                    tool_execution_id = tool_id.as_deref().unwrap_or(""),
+                    "task-event forwarder: forwarding SessionEvent over direct socket"
+                );
                 let msg = TaskManagerMessage::SessionEvent(api_event);
                 if let Err(e) = msg.write_to(&mut writer).await {
                     tracing::debug!(

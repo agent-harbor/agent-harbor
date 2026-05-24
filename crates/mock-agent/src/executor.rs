@@ -321,6 +321,16 @@ impl ScenarioAgent {
                 if self.get_cancel_flag(session_id).await {
                     return true;
                 }
+                let (event_kind, tool_id) = classify_session_update(&note.update);
+                tracing::debug!(
+                    target: "ah_timing",
+                    stage = "mock_agent_send",
+                    session_id = %session_id,
+                    seq = idx as u64,
+                    event_kind = event_kind,
+                    tool_execution_id = tool_id.as_deref().unwrap_or(""),
+                    "mock-agent dispatched scenario notification (in-process tx)"
+                );
                 let _ = tx.send(note);
                 // Yield to allow IO loop to process - minimal overhead
                 if idx % 5 == 4 {
@@ -336,6 +346,16 @@ impl ScenarioAgent {
                 if self.get_cancel_flag(session_id).await {
                     return true;
                 }
+                let (event_kind, tool_id) = classify_session_update(&note.update);
+                tracing::debug!(
+                    target: "ah_timing",
+                    stage = "mock_agent_send",
+                    session_id = %session_id,
+                    seq = idx as u64,
+                    event_kind = event_kind,
+                    tool_execution_id = tool_id.as_deref().unwrap_or(""),
+                    "mock-agent dispatched scenario notification (stdio conn)"
+                );
                 tracing::debug!(
                     session_id = %session_id,
                     idx = idx,
@@ -2711,4 +2731,28 @@ async fn stream_terminal_output(
     // 1. The polling loop above already handles terminal completion detection
     // 2. wait_for_terminal_exit would block indefinitely if the terminal never completes
     // 3. The 60-second timeout above ensures we don't wait forever
+}
+
+/// Classify a `SessionUpdate` into a short event-kind tag plus an optional
+/// `tool_execution_id`. Used by the `ah_timing` instrumentation in
+/// `stream_notifications` so the cross-layer analyzer can correlate the
+/// same logical event across stages (mock-agent → ACP → REST → SSE).
+///
+/// The mapping intentionally mirrors the public `SessionEvent` variant
+/// names used downstream so the analyzer can pair events by `event_kind`
+/// when no `tool_execution_id` is present.
+fn classify_session_update(update: &SessionUpdate) -> (&'static str, Option<String>) {
+    match update {
+        SessionUpdate::UserMessageChunk { .. } => ("user_input", None),
+        SessionUpdate::AgentMessageChunk { .. } => ("assistant", None),
+        SessionUpdate::AgentThoughtChunk { .. } => ("thought", None),
+        SessionUpdate::ToolCall(tc) => ("tool_use", Some(tc.id.0.to_string())),
+        SessionUpdate::ToolCallUpdate(tc) => ("tool_use_update", Some(tc.id.0.to_string())),
+        SessionUpdate::Plan(_) => ("plan", None),
+        SessionUpdate::AvailableCommandsUpdate { .. } => ("available_commands", None),
+        SessionUpdate::CurrentModeUpdate { .. } => ("mode", None),
+        // The catch-all keeps the function compiling against future ACP
+        // schema additions without forcing every consumer to update.
+        _ => ("other", None),
+    }
 }

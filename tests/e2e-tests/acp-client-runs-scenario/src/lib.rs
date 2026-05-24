@@ -90,6 +90,7 @@ pub mod test_event_matcher;
 pub mod test_filesystem_detection;
 pub mod test_harness;
 pub mod test_template;
+pub mod timing_analyzer;
 pub mod workspace_binaries;
 
 use std::path::{Path, PathBuf};

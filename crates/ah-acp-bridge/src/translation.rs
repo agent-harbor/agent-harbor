@@ -15,6 +15,17 @@ use crate::status_classifier;
 pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
     match msg {
         AcpMessage::SessionUpdate(notification) => {
+            let session_id = notification.session_id.0.to_string();
+            let (kind, tool_id) = classify_session_update_for_timing(&notification.update);
+            tracing::debug!(
+                target: "ah_timing",
+                stage = "acp_translate",
+                session_id = %session_id,
+                event_kind = kind,
+                tool_execution_id = tool_id.as_deref().unwrap_or(""),
+                "ACP session/update arrived at translation layer"
+            );
+
             let mut events = translate_session_update(&notification.update);
 
             // Some providers carry idle/active status in the notification metadata
@@ -515,6 +526,24 @@ pub fn map_tool_status(status: &ToolCallStatus) -> ToolStatus {
         ToolCallStatus::InProgress => ToolStatus::Started,
         ToolCallStatus::Completed => ToolStatus::Completed,
         ToolCallStatus::Failed => ToolStatus::Failed,
+    }
+}
+
+/// Classify a `SessionUpdate` for the `ah_timing` instrumentation. Kept
+/// alongside `translate_session_update` so the two stay in sync — the
+/// `event_kind` strings must match the ones the mock-agent emits at the
+/// source stage so the analyzer can pair events.
+fn classify_session_update_for_timing(update: &SessionUpdate) -> (&'static str, Option<String>) {
+    match update {
+        SessionUpdate::UserMessageChunk { .. } => ("user_input", None),
+        SessionUpdate::AgentMessageChunk { .. } => ("assistant", None),
+        SessionUpdate::AgentThoughtChunk { .. } => ("thought", None),
+        SessionUpdate::ToolCall(tc) => ("tool_use", Some(tc.id.0.to_string())),
+        SessionUpdate::ToolCallUpdate(tc) => ("tool_use_update", Some(tc.id.0.to_string())),
+        SessionUpdate::Plan(_) => ("plan", None),
+        SessionUpdate::AvailableCommandsUpdate { .. } => ("available_commands", None),
+        SessionUpdate::CurrentModeUpdate { .. } => ("mode", None),
+        _ => ("other", None),
     }
 }
 

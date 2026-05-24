@@ -25,6 +25,7 @@
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
+use acp_client_runs_scenario::timing_analyzer::TimingAnalyzer;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig,
@@ -151,13 +152,22 @@ struct AgentTestConfig {
 // ---------------------------------------------------------------------------
 
 /// Initialize tracing (idempotent).
+///
+/// When the `AH_TIMING_ANALYZER` environment variable is set (any value),
+/// the cross-layer `ah_timing` analyzer is installed instead of the plain
+/// `FmtSubscriber`. The analyzer also wires a formatter so existing
+/// `tracing::info!` calls continue to surface.
 fn init_tracing() {
-    let _ = FmtSubscriber::builder()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_test_writer()
-        .try_init();
+    if std::env::var_os("AH_TIMING_ANALYZER").is_some() {
+        let _ = TimingAnalyzer::install();
+    } else {
+        let _ = FmtSubscriber::builder()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .with_test_writer()
+            .try_init();
+    }
 }
 
 /// Get the path to scenario files within this crate.
@@ -708,6 +718,15 @@ mod contract_tests {
 /// 7. Verifies paginated history endpoint
 async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     init_tracing();
+    // Install (or re-install with fresh window) the cross-layer analyzer
+    // when AH_TIMING_ANALYZER=1. The handle owns no external resources and
+    // is cheap to drop at the end of the function.
+    let timing_analyzer =
+        if std::env::var_os("AH_TIMING_ANALYZER").is_some() {
+            Some(TimingAnalyzer::install())
+        } else {
+            None
+        };
     tracing::info!("Test: agent_session_capture_{}", config.name);
 
     let scenario_path = scenarios_dir().join(config.scenario);
@@ -869,8 +888,23 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
 
     // --- Phase 5: Verify AHR files ---
 
-    // Give the server a moment to flush AHR writes.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Poll for the per-session AHR file to appear and be non-empty rather
+    // than sleeping a fixed 500ms. The recorder/AHR writer flushes shortly
+    // after the terminal status event, but the exact moment is not
+    // deterministic; under heavy parallel load it can take a few hundred
+    // ms. Bounding the wait at 2s preserves the original failure mode
+    // (assert fires below) while removing dead sleep time for the typical
+    // fast case.
+    let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
+    let poll_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < poll_deadline {
+        if events_ahr.exists()
+            && std::fs::metadata(&events_ahr).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let ahr_files = find_ahr_files(&recordings_dir);
     tracing::info!(
@@ -887,7 +921,6 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     );
 
     // 5a. Check the per-session AHR file specifically
-    let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
     assert!(
         events_ahr.exists(),
         "[{}] AHR file missing for session {}: expected at {}",
@@ -1026,6 +1059,11 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         "[{}] Session capture test completed -- all assertions passed",
         config.name
     );
+
+    // Print the cross-layer timing report when the analyzer is active.
+    if let Some(analyzer) = timing_analyzer {
+        analyzer.print_report(config.name);
+    }
     Ok(())
 }
 
@@ -1305,8 +1343,21 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
 
     // --- Phase 6: Verify AHR files (if session ran long enough) ---
 
-    // Give the server a moment to flush AHR writes.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Poll briefly for an AHR file to appear (the recorder flushes shortly
+    // after the terminal status). We can't assert the per-session path
+    // here because the real-agent tests sometimes terminate before any
+    // events are persisted, so the loop just bounds the wait at 2s.
+    let events_ahr_real =
+        ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
+    let poll_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < poll_deadline {
+        if events_ahr_real.exists()
+            && std::fs::metadata(&events_ahr_real).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let ahr_files = find_ahr_files(&recordings_dir);
     tracing::info!(
