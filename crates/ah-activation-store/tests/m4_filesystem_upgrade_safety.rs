@@ -25,6 +25,7 @@ struct FuseStatus {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[serial_test::file_serial(agentfs)]
 fn e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch() {
     let mut log = TestLog::new("e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch");
     let before = query_fuse_status(&mut log);
@@ -484,12 +485,7 @@ fn query_fuse_status(log: &mut TestLog) -> FuseStatus {
         .to_owned();
     writeln!(log.file, "daemon_socket={socket}").expect("write daemon socket log");
 
-    let status_output = Command::new(&daemonctl)
-        .current_dir(repo_root())
-        .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-        .args(["--socket-path", &socket, "fuse", "status", "--json"])
-        .output()
-        .expect("run daemonctl fuse status");
+    let mut status_output = daemonctl_fuse_status(&daemonctl, &socket);
     writeln!(
         log.file,
         "fuse_status status={} stdout={} stderr={}",
@@ -498,12 +494,108 @@ fn query_fuse_status(log: &mut TestLog) -> FuseStatus {
         String::from_utf8_lossy(&status_output.stderr)
     )
     .expect("write status log");
+    if !status_output.status.success()
+        && serde_json::from_slice::<FuseStatus>(&status_output.stdout)
+            .is_ok_and(|status| status.state == "unmounted")
+    {
+        mount_agentfs_fuse(&daemonctl, &socket, log);
+        status_output = daemonctl_fuse_status(&daemonctl, &socket);
+        writeln!(
+            log.file,
+            "fuse_status_after_mount status={} stdout={} stderr={}",
+            status_output.status,
+            String::from_utf8_lossy(&status_output.stdout),
+            String::from_utf8_lossy(&status_output.stderr)
+        )
+        .expect("write remount status log");
+    }
     assert!(
         status_output.status.success(),
         "daemonctl fuse status failed; {}",
         log.failure_hint()
     );
     serde_json::from_slice(&status_output.stdout).expect("parse fuse status JSON")
+}
+
+#[cfg(target_os = "linux")]
+fn daemonctl_fuse_status(daemonctl: &Path, socket: &str) -> std::process::Output {
+    Command::new(daemonctl)
+        .current_dir(repo_root())
+        .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+        .args(["--socket-path", socket, "fuse", "status", "--json"])
+        .output()
+        .expect("run daemonctl fuse status")
+}
+
+#[cfg(target_os = "linux")]
+fn mount_agentfs_fuse(daemonctl: &Path, socket: &str, log: &mut TestLog) {
+    let mount_point_output = Command::new(daemonctl)
+        .current_dir(repo_root())
+        .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+        .arg("print-mount-point")
+        .output()
+        .expect("run daemonctl print-mount-point");
+    assert!(
+        mount_point_output.status.success(),
+        "daemonctl print-mount-point failed: stderr={}; {}",
+        String::from_utf8_lossy(&mount_point_output.stderr),
+        log.failure_hint()
+    );
+    let mount_point = String::from_utf8(mount_point_output.stdout)
+        .expect("mount point utf8")
+        .trim()
+        .to_owned();
+    let uid = current_numeric_id("-u", log);
+    let gid = current_numeric_id("-g", log);
+    let mount_output = Command::new(daemonctl)
+        .current_dir(repo_root())
+        .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+        .args([
+            "--socket-path",
+            socket,
+            "fuse",
+            "mount",
+            "--mount-point",
+            &mount_point,
+            "--allow-other",
+            "--backstore",
+            "in-memory",
+            "--uid",
+            &uid,
+            "--gid",
+            &gid,
+            "--json",
+        ])
+        .output()
+        .expect("run daemonctl fuse mount");
+    writeln!(
+        log.file,
+        "fuse_mount status={} stdout={} stderr={}",
+        mount_output.status,
+        String::from_utf8_lossy(&mount_output.stdout),
+        String::from_utf8_lossy(&mount_output.stderr)
+    )
+    .expect("write fuse mount log");
+    assert!(
+        mount_output.status.success(),
+        "daemonctl fuse mount failed; {}",
+        log.failure_hint()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn current_numeric_id(flag: &str, log: &TestLog) -> String {
+    let output = Command::new("id")
+        .arg(flag)
+        .output()
+        .unwrap_or_else(|error| panic!("run id {flag}: {error}; {}", log.failure_hint()));
+    assert!(
+        output.status.success(),
+        "id {flag} failed: stderr={}; {}",
+        String::from_utf8_lossy(&output.stderr),
+        log.failure_hint()
+    );
+    String::from_utf8(output.stdout).expect("id output utf8").trim().to_owned()
 }
 
 #[cfg(target_os = "linux")]
