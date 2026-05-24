@@ -48,7 +48,7 @@ from typing import Any
 BENCH_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH_DIR))
 
-from analyze import extract_phases_from_log, extract_timings  # noqa: E402
+from analyze import extract_phases_from_log, extract_script_phases, extract_timings  # noqa: E402
 
 REPO_ROOT = BENCH_DIR.parent
 
@@ -290,6 +290,14 @@ class RunResult:
     timings: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     workspace_dirty: str | None = None
+    # Per-phase cumulative working-tree size at the end of each phase,
+    # populated for --run-script runs whose scripts source
+    # bench/scripts/builtin/lib-ah-snapshot.sh. Bytes. Empty when the
+    # script didn't emit AH_BENCH_PHASE_DISK markers (or AH_BENCH_PHASE_DISK=0
+    # was set in the env to disable the per-phase du). The per-phase
+    # delta — what each phase actually wrote — is `phase_disk[phase]
+    # - phase_disk[prev_phase]` and is left to the renderer to compute.
+    phase_disk: dict[str, int] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -898,18 +906,34 @@ def run_custom_script(
         spawn_ns = time.time_ns()
         in_place_env = os.environ.copy()
         in_place_env.update(extra_env)
+        # In-place mode: always capture stdout so we can parse the
+        # script's AH_BENCH_PHASE_* markers, regardless of --show-output.
+        # If show_output is on we replay the captured stdout afterwards.
         result = subprocess.run(
             ["bash", str(script_abs)], cwd=str(repo_dir),
-            stdout=out, stderr=err_in_place,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=in_place_env,
             timeout=TIMEOUT_SEC,
         )
         wall_ns = time.time_ns() - spawn_ns
+        stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
+        stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
+        if show_output:
+            sys.stdout.write(stdout_text)
+            sys.stderr.write(stderr_text)
+        script_phases, script_phase_disk = extract_script_phases(stdout_text)
+        # Build the phases dict: the harness's coarse "command" total
+        # plus the script's fine-grained sub-phases (csources-clone,
+        # koch-boot, …). They coexist by name; the renderer sums the
+        # script phases into the command bar and shows them as extra columns.
+        merged_phases: dict[str, float] = {"command": round(wall_ns / 1e6, 2)}
+        merged_phases.update(script_phases)
         return RunResult(
             config_name="in-place", project_name=repo_dir.name,
             wall_clock_ms=round(wall_ns / 1e6, 2),
             exit_code=result.returncode,
-            phases={"command": round(wall_ns / 1e6, 2)},
+            phases=merged_phases,
+            phase_disk=script_phase_disk,
         )
 
     if config.fs_snapshots is None:
@@ -924,14 +948,28 @@ def run_custom_script(
 
             vanilla_env = os.environ.copy()
             vanilla_env.update(extra_env)
+            # Always capture stdout so the script's AH_BENCH_PHASE_*
+            # markers reach the harness. With --show-output we replay
+            # the captured streams to the terminal afterwards.
             result = subprocess.run(
                 ["bash", str(script_abs)], cwd=str(wt_path),
-                stdout=out, stderr=err_in_place,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=vanilla_env,
                 timeout=TIMEOUT_SEC,
             )
+            stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
+            stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
+            if show_output:
+                sys.stdout.write(stdout_text)
+                sys.stderr.write(stderr_text)
             t2 = time.time_ns()
             phases["command"] = round((t2 - t1) / 1e6, 2)
+
+            # Merge script-emitted per-phase markers next to the
+            # harness's workspace_provision / command / cleanup so the
+            # JSON has both views (orchestration cost AND build phases).
+            script_phases, script_phase_disk = extract_script_phases(stdout_text)
+            phases.update(script_phases)
 
             disk_usage = measure_dir_size(wt_path)
 
@@ -945,6 +983,7 @@ def run_custom_script(
                 wall_clock_ms=round((t3 - spawn_ns) / 1e6, 2),
                 exit_code=result.returncode, phases=phases,
                 disk_usage_bytes=disk_usage,
+                phase_disk=script_phase_disk,
             )
         except Exception as e:
             return RunResult(
@@ -984,7 +1023,13 @@ def run_custom_script(
 
         stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
         stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
+        # The harness's coarse phases come from ``ah agent sandbox``'s
+        # tracing on stderr; the script's fine-grained build phases
+        # come from AH_BENCH_PHASE_* markers on stdout. Merge them so
+        # a single ``phases`` dict carries both views.
         phases = extract_phases_from_log(stderr_text)
+        script_phases, script_phase_disk = extract_script_phases(stdout_text)
+        phases.update(script_phases)
         disk_usage = _parse_du_marker(stdout_text)
 
         # Show captured output when --show-output.
@@ -1020,6 +1065,7 @@ def run_custom_script(
             wall_clock_ms=round(wall_ns / 1e6, 2),
             exit_code=result.returncode, phases=phases,
             disk_usage_bytes=disk_usage, workspace_dirty=workspace_dirty,
+            phase_disk=script_phase_disk,
         )
     except subprocess.TimeoutExpired:
         return RunResult(
@@ -1472,6 +1518,7 @@ def build_detailed_json(
             agg = aggregate_runs(runs)
             phases = aggregate_phases(runs)
             disk = aggregate_disk(runs)
+            phase_disk_agg = aggregate_phase_disk(runs)
 
             run_details = []
             for r in runs:
@@ -1482,19 +1529,46 @@ def build_detailed_json(
                     "phases": r.phases,
                     "disk_usage_bytes": r.disk_usage_bytes,
                 }
+                if r.phase_disk:
+                    entry["phase_disk_bytes"] = r.phase_disk
                 if r.workspace_dirty:
                     entry["workspace_dirty"] = r.workspace_dirty
                 run_details.append(entry)
 
-            project_data[config_name] = {
+            cell: dict[str, Any] = {
                 "aggregate": agg,
                 "phases": phases,
                 "disk_usage_bytes": disk,
                 "runs": run_details,
             }
+            if phase_disk_agg:
+                cell["phase_disk_bytes"] = phase_disk_agg
+            project_data[config_name] = cell
         output["projects"][project_name] = project_data
 
     return output
+
+
+def aggregate_phase_disk(runs: list[RunResult]) -> dict[str, int]:
+    """Compute median per-phase cumulative working-tree size across runs.
+
+    Same shape contract as aggregate_phases: takes the median across
+    successful runs to suppress outliers from a single bad sample.
+    Returns an empty dict when no run carried phase-disk markers (i.e.
+    the script didn't source lib-ah-snapshot.sh, or AH_BENCH_PHASE_DISK=0
+    was set in env to disable per-phase du).
+    """
+    ok_runs = [r for r in runs if r.error is None and r.exit_code == 0 and r.phase_disk]
+    if not ok_runs:
+        return {}
+    phase_names: set[str] = set()
+    for r in ok_runs:
+        phase_names.update(r.phase_disk.keys())
+    out: dict[str, int] = {}
+    for name in phase_names:
+        values = sorted(r.phase_disk.get(name, 0) for r in ok_runs)
+        out[name] = int(_median([float(v) for v in values]))
+    return out
 
 
 # ---------------------------------------------------------------------------

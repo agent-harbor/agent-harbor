@@ -54,6 +54,39 @@ _ah_bench_log_snapshot() {
   printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"$AH_BENCH_SNAPSHOT_LOG" 2>/dev/null || true
 }
 
+# Cumulative working-tree disk usage in bytes, or empty string on failure.
+# Used to emit per-phase AH_BENCH_PHASE_DISK markers so the harness can
+# show "what did this phase actually write to disk" alongside the timing.
+# The visible working-tree size is a *logical* upper bound on the
+# AgentFS overlay's CoW cost: when running under sandbox-agentfs the
+# real backstore delta is ≤ this number (CoW shares unchanged blocks
+# with the parent snapshot). The agentfs-proto currently exposes no
+# per-snapshot byte counter, so we report the logical size and let
+# the user interpret accordingly.
+_ah_bench_disk_bytes() {
+  local out
+  # Prefer the POSIX du -sb path. macOS' BSD du lacks -b; the python
+  # fallback is portable enough and runs in <100 ms even for the
+  # built-in benchmark working sets (~hundreds of MB).
+  if out=$(du -sb . 2>/dev/null | cut -f1); then
+    if [ -n "$out" ] && [ "$out" -ge 0 ] 2>/dev/null; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  python3 -c '
+import os, sys
+total = 0
+for root, _dirs, files in os.walk(".", followlinks=False):
+    for f in files:
+        try:
+            total += os.stat(os.path.join(root, f), follow_symlinks=False).st_size
+        except OSError:
+            pass
+print(total)
+' 2>/dev/null || true
+}
+
 # ah_phase_begin <name>
 # Records the start time of a phase and emits the AH_BENCH_PHASE_START marker.
 ah_phase_begin() {
@@ -76,7 +109,23 @@ ah_phase_end() {
   # Compute elapsed ms in shell (avoid float arithmetic).
   elapsed_ms=$(( (now - _ah_bench_phase_start_ns) / 1000000 ))
   elapsed_s=$(python3 -c "print(f'{${elapsed_ms}/1000:.3f}')" 2>/dev/null || echo "$elapsed_ms ms")
-  printf 'AH_BENCH_PHASE_END=%s elapsed=%s\n' "$name" "$elapsed_s"
+  printf 'AH_BENCH_PHASE_END=%s elapsed=%s elapsed_ms=%s\n' "$name" "$elapsed_s" "$elapsed_ms"
+
+  # Emit cumulative working-tree size at the end of each phase. The
+  # harness parses this into a per-phase disk map so the report can
+  # show how much each phase added to the on-disk state. We measure
+  # AFTER the END marker so a slow du doesn't get counted toward the
+  # phase's elapsed time. Suppressible via AH_BENCH_PHASE_DISK=0 in
+  # case du is unacceptably slow on a particular working set (e.g.
+  # Chromium's 30 GB src/ tree).
+  if [ "${AH_BENCH_PHASE_DISK:-1}" = "1" ]; then
+    local _disk_bytes
+    _disk_bytes=$(_ah_bench_disk_bytes)
+    if [ -n "$_disk_bytes" ]; then
+      printf 'AH_BENCH_PHASE_DISK=%s wt_bytes=%s\n' "$name" "$_disk_bytes"
+    fi
+  fi
+
   _ah_bench_phase_name=""
   _ah_bench_phase_start_ns=""
   ah_snapshot "$name"

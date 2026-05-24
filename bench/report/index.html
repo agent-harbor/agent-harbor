@@ -189,6 +189,25 @@
         transition: width 0.3s ease;
       }
 
+      .phase-disk-row > td {
+        background: rgba(88, 166, 255, 0.03);
+        font-size: 11px;
+        color: var(--text-dim);
+        padding-top: 6px;
+        padding-bottom: 10px;
+      }
+      .phase-disk-row .phase-disk-label {
+        color: var(--text-dim);
+        font-style: italic;
+      }
+      .phase-disk-row .phase-disk-cell {
+        font-family: var(--font-mono);
+      }
+      .phase-disk-row .phase-disk-delta {
+        color: var(--orange);
+        margin-left: 4px;
+      }
+
       .no-data {
         color: var(--text-dim);
         font-style: italic;
@@ -445,6 +464,47 @@
         <td class="ratio ${ratioClass}">${ratioStr}</td>
         <td class="bar-cell"><div class="bar-container">${barSegments}</div></td>
       </tr>`;
+
+            // Per-phase disk row. The script (via lib-ah-snapshot.sh)
+            // records the cumulative working-tree size at the end of
+            // each phase; we render both the cumulative figure and the
+            // per-phase delta (how much *this* phase added). The delta
+            // is the proxy for "how much did the snapshot cost?" when
+            // snapshots are taken at phase boundaries — the per-phase
+            // logical size delta is an upper bound on the AgentFS
+            // overlay's real CoW cost, since unchanged blocks are
+            // shared with the parent snapshot.
+            const phaseDisk = cfg.phase_disk_bytes || {};
+            if (Object.keys(phaseDisk).length > 0) {
+              // Row layout must line up column-by-column with the
+              // phase-time row above it:
+              //   [Config][Total][5 legacy phases][N extras][Disk][vsVanilla][Bar]
+              // The harness's legacy phases (workspace_provision,
+              // dep_setup, sandbox_setup, command, cleanup) don't get
+              // per-phase disk data — those are orchestration timings,
+              // not script-instrumented phases. Only the extras column
+              // group carries the cumulative bytes.
+              let prev = 0;
+              const extraDiskCells = projectPhaseExtras.map(p => {
+                const cum = phaseDisk[p];
+                if (cum == null) return `<td></td>`;
+                const delta = cum - prev;
+                prev = cum;
+                const deltaStr = delta > 0
+                  ? `<span class="phase-disk-delta">+${fmtBytes(delta)}</span>`
+                  : '';
+                return `<td class="num phase-disk-cell" title="${p}: cumulative ${fmtBytes(cum)}, delta ${fmtBytes(delta)}">${fmtBytes(cum)}${deltaStr}</td>`;
+              }).join('');
+              rows += `<tr class="phase-disk-row">
+        <td class="phase-disk-label">↳ disk (cum · +Δ)</td>
+        <td></td>
+        <td></td><td></td><td></td><td></td><td></td>
+        ${extraDiskCells}
+        <td></td>
+        <td></td>
+        <td></td>
+      </tr>`;
+            }
           }
 
           // Header includes any script-defined phase columns dynamically.

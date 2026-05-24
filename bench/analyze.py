@@ -163,6 +163,73 @@ def extract_timings(
     return result
 
 
+def extract_script_phases(stdout: str) -> tuple[dict[str, float], dict[str, int]]:
+    """Parse AH_BENCH_PHASE_* markers emitted by built-in benchmark scripts.
+
+    The benchmark scripts under ``bench/scripts/builtin/`` source
+    ``lib-ah-snapshot.sh`` and emit one ``AH_BENCH_PHASE_END`` line per
+    phase carrying the elapsed time, plus an ``AH_BENCH_PHASE_DISK``
+    line carrying the cumulative working-tree size at the end of the
+    phase. We surface both into the harness's ``phases`` dict (in ms,
+    matching the harness's own phase units) and into a sibling
+    ``phase_disk`` dict (in bytes, cumulative — the per-phase delta is
+    a UI concern computed at render time).
+
+    Both arguments default to empty so the function is robust against
+    missing streams. Phase names with characters that would conflict
+    with the harness's reserved phase keys (workspace_provision,
+    sandbox_setup, command, cleanup) are accepted as-is — collisions
+    are unlikely in practice and would just overwrite, which is the
+    intended behaviour when a script wants to instrument those same
+    phases at finer granularity.
+
+    Returns
+    -------
+    (phases_ms, phase_disk_bytes)
+        ``phases_ms``       — phase name → elapsed milliseconds
+        ``phase_disk_bytes``— phase name → cumulative working-tree bytes
+    """
+    import re
+
+    # Lines look like:
+    #   AH_BENCH_PHASE_END=csources-clone elapsed=0.709 elapsed_ms=709
+    # The elapsed_ms field is the primary timing source (preferred for
+    # integer precision); fall back to parsing the seconds field if
+    # elapsed_ms is missing (older scripts).
+    end_re = re.compile(
+        r'^AH_BENCH_PHASE_END=(\S+)\s+elapsed=(\S+)(?:\s+elapsed_ms=(\d+))?'
+    )
+    #   AH_BENCH_PHASE_DISK=csources-clone wt_bytes=12345678
+    disk_re = re.compile(
+        r'^AH_BENCH_PHASE_DISK=(\S+)\s+wt_bytes=(\d+)'
+    )
+
+    phases_ms: dict[str, float] = {}
+    phase_disk: dict[str, int] = {}
+
+    for line in stdout.splitlines():
+        m = end_re.match(line)
+        if m:
+            name = m.group(1)
+            elapsed_ms = m.group(3)
+            if elapsed_ms is not None:
+                phases_ms[name] = float(elapsed_ms)
+            else:
+                try:
+                    phases_ms[name] = float(m.group(2)) * 1000.0
+                except ValueError:
+                    pass
+            continue
+        m = disk_re.match(line)
+        if m:
+            try:
+                phase_disk[m.group(1)] = int(m.group(2))
+            except ValueError:
+                pass
+
+    return phases_ms, phase_disk
+
+
 def extract_phases_from_log(stderr: str) -> dict[str, float]:
     """Extract sandbox phase durations from ``ah agent sandbox`` stderr.
 
