@@ -721,12 +721,11 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     // Install (or re-install with fresh window) the cross-layer analyzer
     // when AH_TIMING_ANALYZER=1. The handle owns no external resources and
     // is cheap to drop at the end of the function.
-    let timing_analyzer =
-        if std::env::var_os("AH_TIMING_ANALYZER").is_some() {
-            Some(TimingAnalyzer::install())
-        } else {
-            None
-        };
+    let timing_analyzer = if std::env::var_os("AH_TIMING_ANALYZER").is_some() {
+        Some(TimingAnalyzer::install())
+    } else {
+        None
+    };
     tracing::info!("Test: agent_session_capture_{}", config.name);
 
     let scenario_path = scenarios_dir().join(config.scenario);
@@ -1347,8 +1346,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
     // after the terminal status). We can't assert the per-session path
     // here because the real-agent tests sometimes terminate before any
     // events are persisted, so the loop just bounds the wait at 2s.
-    let events_ahr_real =
-        ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
+    let events_ahr_real = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
     let poll_deadline = std::time::Instant::now() + Duration::from_secs(2);
     while std::time::Instant::now() < poll_deadline {
         if events_ahr_real.exists()

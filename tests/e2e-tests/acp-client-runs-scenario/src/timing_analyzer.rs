@@ -150,10 +150,7 @@ where
         let session_id = visitor.fields.remove("session_id");
         let event_kind = visitor.fields.remove("event_kind");
         let tool_execution_id = visitor.fields.remove("tool_execution_id");
-        let seq = visitor
-            .fields
-            .remove("seq")
-            .and_then(|s| s.parse::<u64>().ok());
+        let seq = visitor.fields.remove("seq").and_then(|s| s.parse::<u64>().ok());
         self.buffer.push(TimedEvent {
             at: Instant::now(),
             stage,
@@ -232,14 +229,11 @@ impl TimingAnalyzer {
                 // We always enable `ah_timing=debug` here; the global level
                 // filter only governs the formatter, not the timing layer
                 // (the timing layer filters by target itself).
-                let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                    EnvFilter::new(format!("info,{}=debug", TIMING_TARGET))
-                });
+                let env_filter = EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| EnvFilter::new(format!("info,{}=debug", TIMING_TARGET)));
 
-                let subscriber = Registry::default()
-                    .with(env_filter)
-                    .with(fmt_layer)
-                    .with(timing_layer);
+                let subscriber =
+                    Registry::default().with(env_filter).with(fmt_layer).with(timing_layer);
 
                 let _ = tracing::subscriber::set_global_default(subscriber);
 
@@ -273,11 +267,13 @@ impl TimingAnalyzer {
 
     /// Build the report and print it to stdout. Returns the same string.
     pub fn print_report(&self, label: &str) -> String {
+        use std::io::Write as _;
+
         let report = self.report(label);
-        // Using println! so the report shows up under `cargo nextest run
-        // --nocapture` and in CI logs without depending on a particular
-        // tracing layer being installed downstream.
-        println!("{}", report);
+        // Write directly to stdout so the report appears under `cargo nextest
+        // run --nocapture` and in CI logs without depending on a downstream
+        // tracing layer.
+        writeln!(std::io::stdout(), "{report}").expect("write timing analyzer report");
         report
     }
 }
@@ -366,7 +362,11 @@ fn build_report(label: &str, _started_at: Instant, events: &[TimedEvent]) -> Str
         &mut report,
         "\n-- Per-event timeline (cumulative ms from earliest stage) --"
     );
-    let _ = write!(&mut report, "{:<6} {:<14} {:<32}", "#", "kind", "tool_id/seq");
+    let _ = write!(
+        &mut report,
+        "{:<6} {:<14} {:<32}",
+        "#", "kind", "tool_id/seq"
+    );
     for stage in stage_order {
         let _ = write!(&mut report, " {:>14}", stage);
     }
@@ -421,11 +421,7 @@ fn build_report(label: &str, _started_at: Instant, events: &[TimedEvent]) -> Str
                 let _ = write!(&mut report, " {:>14}", "-");
             }
         }
-        let _ = writeln!(
-            &mut report,
-            " {:>14.3}",
-            max_dt.as_secs_f64() * 1000.0
-        );
+        let _ = writeln!(&mut report, " {:>14.3}", max_dt.as_secs_f64() * 1000.0);
 
         if max_dt > total_max_stage_dt {
             total_max_stage_dt = max_dt;
@@ -437,8 +433,7 @@ fn build_report(label: &str, _started_at: Instant, events: &[TimedEvent]) -> Str
                     if let Some((prev_t, prev_stage)) = last.as_ref() {
                         let dt = ev.at.saturating_duration_since(*prev_t);
                         if dt == max_dt {
-                            worst_stage =
-                                Some((format!("{}→{}", prev_stage, stage), dt));
+                            worst_stage = Some((format!("{}→{}", prev_stage, stage), dt));
                             break;
                         }
                     }
@@ -464,10 +459,8 @@ fn build_report(label: &str, _started_at: Instant, events: &[TimedEvent]) -> Str
         "\n-- Inter-event gaps at the source stage ({}) --",
         effective_source
     );
-    let mut source_events: Vec<&TimedEvent> = events
-        .iter()
-        .filter(|e| e.stage == effective_source)
-        .collect();
+    let mut source_events: Vec<&TimedEvent> =
+        events.iter().filter(|e| e.stage == effective_source).collect();
     source_events.sort_by_key(|e| e.at);
 
     let mut gaps: Vec<(Duration, &TimedEvent, &TimedEvent)> = Vec::new();
@@ -597,14 +590,26 @@ mod tests {
         // The report should mention both stages.
         let started_at = snap[0].at;
         let r = build_report("unit", started_at, &snap);
-        assert!(r.contains("mock_agent_send"), "report missing source stage: {}", r);
-        assert!(r.contains("rest_broadcast"), "report missing sink stage: {}", r);
+        assert!(
+            r.contains("mock_agent_send"),
+            "report missing source stage: {}",
+            r
+        );
+        assert!(
+            r.contains("rest_broadcast"),
+            "report missing sink stage: {}",
+            r
+        );
     }
 
     #[test]
     fn empty_capture_yields_warning() {
         let started_at = Instant::now();
         let r = build_report("unit-empty", started_at, &[]);
-        assert!(r.contains("no ah_timing events"), "report missing warning: {}", r);
+        assert!(
+            r.contains("no ah_timing events"),
+            "report missing warning: {}",
+            r
+        );
     }
 }
