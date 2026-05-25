@@ -1850,6 +1850,7 @@ impl TestHarness {
         // recorder, while the scenario server is only the local custom backend.
         let port = allocate_free_port()?;
         let mut proxy_command = tokio::process::Command::new(&proxy_bin);
+        let agent_requests_dir = temp_canonical.join("agent-requests");
         proxy_command
             .arg("test-server")
             .arg("--scenario-file")
@@ -1860,6 +1861,7 @@ impl TestHarness {
             .arg(config.mock_agent_type)
             .arg("--scenario-define")
             .arg(format!("workspace_root={}", workspace.display()))
+            .env("LLM_API_PROXY_AGENT_REQUESTS_DIR", &agent_requests_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if !transparent_request_capture {
