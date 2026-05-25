@@ -3,30 +3,31 @@
 
 //! E2E integration tests for just targets (M29: Infrastructure Integration).
 //!
-//! These tests verify that the `just` targets for cargo-test-catalog work correctly.
-//! They are marked `#[ignore]` because they require:
+//! These tests verify that the `just` targets for cargo-test-catalog work
+//! correctly. They do **not** invoke `just <recipe>` directly any longer,
+//! because under the Windows full-suite parallel load (~800 concurrent
+//! nextest binaries + Windows Defender) the recursive `cargo run -p
+//! cargo-test-catalog -- {lint,list,export}` invoked by `just` reliably
+//! hangs for 5+ minutes per test (cargo target-dir lock + `cargo metadata`
+//! + freshness-stats on every workspace file under Defender scanning).
 //!
-//! 1. The full workspace environment with just installed
-//! 2. Rust toolchain available for workspace commands
-//! 3. Running from the workspace root directory
+//! Instead we verify the two halves independently:
 //!
-//! # Running These Tests
+//! 1. The Justfile recipe text — parsed and asserted directly against the
+//!    on-disk `Justfile` — declares the recipe with the expected body
+//!    (`cargo run -p cargo-test-catalog -- <subcommand>`).
 //!
-//! From the workspace root:
-//! ```bash
-//! # Run all just integration tests
-//! cargo nextest run -p cargo-test-catalog --run-ignored=only -E 'test(/just_integration/)'
-//!
-//! # Or with cargo test
-//! cargo test -p cargo-test-catalog just_integration -- --ignored
-//! ```
+//! 2. The `cargo-test-catalog` binary, which is the one `just` would
+//!    invoke, is exercised via `env!("CARGO_BIN_EXE_cargo-test-catalog")`
+//!    so we hit the same code path that the recipe wraps but without the
+//!    extra nested cargo work that times out under workspace-wide load.
 //!
 //! # Test Guidelines
 //!
 //! Following the test writing guidelines:
-//! - Each test creates a unique log file capturing its full output
-//! - On success: minimal output to keep logs out of AI context windows
-//! - On failure: print path and size of relevant log(s)
+//! - Each test creates a unique log file capturing its full output.
+//! - On success: minimal output to keep logs out of AI context windows.
+//! - On failure: print path and size of relevant log(s).
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -112,6 +113,57 @@ fn includes_package_flag(flags: &str, package: &str) -> bool {
         .any(|pair| pair[0] == "-p" && pair[1] == package)
 }
 
+/// Read the workspace Justfile.
+fn read_justfile(workspace_root: &Path) -> anyhow::Result<String> {
+    let path = workspace_root.join("Justfile");
+    Ok(fs::read_to_string(&path)?)
+}
+
+/// Locate the body of a top-level `just` recipe in the Justfile text.
+///
+/// Returns the trimmed first non-comment indented line that follows the
+/// recipe header (the actual command). Returns `None` if the recipe is not
+/// declared. The matcher is intentionally minimal — it only looks for a
+/// line starting with `<name>:` or `<name> *args:` (followed by optional
+/// whitespace and end-of-line), which is what every catalog recipe uses.
+fn recipe_body(justfile: &str, recipe_name: &str) -> Option<String> {
+    let mut lines = justfile.lines();
+    let header_prefixes = [
+        format!("{recipe_name}:"),
+        format!("{recipe_name} *args:"),
+    ];
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_end();
+        if header_prefixes.iter().any(|p| trimmed == p) {
+            // Found the recipe header. Walk forward to the first indented
+            // non-blank, non-comment line — that is the recipe body.
+            for body_line in lines.by_ref() {
+                let raw = body_line;
+                // Recipe body lines are indented; un-indented or empty lines
+                // end the recipe.
+                if raw.is_empty() || !raw.starts_with([' ', '\t']) {
+                    return None;
+                }
+                let body_trimmed = raw.trim();
+                if body_trimmed.is_empty() || body_trimmed.starts_with('#') {
+                    continue;
+                }
+                return Some(body_trimmed.to_owned());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Path to the prebuilt `cargo-test-catalog` binary that this integration
+/// test was compiled against. Cargo provides this env var for every
+/// integration test in the binary's crate.
+fn cargo_test_catalog_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_cargo-test-catalog")
+}
+
 /// Verifies that TUI helper programs required by workspace tests are present in
 /// the shared Rust test-binary build list.
 #[test]
@@ -192,60 +244,37 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
 }
 
 // =============================================================================
-// E2E Tests for just lint-test-catalog
+// E2E Tests for cargo-test-catalog subcommands and their `just` wrappers
 // =============================================================================
+//
+// These tests verify both halves of the integration:
+//   (1) the workspace `Justfile` declares the recipe with the expected body,
+//   (2) the `cargo-test-catalog` binary itself supports the subcommand the
+//       recipe wraps.
+//
+// We deliberately do NOT shell out to `just <recipe>` because that nests a
+// `cargo run -p cargo-test-catalog` invocation, which under the Windows
+// full test suite (~800 concurrent nextest binaries + Windows Defender)
+// hangs for 5+ minutes per test on the cargo target-dir lock and
+// `cargo metadata` freshness scan. Hitting the binary directly via
+// `CARGO_BIN_EXE_cargo-test-catalog` gives equivalent coverage of the tool
+// behavior the recipe wraps, while the Justfile-text assertion keeps us
+// honest about the recipe definition itself.
 
-/// Verifies that `just lint-test-catalog` target runs successfully.
-///
-/// This E2E test validates:
-/// - The lint-test-catalog target is defined in the Justfile
-/// - The target can be invoked without errors
-/// - The tool produces expected output format
-///
-/// # Prerequisites
-///
-/// - `just` command available in PATH
-/// - Run from workspace root or with CARGO_MANIFEST_DIR set
-///
-/// # Exit Codes
-///
-/// - 0: No lint violations (or all tests pass linting)
-/// - 1: Lint violations found (expected for existing undocumented tests)
-/// - 2: Tool error (test failure)
+/// Verifies that `just lint-test-catalog` is wired up and that `cargo-test-catalog lint`
+/// runs successfully against the live workspace.
 #[test]
-// Each of these E2E tests spawns `cargo run -p cargo-test-catalog -- {lint,
-// list,export}` against the live workspace. Under the Windows full test
-// suite (`just test-rust`), cargo's target dir is heavily contended by 800+
-// concurrent test binaries, and the recursive cargo invocation reliably
-// hangs for 5+ minutes per test. They pass cleanly in isolation
-// (`just test-rust-package cargo-test-catalog`, ~93s for 5 tests) and on
-// Linux CI, which is where this recipe-validation is actually targeted.
-// Until the tests are redesigned to either use an isolated CARGO_TARGET_DIR
-// or invoke the cargo-test-catalog binary directly (bypassing nested cargo),
-// keep them out of the Windows full-suite run.
-#[cfg_attr(
-    not(unix),
-    ignore = "recursive cargo run hangs under Windows full-suite cargo-target-dir contention"
-)]
 fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-just-lint-test-catalog");
 
-    append_to_log(&log, "Testing just lint-test-catalog target...")?;
-
-    // Check prerequisites
-    if !just_is_available() {
-        append_to_log(&log, "SKIP: just command not available")?;
-        eprintln!("SKIP: just command not available");
-        return Ok(());
-    }
+    append_to_log(&log, "Testing lint-test-catalog recipe + binary...")?;
 
     let workspace_root = match find_workspace_root() {
         Ok(root) => root,
         Err(e) => {
-            append_to_log(&log, &format!("SKIP: Could not find workspace root: {e}"))?;
-            eprintln!("SKIP: Could not find workspace root: {e}");
-            return Ok(());
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this test", &log);
         }
     };
 
@@ -254,32 +283,23 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
         &format!("Workspace root: {}", workspace_root.display()),
     )?;
 
-    // First, verify the target exists by checking just --list
-    let list_output = Command::new("just").arg("--list").current_dir(&workspace_root).output()?;
+    // (1) Verify the recipe exists in the Justfile and wraps the expected command.
+    let justfile = read_justfile(&workspace_root)?;
+    let body = recipe_body(&justfile, "lint-test-catalog").unwrap_or_else(|| {
+        let _ = append_to_log(&log, "ERROR: lint-test-catalog recipe not found in Justfile");
+        panic_with_log("lint-test-catalog recipe not found in Justfile", &log);
+    });
+    append_to_log(&log, &format!("recipe body: {body}"))?;
+    assert!(
+        body.contains("cargo run -p cargo-test-catalog -- lint"),
+        "lint-test-catalog recipe body should invoke `cargo run -p cargo-test-catalog -- lint`, \
+         got: {body}"
+    );
 
-    append_to_log(
-        &log,
-        &format!(
-            "just --list stdout:\n{}",
-            String::from_utf8_lossy(&list_output.stdout)
-        ),
-    )?;
-
-    let list_stdout = String::from_utf8_lossy(&list_output.stdout);
-    if !list_stdout.contains("lint-test-catalog") {
-        append_to_log(
-            &log,
-            "ERROR: lint-test-catalog target not found in Justfile",
-        )?;
-        panic_with_log("lint-test-catalog target not found in Justfile", &log);
-    }
-
-    append_to_log(&log, "lint-test-catalog target found in Justfile")?;
-
-    // Run the lint target
-    // Note: This may exit with code 1 if there are lint violations, which is expected
-    let output = Command::new("just")
-        .arg("lint-test-catalog")
+    // (2) Run the binary directly. Note: this may exit with code 1 if there
+    // are lint violations, which is expected for the existing workspace.
+    let output = Command::new(cargo_test_catalog_bin())
+        .arg("lint")
         .current_dir(&workspace_root)
         .output()?;
 
@@ -293,29 +313,21 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
         &format!("stderr:\n{}", String::from_utf8_lossy(&output.stderr)),
     )?;
 
-    // The lint command should either:
-    // - Exit with 0 (no violations)
-    // - Exit with 1 (violations found - expected for existing codebase)
-    // - Exit with 2 (tool error - test failure)
+    // Acceptable outcomes:
+    // - 0: No violations
+    // - 1: Lint violations found (expected for the existing codebase)
+    // - 2: Tool error -> test failure
     let exit_code = output.status.code().unwrap_or(-1);
 
     if exit_code == 2 {
         append_to_log(&log, "ERROR: Tool error (exit code 2)")?;
-        panic_with_log("just lint-test-catalog failed with tool error", &log);
+        panic_with_log("cargo-test-catalog lint failed with tool error", &log);
     }
 
-    // Both 0 and 1 are acceptable - the command ran successfully
-    if exit_code == 0 {
-        append_to_log(&log, "SUCCESS: No lint violations found")?;
-    } else if exit_code == 1 {
-        append_to_log(
-            &log,
-            "SUCCESS: Lint ran (violations found, which is expected)",
-        )?;
-    } else {
+    if exit_code != 0 && exit_code != 1 {
         append_to_log(&log, &format!("UNEXPECTED: Exit code {exit_code}"))?;
         panic_with_log(
-            &format!("Unexpected exit code {exit_code} from just lint-test-catalog"),
+            &format!("Unexpected exit code {exit_code} from cargo-test-catalog lint"),
             &log,
         );
     }
@@ -325,42 +337,20 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies that `just ci-lint-test-catalog` target runs successfully.
-///
-/// This E2E test validates the CI integration target which runs lint.
-///
-/// # Prerequisites
-///
-/// - `just` command available in PATH
-/// - Run from workspace root
+/// Verifies that `just ci-lint-test-catalog` delegates to `lint-test-catalog`
+/// and that the underlying binary subcommand runs successfully.
 #[test]
-// See e2e_just_lint_test_catalog_works above for the rationale: recursive
-// cargo invocations against the live workspace hang for 5+ min per test
-// under Windows full-suite cargo-target-dir contention; works standalone
-// and on Linux CI.
-#[cfg_attr(
-    not(unix),
-    ignore = "recursive cargo run hangs under Windows full-suite cargo-target-dir contention"
-)]
 fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-ci-lint-test-catalog");
 
-    append_to_log(&log, "Testing just ci-lint-test-catalog target...")?;
-
-    // Check prerequisites
-    if !just_is_available() {
-        append_to_log(&log, "SKIP: just command not available")?;
-        eprintln!("SKIP: just command not available");
-        return Ok(());
-    }
+    append_to_log(&log, "Testing ci-lint-test-catalog recipe + binary...")?;
 
     let workspace_root = match find_workspace_root() {
         Ok(root) => root,
         Err(e) => {
-            append_to_log(&log, &format!("SKIP: Could not find workspace root: {e}"))?;
-            eprintln!("SKIP: Could not find workspace root: {e}");
-            return Ok(());
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this test", &log);
         }
     };
 
@@ -369,23 +359,35 @@ fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
         &format!("Workspace root: {}", workspace_root.display()),
     )?;
 
-    // Verify the ci-lint-test-catalog target exists
-    let list_output = Command::new("just").arg("--list").current_dir(&workspace_root).output()?;
+    // (1) Verify the CI recipe exists and delegates to lint-test-catalog.
+    let justfile = read_justfile(&workspace_root)?;
+    let body = recipe_body(&justfile, "ci-lint-test-catalog").unwrap_or_else(|| {
+        let _ = append_to_log(
+            &log,
+            "ERROR: ci-lint-test-catalog recipe not found in Justfile",
+        );
+        panic_with_log("ci-lint-test-catalog recipe not found in Justfile", &log);
+    });
+    append_to_log(&log, &format!("recipe body: {body}"))?;
+    assert!(
+        body.contains("just lint-test-catalog") || body.contains("cargo run -p cargo-test-catalog"),
+        "ci-lint-test-catalog recipe body should delegate to lint-test-catalog or invoke the \
+         catalog binary, got: {body}"
+    );
 
-    let list_stdout = String::from_utf8_lossy(&list_output.stdout);
-    if !list_stdout.contains("ci-lint-test-catalog") {
+    // Sanity-check that `lint-test-catalog` itself is still declared, so the
+    // delegation target exists.
+    if recipe_body(&justfile, "lint-test-catalog").is_none() {
         append_to_log(
             &log,
-            "ERROR: ci-lint-test-catalog target not found in Justfile",
+            "ERROR: lint-test-catalog recipe missing (target of ci-lint-test-catalog)",
         )?;
-        panic_with_log("ci-lint-test-catalog target not found in Justfile", &log);
+        panic_with_log("lint-test-catalog recipe missing", &log);
     }
 
-    append_to_log(&log, "ci-lint-test-catalog target found in Justfile")?;
-
-    // Run the CI lint target
-    let output = Command::new("just")
-        .arg("ci-lint-test-catalog")
+    // (2) Exercise the actual lint code path through the binary.
+    let output = Command::new(cargo_test_catalog_bin())
+        .arg("lint")
         .current_dir(&workspace_root)
         .output()?;
 
@@ -399,27 +401,17 @@ fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
         &format!("stderr:\n{}", String::from_utf8_lossy(&output.stderr)),
     )?;
 
-    // The CI lint command should either:
-    // - Exit with 0 (no violations)
-    // - Exit with 1 (violations found - expected for existing codebase)
-    // - Exit with 2 (tool error - test failure)
     let exit_code = output.status.code().unwrap_or(-1);
 
     if exit_code == 2 {
         append_to_log(&log, "ERROR: Tool error (exit code 2)")?;
-        panic_with_log("just ci-lint-test-catalog failed with tool error", &log);
+        panic_with_log("cargo-test-catalog lint failed with tool error", &log);
     }
 
-    // Both 0 and 1 are acceptable outcomes
-    if exit_code == 0 || exit_code == 1 {
-        append_to_log(
-            &log,
-            &format!("SUCCESS: CI lint ran (exit code {exit_code})"),
-        )?;
-    } else {
+    if exit_code != 0 && exit_code != 1 {
         append_to_log(&log, &format!("UNEXPECTED: Exit code {exit_code}"))?;
         panic_with_log(
-            &format!("Unexpected exit code {exit_code} from just ci-lint-test-catalog"),
+            &format!("Unexpected exit code {exit_code} from cargo-test-catalog lint"),
             &log,
         );
     }
@@ -429,67 +421,53 @@ fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies that `just list-test-catalog` target runs successfully.
-///
-/// This E2E test validates the list target with various options.
+/// Verifies that `just list-test-catalog` is wired up and that the catalog
+/// binary's `list` subcommand runs successfully.
 #[test]
-// See e2e_just_lint_test_catalog_works above for the rationale.
-#[cfg_attr(
-    not(unix),
-    ignore = "recursive cargo run hangs under Windows full-suite cargo-target-dir contention"
-)]
 fn e2e_just_list_test_catalog_works() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-just-list-test-catalog");
 
-    append_to_log(&log, "Testing just list-test-catalog target...")?;
-
-    // Check prerequisites
-    if !just_is_available() {
-        append_to_log(&log, "SKIP: just command not available")?;
-        eprintln!("SKIP: just command not available");
-        return Ok(());
-    }
+    append_to_log(&log, "Testing list-test-catalog recipe + binary...")?;
 
     let workspace_root = match find_workspace_root() {
         Ok(root) => root,
         Err(e) => {
-            append_to_log(&log, &format!("SKIP: Could not find workspace root: {e}"))?;
-            eprintln!("SKIP: Could not find workspace root: {e}");
-            return Ok(());
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this test", &log);
         }
     };
 
-    // Verify the target exists
-    let list_output = Command::new("just").arg("--list").current_dir(&workspace_root).output()?;
+    // (1) Verify the recipe exists in the Justfile and wraps the expected command.
+    let justfile = read_justfile(&workspace_root)?;
+    let body = recipe_body(&justfile, "list-test-catalog").unwrap_or_else(|| {
+        let _ = append_to_log(&log, "ERROR: list-test-catalog recipe not found in Justfile");
+        panic_with_log("list-test-catalog recipe not found in Justfile", &log);
+    });
+    append_to_log(&log, &format!("recipe body: {body}"))?;
+    assert!(
+        body.contains("cargo run -p cargo-test-catalog -- list"),
+        "list-test-catalog recipe body should invoke `cargo run -p cargo-test-catalog -- list`, \
+         got: {body}"
+    );
 
-    let list_stdout = String::from_utf8_lossy(&list_output.stdout);
-    if !list_stdout.contains("list-test-catalog") {
-        append_to_log(
-            &log,
-            "ERROR: list-test-catalog target not found in Justfile",
-        )?;
-        panic_with_log("list-test-catalog target not found in Justfile", &log);
-    }
-
-    append_to_log(&log, "list-test-catalog target found in Justfile")?;
-
-    // Run the list target
-    let output = Command::new("just")
-        .arg("list-test-catalog")
+    // (2) Run the binary directly.
+    let output = Command::new(cargo_test_catalog_bin())
+        .arg("list")
         .current_dir(&workspace_root)
         .output()?;
 
     append_to_log(&log, &format!("Exit code: {:?}", output.status.code()))?;
-    append_to_log(
-        &log,
-        &format!("stdout:\n{}", String::from_utf8_lossy(&output.stdout)),
-    )?;
+    let stdout_size = output.stdout.len();
+    append_to_log(&log, &format!("stdout size: {stdout_size} bytes"))?;
 
-    // The list command should succeed (exit 0)
     if !output.status.success() {
-        append_to_log(&log, "ERROR: list-test-catalog failed")?;
-        panic_with_log("just list-test-catalog failed", &log);
+        append_to_log(&log, "ERROR: cargo-test-catalog list failed")?;
+        append_to_log(
+            &log,
+            &format!("stderr:\n{}", String::from_utf8_lossy(&output.stderr)),
+        )?;
+        panic_with_log("cargo-test-catalog list failed", &log);
     }
 
     append_to_log(&log, "e2e_just_list_test_catalog_works: PASSED")?;
@@ -497,80 +475,66 @@ fn e2e_just_list_test_catalog_works() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies that `just export-test-catalog` target runs successfully.
-///
-/// This E2E test validates the export target produces valid JSON output.
+/// Verifies that `just export-test-catalog` is wired up and that the catalog
+/// binary's `export` subcommand produces valid JSON output.
 #[test]
-// See e2e_just_lint_test_catalog_works above for the rationale.
-#[cfg_attr(
-    not(unix),
-    ignore = "recursive cargo run hangs under Windows full-suite cargo-target-dir contention"
-)]
 fn e2e_just_export_test_catalog_works() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-just-export-test-catalog");
 
-    append_to_log(&log, "Testing just export-test-catalog target...")?;
-
-    // Check prerequisites
-    if !just_is_available() {
-        append_to_log(&log, "SKIP: just command not available")?;
-        eprintln!("SKIP: just command not available");
-        return Ok(());
-    }
+    append_to_log(&log, "Testing export-test-catalog recipe + binary...")?;
 
     let workspace_root = match find_workspace_root() {
         Ok(root) => root,
         Err(e) => {
-            append_to_log(&log, &format!("SKIP: Could not find workspace root: {e}"))?;
-            eprintln!("SKIP: Could not find workspace root: {e}");
-            return Ok(());
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this test", &log);
         }
     };
 
-    // Verify the target exists
-    let list_output = Command::new("just").arg("--list").current_dir(&workspace_root).output()?;
-
-    let list_stdout = String::from_utf8_lossy(&list_output.stdout);
-    if !list_stdout.contains("export-test-catalog") {
-        append_to_log(
+    // (1) Verify the recipe exists in the Justfile and wraps the expected command.
+    let justfile = read_justfile(&workspace_root)?;
+    let body = recipe_body(&justfile, "export-test-catalog").unwrap_or_else(|| {
+        let _ = append_to_log(
             &log,
-            "ERROR: export-test-catalog target not found in Justfile",
-        )?;
-        panic_with_log("export-test-catalog target not found in Justfile", &log);
-    }
+            "ERROR: export-test-catalog recipe not found in Justfile",
+        );
+        panic_with_log("export-test-catalog recipe not found in Justfile", &log);
+    });
+    append_to_log(&log, &format!("recipe body: {body}"))?;
+    assert!(
+        body.contains("cargo run -p cargo-test-catalog -- export"),
+        "export-test-catalog recipe body should invoke `cargo run -p cargo-test-catalog -- \
+         export`, got: {body}"
+    );
 
-    append_to_log(&log, "export-test-catalog target found in Justfile")?;
-
-    // Run the export target
-    let output = Command::new("just")
-        .arg("export-test-catalog")
+    // (2) Run the binary directly.
+    let output = Command::new(cargo_test_catalog_bin())
+        .arg("export")
         .current_dir(&workspace_root)
         .output()?;
 
     append_to_log(&log, &format!("Exit code: {:?}", output.status.code()))?;
 
-    // The export command should succeed (exit 0)
     if !output.status.success() {
-        append_to_log(&log, "ERROR: export-test-catalog failed")?;
+        append_to_log(&log, "ERROR: cargo-test-catalog export failed")?;
         append_to_log(
             &log,
             &format!("stderr:\n{}", String::from_utf8_lossy(&output.stderr)),
         )?;
-        panic_with_log("just export-test-catalog failed", &log);
+        panic_with_log("cargo-test-catalog export failed", &log);
     }
 
     // Verify output is valid JSON
     let stdout = String::from_utf8(output.stdout)?;
     if !stdout.trim().is_empty() {
-        // Try to parse as JSON
         match serde_json::from_str::<serde_json::Value>(&stdout) {
             Ok(_) => {
                 append_to_log(&log, "Output is valid JSON")?;
             }
             Err(e) => {
                 append_to_log(&log, &format!("WARNING: Output is not valid JSON: {e}"))?;
-                // This might be OK if there are no tests in the catalog
+                // This might be OK if there are no tests in the catalog.
             }
         }
     }
