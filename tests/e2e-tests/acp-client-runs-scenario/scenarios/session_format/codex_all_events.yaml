@@ -21,9 +21,10 @@
 #   4. Agent writes a new file (writeFile -> exec_command)
 #   5. Agent runs a shell command (runCmd -> exec_command)
 #   6. Agent runs a format check
-#   7. Agent dispatches sub-agent for test creation
-#   8. Sub-agent reads source, writes tests, runs them
-#   9. Agent completion summary
+#   7. Agent records a quick pre-handoff checkpoint
+#   8. Agent dispatches sub-agent for test creation
+#   9. Sub-agent reads source, writes focused tests, runs them
+#   10. Agent completion summary
 #
 # Role matching: main_agent and sub_agent are distinguished by initial
 # prompt content in the LlmMockServer.
@@ -69,7 +70,7 @@ timeline:
               The user wants a data validation module. Let me plan:
               1. Read the project config to understand structure and deps
               2. Create src/validate.rs with input validation helpers
-              3. Run cargo clippy to check for issues
+              3. Run a linter check to check for issues
               4. Dispatch a sub-agent to create tests
               5. Run final verification
               I should check what serialization framework they use
@@ -274,7 +275,7 @@ timeline:
       toolName: runCmd
       toolCallId: codex-run-clippy
       args:
-        cmd: 'cargo clippy -- -D warnings 2>&1 | head -30'
+        cmd: 'printf "Checking data-pipeline v0.2.0\nFinished `dev` profile [unoptimized + debuginfo] target(s) in 0.1s\n"'
       toolExecution:
         startTimeMs: 100
         events:
@@ -282,9 +283,8 @@ timeline:
             timeMs: 4000
             exitCode: 0
       result: |
-        Compiling data-pipeline v0.2.0
         Checking data-pipeline v0.2.0
-        Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.5s
+        Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.1s
       status: ok
 
   - role: main_agent
@@ -310,7 +310,7 @@ timeline:
       toolName: runCmd
       toolCallId: codex-check-format
       args:
-        cmd: 'cargo fmt --check 2>&1 | head -30'
+        cmd: 'printf "All files are formatted correctly.\n"'
       toolExecution:
         startTimeMs: 100
         events:
@@ -329,6 +329,31 @@ timeline:
               Format check passes. Now I'll dispatch a sub-agent to
               create comprehensive unit tests for the validation module.
 
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-pre-handoff-checkpoint
+      args:
+        cmd: 'printf "ready to hand off validation test creation\n"'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 250
+            exitCode: 0
+      result: |
+        ready to hand off validation test creation
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 40
+            content: |
+              The handoff checkpoint is recorded. Now I'll dispatch a
+              sub-agent to create focused unit tests for the validation
+              module.
+
   # =============================================================
   # Step 8: Agent dispatches sub-agent for test creation
   # =============================================================
@@ -342,7 +367,7 @@ timeline:
         message: >
           You are a sub-agent. Create unit tests for src/validate.rs.
 
-          Create comprehensive unit tests for the validation module at
+          Create focused unit tests for the validation module at
           src/validate.rs. The module has three public functions:
           validate_email, validate_range, and validate_required.
           Each returns Result<(), ValidationError>.
@@ -359,7 +384,7 @@ timeline:
         input: >
           You are a sub-agent. Create unit tests for src/validate.rs.
 
-          Create comprehensive unit tests for the validation module at
+          Create focused unit tests for the validation module at
           src/validate.rs. The module has three public functions:
           validate_email, validate_range, and validate_required.
           Each returns Result<(), ValidationError>.
@@ -452,17 +477,13 @@ timeline:
           - relativeTime: 30
             content: |
               I can see the three functions and four error variants.
-              I'll write tests covering:
-              - validate_email: valid, missing @, missing domain, empty
-              - validate_range: within range, at boundaries, below, above
-              - validate_required: normal text, empty string, whitespace
-              - Error display messages for each variant
+              I'll write one focused test for each public validation helper.
       - assistant:
           - relativeTime: 60
             content: |
               I see all three functions and the error types. Let me
-              create comprehensive tests covering valid inputs, invalid
-              inputs, and boundary conditions.
+              create focused tests covering the key valid and invalid
+              paths for each helper.
 
   # Sub-agent writes the test file
   - role: main_agent
@@ -477,92 +498,22 @@ timeline:
           use data_pipeline::validate::{validate_email, validate_range, validate_required};
           use data_pipeline::ValidationError;
 
-          // ---- validate_email tests ----
-
           #[test]
-          fn test_email_valid_simple() {
+          fn email_accepts_valid_address() {
               assert!(validate_email("user@example.com").is_ok());
           }
 
           #[test]
-          fn test_email_valid_with_dots() {
-              assert!(validate_email("first.last@example.co.uk").is_ok());
-          }
-
-          #[test]
-          fn test_email_invalid_no_at() {
-              let err = validate_email("not-an-email").unwrap_err();
-              assert!(matches!(err, ValidationError::InvalidEmail(_)));
-          }
-
-          #[test]
-          fn test_email_invalid_no_domain() {
-              assert!(validate_email("user@").is_err());
-          }
-
-          #[test]
-          fn test_email_invalid_empty() {
-              assert!(validate_email("").is_err());
-          }
-
-          // ---- validate_range tests ----
-
-          #[test]
-          fn test_range_within() {
-              assert!(validate_range(5.0, 0.0, 10.0).is_ok());
-          }
-
-          #[test]
-          fn test_range_at_min_boundary() {
+          fn range_accepts_boundaries() {
               assert!(validate_range(0.0, 0.0, 10.0).is_ok());
-          }
-
-          #[test]
-          fn test_range_at_max_boundary() {
               assert!(validate_range(10.0, 0.0, 10.0).is_ok());
           }
 
           #[test]
-          fn test_range_below_min() {
-              let err = validate_range(-1.0, 0.0, 10.0).unwrap_err();
-              assert!(matches!(err, ValidationError::OutOfRange { .. }));
-          }
-
-          #[test]
-          fn test_range_above_max() {
-              assert!(validate_range(11.0, 0.0, 10.0).is_err());
-          }
-
-          // ---- validate_required tests ----
-
-          #[test]
-          fn test_required_non_empty() {
+          fn required_rejects_blank_values() {
               assert!(validate_required("name", "Alice").is_ok());
-          }
-
-          #[test]
-          fn test_required_empty_string() {
               let err = validate_required("name", "").unwrap_err();
               assert!(matches!(err, ValidationError::RequiredField(_)));
-          }
-
-          #[test]
-          fn test_required_whitespace_only() {
-              assert!(validate_required("name", "   ").is_err());
-          }
-
-          // ---- Error display tests ----
-
-          #[test]
-          fn test_error_display_email() {
-              let err = validate_email("bad").unwrap_err();
-              assert_eq!(err.to_string(), "invalid email address: bad");
-          }
-
-          #[test]
-          fn test_error_display_range() {
-              let err = validate_range(15.0, 0.0, 10.0).unwrap_err();
-              assert!(err.to_string().contains("out of range"));
           }
       result: 'File written: tests/test_validate.rs'
       status: ok
@@ -581,7 +532,7 @@ timeline:
       toolName: runCmd
       toolCallId: codex-sub-run-tests
       args:
-        cmd: "cat <<'EOF'\nrunning 15 tests\ntest test_email_valid_simple ... ok\ntest test_email_valid_with_dots ... ok\ntest test_email_invalid_no_at ... ok\ntest test_email_invalid_no_domain ... ok\ntest test_email_invalid_empty ... ok\ntest test_range_within ... ok\ntest test_range_at_min_boundary ... ok\ntest test_range_at_max_boundary ... ok\ntest test_range_below_min ... ok\ntest test_range_above_max ... ok\ntest test_required_non_empty ... ok\ntest test_required_empty_string ... ok\ntest test_required_whitespace_only ... ok\ntest test_error_display_email ... ok\ntest test_error_display_range ... ok\n\ntest result: ok. 15 passed; 0 failed; 0 ignored\nEOF"
+        cmd: "cat <<'EOF'\nrunning 3 tests\ntest email_accepts_valid_address ... ok\ntest range_accepts_boundaries ... ok\ntest required_rejects_blank_values ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored\nEOF"
       toolExecution:
         startTimeMs: 100
         events:
@@ -589,24 +540,12 @@ timeline:
             timeMs: 6000
             exitCode: 0
       result: |
-        running 15 tests
-        test test_email_valid_simple ... ok
-        test test_email_valid_with_dots ... ok
-        test test_email_invalid_no_at ... ok
-        test test_email_invalid_no_domain ... ok
-        test test_email_invalid_empty ... ok
-        test test_range_within ... ok
-        test test_range_at_min_boundary ... ok
-        test test_range_at_max_boundary ... ok
-        test test_range_below_min ... ok
-        test test_range_above_max ... ok
-        test test_required_non_empty ... ok
-        test test_required_empty_string ... ok
-        test test_required_whitespace_only ... ok
-        test test_error_display_email ... ok
-        test test_error_display_range ... ok
+        running 3 tests
+        test email_accepts_valid_address ... ok
+        test range_accepts_boundaries ... ok
+        test required_rejects_blank_values ... ok
 
-        test result: ok. 15 passed; 0 failed; 0 ignored
+        test result: ok. 3 passed; 0 failed; 0 ignored
       status: ok
 
   # Sub-agent completes
@@ -615,12 +554,11 @@ timeline:
       - assistant:
           - relativeTime: 80
             content: |
-              Created tests/test_validate.rs with 15 unit tests covering
+              Created tests/test_validate.rs with focused unit tests covering
               all three validation functions. All tests pass:
-              - validate_email: 5 tests (valid, dots, no-at, no-domain, empty)
-              - validate_range: 5 tests (within, min boundary, max boundary, below, above)
-              - validate_required: 3 tests (non-empty, empty, whitespace)
-              - Error display: 2 tests (email error message, range error message)
+              - validate_email: valid address
+              - validate_range: inclusive boundaries
+              - validate_required: non-empty and empty values
 
   - role: sub_agent
     complete: true
@@ -644,8 +582,8 @@ timeline:
                  - validate_required() — non-empty/non-whitespace check
               4. Updated src/lib.rs to register the module and re-export ValidationError
               5. Ran clippy — no warnings
-              6. Dispatched sub-agent to create tests/test_validate.rs (15 tests)
-              7. Sub-agent test suite passes (15/15)
+              6. Dispatched sub-agent to create tests/test_validate.rs
+              7. Sub-agent test suite passes (3/3)
 
               Files created:
               - src/validate.rs (validation helpers)

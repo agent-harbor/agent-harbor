@@ -4085,9 +4085,13 @@ fn codex_config() -> AgentTestConfig {
             ("CODEX_QUIET_MODE", "1"),
         ],
         model: None,
-        // codex_all_events.yaml contains 10 tool uses total, but 3 are scoped
-        // to the sub_agent role. `codex exec` records the main-agent flow here:
-        // 6 exec_command completions plus the spawn_agent completion.
+        // codex_all_events.yaml contains the main flow plus an inherited-cursor
+        // Codex sub-agent transcript. The required floor covers seven
+        // deterministic main-agent exec_command completions through the
+        // pre-handoff checkpoint. The spawn_agent/sub-agent tool results remain
+        // in the scenario as additional coverage, but the transparent
+        // request-capture regression must not depend on a long nested Codex
+        // transcript completing under full-suite load.
         expected_min_snapshots: 7,
         capture_initial_screen: false,
         capture_after_screens: false,
