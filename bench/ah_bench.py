@@ -1731,16 +1731,19 @@ def _find_fuse_mount() -> Path | None:
                 pass
 
     # Fallback: search for worktree-specific mounts in XDG_RUNTIME_DIR.
-    import glob
-    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    for pattern in [f"{runtime}/agentfs-*"]:
-        for p in sorted(glob.glob(pattern)):
-            try:
-                control = Path(p) / ".agentfs" / "control"
-                if control.exists():
-                    return Path(p)
-            except OSError:
-                continue  # Stale FUSE mount
+    # Linux/macOS only — Windows AgentFS uses WinFsp via ioctl, not a
+    # POSIX-style /run/user mount, and `os.getuid()` itself is Unix-only.
+    if not IS_WINDOWS:
+        import glob
+        runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        for pattern in [f"{runtime}/agentfs-*"]:
+            for p in sorted(glob.glob(pattern)):
+                try:
+                    control = Path(p) / ".agentfs" / "control"
+                    if control.exists():
+                        return Path(p)
+                except OSError:
+                    continue  # Stale FUSE mount
 
     # Fallback: persistent test mount. Wrap in try/except because a stale
     # mount can return ENOTCONN ("Transport endpoint is not connected") on
@@ -1979,14 +1982,17 @@ def _find_daemon_socket(ah_binary: Path) -> str | None:
         except (subprocess.TimeoutExpired, Exception):
             pass
 
-    # Fallback: search common paths.
-    import glob
-    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    for pattern in [f"{runtime}/agentfsd/*/ah-fs-snapshots-daemon", f"{runtime}/agentfsd/ah-fs-snapshots-daemon"]:
-        for p in glob.glob(pattern):
-            if Path(p).exists():
-                _DAEMON_SOCKET_CACHE = p
-                return p
+    # Fallback: search common paths. Linux/macOS only — Windows has
+    # no daemon at all (per FS-Snapshots-Overview spec: "Windows: No
+    # daemon. WinFSP handles filesystem directly via ioctl.")
+    if not IS_WINDOWS:
+        import glob
+        runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        for pattern in [f"{runtime}/agentfsd/*/ah-fs-snapshots-daemon", f"{runtime}/agentfsd/ah-fs-snapshots-daemon"]:
+            for p in glob.glob(pattern):
+                if Path(p).exists():
+                    _DAEMON_SOCKET_CACHE = p
+                    return p
 
     return None
 
