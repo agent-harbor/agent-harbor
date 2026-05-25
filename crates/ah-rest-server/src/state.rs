@@ -728,6 +728,13 @@ pub struct HostedBrowserSession {
     pub user_id: String,
     pub tenant_id: String,
     pub csrf_token: String,
+    expires_at: Instant,
+}
+
+impl HostedBrowserSession {
+    fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires_at
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -735,6 +742,11 @@ pub struct HostedIdentityState {
     pub id: String,
     pub provider: String,
     pub redirect_uri: String,
+    pub nonce: Option<String>,
+    pub pkce_challenge: Option<String>,
+    pub issuer: Option<String>,
+    pub audience: Option<String>,
+    pub expires_at_unix: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -758,6 +770,8 @@ pub enum HostedRateLimitKind {
 
 const HOSTED_AUTH_RATE_LIMIT_ATTEMPTS: u32 = 5;
 const HOSTED_AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const HOSTED_BROWSER_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
+const HOSTED_BROWSER_SESSION_TTL_ENV: &str = "AH_HOSTED_BROWSER_SESSION_TTL_SECONDS";
 
 #[derive(Clone, Debug)]
 pub struct HostedTotpEnrollment {
@@ -861,13 +875,24 @@ impl HostedPlatformStore {
             user_id: user.id.clone(),
             tenant_id: user.tenant_id.clone(),
             csrf_token: uuid::Uuid::new_v4().to_string(),
+            expires_at: Instant::now() + hosted_browser_session_ttl(),
         };
         self.inner.lock().await.sessions.insert(session.id.clone(), session.clone());
         session
     }
 
     pub async fn browser_session(&self, session_id: &str) -> Option<HostedBrowserSession> {
-        self.inner.lock().await.sessions.get(session_id).cloned()
+        let mut guard = self.inner.lock().await;
+        let session = guard.sessions.get(session_id)?;
+        if session.is_expired() {
+            guard.sessions.remove(session_id);
+            return None;
+        }
+        Some(session.clone())
+    }
+
+    pub async fn delete_browser_session(&self, session_id: &str) -> bool {
+        self.inner.lock().await.sessions.remove(session_id).is_some()
     }
 
     pub async fn user(&self, user_id: &str) -> Option<HostedUser> {
@@ -1133,18 +1158,40 @@ impl HostedPlatformStore {
     }
 
     pub async fn create_oauth_state(&self, provider: &str, redirect_uri: String) -> String {
-        self.create_identity_state(HostedIdentityStateKind::Oauth, provider, redirect_uri)
+        self.create_identity_state(HostedIdentityStateKind::Oauth, provider, redirect_uri, None)
             .await
+            .id
     }
 
-    pub async fn create_oidc_state(&self, provider: &str, redirect_uri: String) -> String {
-        self.create_identity_state(HostedIdentityStateKind::Oidc, provider, redirect_uri)
-            .await
+    pub async fn create_oidc_state(
+        &self,
+        provider: &str,
+        redirect_uri: String,
+        issuer: String,
+        audience: String,
+        expires_at_unix: i64,
+    ) -> HostedIdentityState {
+        let nonce = format!("ahn_{}", uuid::Uuid::new_v4().simple());
+        let pkce_challenge = format!("ahpkce_{}", uuid::Uuid::new_v4().simple());
+        self.create_identity_state(
+            HostedIdentityStateKind::Oidc,
+            provider,
+            redirect_uri,
+            Some(HostedIdentityStateClaims {
+                nonce,
+                pkce_challenge,
+                issuer,
+                audience,
+                expires_at_unix,
+            }),
+        )
+        .await
     }
 
     pub async fn create_saml_relay_state(&self, provider: &str, redirect_uri: String) -> String {
-        self.create_identity_state(HostedIdentityStateKind::Saml, provider, redirect_uri)
+        self.create_identity_state(HostedIdentityStateKind::Saml, provider, redirect_uri, None)
             .await
+            .id
     }
 
     pub async fn consume_saml_relay_state(
@@ -1186,26 +1233,32 @@ impl HostedPlatformStore {
         kind: HostedIdentityStateKind,
         provider: &str,
         redirect_uri: String,
-    ) -> String {
+        claims: Option<HostedIdentityStateClaims>,
+    ) -> HostedIdentityState {
         let state = HostedIdentityState {
             id: uuid::Uuid::new_v4().to_string(),
             provider: provider.to_string(),
             redirect_uri,
+            nonce: claims.as_ref().map(|claims| claims.nonce.clone()),
+            pkce_challenge: claims.as_ref().map(|claims| claims.pkce_challenge.clone()),
+            issuer: claims.as_ref().map(|claims| claims.issuer.clone()),
+            audience: claims.as_ref().map(|claims| claims.audience.clone()),
+            expires_at_unix: claims.as_ref().map(|claims| claims.expires_at_unix),
         };
         let id = state.id.clone();
         let mut guard = self.inner.lock().await;
         match kind {
             HostedIdentityStateKind::Oauth => {
-                guard.oauth_states.insert(id.clone(), state);
+                guard.oauth_states.insert(id.clone(), state.clone());
             }
             HostedIdentityStateKind::Oidc => {
-                guard.oidc_states.insert(id.clone(), state);
+                guard.oidc_states.insert(id.clone(), state.clone());
             }
             HostedIdentityStateKind::Saml => {
-                guard.saml_relay_states.insert(id.clone(), state);
+                guard.saml_relay_states.insert(id.clone(), state.clone());
             }
         }
-        id
+        state
     }
 
     async fn consume_identity_state(
@@ -1249,6 +1302,14 @@ enum HostedIdentityStateKind {
     Saml,
 }
 
+struct HostedIdentityStateClaims {
+    nonce: String,
+    pkce_challenge: String,
+    issuer: String,
+    audience: String,
+    expires_at_unix: i64,
+}
+
 impl HostedRateLimitKind {
     fn rate_limit_name(self) -> &'static str {
         match self {
@@ -1278,6 +1339,15 @@ fn validate_hosted_identity_state_id(state_id: &str) -> Result<(), String> {
         return Err("identity state is malformed".to_string());
     }
     Ok(())
+}
+
+fn hosted_browser_session_ttl() -> Duration {
+    std::env::var(HOSTED_BROWSER_SESSION_TTL_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(HOSTED_BROWSER_SESSION_TTL)
 }
 
 fn hash_hosted_password(password: &str) -> Result<String, String> {

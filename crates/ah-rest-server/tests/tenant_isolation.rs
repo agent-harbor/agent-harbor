@@ -14,9 +14,17 @@
 //! - test_api_cross_tenant_by_id_returns_404: Cross-tenant access returns 404
 //! - test_api_list_only_shows_tenant_tasks: List operations are tenant-scoped
 
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_rest_api_contract::{
+    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
 };
@@ -41,6 +49,39 @@ struct Claims {
 
 /// Test secret for JWT signing (must match server config)
 const TEST_JWT_SECRET: &str = "test-secret-key-for-jwt-signing-do-not-use-in-production";
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-rest-tenant-isolation-{name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let file = File::create(&path).expect("create tenant isolation test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write tenant isolation test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
 
 // =============================================================================
 // Test Helpers
@@ -84,11 +125,19 @@ async fn wait_for_health(base_url: &str) {
 }
 
 fn create_jwt_token(tenant_id: Option<&str>) -> String {
+    create_jwt_token_with_claims(tenant_id, None, None)
+}
+
+fn create_jwt_token_with_claims(
+    tenant_id: Option<&str>,
+    issuer: Option<&str>,
+    audience: Option<&str>,
+) -> String {
     let claims = Claims {
         sub: "test-user".to_string(),
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
-        iss: None,
-        aud: None,
+        iss: issuer.map(String::from),
+        aud: audience.map(String::from),
         tenant_id: tenant_id.map(String::from),
         project_id: None,
         roles: vec!["user".to_string()],
@@ -100,6 +149,134 @@ fn create_jwt_token(tenant_id: Option<&str>) -> String {
         &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
     )
     .expect("encode JWT")
+}
+
+async fn get_sessions_with_token(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+) -> reqwest::Response {
+    client
+        .get(format!("{}/api/v1/sessions", base_url))
+        .header("Authorization", format!("Bearer {}", token))
+        .send()
+        .await
+        .expect("request")
+}
+
+fn sample_task_request(tenant_id: &str, prompt: &str) -> CreateTaskRequest {
+    CreateTaskRequest {
+        tenant_id: Some(tenant_id.to_string()),
+        project_id: None,
+        prompt: prompt.to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+async fn create_tenant_session(
+    client: &Client,
+    base_url: &str,
+    tenant_id: &str,
+    prompt: &str,
+) -> (String, String) {
+    let token = create_jwt_token(Some(tenant_id));
+    let response = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&sample_task_request(tenant_id, prompt))
+        .send()
+        .await
+        .expect("create tenant task");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "tenant task creation should succeed"
+    );
+    let body: serde_json::Value = response.json().await.expect("create task json");
+    let task_id = body
+        .get("task_id")
+        .and_then(|value| value.as_str())
+        .expect("created task id")
+        .to_string();
+    let session_id = body
+        .get("session_ids")
+        .or_else(|| body.get("sessionIds"))
+        .and_then(|value| value.as_array())
+        .and_then(|items| items.first())
+        .and_then(|value| value.as_str())
+        .expect("created session id")
+        .to_string();
+    (task_id, session_id)
+}
+
+async fn request_with_token(
+    client: &Client,
+    method: reqwest::Method,
+    url: String,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> reqwest::Response {
+    let mut request =
+        client.request(method, url).header("Authorization", format!("Bearer {}", token));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    request.send().await.expect("tenant request")
+}
+
+fn task_list_ids(body: &serde_json::Value) -> Vec<String> {
+    body.get("tasks")
+        .and_then(|value| value.as_array())
+        .expect("task list array")
+        .iter()
+        .map(|task| task.get("id").and_then(|value| value.as_str()).expect("task id").to_string())
+        .collect()
+}
+
+fn agentfs_workspace(root: &std::path::Path, name: &str, secret: &str) -> PathBuf {
+    let workspace = root.join(name);
+    fs::create_dir_all(&workspace).expect("create AgentFS tenant workspace");
+    fs::write(workspace.join("secret.txt"), secret).expect("write AgentFS tenant secret");
+    workspace
 }
 
 // =============================================================================
@@ -222,6 +399,84 @@ async fn test_jwt_tenant_extraction() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
+    let expected_issuer = "https://issuer.example.test";
+    let expected_audience = "agent-harbor-api";
+    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec![expected_issuer.to_string()]),
+        jwt_audiences: Some(vec![expected_audience.to_string()]),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+
+    let missing_issuer_token =
+        create_jwt_token_with_claims(Some(tenant_id), None, Some(expected_audience));
+    let missing_issuer_response =
+        get_sessions_with_token(&client, &base_url, &missing_issuer_token).await;
+    assert_eq!(
+        missing_issuer_response.status().as_u16(),
+        401,
+        "JWT missing required iss claim should be rejected in multi-tenant mode"
+    );
+
+    let missing_audience_token =
+        create_jwt_token_with_claims(Some(tenant_id), Some(expected_issuer), None);
+    let missing_audience_response =
+        get_sessions_with_token(&client, &base_url, &missing_audience_token).await;
+    assert_eq!(
+        missing_audience_response.status().as_u16(),
+        401,
+        "JWT missing required aud claim should be rejected in multi-tenant mode"
+    );
+
+    let wrong_issuer_token = create_jwt_token_with_claims(
+        Some(tenant_id),
+        Some("https://wrong-issuer.example.test"),
+        Some(expected_audience),
+    );
+    let wrong_issuer_response =
+        get_sessions_with_token(&client, &base_url, &wrong_issuer_token).await;
+    assert_eq!(
+        wrong_issuer_response.status().as_u16(),
+        401,
+        "JWT with wrong iss claim should be rejected in multi-tenant mode"
+    );
+
+    let wrong_audience_token = create_jwt_token_with_claims(
+        Some(tenant_id),
+        Some(expected_issuer),
+        Some("other-service"),
+    );
+    let wrong_audience_response =
+        get_sessions_with_token(&client, &base_url, &wrong_audience_token).await;
+    assert_eq!(
+        wrong_audience_response.status().as_u16(),
+        401,
+        "JWT with wrong aud claim should be rejected in multi-tenant mode"
+    );
+
+    let correct_token = create_jwt_token_with_claims(
+        Some(tenant_id),
+        Some(expected_issuer),
+        Some(expected_audience),
+    );
+    let correct_response = get_sessions_with_token(&client, &base_url, &correct_token).await;
+    assert_eq!(
+        correct_response.status().as_u16(),
+        200,
+        "JWT with correct iss and aud claims should be accepted in multi-tenant mode"
+    );
+
+    handle.abort();
+}
+
 /// M4-T3b: test_jwt_missing_tenant_id_returns_403
 ///
 /// Verifies that JWT tokens without tenant_id claim are rejected with 403 Forbidden.
@@ -297,6 +552,488 @@ async fn test_jwt_invalid_tenant_id_returns_403() {
         403,
         "Invalid tenant_id format should be rejected with 403 Forbidden"
     );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_session_routes_are_isolated_by_authenticated_tenant() {
+    let mut log = TestLog::new("session-routes");
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+    let token_b = create_jwt_token(Some(tenant_b));
+
+    let (task_a, session_a) =
+        create_tenant_session(&client, &base_url, tenant_a, "tenant A private session").await;
+    let (_task_b, session_b) =
+        create_tenant_session(&client, &base_url, tenant_b, "tenant B visible session").await;
+    log.record(format!(
+        "tenant_a_task={task_a} tenant_a_session={session_a} tenant_b_session={session_b}"
+    ));
+
+    let list = client
+        .get(format!(
+            "{}/api/v1/sessions?tenant_id={}",
+            base_url, tenant_a
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B list sessions");
+    assert_eq!(list.status().as_u16(), 200);
+    let list_body: serde_json::Value = list.json().await.expect("list json");
+    log.record(format!("tenant_b_forced_list={list_body}"));
+    let items = list_body
+        .get("items")
+        .and_then(|value| value.as_array())
+        .expect("session list items");
+    assert!(
+        !items
+            .iter()
+            .any(|item| item.get("id").and_then(|value| value.as_str()) == Some(&session_a)),
+        "tenant B list must not include tenant A session even with tenant_id query"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item.get("id").and_then(|value| value.as_str()) == Some(&session_b)),
+        "tenant B list should still include tenant B session"
+    );
+
+    let denied = [
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/sessions/{}", base_url, session_a),
+            None,
+            "get",
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("{}/api/v1/sessions/{}", base_url, session_a),
+            None,
+            "update",
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{}/api/v1/sessions/{}/pause", base_url, session_a),
+            None,
+            "control-pause",
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{}/api/v1/sessions/{}/prompt", base_url, session_a),
+            Some(serde_json::json!({"prompt": "cross tenant prompt"})),
+            "prompt",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/sessions/{}/events", base_url, session_a),
+            None,
+            "stream-events",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/sessions/{}/events/history", base_url, session_a),
+            None,
+            "event-history",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/sessions/{}/info", base_url, session_a),
+            None,
+            "info",
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{}/api/v1/sessions/{}/branch", base_url, session_a),
+            Some(serde_json::json!({"snapshotId": "not-visible"})),
+            "branch",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/sessions/{}/files", base_url, session_a),
+            None,
+            "files",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/tasks/{}/sessions", base_url, task_a),
+            None,
+            "task-sessions",
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("{}/api/v1/sessions/{}", base_url, session_a),
+            None,
+            "delete",
+        ),
+    ];
+
+    for (method, url, body, label) in denied {
+        let response = request_with_token(&client, method, url, &token_b, body).await;
+        let status = response.status();
+        log.record(format!("{label} status={status}"));
+        assert_eq!(
+            status.as_u16(),
+            404,
+            "{label} should not reveal or allow tenant A session to tenant B"
+        );
+    }
+
+    let owner_get = client
+        .get(format!("{}/api/v1/sessions/{}", base_url, session_a))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .send()
+        .await
+        .expect("tenant A get own session");
+    assert_eq!(
+        owner_get.status().as_u16(),
+        200,
+        "tenant A should still be able to read its own session"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
+    let mut log = TestLog::new("agentfs-rest-isolation");
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let temp = tempfile::tempdir().expect("tenant AgentFS tempdir");
+    let workspace = agentfs_workspace(temp.path(), "tenant-a-workspace", "tenant A initial\n");
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+    let token_b = create_jwt_token(Some(tenant_b));
+
+    let snapshot_response = client
+        .post(format!("{}/api/v1/snapshots", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&serde_json::json!({
+            "workspacePath": workspace.to_string_lossy(),
+            "name": "tenant-a-base"
+        }))
+        .send()
+        .await
+        .expect("tenant A create AgentFS snapshot");
+    assert_eq!(snapshot_response.status().as_u16(), 201);
+    let snapshot: serde_json::Value = snapshot_response.json().await.expect("snapshot json");
+    let base_snapshot_id = snapshot
+        .get("id")
+        .and_then(|value| value.as_str())
+        .expect("snapshot id")
+        .to_string();
+
+    let branch_response = client
+        .post(format!("{}/api/v1/branches", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&serde_json::json!({
+            "fromSnapshot": base_snapshot_id,
+            "name": "tenant-a-branch"
+        }))
+        .send()
+        .await
+        .expect("tenant A create AgentFS branch");
+    assert_eq!(branch_response.status().as_u16(), 201);
+    let branch: serde_json::Value = branch_response.json().await.expect("branch json");
+    let branch_id = branch
+        .get("id")
+        .and_then(|value| value.as_str())
+        .expect("branch id")
+        .to_string();
+
+    fs::write(workspace.join("secret.txt"), "tenant A updated\n")
+        .expect("update tenant A workspace");
+    let head_response = client
+        .post(format!("{}/api/v1/snapshots", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&serde_json::json!({
+            "workspacePath": workspace.to_string_lossy(),
+            "branchId": branch_id,
+            "name": "tenant-a-head"
+        }))
+        .send()
+        .await
+        .expect("tenant A create AgentFS branch head snapshot");
+    assert_eq!(head_response.status().as_u16(), 201);
+    let head: serde_json::Value = head_response.json().await.expect("head snapshot json");
+    let head_snapshot_id = head
+        .get("id")
+        .and_then(|value| value.as_str())
+        .expect("head snapshot id")
+        .to_string();
+    log.record(format!(
+        "tenant_a_snapshot={base_snapshot_id} tenant_a_head={head_snapshot_id} tenant_a_branch={branch_id}"
+    ));
+
+    let tenant_b_snapshot_list = client
+        .get(format!("{}/api/v1/snapshots", base_url))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B list snapshots");
+    assert_eq!(tenant_b_snapshot_list.status().as_u16(), 200);
+    let tenant_b_snapshot_list: serde_json::Value =
+        tenant_b_snapshot_list.json().await.expect("snapshot list json");
+    log.record(format!("tenant_b_snapshot_list={tenant_b_snapshot_list}"));
+    let tenant_b_snapshots = tenant_b_snapshot_list
+        .get("snapshots")
+        .and_then(|value| value.as_array())
+        .expect("snapshot list");
+    assert!(
+        !tenant_b_snapshots.iter().any(|snapshot| {
+            let id = snapshot.get("id").and_then(|value| value.as_str());
+            id == Some(base_snapshot_id.as_str()) || id == Some(head_snapshot_id.as_str())
+        }),
+        "tenant B must not list tenant A AgentFS snapshots"
+    );
+
+    let tenant_b_branch_list = client
+        .get(format!("{}/api/v1/branches", base_url))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B list branches");
+    assert_eq!(tenant_b_branch_list.status().as_u16(), 200);
+    let tenant_b_branch_list: serde_json::Value =
+        tenant_b_branch_list.json().await.expect("branch list json");
+    log.record(format!("tenant_b_branch_list={tenant_b_branch_list}"));
+    let tenant_b_branches = tenant_b_branch_list
+        .get("branches")
+        .and_then(|value| value.as_array())
+        .expect("branch list");
+    assert!(
+        !tenant_b_branches.iter().any(|branch| {
+            branch.get("id").and_then(|value| value.as_str()) == Some(branch_id.as_str())
+        }),
+        "tenant B must not list tenant A AgentFS branches"
+    );
+
+    let denied = [
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/snapshots/{}", base_url, base_snapshot_id),
+            None,
+            "get-snapshot",
+        ),
+        (
+            reqwest::Method::GET,
+            format!(
+                "{}/api/v1/snapshots/{}/diff?against={}",
+                base_url, head_snapshot_id, base_snapshot_id
+            ),
+            None,
+            "diff-snapshot",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/branches/{}", base_url, branch_id),
+            None,
+            "get-branch",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/branches/{}/diff", base_url, branch_id),
+            None,
+            "diff-branch",
+        ),
+        (
+            reqwest::Method::GET,
+            format!(
+                "{}/api/v1/branches/{}/files/secret.txt",
+                base_url, branch_id
+            ),
+            None,
+            "read-branch-file",
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("{}/api/v1/branches/{}/files/pwned.txt", base_url, branch_id),
+            Some(serde_json::json!("tenant B write")),
+            "write-branch-file",
+        ),
+        (
+            reqwest::Method::GET,
+            format!(
+                "{}/api/v1/agentfs/branches/{}/manifest",
+                base_url, branch_id
+            ),
+            None,
+            "branch-manifest",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/agentfs/branches/{}/status", base_url, branch_id),
+            None,
+            "branch-status",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("{}/api/v1/agentfs/branches/{}/ahr", base_url, branch_id),
+            None,
+            "branch-ahr",
+        ),
+        (
+            reqwest::Method::GET,
+            format!(
+                "{}/api/v1/agentfs/snapshots/{}/manifest",
+                base_url, head_snapshot_id
+            ),
+            None,
+            "snapshot-manifest",
+        ),
+        (
+            reqwest::Method::GET,
+            format!(
+                "{}/api/v1/agentfs/snapshots/{}/ahr",
+                base_url, head_snapshot_id
+            ),
+            None,
+            "snapshot-ahr",
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("{}/api/v1/branches/{}", base_url, branch_id),
+            None,
+            "delete-branch",
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("{}/api/v1/snapshots/{}", base_url, base_snapshot_id),
+            None,
+            "delete-snapshot",
+        ),
+    ];
+
+    for (method, url, body, label) in denied {
+        let response = request_with_token(&client, method, url, &token_b, body).await;
+        let status = response.status();
+        log.record(format!("{label} status={status}"));
+        assert_eq!(
+            status.as_u16(),
+            404,
+            "{label} should not reveal or allow tenant A AgentFS state to tenant B"
+        );
+    }
+
+    let owner_manifest = client
+        .get(format!(
+            "{}/api/v1/agentfs/branches/{}/manifest",
+            base_url, branch_id
+        ))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .send()
+        .await
+        .expect("tenant A branch manifest");
+    assert_eq!(owner_manifest.status().as_u16(), 200);
+    let owner_manifest: serde_json::Value = owner_manifest.json().await.expect("manifest json");
+    let secret_hash = owner_manifest
+        .get("entries")
+        .and_then(|value| value.as_array())
+        .and_then(|entries| {
+            entries.iter().find_map(|entry| {
+                let path = entry.get("path").and_then(|value| value.as_str());
+                let kind = entry.get("kind").and_then(|value| value.as_str());
+                (path == Some("secret.txt") && kind == Some("file"))
+                    .then(|| entry.get("hash").and_then(|value| value.as_str()))
+                    .flatten()
+            })
+        })
+        .expect("secret file hash")
+        .to_string();
+
+    let tenant_b_blob = client
+        .get(format!(
+            "{}/api/v1/agentfs/blobs/b3/{}",
+            base_url, secret_hash
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B blob read");
+    assert_eq!(
+        tenant_b_blob.status().as_u16(),
+        404,
+        "tenant B must not read tenant A AgentFS blob by learned hash"
+    );
+
+    let share_response = client
+        .post(format!("{}/api/v1/agentfs/share", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&serde_json::json!({
+            "scope": "branch",
+            "identifier": branch_id,
+            "ttl": "5m"
+        }))
+        .send()
+        .await
+        .expect("tenant A create branch share");
+    assert_eq!(share_response.status().as_u16(), 200);
+    let share: serde_json::Value = share_response.json().await.expect("share json");
+    let share_token = share.get("token").and_then(|value| value.as_str()).expect("share token");
+
+    let shared_manifest = client
+        .get(format!(
+            "{}/api/v1/agentfs/branches/{}/manifest?token={}",
+            base_url, branch_id, share_token
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B shared branch manifest");
+    assert_eq!(
+        shared_manifest.status().as_u16(),
+        200,
+        "branch share token should authorize explicit cross-tenant manifest access"
+    );
+
+    let shared_blob = client
+        .get(format!(
+            "{}/api/v1/agentfs/blobs/b3/{}?token={}",
+            base_url, secret_hash, share_token
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B shared blob read");
+    assert_eq!(
+        shared_blob.status().as_u16(),
+        200,
+        "branch share token should authorize explicit cross-tenant blob access"
+    );
+    let shared_blob = shared_blob.bytes().await.expect("shared blob bytes");
+    assert_eq!(&shared_blob[..], b"tenant A updated\n");
+
+    let owner_branch_file = client
+        .get(format!(
+            "{}/api/v1/branches/{}/files/secret.txt",
+            base_url, branch_id
+        ))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .send()
+        .await
+        .expect("tenant A read branch file");
+    assert_eq!(owner_branch_file.status().as_u16(), 200);
+    let owner_branch_file = owner_branch_file.bytes().await.expect("owner file bytes");
+    assert_eq!(&owner_branch_file[..], b"tenant A updated\n");
 
     handle.abort();
 }
@@ -445,8 +1182,189 @@ async fn test_invalid_api_key_returns_401() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
+    let mut log = TestLog::new("agentfs-routes");
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let workspace = tempfile::tempdir().expect("agentfs tenant workspace");
+    fs::write(
+        workspace.path().join("secret.txt"),
+        "tenant A AgentFS secret\n",
+    )
+    .expect("write tenant secret");
+    let workspace_path = workspace.path().to_str().expect("workspace path utf-8").to_string();
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+    let token_b = create_jwt_token(Some(tenant_b));
+
+    let snapshot = client
+        .post(format!("{}/api/v1/snapshots", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&serde_json::json!({
+            "workspacePath": workspace_path,
+            "name": "tenant A private snapshot"
+        }))
+        .send()
+        .await
+        .expect("tenant A create snapshot");
+    assert_eq!(snapshot.status().as_u16(), 201);
+    let snapshot_body: serde_json::Value = snapshot.json().await.expect("snapshot json");
+    let snapshot_id = snapshot_body["id"].as_str().expect("snapshot id").to_string();
+
+    let branch = client
+        .post(format!("{}/api/v1/branches", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&serde_json::json!({
+            "fromSnapshot": snapshot_id,
+            "name": "tenant A private branch"
+        }))
+        .send()
+        .await
+        .expect("tenant A create branch");
+    assert_eq!(branch.status().as_u16(), 201);
+    let branch_body: serde_json::Value = branch.json().await.expect("branch json");
+    let branch_id = branch_body["id"].as_str().expect("branch id").to_string();
+
+    let blob_hash = blake3::hash("tenant A AgentFS secret\n".as_bytes()).to_hex().to_string();
+    log.record(format!(
+        "tenant_a_snapshot={snapshot_id} tenant_a_branch={branch_id} tenant_a_blob={blob_hash}"
+    ));
+
+    let tenant_b_snapshot_list = client
+        .get(format!("{}/api/v1/snapshots", base_url))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B list snapshots");
+    assert_eq!(tenant_b_snapshot_list.status().as_u16(), 200);
+    let tenant_b_snapshot_list: serde_json::Value =
+        tenant_b_snapshot_list.json().await.expect("snapshot list json");
+    assert!(
+        !tenant_b_snapshot_list["snapshots"]
+            .as_array()
+            .expect("snapshot list")
+            .iter()
+            .any(|item| item.get("id").and_then(|value| value.as_str()) == Some(&snapshot_id)),
+        "tenant B snapshot list must not include tenant A snapshot"
+    );
+
+    let tenant_b_branch_list = client
+        .get(format!("{}/api/v1/branches", base_url))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B list branches");
+    assert_eq!(tenant_b_branch_list.status().as_u16(), 200);
+    let tenant_b_branch_list: serde_json::Value =
+        tenant_b_branch_list.json().await.expect("branch list json");
+    assert!(
+        !tenant_b_branch_list["branches"]
+            .as_array()
+            .expect("branch list")
+            .iter()
+            .any(|item| item.get("id").and_then(|value| value.as_str()) == Some(&branch_id)),
+        "tenant B branch list must not include tenant A branch"
+    );
+
+    for (label, method, url, body) in [
+        (
+            "get-snapshot",
+            reqwest::Method::GET,
+            format!("{}/api/v1/snapshots/{}", base_url, snapshot_id),
+            None,
+        ),
+        (
+            "get-snapshot-manifest",
+            reqwest::Method::GET,
+            format!(
+                "{}/api/v1/agentfs/snapshots/{}/manifest",
+                base_url, snapshot_id
+            ),
+            None,
+        ),
+        (
+            "get-branch",
+            reqwest::Method::GET,
+            format!("{}/api/v1/branches/{}", base_url, branch_id),
+            None,
+        ),
+        (
+            "get-branch-manifest",
+            reqwest::Method::GET,
+            format!(
+                "{}/api/v1/agentfs/branches/{}/manifest",
+                base_url, branch_id
+            ),
+            None,
+        ),
+        (
+            "read-branch-file",
+            reqwest::Method::GET,
+            format!(
+                "{}/api/v1/branches/{}/files/secret.txt",
+                base_url, branch_id
+            ),
+            None,
+        ),
+        (
+            "mutate-branch-file",
+            reqwest::Method::PUT,
+            format!("{}/api/v1/branches/{}/files/pwned.txt", base_url, branch_id),
+            Some("tenant B must not write this".to_string()),
+        ),
+        (
+            "read-blob",
+            reqwest::Method::GET,
+            format!("{}/api/v1/agentfs/blobs/b3/{}", base_url, blob_hash),
+            None,
+        ),
+    ] {
+        let mut request = client
+            .request(method, url)
+            .header("Authorization", format!("Bearer {}", token_b));
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let response = request.send().await.expect("tenant B AgentFS request");
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        log.record(format!("tenant_b_{label}_status={status} body={body}"));
+        assert_eq!(
+            status, 404,
+            "tenant B {label} must not access tenant A AgentFS resource, got {status}: {body}"
+        );
+    }
+
+    let tenant_a_file = client
+        .get(format!(
+            "{}/api/v1/branches/{}/files/secret.txt",
+            base_url, branch_id
+        ))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .send()
+        .await
+        .expect("tenant A read branch file");
+    assert_eq!(tenant_a_file.status().as_u16(), 200);
+    assert_eq!(
+        tenant_a_file.text().await.expect("tenant A file body"),
+        "tenant A AgentFS secret\n"
+    );
+
+    handle.abort();
+}
+
 // =============================================================================
-// Cross-Tenant Isolation Tests (Stubs - requires database layer support)
+// Cross-Tenant Task Isolation Tests
 // =============================================================================
 
 /// M4-T9: test_api_cross_tenant_by_id_returns_404
@@ -454,35 +1372,154 @@ async fn test_invalid_api_key_returns_401() {
 /// Verifies that GET /tasks/{id} returns 404 for resources belonging to
 /// another tenant, not 403 (to avoid leaking resource existence).
 ///
-/// NOTE: This test is currently a stub. Full implementation requires:
-/// 1. Database-layer tenant filtering in TaskStore
-/// 2. Creating tasks with explicit tenant IDs
-/// 3. Querying with different tenant contexts
 #[tokio::test]
-#[ignore = "Requires database-layer tenant enforcement (M5)"]
 async fn test_api_cross_tenant_by_id_returns_404() {
-    // TODO: Implement when database-layer tenant enforcement is ready
-    // 1. Create task as tenant A
-    // 2. Query task as tenant B
-    // 3. Verify 404 is returned (not 403)
+    let mut log = TestLog::new("task-cross-tenant-by-id");
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+    let token_b = create_jwt_token(Some(tenant_b));
+
+    let (task_a, _session_a) =
+        create_tenant_session(&client, &base_url, tenant_a, "tenant A private task").await;
+    log.record(format!("tenant_a_task={task_a}"));
+
+    let owner_response = client
+        .get(format!("{}/api/v1/tasks/{}", base_url, task_a))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .send()
+        .await
+        .expect("tenant A get own task");
+    let owner_status = owner_response.status();
+    let owner_body = owner_response.text().await.unwrap_or_default();
+    log.record(format!(
+        "tenant_a_get_status={owner_status} body={owner_body}"
+    ));
+    assert_eq!(owner_status.as_u16(), 200);
+    assert!(
+        owner_body.contains(&task_a),
+        "owner response should include the created task id"
+    );
+
+    let attacker_response = client
+        .get(format!("{}/api/v1/tasks/{}", base_url, task_a))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B get tenant A task");
+    let attacker_status = attacker_response.status();
+    let attacker_body = attacker_response.text().await.unwrap_or_default();
+    log.record(format!(
+        "tenant_b_get_status={attacker_status} body={attacker_body}"
+    ));
+    assert_eq!(
+        attacker_status.as_u16(),
+        404,
+        "cross-tenant task lookup must look like a miss, got {attacker_status}: {attacker_body}"
+    );
+
+    handle.abort();
 }
 
 /// M4-T10: test_api_list_only_shows_tenant_tasks
 ///
 /// Verifies that GET /tasks only returns tasks belonging to the current tenant.
 ///
-/// NOTE: This test is currently a stub. Full implementation requires:
-/// 1. Database-layer tenant filtering in TaskStore
-/// 2. Creating tasks with different tenant IDs
-/// 3. Verifying list operations are tenant-scoped
 #[tokio::test]
-#[ignore = "Requires database-layer tenant enforcement (M5)"]
 async fn test_api_list_only_shows_tenant_tasks() {
-    // TODO: Implement when database-layer tenant enforcement is ready
-    // 1. Create task as tenant A
-    // 2. Create task as tenant B
-    // 3. List tasks as tenant A - should only see tenant A's tasks
-    // 4. List tasks as tenant B - should only see tenant B's tasks
+    let mut log = TestLog::new("task-list-tenant-scope");
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+    let token_b = create_jwt_token(Some(tenant_b));
+
+    let (task_a, _session_a) =
+        create_tenant_session(&client, &base_url, tenant_a, "tenant A visible task").await;
+
+    let mut spoofed_request = sample_task_request(tenant_a, "tenant B spoofed tenant task");
+    spoofed_request.tenant_id = Some(tenant_a.to_string());
+    let spoofed_response = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .json(&spoofed_request)
+        .send()
+        .await
+        .expect("tenant B create spoofed task");
+    let spoofed_status = spoofed_response.status();
+    let spoofed_body: serde_json::Value = spoofed_response.json().await.expect("spoofed task json");
+    log.record(format!(
+        "tenant_b_spoof_create_status={spoofed_status} body={spoofed_body}"
+    ));
+    assert_eq!(spoofed_status.as_u16(), 200);
+    let task_b = spoofed_body
+        .get("task_id")
+        .and_then(|value| value.as_str())
+        .expect("tenant B task id")
+        .to_string();
+
+    let list_a = client
+        .get(format!("{}/api/v1/tasks", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .send()
+        .await
+        .expect("tenant A list tasks");
+    let list_a_status = list_a.status();
+    let list_a_body: serde_json::Value = list_a.json().await.expect("tenant A list json");
+    log.record(format!(
+        "tenant_a_list_status={list_a_status} body={list_a_body}"
+    ));
+    assert_eq!(list_a_status.as_u16(), 200);
+    let tenant_a_task_ids = task_list_ids(&list_a_body);
+    assert!(
+        tenant_a_task_ids.contains(&task_a),
+        "tenant A should see its own task"
+    );
+    assert!(
+        !tenant_a_task_ids.contains(&task_b),
+        "tenant A must not see tenant B's task, even when tenant B spoofed tenant_id in the body"
+    );
+
+    let list_b = client
+        .get(format!("{}/api/v1/tasks", base_url))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B list tasks");
+    let list_b_status = list_b.status();
+    let list_b_body: serde_json::Value = list_b.json().await.expect("tenant B list json");
+    log.record(format!(
+        "tenant_b_list_status={list_b_status} body={list_b_body}"
+    ));
+    assert_eq!(list_b_status.as_u16(), 200);
+    let tenant_b_task_ids = task_list_ids(&list_b_body);
+    assert!(
+        tenant_b_task_ids.contains(&task_b),
+        "tenant B should see its own task"
+    );
+    assert!(
+        !tenant_b_task_ids.contains(&task_a),
+        "tenant B task list must not include tenant A's task"
+    );
+
+    handle.abort();
 }
 
 // =============================================================================

@@ -16,6 +16,7 @@ use crate::agentfs_snapshots::{
     CreateAgentFsBranch, CreateAgentFsSnapshot, safe_agentfs_snapshot_relative_path,
 };
 use crate::ahr_events;
+use crate::config::DeploymentMode;
 use crate::conversation_export;
 use crate::error::ServerError;
 use crate::handlers::file_content::raw_file_response;
@@ -346,6 +347,30 @@ fn recording_download_filename(session_id: &str) -> String {
     format!("session-{safe_session_id}-recording.json")
 }
 
+fn tenant_id_string(tenant_ctx: &TenantContext) -> String {
+    tenant_ctx.tenant_id().as_ref().to_string()
+}
+
+fn allow_unscoped_sessions(state: &AppState) -> bool {
+    matches!(state.config.deployment_mode, DeploymentMode::SingleUser)
+}
+
+async fn require_tenant_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<InternalSession> {
+    state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))
+}
+
 fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<HeaderValue> {
     HeaderValue::from_str(value.as_ref())
         .map_err(|err| ServerError::Internal(format!("invalid {name} header value: {err}")))
@@ -436,11 +461,7 @@ async fn build_timeline_data(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<TimelineData> {
-    let internal_session = state
-        .session_store
-        .get_session(session_id)
-        .await?
-        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    let internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
 
     let mut events = load_session_events(state, session_id).await;
     events.sort_by_key(SessionEvent::timestamp);
@@ -463,13 +484,17 @@ async fn build_timeline_data(
 
     let branches = state
         .session_store
-        .list_sessions(&FilterQuery {
-            status: None,
-            agent: None,
-            project_id: None,
-            tenant_id: None,
-            task_id: None,
-        })
+        .list_sessions_for_tenant(
+            &FilterQuery {
+                status: None,
+                agent: None,
+                project_id: None,
+                tenant_id: None,
+                task_id: None,
+            },
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
         .await
         .unwrap_or_default();
     let mut branches_by_snapshot: HashMap<String, Vec<String>> = HashMap::new();
@@ -964,10 +989,18 @@ pub async fn create_session(
 
 /// List sessions with optional filtering
 pub async fn list_sessions(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
 ) -> ServerResult<Json<SessionListResponse>> {
-    let sessions = state.session_store.list_sessions(&filters).await?;
+    let sessions = state
+        .session_store
+        .list_sessions_for_tenant(
+            &filters,
+            &tenant_id_string(&tenant_ctx),
+            allow_unscoped_sessions(&state),
+        )
+        .await?;
 
     // Sessions are already filtered by the session store
     let filtered_sessions = sessions;
@@ -983,14 +1016,12 @@ pub async fn list_sessions(
 
 /// Get a specific session
 pub async fn get_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<Session>> {
-    if let Some(internal_session) = state.session_store.get_session(&session_id).await? {
-        Ok(Json(internal_session.session))
-    } else {
-        Err(ServerError::SessionNotFound(session_id))
-    }
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    Ok(Json(internal_session.session))
 }
 
 async fn create_session_branch_from_request(
@@ -1001,11 +1032,7 @@ async fn create_session_branch_from_request(
 ) -> ServerResult<SessionBranchResponse> {
     use ah_local_db::models::SessionStore as DbSessionStore;
 
-    let parent = state
-        .session_store
-        .get_session(parent_session_id)
-        .await?
-        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
+    let parent = require_tenant_session(state, tenant_ctx, parent_session_id).await?;
 
     let snapshot = resolve_branch_snapshot(state, parent_session_id, &request).await?;
     let child_session_id = uuid::Uuid::new_v4().to_string();
@@ -1025,6 +1052,7 @@ async fn create_session_branch_from_request(
         session_id: Some(child_session_id.clone()),
         name: Some(branch_name.clone()),
         workspace_path: Some(workspace_mount.clone()),
+        tenant_id: Some(tenant_id_string(tenant_ctx)),
     })?;
 
     let now = chrono::Utc::now();
@@ -1202,11 +1230,7 @@ pub async fn create_session_fs_snapshot(
     Path(session_id): Path<String>,
     Json(request): Json<CreateSessionFsSnapshotRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionFsSnapshot>)> {
-    let internal_session = state
-        .session_store
-        .get_session(&session_id)
-        .await?
-        .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -1216,6 +1240,7 @@ pub async fn create_session_fs_snapshot(
         session_id: Some(session_id.clone()),
         branch_id: internal_session.session.agentfs_branch_id.clone(),
         name: Some(label.clone()),
+        tenant_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
     let (event_index, event_timestamp) = event_anchor_for_session(&state, &session_id).await;
     persist_timeline_snapshot_record(
@@ -1258,11 +1283,7 @@ pub async fn create_session_moment(
     Path(session_id): Path<String>,
     Json(request): Json<CreateSessionMomentRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionMoment>)> {
-    let internal_session = state
-        .session_store
-        .get_session(&session_id)
-        .await?
-        .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -1277,6 +1298,7 @@ pub async fn create_session_moment(
         session_id: Some(session_id.clone()),
         branch_id: internal_session.session.agentfs_branch_id.clone(),
         name: Some(moment_id.clone()),
+        tenant_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
     let (event_index, event_timestamp) = event_anchor_for_session(&state, &session_id).await;
     persist_timeline_snapshot_record(
@@ -1315,11 +1337,7 @@ pub async fn create_session_checkpoint(
     Path(session_id): Path<String>,
     Json(request): Json<CreateSessionCheckpointRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateSessionCheckpointResponse>)> {
-    let mut internal_session = state
-        .session_store
-        .get_session(&session_id)
-        .await?
-        .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let message = request
         .message
         .map(|message| message.trim().to_string())
@@ -1341,6 +1359,7 @@ pub async fn create_session_checkpoint(
         session_id: Some(session_id.clone()),
         branch_id: branch_id.clone(),
         name: Some(snapshot_name.clone()),
+        tenant_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
 
     let snapshot_ref = snapshot_reference(&snapshot);
@@ -1490,21 +1509,24 @@ pub async fn branch_session_from_moment(
 
 /// List branches in the session DAG that fork from this session.
 pub async fn list_session_branches(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionBranchesResponse>> {
-    if state.session_store.get_session(&session_id).await?.is_none() {
-        return Err(ServerError::SessionNotFound(session_id));
-    }
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let sessions = state
         .session_store
-        .list_sessions(&FilterQuery {
-            status: None,
-            agent: None,
-            project_id: None,
-            tenant_id: None,
-            task_id: None,
-        })
+        .list_sessions_for_tenant(
+            &FilterQuery {
+                status: None,
+                agent: None,
+                project_id: None,
+                tenant_id: None,
+                task_id: None,
+            },
+            &tenant_id_string(&tenant_ctx),
+            allow_unscoped_sessions(&state),
+        )
         .await
         .map_err(|err| ServerError::Internal(format!("failed to list sessions: {err}")))?;
     let mut branches = Vec::new();
@@ -1667,12 +1689,11 @@ pub async fn download_session_recording(
 /// from those persisted snapshots. It never shells out against the live
 /// workspace as the primary source of truth.
 pub async fn get_session_diff(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionDiffResponse>> {
-    if state.session_store.get_session(&session_id).await?.is_none() {
-        return Err(ServerError::SessionNotFound(session_id));
-    }
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
     let branches = state
         .agentfs_snapshots
@@ -1752,12 +1773,18 @@ struct SessionFileContext {
 
 /// List files modified between a session's base and selected/head snapshot.
 pub async fn list_session_files(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<ListSessionFilesQuery>,
 ) -> ServerResult<Json<ListSessionFilesResponse>> {
-    let context =
-        resolve_session_file_context(&state, &session_id, query.snapshot_id.as_deref()).await?;
+    let context = resolve_session_file_context(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?;
     let diff = state
         .agentfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
@@ -1809,13 +1836,19 @@ pub async fn list_session_files(
 
 /// Return metadata for one file modified in a session diff.
 pub async fn get_session_file_metadata(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path((session_id, path)): Path<(String, String)>,
     Query(query): Query<SessionFileQuery>,
 ) -> ServerResult<Json<SessionFileMetadata>> {
     let requested_path = normalize_session_request_path(&path)?;
-    let context =
-        resolve_session_file_context(&state, &session_id, query.snapshot_id.as_deref()).await?;
+    let context = resolve_session_file_context(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?;
     let diff = state
         .agentfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
@@ -1831,14 +1864,20 @@ pub async fn get_session_file_metadata(
 
 /// Read raw file content from a session's selected/head snapshot.
 pub async fn read_session_file_content(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path((session_id, path)): Path<(String, String)>,
     Query(query): Query<SessionFileQuery>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
-    let context =
-        resolve_session_file_context(&state, &session_id, query.snapshot_id.as_deref()).await?;
+    let context = resolve_session_file_context(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?;
     let file = state
         .agentfs_snapshots
         .read_snapshot_file(&context.snapshot.id, &requested_path)?;
@@ -1858,13 +1897,19 @@ pub async fn read_session_file_content(
 
 /// Return a per-path diff chunk for a file modified in a session.
 pub async fn get_session_file_diff(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path((session_id, path)): Path<(String, String)>,
     Query(query): Query<SessionFileDiffQuery>,
 ) -> ServerResult<Json<SessionFileDiffResponse>> {
     let requested_path = normalize_session_request_path(&path)?;
-    let context =
-        resolve_session_file_context(&state, &session_id, query.snapshot_id.as_deref()).await?;
+    let context = resolve_session_file_context(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?;
     let diff = state
         .agentfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
@@ -1901,12 +1946,11 @@ pub async fn get_session_file_diff(
 
 async fn resolve_session_file_context(
     state: &AppState,
+    tenant_ctx: &TenantContext,
     session_id: &str,
     snapshot_id: Option<&str>,
 ) -> ServerResult<SessionFileContext> {
-    if state.session_store.get_session(session_id).await?.is_none() {
-        return Err(ServerError::SessionNotFound(session_id.to_string()));
-    }
+    require_tenant_session(state, tenant_ctx, session_id).await?;
 
     let snapshots = state
         .agentfs_snapshots
@@ -2106,17 +2150,22 @@ fn strip_diff_prefix(path: &str) -> String {
 
 /// Update a session (placeholder)
 pub async fn update_session(
-    State(_state): State<AppState>,
-    Path(_session_id): Path<String>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
 ) -> ServerResult<Json<Session>> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     Err(ServerError::NotImplemented("Session updates".to_string()))
 }
 
 /// Delete/cancel a session
 pub async fn delete_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
     // Stop the task if it's running
     if let Some(controller) = state.task_controller.as_ref() {
         let _ = controller.stop_task(&session_id).await;
@@ -2129,62 +2178,57 @@ pub async fn delete_session(
 
 /// Stop a session gracefully
 pub async fn stop_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
-    if let Some(mut internal_session) = state.session_store.get_session(&session_id).await? {
-        if let Some(controller) = state.task_controller.as_ref() {
-            controller
-                .stop_task(&session_id)
-                .await
-                .map_err(|e| ServerError::Internal(format!("failed to stop session: {e}")))?;
-        } else if !matches!(
-            internal_session.session.status,
-            SessionStatus::Completed
-                | SessionStatus::Failed
-                | SessionStatus::Cancelled
-                | SessionStatus::Stopped
-        ) {
-            internal_session.session.status = SessionStatus::Stopped;
-            internal_session.session.ended_at = Some(chrono::Utc::now());
-            state.session_store.update_session(&session_id, &internal_session).await?;
-        }
-        Ok(())
-    } else {
-        Err(ServerError::SessionNotFound(session_id))
+    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    if let Some(controller) = state.task_controller.as_ref() {
+        controller
+            .stop_task(&session_id)
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to stop session: {e}")))?;
+    } else if !matches!(
+        internal_session.session.status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    ) {
+        internal_session.session.status = SessionStatus::Stopped;
+        internal_session.session.ended_at = Some(chrono::Utc::now());
+        state.session_store.update_session(&session_id, &internal_session).await?;
     }
+    Ok(())
 }
 
 /// Pause a session
 pub async fn pause_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
-    if let Some(mut internal_session) = state.session_store.get_session(&session_id).await? {
-        internal_session.session.status = SessionStatus::Pausing;
-        state.session_store.update_session(&session_id, &internal_session).await?;
-        Ok(())
-    } else {
-        Err(ServerError::SessionNotFound(session_id))
-    }
+    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    internal_session.session.status = SessionStatus::Pausing;
+    state.session_store.update_session(&session_id, &internal_session).await?;
+    Ok(())
 }
 
 /// Resume a session
 pub async fn resume_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
-    if let Some(mut internal_session) = state.session_store.get_session(&session_id).await? {
-        internal_session.session.status = SessionStatus::Resuming;
-        state.session_store.update_session(&session_id, &internal_session).await?;
-        Ok(())
-    } else {
-        Err(ServerError::SessionNotFound(session_id))
-    }
+    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    internal_session.session.status = SessionStatus::Resuming;
+    state.session_store.update_session(&session_id, &internal_session).await?;
+    Ok(())
 }
 
 /// Inject a prompt/message into a running session.
 pub async fn prompt_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(payload): Json<SessionPromptRequest>,
@@ -2207,9 +2251,7 @@ pub async fn prompt_session(
         }));
     }
 
-    let Some(mut session) = state.session_store.get_session(&session_id).await? else {
-        return Err(ServerError::SessionNotFound(session_id));
-    };
+    let mut session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
     // Reject prompts when a session is paused to align with REST spec language.
     if matches!(
@@ -2292,10 +2334,12 @@ pub async fn prompt_session(
 
 /// Get session logs
 pub async fn get_session_logs(
-    State(_state): State<AppState>,
-    Path(_session_id): Path<String>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
     Query(_query): Query<LogQuery>,
 ) -> ServerResult<Json<SessionLogsResponse>> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     // Placeholder implementation - return empty logs
     Ok(Json(SessionLogsResponse {
         items: vec![],
@@ -2307,11 +2351,13 @@ type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + S
 
 /// Stream session events via SSE
 pub async fn stream_session_events(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> ServerResult<Sse<SessionSseStream>> {
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
     // This closes the race where events are broadcast after we fetch history
@@ -2386,9 +2432,11 @@ pub async fn stream_session_events(
 
 /// Stream PTY output for a session (backlog + live) via SSE.
 pub async fn stream_session_pty(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Sse<SessionSseStream>> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let controller = state
         .task_controller
         .as_ref()
@@ -2516,10 +2564,12 @@ fn default_history_limit() -> usize {
 /// Returns the most recent events in reverse chronological order (newest first).
 /// Use the `before` cursor to paginate backwards through older events.
 pub async fn get_session_events_history(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<EventHistoryQuery>,
 ) -> ServerResult<Json<serde_json::Value>> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let limit = query.limit.min(200);
 
     // Get all events for this session (from memory or AHR)
@@ -2584,26 +2634,24 @@ async fn current_context_chars(
 
 /// Get session info (fleet and endpoints)
 pub async fn get_session_info(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionInfoResponse>> {
-    if let Some(internal_session) = state.session_store.get_session(&session_id).await? {
-        let session = &internal_session.session;
-        let response = SessionInfoResponse {
-            id: session.id.clone(),
-            status: session.status.clone(),
-            fleet: FleetInfo {
-                leader: "localhost".to_string(), // placeholder
-                followers: vec![],               // placeholder
-            },
-            endpoints: SessionEndpoints {
-                events: format!("/api/v1/sessions/{}/events", session_id),
-            },
-        };
-        Ok(Json(response))
-    } else {
-        Err(ServerError::SessionNotFound(session_id))
-    }
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = &internal_session.session;
+    let response = SessionInfoResponse {
+        id: session.id.clone(),
+        status: session.status.clone(),
+        fleet: FleetInfo {
+            leader: "localhost".to_string(), // placeholder
+            followers: vec![],               // placeholder
+        },
+        endpoints: SessionEndpoints {
+            events: format!("/api/v1/sessions/{}/events", session_id),
+        },
+    };
+    Ok(Json(response))
 }
 
 /// Export a session's conversation as markdown, HTML, or PDF.
@@ -2613,16 +2661,13 @@ pub async fn get_session_info(
 /// Markdown preserves the legacy JSON envelope. HTML and PDF are returned as
 /// raw document bodies with export metadata in headers.
 pub async fn export_conversation(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<ConversationExportQuery>,
 ) -> ServerResult<Response> {
     let format = query.format.unwrap_or_else(|| "markdown".to_string()).to_ascii_lowercase();
-    let internal_session = state
-        .session_store
-        .get_session(&session_id)
-        .await?
-        .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
     let session = &internal_session.session;
     let events = load_conversation_export_events(&state, &session_id).await;

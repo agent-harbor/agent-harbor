@@ -217,6 +217,7 @@ pub async fn create_task(
 
     // Inject default LLM provider if not specified in request
     let mut request = request;
+    request.tenant_id = Some(tenant_ctx.tenant_id().as_ref().to_string());
     if request.llm_provider.is_none() {
         if let Some(ref default_url) = state.config.execution.default_llm_provider_url {
             tracing::info!(
@@ -1342,23 +1343,34 @@ pub async fn cancel_task(
 ///
 /// GET /api/v1/tasks/{task_id}/sessions
 pub async fn get_task_sessions(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(task_id): Path<String>,
 ) -> ServerResult<Json<TaskSessionsResponse>> {
     use ah_rest_api_contract::{FilterQuery, TaskSessionInfo};
+
+    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    if task_store
+        .get(&ah_local_db::TaskId(task_id.clone()))
+        .await
+        .map_err(|err| ServerError::Internal(format!("Failed to look up task: {err}")))?
+        .is_none()
+    {
+        return Err(ServerError::TaskNotFound(task_id));
+    }
 
     // List sessions filtered by task_id
     let filters = FilterQuery {
         status: None,
         agent: None,
         project_id: None,
-        tenant_id: None,
+        tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
         task_id: Some(task_id.clone()),
     };
 
     let sessions = state
         .session_store
-        .list_sessions(&filters)
+        .list_sessions_for_tenant(&filters, tenant_ctx.tenant_id().as_ref(), false)
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list sessions: {}", e)))?;
 

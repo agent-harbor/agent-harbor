@@ -11,13 +11,15 @@
 use crate::{
     auth::Claims,
     error::{ServerError, ServerResult},
-    state::{AppState, HostedBrowserSession, HostedRateLimitKind, HostedUser},
+    state::{AppState, HostedBrowserSession, HostedIdentityState, HostedRateLimitKind, HostedUser},
 };
 use ah_local_db::TenantContext;
 use axum::{
     Json,
-    extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    body::Body,
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,10 @@ const HOSTED_CSRF_COOKIE: &str = "ah_csrf";
 const HOSTED_CSRF_HEADER: &str = "x-csrf-token";
 const HOSTED_FIXTURE_SAML_AUDIENCE: &str = "agent-harbor-hosted-fixture";
 const HOSTED_FIXTURE_SAML_KEY: &[u8; 32] = b"agent-harbor-saml-fixture-key!!!";
+const HOSTED_FIXTURE_OIDC_AUDIENCE: &str = "agent-harbor-hosted-oidc-fixture";
+const HOSTED_FIXTURE_OIDC_KEY: &[u8; 32] = b"agent-harbor-oidc-fixture-key!!!";
+const HOSTED_FIXTURE_IDENTITY_TTL_SECONDS: i64 = 300;
+const HOSTED_MARKETING_ROOT: &str = "https://get.agent-harbor.com/";
 
 #[derive(Debug, Deserialize)]
 pub struct SignupRequest {
@@ -61,6 +67,8 @@ pub struct EnterpriseOidcStartRequest {
 pub struct HostedIdentityCallbackQuery {
     code: Option<String>,
     state: Option<String>,
+    #[serde(rename = "idToken", alias = "id_token")]
+    id_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,27 +142,23 @@ pub struct HostedUserResponse {
 }
 
 pub async fn browser_entrypoint_redirect(headers: HeaderMap) -> Response {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(':').next())
-        .unwrap_or_default();
+    let host = request_host(&headers).unwrap_or_default();
 
-    if matches!(
-        host,
-        "agent-harbor.local"
-            | "www.agent-harbor.local"
-            | "dev.agent-harbor.local"
-            | "www.dev.agent-harbor.local"
-    ) {
-        return (
-            StatusCode::FOUND,
-            [(
-                header::LOCATION,
-                header::HeaderValue::from_static("/auth/login"),
-            )],
-        )
-            .into_response();
+    match hosted_app_host_kind(&host) {
+        Some(HostedAppHostKind::Local) => {
+            return (
+                StatusCode::FOUND,
+                [(
+                    header::LOCATION,
+                    header::HeaderValue::from_static("/auth/login"),
+                )],
+            )
+                .into_response();
+        }
+        Some(HostedAppHostKind::Production) => {
+            return redirect_response(marketing_redirect_location(&host, "/"));
+        }
+        None => {}
     }
 
     (
@@ -165,6 +169,59 @@ pub async fn browser_entrypoint_redirect(headers: HeaderMap) -> Response {
         })),
     )
         .into_response()
+}
+
+pub async fn hosted_webui_access_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.config.platform.enabled {
+        return next.run(req).await;
+    }
+
+    let Some(host) = request_host(req.headers()) else {
+        return next.run(req).await;
+    };
+    let Some(host_kind) = hosted_app_host_kind(&host) else {
+        return next.run(req).await;
+    };
+
+    let path = req.uri().path().to_string();
+    if is_public_hosted_webui_path(&path) {
+        return next.run(req).await;
+    }
+
+    if path.starts_with("/api/v1/") {
+        return json_unauthorized("Missing hosted browser session cookie");
+    }
+
+    if !is_browser_navigation(req.method(), req.headers()) {
+        return json_unauthorized("Missing hosted browser session cookie");
+    }
+
+    let session_id = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookie| cookie_value(cookie, HOSTED_SESSION_COOKIE));
+    if let Some(session_id) = session_id {
+        if state.hosted_platform.browser_session(&session_id).await.is_some() {
+            return next.run(req).await;
+        }
+    }
+
+    let location = match host_kind {
+        HostedAppHostKind::Production => {
+            let return_to = hosted_return_target(&host, req.uri());
+            format!(
+                "{HOSTED_MARKETING_ROOT}?returnTo={}",
+                urlencoding::encode(&return_to)
+            )
+        }
+        HostedAppHostKind::Local => local_login_location(req.uri()),
+    };
+    redirect_response(location)
 }
 
 pub async fn signup(
@@ -223,6 +280,26 @@ pub async fn signin(
     Ok(auth_cookie_response(&user, &session))
 }
 
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ServerResult<Response> {
+    ensure_hosted_enabled(&state)?;
+
+    if let Some(session_id) = headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookie| cookie_value(cookie, HOSTED_SESSION_COOKIE))
+    {
+        if let Some(session) = state.hosted_platform.browser_session(&session_id).await {
+            let csrf = headers.get(HOSTED_CSRF_HEADER).and_then(|value| value.to_str().ok());
+            if csrf != Some(session.csrf_token.as_str()) {
+                return Err(ServerError::Forbidden("CSRF token is invalid".to_string()));
+            }
+        }
+        state.hosted_platform.delete_browser_session(&session_id).await;
+    }
+
+    Ok(logout_cookie_response())
+}
+
 pub async fn github_oauth_start(
     State(state): State<AppState>,
     Json(request): Json<RedirectRequest>,
@@ -277,18 +354,37 @@ pub async fn enterprise_oidc_start(
         request.redirect_uri,
         "http://app.agent-harbor.local/auth/sso/oidc/callback",
     )?;
-    let idp_state = state.hosted_platform.create_oidc_state(&provider, redirect_uri.clone()).await;
+    let idp_state = state
+        .hosted_platform
+        .create_oidc_state(
+            &provider,
+            redirect_uri.clone(),
+            oidc_issuer(&provider),
+            HOSTED_FIXTURE_OIDC_AUDIENCE.to_string(),
+            fixture_identity_expires_at(),
+        )
+        .await;
+    let nonce = required_identity_field(idp_state.nonce.as_deref(), "OIDC nonce")?;
+    let pkce_challenge =
+        required_identity_field(idp_state.pkce_challenge.as_deref(), "OIDC PKCE challenge")?;
     let mut authorization_url = format!(
-        "http://identity.agent-harbor.local/enterprise/oidc/{}/start?redirect_uri={}&state={}",
+        "http://identity.agent-harbor.local/enterprise/oidc/{}/start?redirect_uri={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256&client_id={}",
         urlencoding::encode(&provider),
         urlencoding::encode(&redirect_uri),
-        idp_state
+        idp_state.id,
+        urlencoding::encode(nonce),
+        urlencoding::encode(pkce_challenge),
+        urlencoding::encode(HOSTED_FIXTURE_OIDC_AUDIENCE)
     );
     if let Some(email) = request.email {
         authorization_url.push_str("&login_hint=");
         authorization_url.push_str(&urlencoding::encode(&email));
     }
-    Ok(Json(json!({ "authorizationUrl": authorization_url })))
+    Ok(Json(json!({
+        "authorizationUrl": authorization_url,
+        "fixtureCode": fixture_oidc_code(&idp_state)?,
+        "fixtureIdToken": signed_fixture_oidc_id_token(&provider, &idp_state)?,
+    })))
 }
 
 pub async fn enterprise_oidc_callback(
@@ -299,11 +395,21 @@ pub async fn enterprise_oidc_callback(
     ensure_hosted_enabled(&state)?;
     let code = require_fixture_code(query.code)?;
     let state_id = require_callback_state(query.state)?;
+    let id_token = query
+        .id_token
+        .ok_or_else(|| ServerError::BadRequest("idToken is required".to_string()))?;
     let stored = state
         .hosted_platform
         .consume_oidc_state(&provider, &state_id)
         .await
         .map_err(ServerError::BadRequest)?;
+    verify_fixture_oidc_id_token(&provider, &stored, &id_token)?;
+    let expected_code = fixture_oidc_code(&stored)?;
+    if code != expected_code {
+        return Err(ServerError::BadRequest(
+            "OIDC authorization code is invalid for state".to_string(),
+        ));
+    }
     let redirect_uri = safe_hosted_redirect(
         Some(stored.redirect_uri),
         "http://app.agent-harbor.local/auth/sso/oidc/callback",
@@ -313,7 +419,7 @@ pub async fn enterprise_oidc_callback(
         "provider": provider,
         "redirectUri": redirect_uri,
         "stateAccepted": true,
-        "codeAccepted": !code.is_empty(),
+        "codeAccepted": true,
     })))
 }
 
@@ -338,7 +444,7 @@ pub async fn enterprise_saml_start(
         relay_state
     );
     let recipient = saml_recipient(&provider);
-    let fixture_saml_response = signed_fixture_saml_response(&provider, &recipient);
+    let fixture_saml_response = signed_fixture_saml_response(&provider, &recipient)?;
     Ok(Json(json!({
         "authorizationUrl": authorization_url,
         "redirectUrl": authorization_url,
@@ -637,10 +743,142 @@ fn auth_cookie_response(user: &HostedUser, session: &HostedBrowserSession) -> Re
     response
 }
 
+fn logout_cookie_response() -> Response {
+    let mut response = Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, HOSTED_MARKETING_ROOT)
+        .body(Body::empty())
+        .expect("valid logout response");
+    append_set_cookie(
+        response.headers_mut(),
+        &format!("{HOSTED_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"),
+    );
+    append_set_cookie(
+        response.headers_mut(),
+        &format!("{HOSTED_CSRF_COOKIE}=; Path=/; Max-Age=0; Secure; SameSite=Strict"),
+    );
+    response
+}
+
 fn append_set_cookie(headers: &mut HeaderMap, value: &str) {
     if let Ok(value) = HeaderValue::from_str(value) {
         headers.append(header::SET_COOKIE, value);
     }
+}
+
+fn request_host(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(':').next())
+        .map(|host| host.to_ascii_lowercase())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostedAppHostKind {
+    Production,
+    Local,
+}
+
+fn hosted_app_host_kind(host: &str) -> Option<HostedAppHostKind> {
+    match host {
+        "agent-harbor.com"
+        | "www.agent-harbor.com"
+        | "agent-harbor.dev"
+        | "www.agent-harbor.dev" => Some(HostedAppHostKind::Production),
+        "agent-harbor.local"
+        | "www.agent-harbor.local"
+        | "dev.agent-harbor.local"
+        | "www.dev.agent-harbor.local"
+        | "app.agent-harbor.local" => Some(HostedAppHostKind::Local),
+        _ => None,
+    }
+}
+
+fn is_public_hosted_webui_path(path: &str) -> bool {
+    path == "/auth"
+        || path.starts_with("/auth/")
+        || path == "/favicon.ico"
+        || path == "/manifest.json"
+        || path == "/site.webmanifest"
+        || path == "/robots.txt"
+        || path.starts_with("/assets/")
+        || path.starts_with("/.well-known/")
+        || is_static_asset_path(path)
+}
+
+fn is_static_asset_path(path: &str) -> bool {
+    let Some((_, extension)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        extension,
+        "css"
+            | "gif"
+            | "ico"
+            | "jpg"
+            | "jpeg"
+            | "js"
+            | "json"
+            | "map"
+            | "png"
+            | "svg"
+            | "ttf"
+            | "wasm"
+            | "webmanifest"
+            | "webp"
+            | "woff"
+            | "woff2"
+    )
+}
+
+fn is_browser_navigation(method: &Method, headers: &HeaderMap) -> bool {
+    if !matches!(method, &Method::GET | &Method::HEAD) {
+        return false;
+    }
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(|accept| accept.contains("text/html") || accept.contains("*/*"))
+        .unwrap_or(true)
+}
+
+fn json_unauthorized(message: &str) -> Response {
+    let body = json!({
+        "error": "unauthorized",
+        "message": message,
+    });
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("valid unauthorized response")
+}
+
+fn redirect_response(location: String) -> Response {
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, location)
+        .body(Body::empty())
+        .expect("valid redirect response")
+}
+
+fn marketing_redirect_location(host: &str, path_and_query: &str) -> String {
+    let return_to = format!("https://{host}{path_and_query}");
+    format!(
+        "{HOSTED_MARKETING_ROOT}?returnTo={}",
+        urlencoding::encode(&return_to)
+    )
+}
+
+fn hosted_return_target(host: &str, uri: &Uri) -> String {
+    let path_and_query = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
+    format!("https://{host}{path_and_query}")
+}
+
+fn local_login_location(uri: &Uri) -> String {
+    let return_to = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
+    format!("/auth/login?returnTo={}", urlencoding::encode(return_to))
 }
 
 fn safe_hosted_redirect(requested: Option<String>, default_uri: &str) -> ServerResult<String> {
@@ -680,14 +918,109 @@ fn require_fixture_code(code: Option<String>) -> ServerResult<String> {
     Ok(code)
 }
 
-fn signed_fixture_saml_response(provider: &str, recipient: &str) -> String {
+fn fixture_identity_expires_at() -> i64 {
+    (chrono::Utc::now() + chrono::Duration::seconds(HOSTED_FIXTURE_IDENTITY_TTL_SECONDS))
+        .timestamp()
+}
+
+fn required_identity_field<'a>(value: Option<&'a str>, name: &str) -> ServerResult<&'a str> {
+    value.ok_or_else(|| ServerError::Internal(format!("{name} was not generated")))
+}
+
+fn oidc_issuer(provider: &str) -> String {
+    format!("http://identity.agent-harbor.local/enterprise/oidc/{provider}")
+}
+
+fn fixture_oidc_code(state: &HostedIdentityState) -> ServerResult<String> {
+    let nonce = required_identity_field(state.nonce.as_deref(), "OIDC nonce")?;
+    let pkce_challenge =
+        required_identity_field(state.pkce_challenge.as_deref(), "OIDC PKCE challenge")?;
+    let input = format!("{}|{}|{}", state.id, nonce, pkce_challenge);
+    Ok(format!(
+        "ahoc_{}",
+        blake3::keyed_hash(HOSTED_FIXTURE_OIDC_KEY, input.as_bytes()).to_hex()
+    ))
+}
+
+fn signed_fixture_oidc_id_token(
+    provider: &str,
+    state: &HostedIdentityState,
+) -> ServerResult<String> {
+    let issuer = required_identity_field(state.issuer.as_deref(), "OIDC issuer")?;
+    let audience = required_identity_field(state.audience.as_deref(), "OIDC audience")?;
+    let nonce = required_identity_field(state.nonce.as_deref(), "OIDC nonce")?;
+    let expires_at = state
+        .expires_at_unix
+        .ok_or_else(|| ServerError::Internal("OIDC expiry was not generated".to_string()))?;
     let payload = format!(
-        "provider={provider}|audience={HOSTED_FIXTURE_SAML_AUDIENCE}|recipient={recipient}"
+        "provider={provider}|issuer={issuer}|audience={audience}|subject=fixture-user|nonce={nonce}|expiresAt={expires_at}"
+    );
+    let signature = blake3::keyed_hash(HOSTED_FIXTURE_OIDC_KEY, payload.as_bytes())
+        .to_hex()
+        .to_string();
+    Ok(format!(
+        "AH-OIDC-FIXTURE-V1|{payload}|signature={signature}"
+    ))
+}
+
+fn verify_fixture_oidc_id_token(
+    provider: &str,
+    state: &HostedIdentityState,
+    id_token: &str,
+) -> ServerResult<()> {
+    let prefix = "AH-OIDC-FIXTURE-V1|";
+    let payload_and_signature = id_token
+        .strip_prefix(prefix)
+        .ok_or_else(|| ServerError::BadRequest("idToken is malformed".to_string()))?;
+    let (payload, signature) = payload_and_signature
+        .rsplit_once("|signature=")
+        .ok_or_else(|| ServerError::BadRequest("idToken is unsigned".to_string()))?;
+    let expected_signature = blake3::keyed_hash(HOSTED_FIXTURE_OIDC_KEY, payload.as_bytes())
+        .to_hex()
+        .to_string();
+    if signature != expected_signature {
+        return Err(ServerError::BadRequest(
+            "idToken signature is invalid".to_string(),
+        ));
+    }
+    let claims = parse_fixture_claims(payload, "idToken")?;
+    let expected_issuer = required_identity_field(state.issuer.as_deref(), "OIDC issuer")?;
+    let expected_audience = required_identity_field(state.audience.as_deref(), "OIDC audience")?;
+    let expected_nonce = required_identity_field(state.nonce.as_deref(), "OIDC nonce")?;
+    if claims.get("provider").copied() != Some(provider)
+        || claims.get("issuer").copied() != Some(expected_issuer)
+        || claims.get("audience").copied() != Some(expected_audience)
+        || claims.get("nonce").copied() != Some(expected_nonce)
+        || claims.get("subject").is_none_or(|subject| subject.trim().is_empty())
+    {
+        return Err(ServerError::BadRequest(
+            "idToken issuer, audience, subject, or nonce is invalid".to_string(),
+        ));
+    }
+    let expires_at = claims
+        .get("expiresAt")
+        .ok_or_else(|| ServerError::BadRequest("idToken expiry is required".to_string()))?
+        .parse::<i64>()
+        .map_err(|_| ServerError::BadRequest("idToken expiry is malformed".to_string()))?;
+    if expires_at <= chrono::Utc::now().timestamp() {
+        return Err(ServerError::BadRequest("idToken is expired".to_string()));
+    }
+    Ok(())
+}
+
+fn signed_fixture_saml_response(provider: &str, recipient: &str) -> ServerResult<String> {
+    let issuer = saml_issuer(provider);
+    let destination = saml_destination(provider);
+    let expires_at = fixture_identity_expires_at();
+    let payload = format!(
+        "provider={provider}|issuer={issuer}|audience={HOSTED_FIXTURE_SAML_AUDIENCE}|recipient={recipient}|destination={destination}|expiresAt={expires_at}"
     );
     let signature = blake3::keyed_hash(HOSTED_FIXTURE_SAML_KEY, payload.as_bytes())
         .to_hex()
         .to_string();
-    format!("AH-SAML-FIXTURE-V1|{payload}|signature={signature}")
+    Ok(format!(
+        "AH-SAML-FIXTURE-V1|{payload}|signature={signature}"
+    ))
 }
 
 fn verify_fixture_saml_response(
@@ -702,15 +1035,6 @@ fn verify_fixture_saml_response(
     let (payload, signature) = payload_and_signature
         .rsplit_once("|signature=")
         .ok_or_else(|| ServerError::BadRequest("SAMLResponse is unsigned".to_string()))?;
-    let expected_payload = format!(
-        "provider={provider}|audience={HOSTED_FIXTURE_SAML_AUDIENCE}|recipient={recipient}"
-    )
-    .to_string();
-    if payload != expected_payload {
-        return Err(ServerError::BadRequest(
-            "SAMLResponse audience or recipient is invalid".to_string(),
-        ));
-    }
     let expected_signature = blake3::keyed_hash(HOSTED_FIXTURE_SAML_KEY, payload.as_bytes())
         .to_hex()
         .to_string();
@@ -719,7 +1043,54 @@ fn verify_fixture_saml_response(
             "SAMLResponse signature is invalid".to_string(),
         ));
     }
+    let claims = parse_fixture_claims(payload, "SAMLResponse")?;
+    if claims.get("provider").copied() != Some(provider)
+        || claims.get("issuer").copied() != Some(saml_issuer(provider).as_str())
+        || claims.get("audience").copied() != Some(HOSTED_FIXTURE_SAML_AUDIENCE)
+        || claims.get("recipient").copied() != Some(recipient)
+        || claims.get("destination").copied() != Some(saml_destination(provider).as_str())
+    {
+        return Err(ServerError::BadRequest(
+            "SAMLResponse issuer, audience, recipient, or destination is invalid".to_string(),
+        ));
+    }
+    let expires_at = claims
+        .get("expiresAt")
+        .ok_or_else(|| ServerError::BadRequest("SAMLResponse expiry is required".to_string()))?
+        .parse::<i64>()
+        .map_err(|_| ServerError::BadRequest("SAMLResponse expiry is malformed".to_string()))?;
+    if expires_at <= chrono::Utc::now().timestamp() {
+        return Err(ServerError::BadRequest(
+            "SAMLResponse is expired".to_string(),
+        ));
+    }
     Ok(())
+}
+
+fn parse_fixture_claims<'a>(
+    payload: &'a str,
+    label: &str,
+) -> ServerResult<std::collections::HashMap<&'a str, &'a str>> {
+    let mut claims = std::collections::HashMap::new();
+    for part in payload.split('|') {
+        let (key, value) = part
+            .split_once('=')
+            .ok_or_else(|| ServerError::BadRequest(format!("{label} claim is malformed")))?;
+        if key.is_empty() || value.is_empty() || claims.insert(key, value).is_some() {
+            return Err(ServerError::BadRequest(format!(
+                "{label} claim is missing or duplicated"
+            )));
+        }
+    }
+    Ok(claims)
+}
+
+fn saml_issuer(provider: &str) -> String {
+    format!("http://identity.agent-harbor.local/enterprise/saml/{provider}")
+}
+
+fn saml_destination(provider: &str) -> String {
+    format!("http://app.agent-harbor.local/api/v1/auth/sso/{provider}/saml/acs")
 }
 
 fn saml_recipient(provider: &str) -> String {

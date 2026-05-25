@@ -52,6 +52,7 @@ pub struct CreateAgentFsSnapshot {
     pub session_id: Option<String>,
     pub branch_id: Option<String>,
     pub name: Option<String>,
+    pub tenant_id: Option<String>,
 }
 
 /// Inputs needed to create a task-management AgentFS branch.
@@ -61,6 +62,7 @@ pub struct CreateAgentFsBranch {
     pub session_id: Option<String>,
     pub name: Option<String>,
     pub workspace_path: Option<String>,
+    pub tenant_id: Option<String>,
 }
 
 /// Persisted snapshot file bytes returned to the HTTP layer.
@@ -99,7 +101,14 @@ pub struct AgentFsAhrExport {
 pub trait AgentFsSnapshotManager: Send + Sync {
     fn create_snapshot(&self, request: CreateAgentFsSnapshot) -> ServerResult<SnapshotMetadata>;
     fn list_snapshots(&self, query: &ListSnapshotsQuery) -> ServerResult<ListSnapshotsResponse>;
+    fn list_snapshots_for_tenant(
+        &self,
+        query: &ListSnapshotsQuery,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<ListSnapshotsResponse>;
     fn get_snapshot(&self, id: &str) -> ServerResult<SnapshotMetadata>;
+    fn snapshot_tenant_id(&self, id: &str) -> ServerResult<Option<String>>;
     fn delete_snapshot(&self, id: &str) -> ServerResult<DeleteSnapshotResponse>;
     fn diff_snapshots(&self, id: &str, against: &str) -> ServerResult<SnapshotDiffResponse>;
     fn read_snapshot_file(&self, id: &str, path: &str) -> ServerResult<AgentFsFileContent>;
@@ -109,7 +118,14 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         &self,
         query: &ListAgentFsBranchesQuery,
     ) -> ServerResult<ListAgentFsBranchesResponse>;
+    fn list_branches_for_tenant(
+        &self,
+        query: &ListAgentFsBranchesQuery,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<ListAgentFsBranchesResponse>;
     fn get_branch(&self, id: &str) -> ServerResult<AgentFsBranchInfo>;
+    fn branch_tenant_id(&self, id: &str) -> ServerResult<Option<String>>;
     fn delete_branch(&self, id: &str) -> ServerResult<DeleteAgentFsBranchResponse>;
     fn diff_branch(&self, id: &str) -> ServerResult<AgentFsBranchDiffResponse>;
     fn read_branch_file(&self, id: &str, path: &str) -> ServerResult<AgentFsFileContent>;
@@ -141,6 +157,13 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         expected_head: Option<&str>,
     ) -> ServerResult<BranchFsMutationResponse>;
     fn read_blob(&self, algorithm: &str, hash: &str) -> ServerResult<AgentFsBlobContent>;
+    fn blob_visible_to_tenant(
+        &self,
+        algorithm: &str,
+        hash: &str,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<bool>;
     fn branch_manifest(
         &self,
         id: &str,
@@ -228,6 +251,8 @@ struct SnapshotRecord {
     session_id: Option<String>,
     branch_id: Option<String>,
     name: Option<String>,
+    #[serde(default)]
+    tenant_id: Option<String>,
     created_at_unix_ms: u64,
 }
 
@@ -238,6 +263,8 @@ struct BranchRecord {
     workspace_path: String,
     session_id: Option<String>,
     name: Option<String>,
+    #[serde(default)]
+    tenant_id: Option<String>,
     base_snapshot_id: String,
     head_snapshot_id: String,
     created_at_unix_ms: u64,
@@ -488,6 +515,7 @@ impl AgentFsSnapshotService {
             session_id: current.session_id,
             branch_id: current.branch_id,
             name: current.name,
+            tenant_id: current.tenant_id,
             created_at_unix_ms: current.created_at_unix_ms,
         };
 
@@ -526,7 +554,15 @@ impl AgentFsSnapshotService {
             session_id: request.session_id.clone(),
             branch_id: request.branch_id.clone(),
             name: metadata.name,
+            tenant_id: request.tenant_id.clone(),
             created_at_unix_ms: metadata.created_at_unix_ms,
+        }
+    }
+
+    fn tenant_visible(record_tenant: Option<&str>, tenant_id: &str, allow_unscoped: bool) -> bool {
+        match record_tenant {
+            Some(owner) => owner == tenant_id,
+            None => allow_unscoped,
         }
     }
 
@@ -1011,6 +1047,7 @@ impl AgentFsSnapshotService {
             session_id: branch.session_id.clone(),
             branch_id: Some(branch.local_id.clone()),
             name: Some(format!("{} BranchFS mutation", mutation.operation())),
+            tenant_id: branch.tenant_id.clone(),
             created_at_unix_ms: now,
         };
         self.persist_record(&record)?;
@@ -1269,6 +1306,52 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         Ok(ListSnapshotsResponse { snapshots })
     }
 
+    fn list_snapshots_for_tenant(
+        &self,
+        query: &ListSnapshotsQuery,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<ListSnapshotsResponse> {
+        let workspace_filter = query
+            .workspace_path
+            .as_deref()
+            .map(Self::canonical_workspace_path)
+            .transpose()?;
+
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let mut snapshots = state
+            .records
+            .values()
+            .filter(|record| {
+                Self::tenant_visible(record.tenant_id.as_deref(), tenant_id, allow_unscoped)
+            })
+            .filter(|record| {
+                workspace_filter
+                    .as_ref()
+                    .is_none_or(|workspace| &record.workspace_key == workspace)
+            })
+            .filter(|record| {
+                query
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|session_id| record.session_id.as_ref() == Some(session_id))
+            })
+            .filter(|record| {
+                query
+                    .branch_id
+                    .as_ref()
+                    .is_none_or(|branch_id| record.branch_id.as_ref() == Some(branch_id))
+            })
+            .map(Self::to_contract)
+            .collect::<Vec<_>>();
+        snapshots.sort_by_key(|snapshot| snapshot.created_at);
+
+        Ok(ListSnapshotsResponse { snapshots })
+    }
+
     fn get_snapshot(&self, id: &str) -> ServerResult<SnapshotMetadata> {
         let mut state = self
             .state
@@ -1278,6 +1361,19 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let record = Self::refresh_record_locked(&self.storage_root, &mut state, &local_id)?;
         self.persist_record(&record)?;
         Ok(Self::to_contract(&record))
+    }
+
+    fn snapshot_tenant_id(&self, id: &str) -> ServerResult<Option<String>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let local_id = Self::resolve_local_id_locked(&state, id)?;
+        let record = state
+            .records
+            .get(&local_id)
+            .ok_or_else(|| ServerError::NotFound(format!("snapshot '{}' not found", id)))?;
+        Ok(record.tenant_id.clone())
     }
 
     fn delete_snapshot(&self, id: &str) -> ServerResult<DeleteSnapshotResponse> {
@@ -1440,6 +1536,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             workspace_path,
             session_id: request.session_id.or(base_record.session_id.clone()),
             name: request.name,
+            tenant_id: request.tenant_id.or(base_record.tenant_id.clone()),
             base_snapshot_id: base_record.local_id.clone(),
             head_snapshot_id: base_record.local_id,
             created_at_unix_ms: now,
@@ -1519,6 +1616,46 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         Ok(ListAgentFsBranchesResponse { branches })
     }
 
+    fn list_branches_for_tenant(
+        &self,
+        query: &ListAgentFsBranchesQuery,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<ListAgentFsBranchesResponse> {
+        let workspace_filter = query
+            .workspace_path
+            .as_deref()
+            .map(Self::canonical_workspace_path)
+            .transpose()?;
+
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let mut branches = state
+            .branches
+            .values()
+            .filter(|record| {
+                Self::tenant_visible(record.tenant_id.as_deref(), tenant_id, allow_unscoped)
+            })
+            .filter(|record| {
+                workspace_filter
+                    .as_ref()
+                    .is_none_or(|workspace| &record.workspace_key == workspace)
+            })
+            .filter(|record| {
+                query
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|session_id| record.session_id.as_ref() == Some(session_id))
+            })
+            .map(|record| Self::to_branch_contract(&state, record))
+            .collect::<ServerResult<Vec<_>>>()?;
+        branches.sort_by_key(|branch| branch.created_at);
+
+        Ok(ListAgentFsBranchesResponse { branches })
+    }
+
     fn get_branch(&self, id: &str) -> ServerResult<AgentFsBranchInfo> {
         let state = self
             .state
@@ -1529,6 +1666,18 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             .get(id)
             .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?;
         Self::to_branch_contract(&state, record)
+    }
+
+    fn branch_tenant_id(&self, id: &str) -> ServerResult<Option<String>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        let record = state
+            .branches
+            .get(id)
+            .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?;
+        Ok(record.tenant_id.clone())
     }
 
     fn delete_branch(&self, id: &str) -> ServerResult<DeleteAgentFsBranchResponse> {
@@ -1668,6 +1817,46 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             hash: hash.to_string(),
             bytes,
         })
+    }
+
+    fn blob_visible_to_tenant(
+        &self,
+        algorithm: &str,
+        hash: &str,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<bool> {
+        if algorithm != "b3" {
+            return Ok(false);
+        }
+        let visible_snapshot_ids = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            state
+                .records
+                .values()
+                .filter(|record| {
+                    Self::tenant_visible(record.tenant_id.as_deref(), tenant_id, allow_unscoped)
+                })
+                .map(|record| record.local_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        for snapshot_id in visible_snapshot_ids {
+            let manifest = self.manifest_for_snapshot_id(
+                "snapshot",
+                &snapshot_id,
+                &snapshot_id,
+                &AgentFsManifestQuery::default(),
+            )?;
+            if manifest.entries.iter().any(|entry| entry.hash == hash) {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
     }
 
     fn branch_manifest(

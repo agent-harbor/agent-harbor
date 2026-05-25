@@ -278,6 +278,25 @@ impl SessionStore for MockControlSessionStore {
         }
     }
 
+    async fn list_sessions_for_tenant(
+        &self,
+        filters: &FilterQuery,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        let mut tenant_filters = filters.clone();
+        tenant_filters.tenant_id = Some(tenant_id.to_string());
+        let mut sessions = self.list_sessions(&tenant_filters).await?;
+
+        if allow_unscoped && tenant_id != "default" {
+            let mut default_filters = filters.clone();
+            default_filters.tenant_id = Some("default".to_string());
+            sessions.extend(self.list_sessions(&default_filters).await?);
+        }
+
+        Ok(sessions)
+    }
+
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         self.push_event(session_id, event)
     }

@@ -5,9 +5,11 @@
 
 use crate::{
     agentfs_snapshots::AgentFsAhrExport,
+    config::DeploymentMode,
     error::{ServerError, ServerResult},
     state::AppState,
 };
+use ah_local_db::TenantContext;
 use ah_recorder::AhrSnapshotPayloadReader;
 use ah_rest_api_contract::{
     AgentFsAhrExportQuery, AgentFsBranchStatusResponse, AgentFsManifestQuery,
@@ -38,6 +40,7 @@ pub struct AgentFsBlobQuery {
 }
 
 pub async fn read_blob(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path((algorithm, hash)): Path<(String, String)>,
     Query(query): Query<AgentFsBlobQuery>,
@@ -45,6 +48,8 @@ pub async fn read_blob(
 ) -> ServerResult<Response> {
     if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
         state.agentfs_snapshots.authorize_share_blob(&token, &algorithm, &hash)?;
+    } else {
+        require_agentfs_blob_access(&state, &tenant_ctx, &algorithm, &hash)?;
     }
     let blob = state.agentfs_snapshots.read_blob(&algorithm, &hash)?;
     let content_length = blob.bytes.len();
@@ -76,6 +81,7 @@ pub async fn read_blob(
 }
 
 pub async fn branch_manifest(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<AgentFsManifestQuery>,
@@ -83,11 +89,14 @@ pub async fn branch_manifest(
 ) -> ServerResult<Response> {
     if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
         state.agentfs_snapshots.authorize_share_manifest(&token, "branch", &id)?;
+    } else {
+        require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     }
     manifest_response(state.agentfs_snapshots.branch_manifest(&id, &query)?)
 }
 
 pub async fn snapshot_manifest(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<AgentFsManifestQuery>,
@@ -95,11 +104,14 @@ pub async fn snapshot_manifest(
 ) -> ServerResult<Response> {
     if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
         state.agentfs_snapshots.authorize_share_manifest(&token, "snapshot", &id)?;
+    } else {
+        require_agentfs_snapshot_access(&state, &tenant_ctx, &id)?;
     }
     manifest_response(state.agentfs_snapshots.snapshot_manifest(&id, &query)?)
 }
 
 pub async fn branch_ahr(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<AgentFsAhrExportQuery>,
@@ -107,6 +119,8 @@ pub async fn branch_ahr(
 ) -> ServerResult<Response> {
     if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
         state.agentfs_snapshots.authorize_share_manifest(&token, "branch", &id)?;
+    } else {
+        require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     }
     let include_snapshot = query.include_snapshot_mode();
     let snapshots = state.agentfs_snapshots.clone();
@@ -120,6 +134,7 @@ pub async fn branch_ahr(
 }
 
 pub async fn snapshot_ahr(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<AgentFsAhrExportQuery>,
@@ -127,6 +142,8 @@ pub async fn snapshot_ahr(
 ) -> ServerResult<Response> {
     if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
         state.agentfs_snapshots.authorize_share_manifest(&token, "snapshot", &id)?;
+    } else {
+        require_agentfs_snapshot_access(&state, &tenant_ctx, &id)?;
     }
     let include_snapshot = query.include_snapshot_mode();
     let snapshots = state.agentfs_snapshots.clone();
@@ -140,9 +157,11 @@ pub async fn snapshot_ahr(
 }
 
 pub async fn branch_status(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<AgentFsBranchStatusResponse>> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     Ok(Json(state.agentfs_snapshots.branch_status(&id)?))
 }
 
@@ -199,10 +218,18 @@ pub async fn delete_import(
 }
 
 pub async fn create_share(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<CreateAgentFsShareRequest>,
 ) -> ServerResult<Json<CreateAgentFsShareResponse>> {
+    match request.scope.trim() {
+        "branch" => require_agentfs_branch_access(&state, &tenant_ctx, request.identifier.trim())?,
+        "snapshot" => {
+            require_agentfs_snapshot_access(&state, &tenant_ctx, request.identifier.trim())?
+        }
+        _ => {}
+    }
     let public_base_url = public_base_url_from_headers(&headers)?;
     Ok(Json(
         state.agentfs_snapshots.create_share(request, &public_base_url)?,
@@ -217,10 +244,12 @@ pub async fn delete_share(
 }
 
 pub async fn prefetch_branch(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(request): Json<AgentFsPrefetchRequest>,
 ) -> ServerResult<Json<AgentFsPrefetchResponse>> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     let snapshots = state.agentfs_snapshots.clone();
     let response = tokio::task::spawn_blocking(move || snapshots.prefetch_branch(&id, &request))
         .await
@@ -309,7 +338,81 @@ fn capability_token(
             "empty AgentFS share bearer token".to_string(),
         ));
     }
+    if !token.starts_with("ahct_") {
+        return Ok(None);
+    }
     Ok(Some(token.to_string()))
+}
+
+pub(crate) fn tenant_id_string(tenant_ctx: &TenantContext) -> String {
+    tenant_ctx.tenant_id().as_ref().to_string()
+}
+
+pub(crate) fn allow_unscoped_agentfs(state: &AppState) -> bool {
+    matches!(state.config.deployment_mode, DeploymentMode::SingleUser)
+}
+
+pub(crate) fn require_agentfs_snapshot_access(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    snapshot_id: &str,
+) -> ServerResult<()> {
+    let tenant_id = tenant_id_string(tenant_ctx);
+    let owner = state.agentfs_snapshots.snapshot_tenant_id(snapshot_id)?;
+    if agentfs_owner_visible(owner.as_deref(), &tenant_id, allow_unscoped_agentfs(state)) {
+        Ok(())
+    } else {
+        Err(ServerError::NotFound(format!(
+            "snapshot '{}' not found",
+            snapshot_id
+        )))
+    }
+}
+
+pub(crate) fn require_agentfs_branch_access(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    branch_id: &str,
+) -> ServerResult<()> {
+    let tenant_id = tenant_id_string(tenant_ctx);
+    let owner = state.agentfs_snapshots.branch_tenant_id(branch_id)?;
+    if agentfs_owner_visible(owner.as_deref(), &tenant_id, allow_unscoped_agentfs(state)) {
+        Ok(())
+    } else {
+        Err(ServerError::NotFound(format!(
+            "branch '{}' not found",
+            branch_id
+        )))
+    }
+}
+
+fn require_agentfs_blob_access(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    algorithm: &str,
+    hash: &str,
+) -> ServerResult<()> {
+    let tenant_id = tenant_id_string(tenant_ctx);
+    if state.agentfs_snapshots.blob_visible_to_tenant(
+        algorithm,
+        hash,
+        &tenant_id,
+        allow_unscoped_agentfs(state),
+    )? {
+        Ok(())
+    } else {
+        Err(ServerError::NotFound(format!(
+            "AgentFS blob '{}' not found",
+            hash
+        )))
+    }
+}
+
+fn agentfs_owner_visible(owner: Option<&str>, tenant_id: &str, allow_unscoped: bool) -> bool {
+    match owner {
+        Some(owner) => owner == tenant_id,
+        None => allow_unscoped,
+    }
 }
 
 fn public_base_url_from_headers(headers: &HeaderMap) -> ServerResult<Url> {

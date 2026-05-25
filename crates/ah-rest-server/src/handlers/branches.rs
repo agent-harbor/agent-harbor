@@ -6,10 +6,15 @@
 use crate::{
     agentfs_snapshots::CreateAgentFsBranch,
     error::{ServerError, ServerResult},
+    handlers::agentfs::{
+        allow_unscoped_agentfs, require_agentfs_branch_access, require_agentfs_snapshot_access,
+        tenant_id_string,
+    },
     handlers::file_content::raw_file_response,
     handlers::tasks::validate_workspace_path,
     state::AppState,
 };
+use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
     AgentFsBranchDiffResponse, AgentFsBranchInfo, BranchFsMoveRequest, BranchFsMutationResponse,
     CreateAgentFsBranchRequest, DeleteAgentFsBranchResponse, ListAgentFsBranchesQuery,
@@ -26,6 +31,7 @@ use axum::{
 const EXPECTED_HEAD_HEADER: &str = "x-ah-expected-head";
 
 pub async fn list_branches(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<ListAgentFsBranchesQuery>,
 ) -> ServerResult<Json<ListAgentFsBranchesResponse>> {
@@ -34,49 +40,77 @@ pub async fn list_branches(
             .map_err(|err| ServerError::BadRequest(format!("Invalid workspace path: {}", err)))?;
     }
 
-    Ok(Json(state.agentfs_snapshots.list_branches(&query)?))
+    Ok(Json(state.agentfs_snapshots.list_branches_for_tenant(
+        &query,
+        &tenant_id_string(&tenant_ctx),
+        allow_unscoped_agentfs(&state),
+    )?))
 }
 
 pub async fn create_branch(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Json(request): Json<CreateAgentFsBranchRequest>,
 ) -> ServerResult<(StatusCode, Json<AgentFsBranchInfo>)> {
+    require_agentfs_snapshot_access(&state, &tenant_ctx, &request.from_snapshot)?;
+    if let Some(session_id) = request.session_id.as_deref() {
+        let visible = state
+            .session_store
+            .get_session_for_tenant(
+                session_id,
+                &tenant_id_string(&tenant_ctx),
+                allow_unscoped_agentfs(&state),
+            )
+            .await?;
+        if visible.is_none() {
+            return Err(ServerError::SessionNotFound(session_id.to_string()));
+        }
+    }
     let branch = state.agentfs_snapshots.create_branch(CreateAgentFsBranch {
         from_snapshot: request.from_snapshot,
         session_id: request.session_id,
         name: request.name,
         workspace_path: None,
+        tenant_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
 
     Ok((StatusCode::CREATED, Json(branch)))
 }
 
 pub async fn get_branch(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<AgentFsBranchInfo>> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     Ok(Json(state.agentfs_snapshots.get_branch(&id)?))
 }
 
 pub async fn delete_branch(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<DeleteAgentFsBranchResponse>> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     Ok(Json(state.agentfs_snapshots.delete_branch(&id)?))
 }
 
 pub async fn diff_branch(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<AgentFsBranchDiffResponse>> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     Ok(Json(state.agentfs_snapshots.diff_branch(&id)?))
 }
 
 pub async fn read_branch_file(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     let file = state.agentfs_snapshots.read_branch_file(&id, &path)?;
     raw_file_response(
         &headers,
@@ -92,11 +126,13 @@ pub async fn read_branch_file(
 }
 
 pub async fn write_branch_file(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ServerResult<Response> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     mutation_response(state.agentfs_snapshots.write_branch_file(
         &id,
         &path,
@@ -106,10 +142,12 @@ pub async fn write_branch_file(
 }
 
 pub async fn create_branch_directory(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     mutation_response(state.agentfs_snapshots.create_branch_directory(
         &id,
         &path,
@@ -118,10 +156,12 @@ pub async fn create_branch_directory(
 }
 
 pub async fn delete_branch_path(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     mutation_response(state.agentfs_snapshots.delete_branch_path(
         &id,
         &path,
@@ -130,11 +170,13 @@ pub async fn delete_branch_path(
 }
 
 pub async fn move_branch_path(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<BranchFsMoveRequest>,
 ) -> ServerResult<Response> {
+    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     mutation_response(state.agentfs_snapshots.move_branch_path(
         &id,
         &request.from,

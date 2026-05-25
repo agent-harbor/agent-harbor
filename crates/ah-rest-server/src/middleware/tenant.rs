@@ -161,6 +161,7 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         || path == "/api/v1/platform/capabilities"
         || path == "/api/v1/auth/signup"
         || path == "/api/v1/auth/signin"
+        || path == "/api/v1/auth/logout"
         || path == "/api/v1/auth/oauth/github"
         || path == "/api/v1/auth/oauth/github/callback"
         || path == "/api/v1/auth/passkeys/authentication/options"
@@ -532,6 +533,7 @@ mod tests {
         assert!(is_tenant_exempt_path("/openapi.json"));
         assert!(is_tenant_exempt_path("/api/v1/openapi.json"));
         assert!(is_tenant_exempt_path("/api/v1/auth/oauth/github/callback"));
+        assert!(is_tenant_exempt_path("/api/v1/auth/logout"));
         assert!(is_tenant_exempt_path("/api/v1/auth/sso/acme/oidc/callback"));
         // Mock control for E2E tests
         assert!(is_tenant_exempt_path("/__mock__/control"));

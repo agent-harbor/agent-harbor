@@ -9,6 +9,7 @@ use ah_rest_server::{
 };
 use reqwest::{Client, StatusCode, header, redirect::Policy};
 use serde_json::{Value, json};
+use serial_test::serial;
 use std::{
     fs::{File, metadata},
     io::Write,
@@ -21,10 +22,38 @@ use url::Url;
 use uuid::Uuid;
 
 const TEST_JWT_SECRET: &str = "hosted-readiness-test-secret";
+const HOSTED_SESSION_TTL_ENV: &str = "AH_HOSTED_BROWSER_SESSION_TTL_SECONDS";
+const HOSTED_FIXTURE_SAML_AUDIENCE: &str = "agent-harbor-hosted-fixture";
+const HOSTED_FIXTURE_SAML_KEY: &[u8; 32] = b"agent-harbor-saml-fixture-key!!!";
+const HOSTED_FIXTURE_OIDC_AUDIENCE: &str = "agent-harbor-hosted-oidc-fixture";
+const HOSTED_FIXTURE_OIDC_KEY: &[u8; 32] = b"agent-harbor-oidc-fixture-key!!!";
 
 struct TestLog {
     path: PathBuf,
     file: File,
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            std::env::set_var(self.key, previous);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
 }
 
 impl TestLog {
@@ -59,8 +88,37 @@ async fn spawn_hosted_server() -> (String, JoinHandle<()>) {
     spawn_hosted_server_with_fixtures(true).await
 }
 
+async fn spawn_hosted_webui_server() -> (String, JoinHandle<()>, tempfile::TempDir) {
+    let webui_dir = tempfile::tempdir().expect("webui tempdir");
+    std::fs::write(
+        webui_dir.path().join("index.html"),
+        "<!doctype html><html><head><title>Hosted App</title></head><body>hosted app shell</body></html>",
+    )
+    .expect("write webui index");
+    std::fs::create_dir_all(webui_dir.path().join("assets")).expect("create webui assets dir");
+    std::fs::write(
+        webui_dir.path().join("assets/app.js"),
+        "console.log('hosted app');",
+    )
+    .expect("write webui asset");
+
+    let _webui_dir_env = EnvVarGuard::set(
+        ah_rest_server::webui_assets::AH_WEBUI_DIR_ENV,
+        webui_dir.path(),
+    );
+    let (base_url, handle) = spawn_hosted_server_with_options(true, true).await;
+    (base_url, handle, webui_dir)
+}
+
 async fn spawn_hosted_server_with_fixtures(
     local_identity_fixtures_enabled: bool,
+) -> (String, JoinHandle<()>) {
+    spawn_hosted_server_with_options(local_identity_fixtures_enabled, false).await
+}
+
+async fn spawn_hosted_server_with_options(
+    local_identity_fixtures_enabled: bool,
+    enable_webui: bool,
 ) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("local addr");
@@ -70,7 +128,10 @@ async fn spawn_hosted_server_with_fixtures(
         bind_addr: addr,
         deployment_mode: DeploymentMode::MultiTenant,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["agent-harbor-local-session".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-hosted-api".to_string()]),
         enable_cors: true,
+        enable_webui,
         platform: PlatformConfig {
             enabled: true,
             local_identity_fixtures_enabled,
@@ -177,6 +238,65 @@ fn cookie_pair(set_cookie: &str) -> String {
     set_cookie.split(';').next().expect("cookie pair").to_string()
 }
 
+fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header.split(';').find_map(|part| {
+        let (cookie_name, cookie_value) = part.trim().split_once('=')?;
+        (cookie_name == name).then(|| cookie_value.to_string())
+    })
+}
+
+fn assert_cookie_cleared(headers: &header::HeaderMap, name: &str, http_only: bool) {
+    let cookie = response_cookie(headers, name);
+    assert!(
+        cookie.starts_with(&format!("{name}=;")),
+        "{name} cookie must be cleared, got {cookie}"
+    );
+    assert!(
+        cookie.contains("Max-Age=0"),
+        "{name} cookie must expire immediately"
+    );
+    assert!(
+        cookie.contains("Path=/"),
+        "{name} cookie must be scoped to root path"
+    );
+    assert!(
+        cookie.contains("Secure"),
+        "{name} cookie must keep Secure attribute"
+    );
+    assert!(
+        cookie.contains("SameSite=Strict"),
+        "{name} cookie must keep SameSite=Strict attribute"
+    );
+    if http_only {
+        assert!(
+            cookie.contains("HttpOnly"),
+            "{name} cookie must keep HttpOnly attribute"
+        );
+    }
+}
+
+async fn create_org(
+    client: &Client,
+    base_url: &str,
+    session: &BrowserSession,
+    log: &mut TestLog,
+    name: &str,
+) -> String {
+    let response = client
+        .post(format!("{base_url}/api/v1/orgs"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({ "name": name, "slug": format!("m4-{}", Uuid::new_v4()) }))
+        .send()
+        .await
+        .expect("create org");
+    let status = response.status();
+    let body: Value = response.json().await.expect("org json");
+    log.record(format!("create org status: {status}, body: {body}"));
+    assert_eq!(status, StatusCode::CREATED);
+    body["id"].as_str().expect("org id").to_string()
+}
+
 #[tokio::test]
 async fn hosted_public_and_tenant_scoped_contract() {
     let mut log = TestLog::new("hosted-public-and-tenant-scoped-contract");
@@ -260,6 +380,222 @@ async fn hosted_public_and_tenant_scoped_contract() {
     ));
     assert_eq!(fetched_status, StatusCode::OK);
     assert_eq!(fetched_body["id"], org_id);
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(hosted_env)]
+async fn e2e_logged_out_app_hostname_redirects_to_marketing() {
+    let mut log = TestLog::new("hosted-logged-out-webui-redirects");
+    let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
+    let client = Client::builder().redirect(Policy::none()).build().expect("redirectless client");
+
+    for host in [
+        "agent-harbor.com",
+        "www.agent-harbor.com",
+        "agent-harbor.dev",
+        "www.agent-harbor.dev",
+    ] {
+        let response = client
+            .get(format!("{base_url}/portal/tasks?filter=mine"))
+            .header(header::HOST, host)
+            .header(header::ACCEPT, "text/html")
+            .send()
+            .await
+            .expect("logged-out app route request");
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = response.text().await.expect("app route body");
+        log.record(format!(
+            "host {host} status: {status}, location: {location:?}, content-type: {content_type:?}, body: {body}"
+        ));
+
+        assert!(
+            status.is_redirection(),
+            "logged-out hosted app route for {host} must redirect, got {status} with body {body}"
+        );
+        let location = location.expect("redirect location");
+        assert!(
+            location.starts_with("https://get.agent-harbor.com"),
+            "logged-out hosted app route for {host} must redirect to marketing, got {location}"
+        );
+        assert!(
+            location.contains("returnTo="),
+            "marketing redirect must preserve the requested app URL as a return target"
+        );
+    }
+
+    let api = client
+        .get(format!("{base_url}/api/v1/tasks"))
+        .header(header::HOST, "agent-harbor.com")
+        .header(header::ACCEPT, "text/html")
+        .send()
+        .await
+        .expect("logged-out api request");
+    let api_status = api.status();
+    let api_content_type = api
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let api_body: Value = api.json().await.expect("api json");
+    log.record(format!(
+        "logged-out api status: {api_status}, content-type: {api_content_type}, body: {api_body}"
+    ));
+    assert_eq!(api_status, StatusCode::UNAUTHORIZED);
+    assert!(api_content_type.starts_with("application/json"));
+    assert_eq!(api_body["error"], "unauthorized");
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(hosted_env)]
+async fn test_cookie_session_lifecycle() {
+    let mut log = TestLog::new("hosted-cookie-session-lifecycle");
+    let ttl_guard = EnvVarGuard::set(HOSTED_SESSION_TTL_ENV, "1");
+    let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
+    let client = Client::builder().redirect(Policy::none()).build().expect("redirectless client");
+
+    let expiring_session = signup_and_signin(&client, &base_url, &mut log).await;
+    let expiring_org_id = create_org(
+        &client,
+        &base_url,
+        &expiring_session,
+        &mut log,
+        "Expiring Org",
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let expired_api = client
+        .get(format!("{base_url}/api/v1/orgs/{expiring_org_id}"))
+        .header(header::COOKIE, &expiring_session.cookie_header)
+        .send()
+        .await
+        .expect("expired api request");
+    let expired_api_status = expired_api.status();
+    let expired_api_body: Value = expired_api.json().await.expect("expired api json");
+    log.record(format!(
+        "expired api status: {expired_api_status}, body: {expired_api_body}"
+    ));
+
+    let expired_app = client
+        .get(format!("{base_url}/portal"))
+        .header(header::HOST, "agent-harbor.com")
+        .header(header::ACCEPT, "text/html")
+        .header(header::COOKIE, &expiring_session.cookie_header)
+        .send()
+        .await
+        .expect("expired app request");
+    let expired_app_status = expired_app.status();
+    let expired_app_location = expired_app
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let expired_app_body = expired_app.text().await.expect("expired app body");
+    log.record(format!(
+        "expired app status: {expired_app_status}, location: {expired_app_location:?}, body: {expired_app_body}"
+    ));
+
+    drop(ttl_guard);
+    let active_session = signup_and_signin(&client, &base_url, &mut log).await;
+    let active_org_id =
+        create_org(&client, &base_url, &active_session, &mut log, "Logout Org").await;
+    let session_cookie_value = cookie_value(&active_session.cookie_header, "ah_hosted_session")
+        .expect("session cookie value");
+
+    let logout = client
+        .post(format!("{base_url}/api/v1/auth/logout"))
+        .header(header::COOKIE, &active_session.cookie_header)
+        .header("x-csrf-token", &active_session.csrf_token)
+        .send()
+        .await
+        .expect("logout request");
+    let logout_status = logout.status();
+    let logout_headers = logout.headers().clone();
+    let logout_location = logout_headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let logout_body = logout.text().await.expect("logout body");
+    log.record(format!(
+        "logout status: {logout_status}, location: {logout_location:?}, body: {logout_body}"
+    ));
+
+    let after_logout = client
+        .get(format!("{base_url}/api/v1/orgs/{active_org_id}"))
+        .header(header::COOKIE, &active_session.cookie_header)
+        .send()
+        .await
+        .expect("after logout api request");
+    let after_logout_status = after_logout.status();
+    let after_logout_body: Value = after_logout.json().await.expect("after logout json");
+    log.record(format!(
+        "after logout status: {after_logout_status}, body: {after_logout_body}"
+    ));
+
+    let mut failures = Vec::new();
+    if expired_api_status != StatusCode::UNAUTHORIZED {
+        failures.push(format!(
+            "expired server-side session authorized API access: expected 401, got {expired_api_status}"
+        ));
+    }
+    if !expired_api_body.get("error").is_some_and(|value| value == "unauthorized") {
+        failures.push(format!(
+            "expired API response should be JSON unauthorized, got {expired_api_body}"
+        ));
+    }
+    if !expired_app_status.is_redirection() {
+        failures.push(format!(
+            "expired server-side session authorized app access: expected redirect, got {expired_app_status} with body {expired_app_body}"
+        ));
+    }
+    if !expired_app_location
+        .as_deref()
+        .is_some_and(|location| location.starts_with("https://get.agent-harbor.com"))
+    {
+        failures.push(format!(
+            "expired app navigation should redirect to marketing, got {expired_app_location:?}"
+        ));
+    }
+    if logout_status != StatusCode::SEE_OTHER {
+        failures.push(format!(
+            "logout should return 303 See Other, got {logout_status}"
+        ));
+    }
+    if logout_location.as_deref() != Some("https://get.agent-harbor.com/") {
+        failures.push(format!(
+            "logout should return to marketing root, got {logout_location:?}"
+        ));
+    }
+    if after_logout_status != StatusCode::UNAUTHORIZED {
+        failures.push(format!(
+            "logged-out session {session_cookie_value} authorized API access: expected 401, got {after_logout_status}"
+        ));
+    }
+    if !after_logout_body.get("error").is_some_and(|value| value == "unauthorized") {
+        failures.push(format!(
+            "after-logout API response should be JSON unauthorized, got {after_logout_body}"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+
+    assert_cookie_cleared(&logout_headers, "ah_hosted_session", true);
+    assert_cookie_cleared(&logout_headers, "ah_csrf", false);
 
     handle.abort();
 }
@@ -658,6 +994,56 @@ async fn hosted_identity_fixtures_are_explicitly_gated() {
 }
 
 #[tokio::test]
+async fn hosted_production_requires_jwt_issuer_and_audience() {
+    let production_config =
+        |issuers: Option<Vec<String>>, audiences: Option<Vec<String>>| ServerConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+            jwt_issuers: issuers,
+            jwt_audiences: audiences,
+            platform: PlatformConfig {
+                enabled: true,
+                local_identity_fixtures_enabled: false,
+                billing_service_url: None,
+            },
+            ..Default::default()
+        };
+
+    let missing_issuer = production_config(None, Some(vec!["agent-harbor-api".to_string()]));
+    let deps = MockServerDependencies::new(missing_issuer.clone()).await.expect("mock deps");
+    let err = match Server::with_state(missing_issuer, deps.into_state()).await {
+        Ok(_) => panic!("hosted production without issuer must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("issuer"),
+        "expected issuer configuration error, got {err}"
+    );
+
+    let missing_audience =
+        production_config(Some(vec!["https://issuer.example.test".to_string()]), None);
+    let deps = MockServerDependencies::new(missing_audience.clone()).await.expect("mock deps");
+    let err = match Server::with_state(missing_audience, deps.into_state()).await {
+        Ok(_) => panic!("hosted production without audience must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("audience"),
+        "expected audience configuration error, got {err}"
+    );
+
+    let secure_config = production_config(
+        Some(vec!["https://issuer.example.test".to_string()]),
+        Some(vec!["agent-harbor-api".to_string()]),
+    );
+    let deps = MockServerDependencies::new(secure_config.clone()).await.expect("mock deps");
+    assert!(
+        Server::with_state(secure_config, deps.into_state()).await.is_ok(),
+        "hosted production with issuer and audience should start"
+    );
+}
+
+#[tokio::test]
 async fn hosted_signin_bad_password_attempts_are_rate_limited() {
     let mut log = TestLog::new("hosted-signin-rate-limit");
     let (base_url, handle) = spawn_hosted_server().await;
@@ -832,8 +1218,14 @@ async fn hosted_identity_provider_starts_and_saml_acs_validate_state_and_signatu
     let oidc_url = oidc_body["authorizationUrl"].as_str().expect("oidc authorizationUrl");
     assert!(oidc_url.starts_with("http://identity.agent-harbor.local/enterprise/oidc/acme/start?"));
     assert!(oidc_url.contains("login_hint=m4%40agent-harbor.local"));
+    assert!(oidc_url.contains("nonce="));
+    assert!(oidc_url.contains("code_challenge="));
+    assert!(oidc_url.contains("code_challenge_method=S256"));
+    assert!(oidc_url.contains("client_id=agent-harbor-hosted-oidc-fixture"));
     let oidc_state = query_param(oidc_url, "state");
     assert!(!oidc_state.is_empty());
+    let oidc_code = oidc_body["fixtureCode"].as_str().expect("fixtureCode");
+    let oidc_id_token = oidc_body["fixtureIdToken"].as_str().expect("fixtureIdToken");
 
     let oidc_unknown = client
         .get(format!(
@@ -865,7 +1257,9 @@ async fn hosted_identity_provider_starts_and_saml_acs_validate_state_and_signatu
 
     let oidc_callback = client
         .get(format!(
-            "{base_url}/api/v1/auth/sso/acme/oidc/callback?code=fixture-code&state={oidc_state}&redirectUri=https%3A%2F%2Fevil.example%2Fcallback"
+            "{base_url}/api/v1/auth/sso/acme/oidc/callback?code={}&state={oidc_state}&idToken={}&redirectUri=https%3A%2F%2Fevil.example%2Fcallback",
+            urlencoding::encode(oidc_code),
+            urlencoding::encode(oidc_id_token)
         ))
         .send()
         .await
@@ -885,7 +1279,9 @@ async fn hosted_identity_provider_starts_and_saml_acs_validate_state_and_signatu
 
     let oidc_replay = client
         .get(format!(
-            "{base_url}/api/v1/auth/sso/acme/oidc/callback?code=fixture-code&state={oidc_state}"
+            "{base_url}/api/v1/auth/sso/acme/oidc/callback?code={}&state={oidc_state}&idToken={}",
+            urlencoding::encode(oidc_code),
+            urlencoding::encode(oidc_id_token)
         ))
         .send()
         .await
@@ -1064,6 +1460,219 @@ async fn hosted_identity_provider_starts_and_saml_acs_validate_state_and_signatu
     handle.abort();
 }
 
+#[tokio::test]
+async fn hosted_oidc_callback_rejects_missing_id_token() {
+    let mut log = TestLog::new("hosted-oidc-missing-id-token");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+
+    let oidc = client
+        .post(format!("{base_url}/api/v1/auth/sso/acme/oidc/start"))
+        .json(&json!({
+            "email": "missing-token@agent-harbor.local",
+            "redirectUri": "http://app.agent-harbor.local/auth/sso/oidc/callback"
+        }))
+        .send()
+        .await
+        .expect("oidc start");
+    assert_eq!(oidc.status(), StatusCode::OK);
+    let oidc_body: Value = oidc.json().await.expect("oidc json");
+    let oidc_url = oidc_body["authorizationUrl"].as_str().expect("oidc authorizationUrl");
+    let oidc_state = query_param(oidc_url, "state");
+    log.record(format!("oidc_state={oidc_state}"));
+
+    let callback = client
+        .get(format!(
+            "{base_url}/api/v1/auth/sso/acme/oidc/callback?code=fixture-code&state={oidc_state}"
+        ))
+        .send()
+        .await
+        .expect("oidc callback without ID token");
+    let status = callback.status();
+    let body = callback.text().await.unwrap_or_default();
+    log.record(format!("missing_id_token_status={status} body={body}"));
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "OIDC callback without a fixture ID token must be rejected"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn hosted_oidc_callback_rejects_invalid_signed_claims() {
+    let mut log = TestLog::new("hosted-oidc-invalid-claims");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+    let valid_expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).timestamp();
+    let expired_at = (chrono::Utc::now() - chrono::Duration::minutes(1)).timestamp();
+
+    for case in ["issuer", "audience", "nonce", "expiry"] {
+        let (state, code, _id_token, nonce) =
+            start_oidc_fixture(&client, &base_url, "acme", case).await;
+        let token = match case {
+            "issuer" => signed_fixture_oidc_id_token(
+                "acme",
+                "http://identity.agent-harbor.local/enterprise/oidc/evil",
+                HOSTED_FIXTURE_OIDC_AUDIENCE,
+                &nonce,
+                valid_expires_at,
+            ),
+            "audience" => signed_fixture_oidc_id_token(
+                "acme",
+                &oidc_issuer("acme"),
+                "other-audience",
+                &nonce,
+                valid_expires_at,
+            ),
+            "nonce" => signed_fixture_oidc_id_token(
+                "acme",
+                &oidc_issuer("acme"),
+                HOSTED_FIXTURE_OIDC_AUDIENCE,
+                "wrong-nonce",
+                valid_expires_at,
+            ),
+            "expiry" => signed_fixture_oidc_id_token(
+                "acme",
+                &oidc_issuer("acme"),
+                HOSTED_FIXTURE_OIDC_AUDIENCE,
+                &nonce,
+                expired_at,
+            ),
+            _ => unreachable!(),
+        };
+        let response = client
+            .get(format!(
+                "{base_url}/api/v1/auth/sso/acme/oidc/callback?code={}&state={state}&idToken={}",
+                urlencoding::encode(&code),
+                urlencoding::encode(&token)
+            ))
+            .send()
+            .await
+            .expect("oidc invalid claim callback");
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        log.record(format!("{case}_status={status} body={body}"));
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "OIDC fixture must reject invalid signed {case} claims"
+        );
+    }
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn hosted_saml_acs_rejects_legacy_assertion_without_required_claims() {
+    let mut log = TestLog::new("hosted-saml-legacy-claims");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+
+    let saml = client
+        .post(format!("{base_url}/api/v1/auth/sso/acme/saml/start"))
+        .json(&json!({ "redirectUri": "http://app.agent-harbor.local/auth/sso/saml/callback" }))
+        .send()
+        .await
+        .expect("saml start");
+    assert_eq!(saml.status(), StatusCode::OK);
+    let saml_body: Value = saml.json().await.expect("saml json");
+    let relay_state = saml_body["relayState"].as_str().expect("relayState");
+    let legacy_response = signed_legacy_saml_response("acme", "/api/v1/auth/sso/acme/saml/acs");
+    log.record(format!(
+        "relay_state={relay_state} legacy={legacy_response}"
+    ));
+
+    let acs = client
+        .post(format!("{base_url}/api/v1/auth/sso/acme/saml/acs"))
+        .form(&[
+            ("SAMLResponse", legacy_response.as_str()),
+            ("RelayState", relay_state),
+        ])
+        .send()
+        .await
+        .expect("legacy saml acs");
+    let status = acs.status();
+    let body = acs.text().await.unwrap_or_default();
+    log.record(format!("legacy_saml_status={status} body={body}"));
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "SAML assertions without issuer, destination, and expiry must be rejected"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn hosted_saml_acs_rejects_invalid_signed_claims() {
+    let mut log = TestLog::new("hosted-saml-invalid-claims");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+    let valid_expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).timestamp();
+    let expired_at = (chrono::Utc::now() - chrono::Duration::minutes(1)).timestamp();
+    let recipient = "/api/v1/auth/sso/acme/saml/acs";
+
+    for case in ["issuer", "destination", "expiry"] {
+        let saml = client
+            .post(format!("{base_url}/api/v1/auth/sso/acme/saml/start"))
+            .json(&json!({ "redirectUri": "http://app.agent-harbor.local/auth/sso/saml/callback" }))
+            .send()
+            .await
+            .expect("saml start");
+        assert_eq!(saml.status(), StatusCode::OK);
+        let saml_body: Value = saml.json().await.expect("saml json");
+        let relay_state = saml_body["relayState"].as_str().expect("relayState");
+        let saml_response = match case {
+            "issuer" => signed_fixture_saml_response(
+                "acme",
+                "http://identity.agent-harbor.local/enterprise/saml/evil",
+                HOSTED_FIXTURE_SAML_AUDIENCE,
+                recipient,
+                &saml_destination("acme"),
+                valid_expires_at,
+            ),
+            "destination" => signed_fixture_saml_response(
+                "acme",
+                &saml_issuer("acme"),
+                HOSTED_FIXTURE_SAML_AUDIENCE,
+                recipient,
+                "http://evil.example/api/v1/auth/sso/acme/saml/acs",
+                valid_expires_at,
+            ),
+            "expiry" => signed_fixture_saml_response(
+                "acme",
+                &saml_issuer("acme"),
+                HOSTED_FIXTURE_SAML_AUDIENCE,
+                recipient,
+                &saml_destination("acme"),
+                expired_at,
+            ),
+            _ => unreachable!(),
+        };
+        let acs = client
+            .post(format!("{base_url}/api/v1/auth/sso/acme/saml/acs"))
+            .form(&[
+                ("SAMLResponse", saml_response.as_str()),
+                ("RelayState", relay_state),
+            ])
+            .send()
+            .await
+            .expect("invalid saml claim acs");
+        let status = acs.status();
+        let body = acs.text().await.unwrap_or_default();
+        log.record(format!("{case}_status={status} body={body}"));
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "SAML fixture must reject invalid signed {case} claims"
+        );
+    }
+
+    handle.abort();
+}
+
 fn query_param(url: &str, name: &str) -> String {
     Url::parse(url)
         .expect("valid URL")
@@ -1075,4 +1684,85 @@ fn query_param(url: &str, name: &str) -> String {
 fn tamper_saml_signature(saml_response: &str) -> String {
     let (payload, _) = saml_response.rsplit_once("signature=").expect("fixture signature");
     format!("{payload}signature=invalid-signature")
+}
+
+fn signed_legacy_saml_response(provider: &str, recipient: &str) -> String {
+    let payload = format!(
+        "provider={provider}|audience={HOSTED_FIXTURE_SAML_AUDIENCE}|recipient={recipient}"
+    );
+    let signature = blake3::keyed_hash(HOSTED_FIXTURE_SAML_KEY, payload.as_bytes())
+        .to_hex()
+        .to_string();
+    format!("AH-SAML-FIXTURE-V1|{payload}|signature={signature}")
+}
+
+async fn start_oidc_fixture(
+    client: &Client,
+    base_url: &str,
+    provider: &str,
+    label: &str,
+) -> (String, String, String, String) {
+    let oidc = client
+        .post(format!("{base_url}/api/v1/auth/sso/{provider}/oidc/start"))
+        .json(&json!({
+            "email": format!("{label}@agent-harbor.local"),
+            "redirectUri": "http://app.agent-harbor.local/auth/sso/oidc/callback"
+        }))
+        .send()
+        .await
+        .expect("oidc start");
+    assert_eq!(oidc.status(), StatusCode::OK);
+    let oidc_body: Value = oidc.json().await.expect("oidc json");
+    let oidc_url = oidc_body["authorizationUrl"].as_str().expect("oidc authorizationUrl");
+    (
+        query_param(oidc_url, "state"),
+        oidc_body["fixtureCode"].as_str().expect("fixtureCode").to_string(),
+        oidc_body["fixtureIdToken"].as_str().expect("fixtureIdToken").to_string(),
+        query_param(oidc_url, "nonce"),
+    )
+}
+
+fn signed_fixture_oidc_id_token(
+    provider: &str,
+    issuer: &str,
+    audience: &str,
+    nonce: &str,
+    expires_at: i64,
+) -> String {
+    let payload = format!(
+        "provider={provider}|issuer={issuer}|audience={audience}|subject=fixture-user|nonce={nonce}|expiresAt={expires_at}"
+    );
+    let signature = blake3::keyed_hash(HOSTED_FIXTURE_OIDC_KEY, payload.as_bytes())
+        .to_hex()
+        .to_string();
+    format!("AH-OIDC-FIXTURE-V1|{payload}|signature={signature}")
+}
+
+fn signed_fixture_saml_response(
+    provider: &str,
+    issuer: &str,
+    audience: &str,
+    recipient: &str,
+    destination: &str,
+    expires_at: i64,
+) -> String {
+    let payload = format!(
+        "provider={provider}|issuer={issuer}|audience={audience}|recipient={recipient}|destination={destination}|expiresAt={expires_at}"
+    );
+    let signature = blake3::keyed_hash(HOSTED_FIXTURE_SAML_KEY, payload.as_bytes())
+        .to_hex()
+        .to_string();
+    format!("AH-SAML-FIXTURE-V1|{payload}|signature={signature}")
+}
+
+fn oidc_issuer(provider: &str) -> String {
+    format!("http://identity.agent-harbor.local/enterprise/oidc/{provider}")
+}
+
+fn saml_issuer(provider: &str) -> String {
+    format!("http://identity.agent-harbor.local/enterprise/saml/{provider}")
+}
+
+fn saml_destination(provider: &str) -> String {
+    format!("http://app.agent-harbor.local/api/v1/auth/sso/{provider}/saml/acs")
 }

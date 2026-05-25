@@ -9,7 +9,7 @@ use ah_core::observed_events::ObservedEventTimeline;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
     Database, SessionRecord, SessionStore as DbSessionStore, TaskLaunchParamsRecord,
-    TaskLaunchParamsStore as DbTaskStore,
+    TaskLaunchParamsStore as DbTaskStore, TenantContext, TenantId,
 };
 use ah_rest_api_contract::*;
 use chrono::{DateTime, Utc};
@@ -88,6 +88,17 @@ pub struct InternalSession {
 pub trait SessionStore: Send + Sync {
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>>;
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>>;
+    async fn get_session_for_tenant(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<InternalSession>> {
+        Ok(self
+            .get_session(session_id)
+            .await?
+            .filter(|session| session_matches_tenant(&session.session, tenant_id, allow_unscoped)))
+    }
     async fn update_session(
         &self,
         session_id: &str,
@@ -117,6 +128,18 @@ pub trait SessionStore: Send + Sync {
     }
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()>;
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>>;
+    async fn list_sessions_for_tenant(
+        &self,
+        filters: &FilterQuery,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        let mut filters = filters.clone();
+        filters.tenant_id = None;
+        let mut sessions = self.list_sessions(&filters).await?;
+        sessions.retain(|session| session_matches_tenant(session, tenant_id, allow_unscoped));
+        Ok(sessions)
+    }
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;
     async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()>;
     async fn get_session_logs(
@@ -173,6 +196,13 @@ pub trait SessionStore: Send + Sync {
     ) -> anyhow::Result<()> {
         let _ = (child_session_id, parent_session_id);
         Ok(())
+    }
+}
+
+fn session_matches_tenant(session: &Session, tenant_id: &str, allow_unscoped: bool) -> bool {
+    match session.tenant_id.as_deref() {
+        Some(session_tenant_id) => session_tenant_id == tenant_id,
+        None => allow_unscoped,
     }
 }
 
@@ -922,6 +952,12 @@ impl DatabaseSessionStore {
         }
     }
 
+    fn tenant_context(tenant_id: &str) -> anyhow::Result<TenantContext> {
+        let tenant_id =
+            TenantId::new(tenant_id).map_err(|err| anyhow::anyhow!("invalid tenant id: {err}"))?;
+        Ok(TenantContext::new(tenant_id))
+    }
+
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         let (event_kind, tool_id) = classify_event_for_timing(&event);
         tracing::debug!(
@@ -1281,6 +1317,32 @@ impl SessionStore for DatabaseSessionStore {
         }
     }
 
+    async fn get_session_for_tenant(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<InternalSession>> {
+        let cache = self.sessions.read().await;
+        if let Some(cached_session) = cache.get(session_id) {
+            if session_matches_tenant(&cached_session.session, tenant_id, allow_unscoped) {
+                return Ok(Some(cached_session.clone()));
+            }
+        }
+        drop(cache);
+
+        let tenant = Self::tenant_context(tenant_id)?;
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let Some(session_record) = session_store.get(session_id).await? else {
+            return Ok(None);
+        };
+        let task_record = task_store.get_by_session(session_id).await?;
+        let mut internal_session = Self::record_to_internal_session(session_record, task_record);
+        internal_session.session.tenant_id = Some(tenant_id.to_string());
+        Ok(Some(internal_session))
+    }
+
     async fn update_session(
         &self,
         session_id: &str,
@@ -1430,6 +1492,68 @@ impl SessionStore for DatabaseSessionStore {
             sessions.retain(|s| s.status.to_string().to_lowercase() == *status_filter);
         }
 
+        Ok(sessions)
+    }
+
+    async fn list_sessions_for_tenant(
+        &self,
+        filters: &FilterQuery,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        let tenant = Self::tenant_context(tenant_id)?;
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+
+        let task_session_ids: Option<std::collections::HashSet<String>> = if let Some(ref task_id) =
+            filters.task_id
+        {
+            let records = session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?;
+            Some(records.into_iter().map(|record| record.id).collect())
+        } else {
+            None
+        };
+
+        let cache = self.sessions.read().await;
+        let mut sessions_map: std::collections::HashMap<String, Session> =
+            std::collections::HashMap::new();
+        for (id, internal) in cache.iter() {
+            if let Some(ref allowed) = task_session_ids {
+                if !allowed.contains(id) {
+                    continue;
+                }
+            }
+            if session_matches_tenant(&internal.session, tenant_id, allow_unscoped) {
+                sessions_map.insert(id.clone(), internal.session.clone());
+            }
+        }
+        drop(cache);
+
+        let session_records = if let Some(ref task_id) = filters.task_id {
+            session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
+        } else {
+            session_store.list().await?
+        };
+
+        for record in session_records {
+            if !sessions_map.contains_key(&record.id) {
+                let task_record = task_store.get_by_session(&record.id).await?;
+                let mut internal_session = Self::record_to_internal_session(record, task_record);
+                internal_session.session.tenant_id = Some(tenant_id.to_string());
+                sessions_map.insert(
+                    internal_session.session.id.clone(),
+                    internal_session.session,
+                );
+            }
+        }
+
+        let mut sessions: Vec<Session> = sessions_map.into_values().collect();
+        if let Some(status_filter) = &filters.status {
+            sessions.retain(|session| session.status.to_string().to_lowercase() == *status_filter);
+        }
+        if let Some(project_id) = &filters.project_id {
+            sessions.retain(|session| session.project_id.as_ref() == Some(project_id));
+        }
         Ok(sessions)
     }
 

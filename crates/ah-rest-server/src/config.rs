@@ -109,6 +109,12 @@ pub struct ServerConfig {
     /// JWT secret for token validation
     pub jwt_secret: Option<String>,
 
+    /// Expected JWT issuer(s). If set, tokens must have a matching `iss` claim.
+    pub jwt_issuers: Option<Vec<String>>,
+
+    /// Expected JWT audience(s). If set, tokens must have a matching `aud` claim.
+    pub jwt_audiences: Option<Vec<String>>,
+
     /// API key for authentication
     pub api_key: Option<String>,
 
@@ -239,6 +245,8 @@ impl Default for ServerConfig {
             database_path,
             enable_cors: false,
             jwt_secret: None,
+            jwt_issuers: None,
+            jwt_audiences: None,
             api_key: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
@@ -450,6 +458,9 @@ pub struct TomlConfig {
     pub server: TomlServerConfig,
 
     #[serde(default)]
+    pub auth: TomlAuthConfig,
+
+    #[serde(default)]
     pub execution: TomlExecutionConfig,
 
     #[serde(default)]
@@ -492,6 +503,16 @@ pub struct TomlServerConfig {
 
     /// Directory where session recordings are stored
     pub recordings_dir: Option<String>,
+}
+
+/// Auth section of TOML config
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TomlAuthConfig {
+    /// Expected JWT issuer(s). Tokens must contain a matching `iss` claim.
+    pub jwt_issuers: Option<Vec<String>>,
+
+    /// Expected JWT audience(s). Tokens must contain a matching `aud` claim.
+    pub jwt_audiences: Option<Vec<String>>,
 }
 
 /// Execution section of TOML config
@@ -636,8 +657,15 @@ impl ServerConfig {
             };
         } else if toml.server.database_path.is_some() {
             // Re-detect deployment mode if database_path changed
-            config.deployment_mode =
-                DeploymentMode::from_database_url(&format!("sqlite:{}", config.database_path));
+            config.deployment_mode = DeploymentMode::from_database_url(&config.database_path);
+        }
+
+        if let Some(issuers) = &toml.auth.jwt_issuers {
+            config.jwt_issuers = Some(issuers.clone());
+        }
+
+        if let Some(audiences) = &toml.auth.jwt_audiences {
+            config.jwt_audiences = Some(audiences.clone());
         }
 
         // Merge event storage policy
@@ -781,6 +809,50 @@ mod toml_tests {
 
         assert_eq!(merged.bind_addr.port(), 8080);
         assert_eq!(merged.database_path, "/var/lib/ah/db.sqlite");
+    }
+
+    #[test]
+    fn test_toml_postgres_database_path_auto_detects_multi_tenant() {
+        let toml_str = r#"
+            [server]
+            database_path = "postgresql://agent:secret@db.example.test:5432/agent_harbor"
+        "#;
+
+        let toml_config: TomlConfig = toml::from_str(toml_str).unwrap();
+        let base_config = ServerConfig::default();
+        let merged = base_config.merge_toml(&toml_config);
+
+        assert_eq!(
+            merged.database_path,
+            "postgresql://agent:secret@db.example.test:5432/agent_harbor"
+        );
+        assert_eq!(
+            merged.deployment_mode,
+            DeploymentMode::MultiTenant,
+            "PostgreSQL TOML database URLs must auto-detect multi-tenant mode"
+        );
+    }
+
+    #[test]
+    fn test_load_toml_auth_config() {
+        let toml_str = r#"
+            [auth]
+            jwt_issuers = ["https://issuer.example.test"]
+            jwt_audiences = ["agent-harbor-api"]
+        "#;
+
+        let toml_config: TomlConfig = toml::from_str(toml_str).unwrap();
+        let base_config = ServerConfig::default();
+        let merged = base_config.merge_toml(&toml_config);
+
+        assert_eq!(
+            merged.jwt_issuers,
+            Some(vec!["https://issuer.example.test".to_string()])
+        );
+        assert_eq!(
+            merged.jwt_audiences,
+            Some(vec!["agent-harbor-api".to_string()])
+        );
     }
 
     #[test]

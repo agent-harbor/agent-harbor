@@ -998,51 +998,52 @@
 
      - test_name: test_deployment_mode_from_sqlite_url
        description: SQLite URL correctly detected as single-user mode
-       status: pending
+       status: passing
        notes: Test "sqlite:./db.sqlite", "sqlite::memory:", "sqlite:///path/to/db"
 
      - test_name: test_deployment_mode_from_postgres_url
        description: PostgreSQL URL correctly detected as multi-tenant mode
-       status: pending
+       status: passing
        notes: Test "postgres://...", "postgresql://..."
 
      - test_name: test_deployment_mode_explicit_override
        description: Explicit deployment_mode config overrides auto-detection
-       status: pending
+       status: passing
 
      - test_name: test_extract_tenant_from_jwt_claims
        description: Tenant ID correctly extracted from JWT claims struct
-       status: pending
+       status: passing
 
      - test_name: test_missing_tenant_in_claims_error
        description: Missing tenant_id in claims produces correct error type
-       status: pending
+       status: passing
 
 **** Integration Tests
      Test HTTP layer with real Axum server. Use ~axum::test~ or spawn test server.
 
      - test_name: test_api_rejects_missing_jwt_multi_tenant
        description: API returns 401 when no JWT provided (multi-tenant mode)
-       status: pending
+       status: passing
        notes: Start server in multi-tenant mode, make request without Authorization header
 
      - test_name: test_api_rejects_missing_tenant_claim
        description: API returns 403 when JWT lacks tenant_id claim (multi-tenant mode)
-       status: pending
+       status: passing
        notes: Provide valid JWT but without tenant_id field
 
      - test_name: test_api_isolates_tasks_by_tenant
        description: GET /tasks returns only tasks for the authenticated tenant
-       status: pending
+       status: passing
        notes: |
          Create tasks for tenant A and B via database.
          Request with tenant A JWT, verify only A's tasks in response.
 
      - test_name: test_api_cross_tenant_by_id_returns_404
        description: Accessing another tenant's resource by ID returns 404
-       status: pending
+       status: passing
        notes: |
          NOT 403 (which would leak existence). 404 = "not found for YOUR tenant".
+         Implemented in crates/ah-rest-server/tests/tenant_isolation.rs.
 
      - test_name: test_single_user_mode_no_auth
        description: Single-user mode allows requests without JWT authentication
@@ -1163,6 +1164,11 @@
      - test_deployment_mode_auto_detection: PASSED
      - test_api_key_auth_uses_default_tenant_in_multi_tenant_mode: PASSED
      - test_invalid_api_key_returns_401: PASSED
+     - test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode: PASSED
+     - test_api_cross_tenant_by_id_returns_404: PASSED
+     - test_api_list_only_shows_tenant_tasks: PASSED
+     - test_session_routes_are_isolated_by_authenticated_tenant: PASSED
+     - test_agentfs_routes_are_isolated_by_authenticated_tenant: PASSED
 
 *** Implementation Details
     *Findings Summary*

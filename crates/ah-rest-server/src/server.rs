@@ -85,6 +85,7 @@ impl Server {
 
     /// Construct a server from an already-built app state (used for custom dependencies)
     pub async fn with_state(config: ServerConfig, state: AppState) -> ServerResult<Self> {
+        validate_security_config(&config)?;
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
         let app = Self::build_app(state, &config);
         Ok(Self {
@@ -100,8 +101,8 @@ impl Server {
         let auth_config = AuthConfig {
             api_key: config.api_key.clone(),
             jwt_secret: config.jwt_secret.clone(),
-            jwt_issuers: None,
-            jwt_audiences: None,
+            jwt_issuers: config.jwt_issuers.clone(),
+            jwt_audiences: config.jwt_audiences.clone(),
         };
 
         // Build tenant middleware config
@@ -800,6 +801,10 @@ impl Server {
                     post(handlers::hosted_platform::signin),
                 )
                 .route(
+                    "/api/v1/auth/logout",
+                    post(handlers::hosted_platform::logout),
+                )
+                .route(
                     "/api/v1/auth/oauth/github",
                     post(handlers::hosted_platform::github_oauth_start),
                 )
@@ -863,6 +868,7 @@ impl Server {
             router = router.merge(platform_router);
         }
 
+        let webui_state = state.clone();
         let mut app = router.with_state(state).layer(middleware_stack);
 
         // When webui serving is enabled, merge the static asset router as a
@@ -870,7 +876,11 @@ impl Server {
         // The webui router is stateless (Router<()>), so we merge it after
         // converting the main router to Router<()> via `with_state`.
         if config.enable_webui {
-            let webui = crate::webui_assets::webui_router();
+            let webui =
+                crate::webui_assets::webui_router().layer(axum::middleware::from_fn_with_state(
+                    webui_state.clone(),
+                    handlers::hosted_platform::hosted_webui_access_middleware,
+                ));
             app = app.merge(webui);
         }
 
@@ -937,6 +947,31 @@ impl Server {
     pub fn addr(&self) -> SocketAddr {
         self.config.bind_addr
     }
+}
+
+fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
+    if config.deployment_mode == crate::config::DeploymentMode::MultiTenant
+        && config.platform.enabled
+        && !config.platform.local_identity_fixtures_enabled
+    {
+        if config.jwt_secret.as_deref().is_none_or(str::is_empty) {
+            return Err(ServerError::Internal(
+                "hosted multi-tenant deployments require AH_JWT_SECRET".to_string(),
+            ));
+        }
+        if config.jwt_issuers.as_ref().is_none_or(|issuers| issuers.is_empty()) {
+            return Err(ServerError::Internal(
+                "hosted multi-tenant deployments require trusted JWT issuer configuration"
+                    .to_string(),
+            ));
+        }
+        if config.jwt_audiences.as_ref().is_none_or(|audiences| audiences.is_empty()) {
+            return Err(ServerError::Internal(
+                "hosted multi-tenant deployments require JWT audience configuration".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl BoundServer {
