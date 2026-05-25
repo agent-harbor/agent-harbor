@@ -366,7 +366,11 @@ impl WorkspacePrepareArgs {
             }
             Err(e) => {
                 tracing::error!("Failed to prepare isolated workspace: {}", e);
-                return Err(e.into());
+                return Err(workspace_prepare_provider_error(
+                    &self.fs_snapshots,
+                    self.working_copy,
+                    &e,
+                ));
             }
         };
 
@@ -434,6 +438,24 @@ impl WorkspacePrepareArgs {
         // Note: Structured output now goes to stdout, tracing provides additional context
 
         Ok(())
+    }
+}
+
+fn workspace_prepare_provider_error(
+    fs_snapshots: &FsSnapshotsType,
+    working_copy: WorkingCopyMode,
+    source: &ah_fs_snapshots::Error,
+) -> anyhow::Error {
+    match fs_snapshots {
+        FsSnapshotsType::Auto => anyhow::anyhow!("{source}"),
+        FsSnapshotsType::Disable => anyhow::anyhow!("{source}"),
+        provider => anyhow::anyhow!(
+            "Provider '{}' failed to prepare {} working-copy mode: {}. \
+             Try --fs-snapshots=git or --fs-snapshots=auto",
+            provider.as_config_str(),
+            working_copy.as_str(),
+            source
+        ),
     }
 }
 

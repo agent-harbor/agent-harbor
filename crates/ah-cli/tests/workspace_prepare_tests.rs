@@ -583,10 +583,17 @@ fn test_workspace_prepare_unavailable_provider_interpose_shows_fallback_hints() 
         stderr
     );
 
-    // Error message should suggest alternatives
+    // Error message should preserve the provider's concrete incompatibility reason.
     assert!(
-        stderr.contains("--fs-snapshots=git") || stderr.contains("--fs-snapshots=auto"),
-        "Error message should suggest fallback alternatives. Got: {}",
+        stderr.contains("AgentFS provider does not support Worktree working-copy mode yet"),
+        "Error message should include the unsupported worktree-mode reason. Got: {}",
+        stderr
+    );
+
+    // Error message should suggest actionable alternatives.
+    assert!(
+        stderr.contains("--fs-snapshots=git") && stderr.contains("--fs-snapshots=auto"),
+        "Error message should suggest both fallback alternatives. Got: {}",
         stderr
     );
 }
