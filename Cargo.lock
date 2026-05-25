@@ -1928,6 +1928,7 @@ dependencies = [
  "ah-voice",
  "ah-workspace-delta",
  "anyhow",
+ "argon2",
  "async-trait",
  "axum 0.7.9",
  "axum-extra",

@@ -71,6 +71,7 @@ axum = { version = "0.7", features = [
 axum-extra = { version = "0.9", features = ["typed-header"] }
 
 # Authentication
+argon2 = { version = "0.5", features = ["std", "password-hash"] }
 base64 = { workspace = true }
 blake3 = "1.8"
 

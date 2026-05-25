@@ -51,23 +51,29 @@
 
 use crate::auth::{AuthConfig, Claims};
 use crate::config::DeploymentMode;
+use crate::state::HostedPlatformStore;
 use ah_local_db::{TenantContext, TenantId};
 use axum::{
     body::Body,
     extract::Request,
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use std::sync::Arc;
 
+const HOSTED_SESSION_COOKIE: &str = "ah_hosted_session";
+const HOSTED_CSRF_HEADER: &str = "x-csrf-token";
+
 /// Configuration for the tenant middleware.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TenantMiddlewareConfig {
     /// Deployment mode determines authentication requirements.
     pub deployment_mode: DeploymentMode,
     /// Authentication configuration for JWT validation.
     pub auth_config: AuthConfig,
+    /// Hosted browser session store used for cookie-authenticated hosted routes.
+    pub hosted_platform: Option<Arc<HostedPlatformStore>>,
 }
 
 impl Default for TenantMiddlewareConfig {
@@ -75,6 +81,7 @@ impl Default for TenantMiddlewareConfig {
         Self {
             deployment_mode: DeploymentMode::SingleUser,
             auth_config: AuthConfig::default(),
+            hosted_platform: None,
         }
     }
 }
@@ -110,8 +117,17 @@ pub async fn tenant_middleware(
         return next.run(req).await;
     }
 
+    let credentials = TenantRequestCredentials::from_request(&req);
+
     // Resolve tenant based on deployment mode
-    match resolve_tenant_context(&req, &config) {
+    match resolve_tenant_context(
+        config.deployment_mode,
+        credentials,
+        config.auth_config.clone(),
+        config.hosted_platform.clone(),
+    )
+    .await
+    {
         Ok(tenant_ctx) => {
             // Inject TenantContext into request extensions for handlers to use
             req.extensions_mut().insert(tenant_ctx);
@@ -146,6 +162,7 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         || path == "/api/v1/auth/signup"
         || path == "/api/v1/auth/signin"
         || path == "/api/v1/auth/oauth/github"
+        || path == "/api/v1/auth/oauth/github/callback"
         || path == "/api/v1/auth/passkeys/authentication/options"
         || path == "/api/v1/auth/passkeys/authentication/verify"
         || is_public_sso_path(path)
@@ -157,18 +174,23 @@ fn is_public_sso_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/auth/sso/") else {
         return false;
     };
-    rest.ends_with("/oidc/start") || rest.ends_with("/saml/start") || rest.ends_with("/saml/acs")
+    rest.ends_with("/oidc/start")
+        || rest.ends_with("/oidc/callback")
+        || rest.ends_with("/saml/start")
+        || rest.ends_with("/saml/acs")
 }
 
 /// Resolve TenantContext from request based on deployment mode.
 ///
 /// Returns Ok(TenantContext) on success, or Err(TenantError) with appropriate
 /// HTTP status code and error message on failure.
-fn resolve_tenant_context(
-    req: &Request<Body>,
-    config: &TenantMiddlewareConfig,
+async fn resolve_tenant_context(
+    deployment_mode: DeploymentMode,
+    credentials: TenantRequestCredentials,
+    auth_config: AuthConfig,
+    hosted_platform: Option<Arc<HostedPlatformStore>>,
 ) -> Result<TenantContext, TenantError> {
-    match config.deployment_mode {
+    match deployment_mode {
         DeploymentMode::SingleUser => {
             // In single-user mode, no JWT is required.
             // Safety guardrail: Always use the default tenant (tenant zero).
@@ -177,37 +199,80 @@ fn resolve_tenant_context(
         }
         DeploymentMode::MultiTenant => {
             // In multi-tenant mode, JWT is required with tenant_id claim.
-            resolve_tenant_from_jwt(req, config)
+            resolve_tenant_from_request_credentials(
+                credentials.method,
+                credentials.auth_header,
+                credentials.session_id,
+                credentials.csrf,
+                auth_config,
+                hosted_platform,
+            )
+            .await
         }
     }
 }
 
-/// Extract and validate tenant from JWT token.
-fn resolve_tenant_from_jwt(
-    req: &Request<Body>,
-    config: &TenantMiddlewareConfig,
-) -> Result<TenantContext, TenantError> {
-    // Extract the Authorization header
-    let auth_header = req.headers().get(header::AUTHORIZATION).and_then(|h| h.to_str().ok());
+struct TenantRequestCredentials {
+    method: Method,
+    auth_header: Option<String>,
+    session_id: Option<String>,
+    csrf: Option<String>,
+}
 
-    let token = match auth_header {
+impl TenantRequestCredentials {
+    fn from_request(req: &Request<Body>) -> Self {
+        Self {
+            method: req.method().clone(),
+            auth_header: req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            session_id: req
+                .headers()
+                .get(header::COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|cookie| cookie_value(cookie, HOSTED_SESSION_COOKIE)),
+            csrf: req
+                .headers()
+                .get(HOSTED_CSRF_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// Extract and validate tenant from request credentials.
+async fn resolve_tenant_from_request_credentials(
+    method: Method,
+    auth_header: Option<String>,
+    session_id: Option<String>,
+    csrf: Option<String>,
+    auth_config: AuthConfig,
+    hosted_platform: Option<Arc<HostedPlatformStore>>,
+) -> Result<TenantContext, TenantError> {
+    let token = match auth_header.as_deref() {
         Some(auth) if auth.starts_with("Bearer ") => auth.trim_start_matches("Bearer "),
         Some(auth) if auth.starts_with("ApiKey ") => {
-            // API key authentication - use default tenant for backwards compatibility
-            // This is a transitional behavior; in the future, API keys may be bound to tenants
-            if config.auth_config.validate_api_key(auth.trim_start_matches("ApiKey ")).is_ok() {
-                return Ok(TenantContext::default());
-            } else {
-                return Err(TenantError::Unauthorized("Invalid API key".to_string()));
-            }
+            return Err(TenantError::Unauthorized(
+                "ApiKey authentication is not allowed in multi-tenant mode".to_string(),
+            ));
         }
         Some(auth) if auth.starts_with("AhSdkToken ") => {
-            // SDK credentials are validated and task-scoped by the SDK auth
-            // middleware. They execute in the default tenant until tenant-bound
-            // SDK tokens land.
-            return Ok(TenantContext::default());
+            return Err(TenantError::Unauthorized(
+                "AhSdkToken authentication is not allowed in multi-tenant mode".to_string(),
+            ));
         }
         _ => {
+            if let Some(session_id) = session_id {
+                return resolve_tenant_from_hosted_session(
+                    method,
+                    hosted_platform,
+                    &session_id,
+                    csrf.as_deref(),
+                )
+                .await;
+            }
             return Err(TenantError::Unauthorized(
                 "Missing or invalid Authorization header. Multi-tenant mode requires Bearer JWT token.".to_string(),
             ));
@@ -215,13 +280,47 @@ fn resolve_tenant_from_jwt(
     };
 
     // Validate JWT and extract claims
-    let claims = config
-        .auth_config
+    let claims = auth_config
         .validate_jwt(token)
         .map_err(|e| TenantError::Unauthorized(format!("Invalid JWT token: {}", e)))?;
 
     // Extract tenant_id from claims
     extract_tenant_from_claims(&claims)
+}
+
+async fn resolve_tenant_from_hosted_session(
+    method: Method,
+    hosted_platform: Option<Arc<HostedPlatformStore>>,
+    session_id: &str,
+    csrf: Option<&str>,
+) -> Result<TenantContext, TenantError> {
+    let store = hosted_platform.as_ref().ok_or_else(|| {
+        TenantError::Unauthorized("Hosted browser sessions are not configured".to_string())
+    })?;
+    let session = store.browser_session(session_id).await.ok_or_else(|| {
+        TenantError::Unauthorized("Invalid hosted browser session cookie".to_string())
+    })?;
+    if is_state_changing_method(&method) {
+        let csrf =
+            csrf.ok_or_else(|| TenantError::Forbidden("CSRF token is required".to_string()))?;
+        if csrf != session.csrf_token {
+            return Err(TenantError::Forbidden("CSRF token is invalid".to_string()));
+        }
+    }
+    let tenant_id = TenantId::new(&session.tenant_id)
+        .map_err(|err| TenantError::Forbidden(format!("Invalid hosted session tenant: {err}")))?;
+    Ok(TenantContext::new(tenant_id))
+}
+
+fn is_state_changing_method(method: &Method) -> bool {
+    !matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS)
+}
+
+fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header.split(';').find_map(|part| {
+        let (cookie_name, cookie_value) = part.trim().split_once('=')?;
+        (cookie_name == name).then(|| cookie_value.to_string())
+    })
 }
 
 /// Extract TenantContext from validated JWT claims.
@@ -287,17 +386,24 @@ mod tests {
     // Unit Tests for Deployment Mode Detection
     // ==========================================================================
 
-    #[test]
-    fn test_single_user_mode_uses_default_tenant() {
+    #[tokio::test]
+    async fn test_single_user_mode_uses_default_tenant() {
         // In single-user mode, we should get the default tenant without any JWT
         let config = TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::SingleUser,
             auth_config: AuthConfig::default(),
+            hosted_platform: None,
         };
 
         let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
 
-        let result = resolve_tenant_context(&req, &config);
+        let result = resolve_tenant_context(
+            config.deployment_mode,
+            TenantRequestCredentials::from_request(&req),
+            config.auth_config.clone(),
+            config.hosted_platform.clone(),
+        )
+        .await;
         assert!(result.is_ok());
         let tenant_ctx = result.unwrap();
         assert_eq!(
@@ -306,21 +412,107 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_multi_tenant_requires_jwt() {
+    #[tokio::test]
+    async fn test_multi_tenant_requires_jwt() {
         // In multi-tenant mode, requests without JWT should fail
         let config = TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::MultiTenant,
             auth_config: AuthConfig::default(),
+            hosted_platform: None,
         };
 
         let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
 
-        let result = resolve_tenant_context(&req, &config);
+        let result = resolve_tenant_context(
+            config.deployment_mode,
+            TenantRequestCredentials::from_request(&req),
+            config.auth_config.clone(),
+            config.hosted_platform.clone(),
+        )
+        .await;
         assert!(result.is_err());
         match result {
             Err(TenantError::Unauthorized(_)) => {} // Expected
             _ => panic!("Expected Unauthorized error"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_multi_tenant_rejects_api_key_auth_scheme() {
+        let config = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            auth_config: AuthConfig::with_api_key("secret-api-key".to_string()),
+            hosted_platform: None,
+        };
+
+        let req = HttpRequest::builder()
+            .uri("/api/v1/tasks")
+            .header(header::AUTHORIZATION, "ApiKey secret-api-key")
+            .body(Body::empty())
+            .unwrap();
+
+        let result = resolve_tenant_context(
+            config.deployment_mode,
+            TenantRequestCredentials::from_request(&req),
+            config.auth_config.clone(),
+            config.hosted_platform.clone(),
+        )
+        .await;
+        assert!(matches!(result, Err(TenantError::Unauthorized(msg)) if msg.contains("ApiKey")));
+    }
+
+    #[tokio::test]
+    async fn test_multi_tenant_rejects_ah_sdk_token_auth_scheme() {
+        let config = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            auth_config: AuthConfig::default(),
+            hosted_platform: None,
+        };
+
+        let req = HttpRequest::builder()
+            .uri("/api/v1/tasks/task-1/loop-state")
+            .header(header::AUTHORIZATION, "AhSdkToken token")
+            .body(Body::empty())
+            .unwrap();
+
+        let result = resolve_tenant_context(
+            config.deployment_mode,
+            TenantRequestCredentials::from_request(&req),
+            config.auth_config.clone(),
+            config.hosted_platform.clone(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(TenantError::Unauthorized(msg)) if msg.contains("AhSdkToken"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_single_user_preserves_api_key_and_sdk_default_tenant_behavior() {
+        let config = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            auth_config: AuthConfig::with_api_key("secret-api-key".to_string()),
+            hosted_platform: None,
+        };
+
+        for auth in ["ApiKey secret-api-key", "AhSdkToken token"] {
+            let req = HttpRequest::builder()
+                .uri("/api/v1/tasks")
+                .header(header::AUTHORIZATION, auth)
+                .body(Body::empty())
+                .unwrap();
+            let tenant_ctx = resolve_tenant_context(
+                config.deployment_mode,
+                TenantRequestCredentials::from_request(&req),
+                config.auth_config.clone(),
+                config.hosted_platform.clone(),
+            )
+            .await
+            .expect("tenant context");
+            assert_eq!(
+                tenant_ctx.tenant_id().as_str(),
+                ah_local_db::DEFAULT_TENANT_ID
+            );
         }
     }
 
@@ -339,6 +531,8 @@ mod tests {
         assert!(is_tenant_exempt_path("/docs/swagger"));
         assert!(is_tenant_exempt_path("/openapi.json"));
         assert!(is_tenant_exempt_path("/api/v1/openapi.json"));
+        assert!(is_tenant_exempt_path("/api/v1/auth/oauth/github/callback"));
+        assert!(is_tenant_exempt_path("/api/v1/auth/sso/acme/oidc/callback"));
         // Mock control for E2E tests
         assert!(is_tenant_exempt_path("/__mock__/control"));
 

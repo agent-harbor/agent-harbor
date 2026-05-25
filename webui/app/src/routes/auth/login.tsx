@@ -5,7 +5,8 @@
  * Sign In Page
  *
  * Email + password login form with OAuth placeholders.
- * Calls apiClient.signin(), stores tokens, and redirects to dashboard.
+ * Calls apiClient.signin(), allowing the server to set the hosted session cookie,
+ * and redirects to dashboard.
  */
 
 import { createSignal, Show } from 'solid-js';
@@ -39,10 +40,7 @@ export default function LoginRoute() {
 
     setFormState('submitting');
     try {
-      const res = await apiClient.signin({ email: email(), password: password() });
-      localStorage.setItem('accessToken', res.accessToken);
-      localStorage.setItem('refreshToken', res.refreshToken);
-      localStorage.setItem('user', JSON.stringify(res.user));
+      await apiClient.signin({ email: email(), password: password() });
       setFormState('success');
       navigate('/', { replace: true });
     } catch (err: unknown) {

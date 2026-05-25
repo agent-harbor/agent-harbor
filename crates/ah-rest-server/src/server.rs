@@ -108,6 +108,7 @@ impl Server {
         let tenant_config = TenantMiddlewareConfig {
             deployment_mode: config.deployment_mode,
             auth_config,
+            hosted_platform: Some(state.hosted_platform.clone()),
         };
 
         // Build middleware stack
@@ -144,6 +145,7 @@ impl Server {
                         .allow_headers([
                             axum::http::header::AUTHORIZATION,
                             axum::http::header::CONTENT_TYPE,
+                            axum::http::HeaderName::from_static("x-csrf-token"),
                         ])
                 }
             })
@@ -802,8 +804,16 @@ impl Server {
                     post(handlers::hosted_platform::github_oauth_start),
                 )
                 .route(
+                    "/api/v1/auth/oauth/github/callback",
+                    get(handlers::hosted_platform::github_oauth_callback),
+                )
+                .route(
                     "/api/v1/auth/sso/:provider/oidc/start",
                     post(handlers::hosted_platform::enterprise_oidc_start),
+                )
+                .route(
+                    "/api/v1/auth/sso/:provider/oidc/callback",
+                    get(handlers::hosted_platform::enterprise_oidc_callback),
                 )
                 .route(
                     "/api/v1/auth/sso/:provider/saml/start",

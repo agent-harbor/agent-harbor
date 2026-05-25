@@ -18,10 +18,17 @@ use ah_domain_types::AgentCatalog;
 use ah_local_db::Database;
 use ah_rest_api_contract::{ContextFile, EditorWindowFocusEvent, EditorWindowInfo};
 use ah_starting_point::StartingPointProvider;
+use argon2::{
+    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
+    password_hash::{SaltString, rand_core::OsRng},
+};
 use chrono::Utc;
 use std::path::Path;
 use std::sync::Arc;
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 /// In-memory registry of task-associated context files declared at task
@@ -674,6 +681,11 @@ struct HostedPlatformState {
     passkey_authentication_challenges: HashMap<String, HostedChallenge>,
     second_factor_challenges: HashMap<String, HostedChallenge>,
     totp_enrollments: HashMap<String, HostedTotpEnrollment>,
+    sessions: HashMap<String, HostedBrowserSession>,
+    oauth_states: HashMap<String, HostedIdentityState>,
+    oidc_states: HashMap<String, HostedIdentityState>,
+    saml_relay_states: HashMap<String, HostedIdentityState>,
+    auth_rate_limits: HashMap<String, HostedRateLimitBucket>,
 }
 
 #[derive(Clone, Debug)]
@@ -682,7 +694,6 @@ pub struct HostedUser {
     pub tenant_id: String,
     pub email: String,
     pub name: Option<String>,
-    pub password_salt: String,
     pub password_hash: String,
 }
 
@@ -711,12 +722,42 @@ pub struct HostedChallenge {
     pub kind: HostedChallengeKind,
 }
 
+#[derive(Clone, Debug)]
+pub struct HostedBrowserSession {
+    pub id: String,
+    pub user_id: String,
+    pub tenant_id: String,
+    pub csrf_token: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostedIdentityState {
+    pub id: String,
+    pub provider: String,
+    pub redirect_uri: String,
+}
+
+#[derive(Clone, Debug)]
+struct HostedRateLimitBucket {
+    attempts: u32,
+    reset_at: Instant,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostedChallengeKind {
     PasskeyRegistration,
     PasskeyAuthentication,
     PasskeySecondFactor,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub enum HostedRateLimitKind {
+    Signup,
+    Signin,
+}
+
+const HOSTED_AUTH_RATE_LIMIT_ATTEMPTS: u32 = 5;
+const HOSTED_AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct HostedTotpEnrollment {
@@ -746,14 +787,12 @@ impl HostedPlatformStore {
 
         let user_id = uuid::Uuid::new_v4().to_string();
         let tenant_id = uuid::Uuid::new_v4().to_string();
-        let password_salt = uuid::Uuid::new_v4().to_string();
-        let password_hash = hash_hosted_password(&password_salt, password);
+        let password_hash = hash_hosted_password(password)?;
         let user = HostedUser {
             id: user_id.clone(),
             tenant_id,
             email: normalized_email.clone(),
             name,
-            password_salt,
             password_hash,
         };
         guard.users_by_email.insert(normalized_email, user.clone());
@@ -772,11 +811,63 @@ impl HostedPlatformStore {
             .users_by_email
             .get(&normalized_email)
             .ok_or_else(|| "invalid email or password".to_string())?;
-        let candidate = hash_hosted_password(&user.password_salt, password);
-        if candidate != user.password_hash {
+        if !verify_hosted_password(&user.password_hash, password)? {
             return Err("invalid email or password".to_string());
         }
         Ok(user.clone())
+    }
+
+    pub async fn check_auth_rate_limit(
+        &self,
+        kind: HostedRateLimitKind,
+        email: &str,
+    ) -> Result<(), String> {
+        let normalized_email = normalize_email(email)?;
+        let key = format!("{}:{normalized_email}", kind.rate_limit_name());
+        let mut guard = self.inner.lock().await;
+        let now = Instant::now();
+        let bucket = guard.auth_rate_limits.entry(key).or_insert_with(|| HostedRateLimitBucket {
+            attempts: 0,
+            reset_at: now + HOSTED_AUTH_RATE_LIMIT_WINDOW,
+        });
+        if now >= bucket.reset_at {
+            bucket.attempts = 0;
+            bucket.reset_at = now + HOSTED_AUTH_RATE_LIMIT_WINDOW;
+        }
+        if bucket.attempts >= HOSTED_AUTH_RATE_LIMIT_ATTEMPTS {
+            return Err("too many hosted auth attempts".to_string());
+        }
+        bucket.attempts += 1;
+        Ok(())
+    }
+
+    pub async fn reset_auth_rate_limit(
+        &self,
+        kind: HostedRateLimitKind,
+        email: &str,
+    ) -> Result<(), String> {
+        let normalized_email = normalize_email(email)?;
+        self.inner
+            .lock()
+            .await
+            .auth_rate_limits
+            .remove(&format!("{}:{normalized_email}", kind.rate_limit_name()));
+        Ok(())
+    }
+
+    pub async fn create_browser_session(&self, user: &HostedUser) -> HostedBrowserSession {
+        let session = HostedBrowserSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: user.id.clone(),
+            tenant_id: user.tenant_id.clone(),
+            csrf_token: uuid::Uuid::new_v4().to_string(),
+        };
+        self.inner.lock().await.sessions.insert(session.id.clone(), session.clone());
+        session
+    }
+
+    pub async fn browser_session(&self, session_id: &str) -> Option<HostedBrowserSession> {
+        self.inner.lock().await.sessions.get(session_id).cloned()
     }
 
     pub async fn user(&self, user_id: &str) -> Option<HostedUser> {
@@ -846,6 +937,7 @@ impl HostedPlatformStore {
         &self,
         user_id: &str,
         tenant_id: &str,
+        challenge_id: &str,
         credential: String,
         display_name: Option<String>,
     ) -> Result<HostedPasskey, String> {
@@ -854,17 +946,16 @@ impl HostedPlatformStore {
             return Err("credential cannot be empty".to_string());
         }
         let mut guard = self.inner.lock().await;
-        let challenge_id = guard
+        let challenge = guard
             .passkey_registration_challenges
-            .iter()
-            .find(|(_, challenge)| {
-                challenge.user_id.as_deref() == Some(user_id)
-                    && challenge.tenant_id.as_deref() == Some(tenant_id)
-                    && challenge.kind == HostedChallengeKind::PasskeyRegistration
-            })
-            .map(|(id, _)| id.clone())
+            .remove(challenge_id)
             .ok_or_else(|| "passkey registration challenge is required".to_string())?;
-        guard.passkey_registration_challenges.remove(&challenge_id);
+        if challenge.user_id.as_deref() != Some(user_id)
+            || challenge.tenant_id.as_deref() != Some(tenant_id)
+            || challenge.kind != HostedChallengeKind::PasskeyRegistration
+        {
+            return Err("passkey registration challenge is not valid for this user".to_string());
+        }
 
         let passkey = HostedPasskey {
             id: uuid::Uuid::new_v4().to_string(),
@@ -918,6 +1009,7 @@ impl HostedPlatformStore {
 
     pub async fn verify_passkey_authentication(
         &self,
+        challenge_id: &str,
         credential: String,
     ) -> Result<HostedUser, String> {
         let credential = credential.trim().to_string();
@@ -925,23 +1017,26 @@ impl HostedPlatformStore {
             return Err("credential cannot be empty".to_string());
         }
         let mut guard = self.inner.lock().await;
-        let (challenge_id, challenge) = guard
+        let challenge = guard
             .passkey_authentication_challenges
-            .iter()
-            .find(|(_, challenge)| challenge.kind == HostedChallengeKind::PasskeyAuthentication)
-            .map(|(id, challenge)| (id.clone(), challenge.clone()))
+            .remove(challenge_id)
             .ok_or_else(|| "passkey authentication challenge is required".to_string())?;
+        if challenge.kind != HostedChallengeKind::PasskeyAuthentication {
+            return Err("passkey authentication challenge has wrong type".to_string());
+        }
 
         let user_id = challenge
             .user_id
             .as_ref()
             .ok_or_else(|| "passkey challenge is not bound to a user".to_string())?;
-        let registered =
-            guard.passkeys_by_user.get(user_id).is_some_and(|passkeys| !passkeys.is_empty());
+        let registered = guard.passkeys_by_user.get(user_id).is_some_and(|passkeys| {
+            passkeys
+                .iter()
+                .any(|passkey| passkey.credential == credential && passkey.user_id == *user_id)
+        });
         if !registered {
-            return Err("no registered passkey for challenge user".to_string());
+            return Err("credential is not registered for challenge user".to_string());
         }
-        guard.passkey_authentication_challenges.remove(&challenge_id);
         guard
             .users_by_id
             .get(user_id)
@@ -972,28 +1067,31 @@ impl HostedPlatformStore {
         &self,
         user_id: &str,
         tenant_id: &str,
+        challenge_id: &str,
         credential: String,
     ) -> Result<(), String> {
         if credential.trim().is_empty() {
             return Err("credential cannot be empty".to_string());
         }
         let mut guard = self.inner.lock().await;
-        let challenge_id = guard
+        let challenge = guard
             .second_factor_challenges
-            .iter()
-            .find(|(_, challenge)| {
-                challenge.user_id.as_deref() == Some(user_id)
-                    && challenge.tenant_id.as_deref() == Some(tenant_id)
-                    && challenge.kind == HostedChallengeKind::PasskeySecondFactor
-            })
-            .map(|(id, _)| id.clone())
+            .remove(challenge_id)
             .ok_or_else(|| "2fa challenge is required".to_string())?;
-        let has_passkey =
-            guard.passkeys_by_user.get(user_id).is_some_and(|passkeys| !passkeys.is_empty());
+        if challenge.user_id.as_deref() != Some(user_id)
+            || challenge.tenant_id.as_deref() != Some(tenant_id)
+            || challenge.kind != HostedChallengeKind::PasskeySecondFactor
+        {
+            return Err("2fa challenge is not valid for this user".to_string());
+        }
+        let has_passkey = guard.passkeys_by_user.get(user_id).is_some_and(|passkeys| {
+            passkeys
+                .iter()
+                .any(|passkey| passkey.credential == credential && passkey.tenant_id == tenant_id)
+        });
         if !has_passkey {
             return Err("passkey second factor is not enrolled".to_string());
         }
-        guard.second_factor_challenges.remove(&challenge_id);
         Ok(())
     }
 
@@ -1033,6 +1131,131 @@ impl HostedPlatformStore {
         enrollment.verified = true;
         Ok(())
     }
+
+    pub async fn create_oauth_state(&self, provider: &str, redirect_uri: String) -> String {
+        self.create_identity_state(HostedIdentityStateKind::Oauth, provider, redirect_uri)
+            .await
+    }
+
+    pub async fn create_oidc_state(&self, provider: &str, redirect_uri: String) -> String {
+        self.create_identity_state(HostedIdentityStateKind::Oidc, provider, redirect_uri)
+            .await
+    }
+
+    pub async fn create_saml_relay_state(&self, provider: &str, redirect_uri: String) -> String {
+        self.create_identity_state(HostedIdentityStateKind::Saml, provider, redirect_uri)
+            .await
+    }
+
+    pub async fn consume_saml_relay_state(
+        &self,
+        provider: &str,
+        relay_state: &str,
+    ) -> Result<HostedIdentityState, String> {
+        let mut guard = self.inner.lock().await;
+        let state = guard
+            .saml_relay_states
+            .remove(relay_state)
+            .ok_or_else(|| "unknown or replayed RelayState".to_string())?;
+        if state.provider != provider {
+            return Err("RelayState belongs to a different provider".to_string());
+        }
+        Ok(state)
+    }
+
+    pub async fn consume_oauth_state(
+        &self,
+        provider: &str,
+        state_id: &str,
+    ) -> Result<HostedIdentityState, String> {
+        self.consume_identity_state(HostedIdentityStateKind::Oauth, provider, state_id)
+            .await
+    }
+
+    pub async fn consume_oidc_state(
+        &self,
+        provider: &str,
+        state_id: &str,
+    ) -> Result<HostedIdentityState, String> {
+        self.consume_identity_state(HostedIdentityStateKind::Oidc, provider, state_id)
+            .await
+    }
+
+    async fn create_identity_state(
+        &self,
+        kind: HostedIdentityStateKind,
+        provider: &str,
+        redirect_uri: String,
+    ) -> String {
+        let state = HostedIdentityState {
+            id: uuid::Uuid::new_v4().to_string(),
+            provider: provider.to_string(),
+            redirect_uri,
+        };
+        let id = state.id.clone();
+        let mut guard = self.inner.lock().await;
+        match kind {
+            HostedIdentityStateKind::Oauth => {
+                guard.oauth_states.insert(id.clone(), state);
+            }
+            HostedIdentityStateKind::Oidc => {
+                guard.oidc_states.insert(id.clone(), state);
+            }
+            HostedIdentityStateKind::Saml => {
+                guard.saml_relay_states.insert(id.clone(), state);
+            }
+        }
+        id
+    }
+
+    async fn consume_identity_state(
+        &self,
+        kind: HostedIdentityStateKind,
+        provider: &str,
+        state_id: &str,
+    ) -> Result<HostedIdentityState, String> {
+        validate_hosted_identity_state_id(state_id)?;
+        let mut guard = self.inner.lock().await;
+        let state = match kind {
+            HostedIdentityStateKind::Oauth => guard
+                .oauth_states
+                .get(state_id)
+                .ok_or_else(|| "unknown or replayed OAuth state".to_string())?,
+            HostedIdentityStateKind::Oidc => guard
+                .oidc_states
+                .get(state_id)
+                .ok_or_else(|| "unknown or replayed OIDC state".to_string())?,
+            HostedIdentityStateKind::Saml => guard
+                .saml_relay_states
+                .get(state_id)
+                .ok_or_else(|| "unknown or replayed RelayState".to_string())?,
+        };
+        if state.provider != provider {
+            return Err("identity state belongs to a different provider".to_string());
+        }
+        let state = match kind {
+            HostedIdentityStateKind::Oauth => guard.oauth_states.remove(state_id),
+            HostedIdentityStateKind::Oidc => guard.oidc_states.remove(state_id),
+            HostedIdentityStateKind::Saml => guard.saml_relay_states.remove(state_id),
+        };
+        state.ok_or_else(|| "unknown or replayed identity state".to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HostedIdentityStateKind {
+    Oauth,
+    Oidc,
+    Saml,
+}
+
+impl HostedRateLimitKind {
+    fn rate_limit_name(self) -> &'static str {
+        match self {
+            HostedRateLimitKind::Signup => "signup",
+            HostedRateLimitKind::Signin => "signin",
+        }
+    }
 }
 
 fn normalize_email(email: &str) -> Result<String, String> {
@@ -1050,8 +1273,55 @@ fn validate_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn hash_hosted_password(salt: &str, password: &str) -> String {
-    blake3::hash(format!("{salt}:{password}").as_bytes()).to_hex().to_string()
+fn validate_hosted_identity_state_id(state_id: &str) -> Result<(), String> {
+    if state_id.trim() != state_id || uuid::Uuid::parse_str(state_id).is_err() {
+        return Err("identity state is malformed".to_string());
+    }
+    Ok(())
+}
+
+fn hash_hosted_password(password: &str) -> Result<String, String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|err| format!("failed to hash hosted password: {err}"))
+}
+
+fn verify_hosted_password(hash: &str, password: &str) -> Result<bool, String> {
+    let parsed = PasswordHash::new(hash).map_err(|err| format!("invalid password hash: {err}"))?;
+    Ok(Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hosted_create_user_stores_argon2id_phc_and_verifies_passwords() {
+        let store = HostedPlatformStore::new();
+        let user = store
+            .create_user(
+                "User@Agent-Harbor.Local".to_string(),
+                Some("Hosted User".to_string()),
+                "CorrectHorseBatteryStaple1!",
+            )
+            .await
+            .expect("create user");
+
+        let parsed = PasswordHash::new(&user.password_hash).expect("argon2 PHC hash");
+        assert_eq!(parsed.algorithm.as_str(), "argon2id");
+        assert!(user.password_hash.starts_with("$argon2id$"));
+        assert!(
+            verify_hosted_password(&user.password_hash, "CorrectHorseBatteryStaple1!")
+                .expect("verify correct password")
+        );
+        assert!(
+            !verify_hosted_password(&user.password_hash, "wrong-password")
+                .expect("verify wrong password")
+        );
+        assert_eq!(user.email, "user@agent-harbor.local");
+    }
 }
 
 /// Shared server state

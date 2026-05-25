@@ -83,6 +83,12 @@ pub struct PlatformConfig {
     /// Defaults to `false` for local/OSS deployments.
     pub enabled: bool,
 
+    /// Enable local hosted identity fixture endpoints used by readiness tests.
+    /// Defaults to `false` so platform-enabled deployments do not expose the
+    /// in-memory signup/signin/SAML/passkey fixture surface unless explicitly
+    /// requested.
+    pub local_identity_fixtures_enabled: bool,
+
     /// URL of the billing service (e.g., Stripe integration proxy).
     /// Only used when `enabled` is true.
     pub billing_service_url: Option<String>,
@@ -539,6 +545,9 @@ pub struct TomlPlatformConfig {
     /// Enable platform features
     pub enabled: Option<bool>,
 
+    /// Enable local hosted identity fixture endpoints
+    pub local_identity_fixtures_enabled: Option<bool>,
+
     /// Billing service URL
     pub billing_service_url: Option<String>,
 }
@@ -697,6 +706,10 @@ impl ServerConfig {
         // Merge platform config
         if let Some(enabled) = toml.platform.enabled {
             config.platform.enabled = enabled;
+        }
+
+        if let Some(enabled) = toml.platform.local_identity_fixtures_enabled {
+            config.platform.local_identity_fixtures_enabled = enabled;
         }
 
         if let Some(url) = &toml.platform.billing_service_url {
