@@ -935,6 +935,24 @@ mod integration_tests {
             }
         }
 
+        async fn verify_index_exists(pool: &sqlx::AnyPool, table: &str, expected_index: &str) {
+            use sqlx::Row;
+            let rows = sqlx::query(&format!("PRAGMA index_list({})", table))
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default();
+
+            let index_names: Vec<String> =
+                rows.iter().map(|r| r.get::<String, _>("name")).collect();
+            assert!(
+                index_names.iter().any(|name| name == expected_index),
+                "Table '{}' missing index '{}'. Found: {:?}",
+                table,
+                expected_index,
+                index_names
+            );
+        }
+
         let pool = db.pool();
 
         // Verify tenants table has the new platform columns
@@ -969,6 +987,23 @@ mod integration_tests {
             ],
         )
         .await;
+
+        // Verify refresh_tokens table added by the follow-up migration
+        verify_table_columns(
+            pool,
+            "refresh_tokens",
+            &[
+                "token_id",
+                "user_id",
+                "issued_at",
+                "expires_at",
+                "revoked_at",
+                "replaced_by_token_id",
+            ],
+        )
+        .await;
+        verify_index_exists(pool, "refresh_tokens", "idx_refresh_tokens_user_id").await;
+        verify_index_exists(pool, "refresh_tokens", "idx_refresh_tokens_expires_at").await;
 
         // Verify org_members table
         verify_table_columns(
@@ -1100,6 +1135,13 @@ mod integration_tests {
             .await
             .unwrap();
 
+        sqlx::query(
+            "INSERT INTO refresh_tokens (token_id, user_id, issued_at, expires_at) VALUES ('rt-001', 'usr-001', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
         // Use the default tenant for org_id
         sqlx::query(
             "INSERT INTO org_members (id, org_id, user_id, role) VALUES ('om-001', '00000000-0000-0000-0000-000000000000', 'usr-001', 'owner')",
@@ -1156,6 +1198,12 @@ mod integration_tests {
         let user_count: (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM users").fetch_one(pool).await.unwrap();
         assert_eq!(user_count.0, 1);
+
+        let refresh_token_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM refresh_tokens")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(refresh_token_count.0, 1);
 
         let member_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM org_members")
             .fetch_one(pool)

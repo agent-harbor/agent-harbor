@@ -368,8 +368,7 @@ fn test_deployment_mode_auto_detection() {
 
 /// M4-T7: test_api_key_auth_uses_default_tenant_in_multi_tenant_mode
 ///
-/// Verifies that API key authentication (transitional behavior) uses default tenant
-/// in multi-tenant mode. This is a backwards-compatibility measure.
+/// Verifies that API key authentication is rejected in multi-tenant mode.
 #[tokio::test]
 async fn test_api_key_auth_uses_default_tenant_in_multi_tenant_mode() {
     let api_key = "test-api-key-12345";
@@ -384,7 +383,7 @@ async fn test_api_key_auth_uses_default_tenant_in_multi_tenant_mode() {
     let (base_url, handle) = spawn_server_with_config(config).await;
     let client = Client::new();
 
-    // Request with valid API key should succeed (uses default tenant)
+    // Request with a valid API key should still be rejected in multi-tenant mode.
     let response = client
         .get(format!("{}/api/v1/sessions", base_url))
         .header("Authorization", format!("ApiKey {}", api_key))
@@ -394,8 +393,20 @@ async fn test_api_key_auth_uses_default_tenant_in_multi_tenant_mode() {
 
     assert_eq!(
         response.status().as_u16(),
-        200,
-        "API key auth should succeed and use default tenant"
+        401,
+        "API key auth must be rejected in multi-tenant mode"
+    );
+
+    let body: serde_json::Value = response.json().await.expect("json");
+    assert_eq!(
+        body.get("error").and_then(|v| v.as_str()),
+        Some("unauthorized"),
+        "Error should indicate unauthorized access"
+    );
+    assert_eq!(
+        body.get("message").and_then(|v| v.as_str()),
+        Some("ApiKey authentication is not allowed in multi-tenant mode"),
+        "Error should explain that ApiKey auth is disallowed in multi-tenant mode"
     );
 
     handle.abort();
