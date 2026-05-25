@@ -4701,11 +4701,14 @@ fn validate_shim_trace_log(
     let mut pending_expected_events = 0usize;
     let mut accepted_by_pid = std::collections::HashSet::<u32>::new();
     let mut pending_tool_result_ids = std::collections::HashSet::<String>::new();
+    let mut expected_tool_result_ids = Vec::<String>::new();
+    let mut accepted_tool_result_ids = std::collections::HashSet::<String>::new();
 
     for line in content.lines() {
         if let Some(caps) = expected_re.captures(line) {
             expected_modify_count += 1;
             let expected_id = caps[1].to_string();
+            expected_tool_result_ids.push(expected_id.clone());
             let logged_pending: usize = caps[2].parse()?;
             anyhow::ensure!(
                 logged_pending >= 1,
@@ -4790,6 +4793,7 @@ fn validate_shim_trace_log(
                 pending_tool_result_ids.remove(&tool_result_id),
                 "accepted tool-result snapshot id did not match a pending expected event: {line:?}"
             );
+            accepted_tool_result_ids.insert(tool_result_id);
             pending_expected_events -= 1;
             anyhow::ensure!(
                 pending_remaining == pending_expected_events,
@@ -4926,6 +4930,17 @@ fn validate_shim_trace_log(
                 "status-bar snapshot count {observed_snapshot_count} is lower than accepted tool-result snapshots {accepted_tool_result_count}\n{}",
                 diagnostic()
             );
+            let missing_required_tool_results = expected_tool_result_ids
+                .iter()
+                .take(expected_min_snapshots)
+                .filter(|tool_use_id| !accepted_tool_result_ids.contains(*tool_use_id))
+                .cloned()
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                missing_required_tool_results.is_empty(),
+                "tool-result validation did not consume all required expected events; missing={missing_required_tool_results:?}\n{}",
+                diagnostic()
+            );
         }
     }
 
@@ -4957,11 +4972,16 @@ fn validate_shim_trace_log(
         );
     }
 
-    anyhow::ensure!(
-        pending_expected_events == 0,
-        "accepted snapshots did not consume all modifying expected events; remaining={pending_expected_events}\n{}",
-        diagnostic()
-    );
+    // ToolResult validation is intentionally prefix-bounded by
+    // expected_min_snapshots; later scenario events may already be announced
+    // before the long-running transcript reaches their ToolResult updates.
+    if !matches!(validation, ShimTraceValidation::ToolResult) || expected_min_snapshots == 0 {
+        anyhow::ensure!(
+            pending_expected_events == 0,
+            "accepted snapshots did not consume all modifying expected events; remaining={pending_expected_events}\n{}",
+            diagnostic()
+        );
+    }
 
     eprintln!(
         "Validated shim trace: modifying_expected={}, accepted_direct_child={}, accepted_terminal_marker={}, accepted_tool_result={}, reused_zero={}, log={}",
@@ -5541,6 +5561,114 @@ fn rejects_gemini_tool_result_trace_log_with_read_only_acceptance() -> anyhow::R
         .expect_err("read-only Gemini tool-result acceptance must be rejected");
     assert!(
         err.to_string().contains("without a pending expected event"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn validates_tool_result_trace_log_with_pending_events_after_required_prefix() -> anyhow::Result<()>
+{
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new(
+        "validates_tool_result_trace_log_with_pending_events_after_required_prefix",
+    )?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=exec_command id=codex-read-config may_modify_fs=true pending=1
+[expected #002] TOOL_RESULT tool=exec_command id=codex-read-config ACCEPTED(pending_remaining=0)
+[expected #003] EXPECTED tool=exec_command id=codex-read-lib may_modify_fs=true pending=1
+[expected #004] TOOL_RESULT tool=exec_command id=codex-read-lib ACCEPTED(pending_remaining=0)
+[expected #005] EXPECTED tool=spawn_agent id=codex-task-tests may_modify_fs=true pending=1
+",
+    )?;
+
+    validate_shim_trace_log(&fixture.path, 2, 2, ShimTraceValidation::ToolResult)
+}
+
+#[test]
+fn rejects_tool_result_trace_log_with_unconsumed_required_prefix() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture =
+        TraceFixture::new("rejects_tool_result_trace_log_with_unconsumed_required_prefix")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=exec_command id=codex-read-config may_modify_fs=true pending=1
+[expected #002] EXPECTED tool=exec_command id=codex-read-lib may_modify_fs=true pending=2
+[expected #003] TOOL_RESULT tool=exec_command id=codex-read-lib ACCEPTED(pending_remaining=1)
+[expected #004] EXPECTED tool=exec_command id=codex-write-validate may_modify_fs=true pending=2
+[expected #005] TOOL_RESULT tool=exec_command id=codex-write-validate ACCEPTED(pending_remaining=1)
+",
+    )?;
+
+    let err = validate_shim_trace_log(&fixture.path, 2, 2, ShimTraceValidation::ToolResult)
+        .expect_err("missing required ToolResult prefix event must be rejected");
+    assert!(
+        err.to_string().contains("did not consume all required expected events"),
         "unexpected error: {err:#}"
     );
     Ok(())
