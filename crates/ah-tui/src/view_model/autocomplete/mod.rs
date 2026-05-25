@@ -132,6 +132,24 @@ impl AutocompleteDependencies {
             settings,
         })
     }
+
+    /// Create autocomplete dependencies suitable for unit/integration tests.
+    ///
+    /// Returns an instance backed by empty/stub enumerators that do **not**
+    /// spawn any background indexing threads. This is required by snapshot
+    /// tests that construct multiple harness/view-model instances per test:
+    /// the live workspace-terms indexer in `DefaultWorkspaceTermsEnumerator`
+    /// spawns a fresh `std::thread` on every construction, which nextest
+    /// reports as a thread leak when the test exits before indexing
+    /// completes.
+    pub fn for_test() -> Self {
+        Self {
+            workspace_files: Arc::new(EmptyWorkspaceFiles),
+            workspace_workflows: Arc::new(EmptyWorkspaceWorkflows),
+            workspace_terms: Arc::new(EmptyWorkspaceTerms),
+            settings: crate::settings::Settings::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
