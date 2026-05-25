@@ -9,6 +9,7 @@ DROP TABLE IF EXISTS payment_methods;
 DROP TABLE IF EXISTS subscriptions;
 DROP TABLE IF EXISTS invitations;
 DROP TABLE IF EXISTS org_members;
+DROP TABLE IF EXISTS refresh_tokens;
 DROP TABLE IF EXISTS users;
 
 -- Indexes on tenants columns will be dropped
