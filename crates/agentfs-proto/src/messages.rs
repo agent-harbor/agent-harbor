@@ -215,6 +215,19 @@ pub enum Response {
     Rmdir(RmdirResponse),
     Mkfifo(MkfifoResponse),
     Mkfifoat(MkfifoatResponse),
+    /// Windows-specific FD-open response carrying a duplicated NTFS HANDLE.
+    ///
+    /// Unlike the Unix flow — where `FdOpen` is paired with an out-of-band fd
+    /// sent via `SCM_RIGHTS` — Windows cannot send a HANDLE out-of-band over a
+    /// named pipe.  Instead the daemon uses `DuplicateHandle` to push the
+    /// HANDLE into the requesting process's handle table; the in-band response
+    /// carries the resulting raw HANDLE value (a 64-bit integer that the
+    /// receiving process casts to `HANDLE` directly).  This variant is appended
+    /// at the end of the `Response` union so existing variant discriminators
+    /// are byte-identical to pre-M2 (Windows-Interpose-Parity) builds — the
+    /// SSZ union encoding uses the leading byte as the selector, and new
+    /// variants only consume previously-unused selector values.
+    FdOpenWindows(FdOpenWindowsResponse),
 }
 
 /// Error response
@@ -373,6 +386,21 @@ pub struct FdOpenRequest {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct FdOpenResponse {
     pub fd: u32,
+}
+
+/// Windows-specific FdOpen response payload carrying a duplicated raw HANDLE.
+///
+/// `handle` is the raw NTFS HANDLE value as it exists in the requesting
+/// process's handle table after `DuplicateHandle`.  It is serialized as a
+/// `u64` (the widest possible HANDLE width across Win32 ABI variants); the
+/// receiving shim casts it to `HANDLE` directly.  The Unix-side flow uses
+/// `FdOpenResponse` paired with an out-of-band fd over SCM_RIGHTS; the
+/// Windows-side flow uses *this* variant with the HANDLE carried in-band.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct FdOpenWindowsResponse {
+    /// Raw HANDLE value duplicated into the requesting process.  Receiver
+    /// must own this handle (close via `CloseHandle` when done).
+    pub handle: u64,
 }
 
 /// FdDup request payload for duplicating file descriptors
@@ -2236,6 +2264,15 @@ impl Response {
 
     pub fn fd_open(fd: u32) -> Self {
         Self::FdOpen(FdOpenResponse { fd })
+    }
+
+    /// Build a Windows-specific FdOpen response carrying a duplicated raw
+    /// HANDLE.  The HANDLE value MUST already have been duplicated into the
+    /// requesting process via `DuplicateHandle`; the caller (daemon) is
+    /// responsible for closing its own copy of the handle before sending this
+    /// response.  The receiving shim owns the HANDLE thereafter.
+    pub fn fd_open_windows(handle: u64) -> Self {
+        Self::FdOpenWindows(FdOpenWindowsResponse { handle })
     }
 
     pub fn fd_dup(fd: u32) -> Self {

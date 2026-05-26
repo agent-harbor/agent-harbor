@@ -2208,8 +2208,19 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
     // The token is sent in the fd_open response. The shim sends this token back
     // for fd-based operations (fstat, fchmod, fchown, ftruncate), allowing the
     // daemon to resolve the path and use path-based VFS operations.
+    //
+    // On Windows the FdOpen handler returns a real NTFS HANDLE rather than a
+    // token (see `windows_fd_open` at the bottom of this file), so the token-
+    // indexed maps are never written; they're still *read* by the
+    // path-resolution arms of fstat/fchmod/etc. — those reads return None on
+    // Windows and the arms fall back to whatever default path-resolution
+    // they need.  Once M3 adds Windows handle-based hooks the map needs to
+    // be re-keyed; until then suppress the unused-mut warning.
+    #[cfg_attr(windows, allow(unused_mut, unused_variables))]
     let mut interpose_handle_counter: u32 = 0;
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut interpose_handle_paths: HashMap<u32, String> = HashMap::new();
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut interpose_handle_flags: HashMap<u32, u32> = HashMap::new();
 
     // --- Request dispatch loop ---
@@ -2366,56 +2377,87 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                         }
                     }
                     Request::FdOpen((_version, fd_open_req)) => {
-                        let path = String::from_utf8_lossy(&fd_open_req.path).to_string();
-                        let mut daemon = daemon.lock().unwrap();
-                        match daemon.handle_fd_open(
-                            path.clone(),
-                            fd_open_req.flags,
-                            fd_open_req.mode,
-                            client_pid,
-                            "unused-session",
-                        ) {
-                            Ok(fd) => {
-                                // Assign a monotonic handle token and store the path.
-                                // The shim will send this token back for fd-based ops.
-                                interpose_handle_counter += 1;
-                                let handle_token = interpose_handle_counter;
-                                interpose_handle_paths.insert(handle_token, path);
-                                interpose_handle_flags.insert(handle_token, fd_open_req.flags);
+                        // On Windows, route to the dedicated FD-forwarding handler
+                        // that uses DuplicateHandle to push a real NTFS HANDLE into
+                        // the calling process.  On Unix, retain the existing
+                        // handle-token + SCM_RIGHTS flow.
+                        #[cfg(windows)]
+                        {
+                            let path = String::from_utf8_lossy(&fd_open_req.path).to_string();
+                            let response = windows_fd_open(&stream, &fd_open_req, &daemon);
+                            // Track the open for state introspection (the
+                            // `daemon_state_filesystem` query reads `opened_files`).
+                            // Deliberately do NOT populate `interpose_handle_paths`
+                            // here — on Windows the shim holds a real HANDLE and
+                            // does not consult a daemon-side token, so a token-
+                            // indexed map would be filled with values that are
+                            // never queried.  Future Windows handle-based hooks
+                            // (FdDup, fstat-equivalents) will need a HANDLE-keyed
+                            // tracker; M2 deliberately leaves that for M3 to add
+                            // alongside the shim-side hook code.
+                            if matches!(response, Response::FdOpenWindows(_)) {
+                                let mut daemon_guard = daemon.lock().unwrap();
+                                *daemon_guard
+                                    .opened_files
+                                    .entry(path)
+                                    .or_insert(0) += 1;
+                            }
+                            send_response(&mut stream, &response);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let path = String::from_utf8_lossy(&fd_open_req.path).to_string();
+                            let mut daemon = daemon.lock().unwrap();
+                            match daemon.handle_fd_open(
+                                path.clone(),
+                                fd_open_req.flags,
+                                fd_open_req.mode,
+                                client_pid,
+                                "unused-session",
+                            ) {
+                                Ok(fd) => {
+                                    // Assign a monotonic handle token and store the path.
+                                    // The shim will send this token back for fd-based ops.
+                                    interpose_handle_counter += 1;
+                                    let handle_token = interpose_handle_counter;
+                                    interpose_handle_paths.insert(handle_token, path);
+                                    interpose_handle_flags
+                                        .insert(handle_token, fd_open_req.flags);
 
-                                let response = Response::fd_open(handle_token);
+                                    let response = Response::fd_open(handle_token);
 
-                                // On Unix, send the fd via SCM_RIGHTS alongside the response.
-                                // On Windows, just send the handle token — the shim opens
-                                // the file locally using the path.
-                                #[cfg(unix)]
-                                {
-                                    if let Err(e) = send_fd_response(&stream, &response, fd) {
-                                        tracing::warn!("send_fd_response failed: {}", e);
-                                        interpose_handle_paths.remove(&handle_token);
-                                        interpose_handle_flags.remove(&handle_token);
-                                        let error_response = Response::error(
-                                            format!("fd_open failed to send fd: {}", e),
-                                            Some(posix_errno::EIO),
-                                        );
-                                        send_response(&mut stream, &error_response);
+                                    // On Unix, send the fd via SCM_RIGHTS alongside the response.
+                                    #[cfg(unix)]
+                                    {
+                                        if let Err(e) = send_fd_response(&stream, &response, fd) {
+                                            tracing::warn!("send_fd_response failed: {}", e);
+                                            interpose_handle_paths.remove(&handle_token);
+                                            interpose_handle_flags.remove(&handle_token);
+                                            let error_response = Response::error(
+                                                format!("fd_open failed to send fd: {}", e),
+                                                Some(posix_errno::EIO),
+                                            );
+                                            send_response(&mut stream, &error_response);
+                                        }
+                                        // Close our copy of the fd
+                                        unsafe {
+                                            libc::close(fd);
+                                        }
                                     }
-                                    // Close our copy of the fd
-                                    unsafe {
-                                        libc::close(fd);
+                                    #[cfg(not(unix))]
+                                    {
+                                        let _ = fd; // fd not used on non-Unix non-Windows
+                                        send_response(&mut stream, &response);
                                     }
                                 }
-                                #[cfg(not(unix))]
-                                {
-                                    let _ = fd; // fd not used on Windows
+                                Err(e) => {
+                                    let errno = string_error_to_errno(&e);
+                                    let response = Response::error(
+                                        format!("fd_open failed: {}", e),
+                                        Some(errno),
+                                    );
                                     send_response(&mut stream, &response);
                                 }
-                            }
-                            Err(e) => {
-                                let errno = string_error_to_errno(&e);
-                                let response =
-                                    Response::error(format!("fd_open failed: {}", e), Some(errno));
-                                send_response(&mut stream, &response);
                             }
                         }
                     }
@@ -3904,4 +3946,224 @@ pub fn send_fd_response(
     _fd: RawFd,
 ) -> Result<(), String> {
     Err("send_fd_response is not supported on this platform".to_string())
+}
+
+// --- Windows FdOpen handler ----------------------------------------------
+//
+// Mirrors the Unix `send_fd_response`/`SCM_RIGHTS` flow but adapts it to the
+// Windows handle-table model: instead of sending a real FD out-of-band over
+// SCM_RIGHTS, the daemon opens a real NTFS HANDLE against the resolved
+// backstore path, then `DuplicateHandle`s it into the requesting process so
+// the shim can return it directly as the result of the hooked Win32 call
+// (CreateFileW, NtCreateFile, etc.).  See `Windows-Interpose-Parity.milestones.org`
+// M2 for the design rationale and `AgentFS.md`:122-144 for the contract.
+
+#[cfg(windows)]
+pub(crate) fn windows_fd_open(
+    pipe: &crate::named_pipe::SyncNamedPipeStream,
+    fd_open_req: &agentfs_proto::messages::FdOpenRequest,
+    daemon: &Arc<Mutex<AgentFsDaemon>>,
+) -> Response {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FALSE, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
+        TRUNCATE_EXISTING,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE,
+    };
+
+    const GENERIC_READ_W: u32 = 0x80000000;
+    const GENERIC_WRITE_W: u32 = 0x40000000;
+
+    let path_str = String::from_utf8_lossy(&fd_open_req.path).to_string();
+    let flags = fd_open_req.flags;
+
+    // 1. Determine caller PID from the kernel-attested
+    //    GetNamedPipeClientProcessId — we deliberately do NOT trust whatever
+    //    PID the shim sent in the handshake, because the shim is loaded into
+    //    untrusted sandboxed processes.
+    let caller_pid = match pipe.client_process_id() {
+        Ok(pid) => pid,
+        Err(e) => {
+            return Response::error(
+                format!("fd_open(windows): GetNamedPipeClientProcessId failed: {}", e),
+                Some(posix_errno::EIO),
+            );
+        }
+    };
+
+    // 2. Ask the core to resolve the host path into the absolute backstore
+    //    path, enforcing PathPolicyConfig.blacklisted_paths and performing
+    //    eager upperization where required.
+    let host_path = std::path::PathBuf::from(&path_str);
+    let backstore_path = {
+        let daemon_guard = daemon.lock().unwrap();
+        let core_guard = daemon_guard.core.lock().unwrap();
+        core_guard.fd_open_windows_resolve(caller_pid, &host_path, flags)
+    };
+    let backstore_path = match backstore_path {
+        Ok(p) => p,
+        Err(e) => {
+            use agentfs_core::error::FsError;
+            // Translate the structured FsError into the same POSIX errno the
+            // Unix flow uses on the wire.  The shim translates from POSIX
+            // errno to Win32 GetLastError on its end.
+            let (msg, errno) = match e {
+                FsError::AccessDenied => (
+                    format!("fd_open(windows): access denied for path '{}'", path_str),
+                    13u32,
+                ),
+                FsError::NotFound => (
+                    format!("fd_open(windows): not found '{}'", path_str),
+                    2u32,
+                ),
+                FsError::ReadOnlyFilesystem => (
+                    format!("fd_open(windows): read-only filesystem for '{}'", path_str),
+                    30u32,
+                ),
+                FsError::AlreadyExists => (
+                    format!("fd_open(windows): already exists '{}'", path_str),
+                    17u32,
+                ),
+                FsError::NameTooLong => (
+                    format!("fd_open(windows): name too long '{}'", path_str),
+                    36u32,
+                ),
+                FsError::Unsupported => (
+                    format!("fd_open(windows): unsupported open of '{}'", path_str),
+                    posix_errno::EIO,
+                ),
+                _ => (
+                    format!("fd_open(windows): {:?} for '{}'", e, path_str),
+                    posix_errno::EIO,
+                ),
+            };
+            return Response::error(msg, Some(errno));
+        }
+    };
+
+    // 3. Build a CreateFileW invocation matching the access intent the shim
+    //    requested, in the share modes (RWS) that interpose mode requires
+    //    so the calling process can use the HANDLE freely without conflict.
+    let has_write = (flags & agentfs_core::platform::O_WRONLY) != 0;
+    let has_rdwr = (flags & agentfs_core::platform::O_RDWR) != 0;
+    let read = !has_write || has_rdwr;
+    let write = has_write || has_rdwr;
+    let create = (flags & agentfs_core::platform::O_CREAT) != 0;
+    let truncate = (flags & agentfs_core::platform::O_TRUNC) != 0;
+    let excl = (flags & agentfs_core::platform::O_EXCL) != 0;
+
+    let mut desired_access: u32 = 0;
+    if read {
+        desired_access |= GENERIC_READ_W;
+    }
+    if write {
+        desired_access |= GENERIC_WRITE_W;
+    }
+    let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let creation_disposition = if create && excl {
+        // The path resolver already created the file in the backstore for
+        // O_CREAT|O_EXCL when the path didn't exist; if we get here the file
+        // is guaranteed to exist so OPEN_EXISTING is correct.
+        OPEN_EXISTING
+    } else if create && truncate {
+        CREATE_ALWAYS
+    } else if create {
+        OPEN_ALWAYS
+    } else if truncate {
+        TRUNCATE_EXISTING
+    } else {
+        OPEN_EXISTING
+    };
+
+    // Encode the backstore path as UTF-16 with a NUL terminator for CreateFileW.
+    let wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        backstore_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+
+    // 4. Open a daemon-local HANDLE against the backstore file.
+    let daemon_handle: HANDLE = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            share_mode,
+            std::ptr::null(),
+            creation_disposition,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if daemon_handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        return Response::error(
+            format!(
+                "fd_open(windows): CreateFileW failed for backstore path '{}': {}",
+                backstore_path.display(),
+                err
+            ),
+            Some(posix_errno::EIO),
+        );
+    }
+
+    // 5. Open the requesting process with PROCESS_DUP_HANDLE so we can
+    //    DuplicateHandle into its handle table.
+    let target_proc: HANDLE = unsafe { OpenProcess(PROCESS_DUP_HANDLE, FALSE, caller_pid) };
+    if target_proc.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            CloseHandle(daemon_handle);
+        }
+        return Response::error(
+            format!(
+                "fd_open(windows): OpenProcess(PROCESS_DUP_HANDLE, pid={}) failed: {}",
+                caller_pid, err
+            ),
+            Some(posix_errno::EIO),
+        );
+    }
+
+    let mut duplicated_handle: HANDLE = std::ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            daemon_handle,
+            target_proc,
+            &mut duplicated_handle,
+            0,
+            FALSE,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    // We can close the daemon's own copy of both the file handle and the
+    // process handle now: ownership of the file handle has been transferred
+    // to the caller via DuplicateHandle, and the caller's process handle is
+    // only needed for the duplication itself.
+    unsafe {
+        CloseHandle(daemon_handle);
+        CloseHandle(target_proc);
+    }
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Response::error(
+            format!(
+                "fd_open(windows): DuplicateHandle(target_pid={}) failed: {}",
+                caller_pid, err
+            ),
+            Some(posix_errno::EIO),
+        );
+    }
+
+    // 6. Return the raw HANDLE value as a u64 — the shim casts it back to
+    //    HANDLE in its own process.
+    Response::fd_open_windows(duplicated_handle as usize as u64)
 }

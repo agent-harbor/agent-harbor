@@ -233,6 +233,7 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::Rmdir(_)
         | Response::Mkfifo(_)
         | Response::Mkfifoat(_)
+        | Response::FdOpenWindows(_)
         | Response::Error(_) => Ok(()),
     }
 }

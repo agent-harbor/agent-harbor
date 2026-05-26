@@ -24,8 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
 
@@ -223,9 +223,32 @@ impl SyncNamedPipeStream {
         })
     }
 
-    fn raw_handle(&self) -> HANDLE {
+    /// Returns the underlying raw HANDLE for the pipe instance.
+    ///
+    /// The handle remains owned by `self`; callers must not close it.  Exposed
+    /// publicly so the daemon's request dispatch can invoke
+    /// `GetNamedPipeClientProcessId` on it to discover the connected client's
+    /// PID independently of any (untrusted) value the shim sent in the
+    /// handshake.
+    pub fn raw_handle(&self) -> HANDLE {
         use std::os::windows::io::AsRawHandle;
         self.handle.as_raw_handle() as HANDLE
+    }
+
+    /// Look up the PID of the process currently connected to this pipe via
+    /// `GetNamedPipeClientProcessId`.
+    ///
+    /// This is the canonical (kernel-attested) PID for the client — the shim
+    /// also sends its PID in the handshake message, but that value is
+    /// shim-controlled and not safe for security-relevant decisions like
+    /// `OpenProcess(PROCESS_DUP_HANDLE)`.
+    pub fn client_process_id(&self) -> io::Result<u32> {
+        let mut pid: u32 = 0;
+        let ok = unsafe { GetNamedPipeClientProcessId(self.raw_handle(), &mut pid) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pid)
     }
 }
 

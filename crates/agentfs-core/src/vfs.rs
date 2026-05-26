@@ -5318,6 +5318,177 @@ impl FsCore {
         Err("FD forwarding is only supported on Unix platforms".to_string())
     }
 
+    /// Windows-specific FD-forwarding path resolver.
+    ///
+    /// Resolves an absolute host path into the absolute backstore path that the
+    /// AgentFS daemon should open with `CreateFileW` for FD forwarding.  This
+    /// is the platform-agnostic counterpart to `fd_open` for the Windows shim
+    /// flow described in `Windows-FS-Hooks.md`: the daemon opens the
+    /// backstore file natively and then `DuplicateHandle`s the result into
+    /// the requesting process, so this resolver only needs to surface the
+    /// backstore *path* — not an open fd.
+    ///
+    /// Side effects:
+    ///   * Enforces `PathPolicyConfig.blacklisted_paths`: blacklisted paths
+    ///     return `FsError::AccessDenied` regardless of intent.
+    ///   * For workspace paths opened with write intent, eagerly upperizes
+    ///     the file (per AgentFS.md:28).  If no upper entry exists yet, the
+    ///     file is copied from the lower layer into the backstore (subject
+    ///     to `interpose.max_copy_bytes`); if an upper entry already exists
+    ///     but its content is shared via CoW with another branch, the
+    ///     shared content is cloned.  Parent directories under the
+    ///     backstore root are created on demand.
+    ///   * Returns the absolute backstore path the daemon should open.  The
+    ///     `O_CREAT`/`O_EXCL` flags are honored to the extent that an
+    ///     already-existing upper entry with `O_EXCL` returns
+    ///     `FsError::AlreadyExists`.
+    ///
+    /// This method is intentionally NOT cross-platform: it returns a host
+    /// path that only makes sense to consume with native Windows file APIs
+    /// (`CreateFileW` plus `DuplicateHandle`).  The Unix shim uses
+    /// `fd_open` (above) which returns an actual fd because Unix can ship
+    /// the fd to the client via `SCM_RIGHTS`.
+    pub fn fd_open_windows_resolve(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+    ) -> Result<PathBuf, FsError> {
+        // 1. Blacklist enforcement.  Done first so a blacklisted path never
+        //    reaches the lower-FS / backstore code at all.
+        let category = self.classify_path(path);
+        if category == PathCategory::Blacklisted {
+            return Err(FsError::AccessDenied);
+        }
+
+        // 2. Only support interpose-mode opens.
+        if !self.config.interpose.enabled {
+            return Err(FsError::Unsupported);
+        }
+
+        // 3. PATH_MAX validation matches the Unix counterpart.
+        const PATH_MAX: usize = 4096;
+        if path.as_os_str().len() > PATH_MAX {
+            return Err(FsError::NameTooLong);
+        }
+
+        // 4. Decode access intent (use the same POSIX-style flag values the
+        //    shim has been sending across the wire).
+        let has_write = (flags & platform::O_WRONLY) != 0;
+        let has_rdwr = (flags & platform::O_RDWR) != 0;
+        let write = has_write || has_rdwr;
+        let create = (flags & platform::O_CREAT) != 0;
+        let excl = (flags & platform::O_EXCL) != 0;
+
+        // 5. Workspace paths require an upperized backstore entry.  Outside-
+        //    workspace categories are handled below (passthrough or refusal).
+        match category {
+            PathCategory::Workspace => {}
+            PathCategory::ReadOnlyPassthrough => {
+                if write {
+                    return Err(FsError::ReadOnlyFilesystem);
+                }
+                return Ok(path.to_path_buf());
+            }
+            PathCategory::WritableCarveout => {
+                return Ok(path.to_path_buf());
+            }
+            PathCategory::Blacklisted => {
+                // already handled above; here for exhaustiveness
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        // 6. Compute the VFS-relative path and the absolute backstore path.
+        let vfs_path = self.effective_vfs_path(path)?;
+        let backstore = self
+            .backstore
+            .as_ref()
+            .ok_or(FsError::Unsupported)?;
+        let upper_path = backstore
+            .root_path()
+            .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+
+        // 7. If parent directories don't exist in the backstore, create them.
+        if let Some(parent) = upper_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Err(FsError::Io(e));
+            }
+        }
+
+        let pid_struct = PID(pid);
+
+        // 8. If the upper entry already exists, this is a fast path: ensure
+        //    eager upperization (clone the shared content if any other
+        //    branch is still sharing it) and return the backstore path.
+        match self.resolve_path(&pid_struct, path) {
+            Ok((node_id, _)) => {
+                if create && excl {
+                    return Err(FsError::AlreadyExists);
+                }
+                if write || (flags & platform::O_APPEND) != 0 || (flags & platform::O_TRUNC) != 0 {
+                    self.eager_upperize_for_write(node_id)?;
+                }
+                Ok(upper_path)
+            }
+            Err(FsError::NotFound) => {
+                // Try to copy-up from the lower layer.
+                if let Some(lower_fs) = &self.lower_fs {
+                    let vfs_rel = vfs_path.as_path();
+                    match lower_fs.stat(vfs_rel) {
+                        Ok(attrs) => {
+                            if create && excl {
+                                return Err(FsError::AlreadyExists);
+                            }
+                            if attrs.len > self.config.interpose.max_copy_bytes {
+                                return Err(FsError::Unsupported);
+                            }
+                            let lower_root = self
+                                .config
+                                .overlay
+                                .lower_root
+                                .as_ref()
+                                .ok_or(FsError::InvalidArgument)?;
+                            let lower_path = lower_root
+                                .join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
+                            std::fs::copy(&lower_path, &upper_path).map_err(FsError::Io)?;
+                            // Register the new upper node so subsequent
+                            // resolve_path() calls see it as an upper entry
+                            // rather than re-copying from lower.  We do this
+                            // best-effort; the file is already materialized
+                            // on disk either way.
+                            let _ = self.register_fd_copyup_node(
+                                &pid_struct,
+                                path,
+                                vfs_rel,
+                                &attrs,
+                            );
+                            Ok(upper_path)
+                        }
+                        Err(_) => {
+                            // Path doesn't exist in lower layer.  If O_CREAT
+                            // was requested, materialize an empty file in the
+                            // backstore so the caller's CreateFileW can open
+                            // it.  Otherwise surface NotFound.
+                            if create {
+                                std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                                Ok(upper_path)
+                            } else {
+                                Err(FsError::NotFound)
+                            }
+                        }
+                    }
+                } else if create {
+                    std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                    Ok(upper_path)
+                } else {
+                    Err(FsError::NotFound)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Open by internal node id (adapter pathless open)
     pub fn open_by_id(
         &self,

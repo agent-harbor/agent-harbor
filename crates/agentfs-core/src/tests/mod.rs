@@ -2554,3 +2554,82 @@ fn test_agentfs_snapshot_identifier_ignores_volatile_inode_metadata() {
         mtime_changed.content_identifier
     );
 }
+
+/// Direct unit test for `fd_open_windows_resolve` against a configured
+/// blacklist.  Exercises the early-refusal branch that the daemon's
+/// Windows FdOpen dispatch translates into `Response::Error(EACCES)` —
+/// the daemon-side path is tested in
+/// `crates/agentfs-daemon/tests/windows_fd_open.rs`, but that test goes
+/// through the daemon CLI which today doesn't expose a `--blacklist`
+/// flag.  This in-process test fills the gap: it builds an FsCore with
+/// a literal `PathPolicyConfig.blacklisted_paths` entry and asserts the
+/// resolver returns `FsError::AccessDenied`, never touching the
+/// filesystem.
+#[cfg(windows)]
+#[test]
+fn test_fd_open_windows_resolve_refuses_blacklisted_path() {
+    use crate::config::{
+        BackstoreMode, FsConfig, InterposeConfig, OverlayConfig, PathPolicyConfig,
+    };
+    use crate::error::FsError;
+
+    let workspace_dir = tempfile::tempdir().expect("workspace tempdir");
+    let backstore_dir = tempfile::tempdir().expect("backstore tempdir");
+    let secret_dir = tempfile::tempdir().expect("secret tempdir");
+    let secret_file = secret_dir.path().join("id_rsa");
+    std::fs::write(&secret_file, b"-----BEGIN PRIVATE KEY-----\n").unwrap();
+
+    let config = FsConfig {
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(workspace_dir.path().to_path_buf()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            materialization: crate::config::MaterializationMode::Lazy,
+            require_clone_support: false,
+            path_policy: PathPolicyConfig {
+                workspace_roots: vec![workspace_dir.path().to_path_buf()],
+                writable_carveouts: vec![],
+                blacklisted_paths: vec![secret_dir.path().to_path_buf()],
+                default_outside_policy:
+                    crate::config::OutsideWorkspacePolicy::ReadOnly,
+            },
+        },
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir.path().to_path_buf(),
+            prefer_native_snapshots: false,
+        },
+        ..Default::default()
+    };
+    let core = FsCore::new(config).expect("create FsCore");
+    core.register_process(1234, 0, 0, 0);
+
+    // Read intent against a blacklisted path: refused with AccessDenied.
+    let err = core
+        .fd_open_windows_resolve(1234, &secret_file, 0 /* O_RDONLY */)
+        .expect_err("blacklisted path must be refused");
+    assert!(
+        matches!(err, FsError::AccessDenied),
+        "expected AccessDenied for blacklisted path, got {:?}",
+        err
+    );
+
+    // Sanity check: a workspace path with the SAME flags is accepted
+    // (well-formed config rules out a tautological pass).
+    let workspace_file = workspace_dir.path().join("readme.txt");
+    std::fs::write(&workspace_file, b"hello").unwrap();
+    let ok = core
+        .fd_open_windows_resolve(1234, &workspace_file, 0)
+        .expect("workspace path should resolve");
+    assert!(
+        ok.starts_with(backstore_dir.path()),
+        "resolver should return a backstore-rooted path, got {}",
+        ok.display()
+    );
+}

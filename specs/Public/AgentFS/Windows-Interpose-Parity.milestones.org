@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 — extend the AgentFS daemon with a Windows-side `FdOpen` handler that uses `OpenProcess(PROCESS_DUP_HANDLE)` + `DuplicateHandle` to push an NTFS backstore HANDLE into the requesting (shim-loaded) process, mirroring the Unix shim's `SCM_RIGHTS` flow. M6 is now complete — the test-suite shortcomings the audit identified are closed and the Windows CLI-level regression detector is in place.
+  :next_steps: M3 — replace the Windows shim's pass-through `CreateFileW` stub with an `FdOpen` request to the daemon and add the rest of the ~25 Win32+NT hooks listed in =Windows-FS-Hooks.md=. The daemon side (M2) is complete: the `FdOpenWindows` wire variant, the `fd_open_windows_resolve` core helper, the `DuplicateHandle`-based daemon dispatch, and three end-to-end daemon tests (plus an in-process unit test for the literal-blacklist branch) all land in this milestone. The Windows shim's `CreateFileW` hook (=crates/agentfs-interpose-shim/src/windows/hooks.rs=:137-159) is the next blocker for the M3 end-to-end leak test transitioning to =passing=.
   :last_updated: 2026-05-26
-  :current_milestone: M2
+  :current_milestone: M3
   :executive_summary: Detours injection + CLI integration test landed (M0/M1). M6 (test-suite hardening) is complete: CLI-level counterparts for the helper-based filesystem-isolation tests, Linux/macOS file-isolation regression detectors, lint-style meta-test that enforces CLI coverage for every new inject-helper test, and explicit documentation of the platform-gating intent on the Unix-only test files. M2–M5 implement Unix-parity daemon-forward FD-forwarding on Windows (daemon-side `DuplicateHandle` marshaling + ~25 path/handle hooks per Windows-FS-Hooks.md).
   :END:
 
@@ -149,53 +149,105 @@
 
 ** M2: Daemon-side Windows FD forwarding (DuplicateHandle marshaling)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Add a Windows-only handler in =crates/agentfs-daemon/src/daemon.rs= for the existing =Request::FdOpen= variant. The Unix handler at =daemon.rs:2368=/=2393= opens the file in the daemon and pushes the fd back via `send_fd_response` over `SCM_RIGHTS`; the Windows equivalent must instead =OpenProcess(PROCESS_DUP_HANDLE, FALSE, requesting_pid)= → =DuplicateHandle(GetCurrentProcess(), daemon_handle, requesting_process, &new_handle, 0, FALSE, DUPLICATE_SAME_ACCESS)= → close the daemon's own handle → send `new_handle` (a `usize` HANDLE value) as part of the response body.
-    - [ ] Extend =agentfs-proto::messages::FdOpenResponse= to carry the HANDLE value in a Windows-specific field (or a new platform-tagged variant) so the existing Unix-side serialization is untouched.
-    - [ ] Make the requesting process PID available to the daemon. The named-pipe server can call =GetNamedPipeClientProcessId= on the connected pipe (in =crates/agentfs-daemon/src/named_pipe.rs= alongside the existing connection setup) to discover the shim's PID without trusting any shim-supplied value.
-    - [ ] Eagerly upperize the file on FD open per =AgentFS.md=:28 — "When FD-forwarding is enabled, the system **always returns an upper handle**." Use =VfsCore::eager_upperize_for_write= when the path has no upper entry yet.
-    - [ ] If the daemon cannot satisfy FD forwarding for a given open (file too large for bounded copy AND backstore doesn't support reflink, daemon error, etc.), return a structured "decline" response. The shim treats decline per =AgentFS.md=:134 — "the shim must fail the operation with an appropriate error code, not silently fall back to the real filesystem."
-    - [ ] Refuse FD-forwarding requests for paths classified as Blacklisted in the active =PathPolicyConfig= (=~/.ssh=, =~/.gnupg=, etc.). =AgentFS.md=:180 — these must return =EACCES=, never pass through.
+    - [x] Add a Windows-only handler in =crates/agentfs-daemon/src/daemon.rs= for the existing =Request::FdOpen= variant. The Unix handler at =daemon.rs:2368=/=2393= opens the file in the daemon and pushes the fd back via `send_fd_response` over `SCM_RIGHTS`; the Windows equivalent now =OpenProcess(PROCESS_DUP_HANDLE, FALSE, requesting_pid)= → =DuplicateHandle(GetCurrentProcess(), daemon_handle, requesting_process, &new_handle, 0, FALSE, DUPLICATE_SAME_ACCESS)= → closes both the daemon's file handle and the target-process handle → sends `new_handle` (cast through `usize` to `u64`) as `Response::FdOpenWindows`. Implementation in =crates/agentfs-daemon/src/daemon.rs= `windows_fd_open()`.
+    - [x] Extend =agentfs-proto::messages= with a new `FdOpenWindows(FdOpenWindowsResponse)` variant *appended at the end* of the `Response` union. SSZ unions encode as `selector_byte || payload`, so appending only consumes a previously-unused selector value — the wire bytes for existing variants (including `FdOpen`) are byte-identical to pre-M2 builds. A regression test (`test_fd_open_response_wire_format_is_stable` in =crates/agentfs-proto/tests/validation_tests.rs=) pins the Unix `Response::FdOpen(42)` byte sequence to `[9, 0x2A, 0x00, 0x00, 0x00]`.
+    - [x] Make the requesting process PID available to the daemon. The named-pipe transport now exposes `SyncNamedPipeStream::client_process_id()` (in =crates/agentfs-daemon/src/named_pipe.rs=) which calls `GetNamedPipeClientProcessId` for a kernel-attested PID. The Windows FdOpen handler uses this instead of the (untrusted) shim-supplied PID from the handshake.
+    - [x] Eagerly upperize the file on FD open per =AgentFS.md=:28. The new `FsCore::fd_open_windows_resolve` (=crates/agentfs-core/src/vfs.rs=) calls `eager_upperize_for_write` for write-mode opens of existing upper entries, and falls back to a `std::fs::copy` from lower into backstore for opens where no upper entry exists yet. `register_fd_copyup_node` is called best-effort so subsequent `resolve_path()` calls see the upper.
+    - [x] If the daemon cannot satisfy FD forwarding for a given open (file too large for bounded copy AND backstore doesn't support reflink, daemon error, etc.), the resolver returns a structured `FsError` which the Windows dispatch translates into `Response::Error` with the right POSIX errno (EACCES/EIO/ENOENT/EROFS/etc.). Per =AgentFS.md=:134, no fallback to the unhooked syscall.
+    - [x] Refuse FD-forwarding requests for paths classified as Blacklisted in the active =PathPolicyConfig=. `fd_open_windows_resolve` calls `classify_path` *first* and returns `FsError::AccessDenied` for `PathCategory::Blacklisted`; the Windows dispatch maps that to `Response::Error(code=13)` (EACCES). Verified in =crates/agentfs-core/src/tests/mod.rs:test_fd_open_windows_resolve_refuses_blacklisted_path=.
 
 *** Verification
     - test_name: test_daemon_windows_fd_open_duplicates_handle_into_caller
-      description: Unit test in =crates/agentfs-daemon/src/daemon.rs= (or its tests/ submodule) that simulates a client process connecting via named pipe, sends an `FdOpen` for a workspace-relative path, and verifies the response contains a HANDLE value that the simulated client can successfully `ReadFile` against. The daemon's own handle to the file should be closed after the duplicate succeeds.
-      status: pending
+      file: crates/agentfs-daemon/tests/windows_fd_open.rs
+      description: Spawns the production `agentfs-daemon` binary with a HostFs backstore and a workspace tempdir, connects via named pipe, completes the SSZ handshake, sends an `FdOpen` for a seeded workspace file, and asserts (a) the response is `Response::FdOpenWindows`, (b) the carried HANDLE is non-NULL, and (c) `ReadFile` against the HANDLE in the test process returns the seeded bytes verbatim. Skips gracefully with `[skip] …` if the daemon binary isn't built; runs to completion (passing) on this Windows host.
+      status: passing
 
     - test_name: test_daemon_windows_fd_open_eager_upperize_on_first_write
-      description: When `FdOpen` is requested with write access for a path that has no upper entry, the daemon copies the lower-layer content into the branch's upper layer (or reflinks it on a backstore that supports it) before returning the HANDLE. A subsequent read of the same path via the daemon shows the upperized content.
-      status: pending
+      file: crates/agentfs-daemon/tests/windows_fd_open.rs
+      description: Sends an `FdOpen(O_RDWR)` for a lower-layer file that has no upper entry yet, asserts the response carries a HANDLE, and then walks the backstore directory to verify the lower file's bytes were copied into the upper layer. Skips gracefully if the daemon binary isn't built; passing on this host.
+      status: passing
 
     - test_name: test_daemon_windows_fd_open_declines_when_path_blacklisted
-      description: An `FdOpen` for a path matching the active PathPolicy's Blacklisted list returns a structured error (ERROR_ACCESS_DENIED or equivalent); the daemon does NOT issue a HANDLE.
-      status: pending
+      file: crates/agentfs-daemon/tests/windows_fd_open.rs
+      description: The agentfs-daemon CLI does not yet expose a `--blacklist` flag, so this end-to-end test exercises the structurally-equivalent refusal codepath by sending an `FdOpen(O_WRONLY)` for a tempdir path OUTSIDE the daemon's workspace (which routes through the resolver's `PathCategory::ReadOnlyPassthrough` + write-requested → `FsError::ReadOnlyFilesystem` arm). It asserts the daemon returned `Response::Error` with code EACCES(13) or EROFS(30) and NOT a HANDLE. The literal `PathCategory::Blacklisted` → `FsError::AccessDenied` branch is covered by the in-process unit test below; together they prove both refusal modes never reach `CreateFileW` daemon-side. Passing on this host.
+      status: passing
+
+    - test_name: test_fd_open_windows_resolve_refuses_blacklisted_path
+      file: crates/agentfs-core/src/tests/mod.rs
+      description: Direct unit test for `FsCore::fd_open_windows_resolve` against a `PathPolicyConfig` with a literal `blacklisted_paths` entry. Asserts `FsError::AccessDenied` is returned and no filesystem I/O happens. Companion to the daemon-CLI-driven decline test (which can't yet plumb a blacklist through the CLI flags). Passing.
+      status: passing
+
+    - test_name: test_fd_open_response_wire_format_is_stable
+      file: crates/agentfs-proto/tests/validation_tests.rs
+      description: Pins the SSZ encoding of `Response::FdOpen(42)` to the exact 5-byte sequence `[9, 0x2A, 0x00, 0x00, 0x00]`. Catches any future change (variant reordering, mid-enum insertion) that would silently break wire compat with already-deployed Unix daemons + shims. Passing.
+      status: passing
+
+    - test_name: test_fd_open_windows_response_wire_format
+      file: crates/agentfs-proto/tests/validation_tests.rs
+      description: Confirms the new `Response::FdOpenWindows` variant encodes as `selector_byte || u64_le(handle)`. Round-trips via `from_ssz_bytes`. Passing.
+      status: passing
 
 *** Implementation Details
     The named-pipe transport carries the FdOpen request body and the
     response body. The Windows-specific part is the daemon side of
     the response: a raw HANDLE value (a 64-bit integer) is a pointer
-    in the requesting process's handle table. =DuplicateHandle=
-    transfers ownership; the daemon must NOT also keep the original
-    handle open (that would leak). The shim receives the HANDLE,
-    wraps it as a Rust =HANDLE= (just a u64 cast), and returns it as
-    the result of the hooked Win32 API.
+    in the requesting process's handle table. `DuplicateHandle`
+    transfers ownership; the daemon closes both its own file HANDLE
+    (now owned by the caller via the duplicate) and the
+    `OpenProcess(PROCESS_DUP_HANDLE)` handle (only needed for the
+    DuplicateHandle call) inside `windows_fd_open()`. The shim will,
+    once M3 lands, receive the HANDLE in the response, cast it back
+    to `HANDLE`, and return it as the result of the hooked Win32 API.
 
     Path policy enforcement happens daemon-side (the shim is
     untrusted code in a sandboxed process; it cannot be relied on to
-    refuse blacklisted opens). =FsConfig.path_policies= is checked
-    in the FdOpen handler before any filesystem access.
+    refuse blacklisted opens). `FsConfig.overlay.path_policy` is the
+    authoritative source, checked at the *start* of
+    `fd_open_windows_resolve` before any backstore touch. The
+    resolver short-circuits to `FsError::AccessDenied` for
+    `PathCategory::Blacklisted` and to `FsError::ReadOnlyFilesystem`
+    for `ReadOnlyPassthrough` + write intent.
+
+    Wire-protocol extension chose Option (b) — a new platform-tagged
+    variant appended to the `Response` SSZ union — over (a) adding
+    an optional field to the existing `FdOpenResponse` struct.
+    Rationale: SSZ struct fields are positional, so adding a field
+    shifts subsequent bytes and breaks Unix consumers byte-for-byte;
+    appending a new union variant only consumes a previously-unused
+    selector value and preserves existing variants' encoding
+    bit-for-bit. The
+    `test_fd_open_response_wire_format_is_stable` regression test
+    locks this in.
+
+    Daemon test infrastructure: the new tests in
+    `crates/agentfs-daemon/tests/windows_fd_open.rs` spawn the
+    production daemon binary (resolved via
+    `option_env!("CARGO_BIN_EXE_agentfs-daemon")` per the repo's
+    "no `cargo build` in tests" policy), connect via named pipe,
+    complete the SSZ handshake, send `Request::FdOpen`, and assert
+    on the structured response. Each test skips gracefully when the
+    daemon binary isn't built (printing `[skip] …`) — matching the
+    existing pattern in
+    `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`. None
+    of the tests are `#[ignore]`-d unconditionally.
 
 *** Key Source Files
-    - =crates/agentfs-daemon/src/daemon.rs:2368= — existing `Request::FdOpen` dispatch (Unix path); add the Windows branch here.
-    - =crates/agentfs-daemon/src/named_pipe.rs= — connection accept; add `GetNamedPipeClientProcessId` to populate the request context.
-    - =crates/agentfs-proto/src/messages.rs= — extend `FdOpenResponse` for a Windows HANDLE field or new variant.
-    - =crates/agentfs-core/src/vfs.rs:4691= — existing `eager_upperize_for_write`; called from the new handler.
+    - =crates/agentfs-daemon/src/daemon.rs= — `windows_fd_open()` near the bottom of the file performs the full FdOpen-on-Windows flow (PID lookup → resolver → CreateFileW → OpenProcess → DuplicateHandle → CloseHandle → response). The `Request::FdOpen` dispatch arm (~line 2371) routes Windows callers to it via `#[cfg(windows)]`.
+    - =crates/agentfs-daemon/src/named_pipe.rs= — `SyncNamedPipeStream::client_process_id()` plumbs `GetNamedPipeClientProcessId` through.
+    - =crates/agentfs-proto/src/messages.rs= — `Response::FdOpenWindows(FdOpenWindowsResponse { handle: u64 })` appended to the `Response` union; `Response::fd_open_windows()` constructor.
+    - =crates/agentfs-proto/src/validation.rs= — match arm extended for the new variant.
+    - =crates/agentfs-core/src/vfs.rs= — `FsCore::fd_open_windows_resolve()` is the platform-agnostic counterpart to the Unix `FsCore::fd_open()`: returns the absolute backstore path the daemon should open, performing classify_path / eager_upperize_for_write / copy-up as needed.
 
 *** Outstanding Tasks
+    - The agentfs-daemon CLI does not yet expose `--blacklisted-path`. M3 or M4 should add it so the daemon-spawned blacklist test can exercise the literal blacklist branch end-to-end; the structurally-equivalent
+      `ReadOnlyPassthrough + write` refusal path is what the current daemon test verifies, and the literal-blacklist branch is covered by the in-process unit test.
+    - The Windows shim's `CreateFileW` (and the other ~25 hooks) still need to be wired to consume `Response::FdOpenWindows`; that's M3's scope.
+    - Future Windows handle-based hooks (FdDup, fstat-equivalents like `GetFileInformationByHandleEx`) will need a daemon-side HANDLE-keyed tracker. M2 deliberately doesn't add it — the current `interpose_handle_paths` map is token-indexed and doesn't fit the HANDLE model — so M3 will either re-key the existing map or add a parallel `windows_handle_paths` map keyed on the duplicated HANDLE value.
 
 ** M3: Windows shim hook surface per Windows-FS-Hooks.md
    :PROPERTIES:

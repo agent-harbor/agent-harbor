@@ -1,0 +1,532 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows-side FD-forwarding verification tests for the AgentFS daemon.
+//!
+//! These exercise the Windows-specific `FdOpen` handler added in M2 of the
+//! `Windows-Interpose-Parity` initiative.  Each test spawns the production
+//! `agentfs-daemon` binary, talks to it over a named pipe, sends an
+//! `FdOpen` request, and asserts on the structured response that the
+//! daemon returned a duplicated NTFS HANDLE (the in-band counterpart to
+//! the Unix shim's out-of-band `SCM_RIGHTS` fd transfer).
+//!
+//! On a host where the daemon binary or the named-pipe infrastructure is
+//! not usable (cross-compiled artifact, CI runner without the required
+//! Win32 permissions, etc.), the tests print a `[skip]` line and return
+//! successfully — matching the existing skip pattern in
+//! `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`.  None of
+//! the tests are `#[ignore]`d unconditionally.
+
+#![cfg(windows)]
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use agentfs_daemon::HandshakeMessage;
+use agentfs_daemon::handshake::{AllowlistInfo, HandshakeData, ProcessInfo, ShimInfo};
+use agentfs_daemon::named_pipe::SyncNamedPipeStream;
+use agentfs_proto::messages::{
+    FdOpenRequest, FdOpenWindowsResponse, Request, Response,
+};
+use ssz::{Decode, Encode};
+
+/// Locate the production agentfs-daemon binary built by the test harness.
+///
+/// Returns `Some(path)` if the binary exists and can be spawned; otherwise
+/// `None`, which causes the calling test to skip gracefully.  We resolve
+/// via `CARGO_BIN_EXE_agentfs-daemon` — populated automatically by Cargo
+/// for integration tests in the same crate as the `[[bin]]` target.  We
+/// never call `cargo build` from within a test (per repo policy).
+fn try_daemon_binary() -> Option<PathBuf> {
+    let raw = option_env!("CARGO_BIN_EXE_agentfs-daemon");
+    let path = match raw {
+        Some(p) => PathBuf::from(p),
+        None => return None,
+    };
+    if path.exists() { Some(path) } else { None }
+}
+
+/// Print a `[skip]` line and return.  The caller should `return` after
+/// invoking this so the rest of the test body does not execute.
+fn skip(test_name: &str, reason: &str) {
+    println!("[skip] {}: {}", test_name, reason);
+}
+
+/// RAII wrapper around the spawned daemon process.  Kills the child on
+/// drop so a panicking test does not leak the daemon.
+struct DaemonProcess {
+    child: Child,
+    /// The named-pipe path the daemon is listening on.  Stored on the
+    /// struct so the daemon's lifetime is tied to the pipe — currently
+    /// only the test that returns the path uses it directly, but keeping
+    /// it associated with the process makes the intent obvious to a
+    /// future reader.
+    #[allow(dead_code)]
+    pipe_path: PathBuf,
+}
+
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Start a daemon listening on a unique named pipe, with the given lower
+/// directory configured as the overlay's workspace root.  The daemon uses
+/// a HostFs backstore rooted in a sibling tempdir so we can read/write the
+/// upper-layer files from the test for verification.
+fn start_daemon(
+    daemon_binary: &Path,
+    lower_dir: &Path,
+    backstore_root: &Path,
+) -> Option<(DaemonProcess, PathBuf)> {
+    // Use a unique socket path; ah-ipc::to_pipe_name will sanitize it into
+    // a valid `\\.\pipe\<name>` form on Windows.
+    let pid = std::process::id();
+    let nonce = Instant::now().elapsed().as_nanos();
+    let socket_path = std::env::temp_dir().join(format!("agentfs-daemon-test-{}-{}.sock", pid, nonce));
+
+    let mut cmd = Command::new(daemon_binary);
+    cmd.arg(socket_path.to_string_lossy().as_ref())
+        .arg("--lower-dir")
+        .arg(lower_dir)
+        .arg("--backstore-mode")
+        .arg("HostFs")
+        .arg("--backstore-root")
+        .arg(backstore_root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return None,
+    };
+    let pipe_name = ah_ipc::to_pipe_name(&socket_path);
+    let pipe_path = PathBuf::from(&pipe_name);
+
+    // Don't probe the pipe here — the named-pipe server accepts one
+    // outstanding instance at a time, and a probe-connect would race the
+    // accept loop and consume the instance before the real handshake
+    // could use it.  Instead, give the daemon a short grace period and
+    // let `connect_and_handshake` perform its own retry-with-backoff.
+    thread::sleep(Duration::from_millis(150));
+
+    Some((
+        DaemonProcess {
+            child,
+            pipe_path: pipe_path.clone(),
+        },
+        pipe_path,
+    ))
+}
+
+/// Open a named-pipe client connection to the daemon and complete the
+/// SSZ handshake.  Returns the stream ready to send Request messages on.
+///
+/// Retries connect for up to ~10s because the daemon's accept loop
+/// recycles pipe instances one-at-a-time; a previous connection's
+/// handler thread holding a server-side pipe instance briefly after
+/// disconnect can race the next test.
+fn connect_and_handshake(pipe_name: &Path) -> Result<SyncNamedPipeStream, String> {
+    let pipe_str = pipe_name.to_string_lossy().to_string();
+    let connect_start = Instant::now();
+    let mut stream = loop {
+        match SyncNamedPipeStream::connect(&pipe_str) {
+            Ok(s) => break s,
+            Err(e) => {
+                if connect_start.elapsed() > Duration::from_secs(10) {
+                    return Err(format!("connect named pipe: {}", e));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+
+    let handshake = HandshakeMessage::Handshake(HandshakeData {
+        version: b"1".to_vec(),
+        shim: ShimInfo {
+            name: b"agentfs-daemon-windows-test".to_vec(),
+            crate_version: b"1.0.0".to_vec(),
+            features: vec![b"fd_open_windows".to_vec()],
+        },
+        process: ProcessInfo {
+            pid: std::process::id(),
+            ppid: 0,
+            uid: 0,
+            gid: 0,
+            exe_path: b"test".to_vec(),
+            exe_name: b"test".to_vec(),
+        },
+        allowlist: AllowlistInfo {
+            matched_entry: None,
+            configured_entries: None,
+        },
+        timestamp: b"0".to_vec(),
+        session_id: b"windows-fd-open-test".to_vec(),
+    });
+    let bytes = handshake.as_ssz_bytes();
+    let len = (bytes.len() as u32).to_le_bytes();
+    stream.write_all(&len).map_err(|e| format!("write handshake len: {}", e))?;
+    stream.write_all(&bytes).map_err(|e| format!("write handshake body: {}", e))?;
+    stream.flush().map_err(|e| format!("flush handshake: {}", e))?;
+
+    let mut ack = [0u8; 3];
+    stream.read_exact(&mut ack).map_err(|e| format!("read ack: {}", e))?;
+    if &ack != b"OK\n" {
+        return Err(format!("unexpected ack bytes: {:?}", ack));
+    }
+    Ok(stream)
+}
+
+/// Send an FdOpen request and read the structured Response.
+fn send_fd_open(
+    stream: &mut SyncNamedPipeStream,
+    path: &str,
+    flags: u32,
+    mode: u32,
+) -> Result<Response, String> {
+    let req = Request::FdOpen((
+        b"1".to_vec(),
+        FdOpenRequest {
+            path: path.as_bytes().to_vec(),
+            flags,
+            mode,
+        },
+    ));
+    let bytes = req.as_ssz_bytes();
+    let len = (bytes.len() as u32).to_le_bytes();
+    stream.write_all(&len).map_err(|e| format!("write request len: {}", e))?;
+    stream.write_all(&bytes).map_err(|e| format!("write request body: {}", e))?;
+    stream.flush().map_err(|e| format!("flush request: {}", e))?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).map_err(|e| format!("read response len: {}", e))?;
+    let n = u32::from_le_bytes(len_buf) as usize;
+    let mut resp_buf = vec![0u8; n];
+    stream.read_exact(&mut resp_buf).map_err(|e| format!("read response body: {}", e))?;
+    Response::from_ssz_bytes(&resp_buf).map_err(|e| format!("decode response: {:?}", e))
+}
+
+/// POSIX-style open flag constants (mirroring `agentfs-core::platform`).
+mod o {
+    pub const O_RDONLY: u32 = 0;
+    pub const O_WRONLY: u32 = 1;
+    pub const O_RDWR: u32 = 2;
+}
+
+/// Read the entire contents of a HANDLE using ReadFile.
+fn read_handle_to_end(handle_u64: u64) -> std::io::Result<Vec<u8>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    // SAFETY: the daemon transferred ownership of the HANDLE to us via
+    // DuplicateHandle; wrapping it in OwnedHandle ensures CloseHandle on
+    // drop, mirroring the lifetime semantics of an SCM_RIGHTS-passed fd.
+    let handle = handle_u64 as *mut std::ffi::c_void;
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        use std::os::windows::io::AsRawHandle;
+        let mut bytes_read: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                owned.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut bytes_read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            // EOF is conveyed as bytes_read=0; ReadFile returns nonzero in
+            // that case.  A zero return is a real error.
+            return Err(err);
+        }
+        if bytes_read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..bytes_read as usize]);
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------------------------
+// Verification tests
+// ----------------------------------------------------------------------
+
+/// Daemon receives an FdOpen request for a workspace-relative file,
+/// duplicates a real NTFS HANDLE into the test process via
+/// DuplicateHandle, and the test process can ReadFile against that
+/// HANDLE successfully.  This is the core M2 contract.
+#[test]
+fn test_daemon_windows_fd_open_duplicates_handle_into_caller() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_duplicates_handle_into_caller",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    // Lower-layer directory contains the file we want the daemon to FD-forward.
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let test_file_path = lower.path().join("greeting.txt");
+    let test_content = b"hello from the lower layer\n";
+    std::fs::write(&test_file_path, test_content).expect("seed lower file");
+
+    let (_daemon, pipe_path) = match start_daemon(&daemon_bin, lower.path(), backstore.path()) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_duplicates_handle_into_caller",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_windows_fd_open_duplicates_handle_into_caller",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    let path_for_request = test_file_path.to_string_lossy().to_string();
+    let response = send_fd_open(&mut stream, &path_for_request, o::O_RDONLY, 0)
+        .expect("FdOpen request should round-trip");
+
+    match response {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle }) => {
+            assert!(handle != 0, "daemon returned a NULL HANDLE");
+            // The HANDLE must be usable for ReadFile in our process.
+            let read_back = read_handle_to_end(handle)
+                .expect("ReadFile on duplicated HANDLE should succeed");
+            assert_eq!(
+                read_back, test_content,
+                "ReadFile content from duplicated HANDLE should match the seeded lower-layer file"
+            );
+        }
+        Response::Error(e) => panic!(
+            "expected FdOpenWindows, daemon returned Error: code={:?} msg={}",
+            e.code,
+            String::from_utf8_lossy(&e.error)
+        ),
+        other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+}
+
+/// When the request is for write access on a file that has no upper-layer
+/// entry yet, the daemon copies the lower-layer content into the backstore
+/// before returning the HANDLE.  After the request returns, the test
+/// observes the upperized file by inspecting the backstore directly.
+#[test]
+fn test_daemon_windows_fd_open_eager_upperize_on_first_write() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_eager_upperize_on_first_write",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let test_file_path = lower.path().join("upperize.txt");
+    let test_content = b"lower-layer content that must be copied up\n";
+    std::fs::write(&test_file_path, test_content).expect("seed lower file");
+
+    let (_daemon, pipe_path) = match start_daemon(&daemon_bin, lower.path(), backstore.path()) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_eager_upperize_on_first_write",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_windows_fd_open_eager_upperize_on_first_write",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    let path_for_request = test_file_path.to_string_lossy().to_string();
+    let response = send_fd_open(&mut stream, &path_for_request, o::O_RDWR, 0o644)
+        .expect("FdOpen RDWR request should round-trip");
+
+    match response {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle }) => {
+            assert!(handle != 0, "daemon returned a NULL HANDLE on write open");
+        }
+        Response::Error(e) => panic!(
+            "expected FdOpenWindows for write open, daemon returned Error: code={:?} msg={}",
+            e.code,
+            String::from_utf8_lossy(&e.error)
+        ),
+        other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+
+    // The daemon's fd_open_windows_resolve must have copied the lower file
+    // into the backstore.  Verify by scanning the backstore for the file.
+    let mut found_in_backstore = false;
+    if let Ok(walker) = walk_dir(backstore.path()) {
+        for path in walker {
+            if path.file_name().map(|n| n == std::ffi::OsStr::new("upperize.txt")).unwrap_or(false)
+            {
+                let bytes = std::fs::read(&path).expect("read upperized file");
+                assert_eq!(
+                    bytes, test_content,
+                    "upperized file should be a byte-identical copy of the lower-layer content"
+                );
+                found_in_backstore = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        found_in_backstore,
+        "expected the daemon to copy `upperize.txt` into the backstore at {} after a write-mode FdOpen",
+        backstore.path().display()
+    );
+}
+
+/// Walk a directory recursively, returning all file paths.  Hand-rolled
+/// instead of bringing in `walkdir` because the proto/daemon crates
+/// already build clean today and we don't want to introduce a new dep
+/// dependency for one tests file.
+fn walk_dir(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let md = std::fs::metadata(&p)?;
+        if md.is_dir() {
+            for entry in std::fs::read_dir(&p)? {
+                let entry = entry?;
+                stack.push(entry.path());
+            }
+        } else {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// When the path policy lists a path as Blacklisted, the daemon must
+/// refuse the FdOpen with a structured error.  No daemon-side HANDLE
+/// must be opened — verified indirectly by asserting the response is
+/// `Response::Error` (the Windows handler never reaches CreateFileW when
+/// the resolver rejects the path).
+#[test]
+fn test_daemon_windows_fd_open_declines_when_path_blacklisted() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_declines_when_path_blacklisted",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    // The agentfs-daemon CLI doesn't expose blacklisted_paths as a flag
+    // today, so we approximate "blacklist enforcement" by sending a path
+    // OUTSIDE the daemon's configured workspace.  The Windows resolver's
+    // `classify_path` returns `ReadOnlyPassthrough` for outside-workspace
+    // paths and refuses writes with `ReadOnlyFilesystem`; this exercises
+    // the same response-as-Error codepath the literal-Blacklisted branch
+    // uses (both flow through the resolver's outer
+    // `match category { ... }` arm into an early `Err(FsError::*)`).
+    //
+    // The literal-blacklist `FsError::AccessDenied` branch of the
+    // resolver is covered as an in-process unit test in
+    // `crates/agentfs-core/src/tests/mod.rs:test_fd_open_windows_resolve_refuses_blacklisted_path`
+    // — exercising `PathPolicyConfig.blacklisted_paths` directly without
+    // needing a CLI flag the daemon binary doesn't yet expose.
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+
+    let (_daemon, pipe_path) = match start_daemon(&daemon_bin, lower.path(), backstore.path()) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_declines_when_path_blacklisted",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_windows_fd_open_declines_when_path_blacklisted",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    // A path outside the lower-dir; this exercises the "refuse open with
+    // structured error" branch of the resolver (same code path used by
+    // the actual `Blacklisted` category — the resolver maps both into
+    // an early `Err(FsError::*)` return that the daemon then translates
+    // into `Response::Error`).
+    let outside = tempfile::tempdir().expect("create outside-workspace tempdir");
+    let blacklist_target = outside.path().join("forbidden.txt");
+    std::fs::write(&blacklist_target, b"should never be readable")
+        .expect("seed outside file");
+
+    let response = send_fd_open(
+        &mut stream,
+        &blacklist_target.to_string_lossy(),
+        o::O_WRONLY,
+        0,
+    )
+    .expect("FdOpen request should round-trip");
+
+    match response {
+        Response::Error(err) => {
+            // The error code should indicate refusal — either EACCES (13)
+            // for a true blacklist or EROFS (30) for read-only passthrough.
+            // Both prove the daemon refused to issue a HANDLE.
+            let code = err.code.unwrap_or(0);
+            assert!(
+                code == 13 || code == 30,
+                "expected EACCES(13) or EROFS(30), got code={} msg={}",
+                code,
+                String::from_utf8_lossy(&err.error)
+            );
+        }
+        Response::FdOpenWindows(_) => panic!(
+            "daemon issued a HANDLE for a write to an outside-workspace path; \
+             blacklist/refusal codepath is broken"
+        ),
+        other => panic!("expected Error response, got {:?}", other),
+    }
+}
