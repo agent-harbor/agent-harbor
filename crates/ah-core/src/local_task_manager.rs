@@ -3601,6 +3601,42 @@ mod tests {
         }
     }
 
+    struct IsolatedAhHome {
+        _dir: tempfile::TempDir,
+        _guard: EnvVarGuard,
+    }
+
+    impl IsolatedAhHome {
+        fn new(test_name: &str) -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("ah-core-{test_name}-"))
+                .tempdir()
+                .expect("create isolated AH_HOME");
+            let ah_home = dir.path().to_str().expect("isolated AH_HOME path should be utf8");
+            Self {
+                _guard: EnvVarGuard::new("AH_HOME", Some(ah_home)),
+                _dir: dir,
+            }
+        }
+    }
+
+    async fn isolated_local_task_manager(
+        test_name: &str,
+    ) -> (IsolatedAhHome, super::GenericLocalTaskManager) {
+        let ah_home = IsolatedAhHome::new(test_name);
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                mcp_config_path: None,
+                recording_disabled: false,
+            },
+            None,
+        )
+        .await
+        .expect("create local task manager");
+        (ah_home, manager)
+    }
+
     #[test]
     fn pty_line_extractor_splits_lines_and_strips_ansi() {
         let mut log = TestLog::new("pty_line_extractor_splits_lines_and_strips_ansi");
@@ -4109,16 +4145,8 @@ mod tests {
     async fn stop_task_sends_interrupt_only() {
         let mut log = TestLog::new("stop_task_sends_interrupt_only");
 
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            None,
-        )
-        .await
-        .expect("create local task manager");
+        let (_ah_home, manager) =
+            isolated_local_task_manager("stop_task_sends_interrupt_only").await;
 
         let session_id = "interrupt-only-session".to_string();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -4157,16 +4185,8 @@ mod tests {
     async fn clear_task_sends_terminate_then_kill() {
         let mut log = TestLog::new("clear_task_sends_terminate_then_kill");
 
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            None,
-        )
-        .await
-        .expect("create local task manager");
+        let (_ah_home, manager) =
+            isolated_local_task_manager("clear_task_sends_terminate_then_kill").await;
 
         let session_id = "clear-session".to_string();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -6114,16 +6134,8 @@ mod tests {
         use crate::task_manager::StartingPoint;
         use ah_domain_types::AgentSoftwareBuild;
 
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            None,
-        )
-        .await
-        .expect("create local task manager");
+        let (_ah_home, manager) =
+            isolated_local_task_manager("prepare_session_returns_populated_prepared_session").await;
 
         let cwd = std::env::current_dir().expect("current_dir");
         let starting_point = StartingPoint::RepositoryBranch {
@@ -6186,16 +6198,8 @@ mod tests {
         use crate::task_manager::StartingPoint;
         use ah_domain_types::AgentSoftwareBuild;
 
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            None,
-        )
-        .await
-        .expect("create local task manager");
+        let (_ah_home, manager) =
+            isolated_local_task_manager("prepare_session_rejects_multi_session").await;
 
         let cwd = std::env::current_dir().expect("current_dir");
         let starting_point = StartingPoint::RepositoryBranch {
@@ -6244,16 +6248,10 @@ mod tests {
     async fn register_external_session_records_session_visible_in_initial_tasks() {
         use ah_domain_types::AgentSoftwareBuild;
 
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            None,
+        let (_ah_home, manager) = isolated_local_task_manager(
+            "register_external_session_records_session_visible_in_initial_tasks",
         )
-        .await
-        .expect("create local task manager");
+        .await;
 
         let agent_choice = AgentChoice {
             agent: AgentSoftwareBuild {

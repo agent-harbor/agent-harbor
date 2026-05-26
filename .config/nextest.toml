@@ -520,3 +520,25 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(ide-e2e-vim)'
 test-group = 'ide-vim-e2e'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Some E2E binaries still perform nested Cargo invocations to build helper
+# binaries or inspect dependency graphs. Coordinate them with the existing
+# nested-cargo group after broader PTY/editor overrides so full-suite runs do
+# not time out while waiting on Cargo's package/build locks.
+filter = '''
+package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
+| package(ah-daemon) & binary(no_mux_in_daemon)
+'''
+test-group = 'nested-cargo'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.single.overrides]]
+# Keep focused runs aligned with default scheduling for helper-building E2E
+# binaries that invoke nested Cargo.
+filter = '''
+package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
+| package(ah-daemon) & binary(no_mux_in_daemon)
+'''
+test-group = 'nested-cargo'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
