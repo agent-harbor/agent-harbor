@@ -22,6 +22,7 @@
 pub mod connection;
 pub mod error_map;
 pub mod hooks;
+pub mod nt_hooks;
 
 use once_cell::sync::OnceCell;
 use std::sync::Mutex;
