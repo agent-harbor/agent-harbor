@@ -23,6 +23,10 @@ use tracing::info;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::{Context, Result, anyhow};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use fs2::FileExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::fs::{File, OpenOptions};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Child, Command, Stdio};
@@ -344,6 +348,8 @@ impl FuseHarness {
     }
 
     pub fn ensure_mounted(&self, spec: &BackstoreSpec) -> Result<AgentfsFuseStatusData> {
+        let _mount_lock = acquire_mount_lock_for_path(&self.mount_point)?;
+
         if self.client.socket_exists() {
             if let Ok(status) = self.client.status_agentfs_fuse() {
                 if AgentfsFuseState::from_code(status.state) == AgentfsFuseState::Running {
@@ -514,6 +520,8 @@ impl FuseHarness {
     }
 
     pub fn prepare_repo(&self, label: &str) -> Result<FuseRepoGuard> {
+        let mount_lock = acquire_mount_lock_for_path(&self.mount_point)?;
+
         if !self.repo_root.exists() {
             create_dir_resilient(&self.repo_root).with_context(|| {
                 format!(
@@ -529,6 +537,7 @@ impl FuseHarness {
         Ok(FuseRepoGuard {
             path: dir,
             mount_point: self.mount_point.clone(),
+            _mount_lock: mount_lock,
         })
     }
 }
@@ -577,9 +586,43 @@ fn create_dir_resilient(path: &Path) -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn acquire_mount_lock_for_path(mount_point: &Path) -> Result<File> {
+    let lock_dir = std::env::temp_dir().join("agent-harbor-agentfs-fuse-locks");
+    create_dir_resilient(&lock_dir)
+        .with_context(|| format!("failed to create AgentFS lock dir {}", lock_dir.display()))?;
+    let lock_path = lock_dir.join(format!(
+        "{}.lock",
+        hex_encode(mount_point.as_os_str().as_encoded_bytes())
+    ));
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open AgentFS lock {}", lock_path.display()))?;
+    lock_file
+        .lock_exclusive()
+        .with_context(|| format!("failed to lock AgentFS mount {}", mount_point.display()))?;
+    Ok(lock_file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct FuseRepoGuard {
     path: PathBuf,
     mount_point: PathBuf,
+    _mount_lock: File,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -597,5 +640,45 @@ impl Drop for FuseRepoGuard {
                 tracing::warn!(path = %self.path.display(), error = %err, "failed to cleanup AgentFS repo");
             }
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn mount_lock_is_exclusive_for_same_mount_point() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let mount_point = temp_dir.path().join("agentfs-mount");
+        let first_lock = acquire_mount_lock_for_path(&mount_point).expect("first mount lock");
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mount_point_for_thread = mount_point.clone();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).expect("started signal");
+            let second_lock =
+                acquire_mount_lock_for_path(&mount_point_for_thread).expect("second mount lock");
+            acquired_tx.send(()).expect("acquired signal");
+            release_rx.recv().expect("release signal");
+            drop(second_lock);
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(1)).expect("lock contender started");
+        assert!(
+            acquired_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "second lock acquisition must block while the first lock is held"
+        );
+
+        drop(first_lock);
+        acquired_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second lock acquired after first lock was released");
+        release_tx.send(()).expect("release second lock");
+        handle.join().expect("lock contender thread");
     }
 }

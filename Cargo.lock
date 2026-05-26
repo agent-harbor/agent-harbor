@@ -6717,6 +6717,7 @@ dependencies = [
  "chrono",
  "ci-skip-tracker",
  "clap",
+ "fs2",
  "libc",
  "regex",
  "serial_test",
