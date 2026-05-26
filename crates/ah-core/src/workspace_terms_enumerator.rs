@@ -18,7 +18,7 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -26,6 +26,14 @@ use fst::{IntoStreamer, Streamer, automaton::Automaton};
 use futures::StreamExt;
 use thiserror::Error;
 use tokio::runtime::{Builder as TokioBuilder, Handle};
+use tokio::task::AbortHandle;
+
+/// Upper bound for how long `Drop` is willing to wait for an in-flight
+/// indexer to terminate. See [`Threading-Model`] rule (3) — `Drop` must
+/// never block forever; on timeout we emit a `tracing::warn!` and move on.
+///
+/// [`Threading-Model`]: ../../../specs/Internal/Threading-Model.md
+const INDEXER_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 
 use crate::workspace_files_enumerator::{
     RepositoryError, RepositoryFile, WorkspaceFilesEnumerator,
@@ -212,10 +220,28 @@ struct TermsState {
 }
 
 /// Default implementation backed by `ah_repo::VcsRepo`.
+///
+/// # Threading model
+///
+/// Each call to [`Self::new`] or [`Self::request_refresh`] spawns a single
+/// indexing worker via [`Self::spawn_refresh`]. There are two spawn paths
+/// (a tokio task when a runtime is current, a dedicated OS thread otherwise);
+/// both are annotated with `ah-thread:` blocks per
+/// `specs/Internal/Threading-Model.md`. The handles for the most recent
+/// worker are owned by [`Self::indexing_task`] / [`Self::indexing_thread`]
+/// and torn down by [`Drop::drop`].
 pub struct DefaultWorkspaceTermsEnumerator {
     files_enumerator: Arc<dyn WorkspaceFilesEnumerator>,
     max_terms: usize,
     state: Arc<RwLock<TermsState>>,
+    /// Abort handle for the most recently spawned tokio indexer task, when
+    /// the current-runtime spawn path was taken. Aborted on `Drop` so the
+    /// task does not outlive the enumerator under nextest leak detection.
+    indexing_task: Mutex<Option<AbortHandle>>,
+    /// JoinHandle for the most recently spawned `std::thread` indexer, when
+    /// the fallback spawn path was taken (no current tokio runtime). Joined
+    /// on `Drop` with a bounded timeout (see [`INDEXER_DROP_TIMEOUT`]).
+    indexing_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl DefaultWorkspaceTermsEnumerator {
@@ -225,6 +251,8 @@ impl DefaultWorkspaceTermsEnumerator {
             files_enumerator,
             max_terms: DEFAULT_MAX_TERMS,
             state: Arc::new(RwLock::new(TermsState::default())),
+            indexing_task: Mutex::new(None),
+            indexing_thread: Mutex::new(None),
         };
         enumerator.spawn_refresh();
         enumerator
@@ -262,9 +290,45 @@ impl DefaultWorkspaceTermsEnumerator {
         };
 
         if let Ok(handle) = Handle::try_current() {
-            handle.spawn(indexing_future);
+            // ah-thread:
+            //   purpose:     build the workspace prefix-search index off the
+            //                UI / request thread so the TUI stays responsive
+            //                while the FST is constructed.
+            //   alternatives: synchronous build on first lookup was rejected
+            //                because a cold large repo (>100k files) would
+            //                stall the first keystroke by seconds.
+            //   lifetime:    one-shot per refresh request; exits as soon as
+            //                `build_index` returns and the shared `state`
+            //                guard is updated.
+            //   termination: aborted on Drop via `indexing_task`. The tokio
+            //                runtime would normally reap the task at
+            //                shutdown, but storing an `AbortHandle` makes
+            //                ownership explicit and prevents nextest's
+            //                leak detector from flagging the task when
+            //                multiple enumerators are constructed within
+            //                a single test process.
+            //   spec:        specs/Internal/Threading-Model.md
+            let join_handle = handle.spawn(indexing_future);
+            *self.indexing_task.lock().expect("lock poisoned") = Some(join_handle.abort_handle());
         } else {
-            std::thread::spawn(move || {
+            // ah-thread:
+            //   purpose:     same as the tokio-task branch — build the index
+            //                without blocking the caller. Used when no tokio
+            //                runtime is current (CLI bootstrap paths and
+            //                unit tests that are not `#[tokio::test]`).
+            //   alternatives: synchronous build rejected for the same reason
+            //                as the tokio branch; reusing a global static
+            //                runtime rejected to avoid forcing a process-
+            //                wide tokio dependency on every embedder.
+            //   lifetime:    one-shot per refresh request; builds a fresh
+            //                current-thread runtime, drives the future, and
+            //                returns.
+            //   termination: joined on Drop via `indexing_thread` with a
+            //                5-second timeout (then `tracing::warn!`). See
+            //                INDEXER_DROP_TIMEOUT and rule (3) of
+            //                specs/Internal/Threading-Model.md.
+            //   spec:        specs/Internal/Threading-Model.md
+            let join_handle = std::thread::spawn(move || {
                 if let Ok(runtime) = TokioBuilder::new_current_thread().enable_all().build() {
                     runtime.block_on(indexing_future);
                 } else {
@@ -275,6 +339,7 @@ impl DefaultWorkspaceTermsEnumerator {
                     ));
                 }
             });
+            *self.indexing_thread.lock().expect("lock poisoned") = Some(join_handle);
         }
     }
 
@@ -291,6 +356,53 @@ impl DefaultWorkspaceTermsEnumerator {
             std::thread::sleep(Duration::from_millis(25));
         }
         false
+    }
+}
+
+impl Drop for DefaultWorkspaceTermsEnumerator {
+    /// Tear down the background indexer owned by this enumerator.
+    ///
+    /// * The tokio-task branch is aborted immediately; the runtime will reap
+    ///   the task at its next poll.
+    /// * The `std::thread` branch is joined with a bounded wait
+    ///   ([`INDEXER_DROP_TIMEOUT`]). If the worker is still alive at the
+    ///   deadline we emit a `tracing::warn!` and leak it rather than block
+    ///   the dropping thread forever — `Drop` must never hang the process.
+    ///
+    /// See `specs/Internal/Threading-Model.md` for the full convention.
+    fn drop(&mut self) {
+        if let Some(abort) = self
+            .indexing_task
+            .lock()
+            .expect("lock poisoned")
+            .take()
+        {
+            abort.abort();
+        }
+
+        if let Some(join_handle) = self
+            .indexing_thread
+            .lock()
+            .expect("lock poisoned")
+            .take()
+        {
+            let deadline = Instant::now() + INDEXER_DROP_TIMEOUT;
+            // Poll the thread for completion — there is no public API to
+            // join with a timeout on a `std::thread::JoinHandle`, so we
+            // mirror the polling cadence used by `wait_until_ready`.
+            while !join_handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if join_handle.is_finished() {
+                let _ = join_handle.join();
+            } else {
+                tracing::warn!(
+                    timeout_secs = INDEXER_DROP_TIMEOUT.as_secs(),
+                    "DefaultWorkspaceTermsEnumerator: background indexer did not \
+                     finish within timeout on Drop; leaking the worker thread"
+                );
+            }
+        }
     }
 }
 
