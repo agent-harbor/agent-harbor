@@ -105,6 +105,7 @@
         ../resources
         ../specs
         ../vendor/agent-client-protocol-schema
+        ../ide-plugins/vscode/package.json
       ];
 
       # Conditionally include webui CSR assets when they exist (built by CI before `nix build`).

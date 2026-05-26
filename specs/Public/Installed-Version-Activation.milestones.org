@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Home Manager and NixOS switch proofs are complete; add dotfiles validation and Darwin runtime proof before completion.
+  :next_steps: M2 Home Manager and NixOS switch proofs are complete; commit the local package-build fixes, rerun the dotfiles validation target, then add Darwin runtime proof before completion.
   :last_updated: 2026-05-26
   :current_milestone: M2 (in progress)
-  :executive_summary: Specs define installed-version activation; package gates use maintained Docker, Incus, VM, or host base artifacts.
+  :executive_summary: Specs define installed-version activation; Nix switch proofs pass, and local dotfiles validation target is implemented but still needs a committed package-build rerun.
   :END:
 
 * Introduction
@@ -251,6 +251,10 @@
     - test_name: nixpkgs_package_exports_same_activation_contract
       description: Verifies the nixpkgs fork package and module expose the same activation behavior as the in-repo flake.
       status: completed
+    - test_name: local_dotfiles_agent_harbor_build_uses_tier2_installed_version_contract
+      description: Builds Agent Harbor from the committed local checkout with `git+file:`, evaluates the user's dotfiles NixOS host with `AH_DEV_STORE_PATH` and the committed local nixpkgs fork override, and verifies the installed-version activation contract without running a live switch.
+      status: pending
+      evidence: Target `just test-local-dotfiles-agent-harbor-build` was added on 2026-05-26 and failed against committed Agent Harbor `0241c729a` because the committed package build could not complete. After uncommitted package-build fixes, `nix build .#agent-harbor --no-link --print-out-paths` produced `/nix/store/xq55kjvkl9d8sgji7pc36zs31rl5ab07-agent-harbor`, and focused dotfiles evals with `AH_DEV_STORE_PATH=/nix/store/xq55kjvkl9d8sgji7pc36zs31rl5ab07-agent-harbor` plus `--override-input nixpkgs git+file:///home/zahary/blocksense/agent-harbor/nixpkgs?rev=7b5861b0631d88c918b685641ce717bd12f78995` proved package resolution, activation script content, `restartIfChanged=false`, and NixOS toplevel derivation evaluation. The committed-state target must be rerun after those package fixes are committed; no live switch was run.
     - test_name: m2_milestone_and_package_docs_track_nix_activation_contract
       description: Verifies the M2 milestone state stays consistent with the public package activation contract and keeps switch-flow work pending until proven.
       status: completed
@@ -327,6 +331,26 @@
     with `nixos-activation.service`'s cgroup while still using the generic
     `ah daemon activate-installed-version` command.
 
+    The local dotfiles validation target now exists as
+    `just test-local-dotfiles-agent-harbor-build`. It creates unique logs under
+    `target/test-logs/local-dotfiles-agent-harbor-build/`, builds Agent Harbor
+    from a pinned `git+file:` reference to the local checkout, evaluates the
+    user's current-host dotfiles NixOS configuration with
+    `AH_DEV_STORE_PATH=<built store path>`, `--impure`, and a pinned
+    `git+file:` override for the local nixpkgs fork, then asserts package
+    resolution, activation-script content, and snapshot daemon
+    `restartIfChanged=false`. The initial run correctly failed before
+    dotfiles evaluation because committed Agent Harbor `0241c729a` could not
+    build: the package had a stale `fuser` fixed-output hash, and after that
+    was fixed locally, the Nix source fileset was missing
+    `ide-plugins/vscode/package.json`. Focused dirty-tree checks on
+    2026-05-26 proved those package fixes allow the local dotfiles tier-2
+    evals to resolve the built store path and generate the expected activation
+    contract, but the committed-state validation remains pending until a later
+    review accepts and commits the package-build fixes. No `system-switch`,
+    `home-switch`, `deploy-local-ah-build --nix`, `nixos-rebuild switch`, or
+    Darwin switch was run.
+
     M2 remains incomplete until dotfiles-driven end-user validation is done.
     The current coverage now proves Home Manager and NixOS Linux switch flows
     under real Linux service-manager boundaries, but does not yet prove
@@ -351,6 +375,7 @@
     - nix/nixos-modules/ah-user-daemon.nix - NixOS system-wide user daemon activation.
     - nix/nixos-modules/tests/ah-user-daemon-switch-test.nix - NixOS VM-backed system switch-flow integration test.
     - tests/nix-nixos-system-switch - Host runner for the NixOS VM-backed system switch-flow proof.
+    - tests/local-dotfiles-agent-harbor-build.sh - Local dotfiles tier-2 build/eval validation target.
     - nix/darwin-module.nix - nix-darwin activation and LaunchAgent wiring.
     - nix/nixos-modules.nix - System-level NixOS service integration.
     - tests/nix-install-test/docker-test.sh - Existing Nix install container pattern.
@@ -369,7 +394,8 @@
     - [X] Add local evaluation tests for NixOS user-service and Darwin activation scripts.
     - [X] Add a Docker-backed Home Manager test that runs real `home-manager switch`.
     - [X] Add a NixOS VM or Incus system-container test that runs a real system switch.
-    - [ ] Validate against the user's local dotfiles workflow once tests pass.
+    - [ ] Rerun `just test-local-dotfiles-agent-harbor-build` after the package-build fixes are committed.
+    - [ ] Validate against the user's local dotfiles workflow once the committed-state target passes.
 
 ** M3: Native Linux Package Activation
    :PROPERTIES:

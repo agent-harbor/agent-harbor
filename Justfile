@@ -343,6 +343,11 @@ test-nix-home-manager-switch:
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
+# Build/evaluate the user's local dotfiles tier-2 Agent Harbor path without
+# running system-switch, home-switch, or any live activation.
+test-local-dotfiles-agent-harbor-build:
+    {{root-dir}}/tests/local-dotfiles-agent-harbor-build.sh
+
 # Update install.nix with current store path for the local system
 # This updates the default path for the current architecture (or sets to null if not built)
 test-nix-install-update:
