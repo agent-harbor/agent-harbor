@@ -143,13 +143,13 @@ fn session_event_contains_completion_decision_with_depth(
         Ok(SessionEvent::ToolResult(result))
             if result.tool_execution_id == b"start-loop-driver" =>
         {
-            String::from_utf8_lossy(&result.tool_output).contains("DEVELOPMENT_COMPLETE")
+            text_contains_completion_decision(&String::from_utf8_lossy(&result.tool_output))
         }
         Ok(SessionEvent::ToolUse(tool)) if tool.tool_name == b"writeFile" => {
             write_file_args_contain_supervisor_completion(&tool.tool_args)
         }
         Ok(SessionEvent::Log(log)) => {
-            String::from_utf8_lossy(&log.message).contains("Decision: DEVELOPMENT_COMPLETE")
+            text_contains_completion_decision(&String::from_utf8_lossy(&log.message))
         }
         Ok(SessionEvent::SubAgent(sub_agent)) => {
             let inner_json = String::from_utf8_lossy(&sub_agent.inner_event);
@@ -163,6 +163,14 @@ fn session_event_contains_completion_decision_with_depth(
         }
         _ => false,
     }
+}
+
+fn text_contains_completion_decision(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("[DECISION] DEVELOPMENT_COMPLETE")
+            || line.starts_with("Decision: DEVELOPMENT_COMPLETE")
+    })
 }
 
 fn write_file_args_contain_supervisor_completion(tool_args: &[u8]) -> bool {
@@ -212,6 +220,23 @@ async fn read_history_summary(
     let total = body["total_count"].as_u64().unwrap_or(events.len() as u64) as usize;
     let contains_marker = events.iter().any(session_event_contains_completion_decision);
     Some((total, contains_marker))
+}
+
+async fn task_is_completed(http: &reqwest::Client, api_url: &str, task_id: &str) -> bool {
+    let resp = match http.get(format!("{api_url}/tasks/{task_id}")).send().await {
+        Ok(resp) => resp,
+        Err(_) => return false,
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+
+    resp.json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|body| body.get("status").and_then(|status| status.as_str()).map(str::to_string))
+        .as_deref()
+        == Some("completed")
 }
 
 async fn read_history_count_with_retry(
@@ -280,7 +305,7 @@ fn completion_detection_accepts_decision_evidence_and_rejects_prompt_options() {
 
     let marker_event = serde_json::to_value(SessionEvent::tool_result_with_metrics(
         "runCmd".to_string(),
-        "Loop driver emitted DEVELOPMENT_COMPLETE".to_string(),
+        "[DECISION] DEVELOPMENT_COMPLETE: all milestones complete".to_string(),
         "start-loop-driver".to_string(),
         SessionToolStatus::Completed,
         Some(0),
@@ -291,7 +316,7 @@ fn completion_detection_accepts_decision_evidence_and_rejects_prompt_options() {
     .expect("tool result should serialize");
     let wrong_tool = serde_json::to_value(SessionEvent::tool_result_with_metrics(
         "runCmd".to_string(),
-        "Loop driver emitted DEVELOPMENT_COMPLETE".to_string(),
+        "[DECISION] DEVELOPMENT_COMPLETE: all milestones complete".to_string(),
         "some-other-tool".to_string(),
         SessionToolStatus::Completed,
         Some(0),
@@ -692,6 +717,7 @@ async fn test_recording_replay_pipeline() {
     const PHASE1_TIMEOUT_SECS: u64 = 150;
     let deadline = Instant::now() + Duration::from_secs(PHASE1_TIMEOUT_SECS);
     let mut found_development_complete = false;
+    let mut task_completed = false;
     let mut session_ids: Vec<String> = Vec::new();
     for sid in initial_session_ids {
         if !session_ids.iter().any(|seen| seen == &sid) {
@@ -723,6 +749,8 @@ async fn test_recording_replay_pipeline() {
             }
         }
 
+        task_completed = task_is_completed(&http, &api_url, &task_id).await;
+
         for sid in &session_ids {
             if let Some((count, contains_marker)) = read_history_summary(&http, &api_url, sid).await
             {
@@ -744,7 +772,11 @@ async fn test_recording_replay_pipeline() {
         );
         let signature =
             session_poll_signature(&session_ids, &session_event_counts, &session_statuses);
-        if found_development_complete && enough_sessions && startup_session_completed {
+        if found_development_complete
+            && task_completed
+            && enough_sessions
+            && startup_session_completed
+        {
             if last_poll_signature.as_deref() == Some(signature.as_str()) {
                 let stable_from = stable_since.get_or_insert_with(Instant::now);
                 if stable_from.elapsed() >= SESSION_QUIET_PERIOD {
@@ -758,13 +790,17 @@ async fn test_recording_replay_pipeline() {
         }
         last_poll_signature = Some(signature);
 
-        if !(found_development_complete && enough_sessions && startup_session_completed)
+        if !(found_development_complete
+            && task_completed
+            && enough_sessions
+            && startup_session_completed)
             || stable_since.is_some()
         {
             info!(
-                "Phase 1: Polling... sessions={}, development_complete={}, startup_completed={}, stable_for_ms={}, remaining={:.0}s",
+                "Phase 1: Polling... sessions={}, development_complete={}, task_completed={}, startup_completed={}, stable_for_ms={}, remaining={:.0}s",
                 session_ids.len(),
                 found_development_complete,
+                task_completed,
                 startup_session_completed,
                 stable_since.map(|since| since.elapsed().as_millis()).unwrap_or(0),
                 (deadline - Instant::now()).as_secs_f64()
@@ -783,6 +819,11 @@ async fn test_recording_replay_pipeline() {
         found_development_complete,
         "DEVELOPMENT_COMPLETE not found after {PHASE1_TIMEOUT_SECS}s. Sessions: {:?}, events: {:?}",
         session_ids, session_event_counts
+    );
+    assert!(
+        task_completed,
+        "Task record was not completed after the recording loop driver finished. Sessions: {:?}, events: {:?}, statuses: {:?}",
+        session_ids, session_event_counts, session_statuses
     );
 
     let total_events: usize = session_event_counts.values().sum();
@@ -1264,6 +1305,80 @@ fn find_extended_pipeline_scenario() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/extended-pipeline.yaml")
 }
 
+fn write_extended_pipeline_workspace(workspace_dir: &Path) {
+    const EXTENDED_PIPELINE_MILESTONES: &str = r#"#+TITLE: Auth Database API Feature Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement auth module (M0)
+  :last_updated: 2026-04-07
+  :current_milestone: M0
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement auth, database, and API modules with tests
+  :related_specs: [[file:specs/Public/Feature-Spec.md][Feature-Spec.md]]
+  :END:
+
+  Implement the auth, database, and API endpoint modules as described in the spec.
+
+* Milestones
+
+** M0: Auth Module
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Create src/auth.py with authenticate() and authorize() functions
+    - [ ] Create tests/test_auth.py
+    - [ ] Verify positive and negative auth tests pass
+
+*** Verification
+    - test_name: test_authenticate_valid
+      description: authenticate("valid-token") returns true
+      status: pending
+
+** M1: Database Module
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Create src/database.py with Database.connect() and Database.query()
+    - [ ] Create tests/test_database.py
+    - [ ] Verify connection and query error-path tests pass
+
+*** Verification
+    - test_name: test_query_without_connect
+      description: query before connect raises RuntimeError
+      status: pending
+
+** M2: API Endpoints
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Create src/api.py with handle_request() and health_check()
+    - [ ] Create tests/test_api.py
+    - [ ] Verify auth and API endpoint integration tests pass
+
+*** Verification
+    - test_name: test_handle_request_invalid_token
+      description: invalid token returns 401
+      status: pending
+"#;
+
+    for relative in ["Feature.milestones.org", ".status.org"] {
+        let path = workspace_dir.join(relative);
+        std::fs::write(&path, EXTENDED_PIPELINE_MILESTONES)
+            .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+    }
+}
+
 /// Extended recording + replay test with 3 milestones, review rejection/rework,
 /// and multiple reviewers. Exercises the full long-horizon execution flow.
 ///
@@ -1313,6 +1428,7 @@ async fn test_extended_pipeline_recording() {
 
     let workspace_dir = temp_dir.path().join("workspace");
     copy_dir_recursive(&fixture_path, &workspace_dir).expect("copy fixture");
+    write_extended_pipeline_workspace(&workspace_dir);
     init_git_repo(&workspace_dir).expect("init git");
     setup_local_follower_workspaces(temp_dir.path(), &workspace_dir)
         .expect("configure local follower workspaces");
@@ -1376,6 +1492,10 @@ async fn test_extended_pipeline_recording() {
     );
 
     let task_body: serde_json::Value = resp.json().await.unwrap();
+    let task_id = task_body["task_id"]
+        .as_str()
+        .expect("Task response should include task_id")
+        .to_string();
     let initial_session_ids: Vec<String> = task_body["session_ids"]
         .as_array()
         .unwrap_or(&vec![])
@@ -1397,10 +1517,12 @@ async fn test_extended_pipeline_recording() {
     let mut session_statuses: HashMap<String, String> = HashMap::new();
     let mut found_development_complete = false;
     let start_time = Instant::now();
-    let deadline = start_time + Duration::from_secs(120);
+    const EXTENDED_PIPELINE_TIMEOUT: Duration = Duration::from_secs(240);
+    let deadline = start_time + EXTENDED_PIPELINE_TIMEOUT;
     let mut last_poll_signature: Option<String> = None;
     let mut stable_since: Option<Instant> = None;
-    const MIN_EXPECTED_SESSIONS: usize = 5;
+    let mut task_completed = false;
+    const MIN_EXPECTED_SESSIONS: usize = 19;
     const SESSION_QUIET_PERIOD: Duration = Duration::from_millis(1500);
 
     while Instant::now() < deadline {
@@ -1426,6 +1548,8 @@ async fn test_extended_pipeline_recording() {
             }
         }
 
+        task_completed = task_is_completed(&http, &api_url, &task_id).await;
+
         // Check all known sessions for the marker in historical event data.
         for sid in &session_ids {
             if let Some((count, contains_marker)) = read_history_summary(&http, &api_url, sid).await
@@ -1445,7 +1569,11 @@ async fn test_extended_pipeline_recording() {
         );
         let signature =
             session_poll_signature(&session_ids, &session_event_counts, &session_statuses);
-        if found_development_complete && enough_sessions && startup_session_completed {
+        if found_development_complete
+            && task_completed
+            && enough_sessions
+            && startup_session_completed
+        {
             if last_poll_signature.as_deref() == Some(signature.as_str()) {
                 let stable_from = stable_since.get_or_insert_with(Instant::now);
                 if stable_from.elapsed() >= SESSION_QUIET_PERIOD {
@@ -1460,9 +1588,10 @@ async fn test_extended_pipeline_recording() {
         last_poll_signature = Some(signature);
 
         info!(
-            "Phase 1: Polling... sessions={}, development_complete={}, startup_completed={}, stable_for_ms={}, remaining={:.0}s",
+            "Phase 1: Polling... sessions={}, development_complete={}, task_completed={}, startup_completed={}, stable_for_ms={}, remaining={:.0}s",
             session_ids.len(),
             found_development_complete,
+            task_completed,
             startup_session_completed,
             stable_since.map(|since| since.elapsed().as_millis()).unwrap_or(0),
             (deadline - Instant::now()).as_secs_f64()
@@ -1496,12 +1625,47 @@ async fn test_extended_pipeline_recording() {
 
     assert!(
         found_development_complete,
-        "DEVELOPMENT_COMPLETE not found after 120s. Sessions: {:?}, events: {:?}, statuses: {:?}",
+        "DEVELOPMENT_COMPLETE not found after {:?}. Sessions: {:?}, events: {:?}, statuses: {:?}",
+        EXTENDED_PIPELINE_TIMEOUT, session_ids, session_event_counts, session_statuses
+    );
+    assert!(
+        task_completed,
+        "Task record was not completed before replay shutdown. Sessions: {:?}, events: {:?}, statuses: {:?}",
         session_ids, session_event_counts, session_statuses
+    );
+    let m2_decision_path = workspace_dir
+        .join(".ah")
+        .join("loop-state")
+        .join("agent-outputs")
+        .join("m2_supervisor_decision.json");
+    let m2_decision: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&m2_decision_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", m2_decision_path.display())),
+    )
+    .unwrap_or_else(|error| panic!("parse {}: {error}", m2_decision_path.display()));
+    assert_eq!(
+        m2_decision.get("decision").and_then(|value| value.as_str()),
+        Some("DEVELOPMENT_COMPLETE"),
+        "M2 supervisor must be the source of the terminal development-complete decision"
     );
 
     // Phase 2: Stop and verify
     info!("Phase 2: Shutting down");
+    for sid in &session_ids {
+        let resp = http
+            .post(format!("{}/sessions/{}/stop", api_url, sid))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("POST /sessions/{sid}/stop failed to send: {e}"));
+        assert!(
+            resp.status().is_success(),
+            "POST /sessions/{}/stop returned {}",
+            sid,
+            resp.status()
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+
     for handle in &server_abort_handles {
         handle.abort();
     }

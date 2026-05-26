@@ -86,12 +86,18 @@ function normalizeScenarioRolePart(value: string): string {
     .replace(/^_+|_+$/g, '');
 }
 
-function milestoneScenarioRole(role: string, milestone: Milestone): string {
-  return `${normalizeScenarioRolePart(role)}_${normalizeScenarioRolePart(milestone.id)}`;
+function milestoneScenarioRole(role: string, milestone: Milestone, iteration?: number): string {
+  const base = `${normalizeScenarioRolePart(role)}_${normalizeScenarioRolePart(milestone.id)}`;
+  return iteration === undefined ? base : `${base}_iter${iteration}`;
 }
 
-function reviewerScenarioRole(reviewerType: string, milestone: Milestone): string {
-  return `reviewer_${normalizeScenarioRolePart(reviewerType)}_${normalizeScenarioRolePart(milestone.id)}`;
+function reviewerScenarioRole(
+  reviewerType: string,
+  milestone: Milestone,
+  iteration?: number,
+): string {
+  const base = `reviewer_${normalizeScenarioRolePart(reviewerType)}_${normalizeScenarioRolePart(milestone.id)}`;
+  return iteration === undefined ? base : `${base}_iter${iteration}`;
 }
 
 function parseAcpCmdForScenarioRole(
@@ -820,7 +826,11 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     // Create task
     const taskRequest = this.createTaskRequest(context, 'implementation', prompt, {
-      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole('implementation', milestone),
+      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole(
+        'implementation',
+        milestone,
+        context.state.iteration,
+      ),
     });
 
     if (recorder) {
@@ -930,7 +940,11 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     // Create task
     const taskRequest = this.createTaskRequest(context, 'coordinator', prompt, {
-      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole('coordinator', milestone),
+      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole(
+        'coordinator',
+        milestone,
+        context.state.iteration,
+      ),
     });
 
     if (recorder) {
@@ -1067,7 +1081,11 @@ export class PlanningStrategy implements ExecutionStrategy {
     // Create task
     const taskRequest = this.createTaskRequest(context, 'reviewer', prompt, {
       reviewerType,
-      [INTERNAL_SCENARIO_ROLE_KEY]: reviewerScenarioRole(reviewerType, milestone),
+      [INTERNAL_SCENARIO_ROLE_KEY]: reviewerScenarioRole(
+        reviewerType,
+        milestone,
+        context.state.iteration,
+      ),
     });
 
     if (recorder) {
@@ -1190,7 +1208,11 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     // Create task
     const taskRequest = this.createTaskRequest(context, 'supervisor', prompt, {
-      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole('supervisor', milestone),
+      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole(
+        'supervisor',
+        milestone,
+        context.state.iteration,
+      ),
     });
 
     if (recorder) {
@@ -1414,7 +1436,11 @@ export class PlanningStrategy implements ExecutionStrategy {
     });
 
     const taskRequest = this.createTaskRequest(context, 'synthesizer', synthPrompt, {
-      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole('synthesizer', completedMilestone),
+      [INTERNAL_SCENARIO_ROLE_KEY]: milestoneScenarioRole(
+        'synthesizer',
+        completedMilestone,
+        context.state.iteration,
+      ),
     });
 
     if (recorder) {

@@ -12,12 +12,12 @@
 #   Phase 6:  Implementation (M0, attempt 2) — applies fixes
 #   Phase 7:  Coordinator (M0, attempt 2) — selects code_quality reviewer
 #   Phase 8:  Reviewer (M0, attempt 2) — approves
-#   Phase 9:  Supervisor (M0) — CONTINUE_DEVELOPMENT (move to M1)
+#   Phase 9:  Supervisor (M0) — MILESTONE_COMPLETE (move to M1)
 #   Phase 10: Implementation (M1) — database module
 #   Phase 11: Coordinator (M1) — selects code_quality + security reviewers
 #   Phase 12: Reviewer code_quality (M1) — approves
 #   Phase 13: Reviewer security (M1) — approves
-#   Phase 14: Supervisor (M1) — CONTINUE_DEVELOPMENT (move to M2)
+#   Phase 14: Supervisor (M1) — MILESTONE_COMPLETE (move to M2)
 #   Phase 15: Implementation (M2) — API endpoints
 #   Phase 16: Coordinator (M2) — selects code_quality reviewer
 #   Phase 17: Reviewer (M2) — approves
@@ -34,15 +34,39 @@ server:
   roles:
     manager_agent:
       llmApiStyle: anthropic
-    implementation:
+    implementation_m0_iter0:
       llmApiStyle: anthropic
-    coordinator:
+    implementation_m0_iter1:
       llmApiStyle: anthropic
-    reviewer_code_quality:
+    implementation_m1_iter2:
       llmApiStyle: anthropic
-    reviewer_security:
+    implementation_m2_iter3:
       llmApiStyle: anthropic
-    supervisor:
+    coordinator_m0_iter0:
+      llmApiStyle: anthropic
+    coordinator_m0_iter1:
+      llmApiStyle: anthropic
+    coordinator_m1_iter2:
+      llmApiStyle: anthropic
+    coordinator_m2_iter3:
+      llmApiStyle: anthropic
+    reviewer_code_quality_m0_iter0:
+      llmApiStyle: anthropic
+    reviewer_code_quality_m0_iter1:
+      llmApiStyle: anthropic
+    reviewer_code_quality_m1_iter2:
+      llmApiStyle: anthropic
+    reviewer_security_m1_iter2:
+      llmApiStyle: anthropic
+    reviewer_code_quality_m2_iter3:
+      llmApiStyle: anthropic
+    supervisor_m0_iter0:
+      llmApiStyle: anthropic
+    supervisor_m0_iter1:
+      llmApiStyle: anthropic
+    supervisor_m1_iter2:
+      llmApiStyle: anthropic
+    supervisor_m2_iter3:
       llmApiStyle: anthropic
 
 timeline:
@@ -68,7 +92,7 @@ timeline:
   # Phase 2: Implementation Agent — M0 (Auth Module)
   # =============================================================
 
-  - role: implementation
+  - role: implementation_m0_iter0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -76,7 +100,7 @@ timeline:
               Starting M0 (Auth Module). Deliverables: src/auth.py with authenticate()
               and authorize() functions, plus tests. Implementing now.
 
-  - role: implementation
+  - role: implementation_m0_iter0
     agentToolUse:
       toolName: writeFile
       args:
@@ -94,7 +118,7 @@ timeline:
               """Check if user has access to the resource."""
               return user_id != "" and resource != ""
 
-  - role: implementation
+  - role: implementation_m0_iter0
     agentToolUse:
       toolName: writeFile
       args:
@@ -111,20 +135,20 @@ timeline:
           def test_authorize_valid():
               assert authorize("user-1", "/api/data") is True
 
-  - role: implementation
+  - role: implementation_m0_iter0
     llmResponse:
       - assistant:
           - relativeTime: 100
             content: |
               Files created. Running tests.
 
-  - role: implementation
+  - role: implementation_m0_iter0
     agentToolUse:
       toolName: runCmd
       args:
         cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_auth.py -v'
 
-  - role: implementation
+  - role: implementation_m0_iter0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -132,14 +156,14 @@ timeline:
               Tests pass. M0 auth module ready for review:
               - src/auth.py: authenticate() and authorize() implemented
               - tests/test_auth.py: 2 test cases passing
-  - role: implementation
+  - role: implementation_m0_iter0
     complete: true
 
   # =============================================================
   # Phase 3: Coordinator Agent — M0 Review Assignment
   # =============================================================
 
-  - role: coordinator
+  - role: coordinator_m0_iter0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -149,14 +173,25 @@ timeline:
 
               Outcome: request_reviews
               Reviewers: [{"type": "code_quality", "priority": "normal", "reason": "New auth module needs quality review"}]
-  - role: coordinator
+  - role: coordinator_m0_iter0
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m0_coordinator_output.json'
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "M0 auth module should receive a code-quality review.",
+            "abandoned": false
+          }
+  - role: coordinator_m0_iter0
     complete: true
 
   # =============================================================
   # Phase 4: Code Quality Reviewer — M0 Review (REJECTION)
   # =============================================================
 
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m0_iter0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -176,14 +211,26 @@ timeline:
               Fixes: ["Add error handling for None/invalid token types in authenticate()", "Add negative test cases for invalid inputs"]
               Blocking issues: ["Missing error handling in authenticate() could cause runtime crashes"]
               Comments: The core structure is good but missing error handling is a blocking concern.
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m0_iter0
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m0_reviewer_code_quality_output.json'
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": ["Missing error handling in authenticate() could cause runtime crashes"],
+            "warnings": ["Add negative tests for invalid tokens and empty authorization inputs"]
+          }
+  - role: reviewer_code_quality_m0_iter0
     complete: true
 
   # =============================================================
   # Phase 5: Supervisor Agent — M0 Decision (Rework)
   # =============================================================
 
-  - role: supervisor
+  - role: supervisor_m0_iter0
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -195,14 +242,24 @@ timeline:
               Decision: CONTINUE_DEVELOPMENT
               Reasoning: Fix the missing error handling in authenticate() and add
               negative test cases as recommended by the reviewer. Then re-submit for review.
-  - role: supervisor
+  - role: supervisor_m0_iter0
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m0_supervisor_decision.json'
+        content: |
+          {
+            "decision": "CONTINUE_DEVELOPMENT",
+            "reasoning": "M0 has blocking code-quality feedback that must be fixed before advancing."
+          }
+  - role: supervisor_m0_iter0
     complete: true
 
   # =============================================================
   # Phase 6: Implementation Agent — M0 (Attempt 2, Fixes)
   # =============================================================
 
-  - role: implementation
+  - role: implementation_m0_iter1
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -210,7 +267,7 @@ timeline:
               Addressing reviewer feedback: adding error handling for None/invalid
               token types in authenticate() and negative test cases.
 
-  - role: implementation
+  - role: implementation_m0_iter1
     agentToolUse:
       toolName: writeFile
       args:
@@ -232,7 +289,7 @@ timeline:
                   return False
               return True
 
-  - role: implementation
+  - role: implementation_m0_iter1
     agentToolUse:
       toolName: writeFile
       args:
@@ -267,27 +324,27 @@ timeline:
           def test_authorize_empty_resource():
               assert authorize("user-1", "") is False
 
-  - role: implementation
+  - role: implementation_m0_iter1
     agentToolUse:
       toolName: runCmd
       args:
         cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_auth.py -v'
 
-  - role: implementation
+  - role: implementation_m0_iter1
     llmResponse:
       - assistant:
           - relativeTime: 100
             content: |
               Fixes applied. Error handling added to authenticate(), negative tests added.
               All 6 tests pass. Re-submitting for review.
-  - role: implementation
+  - role: implementation_m0_iter1
     complete: true
 
   # =============================================================
   # Phase 7: Coordinator Agent — M0 Review Assignment (Attempt 2)
   # =============================================================
 
-  - role: coordinator
+  - role: coordinator_m0_iter1
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -297,14 +354,25 @@ timeline:
 
               Outcome: request_reviews
               Reviewers: [{"type": "code_quality", "priority": "high", "reason": "Rework after rejection — verify fixes"}]
-  - role: coordinator
+  - role: coordinator_m0_iter1
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m0_coordinator_output.json'
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "M0 rework needs code-quality verification before milestone completion.",
+            "abandoned": false
+          }
+  - role: coordinator_m0_iter1
     complete: true
 
   # =============================================================
   # Phase 8: Code Quality Reviewer — M0 Review (Attempt 2, APPROVAL)
   # =============================================================
 
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m0_iter1
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -324,14 +392,26 @@ timeline:
               Fixes: []
               Blocking issues: []
               Comments: All previous concerns addressed. Error handling is solid.
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m0_iter1
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m0_reviewer_code_quality_output.json'
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": ["Verified authenticate() rejects None tokens", "Verified negative auth tests were added"],
+            "blockingIssues": [],
+            "warnings": []
+          }
+  - role: reviewer_code_quality_m0_iter1
     complete: true
 
   # =============================================================
   # Phase 9: Supervisor Agent — M0 Decision (Advance to M1)
   # =============================================================
 
-  - role: supervisor
+  - role: supervisor_m0_iter1
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -339,16 +419,26 @@ timeline:
               M0 (Auth Module) re-review: approved. Error handling fixes verified.
               Advancing to M1 (Database Module).
 
-              Decision: CONTINUE_DEVELOPMENT
+              Decision: MILESTONE_COMPLETE
               Reasoning: M0 approved after rework. Next milestone: M1 (Database Module).
-  - role: supervisor
+  - role: supervisor_m0_iter1
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m0_supervisor_decision.json'
+        content: |
+          {
+            "decision": "MILESTONE_COMPLETE",
+            "reasoning": "M0 approved after rework. Advance to M1."
+          }
+  - role: supervisor_m0_iter1
     complete: true
 
   # =============================================================
   # Phase 10: Implementation Agent — M1 (Database Module)
   # =============================================================
 
-  - role: implementation
+  - role: implementation_m1_iter2
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -356,7 +446,7 @@ timeline:
               Starting M1 (Database Module). Deliverables: src/database.py with
               connect() and query() functions, plus tests.
 
-  - role: implementation
+  - role: implementation_m1_iter2
     agentToolUse:
       toolName: writeFile
       args:
@@ -387,7 +477,7 @@ timeline:
                       raise ValueError("Invalid query")
                   return []
 
-  - role: implementation
+  - role: implementation_m1_iter2
     agentToolUse:
       toolName: writeFile
       args:
@@ -420,27 +510,27 @@ timeline:
               with pytest.raises(ValueError):
                   Database("")
 
-  - role: implementation
+  - role: implementation_m1_iter2
     agentToolUse:
       toolName: runCmd
       args:
         cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_database.py -v'
 
-  - role: implementation
+  - role: implementation_m1_iter2
     llmResponse:
       - assistant:
           - relativeTime: 100
             content: |
               M1 complete. Database module with connect() and query(), 4 tests passing.
               Ready for review.
-  - role: implementation
+  - role: implementation_m1_iter2
     complete: true
 
   # =============================================================
   # Phase 11: Coordinator Agent — M1 Review Assignment (Two Reviewers)
   # =============================================================
 
-  - role: coordinator
+  - role: coordinator_m1_iter2
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -451,14 +541,25 @@ timeline:
 
               Outcome: request_reviews
               Reviewers: [{"type": "code_quality", "priority": "normal", "reason": "New database module"}, {"type": "security", "priority": "high", "reason": "SQL query handling requires security audit"}]
-  - role: coordinator
+  - role: coordinator_m1_iter2
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m1_coordinator_output.json'
+        content: |
+          {
+            "selectedReviewers": ["code-quality", "security"],
+            "reasoning": "M1 database code requires both quality and security review.",
+            "abandoned": false
+          }
+  - role: coordinator_m1_iter2
     complete: true
 
   # =============================================================
   # Phase 12: Code Quality Reviewer — M1 Review
   # =============================================================
 
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m1_iter2
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -478,14 +579,26 @@ timeline:
               Fixes: []
               Blocking issues: []
               Comments: Well-structured module with proper error handling.
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m1_iter2
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json'
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+  - role: reviewer_code_quality_m1_iter2
     complete: true
 
   # =============================================================
   # Phase 13: Security Reviewer — M1 Review
   # =============================================================
 
-  - role: reviewer_security
+  - role: reviewer_security_m1_iter2
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -503,14 +616,26 @@ timeline:
               Blocking issues: []
               Comments: Security posture is acceptable. SQL parameterization should
               be enforced at the application layer above this module.
-  - role: reviewer_security
+  - role: reviewer_security_m1_iter2
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m1_reviewer_security_output.json'
+        content: |
+          {
+            "reviewerType": "security",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+  - role: reviewer_security_m1_iter2
     complete: true
 
   # =============================================================
   # Phase 14: Supervisor Agent — M1 Decision (Advance to M2)
   # =============================================================
 
-  - role: supervisor
+  - role: supervisor_m1_iter2
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -518,16 +643,26 @@ timeline:
               M1 (Database Module): approved by both code_quality and security reviewers.
               Advancing to M2 (API Endpoints).
 
-              Decision: CONTINUE_DEVELOPMENT
+              Decision: MILESTONE_COMPLETE
               Reasoning: M1 approved by all reviewers. Next milestone: M2 (API Endpoints).
-  - role: supervisor
+  - role: supervisor_m1_iter2
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m1_supervisor_decision.json'
+        content: |
+          {
+            "decision": "MILESTONE_COMPLETE",
+            "reasoning": "M1 approved by all reviewers. Advance to M2."
+          }
+  - role: supervisor_m1_iter2
     complete: true
 
   # =============================================================
   # Phase 15: Implementation Agent — M2 (API Endpoints)
   # =============================================================
 
-  - role: implementation
+  - role: implementation_m2_iter3
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -535,7 +670,7 @@ timeline:
               Starting M2 (API Endpoints). Deliverables: src/api.py with route
               handlers using the auth and database modules, plus tests.
 
-  - role: implementation
+  - role: implementation_m2_iter3
     agentToolUse:
       toolName: writeFile
       args:
@@ -559,7 +694,7 @@ timeline:
               """Return API health status."""
               return {"status": 200, "healthy": True}
 
-  - role: implementation
+  - role: implementation_m2_iter3
     agentToolUse:
       toolName: writeFile
       args:
@@ -588,27 +723,27 @@ timeline:
               result = health_check()
               assert result["healthy"] is True
 
-  - role: implementation
+  - role: implementation_m2_iter3
     agentToolUse:
       toolName: runCmd
       args:
         cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_api.py -v'
 
-  - role: implementation
+  - role: implementation_m2_iter3
     llmResponse:
       - assistant:
           - relativeTime: 100
             content: |
               M2 complete. API endpoints with auth integration, 4 tests passing.
               Ready for review.
-  - role: implementation
+  - role: implementation_m2_iter3
     complete: true
 
   # =============================================================
   # Phase 16: Coordinator Agent — M2 Review Assignment
   # =============================================================
 
-  - role: coordinator
+  - role: coordinator_m2_iter3
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -618,14 +753,25 @@ timeline:
 
               Outcome: request_reviews
               Reviewers: [{"type": "code_quality", "priority": "normal", "reason": "API endpoint integration review"}]
-  - role: coordinator
+  - role: coordinator_m2_iter3
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m2_coordinator_output.json'
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "M2 API integration requires a code-quality review.",
+            "abandoned": false
+          }
+  - role: coordinator_m2_iter3
     complete: true
 
   # =============================================================
   # Phase 17: Code Quality Reviewer — M2 Review
   # =============================================================
 
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m2_iter3
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -645,14 +791,26 @@ timeline:
               Fixes: []
               Blocking issues: []
               Comments: Clean integration layer. All three modules work together correctly.
-  - role: reviewer_code_quality
+  - role: reviewer_code_quality_m2_iter3
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m2_reviewer_code_quality_output.json'
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+  - role: reviewer_code_quality_m2_iter3
     complete: true
 
   # =============================================================
   # Phase 18: Supervisor Agent — Final Decision (DEVELOPMENT_COMPLETE)
   # =============================================================
 
-  - role: supervisor
+  - role: supervisor_m2_iter3
     llmResponse:
       - assistant:
           - relativeTime: 100
@@ -676,7 +834,17 @@ timeline:
               Decision: DEVELOPMENT_COMPLETE
               Reasoning: All milestones (M0, M1, M2) implemented, reviewed, and approved.
               M0 required one rework cycle for error handling. Initiative is complete.
-  - role: supervisor
+  - role: supervisor_m2_iter3
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/loop-state/agent-outputs/m2_supervisor_decision.json'
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "All milestones (M0, M1, M2) implemented, reviewed, and approved."
+          }
+  - role: supervisor_m2_iter3
     complete: true
 
 expect:

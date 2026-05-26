@@ -26,8 +26,8 @@ use crate::state::AppState;
 use ah_core::task_executor::TaskExecutor as _;
 use ah_domain_types::AgentSoftware;
 use ah_local_db::{
-    CreateTaskParams, TaskFilter, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore,
-    TenantContext,
+    CreateTaskParams, TaskFilter, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore,
+    TenantContext, UpdateTaskParams,
 };
 use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
@@ -520,15 +520,36 @@ pub async fn create_task(
             )
             .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
 
+            task_store_db
+                .update(
+                    &TaskId(task_id.clone()),
+                    &UpdateTaskParams {
+                        status: Some("running".to_string()),
+                        workspace_path: None,
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, task_id = %task_id, "Failed to mark task running");
+                    ServerError::Internal(format!("Failed to mark task running: {e}"))
+                })?;
+
             let task_id_for_bg = task_id.clone();
+            let state_for_bg = state.clone();
+            let tenant_ctx_for_bg = tenant_ctx.clone();
             tokio::spawn(async move {
-                match executor.execute(executor_config).await {
+                let final_status = match executor.execute(executor_config).await {
                     Ok(output) => {
                         tracing::info!(
                             task_id = %task_id_for_bg,
                             exit_code = output.exit_code,
                             "AgentHarbor executor completed"
                         );
+                        if output.is_success() {
+                            "completed"
+                        } else {
+                            "failed"
+                        }
                     }
                     Err(e) => {
                         tracing::error!(
@@ -536,7 +557,27 @@ pub async fn create_task(
                             error = %e,
                             "AgentHarbor executor failed"
                         );
+                        "failed"
                     }
+                };
+
+                let task_store = TaskStore::new(state_for_bg.db.pool(), &tenant_ctx_for_bg);
+                if let Err(err) = task_store
+                    .update(
+                        &TaskId(task_id_for_bg.clone()),
+                        &UpdateTaskParams {
+                            status: Some(final_status.to_string()),
+                            workspace_path: None,
+                        },
+                    )
+                    .await
+                {
+                    tracing::error!(
+                        task_id = %task_id_for_bg,
+                        status = final_status,
+                        error = %err,
+                        "Failed to update AgentHarbor task final status"
+                    );
                 }
             });
 

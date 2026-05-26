@@ -537,18 +537,37 @@ export async function collectSessionEvents(
   return new Promise((resolve, reject) => {
     const client = createSSEClient(eventsUrl, { autoReconnect: true });
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
 
     const cleanup = () => {
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);
+        timeoutHandle = null;
       }
       client.close();
     };
 
+    const resolveOnce = (value: SessionEvent[]) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+
+    const rejectOnce = (error: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
     if (timeoutMs) {
       timeoutHandle = setTimeout(() => {
-        cleanup();
-        reject(new Error(`Event collection timed out after ${timeoutMs}ms`));
+        rejectOnce(new Error(`Event collection timed out after ${timeoutMs}ms`));
       }, timeoutMs);
     }
 
@@ -560,14 +579,15 @@ export async function collectSessionEvents(
       if (event.type === 'status') {
         const statusEvent = event;
         if (terminalStates.has(statusEvent.status)) {
-          cleanup();
-          resolve(events);
+          resolveOnce(events);
         }
       }
     });
 
     client.onError((error: Error | undefined) => {
-      console.error('SSE error while collecting events:', error);
+      if (client.isClosed) {
+        rejectOnce(error ?? new Error('SSE connection error while collecting events'));
+      }
     });
 
     client.connect();

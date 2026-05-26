@@ -115,6 +115,8 @@ impl Scenario {
     /// filters events by role. An event is included when:
     /// - it has no role tag (global event, visible to everyone), OR
     /// - its role tag matches `role`, OR
+    /// - `role` has an `_iterN` suffix, no exact role exists in the scenario,
+    ///   and the event role matches the suffix-stripped base role, OR
     /// - `role` is `None` (no filter — backwards compat for single-role scenarios).
     pub fn partition_by_session_start_for_role(&self, role: Option<&str>) -> SessionTimeline<'_> {
         let mut historical = Vec::new();
@@ -122,12 +124,19 @@ impl Scenario {
         let mut session_start: Option<&SessionStartData> = None;
         let mut session_start_meta: Option<&serde_yaml::Value> = None;
         let mut after_boundary = false;
+        let fallback_role = role.and_then(iteration_role_base);
+        let exact_role_exists = role.is_some_and(|filter_role| {
+            self.timeline.iter().any(|tagged| tagged.role.as_deref() == Some(filter_role))
+        });
 
         for tagged in &self.timeline {
             // Check role filter: skip events tagged for a different role.
             if let Some(filter_role) = role {
                 if let Some(ref event_role) = tagged.role {
-                    if event_role != filter_role {
+                    let exact_match = event_role == filter_role;
+                    let fallback_match =
+                        !exact_role_exists && fallback_role == Some(event_role.as_str());
+                    if !exact_match && !fallback_match {
                         continue;
                     }
                 }
@@ -1132,6 +1141,14 @@ pub fn extract_prompt_from_input_content(content: &InputContent) -> Option<Strin
             None
         }
     }
+}
+
+fn iteration_role_base(role: &str) -> Option<&str> {
+    let (base, iteration) = role.rsplit_once("_iter")?;
+    if base.is_empty() || iteration.is_empty() {
+        return None;
+    }
+    iteration.chars().all(|ch| ch.is_ascii_digit()).then_some(base)
 }
 
 pub fn extract_text_from_rich_content_block(block: &RichContentBlock) -> Option<String> {

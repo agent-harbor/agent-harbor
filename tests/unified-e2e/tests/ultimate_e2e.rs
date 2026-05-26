@@ -28,8 +28,10 @@
 
 use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 use ah_domain_types::multi_os::OperatingSystem;
+use ah_rest_api_contract::{SessionEvent, SessionToolStatus};
 use ah_rest_server::fleet_assignment::AvailableHost;
 use ah_scenario_format::Scenario;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info};
@@ -103,12 +105,6 @@ async fn wait_for_follower_pytest_sentinels(workspace: &Path) {
 // SSE helpers
 // =============================================================================
 
-fn bytes_field_to_string(value: &serde_json::Value) -> Option<String> {
-    let arr = value.as_array()?;
-    let bytes: Vec<u8> = arr.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).collect();
-    Some(String::from_utf8_lossy(&bytes).to_string())
-}
-
 async fn read_sse_events(http: &reqwest::Client, events_url: &str) -> String {
     let sse_result =
         tokio::time::timeout(Duration::from_secs(2), http.get(events_url).send()).await;
@@ -125,31 +121,252 @@ async fn read_sse_events(http: &reqwest::Client, events_url: &str) -> String {
     body
 }
 
-fn sse_contains_marker(body: &str, marker: &str) -> bool {
-    for line in body.lines() {
-        if let Some(data) = line.strip_prefix("data: ") {
-            if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
-                for field in &["message", "content"] {
-                    if let Some(msg) = bytes_field_to_string(&event[field]) {
-                        if msg.contains(marker) {
-                            return true;
-                        }
-                    }
-                }
+fn session_event_contains_completion_decision(event: &serde_json::Value) -> bool {
+    session_event_contains_completion_decision_with_depth(event, 0)
+}
+
+fn session_event_contains_completion_decision_with_depth(
+    event: &serde_json::Value,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+
+    match serde_json::from_value::<SessionEvent>(event.clone()) {
+        Ok(SessionEvent::ToolResult(result))
+            if result.tool_execution_id == b"start-loop-driver"
+                && result.status == SessionToolStatus::Completed =>
+        {
+            text_contains_completion_decision(&String::from_utf8_lossy(&result.tool_output))
+        }
+        Ok(SessionEvent::ToolUse(tool)) if tool.tool_name == b"writeFile" => {
+            write_file_args_contain_supervisor_completion(&tool.tool_args)
+        }
+        Ok(SessionEvent::Log(log)) => {
+            text_contains_completion_decision(&String::from_utf8_lossy(&log.message))
+        }
+        Ok(SessionEvent::SubAgent(sub_agent)) => {
+            let inner_json = String::from_utf8_lossy(&sub_agent.inner_event);
+            match serde_json::from_str::<serde_json::Value>(&inner_json) {
+                Ok(inner) => session_event_contains_completion_decision_with_depth(
+                    &inner,
+                    depth.saturating_add(1),
+                ),
+                Err(_) => false,
             }
         }
+        _ => false,
     }
+}
+
+fn text_contains_completion_decision(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("[DECISION] DEVELOPMENT_COMPLETE")
+            || line.starts_with("Decision: DEVELOPMENT_COMPLETE")
+    })
+}
+
+fn write_file_args_contain_supervisor_completion(tool_args: &[u8]) -> bool {
+    let Ok(args) = serde_json::from_slice::<serde_json::Value>(tool_args) else {
+        return false;
+    };
+
+    let Some(path) = args.get("path").and_then(|value| value.as_str()) else {
+        return false;
+    };
+    if !path.ends_with("_supervisor_decision.json") {
+        return false;
+    }
+
+    let Some(content) = args.get("content").and_then(|value| value.as_str()) else {
+        return false;
+    };
+
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|value| {
+            value.get("decision").and_then(|decision| decision.as_str()).map(str::to_string)
+        })
+        .as_deref()
+        == Some("DEVELOPMENT_COMPLETE")
+}
+
+fn workspace_has_development_complete_decision(workspace: &Path) -> bool {
+    let output_dir = workspace.join(".ah/loop-state/agent-outputs");
+    let Ok(entries) = std::fs::read_dir(output_dir) else {
+        return false;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !file_name.ends_with("_supervisor_decision.json") {
+            continue;
+        }
+
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(decision) = serde_json::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+        if decision.get("decision").and_then(|value| value.as_str()) == Some("DEVELOPMENT_COMPLETE")
+        {
+            return true;
+        }
+    }
+
     false
 }
 
-fn sse_data_line_count(body: &str) -> usize {
-    body.lines().filter(|l| l.starts_with("data: ")).count()
+#[test]
+fn completion_detection_rejects_streamed_prompt_options() {
+    let prompt_option_chunk = serde_json::to_value(SessionEvent::tool_result_with_metrics(
+        "runCmd".to_string(),
+        "4. **DEVELOPMENT_COMPLETE**: All milestones are complete".to_string(),
+        "start-loop-driver".to_string(),
+        SessionToolStatus::Started,
+        None,
+        None,
+        None,
+        42,
+    ))
+    .expect("prompt option chunk should serialize");
+    let completed_prompt_option_chunk =
+        serde_json::to_value(SessionEvent::tool_result_with_metrics(
+            "runCmd".to_string(),
+            "4. **DEVELOPMENT_COMPLETE**: All milestones are complete".to_string(),
+            "start-loop-driver".to_string(),
+            SessionToolStatus::Completed,
+            Some(0),
+            None,
+            None,
+            43,
+        ))
+        .expect("completed prompt option chunk should serialize");
+    let terminal_chunk = serde_json::to_value(SessionEvent::tool_result_with_metrics(
+        "runCmd".to_string(),
+        "[DECISION] DEVELOPMENT_COMPLETE: all work finished".to_string(),
+        "start-loop-driver".to_string(),
+        SessionToolStatus::Completed,
+        Some(0),
+        None,
+        None,
+        44,
+    ))
+    .expect("terminal chunk should serialize");
+
+    assert!(!session_event_contains_completion_decision(
+        &prompt_option_chunk
+    ));
+    assert!(!session_event_contains_completion_decision(
+        &completed_prompt_option_chunk
+    ));
+    assert!(session_event_contains_completion_decision(&terminal_chunk));
+}
+
+#[test]
+fn completion_detection_requires_exact_supervisor_decision() {
+    let milestone_complete = serde_json::to_value(SessionEvent::tool_use(
+        "writeFile".to_string(),
+        serde_json::json!({
+            "path": ".ah/loop-state/agent-outputs/m0_supervisor_decision.json",
+            "content": "{\n  \"decision\": \"MILESTONE_COMPLETE\",\n  \"reasoning\": \"Next option is DEVELOPMENT_COMPLETE after all milestones.\"\n}\n"
+        })
+        .to_string(),
+        "writeFile-0".to_string(),
+        SessionToolStatus::Started,
+        42,
+    ))
+    .expect("milestone decision should serialize");
+    let development_complete = serde_json::to_value(SessionEvent::tool_use(
+        "writeFile".to_string(),
+        serde_json::json!({
+            "path": ".ah/loop-state/agent-outputs/m1_supervisor_decision.json",
+            "content": "{\n  \"decision\": \"DEVELOPMENT_COMPLETE\",\n  \"reasoning\": \"All milestones finished.\"\n}\n"
+        })
+        .to_string(),
+        "writeFile-1".to_string(),
+        SessionToolStatus::Started,
+        43,
+    ))
+    .expect("development decision should serialize");
+
+    assert!(!session_event_contains_completion_decision(
+        &milestone_complete
+    ));
+    assert!(session_event_contains_completion_decision(
+        &development_complete
+    ));
+}
+
+async fn read_history_summary(
+    http: &reqwest::Client,
+    api_url: &str,
+    session_id: &str,
+) -> Option<(usize, bool)> {
+    let resp = http
+        .get(format!(
+            "{}/sessions/{}/events/history?limit=200",
+            api_url, session_id
+        ))
+        .send()
+        .await
+        .ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let body = resp.json::<serde_json::Value>().await.ok()?;
+    let events = body["events"].as_array()?;
+    let total = body["total_count"].as_u64().unwrap_or(events.len() as u64) as usize;
+    let contains_marker = events.iter().any(session_event_contains_completion_decision);
+    Some((total, contains_marker))
+}
+
+async fn task_is_completed(http: &reqwest::Client, api_url: &str, task_id: &str) -> bool {
+    let resp = match http.get(format!("{api_url}/tasks/{task_id}")).send().await {
+        Ok(resp) => resp,
+        Err(_) => return false,
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+
+    resp.json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|body| body.get("status").and_then(|status| status.as_str()).map(str::to_string))
+        .as_deref()
+        == Some("completed")
+}
+
+fn session_poll_signature(
+    session_ids: &[String],
+    event_counts: &HashMap<String, usize>,
+    session_statuses: &HashMap<String, String>,
+) -> String {
+    let mut ids = session_ids.to_vec();
+    ids.sort();
+    let mut counts: Vec<_> = event_counts.iter().map(|(id, count)| (id.clone(), *count)).collect();
+    counts.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut statuses: Vec<_> = session_statuses
+        .iter()
+        .map(|(id, status)| (id.clone(), status.clone()))
+        .collect();
+    statuses.sort_by(|a, b| a.0.cmp(&b.0));
+    format!("{ids:?}:{counts:?}:{statuses:?}")
 }
 
 /// Parse SSE data lines and count events by their JSON `type` field.
 #[allow(dead_code)]
-fn sse_event_type_counts(body: &str) -> std::collections::HashMap<String, usize> {
-    let mut counts = std::collections::HashMap::new();
+fn sse_event_type_counts(body: &str) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
     for line in body.lines() {
         if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
@@ -448,7 +665,23 @@ async fn test_ultimate_e2e() {
         .as_str()
         .expect("Response must include task_id")
         .to_string();
-    info!("Task created: id={}", task_id);
+    let initial_session_ids: Vec<String> = resp_body["session_ids"]
+        .as_array()
+        .expect("Response must include session_ids")
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !initial_session_ids.is_empty(),
+        "Task response should include at least the startup session"
+    );
+    let startup_session_id = initial_session_ids[0].clone();
+    info!(
+        "Task created: id={}, startup_session={}, initial_sessions={}",
+        task_id,
+        startup_session_id,
+        initial_session_ids.len()
+    );
 
     // =========================================================================
     // Layer 1: SSE Event Stream — poll for sessions and DEVELOPMENT_COMPLETE
@@ -457,21 +690,30 @@ async fn test_ultimate_e2e() {
     tokio::time::sleep(Duration::from_secs(5)).await;
 
     const DEVELOPMENT_COMPLETE_TIMEOUT: Duration = Duration::from_secs(180);
+    const MIN_EXPECTED_SESSIONS: usize = 8;
+    const SESSION_QUIET_PERIOD: Duration = Duration::from_millis(1500);
     let deadline = Instant::now() + DEVELOPMENT_COMPLETE_TIMEOUT;
     let mut found_development_complete = false;
-    let mut session_ids: Vec<String> = Vec::new();
-    let mut session_event_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut task_completed = false;
+    let mut session_ids = initial_session_ids;
+    let mut session_event_counts: HashMap<String, usize> = HashMap::new();
+    let mut session_statuses: HashMap<String, String> = HashMap::new();
+    let mut last_poll_signature: Option<String> = None;
+    let mut stable_since: Option<Instant> = None;
 
-    while Instant::now() < deadline && !found_development_complete {
+    while Instant::now() < deadline {
         if let Ok(resp) = http.get(format!("{}/sessions", api_url)).send().await {
             if let Ok(body) = resp.json::<serde_json::Value>().await {
                 if let Some(items) = body["items"].as_array() {
                     for item in items {
                         if let Some(id) = item["id"].as_str() {
-                            if !session_ids.contains(&id.to_string()) {
+                            if !session_ids.iter().any(|seen| seen == id) {
                                 info!("Discovered session: {}", id);
                                 session_ids.push(id.to_string());
+                            }
+                            if let Some(status) = item["status"].as_str() {
+                                session_statuses
+                                    .insert(id.to_string(), status.to_ascii_lowercase());
                             }
                         }
                     }
@@ -479,23 +721,63 @@ async fn test_ultimate_e2e() {
             }
         }
 
+        task_completed = task_is_completed(&http, &api_url, &task_id).await;
+
         for sid in &session_ids {
-            let body =
-                read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
-            if !body.is_empty() {
-                session_event_counts.insert(sid.clone(), sse_data_line_count(&body));
-                if sse_contains_marker(&body, "DEVELOPMENT_COMPLETE") {
-                    info!("Found DEVELOPMENT_COMPLETE in session {}", sid);
+            if let Some((count, contains_marker)) = read_history_summary(&http, &api_url, sid).await
+            {
+                session_event_counts.insert(sid.clone(), count);
+                if contains_marker && !found_development_complete {
+                    info!("Found DEVELOPMENT_COMPLETE evidence in session {}", sid);
                     found_development_complete = true;
                 }
             }
         }
 
-        if !found_development_complete {
+        let enough_sessions = session_ids.len() >= MIN_EXPECTED_SESSIONS;
+        let startup_session_completed = matches!(
+            session_statuses.get(&startup_session_id).map(String::as_str),
+            Some("completed")
+        );
+        let workspace_completion_decision =
+            workspace_has_development_complete_decision(&orch.workspace_dir);
+        let signature =
+            session_poll_signature(&session_ids, &session_event_counts, &session_statuses);
+        if found_development_complete
+            && task_completed
+            && enough_sessions
+            && startup_session_completed
+            && workspace_completion_decision
+        {
+            if last_poll_signature.as_deref() == Some(signature.as_str()) {
+                let stable_from = stable_since.get_or_insert_with(Instant::now);
+                if stable_from.elapsed() >= SESSION_QUIET_PERIOD {
+                    break;
+                }
+            } else {
+                stable_since = Some(Instant::now());
+            }
+        } else {
+            stable_since = None;
+        }
+        last_poll_signature = Some(signature);
+
+        if !(found_development_complete
+            && task_completed
+            && enough_sessions
+            && startup_session_completed
+            && workspace_completion_decision)
+            || stable_since.is_some()
+        {
             info!(
-                "Polling... sessions={}, remaining={:.0}s",
+                "Polling... sessions={}, development_complete={}, task_completed={}, startup_completed={}, workspace_complete={}, stable_for_ms={}, remaining={:.0}s",
                 session_ids.len(),
-                (deadline - Instant::now()).as_secs_f64()
+                found_development_complete,
+                task_completed,
+                startup_session_completed,
+                workspace_completion_decision,
+                stable_since.map(|since| since.elapsed().as_millis()).unwrap_or(0),
+                deadline.saturating_duration_since(Instant::now()).as_secs_f64()
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -510,9 +792,37 @@ async fn test_ultimate_e2e() {
     );
 
     assert!(
+        session_ids.len() >= MIN_EXPECTED_SESSIONS,
+        "Expected at least {MIN_EXPECTED_SESSIONS} sessions before teardown, got {}. Sessions: {:?}, statuses: {:?}",
+        session_ids.len(),
+        session_ids,
+        session_statuses
+    );
+
+    assert!(
+        matches!(
+            session_statuses.get(&startup_session_id).map(String::as_str),
+            Some("completed")
+        ),
+        "Startup session {startup_session_id} did not complete before teardown. Statuses: {:?}",
+        session_statuses
+    );
+
+    assert!(
+        workspace_has_development_complete_decision(&orch.workspace_dir),
+        "Workspace did not contain a supervisor DEVELOPMENT_COMPLETE decision before teardown"
+    );
+
+    assert!(
         found_development_complete,
-        "DEVELOPMENT_COMPLETE not found after {:?}. Sessions: {:?}, events: {:?}",
-        DEVELOPMENT_COMPLETE_TIMEOUT, session_ids, session_event_counts
+        "DEVELOPMENT_COMPLETE not found after {:?}. Sessions: {:?}, events: {:?}, statuses: {:?}",
+        DEVELOPMENT_COMPLETE_TIMEOUT, session_ids, session_event_counts, session_statuses
+    );
+
+    assert!(
+        task_completed,
+        "Task record was not completed after the loop driver finished. Sessions: {:?}, events: {:?}, statuses: {:?}",
+        session_ids, session_event_counts, session_statuses
     );
 
     let total_events: usize = session_event_counts.values().sum();
@@ -530,8 +840,7 @@ async fn test_ultimate_e2e() {
     );
 
     // --- SSE event type analysis ---
-    let mut all_event_type_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut all_event_type_counts: HashMap<String, usize> = HashMap::new();
     for sid in &session_ids {
         let body = read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
         let counts = sse_event_type_counts(&body);
@@ -1427,6 +1736,21 @@ async fn test_ultimate_e2e() {
     );
     info!("  Evidence:  {}", orch.dump_dir.display());
     info!("=================================");
+
+    for sid in &session_ids {
+        let resp = http
+            .post(format!("{}/sessions/{}/stop", api_url, sid))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("POST /sessions/{sid}/stop failed to send: {e}"));
+        assert!(
+            resp.status().is_success(),
+            "POST /sessions/{}/stop returned {}",
+            sid,
+            resp.status()
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(5500)).await;
 
     orch.cleanup().await;
 }
