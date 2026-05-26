@@ -59,6 +59,7 @@
     ./ah-observability.nix
     ./ah-admin-api.nix
     ./ah-webui.nix
+    ./ah-user-daemon.nix
     ./spire-server.nix
     ./spire-agent.nix
   ];

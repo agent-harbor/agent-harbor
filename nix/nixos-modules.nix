@@ -6,6 +6,7 @@
 # This module exports:
 # - nixosModules.agent-harbor: NixOS service modules for Agent Harbor
 # - nixosModules.default: Same as agent-harbor (convenience alias)
+# - darwinModules.agent-harbor: nix-darwin service module for Agent Harbor
 # - checks.ah-access-point-test: NixOS VM test for the access point service
 
 { inputs, ... }:
@@ -25,6 +26,12 @@
       ah-load-balancer = import ./nixos-modules/ah-load-balancer.nix;
       ah-autoscaler = import ./nixos-modules/ah-autoscaler.nix;
       ah-observability = import ./nixos-modules/ah-observability.nix;
+      ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix;
+    };
+
+    darwinModules = {
+      agent-harbor = import ./darwin-module.nix;
+      default = import ./darwin-module.nix;
     };
 
     homeManagerModules = {

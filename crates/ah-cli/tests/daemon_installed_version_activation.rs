@@ -500,6 +500,266 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
 }
 
 #[test]
+fn nixos_module_switch_does_not_restart_live_user_daemon() {
+    let mut log = TestLog::new("nixos_module_switch_does_not_restart_live_user_daemon");
+    let repo = repo_root();
+    let module_path = repo.join("nix/nixos-modules/ah-user-daemon.nix");
+    assert_nix_file_parses(&module_path, &mut log, "nixos_user_daemon_module_parse");
+
+    let eval = Command::new("nix-instantiate")
+        .current_dir(&repo)
+        .arg("--eval")
+        .arg("--json")
+        .arg("--strict")
+        .arg("--expr")
+        .arg(NIXOS_USER_DAEMON_EVAL_EXPR)
+        .output()
+        .expect("run nix-instantiate --eval on NixOS user daemon module");
+    write_output(&mut log, "nixos_user_daemon_eval", &eval);
+    assert!(
+        eval.status.success(),
+        "NixOS user daemon module structural eval failed; {}",
+        log.failure_hint()
+    );
+    let evaluated: Value = serde_json::from_slice(&eval.stdout).expect("parse NixOS eval JSON");
+    let activation_script = evaluated["activation"].as_str().unwrap_or_default();
+    assert_contains_all(
+        "NixOS user activation script",
+        activation_script,
+        &[
+            "/nix/store/hash-nix/bin/nix-store --add-root \"/home/test/.local/state/agent-harbor/nix-gcroots/daemon-hash-agent-harbor\" --indirect --realise /nix/store/hash-agent-harbor",
+            "export AH_ACTIVATION_STORE=\"/home/test/.local/state/agent-harbor/activation-store\"",
+            "export AH_RUNTIME_ROOT=/nix/store/hash-agent-harbor",
+            "export AH_RUNTIME_ROOT_CHANNEL=nix",
+            "export AH_RUNTIME_GC_ROOT=\"/home/test/.local/state/agent-harbor/nix-gcroots/daemon-hash-agent-harbor\"",
+            "export AH_NIX_GC_ROOTS_DIR=\"/home/test/.local/state/agent-harbor/nix-gcroots\"",
+            "export AH_NIX_STORE_BIN=/nix/store/hash-nix/bin/nix-store",
+            "/nix/store/hash-agent-harbor/bin/ah daemon activate-installed-version",
+            "--installed-version-dir /nix/store/hash-agent-harbor",
+            "--storage-mode external-immutable",
+            "--runtime-channel nix",
+            "--activation-store \"/home/test/.local/state/agent-harbor/activation-store\"",
+            "--runtime-pin \"/home/test/.local/state/agent-harbor/nix-gcroots/daemon-hash-agent-harbor\"",
+        ],
+        &log,
+    );
+    assert!(
+        !activation_script.contains("activate-root")
+            && !activation_script.contains("--runtime-root")
+            && !activation_script.contains("--runtime-gc-root"),
+        "NixOS user activation script should not expose old public command or flags: {activation_script}; {}",
+        log.failure_hint()
+    );
+
+    let service = &evaluated["service"];
+    assert_eq!(
+        service["restartIfChanged"],
+        false,
+        "NixOS user service should not restart live daemon generations on package path changes; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service["serviceConfig"]["ExecStart"],
+        "/nix/store/hash-agent-harbor/bin/ah daemon serve",
+        "NixOS user service ExecStart should use package ah; {}",
+        log.failure_hint()
+    );
+    let service_env = service["environment"].as_object().expect("NixOS user service environment");
+    for (name, expected) in [
+        (
+            "AH_ACTIVATION_STORE",
+            "/home/test/.local/state/agent-harbor/activation-store",
+        ),
+        ("AH_RUNTIME_ROOT", "/nix/store/hash-agent-harbor"),
+        ("AH_RUNTIME_ROOT_CHANNEL", "nix"),
+        (
+            "AH_RUNTIME_GC_ROOT",
+            "/home/test/.local/state/agent-harbor/nix-gcroots/daemon-hash-agent-harbor",
+        ),
+        (
+            "AH_NIX_GC_ROOTS_DIR",
+            "/home/test/.local/state/agent-harbor/nix-gcroots",
+        ),
+        ("AH_NIX_STORE_BIN", "/nix/store/hash-nix/bin/nix-store"),
+        ("AH_BIN", "/nix/store/hash-agent-harbor/bin/ah"),
+    ] {
+        assert_eq!(
+            service_env.get(name).and_then(Value::as_str),
+            Some(expected),
+            "NixOS user service environment missing {name}; {}",
+            log.failure_hint()
+        );
+    }
+
+    let module_index = read_repo("nix/nixos-modules/default.nix");
+    assert!(
+        module_index.contains("./ah-user-daemon.nix"),
+        "default NixOS module set should import ah-user-daemon; {}",
+        log.failure_hint()
+    );
+    let exports = read_repo("nix/nixos-modules.nix");
+    assert!(
+        exports.contains("ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix"),
+        "flake module exports should expose ah-user-daemon; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
+    let mut log = TestLog::new("darwin_activation_uses_launch_agent_without_rust_nix_logic");
+    let repo = repo_root();
+    let module_path = repo.join("nix/darwin-module.nix");
+    assert_nix_file_parses(&module_path, &mut log, "darwin_module_parse");
+
+    let eval = Command::new("nix-instantiate")
+        .current_dir(&repo)
+        .arg("--eval")
+        .arg("--json")
+        .arg("--strict")
+        .arg("--expr")
+        .arg(DARWIN_EVAL_EXPR)
+        .output()
+        .expect("run nix-instantiate --eval on Darwin module");
+    write_output(&mut log, "darwin_eval", &eval);
+    assert!(
+        eval.status.success(),
+        "Darwin module structural eval failed; {}",
+        log.failure_hint()
+    );
+    let evaluated: Value = serde_json::from_slice(&eval.stdout).expect("parse Darwin eval JSON");
+    let activation_script = evaluated["activation"].as_str().unwrap_or_default();
+    let activation_names =
+        evaluated["activationNames"].as_array().expect("Darwin activation attr names");
+    assert!(
+        activation_names.iter().any(|entry| entry.as_str() == Some("launchd")),
+        "Darwin activation must attach to nix-darwin's executed launchd activation fragment; {}",
+        log.failure_hint()
+    );
+    assert!(
+        !activation_names
+            .iter()
+            .any(|entry| entry.as_str() == Some("agentHarborActivateInstalledVersion")),
+        "Darwin activation must not use an arbitrary system.activationScripts attr that nix-darwin will not execute; {}",
+        log.failure_hint()
+    );
+    assert_contains_all(
+        "nix-darwin activation script",
+        activation_script,
+        &[
+            "mkdir -p \"/Users/test/Library/Application Support/Agent Harbor/activation-store\" \"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots\" \"/Users/test/Library/Logs/Agent Harbor\"",
+            "chown -R test:staff \"/Users/test/Library/Application Support/Agent Harbor/activation-store\"",
+            "/nix/store/hash-nix/bin/nix-store --add-root \"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots/daemon-hash-agent-harbor\" --indirect --realise /nix/store/hash-agent-harbor",
+            "export AH_ACTIVATION_STORE=\"/Users/test/Library/Application Support/Agent Harbor/activation-store\"",
+            "export AH_RUNTIME_ROOT=/nix/store/hash-agent-harbor",
+            "export AH_RUNTIME_ROOT_CHANNEL=nix",
+            "export AH_RUNTIME_GC_ROOT=\"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots/daemon-hash-agent-harbor\"",
+            "export AH_NIX_GC_ROOTS_DIR=\"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots\"",
+            "export AH_NIX_STORE_BIN=/nix/store/hash-nix/bin/nix-store",
+            "export AH_DAEMON_PID_FILE=\"/Users/test/Library/Application Support/Agent Harbor/daemon.pid\"",
+            "/nix/store/hash-agent-harbor/bin/ah daemon activate-installed-version",
+            "--installed-version-dir /nix/store/hash-agent-harbor",
+            "--storage-mode external-immutable",
+            "--runtime-channel nix",
+            "--activation-store \"/Users/test/Library/Application Support/Agent Harbor/activation-store\"",
+            "--runtime-pin \"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots/daemon-hash-agent-harbor\"",
+            "--pid-file \"/Users/test/Library/Application Support/Agent Harbor/daemon.pid\"",
+        ],
+        &log,
+    );
+    assert!(
+        !activation_script.contains("activate-root")
+            && !activation_script.contains("--runtime-root")
+            && !activation_script.contains("--runtime-gc-root"),
+        "Darwin activation script should not expose old public command or flags: {activation_script}; {}",
+        log.failure_hint()
+    );
+
+    let launch_agent = &evaluated["launchAgent"];
+    let service_config = &launch_agent["serviceConfig"];
+    assert_eq!(
+        service_config["ProgramArguments"],
+        serde_json::json!([
+            "/run/current-system/sw/bin/ah",
+            "daemon",
+            "serve",
+            "--pid-file",
+            "/Users/test/Library/Application Support/Agent Harbor/daemon.pid",
+        ]),
+        "LaunchAgent should execute package ah directly; {}",
+        log.failure_hint()
+    );
+    assert!(
+        !service_config["ProgramArguments"]
+            .as_array()
+            .expect("ProgramArguments array")
+            .iter()
+            .any(|entry| entry.as_str().is_some_and(|entry| entry.contains("/nix/store/"))),
+        "LaunchAgent ProgramArguments should stay stable across package store path changes; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service_config["RunAtLoad"],
+        true,
+        "LaunchAgent should load the daemon at login; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service_config["KeepAlive"]["SuccessfulExit"],
+        false,
+        "LaunchAgent should restart failed daemon exits without pretending to be a socket unit; {}",
+        log.failure_hint()
+    );
+    assert!(
+        service_config.get("Sockets").is_none(),
+        "LaunchAgent must not claim launchd socket activation before the daemon consumes launchd sockets; {}",
+        log.failure_hint()
+    );
+    let launch_env = service_config["EnvironmentVariables"]
+        .as_object()
+        .expect("LaunchAgent EnvironmentVariables");
+    for (name, expected) in [
+        (
+            "AH_ACTIVATION_STORE",
+            "/Users/test/Library/Application Support/Agent Harbor/activation-store",
+        ),
+        ("AH_RUNTIME_ROOT_CHANNEL", "nix"),
+        (
+            "AH_NIX_GC_ROOTS_DIR",
+            "/Users/test/Library/Application Support/Agent Harbor/nix-gcroots",
+        ),
+        ("AH_BIN", "/run/current-system/sw/bin/ah"),
+        (
+            "AH_DAEMON_PID_FILE",
+            "/Users/test/Library/Application Support/Agent Harbor/daemon.pid",
+        ),
+    ] {
+        assert_eq!(
+            launch_env.get(name).and_then(Value::as_str),
+            Some(expected),
+            "LaunchAgent environment missing {name}; {}",
+            log.failure_hint()
+        );
+    }
+    for versioned_name in ["AH_RUNTIME_ROOT", "AH_RUNTIME_GC_ROOT", "AH_NIX_STORE_BIN"] {
+        assert!(
+            launch_env.get(versioned_name).is_none(),
+            "LaunchAgent environment should not include versioned {versioned_name}; {}",
+            log.failure_hint()
+        );
+    }
+
+    let exports = read_repo("nix/nixos-modules.nix");
+    assert!(
+        exports.contains("darwinModules")
+            && exports.contains("agent-harbor = import ./darwin-module.nix")
+            && exports.contains("default = import ./darwin-module.nix"),
+        "flake module exports should expose the nix-darwin module; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
 fn nix_wrapper_creates_runner_runtime_pin() {
     let mut log = TestLog::new("nix_wrapper_creates_runner_runtime_pin");
     let package_path = repo_root().join("nix/packages.nix");
@@ -517,6 +777,9 @@ fn nix_wrapper_creates_runner_runtime_pin() {
             "export AH_NIX_STORE_BIN=",
             "AH_ACTIVATION_STORE",
             "AH_RUNTIME_GC_ROOT",
+            "[ \"\\''${1:-}\" = \"daemon\" ]",
+            "[ \"\\''${2:-}\" = \"serve\" ]",
+            "candidate_gc_root=\"\\$gc_roots_dir/daemon-\\$runtime_name\"",
             "[ \"\\''${1:-}\" = \"agent\" ]",
             "[ \"\\''${2:-}\" = \"record\" ]",
             "AH_NIX_GC_ROOTS_DIR",
@@ -701,10 +964,12 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
             "- [X] Update the in-repo flake and Home Manager module to call `activate-installed-version`.",
             "- [X] Ensure package wrappers create daemon and runner GC roots outside the Rust binary.",
             "- [X] Port the activation contract to the agent-harbor/nixpkgs fork package and NixOS module.",
-            "- [ ] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.",
-            "- [ ] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.",
+            "- [X] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.",
+            "- [X] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.",
             "test_name: home_manager_module_orchestrates_nix_activate_installed_version",
             "test_name: nix_wrapper_creates_runner_runtime_pin",
+            "test_name: nixos_module_switch_does_not_restart_live_user_daemon",
+            "test_name: darwin_activation_uses_launch_agent_without_rust_nix_logic",
             "test_name: nixpkgs_package_exports_same_activation_contract",
             "test_name: m2_milestone_and_package_docs_track_nix_activation_contract",
             "status: completed",
@@ -712,6 +977,9 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
             "test_name: system_nixos_rebuild_switch_preserves_live_sessions",
             "status: pending",
             "The nixpkgs fork package now wraps the release `ah` binary",
+            "The in-repo NixOS module set now includes an optional",
+            "The in-repo flake now exports a nix-darwin module",
+            "declare launchd `Sockets` entries yet",
             "M2 remains incomplete until real switch-flow tests run",
         ],
         &log,
@@ -743,6 +1011,9 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
             "`AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL=nix`",
             "`AH_BIN`, `AH_NIX_STORE_BIN`, and `AH_NIX_GC_ROOTS_DIR`",
             "`ah agent record` invocations",
+            "The current nix-darwin module uses the same installed-version activation command",
+            "The module does not yet configure",
+            "launchd `Sockets` entries",
         ],
         &log,
     );
@@ -792,6 +1063,103 @@ in
   activation = result.config.home.activation.agentHarborActivateInstalledVersion;
   env = result.config.home.sessionVariables;
   service = result.config.systemd.user.services.agent-harbor;
+}
+"#;
+
+const NIXOS_USER_DAEMON_EVAL_EXPR: &str = r#"
+let
+  module = import ./nix/nixos-modules/ah-user-daemon.nix;
+  lib = rec {
+    mkEnableOption = description: {
+      type = "bool";
+      default = false;
+      inherit description;
+    };
+    mkOption = attrs: attrs;
+    mkIf = condition: attrs: if condition then attrs else {};
+    literalExpression = value: value;
+    escapeShellArg = value: value;
+    types = {
+      package = "package";
+      bool = "bool";
+      str = "str";
+    };
+  };
+  pkgs = {
+    agent-harbor = "/nix/store/hash-agent-harbor";
+    ah = "/nix/store/hash-agent-harbor";
+    nix = "/nix/store/hash-nix";
+  };
+  config = {
+    services.agent-harbor.user-daemon = {
+      enable = true;
+      enableService = true;
+      package = "/nix/store/hash-agent-harbor";
+      activationStore = "/home/test/.local/state/agent-harbor/activation-store";
+      gcRootsDir = "/home/test/.local/state/agent-harbor/nix-gcroots";
+      nixStoreBin = "/nix/store/hash-nix/bin/nix-store";
+    };
+  };
+  result = module { inherit config lib pkgs; };
+in
+{
+  activation = result.config.system.userActivationScripts.agentHarborActivateInstalledVersion.text;
+  service = result.config.systemd.user.services.agent-harbor;
+  systemPackages = result.config.environment.systemPackages;
+}
+"#;
+
+const DARWIN_EVAL_EXPR: &str = r#"
+let
+  module = import ./nix/darwin-module.nix;
+  lib = rec {
+    mkEnableOption = description: {
+      type = "bool";
+      default = false;
+      inherit description;
+    };
+    mkOption = attrs: attrs;
+    mkIf = condition: attrs: if condition then attrs else {};
+    mkBefore = value: value;
+    literalExpression = value: value;
+    escapeShellArg = value: value;
+    types = {
+      package = "package";
+      bool = "bool";
+      str = "str";
+    };
+  };
+  pkgs = {
+    agent-harbor = "/nix/store/hash-agent-harbor";
+    ah = "/nix/store/hash-agent-harbor";
+    nix = "/nix/store/hash-nix";
+  };
+  config = {
+    system.primaryUser = "test";
+    users.users.test.home = "/Users/test";
+    services.agent-harbor = {
+      enable = true;
+      enableLaunchAgent = true;
+      package = "/nix/store/hash-agent-harbor";
+      user = "test";
+      group = "staff";
+      userHome = "/Users/test";
+      applicationSupportDir = "/Users/test/Library/Application Support/Agent Harbor";
+      activationStore = "/Users/test/Library/Application Support/Agent Harbor/activation-store";
+      gcRootsDir = "/Users/test/Library/Application Support/Agent Harbor/nix-gcroots";
+      pidFile = "/Users/test/Library/Application Support/Agent Harbor/daemon.pid";
+      logDir = "/Users/test/Library/Logs/Agent Harbor";
+      nixStoreBin = "/nix/store/hash-nix/bin/nix-store";
+      launchAgentAh = "/run/current-system/sw/bin/ah";
+    };
+  };
+  result = module { inherit config lib pkgs; };
+in
+{
+  activation = result.config.system.activationScripts.launchd.text;
+  activationNames = builtins.attrNames result.config.system.activationScripts;
+  launchAgent = result.config.launchd.user.agents.agent-harbor;
+  systemPackages = result.config.environment.systemPackages;
 }
 "#;
 

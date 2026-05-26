@@ -937,8 +937,20 @@ The generic command is safe for activation hooks:
 The Home Manager module installs the package, runs the activation command
 during `home-manager switch`, and declares a systemd user service with
 `X-RestartIfChanged = false` so Home Manager does not stop the old daemon merely
-because the package store path changed. Nix-on-Darwin uses the same installed
-version activation contract with LaunchAgent/socket-activation semantics.
+because the package store path changed. The NixOS system module path uses
+`system.userActivationScripts` for the same per-user activation contract and
+sets `restartIfChanged = false` on the systemd user service.
+
+The current nix-darwin module uses the same installed-version activation command
+and a LaunchAgent that starts the stable system-profile `ah` launcher with
+runtime metadata. The LaunchAgent plist avoids concrete Nix store paths so
+Darwin activation does not unload the live daemon merely because the package
+store path changed; the package wrapper supplies the concrete runtime root and
+daemon GC root when the daemon is launched. The module does not yet configure
+launchd `Sockets` entries, because the daemon does not currently check in with
+launchd to consume inherited socket descriptors. LaunchAgent socket activation
+remains the desired managed macOS handoff model once daemon-side launchd
+descriptor adoption exists.
 
 ### Linux Native Packages
 

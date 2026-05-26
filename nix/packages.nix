@@ -604,11 +604,16 @@
             export AH_NIX_STORE_BIN="\''${AH_NIX_STORE_BIN:-${pkgs.nix}/bin/nix-store}"
             export AH_SANDBOX_TOOLS_DIR="\''${AH_SANDBOX_TOOLS_DIR:-${agent-harbor-cli-internal}}"
 
-            if [ "\''${AH_ACTIVATION_STORE:-}" != "" ] && [ "\''${AH_RUNTIME_GC_ROOT:-}" = "" ] && [ "\''${1:-}" = "agent" ] && [ "\''${2:-}" = "record" ]; then
+            if [ "\''${AH_ACTIVATION_STORE:-}" != "" ] && [ "\''${AH_RUNTIME_GC_ROOT:-}" = "" ]; then
               gc_roots_dir="\''${AH_NIX_GC_ROOTS_DIR:-\''${XDG_STATE_HOME:-\''${HOME:-/tmp}/.local/state}/agent-harbor/nix-gcroots}"
-              if mkdir -p "\$gc_roots_dir"; then
-                runtime_name="\$(basename "\$AH_RUNTIME_ROOT")"
+              runtime_name="\$(basename "\$AH_RUNTIME_ROOT")"
+              candidate_gc_root=""
+              if [ "\''${1:-}" = "daemon" ] && [ "\''${2:-}" = "serve" ]; then
+                candidate_gc_root="\$gc_roots_dir/daemon-\$runtime_name"
+              elif [ "\''${1:-}" = "agent" ] && [ "\''${2:-}" = "record" ]; then
                 candidate_gc_root="\$gc_roots_dir/runner-\$runtime_name-\$\$"
+              fi
+              if [ "\$candidate_gc_root" != "" ] && mkdir -p "\$gc_roots_dir"; then
                 rm -f "\$candidate_gc_root"
                 if "\$AH_NIX_STORE_BIN" --add-root "\$candidate_gc_root" --indirect --realise "\$AH_RUNTIME_ROOT" >/dev/null 2>&1; then
                   export AH_RUNTIME_GC_ROOT="\$candidate_gc_root"

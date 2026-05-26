@@ -222,8 +222,8 @@
     - [X] Update the in-repo flake and Home Manager module to call `activate-installed-version`.
     - [X] Ensure package wrappers create daemon and runner GC roots outside the Rust binary.
     - [X] Port the activation contract to the agent-harbor/nixpkgs fork package and NixOS module.
-    - [ ] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.
-    - [ ] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.
+    - [X] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.
+    - [X] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.
     - [ ] Add container-backed Home Manager switch tests and NixOS VM or Incus system-container switch tests.
 
 *** Verification
@@ -235,10 +235,10 @@
       status: completed
     - test_name: nixos_module_switch_does_not_restart_live_user_daemon
       description: Verifies the NixOS service configuration does not stop the live user daemon just because the package path changed.
-      status: pending
+      status: completed
     - test_name: darwin_activation_uses_launch_agent_without_rust_nix_logic
       description: Verifies nix-darwin activation calls the generic command and LaunchAgent wiring without adding Nix-specific Rust behavior.
-      status: pending
+      status: completed
     - test_name: container_nix_home_manager_switch_preserves_live_sessions
       description: Runs Home Manager switch from version N to N+1 inside a Docker or Incus Linux container and verifies live runners survive while new sessions use N+1.
       status: pending
@@ -272,12 +272,32 @@
     `restartIfChanged = false` so a package path change alone does not force
     the live service generation to stop.
 
+    The in-repo NixOS module set now includes an optional
+    `services.agent-harbor.user-daemon` module. It installs Agent Harbor as a
+    system package, runs per-user NixOS activation through
+    `system.userActivationScripts`, creates the daemon indirect GC root in the
+    user's state directory, exports the same generic runtime metadata, and
+    configures the systemd user service with `restartIfChanged = false` so a
+    changed package store path alone does not stop a live daemon generation.
+
+    The in-repo flake now exports a nix-darwin module through
+    `darwinModules.agent-harbor` and `darwinModules.default`. The module runs
+    `ah daemon activate-installed-version --storage-mode external-immutable`
+    during Darwin activation, creates the daemon indirect GC root under the
+    managed user's Application Support directory, exports runtime metadata to
+    the LaunchAgent, and starts the stable system-profile `ah` launcher with
+    `RunAtLoad` plus restart-on-failed-exit semantics. Keeping the LaunchAgent
+    plist on stable paths avoids nix-darwin unloading the live daemon merely
+    because the package store path changed; the package wrapper supplies the
+    concrete Nix runtime root and daemon GC root when the daemon is launched.
+    This is the honest current LaunchAgent behavior: the module does not
+    declare launchd `Sockets` entries yet because the daemon does not currently
+    check in with launchd to consume inherited socket descriptors.
+
     M2 remains incomplete until real switch-flow tests run. The current
     structural coverage does not yet prove `home-manager switch`,
-    `nixos-rebuild switch`, nix-darwin activation, or a nixpkgs fork update
+    `nixos-rebuild switch`, Darwin activation, or a nixpkgs fork update
     preserve live daemons and session runners under a real service manager.
-    NixOS user-service activation and nix-darwin LaunchAgent wiring also remain
-    pending.
 
     The Home Manager test can run in a Docker or Incus Linux container with a
     writable fake home and real Nix profile state. The NixOS service-manager
@@ -293,6 +313,8 @@
     - flake.nix - Public flake outputs consumed by end-user dotfiles.
     - nix/packages.nix - Nix package wrapper and runtime metadata.
     - nix/home-manager-module.nix - Home Manager switch activation.
+    - nix/nixos-modules/ah-user-daemon.nix - NixOS system-wide user daemon activation.
+    - nix/darwin-module.nix - nix-darwin activation and LaunchAgent wiring.
     - nix/nixos-modules.nix - System-level NixOS service integration.
     - tests/nix-install-test/docker-test.sh - Existing Nix install container pattern.
     - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
@@ -307,7 +329,7 @@
 *** Outstanding Tasks
     - [X] Identify the exact nixpkgs fork paths and add them to the verification plan.
     - [X] Add local structural tests for Home Manager, wrapper runner pins, and nixpkgs fork package/module activation.
-    - [ ] Add local evaluation tests for NixOS user-service and Darwin activation scripts.
+    - [X] Add local evaluation tests for NixOS user-service and Darwin activation scripts.
     - [ ] Add container or VM tests that run real switch commands rather than only evaluating Nix modules.
     - [ ] Validate against the user's local dotfiles workflow once tests pass.
 
