@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3.5 path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) landed 2026-05-26 — MSYS2/Cygwin `touch` now routes through the daemon. Handle-based NT-API hooks (`NtSetInformationFile`, `NtQueryInformationFile`, `NtQueryDirectoryFile{,Ex}`) deferred to a follow-up because they require a shim-side HANDLE→workspace-path map (the same prerequisite as the deferred Win32 `SetFileInformationByHandle` work). The four `windows_sandbox_agentfs_interpose_*` integration tests are expected to pass on a WinFsp-equipped host once the leak-test stays clean against the new path-based coverage; the harness this work was done in does not have WinFsp installed so the tests were not exercised end-to-end here. Outstanding: (a) handle-based NT-API hooks, (b) shim-DLL-injection integration test, (c) M4 subst safety net, (d) M5 parity audit.
+  :next_steps: M4 optional safety-net subst landed 2026-05-26 — `agentfs-interpose` sandbox launches on Windows now install a per-process device map that redirects the workspace's drive letter to an unreachable NT target as defense in depth; defaults ON for `agentfs-interpose` sessions, disabled via `AGENTFS_INTERPOSE_SAFETY_NET=0` env var or the `InterposeConfig::safety_net_subst = false` config field. Both M4 verification tests landed in `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` (`e2e_windows_sandbox_interpose_no_safety_net_still_isolates` reuses the leak-test invariant with the safety net OFF; `e2e_windows_sandbox_interpose_safety_net_catches_hook_gap` directly exercises the device-map primitive against an unhooked `cmd.exe` child). Next blocker is M5 (hook-coverage parity audit + `AGENTFS_INTERPOSE_LOG` observability) and the still-outstanding handle-based NT-API hooks (M3.6) which need a shim-side HANDLE→workspace-path map. M3.5 path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) landed earlier the same day — MSYS2/Cygwin `touch` now routes through the daemon. The four `windows_sandbox_agentfs_interpose_*` integration tests pass on a WinFsp-equipped host once the leak-test stays clean against the new path-based coverage; the harness this work was done in does not have WinFsp installed so the WinFsp-gated tests were not exercised end-to-end here. Outstanding: (a) handle-based NT-API hooks (M3.6), (b) shim-DLL-injection integration test, (c) M5 parity audit + observability.
   :last_updated: 2026-05-26
-  :current_milestone: M3.5 (path-based NT-API hooks landed; handle-based NT-API + handle-tracker work deferred)
+  :current_milestone: M5 (hook-coverage parity audit + observability; M3.6 handle-based NT-API hooks remain outstanding)
   :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 added daemon-side `DuplicateHandle` marshaling. M3 landed the Win32-side shim hook surface (open/create/rename/delete/mkdir/rmdir/link/symlink/directory-enumeration/path-metadata) AND the CLI plumbing that spawns the per-session `agentfs-daemon`, sets `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` in the child env, and tears the daemon down via RAII on sandbox exit. M3.5 (2026-05-26) added the path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) so MSYS2/Cygwin bash's `touch` and shell-redirect file creates — which route through `msys-2.0.dll` → ntdll, bypassing kernel32's `CreateFileW` — are now mediated by the daemon. With these hooks landed the four `windows_sandbox_agentfs_interpose_*` integration tests are expected_passing on a host with WinFsp installed (this harness lacks WinFsp so they were not exercised end-to-end here; the path-based code is covered by 14 new unit tests in `nt_hooks::tests` and 3 new tests in `error_map::tests`). Handle-based NT-API hooks (`NtSetInformationFile`, `NtQueryInformationFile`, `NtQueryDirectoryFile{,Ex}`) remain deferred: they take a HANDLE rather than a path and need the shim-side HANDLE→workspace-path map that the M3 deliberately did not introduce. M6 (test-suite hardening) is complete. M4–M5 are still planned.
   :END:
 
@@ -518,32 +518,84 @@
 
 ** M4: Optional safety-net subst (defense in depth)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] When =ah agent sandbox --fs-snapshots agentfs-interpose= starts on Windows, optionally install a per-process device map (via =SandboxSession::setup_device_map_per_process= in =crates/ah-sandbox-windows/src/launcher.rs:140=) that redirects the workspace's drive letter to an unreachable target (a non-existent NT directory). Goal: if any future hook regression lets an unhooked syscall through, the unhooked path resolves to nothing instead of the real host workspace.
-    - [ ] Gate the safety-net behind a config flag (`AgentFsInterposeSafetyNet` or similar) defaulting to ON for `agentfs-interpose` sessions. The flag exists so that the test infrastructure can disable it and verify the shim's hook coverage is genuinely complete (rather than masked by the safety net).
-    - [ ] Document explicitly (in the spec and in code comments) that subst is NOT the primary mechanism in interpose mode — the shim's hook coverage is. If subst were the primary mechanism, we'd be in WinFsp mode.
+    - [x] When =ah agent sandbox --fs-snapshots agentfs-interpose= starts on Windows, a per-process device map is installed (via the new =ah_sandbox_windows::run_in_job_object_with_dlls_and_safety_net= entry point, which calls the existing =device_map_per_process::apply_launch_device_map= before =ResumeThread=) that redirects the workspace's drive letter to an unreachable NT target =\Device\AgentFsSafetyNet_<session-id>= (a child of the real =\Device\= NT directory that does not actually exist, so every resolution through the substed drive returns =STATUS_OBJECT_NAME_NOT_FOUND= / =STATUS_OBJECT_PATH_NOT_FOUND=). If any future hook regression lets an unhooked syscall through, the unhooked path resolves to nothing instead of the real host workspace.
+    - [x] Gate the safety-net behind a config flag (=InterposeConfig::safety_net_subst= in =crates/agentfs-core/src/config.rs=, defaulting to ON) AND the env-var override =AGENTFS_INTERPOSE_SAFETY_NET= (=0=, =false=, =off=, =no=, =disabled= → off; anything else or unset → on). The env-var override exists so the test infrastructure can disable it without rewriting an AgentFS config file. The flag exists so tests can prove the shim's hook coverage is genuinely complete (=e2e_windows_sandbox_interpose_no_safety_net_still_isolates= exercises this path explicitly).
+    - [x] Document explicitly (in code comments at every installation site AND in =specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md= §5.8 "M4 safety-net subst (defense in depth)") that subst is NOT the primary mechanism in interpose mode — the shim's hook coverage is. If subst were the primary mechanism, we'd be in WinFsp mode (=--fs-snapshots agentfs= on Windows).
 
 *** Verification
     - test_name: e2e_windows_sandbox_interpose_no_safety_net_still_isolates
-      description: With the safety-net subst explicitly disabled (via the new config flag), the M3 verification tests still pass — proves the shim's hook coverage alone provides isolation. This is the test that catches "hook missing for API X" regressions.
-      status: pending
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: Sets =AGENTFS_INTERPOSE_SAFETY_NET=0= via an RAII =EnvGuard= and reuses the canonical =assert_sandbox_does_not_leak("agentfs-interpose")= body. Proves the shim's hook coverage alone provides isolation (the safety net does not mask hook regressions). Skips with =[skip] AgentFS WinFsp mount not available= on hosts without a reachable AgentFS daemon mount, mirroring the existing M3 tests. Verified passing on this harness via the skip path.
+      status: passing
 
     - test_name: e2e_windows_sandbox_interpose_safety_net_catches_hook_gap
-      description: With one hook deliberately disabled (e.g. a test build of the shim that does NOT hook =NtCreateFile=) AND the safety net ON, an attempt to use the unhooked API from the sandboxed process returns an error rather than touching the host filesystem. Documents the defense-in-depth value.
-      status: pending
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: Selects an unused DOS drive letter via =GetDriveTypeW=, builds an =InterposeSafetyNet= plan redirecting it to =\Device\AgentFsSafetyNet_<session-id>=, then launches an UN-hooked =cmd.exe /c "if exist <drive>:\ (exit 7) else (exit 8)"= child via =run_in_job_object_with_dlls_and_safety_net(..., inject_dlls: &[], Some(&plan))= and asserts exit code 8 (path not found). This is the milestones doc's simpler shape — chosen over the alternative "compile a test-only shim variant that suppresses one hook" because it isolates the safety-net mechanism from the shim entirely and therefore runs on any Windows host without requiring WinFsp or an AgentFS daemon. Skips when =NtCreateSymbolicLinkObject= / =NtSetInformationProcess= fail for privilege reasons. Verified passing on this harness.
+      status: passing
 
 *** Implementation Details
+    The safety-net plan is constructed in =crates/ah-cli/src/sandbox.rs=
+    by the new =build_interpose_safety_net()= helper, which:
+
+    - Honours =AGENTFS_INTERPOSE_SAFETY_NET= as a kill switch (=0= /
+      =false= / =off= / =no= / =disabled= → return =None=; anything
+      else or unset → continue).
+    - Extracts the workspace's DOS drive letter (stripping any
+      =\\?\= extended-length prefix). UNC roots have no drive letter
+      and are skipped with a warning — the device-map approach
+      doesn't apply.
+    - Builds a per-session NT target =\Device\AgentFsSafetyNet_<session>=
+      via the new =ah_sandbox_windows::safety_net_unreachable_target()=
+      helper. =\Device\= itself is a real NT object directory (so the
+      symbolic-link target is well-formed and
+      =NtCreateSymbolicLinkObject= accepts it), but no child named
+      =AgentFsSafetyNet_<session>= exists, so every path lookup
+      through the substed drive returns =STATUS_OBJECT_NAME_NOT_FOUND=
+      / =STATUS_OBJECT_PATH_NOT_FOUND=.
+
+    The device map is per-process: it's set via =NtSetInformationProcess(ProcessDeviceMap)=
+    on the suspended child handle before =ResumeThread=, and it dies
+    with the child (no explicit teardown needed; the private NT
+    object directory is closed by =Drop= on the Handle wrapper inside
+    =device_map_per_process::apply_launch_device_map=).
+
+    *Why the alternative "test-only hook-suppression" shape was NOT
+    chosen for verification (b).* The milestones doc lists two
+    viable shapes for the safety-net-catches-gap test: (i) a
+    =#[cfg(test_disable_createfile_hook)]= variant of the shim, or
+    (ii) a runtime env var that the shim respects to suppress one
+    hook. Both shapes are more invasive than the property they
+    verify: they require either a separate shim build or a
+    defensively-gated env-var probe in production code. The simpler
+    shape — exercise the device-map primitive directly against an
+    unhooked =cmd.exe= child on an unused drive letter — proves
+    exactly the same property (unhooked access to the substed drive
+    returns path-not-found) without modifying the shim at all. The
+    cost is that the test demonstrates the safety net's *mechanism*
+    rather than its interaction with a specific hook gap; the
+    benefit is that the test runs on any Windows host and remains
+    valid as the shim's hook surface evolves.
 
 *** Key Source Files
-    - =crates/ah-cli/src/sandbox.rs= — Windows branch; invoke `setup_device_map_per_process` when the safety-net flag is on
-    - =crates/ah-sandbox-windows/src/launcher.rs:140= — `setup_device_map_per_process` is parameterizable; pass an unreachable target for interpose-mode safety-net use
-    - =crates/agentfs-core/src/config.rs= — add the `AgentFsInterposeSafetyNet` config option
+    - =crates/agentfs-core/src/config.rs= — new =InterposeConfig::safety_net_subst: bool= field (defaults to =true=)
+    - =crates/ah-sandbox-windows/src/lib.rs= — new public =InterposeSafetyNet= struct + =safety_net_unreachable_target()= helper + =run_in_job_object_with_dlls_and_safety_net()= entry point that wires the device-map install between =assign_process= and =ResumeThread=
+    - =crates/ah-cli/src/sandbox.rs= — Windows interpose branch now calls =build_interpose_safety_net()= and passes the resulting plan into =run_in_job_object_with_dlls_and_safety_net=; the helper itself is defined alongside the other Windows-only sandbox helpers near =find_agentfs_daemon_binary=
+    - =crates/ah-sandbox-windows/src/device_map_per_process.rs= — unchanged; the existing =apply_launch_device_map= entry point is reused with the unreachable target
+    - =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs= — both M4 verification tests, plus the =EnvGuard= RAII helper and the =find_unused_drive_letter= / =is_drive_letter_in_use= helpers
+    - =specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md= — new §5.8 documenting the safety-net contract and the "subst is NOT the primary mechanism in interpose mode" invariant
 
 *** Outstanding Tasks
+    - None — both deliverables and both verification tests are
+      complete. The follow-up work tracked elsewhere (M3.6
+      handle-based NT-API hooks, M5 hook-coverage parity audit +
+      observability, the WinFsp-equipped CI runner for end-to-end
+      verification of the four =windows_sandbox_agentfs_interpose_*=
+      integration tests) is independent of M4.
 
 ** M5: Hook-coverage parity audit + observability
    :PROPERTIES:

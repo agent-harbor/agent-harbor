@@ -637,6 +637,7 @@ mod tests {
                 max_copy_bytes: 64 * 1024 * 1024,
                 require_reflink: false,
                 allow_windows_reparse: false,
+                safety_net_subst: true,
             },
         };
         FsCore::new(config).unwrap()

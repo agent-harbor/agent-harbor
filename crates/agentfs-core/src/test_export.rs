@@ -57,6 +57,7 @@ fn test_export_snapshot_overlay() {
             max_copy_bytes: 64 * 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         },
     };
 
@@ -126,6 +127,7 @@ fn test_export_snapshot_upper_layer() {
             max_copy_bytes: 64 * 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         },
     };
 

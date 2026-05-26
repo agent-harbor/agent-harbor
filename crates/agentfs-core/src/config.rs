@@ -380,6 +380,26 @@ pub struct InterposeConfig {
     pub require_reflink: bool,
     /// Allow experimental Windows reparse fast-path (default: false)
     pub allow_windows_reparse: bool,
+    /// Windows-only: install a per-process device map that redirects the
+    /// workspace's drive letter to an unreachable NT target as a
+    /// belt-and-suspenders safety net against future hook-coverage
+    /// regressions in `agentfs-interpose` mode (default: true).
+    ///
+    /// **Subst is NOT the primary isolation mechanism in interpose mode**
+    /// — the shim's hook coverage is.  If subst were the primary
+    /// mechanism, we'd be in WinFsp mode (`--fs-snapshots agentfs` on
+    /// Windows).  This flag controls a defense-in-depth safety net only,
+    /// and exists so the test infrastructure can disable it to verify
+    /// the shim's hook coverage alone provides isolation
+    /// (`e2e_windows_sandbox_interpose_no_safety_net_still_isolates`).
+    ///
+    /// The CLI's Windows interpose launch path also honours the
+    /// `AGENTFS_INTERPOSE_SAFETY_NET` env var, which overrides this
+    /// config field for the lifetime of a single `ah agent sandbox`
+    /// invocation: `0`/`false`/`off` disables the safety net, anything
+    /// else (or unset) leaves the config-derived value in effect.
+    #[serde(default = "default_true")]
+    pub safety_net_subst: bool,
 }
 
 impl Default for InterposeConfig {
@@ -389,6 +409,7 @@ impl Default for InterposeConfig {
             max_copy_bytes: 64 * 1024 * 1024, // 64MB
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         }
     }
 }

@@ -298,6 +298,24 @@ A lint-style meta-test
 
 The same regression-detection shape exists on Linux (`crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs::linux_sandbox_agentfs_interpose_does_not_leak_writes`) and macOS (`crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs::macos_sandbox_agentfs_interpose_does_not_leak_writes`); cross-platform consistency between them protects the FD-forwarding / shim-hook coverage across the three target platforms.
 
+### 5.8 M4 safety-net subst (defense in depth)
+
+**`subst` is NOT the primary isolation mechanism in `agentfs-interpose` mode — the shim's hook coverage is.** Every path-level Win32/NT call in the sandboxed child is intercepted and forwarded to the AgentFS daemon (see `AgentFS.md`:127-134 and `Windows-FS-Hooks.md`). If `subst` were the primary mechanism, we would be in **WinFsp mode** (`--fs-snapshots agentfs` on Windows), where the WinFsp adapter is the kernel-enforced mount and the substed drive letter is the actual data path.
+
+In interpose mode, a per-process device map is additionally installed at sandbox start as a **belt-and-suspenders safety net**. It redirects the workspace's DOS drive letter to an unreachable NT target (`\Device\AgentFsSafetyNet_<session-id>`). The target itself is a non-existent child of the real `\Device\` NT object directory, so every resolution through the substed drive returns `STATUS_OBJECT_NAME_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`. If any future hook-coverage regression lets an unhooked syscall through, that syscall resolves to nothing instead of touching the host workspace.
+
+- **Default:** ON for every `agentfs-interpose` session (`InterposeConfig::safety_net_subst = true` in `crates/agentfs-core/src/config.rs`).
+- **Override:** `AGENTFS_INTERPOSE_SAFETY_NET=0` (or `false`, `off`, `no`, `disabled`) in the environment disables the safety net for that one invocation. The override exists so the test infrastructure can exercise the shim's hook coverage in isolation — see the verification tests in §5.7 below.
+- **Lifecycle:** the device map is per-process. It's installed via `NtSetInformationProcess(ProcessDeviceMap)` on the suspended child handle before `ResumeThread`, and dies with the child — no explicit teardown is required.
+- **Scope:** drive-letter level only. Paths the shim correctly intercepts go through the AgentFS daemon and use a real NTFS handle on the backstore returned via `DuplicateHandle`, so the data path is unaffected. The safety net only triggers for path resolutions that bypass every hook.
+
+The M4 verification tests live alongside the M3 leak tests:
+
+- `e2e_windows_sandbox_interpose_no_safety_net_still_isolates` — proves the shim's hook coverage alone is sufficient (the safety net does not mask hook regressions when disabled).
+- `e2e_windows_sandbox_interpose_safety_net_catches_hook_gap` — proves the device-map primitive returns path-not-found when an unhooked child reaches for the substed drive.
+
+Both live in `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`. See `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org` §M4 for the full design and rationale.
+
 ---
 
 ## 6) Process & debugging requirements

@@ -109,6 +109,65 @@ impl Default for WindowsSandboxProvider {
     }
 }
 
+/// Belt-and-suspenders safety-net plan for `agentfs-interpose` sandbox
+/// launches on Windows.
+///
+/// In interpose mode the shim's hook coverage IS the primary isolation
+/// mechanism (writes are intercepted in the child and forwarded to the
+/// daemon).  If subst were the primary mechanism we'd be in WinFsp mode
+/// (`--fs-snapshots agentfs` on Windows), where the kernel routes all
+/// FS calls through the WinFsp adapter on a substed drive letter.
+///
+/// This safety net exists *only* as defense in depth: a per-process
+/// device map redirects the workspace's drive letter to a non-existent
+/// NT directory so that, if a future hook-coverage regression lets an
+/// unhooked syscall through, that syscall resolves to nothing instead
+/// of the host workspace.  Tests in
+/// `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` cover
+/// both the "safety net catches a deliberate gap" property and the
+/// "safety net OFF, hook coverage alone isolates" property — see
+/// `Windows-Interpose-Parity.milestones.org` M4.
+///
+/// The plan is per-process; the device map is installed before
+/// `ResumeThread` and lives only as long as the child process.  It
+/// requires no explicit teardown.
+#[derive(Debug, Clone)]
+pub struct InterposeSafetyNet {
+    /// DOS drive letter to redirect, e.g. `"D:"`.  Must be two ASCII
+    /// chars where the first is alphabetic and the second is `:`.
+    pub drive: String,
+    /// Unreachable NT object path to point the drive letter at.
+    /// Conventionally `\Device\AgentFsSafetyNet_<token>` — `\Device\`
+    /// is a real NT directory but the named child doesn't exist, so
+    /// every resolution through the substed drive returns
+    /// `STATUS_OBJECT_NAME_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
+    pub unreachable_target: String,
+    /// Session identifier used to name the private device-map directory.
+    pub session_id: String,
+}
+
+/// Construct the conventional unreachable NT target for an interpose-mode
+/// safety-net device map.  Uses `\Device\AgentFsSafetyNet_<token>` —
+/// `\Device\` is a real NT directory (so the symbolic-link target
+/// itself is well-formed and `NtCreateSymbolicLinkObject` accepts it),
+/// but no `AgentFsSafetyNet_<token>` device exists, so any path lookup
+/// through the substed drive letter resolves to nothing.  `<token>` is
+/// the caller-supplied session id, which keeps concurrent sandboxes
+/// from accidentally sharing or colliding on the same name.
+pub fn safety_net_unreachable_target(session_id: &str) -> String {
+    let cleaned: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(r"\Device\AgentFsSafetyNet_{cleaned}")
+}
+
 /// Run a command inside a Job Object container and return its exit code.
 ///
 /// Convenience wrapper for the no-DLL-injection case. Equivalent to
@@ -125,7 +184,7 @@ pub fn run_in_job_object(
     working_dir: &std::path::Path,
     env_vars: &[(String, String)],
 ) -> Result<i32, String> {
-    run_in_job_object_with_dlls(command, working_dir, env_vars, &[])
+    run_in_job_object_with_dlls_and_safety_net(command, working_dir, env_vars, &[], None)
 }
 
 /// Run a command inside a Job Object container with optional DLL injection.
@@ -150,6 +209,35 @@ pub fn run_in_job_object_with_dlls(
     working_dir: &std::path::Path,
     env_vars: &[(String, String)],
     inject_dlls: &[&std::path::Path],
+) -> Result<i32, String> {
+    run_in_job_object_with_dlls_and_safety_net(
+        command,
+        working_dir,
+        env_vars,
+        inject_dlls,
+        None,
+    )
+}
+
+/// Like [`run_in_job_object_with_dlls`] but additionally installs a
+/// per-process device map on the suspended child (before
+/// `ResumeThread`) that redirects `safety_net.drive` to
+/// `safety_net.unreachable_target`.
+///
+/// This is the **belt-and-suspenders safety net** for
+/// `agentfs-interpose` mode (M4 of `Windows-Interpose-Parity`):
+/// subst is NOT the primary isolation mechanism — the shim's hook
+/// coverage is.  If subst were primary we'd be in WinFsp mode.  See
+/// [`InterposeSafetyNet`] for the rationale.
+///
+/// When `safety_net` is `None`, behaves identically to
+/// `run_in_job_object_with_dlls`.
+pub fn run_in_job_object_with_dlls_and_safety_net(
+    command: &[String],
+    working_dir: &std::path::Path,
+    env_vars: &[(String, String)],
+    inject_dlls: &[&std::path::Path],
+    safety_net: Option<&InterposeSafetyNet>,
 ) -> Result<i32, String> {
     if command.is_empty() {
         return Err("No command specified".to_string());
@@ -317,6 +405,48 @@ pub fn run_in_job_object_with_dlls(
                 CloseHandle(pi.hThread);
             }
             return Err(format!("Failed to assign to Job Object: {e}"));
+        }
+
+        // M4: optional belt-and-suspenders safety-net device map.  Subst
+        // is NOT the primary isolation mechanism in interpose mode — the
+        // shim's hook coverage is (every path-level Win32/NT call is
+        // intercepted and forwarded to the AgentFS daemon).  This safety
+        // net only catches unhooked syscalls that escape the shim by
+        // routing the workspace's drive letter to an unreachable NT
+        // target.  If subst were primary, we'd be running WinFsp mode
+        // (`--fs-snapshots agentfs` on Windows).
+        if let Some(plan) = safety_net {
+            let directory = match device_map_per_process::sandbox_device_map_directory(
+                &plan.session_id,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    unsafe {
+                        TerminateProcess(pi.hProcess, 1);
+                        CloseHandle(pi.hProcess);
+                        CloseHandle(pi.hThread);
+                    }
+                    return Err(format!("Safety-net directory name invalid: {e}"));
+                }
+            };
+            let apply_plan = device_map_per_process::DeviceMapLaunchPlan {
+                editor_pid: pi.dwProcessId,
+                directory,
+                drive: plan.drive.clone(),
+                target: plan.unreachable_target.clone(),
+            };
+            if let Err(e) = device_map_per_process::apply_launch_device_map(&apply_plan) {
+                unsafe {
+                    TerminateProcess(pi.hProcess, 1);
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+                }
+                return Err(format!(
+                    "Failed to install AgentFS interpose safety-net device map \
+                     (drive={}, target={}): {e}",
+                    plan.drive, plan.unreachable_target
+                ));
+            }
         }
 
         unsafe {

@@ -1710,11 +1710,49 @@ impl SandboxRunArgs {
                 _interpose_daemon = Some(daemon);
             }
 
-            let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
+            // M4: optional belt-and-suspenders safety-net device map.
+            //
+            // In `agentfs-interpose` mode the shim's hook coverage IS the
+            // primary isolation mechanism — every path-level Win32/NT
+            // call in the sandboxed child is intercepted and forwarded
+            // to the AgentFS daemon (see AgentFS.md:127-134 and
+            // Windows-FS-Hooks.md).  If subst were the primary mechanism
+            // we'd be in WinFsp mode (`--fs-snapshots agentfs` on
+            // Windows), where the kernel routes FS calls through the
+            // WinFsp adapter on a substed drive.
+            //
+            // This safety net only exists to catch future hook-coverage
+            // regressions: if some unhooked syscall ever escapes the
+            // shim, redirecting the workspace's drive letter to an
+            // unreachable NT target means the call resolves to nothing
+            // instead of touching the host workspace.  Defaults ON for
+            // `agentfs-interpose` sessions; tests disable it via the
+            // `AGENTFS_INTERPOSE_SAFETY_NET=0` env var to confirm the
+            // shim's hook coverage alone provides isolation.
+            let safety_net = if provider_kind == SnapshotProviderKind::AgentFs
+                && fs_snapshots == FsSnapshotsType::AgentfsInterpose
+            {
+                build_interpose_safety_net(&workspace_path, &cleanup_token)
+            } else {
+                None
+            };
+            if let Some(ref plan) = safety_net {
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    drive = %plan.drive,
+                    target = %plan.unreachable_target,
+                    "Installing AgentFS interpose safety-net device map \
+                     (defense-in-depth; shim hook coverage is the primary \
+                     isolation mechanism)"
+                );
+            }
+
+            let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls_and_safety_net(
                 &command,
                 &sandbox_working_dir,
                 &env_vars,
                 &interpose_dll_refs,
+                safety_net.as_ref(),
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -4250,6 +4288,87 @@ fn wait_named_pipe(pipe_name: &str, timeout: std::time::Duration) -> bool {
     let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
     let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), timeout_ms) };
     ok != 0
+}
+
+/// Build the per-session [`InterposeSafetyNet`] plan for the
+/// `agentfs-interpose` sandbox launch path, honouring the
+/// `AGENTFS_INTERPOSE_SAFETY_NET` env-var override.
+///
+/// In `agentfs-interpose` mode the shim's hook coverage IS the primary
+/// isolation mechanism — every path-level Win32/NT call is intercepted
+/// and forwarded to the AgentFS daemon (see `AgentFS.md`:127-134 and
+/// `Windows-FS-Hooks.md`).  This safety net only exists as defense
+/// in depth: if some future hook-coverage regression lets an unhooked
+/// syscall through, the per-process device map redirects the
+/// workspace's drive letter to an unreachable NT target so the call
+/// resolves to nothing instead of touching the host workspace.
+///
+/// **Subst is NOT the primary mechanism in interpose mode** — the
+/// shim's hook coverage is.  If subst were primary, we'd be in WinFsp
+/// mode (`--fs-snapshots agentfs` on Windows), where the WinFsp adapter
+/// is the kernel-enforced mount and the safety-net subst is the
+/// actual data path.
+///
+/// Defaults ON for every `agentfs-interpose` session.  Tests can
+/// disable it by exporting `AGENTFS_INTERPOSE_SAFETY_NET=0` (or
+/// `false`/`off`/`no`), which causes the leak-test invariants to
+/// surface real hook-coverage regressions instead of being masked by
+/// the safety net.  See M4 of
+/// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org`.
+///
+/// Returns `None` when the safety net is explicitly disabled or when
+/// the workspace path lacks a usable drive letter (e.g. UNC root,
+/// `\\?\` extended-length with no drive component) — in the latter
+/// case the device map has nothing to redirect and the hook coverage
+/// still applies.
+#[cfg(target_os = "windows")]
+fn build_interpose_safety_net(
+    workspace_path: &std::path::Path,
+    cleanup_token: &str,
+) -> Option<ah_sandbox_windows::InterposeSafetyNet> {
+    // Env-var override.  Anything that smells like a falsey value
+    // disables the safety net; anything else (or unset) leaves it on.
+    if let Ok(v) = std::env::var("AGENTFS_INTERPOSE_SAFETY_NET") {
+        let trimmed = v.trim().to_ascii_lowercase();
+        if matches!(trimmed.as_str(), "0" | "false" | "off" | "no" | "disabled") {
+            tracing::info!(
+                target: "ah::sandbox::agentfs",
+                "AGENTFS_INTERPOSE_SAFETY_NET is disabled (env override); \
+                 the shim's hook coverage is the sole isolation mechanism \
+                 for this session — leak tests will catch any regression."
+            );
+            return None;
+        }
+    }
+
+    // Extract the workspace's DOS drive letter (e.g. `D:`).  The path
+    // may already be in `\\?\D:\...` extended-length form; strip the
+    // prefix before sniffing the first two bytes.  UNC paths
+    // (`\\server\share\...`) have no drive letter, so we just skip the
+    // safety net in that case — the device-map approach doesn't apply.
+    let raw = workspace_path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        tracing::warn!(
+            target: "ah::sandbox::agentfs",
+            workspace = %workspace_path.display(),
+            "Workspace path has no DOS drive letter; skipping safety-net \
+             device map (interpose hook coverage remains in effect)."
+        );
+        return None;
+    }
+    let drive_letter = bytes[0].to_ascii_uppercase() as char;
+    let drive = format!("{drive_letter}:");
+
+    let session_id = format!("safety-net-{cleanup_token}-{}", std::process::id());
+    let unreachable_target = ah_sandbox_windows::safety_net_unreachable_target(&session_id);
+
+    Some(ah_sandbox_windows::InterposeSafetyNet {
+        drive,
+        unreachable_target,
+        session_id,
+    })
 }
 
 /// Locate the `agentfs-daemon` executable produced by the workspace build.

@@ -93,6 +93,7 @@ impl AgentFsDaemon {
                 max_copy_bytes: 64 * 1024 * 1024, // 64MB
                 require_reflink: false,
                 allow_windows_reparse: false,
+                safety_net_subst: true,
             },
             ..Default::default()
         };

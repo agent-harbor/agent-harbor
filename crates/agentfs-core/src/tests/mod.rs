@@ -2585,6 +2585,7 @@ fn test_fd_open_windows_resolve_refuses_blacklisted_path() {
             max_copy_bytes: 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         },
         overlay: OverlayConfig {
             enabled: true,

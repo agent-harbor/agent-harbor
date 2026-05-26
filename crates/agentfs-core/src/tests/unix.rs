@@ -643,6 +643,7 @@ fn test_u18_fd_open_control_plane_logic() {
                 max_copy_bytes: 64 * 1024 * 1024, // 64MB
                 require_reflink: false,           // Allow copy fallback
                 allow_windows_reparse: false,
+                safety_net_subst: true,
             },
         };
 
@@ -729,6 +730,7 @@ fn test_u18_fd_open_control_plane_logic() {
                 max_copy_bytes: 64 * 1024 * 1024, // 64MB
                 require_reflink: true,            // Require reflink (which HostFs doesn't support)
                 allow_windows_reparse: false,
+                safety_net_subst: true,
             },
         };
 
@@ -790,6 +792,7 @@ fn test_u18_fd_open_control_plane_logic() {
                 max_copy_bytes: 64 * 1024 * 1024,
                 require_reflink: false,
                 allow_windows_reparse: false,
+                safety_net_subst: true,
             },
         };
 
@@ -855,6 +858,7 @@ fn test_u18_fd_open_control_plane_logic() {
                 max_copy_bytes: 64 * 1024 * 1024,
                 require_reflink: false,
                 allow_windows_reparse: false,
+                safety_net_subst: true,
             },
         };
 
@@ -922,6 +926,7 @@ fn test_fd_open_write_existing_upper_truncate() {
             max_copy_bytes: 64 * 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         },
     };
 
@@ -1025,6 +1030,7 @@ fn test_fd_open_write_existing_upper_append() {
             max_copy_bytes: 64 * 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         },
     };
 
@@ -1137,6 +1143,7 @@ fn test_fd_open_write_copyup_from_lower() {
             max_copy_bytes: 64 * 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         },
     };
 
@@ -1237,6 +1244,7 @@ fn test_fd_open_relative_symlink_parent_traversal_uses_passthrough_when_outside_
             max_copy_bytes: 64 * 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         },
     };
 
@@ -1307,6 +1315,7 @@ fn test_fd_open_create_new_file_with_write() {
             max_copy_bytes: 64 * 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         },
     };
 
@@ -1393,6 +1402,7 @@ fn test_fd_open_write_readonly_passthrough_denied() {
             max_copy_bytes: 64 * 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,
+            safety_net_subst: true,
         },
     };
 
