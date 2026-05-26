@@ -1,14 +1,18 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Win32 filesystem API hooks for AgentFS interpose shim.
+//! Win32 filesystem API hooks for AgentFS interpose shim (Windows).
 //!
-//! Each hook intercepts a Win32 filesystem function, checks if the path is
-//! within the interposed working directory, and if so forwards the operation
-//! to the AgentFS daemon over named pipes. Paths outside the working directory
-//! are passed through transparently.
+//! Each hook intercepts a Win32 filesystem entry point, decides whether the
+//! path is in the AgentFS workspace, and forwards the operation to the
+//! daemon. The contract (AgentFS.md:127-134, Windows-FS-Hooks.md "No
+//! Fallback to Real Syscalls") is **route-or-fail**: if the daemon is
+//! unreachable or returns an error, the hook returns the appropriate Win32
+//! error (`INVALID_HANDLE_VALUE` / `FALSE` with `SetLastError`) — it must
+//! NOT pass the call through to the real OS API.
 //!
-//! If the daemon is not connected, all hooks pass through transparently.
+//! Paths outside the workspace are still passed through (the shim's job is
+//! to mediate the *workspace*, not to take over the entire process).
 
 #![allow(non_snake_case)]
 #![allow(clippy::too_many_arguments)]
@@ -16,19 +20,29 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
+use std::sync::Mutex;
 
 use agentfs_proto::messages::{Request, Response};
-use windows_sys::Win32::Foundation::{HANDLE, SetLastError};
+use once_cell::sync::Lazy;
+use windows_sys::Win32::Foundation::{
+    HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
-    WIN32_FILE_ATTRIBUTE_DATA,
+    FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_SHARE_MODE, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 
-// Win32 constants
+use super::error_map::{ERROR_GEN_FAILURE, posix_errno_to_win32};
+
+// ─── Win32 constants ─────────────────────────────────────────────────────────
+
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 // Win32 access flags
 const GENERIC_READ: u32 = 0x80000000;
@@ -37,18 +51,16 @@ const GENERIC_WRITE: u32 = 0x40000000;
 // Win32 creation disposition values
 const CREATE_NEW: u32 = 1;
 const CREATE_ALWAYS: u32 = 2;
-#[allow(dead_code)]
-const OPEN_EXISTING: u32 = 3;
 const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
 
-// POSIX open flags
+// POSIX open flags — match agentfs-core::platform Linux defaults.
 const O_RDONLY: u32 = 0;
 const O_WRONLY: u32 = 1;
 const O_RDWR: u32 = 2;
-const O_CREAT: u32 = 0x40;
-const O_TRUNC: u32 = 0x200;
-const O_EXCL: u32 = 0x80;
+const O_CREAT: u32 = 0o100; // 64
+const O_TRUNC: u32 = 0o1000; // 512
+const O_EXCL: u32 = 0o200; // 128
 
 // ─── Helper functions ────────────────────────────────────────────────────────
 
@@ -69,7 +81,11 @@ fn wide_to_string(ptr: *const u16) -> Option<String> {
 }
 
 /// Send a request to the AgentFS daemon and return the response.
-/// Returns `None` if the daemon is not connected (passthrough mode).
+/// Returns `None` if the daemon is not connected.
+///
+/// Per `AgentFS.md`:127-134, callers MUST treat `None` (daemon unreachable)
+/// as a failure to be reported back to the application — *never* as
+/// permission to fall back to the unhooked syscall.
 fn send_daemon_request(request: Request) -> Option<Result<Response, String>> {
     if !super::ensure_connected() {
         return None;
@@ -84,7 +100,7 @@ fn daemon_error_to_win32(response: &Response) -> u32 {
     match response {
         Response::Error(err) => {
             let code = err.code.unwrap_or(5); // default to EIO
-            super::error_map::posix_errno_to_win32(code)
+            posix_errno_to_win32(code)
         }
         _ => 0,
     }
@@ -125,13 +141,47 @@ fn set_last_error(code: u32) {
     unsafe { SetLastError(code) };
 }
 
-/// Try to relativize a path to the daemon's working directory.
-/// Returns None if the path is outside the workdir (should be passed through).
-fn try_relativize(abs_path: &str) -> Option<String> {
-    super::relativize_path(abs_path)
+/// Returns the workspace-absolute path the daemon should consume for the
+/// given input, or None if the path is outside the workspace.
+fn workspace_path(input: &str) -> Option<String> {
+    super::workspace_absolute(input)
 }
 
-// ─── Hooks ───────────────────────────────────────────────────────────────────
+// ─── Open / Create ───────────────────────────────────────────────────────────
+
+/// Shared core of the FdOpen-via-daemon flow. Returns the HANDLE the hook
+/// should hand back to the caller, or `INVALID_HANDLE_VALUE` after setting
+/// the appropriate `SetLastError` value.
+unsafe fn fd_open_via_daemon(
+    abs_path: &str,
+    desired_access: u32,
+    creation_disposition: u32,
+) -> HANDLE {
+    let posix_flags = win32_to_posix_flags(desired_access, creation_disposition);
+    let request = Request::fd_open(abs_path.to_string(), posix_flags, 0o644);
+    match send_daemon_request(request) {
+        Some(Ok(Response::FdOpenWindows(resp))) => {
+            // The daemon transferred ownership of the HANDLE into our process
+            // via DuplicateHandle; cast back to HANDLE and return.
+            resp.handle as usize as HANDLE
+        }
+        Some(Ok(ref resp @ Response::Error(_))) => {
+            set_last_error(daemon_error_to_win32(resp));
+            INVALID_HANDLE_VALUE
+        }
+        Some(Ok(_)) => {
+            // Unexpected response variant; treat as error.
+            set_last_error(ERROR_GEN_FAILURE);
+            INVALID_HANDLE_VALUE
+        }
+        Some(Err(_)) | None => {
+            // Daemon unreachable or transport failure. Per AgentFS.md:127-134,
+            // NEVER fall back to the unhooked CreateFileW — fail the call.
+            set_last_error(ERROR_GEN_FAILURE);
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
 
 stackable_hooks::hook! {
     unsafe fn CreateFileW(
@@ -143,21 +193,81 @@ stackable_hooks::hook! {
         dwFlagsAndAttributes: FILE_FLAGS_AND_ATTRIBUTES,
         hTemplateFile: HANDLE
     ) -> HANDLE => agentfs_CreateFileW {
-        // On Windows, FsCore::fd_open is a stub (FD forwarding is Unix-only).
-        // We pass through to the real CreateFileW. The daemon tracks file state
-        // via stat/mkdir/rmdir/unlink/rename hooks instead. The actual file I/O
-        // (ReadFile/WriteFile) goes directly to the kernel on the real handle.
-        //
-        // Future: implement a VFS-only "register_open" request that doesn't
-        // require FD forwarding, so the daemon can track opens without needing
-        // to return a file descriptor.
-        stackable_hooks::call_next!(
-            lpFileName, dwDesiredAccess, dwShareMode,
-            lpSecurityAttributes, dwCreationDisposition,
-            dwFlagsAndAttributes, hTemplateFile
-        )
+        let path = match wide_to_string(lpFileName) {
+            Some(p) => p,
+            None => {
+                return stackable_hooks::call_next!(
+                    lpFileName, dwDesiredAccess, dwShareMode,
+                    lpSecurityAttributes, dwCreationDisposition,
+                    dwFlagsAndAttributes, hTemplateFile
+                );
+            }
+        };
+
+        let abs_path = match workspace_path(&path) {
+            Some(p) => p,
+            None => {
+                // Path outside the workspace: pass through to the real
+                // CreateFileW (this is the only legitimate passthrough — the
+                // shim mediates the workspace, not unrelated paths).
+                super::log(&format!(
+                    "CreateFileW: out-of-scope path={} — passthrough", path
+                ));
+                return stackable_hooks::call_next!(
+                    lpFileName, dwDesiredAccess, dwShareMode,
+                    lpSecurityAttributes, dwCreationDisposition,
+                    dwFlagsAndAttributes, hTemplateFile
+                );
+            }
+        };
+
+        super::log(&format!(
+            "CreateFileW: path={} access=0x{:x} disposition={}",
+            abs_path, dwDesiredAccess, dwCreationDisposition
+        ));
+
+        fd_open_via_daemon(&abs_path, dwDesiredAccess, dwCreationDisposition)
     }
 }
+
+stackable_hooks::hook! {
+    unsafe fn CreateFile2(
+        lpFileName: *const u16,
+        dwDesiredAccess: u32,
+        dwShareMode: u32,
+        dwCreationDisposition: u32,
+        pCreateExParams: *const core::ffi::c_void
+    ) -> HANDLE => agentfs_CreateFile2 {
+        let path = match wide_to_string(lpFileName) {
+            Some(p) => p,
+            None => {
+                return stackable_hooks::call_next!(
+                    lpFileName, dwDesiredAccess, dwShareMode,
+                    dwCreationDisposition, pCreateExParams
+                );
+            }
+        };
+
+        let abs_path = match workspace_path(&path) {
+            Some(p) => p,
+            None => {
+                return stackable_hooks::call_next!(
+                    lpFileName, dwDesiredAccess, dwShareMode,
+                    dwCreationDisposition, pCreateExParams
+                );
+            }
+        };
+
+        super::log(&format!(
+            "CreateFile2: path={} access=0x{:x} disposition={}",
+            abs_path, dwDesiredAccess, dwCreationDisposition
+        ));
+
+        fd_open_via_daemon(&abs_path, dwDesiredAccess, dwCreationDisposition)
+    }
+}
+
+// ─── Path-based metadata ─────────────────────────────────────────────────────
 
 stackable_hooks::hook! {
     unsafe fn GetFileAttributesExW(
@@ -172,21 +282,19 @@ stackable_hooks::hook! {
             }
         };
 
-        let rel_path = match try_relativize(&path) {
-            Some(r) => r,
+        let abs_path = match workspace_path(&path) {
+            Some(p) => p,
             None => {
                 return stackable_hooks::call_next!(lpFileName, fInfoLevelId, lpFileInformation);
             }
         };
 
-        let request = Request::stat(rel_path);
+        let request = Request::stat(abs_path);
         match send_daemon_request(request) {
-            None => {
-                stackable_hooks::call_next!(lpFileName, fInfoLevelId, lpFileInformation)
-            }
             Some(Ok(Response::Stat(stat_resp))) => {
                 if fInfoLevelId != 0 || lpFileInformation.is_null() {
-                    return stackable_hooks::call_next!(lpFileName, fInfoLevelId, lpFileInformation);
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
                 }
 
                 let stat = &stat_resp.stat;
@@ -216,18 +324,104 @@ stackable_hooks::hook! {
             }
             Some(Ok(ref resp @ Response::Error(_))) => {
                 set_last_error(daemon_error_to_win32(resp));
-                0 // FALSE
-            }
-            Some(Err(_)) => {
-                set_last_error(ERROR_FILE_NOT_FOUND);
                 0
             }
             Some(Ok(_)) => {
-                stackable_hooks::call_next!(lpFileName, fInfoLevelId, lpFileInformation)
+                set_last_error(ERROR_GEN_FAILURE);
+                0
+            }
+            Some(Err(_)) | None => {
+                set_last_error(ERROR_GEN_FAILURE);
+                0
             }
         }
     }
 }
+
+stackable_hooks::hook! {
+    unsafe fn GetFileAttributesW(
+        lpFileName: *const u16
+    ) -> u32 => agentfs_GetFileAttributesW {
+        let path = match wide_to_string(lpFileName) {
+            Some(p) => p,
+            None => {
+                return stackable_hooks::call_next!(lpFileName);
+            }
+        };
+
+        let abs_path = match workspace_path(&path) {
+            Some(p) => p,
+            None => {
+                return stackable_hooks::call_next!(lpFileName);
+            }
+        };
+
+        let request = Request::stat(abs_path);
+        match send_daemon_request(request) {
+            Some(Ok(Response::Stat(stat_resp))) => {
+                let stat = &stat_resp.stat;
+                if stat.st_mode & 0o170000 == 0o040000 {
+                    FILE_ATTRIBUTE_DIRECTORY
+                } else {
+                    FILE_ATTRIBUTE_NORMAL
+                }
+            }
+            Some(Ok(ref resp @ Response::Error(_))) => {
+                set_last_error(daemon_error_to_win32(resp));
+                INVALID_FILE_ATTRIBUTES
+            }
+            Some(Ok(_)) | Some(Err(_)) | None => {
+                set_last_error(ERROR_GEN_FAILURE);
+                INVALID_FILE_ATTRIBUTES
+            }
+        }
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn SetFileAttributesW(
+        lpFileName: *const u16,
+        dwFileAttributes: u32
+    ) -> i32 => agentfs_SetFileAttributesW {
+        let path = match wide_to_string(lpFileName) {
+            Some(p) => p,
+            None => {
+                return stackable_hooks::call_next!(lpFileName, dwFileAttributes);
+            }
+        };
+
+        let abs_path = match workspace_path(&path) {
+            Some(p) => p,
+            None => {
+                return stackable_hooks::call_next!(lpFileName, dwFileAttributes);
+            }
+        };
+
+        // Translate Win32 attributes into a POSIX-ish mode. We can't faithfully
+        // round-trip every bit, but we can convey read-only via 0o444 vs 0o644.
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        let mode = if dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+            0o444
+        } else {
+            0o644
+        };
+
+        let request = Request::chmod(abs_path, mode);
+        match send_daemon_request(request) {
+            Some(Ok(Response::Chmod(_))) => 1,
+            Some(Ok(ref resp @ Response::Error(_))) => {
+                set_last_error(daemon_error_to_win32(resp));
+                0
+            }
+            Some(Ok(_)) | Some(Err(_)) | None => {
+                set_last_error(ERROR_GEN_FAILURE);
+                0
+            }
+        }
+    }
+}
+
+// ─── Delete / rmdir / mkdir / rename / link ─────────────────────────────────
 
 stackable_hooks::hook! {
     unsafe fn DeleteFileW(lpFileName: *const u16) -> i32 => agentfs_DeleteFileW {
@@ -236,22 +430,24 @@ stackable_hooks::hook! {
             None => return stackable_hooks::call_next!(lpFileName),
         };
 
-        let rel_path = match try_relativize(&path) {
-            Some(r) => r,
+        let abs_path = match workspace_path(&path) {
+            Some(p) => p,
             None => return stackable_hooks::call_next!(lpFileName),
         };
 
-        let request = Request::unlink(rel_path);
+        super::log(&format!("DeleteFileW: path={}", abs_path));
+
+        let request = Request::unlink(abs_path);
         match send_daemon_request(request) {
-            None | Some(Ok(Response::Unlink(_))) => {
-                stackable_hooks::call_next!(lpFileName)
-            }
+            Some(Ok(Response::Unlink(_))) => 1,
             Some(Ok(ref resp @ Response::Error(_))) => {
                 set_last_error(daemon_error_to_win32(resp));
                 0
             }
-            Some(Err(_)) => { set_last_error(ERROR_FILE_NOT_FOUND); 0 }
-            Some(Ok(_)) => stackable_hooks::call_next!(lpFileName),
+            Some(Ok(_)) | Some(Err(_)) | None => {
+                set_last_error(ERROR_GEN_FAILURE);
+                0
+            }
         }
     }
 }
@@ -263,22 +459,22 @@ stackable_hooks::hook! {
             None => return stackable_hooks::call_next!(lpPathName),
         };
 
-        let rel_path = match try_relativize(&path) {
-            Some(r) => r,
+        let abs_path = match workspace_path(&path) {
+            Some(p) => p,
             None => return stackable_hooks::call_next!(lpPathName),
         };
 
-        let request = Request::rmdir(rel_path);
+        let request = Request::rmdir(abs_path);
         match send_daemon_request(request) {
-            None | Some(Ok(Response::Rmdir(_))) => {
-                stackable_hooks::call_next!(lpPathName)
-            }
+            Some(Ok(Response::Rmdir(_))) => 1,
             Some(Ok(ref resp @ Response::Error(_))) => {
                 set_last_error(daemon_error_to_win32(resp));
                 0
             }
-            Some(Err(_)) => { set_last_error(ERROR_FILE_NOT_FOUND); 0 }
-            Some(Ok(_)) => stackable_hooks::call_next!(lpPathName),
+            Some(Ok(_)) | Some(Err(_)) | None => {
+                set_last_error(ERROR_GEN_FAILURE);
+                0
+            }
         }
     }
 }
@@ -293,24 +489,47 @@ stackable_hooks::hook! {
             None => return stackable_hooks::call_next!(lpPathName, lpSecurityAttributes),
         };
 
-        let rel_path = match try_relativize(&path) {
-            Some(r) => r,
+        let abs_path = match workspace_path(&path) {
+            Some(p) => p,
             None => return stackable_hooks::call_next!(lpPathName, lpSecurityAttributes),
         };
 
-        let request = Request::mkdir(rel_path, 0o755);
+        let request = Request::mkdir(abs_path, 0o755);
         match send_daemon_request(request) {
-            None | Some(Ok(Response::Mkdir(_))) => {
-                stackable_hooks::call_next!(lpPathName, lpSecurityAttributes)
-            }
+            Some(Ok(Response::Mkdir(_))) => 1,
             Some(Ok(ref resp @ Response::Error(_))) => {
                 set_last_error(daemon_error_to_win32(resp));
                 0
             }
-            Some(Err(_)) => { set_last_error(ERROR_FILE_NOT_FOUND); 0 }
-            Some(Ok(_)) => stackable_hooks::call_next!(lpPathName, lpSecurityAttributes),
+            Some(Ok(_)) | Some(Err(_)) | None => {
+                set_last_error(ERROR_GEN_FAILURE);
+                0
+            }
         }
     }
+}
+
+/// Shared rename implementation for `MoveFile{Ex,W,WithProgress}W`.
+unsafe fn rename_via_daemon(old_w: *const u16, new_w: *const u16) -> Option<i32> {
+    let old_path = wide_to_string(old_w)?;
+    let new_path = wide_to_string(new_w)?;
+    let old_abs = workspace_path(&old_path)?;
+    let new_abs = workspace_path(&new_path)?;
+
+    super::log(&format!("MoveFile*W: {} -> {}", old_abs, new_abs));
+
+    let request = Request::rename(old_abs, new_abs);
+    Some(match send_daemon_request(request) {
+        Some(Ok(Response::Rename(_))) => 1,
+        Some(Ok(ref resp @ Response::Error(_))) => {
+            set_last_error(daemon_error_to_win32(resp));
+            0
+        }
+        Some(Ok(_)) | Some(Err(_)) | None => {
+            set_last_error(ERROR_GEN_FAILURE);
+            0
+        }
+    })
 }
 
 stackable_hooks::hook! {
@@ -319,35 +538,393 @@ stackable_hooks::hook! {
         lpNewFileName: *const u16,
         dwFlags: u32
     ) -> i32 => agentfs_MoveFileExW {
+        let _ = dwFlags; // MOVEFILE_REPLACE_EXISTING / etc — daemon's rename already replaces
+        match rename_via_daemon(lpExistingFileName, lpNewFileName) {
+            Some(r) => r,
+            None => stackable_hooks::call_next!(lpExistingFileName, lpNewFileName, dwFlags),
+        }
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn MoveFileW(
+        lpExistingFileName: *const u16,
+        lpNewFileName: *const u16
+    ) -> i32 => agentfs_MoveFileW {
+        match rename_via_daemon(lpExistingFileName, lpNewFileName) {
+            Some(r) => r,
+            None => stackable_hooks::call_next!(lpExistingFileName, lpNewFileName),
+        }
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn MoveFileWithProgressW(
+        lpExistingFileName: *const u16,
+        lpNewFileName: *const u16,
+        lpProgressRoutine: *const core::ffi::c_void,
+        lpData: *const core::ffi::c_void,
+        dwFlags: u32
+    ) -> i32 => agentfs_MoveFileWithProgressW {
+        let _ = (lpProgressRoutine, lpData, dwFlags);
+        match rename_via_daemon(lpExistingFileName, lpNewFileName) {
+            Some(r) => r,
+            None => stackable_hooks::call_next!(
+                lpExistingFileName, lpNewFileName, lpProgressRoutine, lpData, dwFlags
+            ),
+        }
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn ReplaceFileW(
+        lpReplacedFileName: *const u16,
+        lpReplacementFileName: *const u16,
+        lpBackupFileName: *const u16,
+        dwReplaceFlags: u32,
+        lpExclude: *const core::ffi::c_void,
+        lpReserved: *const core::ffi::c_void
+    ) -> i32 => agentfs_ReplaceFileW {
+        let _ = (lpBackupFileName, dwReplaceFlags, lpExclude, lpReserved);
+        // Treat ReplaceFileW as a rename of replacement → replaced.
+        // The backup-file step is best-effort and we skip it for now (it
+        // doesn't affect the isolation property — any backup file requested
+        // is *also* a workspace path and would route through the shim).
+        match rename_via_daemon(lpReplacementFileName, lpReplacedFileName) {
+            Some(r) => r,
+            None => stackable_hooks::call_next!(
+                lpReplacedFileName, lpReplacementFileName, lpBackupFileName,
+                dwReplaceFlags, lpExclude, lpReserved
+            ),
+        }
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn CreateHardLinkW(
+        lpFileName: *const u16,
+        lpExistingFileName: *const u16,
+        lpSecurityAttributes: *const SECURITY_ATTRIBUTES
+    ) -> i32 => agentfs_CreateHardLinkW {
+        let new_path = match wide_to_string(lpFileName) {
+            Some(p) => p,
+            None => return stackable_hooks::call_next!(
+                lpFileName, lpExistingFileName, lpSecurityAttributes
+            ),
+        };
         let old_path = match wide_to_string(lpExistingFileName) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(lpExistingFileName, lpNewFileName, dwFlags),
+            None => return stackable_hooks::call_next!(
+                lpFileName, lpExistingFileName, lpSecurityAttributes
+            ),
         };
-        let new_path = match wide_to_string(lpNewFileName) {
+
+        let new_abs = match workspace_path(&new_path) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(lpExistingFileName, lpNewFileName, dwFlags),
+            None => return stackable_hooks::call_next!(
+                lpFileName, lpExistingFileName, lpSecurityAttributes
+            ),
+        };
+        let old_abs = match workspace_path(&old_path) {
+            Some(p) => p,
+            None => return stackable_hooks::call_next!(
+                lpFileName, lpExistingFileName, lpSecurityAttributes
+            ),
         };
 
-        let old_rel = match try_relativize(&old_path) {
-            Some(r) => r,
-            None => return stackable_hooks::call_next!(lpExistingFileName, lpNewFileName, dwFlags),
-        };
-        let new_rel = match try_relativize(&new_path) {
-            Some(r) => r,
-            None => return stackable_hooks::call_next!(lpExistingFileName, lpNewFileName, dwFlags),
-        };
-
-        let request = Request::rename(old_rel, new_rel);
+        let request = Request::link(old_abs, new_abs);
         match send_daemon_request(request) {
-            None | Some(Ok(Response::Rename(_))) => {
-                stackable_hooks::call_next!(lpExistingFileName, lpNewFileName, dwFlags)
-            }
+            Some(Ok(Response::Link(_))) => 1,
             Some(Ok(ref resp @ Response::Error(_))) => {
                 set_last_error(daemon_error_to_win32(resp));
                 0
             }
-            Some(Err(_)) => { set_last_error(ERROR_FILE_NOT_FOUND); 0 }
-            Some(Ok(_)) => stackable_hooks::call_next!(lpExistingFileName, lpNewFileName, dwFlags),
+            Some(Ok(_)) | Some(Err(_)) | None => {
+                set_last_error(ERROR_GEN_FAILURE);
+                0
+            }
+        }
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn CreateSymbolicLinkW(
+        lpSymlinkFileName: *const u16,
+        lpTargetFileName: *const u16,
+        dwFlags: u32
+    ) -> u8 => agentfs_CreateSymbolicLinkW {
+        let _ = dwFlags;
+        let link_path = match wide_to_string(lpSymlinkFileName) {
+            Some(p) => p,
+            None => return stackable_hooks::call_next!(
+                lpSymlinkFileName, lpTargetFileName, dwFlags
+            ),
+        };
+        let target = match wide_to_string(lpTargetFileName) {
+            Some(p) => p,
+            None => return stackable_hooks::call_next!(
+                lpSymlinkFileName, lpTargetFileName, dwFlags
+            ),
+        };
+
+        let link_abs = match workspace_path(&link_path) {
+            Some(p) => p,
+            None => return stackable_hooks::call_next!(
+                lpSymlinkFileName, lpTargetFileName, dwFlags
+            ),
+        };
+
+        let request = Request::symlink(target, link_abs);
+        match send_daemon_request(request) {
+            Some(Ok(Response::Symlink(_))) => 1,
+            Some(Ok(ref resp @ Response::Error(_))) => {
+                set_last_error(daemon_error_to_win32(resp));
+                0
+            }
+            Some(Ok(_)) | Some(Err(_)) | None => {
+                set_last_error(ERROR_GEN_FAILURE);
+                0
+            }
+        }
+    }
+}
+
+// ─── Directory enumeration ──────────────────────────────────────────────────
+
+/// State a single FindFirst/Next/Close session keeps in the shim. A daemon
+/// dir-handle is the source of truth for traversal; the shim caches the
+/// most-recently-fetched entry batch and an index into it.
+struct DirIterState {
+    daemon_handle: u64,
+    pending: Vec<(String, u8)>,
+    index: usize,
+    /// Cached path used for the dir_open (kept for diagnostics only).
+    #[allow(dead_code)]
+    path: String,
+}
+
+/// All currently-open FindFirstFileEx/FindNextFile iterators. Keyed by the
+/// synthetic HANDLE the shim returns to the application (a 64-bit token cast
+/// from a Box<DirIterState>* — we own the box, the application sees an
+/// opaque pointer).
+///
+/// Using a global map (rather than just leaking pointers) lets `FindClose`
+/// validate the handle and prevents a stale-handle from de-referencing
+/// freed memory.
+static DIR_ITERATORS: Lazy<Mutex<std::collections::HashMap<u64, Box<DirIterState>>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Encode a Vec<u16> into the fixed-size cFileName array.
+fn write_find_data(data: *mut WIN32_FIND_DATAW, name: &str, kind: u8) {
+    unsafe {
+        let attrs = if kind == 1 {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        (*data).dwFileAttributes = attrs;
+        (*data).ftCreationTime = std::mem::zeroed();
+        (*data).ftLastAccessTime = std::mem::zeroed();
+        (*data).ftLastWriteTime = std::mem::zeroed();
+        (*data).nFileSizeHigh = 0;
+        (*data).nFileSizeLow = 0;
+        (*data).dwReserved0 = 0;
+        (*data).dwReserved1 = 0;
+        // cFileName is [u16; 260]; cAlternateFileName is [u16; 14].
+        for slot in (*data).cFileName.iter_mut() {
+            *slot = 0;
+        }
+        for slot in (*data).cAlternateFileName.iter_mut() {
+            *slot = 0;
+        }
+        let encoded: Vec<u16> = name.encode_utf16().collect();
+        let n = encoded.len().min((*data).cFileName.len().saturating_sub(1));
+        for (i, c) in encoded.iter().take(n).enumerate() {
+            (*data).cFileName[i] = *c;
+        }
+    }
+}
+
+/// Strip the trailing `\*` or `/*` wildcard that callers of FindFirstFile
+/// append. The daemon's `dir_open` expects a directory path, not a glob.
+fn strip_search_wildcard(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.ends_with(b"\\*") || bytes.ends_with(b"/*") {
+        return path[..path.len() - 2].to_string();
+    }
+    if bytes.ends_with(b"*") {
+        return path[..path.len() - 1].to_string();
+    }
+    path.to_string()
+}
+
+unsafe fn dir_iter_open(abs_path: &str) -> Option<u64> {
+    let request = Request::dir_open(abs_path.to_string());
+    match send_daemon_request(request) {
+        Some(Ok(Response::DirOpen(resp))) => Some(resp.handle),
+        Some(Ok(ref resp @ Response::Error(_))) => {
+            set_last_error(daemon_error_to_win32(resp));
+            None
+        }
+        _ => {
+            set_last_error(ERROR_GEN_FAILURE);
+            None
+        }
+    }
+}
+
+unsafe fn dir_iter_read(daemon_handle: u64) -> Option<Vec<(String, u8)>> {
+    let request = Request::dir_read(daemon_handle);
+    match send_daemon_request(request) {
+        Some(Ok(Response::DirRead(resp))) => {
+            let entries = resp.entries
+                .into_iter()
+                .map(|e| (String::from_utf8_lossy(&e.name).to_string(), e.kind))
+                .collect();
+            Some(entries)
+        }
+        Some(Ok(ref resp @ Response::Error(_))) => {
+            set_last_error(daemon_error_to_win32(resp));
+            None
+        }
+        _ => {
+            set_last_error(ERROR_GEN_FAILURE);
+            None
+        }
+    }
+}
+
+unsafe fn dir_iter_close(daemon_handle: u64) {
+    let request = Request::dir_close(daemon_handle);
+    let _ = send_daemon_request(request);
+}
+
+/// Shared implementation of `FindFirstFile{,Ex}W`. Returns either a valid
+/// synthetic HANDLE (registered in `DIR_ITERATORS`) or `INVALID_HANDLE_VALUE`
+/// after setting the appropriate `SetLastError` value. Returns `None` when
+/// the path is outside the workspace, signalling the caller to pass through.
+unsafe fn find_first_via_daemon(
+    raw_path: *const u16,
+    find_data: *mut WIN32_FIND_DATAW,
+) -> Option<HANDLE> {
+    let path = wide_to_string(raw_path)?;
+    let dir_only = strip_search_wildcard(&path);
+    let abs_path = workspace_path(&dir_only)?;
+
+    let daemon_handle = match dir_iter_open(&abs_path) {
+        Some(h) => h,
+        None => return Some(INVALID_HANDLE_VALUE),
+    };
+
+    let entries = match dir_iter_read(daemon_handle) {
+        Some(e) => e,
+        None => {
+            dir_iter_close(daemon_handle);
+            return Some(INVALID_HANDLE_VALUE);
+        }
+    };
+
+    if entries.is_empty() {
+        dir_iter_close(daemon_handle);
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return Some(INVALID_HANDLE_VALUE);
+    }
+
+    let (first_name, first_kind) = (&entries[0].0, entries[0].1);
+    write_find_data(find_data, first_name, first_kind);
+
+    let state = Box::new(DirIterState {
+        daemon_handle,
+        pending: entries,
+        index: 1,
+        path: abs_path,
+    });
+    let raw = Box::into_raw(state);
+    DIR_ITERATORS
+        .lock()
+        .unwrap()
+        .insert(raw as u64, Box::from_raw(raw));
+    Some(raw as usize as HANDLE)
+}
+
+stackable_hooks::hook! {
+    unsafe fn FindFirstFileExW(
+        lpFileName: *const u16,
+        fInfoLevelId: u32,
+        lpFindFileData: *mut core::ffi::c_void,
+        fSearchOp: u32,
+        lpSearchFilter: *const core::ffi::c_void,
+        dwAdditionalFlags: u32
+    ) -> HANDLE => agentfs_FindFirstFileExW {
+        let _ = (fInfoLevelId, fSearchOp, lpSearchFilter, dwAdditionalFlags);
+        match find_first_via_daemon(lpFileName, lpFindFileData as *mut WIN32_FIND_DATAW) {
+            Some(h) => h,
+            None => stackable_hooks::call_next!(
+                lpFileName, fInfoLevelId, lpFindFileData,
+                fSearchOp, lpSearchFilter, dwAdditionalFlags
+            ),
+        }
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn FindFirstFileW(
+        lpFileName: *const u16,
+        lpFindFileData: *mut core::ffi::c_void
+    ) -> HANDLE => agentfs_FindFirstFileW {
+        match find_first_via_daemon(lpFileName, lpFindFileData as *mut WIN32_FIND_DATAW) {
+            Some(h) => h,
+            None => stackable_hooks::call_next!(lpFileName, lpFindFileData),
+        }
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn FindNextFileW(
+        hFindFile: HANDLE,
+        lpFindFileData: *mut core::ffi::c_void
+    ) -> i32 => agentfs_FindNextFileW {
+        let key = hFindFile as usize as u64;
+        let mut map = DIR_ITERATORS.lock().unwrap();
+        let state = match map.get_mut(&key) {
+            Some(s) => s,
+            None => return stackable_hooks::call_next!(hFindFile, lpFindFileData),
+        };
+
+        if state.index >= state.pending.len() {
+            // Try one more daemon dir_read for additional entries.
+            // (Our daemon returns all entries in a single call today, but
+            // future versions may stream — be prepared for that.)
+            let extra = unsafe { dir_iter_read(state.daemon_handle) };
+            match extra {
+                Some(e) if !e.is_empty() => {
+                    state.pending = e;
+                    state.index = 0;
+                }
+                _ => {
+                    set_last_error(ERROR_NO_MORE_FILES);
+                    return 0;
+                }
+            }
+        }
+
+        let (name, kind) = (state.pending[state.index].0.clone(), state.pending[state.index].1);
+        state.index += 1;
+        write_find_data(lpFindFileData as *mut WIN32_FIND_DATAW, &name, kind);
+        1
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn FindClose(hFindFile: HANDLE) -> i32 => agentfs_FindClose {
+        let key = hFindFile as usize as u64;
+        let removed = DIR_ITERATORS.lock().unwrap().remove(&key);
+        match removed {
+            Some(state) => {
+                unsafe { dir_iter_close(state.daemon_handle); }
+                1
+            }
+            None => stackable_hooks::call_next!(hFindFile),
         }
     }
 }

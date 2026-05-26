@@ -50,6 +50,19 @@ static INIT_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 /// Called from `#[ctor::ctor]` during DLL attach. Only reads environment
 /// variables — no I/O or blocking calls (loader lock is held).
 pub fn init() {
+    // Diagnostic: emit a single line whenever the shim's ctor fires, gated on
+    // AGENTFS_INTERPOSE_LOG=1 to keep production runs silent.  Helpful when
+    // diagnosing "DLL didn't load" vs "DLL loaded but env was missing" — the
+    // first shows nothing in the child stderr, the second shows this line
+    // with `<unset>` for the missing var.
+    if std::env::var("AGENTFS_INTERPOSE_LOG").map(|v| v == "1").unwrap_or(false) {
+        let pid = std::process::id();
+        let pipe = std::env::var("AGENTFS_INTERPOSE_PIPE").unwrap_or_else(|_| "<unset>".into());
+        let workdir =
+            std::env::var("AGENTFS_INTERPOSE_WORKDIR").unwrap_or_else(|_| "<unset>".into());
+        eprintln!("[agentfs-interpose-shim] init pid={pid} pipe={pipe} workdir={workdir}");
+    }
+
     let pipe_name = match std::env::var("AGENTFS_INTERPOSE_PIPE") {
         Ok(name) => name,
         Err(_) => {
@@ -107,6 +120,103 @@ pub fn relativize_path(abs_path: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Normalize an input path string (possibly with NT-namespace prefixes, MSYS-
+/// style forward slashes, relative segments, etc.) into a host-absolute
+/// Windows path suitable for the daemon's path-mediated handlers.
+///
+/// Strips the `\\?\` and `\??\` prefixes that NT-API and Win32 long-path
+/// helpers attach. If the input is relative, resolves against the per-process
+/// CWD (via `GetCurrentDirectoryW`, which is not hooked).
+///
+/// This function must NOT call any hooked Win32 APIs (CreateFileW, etc.) to
+/// avoid infinite recursion.
+pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
+    if input.is_empty() {
+        return None;
+    }
+
+    // Strip NT and Win32 long-path namespace prefixes.
+    let mut p = input;
+    if let Some(rest) = p.strip_prefix(r"\??\") {
+        p = rest;
+    } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+        p = rest;
+    }
+    // Strip the "UNC\" sub-form (`\\?\UNC\server\share\…` → `\\server\share\…`).
+    if let Some(rest) = p.strip_prefix("UNC\\") {
+        // re-prefix with double-backslash to form a real UNC path
+        let unc = format!(r"\\{}", rest);
+        return Some(unc);
+    }
+
+    // Try to resolve relative paths against the CWD.
+    let abs = if std::path::Path::new(p).is_absolute()
+        || (p.len() >= 2 && p.as_bytes().get(1) == Some(&b':'))
+    {
+        // Already absolute (drive-letter form like `C:\foo` is absolute).
+        p.to_string()
+    } else if let Some(cwd) = get_current_directory() {
+        let mut joined = std::path::PathBuf::from(cwd);
+        joined.push(p);
+        joined.to_string_lossy().to_string()
+    } else {
+        // Best effort: return as-is.
+        p.to_string()
+    };
+
+    // Try GetLongPathNameW to resolve 8.3 names.
+    let resolved = get_long_path_name(&abs).unwrap_or(abs);
+    Some(resolved)
+}
+
+/// If `abs_path` is inside the interposed workspace root, return the
+/// canonicalized absolute path suitable for forwarding to the daemon's path-
+/// mediated handlers; otherwise return None.
+///
+/// This is the variant that should be used by hooks which need to forward
+/// the actual host path (FdOpen, NtCreateFile, etc.), as opposed to
+/// `relativize_path` which is retained for legacy code paths that send
+/// workdir-relative strings.
+pub fn workspace_absolute(input: &str) -> Option<String> {
+    let root = WORKDIR_ROOT.get()?;
+    let canonical = canonicalize_for_daemon(input)?;
+    let normalized = canonical.replace('\\', "/").to_lowercase();
+    let normalized = if normalized.ends_with('/') {
+        normalized
+    } else {
+        format!("{}/", normalized)
+    };
+    if normalized.starts_with(root.as_str())
+        || normalized.trim_end_matches('/') == root.trim_end_matches('/')
+    {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+/// Best-effort wrapper around `GetCurrentDirectoryW`. Used by
+/// `canonicalize_for_daemon` to resolve relative paths into absolute form
+/// without invoking any hooked APIs.
+fn get_current_directory() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
+    }
+    let needed = unsafe { GetCurrentDirectoryW(0, std::ptr::null_mut()) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let len = unsafe { GetCurrentDirectoryW(needed, buf.as_mut_ptr()) };
+    if len == 0 || len >= needed {
+        return None;
+    }
+    use std::os::windows::ffi::OsStringExt;
+    let os_string = std::ffi::OsString::from_wide(&buf[..len as usize]);
+    os_string.into_string().ok()
 }
 
 /// Use GetLongPathNameW to resolve 8.3 short path names.
@@ -208,9 +318,172 @@ pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
     CONNECTION.get()
 }
 
+/// Returns true if AGENTFS_INTERPOSE_LOG=1 is set.
+pub fn log_enabled() -> bool {
+    std::env::var("AGENTFS_INTERPOSE_LOG").map(|v| v == "1").unwrap_or(false)
+}
+
+/// Log a diagnostic message if `AGENTFS_INTERPOSE_LOG=1` is set.
+#[allow(dead_code)]
+pub fn log(msg: &str) {
+    if log_enabled() {
+        eprintln!("[agentfs-interpose-shim] {}", msg);
+    }
+}
+
 /// DLL entry point — called when the DLL is loaded into a process.
 /// Only reads env vars; actual daemon connection is deferred.
 #[ctor::ctor]
 fn dll_init() {
     init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalize_strips_nt_namespace_prefix() {
+        // `\??\` is the NT-namespace prefix that NtCreateFile receives in its
+        // OBJECT_ATTRIBUTES.  The shim must strip it before forwarding to the
+        // daemon's path-mediated handlers.
+        let out = canonicalize_for_daemon(r"\??\C:\Windows\System32\notepad.exe")
+            .expect("canonicalize should succeed");
+        assert!(
+            out.starts_with("C:\\") || out.starts_with("c:\\"),
+            "expected drive-letter form, got: {out}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_strips_win32_long_path_prefix() {
+        // `\\?\` is the Win32 long-path namespace prefix.
+        let out = canonicalize_for_daemon(r"\\?\C:\Windows\System32\notepad.exe")
+            .expect("canonicalize should succeed");
+        assert!(
+            out.starts_with("C:\\") || out.starts_with("c:\\"),
+            "expected drive-letter form, got: {out}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_rebuilds_unc_form() {
+        // `\\?\UNC\server\share\foo` is the canonical NT-namespace form of
+        // a UNC path; the shim should re-attach the `\\` to make a real UNC
+        // path the daemon's classify_path can understand.
+        let out = canonicalize_for_daemon(r"\\?\UNC\server\share\foo")
+            .expect("canonicalize should succeed");
+        assert_eq!(out, r"\\server\share\foo");
+    }
+
+    #[test]
+    fn canonicalize_empty_returns_none() {
+        assert!(canonicalize_for_daemon("").is_none());
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // workspace_absolute tests
+    //
+    // CONSTRAINT: `WORKDIR_ROOT` is a process-wide `OnceCell<String>` set
+    // by `init()` (or `dll_init()`).  Once set it cannot be changed for the
+    // lifetime of the test process, so we can't directly test the "unset"
+    // branch from a unit test that also tests the "set" branches — whichever
+    // test runs first wins the OnceCell.  Tests run multi-threaded by
+    // default under `cargo test`, so we coordinate via `std::sync::Once` to
+    // set the root to a single known value, then the in-/out-of-scope
+    // assertions all share that root.
+    //
+    // The "unset" branch (WORKDIR_ROOT.get() == None → workspace_absolute
+    // returns None unconditionally) is straightforward enough that the
+    // reading of the source at line 169–170 is the primary verification —
+    // `let root = WORKDIR_ROOT.get()?;` returns None when get() does.  The
+    // unit-testable surface is the prefix-matching behavior, which is what
+    // these tests pin.
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// One-shot initializer that ensures WORKDIR_ROOT is set to a known
+    /// value before the in-/out-of-scope assertions run.  Idempotent.
+    fn ensure_workdir_root_set(root_abs: &str) {
+        // Normalize the same way init() does: lowercase, forward slashes,
+        // trailing '/'.
+        let normalized = root_abs.replace('\\', "/").to_lowercase();
+        let with_slash = if normalized.ends_with('/') {
+            normalized
+        } else {
+            format!("{normalized}/")
+        };
+        // OK if set() fails — another test already set it.  As long as the
+        // value matches what we'd set, the assertions below are still valid.
+        let _ = WORKDIR_ROOT.set(with_slash);
+    }
+
+    #[test]
+    fn workspace_absolute_in_scope_returns_path() {
+        // Use C:\Windows\System32 as a deterministic always-existing
+        // workspace root.  We're testing the in-scope predicate, not actual
+        // filesystem semantics — the path doesn't need to be a tempdir.
+        ensure_workdir_root_set(r"C:\Windows\System32");
+
+        // The configured root is whatever WORKDIR_ROOT actually holds (a
+        // racing test may have set it first).  Read it back so the
+        // assertion targets the *real* root.
+        let root = WORKDIR_ROOT.get().expect("set above").clone();
+        // Strip trailing '/' for the test input path.
+        let root_no_slash = root.trim_end_matches('/');
+        // Construct a path strictly inside the root.  `notepad.exe` is a
+        // host file we'd expect under any reasonable test root; if a future
+        // test puts the root somewhere else this still works because we
+        // only check the prefix-match logic, not file existence.
+        let in_scope = format!("{root_no_slash}/some_file.txt");
+
+        let result = workspace_absolute(&in_scope);
+        assert!(
+            result.is_some(),
+            "workspace_absolute should return Some for an in-scope path: input={in_scope}, root={root}"
+        );
+    }
+
+    #[test]
+    fn workspace_absolute_out_of_scope_returns_none() {
+        // Use C:\Windows\System32 so we share the same root with the
+        // in-scope test.  If the other test set a different value first
+        // (parallel execution race), we'll observe that value and still
+        // make a meaningful out-of-scope assertion.
+        ensure_workdir_root_set(r"C:\Windows\System32");
+
+        // Pick a path that is definitely outside any reasonable workspace
+        // root — a totally different drive root.  `Z:\` is well outside
+        // anything under `C:\` regardless of what the actual root is.
+        let out_of_scope = r"Z:\definitely\outside\workspace\file.txt";
+        let result = workspace_absolute(out_of_scope);
+        assert!(
+            result.is_none(),
+            "workspace_absolute should return None for a path on a different drive than the workspace root; got {result:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_absolute_documents_unset_branch() {
+        // This test documents (rather than exercises) the `WORKDIR_ROOT.get()
+        // == None` branch.  Because the cell is process-wide and the other
+        // workspace_absolute_* tests in this module set it, we can never
+        // observe `None` here once the test binary's `dll_init()` ctor runs
+        // or once a sibling test has set it.  The branch is verified by
+        // inspection of `workspace_absolute` at the top of the function:
+        //
+        //     let root = WORKDIR_ROOT.get()?;   // returns None if get() == None
+        //
+        // If a future refactor makes the helper testable in isolation
+        // (e.g. by factoring the prefix-match into a pure function that
+        // takes the root as a parameter), this test should be replaced
+        // with a direct invocation that passes `None` for the root.
+        //
+        // The runtime check below is purely informational and never fails:
+        // if WORKDIR_ROOT happens to still be unset at this point (which it
+        // won't be if any other test in this module has run), we assert
+        // workspace_absolute returns None as documented.
+        if WORKDIR_ROOT.get().is_none() {
+            assert!(workspace_absolute(r"C:\Windows\System32\notepad.exe").is_none());
+        }
+    }
 }

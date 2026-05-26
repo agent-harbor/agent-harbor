@@ -1606,6 +1606,18 @@ impl SandboxRunArgs {
                         "Injecting AgentFS interpose shim via Detours"
                     );
                     interpose_dll_paths.push(shim);
+                } else if fs_snapshots == FsSnapshotsType::AgentfsInterpose {
+                    // Per AgentFS.md:127-134 ("Interpose Mode: Critical
+                    // Requirements"), the shim is the ONLY thing preventing
+                    // writes from leaking to the host in interpose mode.
+                    // No shim → guaranteed isolation violation → fail loud.
+                    prepared_workspace.cleanup(&workspace_path);
+                    return Err(anyhow::anyhow!(
+                        "AgentFS interpose mode requires the shim DLL \
+                         `agentfs_interpose_shim.dll`, which was not found in \
+                         target/release or target/debug.\n\
+                         Build it with: cargo build --release -p agentfs-interpose-shim"
+                    ));
                 } else {
                     tracing::warn!(
                         "AgentFS interpose shim not found; writes inside the \
@@ -1617,6 +1629,86 @@ impl SandboxRunArgs {
             }
             let interpose_dll_refs: Vec<&std::path::Path> =
                 interpose_dll_paths.iter().map(|p| p.as_path()).collect();
+
+            // In interpose mode we additionally need a per-session
+            // `agentfs-daemon` instance that the shim DLL can forward
+            // hooked syscalls to.  The daemon owns the named pipe whose
+            // path we hand to the child via `AGENTFS_INTERPOSE_PIPE`; the
+            // shim's `init()` (crates/agentfs-interpose-shim/src/windows/mod.rs:53)
+            // reads that var AND `AGENTFS_INTERPOSE_WORKDIR` to decide
+            // which paths to interpose on.  Without these two env vars,
+            // CONFIGURED stays false and every hook falls through via
+            // `call_next!` — i.e. straight to NTFS and the host workspace,
+            // which is exactly the leak the integration tests catch.
+            //
+            // The daemon is bound to this stack frame; on any error below
+            // (including a sandbox child non-zero exit) the RAII Drop kills
+            // it and removes its backstore.  This intentionally does NOT
+            // fall back to running the sandbox without the daemon — that
+            // would silently leak writes, violating
+            // `AgentFS.md`:127-134's no-passthrough invariant.
+            let mut _interpose_daemon: Option<WindowsInterposeDaemon> = None;
+            if provider_kind == SnapshotProviderKind::AgentFs
+                && fs_snapshots == FsSnapshotsType::AgentfsInterpose
+            {
+                let daemon = match spawn_windows_interpose_daemon(
+                    &workspace_path,
+                    &cleanup_token,
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        prepared_workspace.cleanup(&workspace_path);
+                        return Err(e.context(
+                            "failed to launch agentfs-daemon for interpose mode \
+                             — refusing to proceed because falling back to an \
+                             unhooked syscall would leak writes to the host \
+                             workspace (AgentFS.md:127-134)",
+                        ));
+                    }
+                };
+                let pipe_name = daemon.pipe_name.clone();
+                let workdir_abs = match std::fs::canonicalize(&workspace_path) {
+                    Ok(p) => p,
+                    Err(_) => workspace_path.clone(),
+                };
+
+                // Strip `\\?\` prefix added by canonicalize — the shim's
+                // `init()` strips it too but keeping the env-var clean
+                // avoids surprises in logs and matches what
+                // `crates/agentfs/src/modes/interpose.rs:694` emits.
+                let workdir_str = workdir_abs.to_string_lossy().to_string();
+                let workdir_clean = workdir_str
+                    .strip_prefix(r"\\?\")
+                    .unwrap_or(&workdir_str)
+                    .to_string();
+
+                // Insert (overriding any inherited values).
+                env_vars.retain(|(k, _)| {
+                    k != "AGENTFS_INTERPOSE_PIPE"
+                        && k != "AGENTFS_INTERPOSE_WORKDIR"
+                        && k != "AGENTFS_INTERPOSE_FAIL_FAST"
+                });
+                env_vars.push(("AGENTFS_INTERPOSE_PIPE".to_string(), pipe_name.clone()));
+                env_vars.push((
+                    "AGENTFS_INTERPOSE_WORKDIR".to_string(),
+                    workdir_clean.clone(),
+                ));
+                // Fail closed when the shim cannot reach the daemon — see
+                // `crates/agentfs-interpose-shim/src/windows/mod.rs`
+                // `ensure_connected`'s AGENTFS_INTERPOSE_FAIL_FAST branch.
+                // Without this, a connect failure would log a warning and
+                // every hook would then `call_next!` to NTFS.
+                env_vars.push(("AGENTFS_INTERPOSE_FAIL_FAST".to_string(), "1".to_string()));
+
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    pipe = %pipe_name,
+                    workdir = %workdir_clean,
+                    "Configured AGENTFS_INTERPOSE_PIPE / AGENTFS_INTERPOSE_WORKDIR for sandbox child"
+                );
+
+                _interpose_daemon = Some(daemon);
+            }
 
             let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
                 &command,
@@ -3959,6 +4051,237 @@ pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
         }
     }
 
+    None
+}
+
+/// RAII wrapper for a Windows interpose mode `agentfs-daemon` instance.
+///
+/// Owns the spawned child process and its scratch backstore directory.  On
+/// drop the daemon is killed (the named-pipe instance dies with it) and the
+/// scratch directory is removed.  Holding this on the stack across the
+/// sandbox-child wait ensures the daemon outlives every hooked syscall the
+/// child issues, and ensures we never leak a daemon process when the sandbox
+/// returns an error mid-way.
+#[cfg(target_os = "windows")]
+struct WindowsInterposeDaemon {
+    child: std::process::Child,
+    /// The named-pipe path the daemon listens on (in `\\.\pipe\agentfs-...`
+    /// form).  Kept for diagnostics and for the env var we hand to the child.
+    pipe_name: String,
+    /// Scratch dir holding the HostFs backstore root.  Kept alive so the
+    /// backstore stays on disk for the duration of the session and is wiped
+    /// when the session ends.
+    _backstore_dir: tempfile::TempDir,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsInterposeDaemon {
+    fn drop(&mut self) {
+        // Best-effort terminate.  The daemon doesn't currently support a
+        // graceful-shutdown signal on Windows; kill+wait is the cleanest path
+        // and matches what `crates/agentfs-daemon/tests/windows_fd_open.rs`
+        // does for its `DaemonProcess` RAII type.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Spawn an `agentfs-daemon` for an interpose-mode sandbox session.
+///
+/// `workspace_path` is used as the daemon's `--lower-dir`.  The backstore is
+/// a `HostFs` root under a freshly-created tempdir.  A unique named pipe
+/// (`\\.\pipe\agentfs-interpose-<token>-<pid>`) is selected from
+/// `cleanup_token` so concurrent sandbox sessions never collide.
+///
+/// Returns an error (NOT a passthrough) on every failure mode: daemon binary
+/// missing, spawn fail, daemon exited before pipe came up.  This matches the
+/// `AgentFS.md`:127-134 "no fallback to unhooked syscall" invariant — without
+/// the daemon, the shim has nothing to forward to, and a passthrough would
+/// silently leak writes to the host.
+#[cfg(target_os = "windows")]
+fn spawn_windows_interpose_daemon(
+    workspace_path: &std::path::Path,
+    cleanup_token: &str,
+) -> anyhow::Result<WindowsInterposeDaemon> {
+    let daemon_path = find_agentfs_daemon_binary().ok_or_else(|| {
+        anyhow::anyhow!(
+            "AgentFS interpose mode requires `agentfs-daemon.exe`, which was not \
+             found in target/release, target/debug, or on PATH.\n\
+             Build it with: cargo build --release -p agentfs-daemon\n\
+             (Production builds via `cargo build --release -p ah-cli` do NOT \
+             produce the daemon binary by themselves.)"
+        )
+    })?;
+
+    // Pick a session-unique named pipe.  ah_ipc::to_pipe_name sanitises the
+    // characters (anything outside `[A-Za-z0-9._-]` is replaced with `-`) so
+    // any cleanup_token shape will produce a legal pipe name.
+    let token = cleanup_token
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let pid = std::process::id();
+    let pipe_name = format!(r"\\.\pipe\agentfs-interpose-{}-{}", token, pid);
+
+    // Backstore root for HostFs mode.  TempDir is dropped with the
+    // WindowsInterposeDaemon struct, so it survives until the sandbox child
+    // exits and is cleaned up afterwards.
+    let backstore_dir = tempfile::Builder::new()
+        .prefix("agentfs-interpose-backstore-")
+        .tempdir()
+        .context("create AgentFS interpose backstore tempdir")?;
+    let backstore_root = backstore_dir.path();
+
+    tracing::info!(
+        target: "ah::sandbox::agentfs",
+        daemon = %daemon_path.display(),
+        pipe = %pipe_name,
+        lower_dir = %workspace_path.display(),
+        backstore = %backstore_root.display(),
+        "Spawning agentfs-daemon for interpose sandbox session"
+    );
+
+    let mut cmd = std::process::Command::new(&daemon_path);
+    cmd.arg(&pipe_name)
+        .arg("--lower-dir")
+        .arg(workspace_path)
+        .arg("--backstore-mode")
+        .arg("HostFs")
+        .arg("--backstore-root")
+        .arg(backstore_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "failed to spawn agentfs-daemon at {}",
+            daemon_path.display()
+        )
+    })?;
+
+    // Wait for the daemon to either (a) come up and start listening on the
+    // pipe, or (b) exit early with a startup error.  We probe the pipe via
+    // `WaitNamedPipeW` because it does NOT consume a pipe instance — unlike
+    // `CreateFileW`, which would steal the very first connection slot from
+    // the about-to-be-launched sandbox child.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        // If the daemon exited, capture stderr and bail with a useful error.
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = child
+                    .stderr
+                    .take()
+                    .and_then(|mut s| {
+                        use std::io::Read;
+                        let mut buf = String::new();
+                        let _ = s.read_to_string(&mut buf);
+                        Some(buf)
+                    })
+                    .unwrap_or_default();
+                anyhow::bail!(
+                    "agentfs-daemon exited with status {} before its named pipe came up.\n\
+                     stderr:\n{}",
+                    status,
+                    stderr
+                );
+            }
+            Ok(None) => { /* still running */ }
+            Err(e) => {
+                anyhow::bail!("failed to poll agentfs-daemon status: {}", e);
+            }
+        }
+
+        if wait_named_pipe(&pipe_name, std::time::Duration::from_millis(50)) {
+            tracing::debug!(
+                target: "ah::sandbox::agentfs",
+                pipe = %pipe_name,
+                "agentfs-daemon pipe is accepting connections"
+            );
+            break;
+        }
+
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!(
+                "Timed out after 5s waiting for agentfs-daemon's named pipe `{}` \
+                 to come up.  The daemon process did not exit; it may be stuck. \
+                 Check the daemon binary or rebuild with `cargo build --release -p agentfs-daemon`.",
+                pipe_name
+            );
+        }
+    }
+
+    Ok(WindowsInterposeDaemon {
+        child,
+        pipe_name,
+        _backstore_dir: backstore_dir,
+    })
+}
+
+/// Block for up to `timeout` waiting for a named-pipe server instance to
+/// become available, WITHOUT consuming one.  Returns true if an instance is
+/// ready; false otherwise.
+///
+/// `WaitNamedPipeW` is the canonical "is the server listening yet?" probe on
+/// Windows — it returns success as soon as a `ConnectNamedPipe` call is
+/// outstanding on the server side, without performing the actual client-side
+/// `CreateFileW` open.  This means we can poll for daemon readiness from the
+/// CLI without burning the first pipe instance that the sandbox child needs.
+#[cfg(target_os = "windows")]
+fn wait_named_pipe(pipe_name: &str, timeout: std::time::Duration) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitNamedPipeW(lpNamedPipeName: *const u16, nTimeOut: u32) -> i32;
+    }
+
+    let wide: Vec<u16> =
+        OsStr::new(pipe_name).encode_wide().chain(std::iter::once(0)).collect();
+    let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), timeout_ms) };
+    ok != 0
+}
+
+/// Locate the `agentfs-daemon` executable produced by the workspace build.
+///
+/// Windows interpose mode spawns a per-session daemon that owns the named pipe
+/// the shim DLL connects to.  We search:
+///   1. `target/release/agentfs-daemon[.exe]`
+///   2. `target/debug/agentfs-daemon[.exe]`
+///   3. `agentfs-daemon` on `PATH` (via `which`).
+///
+/// Returns `None` when the binary is not present.  The CLI fails loudly in
+/// that case rather than degrading to an unhooked passthrough, per the
+/// `AgentFS.md` "no fallback to unhooked syscall" invariant.
+#[cfg(target_os = "windows")]
+pub(crate) fn find_agentfs_daemon_binary() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let exe_name = "agentfs-daemon.exe";
+
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+
+    for profile in ["release", "debug"] {
+        let candidate = manifest_root.join("target").join(profile).join(exe_name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+
+    // Fall back to PATH lookup.
+    if let Ok(path) = which::which("agentfs-daemon") {
+        return Some(path);
+    }
     None
 }
 

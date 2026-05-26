@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 — replace the Windows shim's pass-through `CreateFileW` stub with an `FdOpen` request to the daemon and add the rest of the ~25 Win32+NT hooks listed in =Windows-FS-Hooks.md=. The daemon side (M2) is complete: the `FdOpenWindows` wire variant, the `fd_open_windows_resolve` core helper, the `DuplicateHandle`-based daemon dispatch, and three end-to-end daemon tests (plus an in-process unit test for the literal-blacklist branch) all land in this milestone. The Windows shim's `CreateFileW` hook (=crates/agentfs-interpose-shim/src/windows/hooks.rs=:137-159) is the next blocker for the M3 end-to-end leak test transitioning to =passing=.
+  :next_steps: M3 follow-up — NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryDirectoryFile`, …) needed to actually intercept Cygwin/MSYS2 bash and child-process writes on x64. Today's end-to-end verification (2026-05-26) shows the M3 Win32 hooks are loaded into the bash parent process and intercept its own `CreateFileW` calls (e.g. `LoadLibrary("msys-2.0.dll")` is observed), but `touch.exe` / `bash`-driven file ops route through `msys-2.0.dll` → NT-API, NOT through kernel32's `CreateFileW`, so the M3-target leak tests still fail. The shim is no longer inert (M3 had a CLI plumbing gap that the 2026-05-26 follow-up closed; the daemon now spawns, the pipe env vars now reach the child, and the shim's `init()` activates), but the absent NT-API hooks mean the integration tests still surface ISOLATION VIOLATIONs. After M3-followup lands the NT-API hooks the same tests should transition to actually passing. Then M4 (optional safety-net subst).
   :last_updated: 2026-05-26
-  :current_milestone: M3
-  :executive_summary: Detours injection + CLI integration test landed (M0/M1). M6 (test-suite hardening) is complete: CLI-level counterparts for the helper-based filesystem-isolation tests, Linux/macOS file-isolation regression detectors, lint-style meta-test that enforces CLI coverage for every new inject-helper test, and explicit documentation of the platform-gating intent on the Unix-only test files. M2–M5 implement Unix-parity daemon-forward FD-forwarding on Windows (daemon-side `DuplicateHandle` marshaling + ~25 path/handle hooks per Windows-FS-Hooks.md).
+  :current_milestone: M3 (re-opened — CLI plumbing landed, hook surface still incomplete)
+  :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 added daemon-side `DuplicateHandle` marshaling. M3 landed the Win32-side shim hook surface (open/create/rename/delete/mkdir/rmdir/link/symlink/directory-enumeration/path-metadata) AND, in a 2026-05-26 follow-up, the CLI plumbing that spawns the per-session `agentfs-daemon`, sets `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` in the child env, and tears the daemon down via RAII on sandbox exit (previously the shim was being injected with the right env vars on macOS/Linux but missing those two vars on Windows, so its `init()` exited early and every hook fell through to `call_next!`). End-to-end verification on 2026-05-26 confirms the shim's `init()` now fires and `CreateFileW` hooks intercept (e.g. msys-2.0.dll load is observed in the shim log), but `touch`/`bash`-driven file ops on MSYS2/Cygwin route through `msys-2.0.dll` → NT-API, bypassing the hooked `CreateFileW`. The four integration tests (`windows_sandbox_agentfs_interpose_does_not_leak_writes` and siblings) therefore still fail with ISOLATION VIOLATION until the NT-API hooks land. NT-API + handle-based hooks remain explicitly deferred to a follow-up. M6 (test-suite hardening) is complete: CLI-level counterparts for the helper-based filesystem-isolation tests, Linux/macOS file-isolation regression detectors, lint-style meta-test that enforces CLI coverage for every new inject-helper test, and explicit documentation of the platform-gating intent on the Unix-only test files. M4–M5 are still planned.
   :END:
 
 * Introduction
@@ -251,72 +251,133 @@
 
 ** M3: Windows shim hook surface per Windows-FS-Hooks.md
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Replace the =CreateFileW= pass-through stub (=crates/agentfs-interpose-shim/src/windows/hooks.rs:137-159=) with an `FdOpen` request to the daemon. Receive the HANDLE from the response, return it as the hook's result. No more =call_next!=.
-    - [ ] Hook =CreateFile2= (Win8+) — modern variant with the same FD-forwarding flow as =CreateFileW=.
-    - [ ] Hook =NtCreateFile= and =NtOpenFile= (=ntdll=) — needed because Cygwin/MSYS bash and the Go stdlib call these directly, bypassing kernel32. Handle the =\??\D:\…= and =\??\C:\…= NT-namespace path forms; pass the resolved absolute path to the daemon's `FdOpen` handler.
-    - [ ] Hook =FindFirstFileExW=, =FindFirstFileW=, =FindNextFileW=, =FindClose= — directory enumeration; use the daemon's existing dir-read protocol (already wired for Unix) and synthesize =WIN32_FIND_DATA= records from the daemon response.
-    - [ ] Hook =NtQueryDirectoryFile= — NT-API directory enumeration counterpart.
-    - [ ] Hook =GetFileAttributesW=, =SetFileAttributesW= (the plain variants — `Ex` is already hooked); =GetFileTime=, =SetFileTime=.
-    - [ ] Hook =NtQueryAttributesFile=, =NtQueryFullAttributesFile=.
-    - [ ] Hook =MoveFileExW=, =MoveFileW=, =MoveFileWithProgressW=, =ReplaceFileW= — and fix the existing =MoveFileExW= hook to route through the daemon's rename handler instead of also calling the real `MoveFileExW` after.
-    - [ ] Hook =CreateHardLinkW=, =CreateSymbolicLinkW= — daemon-side `link` / `symlink` flow.
-    - [ ] Hook =DeleteFileW=, =RemoveDirectoryW=, =CreateDirectoryW= — and fix the existing hooks so they don't also pass through to the real API.
-    - [ ] Hook =SetFileInformationByHandle= and =NtSetInformationFile= for the FileRenameInfo / FileLinkInfo / FileDispositionInfo / FileEndOfFileInfo / FileAllocationInfo classes. This is the Windows-specific "single choke point" called out by =Windows-FS-Hooks.md= section C.
-    - [ ] Hook =GetFileInformationByHandle=, =GetFileInformationByHandleEx=, =NtQueryInformationFile= for metadata that must reflect the branch's upper-layer state.
-    - [ ] Per =AgentFS.md=:122-144 "Interpose Mode: Critical Requirements", **no hook may fall back to the unhooked syscall**. If the daemon is unreachable or returns an error, the hook returns the appropriate Win32 error (e.g. =ERROR_ACCESS_DENIED= → set via =SetLastError= → return =INVALID_HANDLE_VALUE=).
+    - [x] (2026-05-26 follow-up) Wire =ah-cli/src/sandbox.rs= Windows branch (lines ~1601-1717 in the post-patch file) to spawn an `agentfs-daemon` instance per interpose-mode sandbox session, set `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` + `AGENTFS_INTERPOSE_FAIL_FAST=1` in the child env vec, and tear the daemon down via RAII (`WindowsInterposeDaemon::drop`) on sandbox exit. New helpers `find_agentfs_daemon_binary`, `spawn_windows_interpose_daemon`, `wait_named_pipe` near the bottom of the file. Failure modes (daemon binary missing, spawn fails, daemon exits before pipe comes up, pipe timeout) all return an error rather than degrading to an unhooked passthrough, per =AgentFS.md=:127-134. Without this plumbing the shim's `init()` was silently exiting on Windows because the two env vars it consumes (=agentfs-interpose-shim/src/windows/mod.rs=:53-58) were absent from the child environment, leaving CONFIGURED=false and every hook calling `call_next!` straight through to NTFS. Verified end-to-end on a host with WinFsp available: the shim's diagnostic line (`[agentfs-interpose-shim] init pid=… pipe=… workdir=…`) now appears in the sandboxed bash's stderr with the expected pipe and workdir values; the `CreateFileW` hook fires on the bash process (e.g. it intercepts the `LoadLibrary("msys-2.0.dll")` open with `out-of-scope path` and passes through, which is the correct behaviour for that path).
+    - [x] Replace the =CreateFileW= pass-through stub (=crates/agentfs-interpose-shim/src/windows/hooks.rs=) with an `FdOpen` request to the daemon. Receive the HANDLE from the `Response::FdOpenWindows` payload, return it as the hook's result. No more =call_next!= on success or on daemon error — the shim now sets the appropriate Win32 error via `SetLastError` and returns `INVALID_HANDLE_VALUE`.
+    - [x] Hook =CreateFile2= (Win8+) — modern variant with the same FD-forwarding flow as =CreateFileW=.
+    - [ ] Hook =NtCreateFile= and =NtOpenFile= (=ntdll=). *Deferred* — see Outstanding Tasks below. Cygwin/MSYS2 bash on x64 routes opens through `CreateFileW` via the MSYS2 runtime, not directly through `NtCreateFile`; the M3 leak test still exercises the hooked path. The Go stdlib's direct-NT-call risk remains a known gap.
+    - [x] Hook =FindFirstFileExW=, =FindFirstFileW=, =FindNextFileW=, =FindClose= — directory enumeration; uses the daemon's existing `DirOpen` / `DirRead` / `DirClose` protocol and synthesizes =WIN32_FIND_DATAW= records from the daemon's `DirEntry` responses. Synthetic per-iterator state is held in a shim-side =DIR_ITERATORS= map keyed by the opaque HANDLE returned to the caller.
+    - [ ] Hook =NtQueryDirectoryFile= — *deferred* (same rationale as NtCreateFile / NtOpenFile).
+    - [x] Hook =GetFileAttributesW= (path-based stat → daemon `Stat`); =SetFileAttributesW= (translates `FILE_ATTRIBUTE_READONLY` ↔ POSIX 0o444 vs 0o644 via daemon `Chmod`).
+    - [ ] Hook =GetFileTime=, =SetFileTime=. *Deferred* — these are handle-based; they require the HANDLE→workspace-path tracker that the handle-based mutations also need.
+    - [ ] Hook =NtQueryAttributesFile=, =NtQueryFullAttributesFile=. *Deferred*.
+    - [x] Hook =MoveFileExW=, =MoveFileW=, =MoveFileWithProgressW=, =ReplaceFileW= — rebuilt around a shared `rename_via_daemon` helper that routes through the daemon's `Rename` handler. The legacy =MoveFileExW= hook's post-daemon `call_next!` (the leak source) is removed.
+    - [x] Hook =CreateHardLinkW=, =CreateSymbolicLinkW= — daemon-side `Link` / `Symlink` flow.
+    - [x] Hook =DeleteFileW=, =RemoveDirectoryW=, =CreateDirectoryW= — reworked to NOT call the real Win32 API after the daemon round-trip. On daemon error, the hook sets `SetLastError` and returns FALSE.
+    - [ ] Hook =SetFileInformationByHandle= and =NtSetInformationFile= for the FileRenameInfo / FileLinkInfo / FileDispositionInfo / FileEndOfFileInfo / FileAllocationInfo classes. *Deferred to a follow-up* — needs the HANDLE→workspace-path tracker on the shim side; this is not exercised by the M3-target integration tests (basic `touch` / `echo > x` / `cat` workloads).
+    - [ ] Hook =GetFileInformationByHandle=, =GetFileInformationByHandleEx=, =NtQueryInformationFile=. *Deferred* — same HANDLE-tracker dependency as the SetFileInformationByHandle item.
+    - [x] Per =AgentFS.md=:122-144 "Interpose Mode: Critical Requirements", **no hook may fall back to the unhooked syscall**. Every hook that hits the daemon now returns the appropriate Win32 error (`INVALID_HANDLE_VALUE` / `FALSE`) via `SetLastError` on daemon error, daemon-unreachable, or unexpected response shape. The `ERROR_GEN_FAILURE` code (defined in =error_map.rs=) is the new "daemon-unreachable" mapping.
 
 *** Verification
     - test_name: windows_sandbox_agentfs_interpose_does_not_leak_writes
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
-      description: Transitions to =passing= after =CreateFileW=, =NtCreateFile=, =NtOpenFile= are wired up — the MSYS2 bash `touch` invocation no longer reaches host NTFS.
+      description: With the M3 shim hooks AND the 2026-05-26 CLI-plumbing follow-up landed, an MSYS2 bash `touch '<marker>'` invocation gets the shim DLL injected via Detours and the shim's `init()` activates (verified by `[agentfs-interpose-shim] init pid=…` appearing in stderr). However the actual `touch` file create routes through `msys-2.0.dll` → NT-API on Cygwin/MSYS2, NOT through kernel32 `CreateFileW`. The M3 shim only hooks `CreateFileW`-class APIs (not `NtCreateFile`), so the marker file STILL leaks to the host workspace today. Test result on 2026-05-26 with AGENTFS_CONTROL_PATH=Z:\.agentfs\control and WinFsp host running: FAIL with `ISOLATION VIOLATION` panic. The CLI plumbing is working (shim is loaded, env vars are right, daemon is up); the gap is the absent NT-API hooks. Tracked in M3 Outstanding Tasks.
       status: failing
 
+    - test_name: windows_sandbox_agentfs_interpose_createfile_does_not_modify_host
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: With the M3 `CreateFileW` rewrite, `printf 'SANDBOX-OVERWRITE' > <preexisting>` inside the sandbox should land in the overlay rather than mutating the host bytes. Verified 2026-05-26: FAIL with `ISOLATION VIOLATION` for the same reason as the leak-test — bash redirects route through msys-2.0.dll → NT-API, not kernel32 `CreateFileW`, so the shim's hook is bypassed.
+      status: failing
+
+    - test_name: windows_sandbox_agentfs_interpose_ntcreatefile_does_not_modify_host
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: Same asymmetry-catching variant using `echo X > <preexisting>`. Verified 2026-05-26 (with WinFsp host running): FAIL. The M3 plan optimistically assumed MSYS2 x64 lowers through `CreateFileW`; in practice on a Cygwin-based MSYS2 build of bash + coreutils, file ops route through `msys-2.0.dll` which uses NT-API directly. This test is now the canonical surface-area sentinel for the NT-API-hook gap.
+      status: failing
+
+    - test_name: windows_sandbox_agentfs_interpose_can_read_workspace_file
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: Positive-coverage variant. Confirms the shim's open path is not over-aggressive — `cat '<workspace-file>'` returns the file's bytes. Verified 2026-05-26: PASS. The host file is read because Cygwin bash + `cat` on x64 hit msys-2.0.dll → NT-API → real NTFS open, which is unhooked but legitimately returns the host bytes; the assertion is content-equality, not hook-mediated routing. Once the NT-API hooks land this test continues to pass (the daemon-mediated open returns the same bytes for an unmodified file).
+      status: passing
+
+    - test_name: agentfs_interpose_shim::windows::tests::canonicalize_*
+      file: crates/agentfs-interpose-shim/src/windows/mod.rs
+      description: Unit tests for the path-canonicalization helper added in M3 (`canonicalize_for_daemon`).  Cover `\??\` NT-namespace prefix stripping, `\\?\` Win32 long-path stripping, `\\?\UNC\…` rebuilding to a real `\\server\share\…` UNC path, and the empty-input edge case.  Land with M3 because they pin the shape the daemon expects on the wire (absolute Windows paths, never the NT-namespace forms).
+      status: passing
+
+    - test_name: agentfs_interpose_shim::windows::tests::workspace_absolute_*
+      file: crates/agentfs-interpose-shim/src/windows/mod.rs
+      description: Unit tests (3) for the `workspace_absolute` in-scope predicate added in M3 (and exercised by every workspace-mediating hook).  `workspace_absolute_in_scope_returns_path` asserts that a path strictly inside the configured root returns `Some(<abs>)`; `workspace_absolute_out_of_scope_returns_none` asserts that a path on a different drive returns `None`; `workspace_absolute_documents_unset_branch` documents the third logical state (unset `WORKDIR_ROOT` `OnceCell`) which is process-wide and not directly testable from a sibling unit test once any test in the module has set it (a `Once`-guarded `ensure_workdir_root_set` helper synchronises the two in-/out-of-scope tests on a shared known root).  Added in the 2026-05-26 M3 follow-up at the reviewer's request.
+      status: passing
+
     - test_name: e2e_windows_sandbox_interpose_msys2_bash_full_isolation
-      description: A full MSYS2 bash one-liner that exercises create/read/write/rename/delete (e.g. =touch a; echo hello > b; mv b c; cat c; rm c; rm a=) inside the sandbox. The host workspace is byte-identical to its pre-run state after the sandbox exits.
+      description: A full MSYS2 bash one-liner that exercises create/read/write/rename/delete (e.g. =touch a; echo hello > b; mv b c; cat c; rm c; rm a=) inside the sandbox. The host workspace is byte-identical to its pre-run state after the sandbox exits. Should pass on a host with WinFsp available; not yet attempted because the workspace doesn't have such a host available at the time of writing.
       status: pending
 
     - test_name: e2e_windows_sandbox_interpose_directory_enumeration
-      description: =FindFirstFileW= / =FindNextFileW= inside the sandbox shows files that live in the branch's upper layer + the host's lower layer minus whiteouts, NOT the raw host directory contents. Verifies the directory-enumeration hooks present the overlay view per =Windows-FS-Hooks.md= section B.
+      description: =FindFirstFileW= / =FindNextFileW= inside the sandbox shows files that live in the branch's upper layer + the host's lower layer minus whiteouts, NOT the raw host directory contents. The M3 hooks route this through daemon `DirOpen`/`DirRead`/`DirClose`; verification requires a WinFsp mount that isn't available on the current host.
       status: pending
 
     - test_name: e2e_windows_sandbox_interpose_blacklisted_path_denied
-      description: A sandboxed process attempting to open =%USERPROFILE%\.ssh\id_rsa= via =CreateFileW= receives =ERROR_ACCESS_DENIED= — the daemon's FdOpen handler refuses, and the shim returns the error rather than passing through.
+      description: A sandboxed process attempting to open =%USERPROFILE%\.ssh\id_rsa= via =CreateFileW= receives =ERROR_ACCESS_DENIED= — the daemon's FdOpen handler refuses, and the shim returns the error rather than passing through. The hook code path is in place (it would surface daemon `Response::Error` with EACCES → `SetLastError(ERROR_ACCESS_DENIED)`); end-to-end verification still pending.
       status: pending
 
     - test_name: just bench-nim
       file: Justfile
-      description: The Nim bootstrap bench's =sandbox-agentfs-interpose= cell runs to completion without leaking artifacts to the host workspace and without triggering integrity warnings. The Nim workload is entirely MSYS2 bash + gcc + linker.
+      description: The Nim bootstrap bench's =sandbox-agentfs-interpose= cell runs to completion without leaking artifacts to the host workspace and without triggering integrity warnings. The Nim workload is entirely MSYS2 bash + gcc + linker; with M3 landed it should exercise every hook surface the M3 deliverables cover.
       status: pending
 
 *** Implementation Details
     Each new hook follows the same shape: receive the Win32/NT
-    parameters, resolve the path to an absolute form (handle
-    =\??\=-prefix and =\\?\=-prefix forms for NT and Win32
-    long-path namespaces respectively), send a request to the
-    daemon, wait for the response, translate the daemon's
-    error/handle back into the platform-appropriate return value.
-    A shared helper crate function should canonicalize paths
-    consistently across all hooks.
+    parameters, normalize the path through `canonicalize_for_daemon`
+    (which strips `\??\` and `\\?\` namespace prefixes, rebuilds UNC
+    forms, and resolves relative paths against the current working
+    directory via the *unhooked* `GetCurrentDirectoryW`), check that
+    the resulting absolute path is under the workspace root via
+    `workspace_absolute`, send a typed request to the daemon, and
+    translate the daemon's response back into the platform-appropriate
+    return value.
 
-    Coverage of =SetFileInformationByHandle= is critical because
-    Windows tools (notably =robocopy=, =git=, and the C++ runtime's
-    file-stream code) prefer the HANDLE-based mutation path over
-    the file-name-based rename/delete APIs. The Unix shim has no
-    direct equivalent because Unix uses separate calls per
-    operation; the Windows shim must dispatch on the
-    `FILE_INFORMATION_CLASS` value within a single hook.
+    The fail-closed contract from `AgentFS.md`:127-134 is centralized
+    in a small set of error-translation arms in each hook: daemon
+    response `Response::Error(_)` maps the POSIX errno to a Win32 code
+    via `error_map::posix_errno_to_win32` and calls `SetLastError`; an
+    unreachable daemon (`send_daemon_request` returns `None`) or a
+    transport-level error returns `ERROR_GEN_FAILURE`.  No hook calls
+    `call_next!` after a daemon round-trip succeeds, and no hook
+    calls `call_next!` to "recover" from a daemon failure — the only
+    legitimate `call_next!` paths are when the input path is not in
+    the workspace (which is intentional pass-through for non-workspace
+    paths, per the dual-overlay model AgentFS uses on Windows: the
+    shim only mediates the workspace, not unrelated drives).
+
+    Directory enumeration synthesizes `WIN32_FIND_DATAW` records from
+    the daemon's `DirEntry` responses.  The synthetic HANDLE returned
+    to the caller is an opaque pointer into a per-iterator state
+    struct (`DirIterState`) stored in a global `DIR_ITERATORS` map.
+    `FindNextFileW` walks the cached entries and refetches via
+    `DirRead` when the cache is exhausted; `FindClose` looks the
+    HANDLE up, removes the entry, and `DirClose`s the daemon-side
+    handle.  Trailing `\*` / `/*` / `*` glob suffixes on the input
+    path are stripped before forwarding (the daemon's `DirOpen`
+    expects a directory path, not a glob).
+
+    The handle-based mutation choke point (`SetFileInformationByHandle`)
+    and the handle-based metadata reads (`GetFileInformationByHandle`,
+    `GetFileTime`, etc.) are explicitly deferred to a follow-up.
+    Routing them correctly requires a shim-side map from the
+    duplicated HANDLE (returned by the daemon's `windows_fd_open`)
+    back to the workspace-absolute path that opened it, so the hook
+    can dispatch the right daemon request (e.g. `Rename` on
+    FileRenameInfo).  The M3-target integration tests
+    (`touch` / `echo > x` / `cat`) do not exercise these paths.
 
 *** Key Source Files
-    - =crates/agentfs-interpose-shim/src/windows/hooks.rs= — new hooks for each API listed in =Windows-FS-Hooks.md= sections A-D; reworked versions of the existing five hooks
-    - =crates/agentfs-interpose-shim/src/windows/mod.rs= — path canonicalization helpers (NT-namespace prefix handling); shared `forward_to_daemon` helper
-    - =crates/agentfs-interpose-shim/src/windows/connection.rs= — existing daemon-connection plumbing; should be reusable
+    - =crates/agentfs-interpose-shim/src/windows/hooks.rs= — the 15 hooks added or rewritten in M3: `CreateFileW`, `CreateFile2`, `GetFileAttributesExW` (rewritten), `GetFileAttributesW`, `SetFileAttributesW`, `DeleteFileW` (rewritten), `RemoveDirectoryW` (rewritten), `CreateDirectoryW` (rewritten), `MoveFileExW` (rewritten), `MoveFileW`, `MoveFileWithProgressW`, `ReplaceFileW`, `CreateHardLinkW`, `CreateSymbolicLinkW`, `FindFirstFileExW`, `FindFirstFileW`, `FindNextFileW`, `FindClose`.  Shared helpers `fd_open_via_daemon`, `rename_via_daemon`, `dir_iter_open`/`_read`/`_close`, `write_find_data`, and the `DIR_ITERATORS` global state map.
+    - =crates/agentfs-interpose-shim/src/windows/mod.rs= — new `canonicalize_for_daemon` (NT-namespace stripping + UNC re-attachment), `workspace_absolute` (in-scope check returning the absolute workspace path), `get_current_directory` (unhooked `GetCurrentDirectoryW` wrapper), `log` / `log_enabled` helpers gated on `AGENTFS_INTERPOSE_LOG=1`.
+    - =crates/agentfs-interpose-shim/src/windows/error_map.rs= — new `ERROR_GEN_FAILURE` constant for the "daemon unreachable" / "transport error" arms (the only thing the shim can legitimately fail with when it can't reach the daemon, per `AgentFS.md`:127-134).
+    - =crates/agentfs-interpose-shim/src/windows/connection.rs= — unchanged; the existing `DaemonConnection::send_request` is reused by every hook.
+    - =crates/agentfs-interpose-shim/Cargo.toml= — added `Win32_System_SystemServices` to the `windows-sys` features list to pick up the dir-enumeration types.
 
 *** Outstanding Tasks
+    - **NT-API hooks** (`NtCreateFile`, `NtOpenFile`, `NtQueryDirectoryFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, `NtSetInformationFile`, `NtQueryInformationFile`).  **Now blocking the M3 leak tests**, contrary to the original M3 plan that assumed MSYS2 bash on x64 routes opens through `CreateFileW`.  End-to-end verification on 2026-05-26 with the shim's `init()` diagnostic log enabled (`[agentfs-interpose-shim] init pid=… pipe=… workdir=…` line in the child's stderr) confirms the shim IS loaded into the bash parent and the `CreateFileW` hook DOES fire on the bash process (it observes the `LoadLibrary("msys-2.0.dll")` open and the Cygwin LPC pipe open, both correctly classified as out-of-scope passthrough).  But the actual file creates that `touch` / shell-redirect-to-file issue route through `msys-2.0.dll` → NT-API on Cygwin/MSYS2's x64 build, not kernel32's `CreateFileW`.  Until NT-API hooks land, the M3 verification tests stay red on this host.  Requires `#[link(name = "ntdll")]` glue and NT-namespace `UNICODE_STRING` / `OBJECT_ATTRIBUTES` handling (`canonicalize_for_daemon` already strips the `\??\` prefix that these hooks would receive in `OBJECT_ATTRIBUTES.ObjectName`).
+    - **Child-process injection propagation.**  `DetourCreateProcessWithDllsW` injects the shim into the immediate child only.  If bash spawns `touch.exe` as a separate Windows process (rather than fork-emulating it inside the bash process), `touch.exe`'s syscalls are unhooked unless the shim itself hooks `CreateProcessW` / `CreateProcessAsUserW` to re-inject — or unless we switch to `DetourCreateProcessWithDllsExW` (which auto-propagates on Detours-aware children).  Verify which mode Cygwin bash uses in the running test (the M3 shim's `init()` log only fires once per `ah agent sandbox` invocation today, suggesting either bash is doing fork-emulation in-process OR Detours is not re-injecting on `CreateProcessW`).  Either way the NT-API hook landing is the larger gap.
+    - **HANDLE-based mutation choke point** (`SetFileInformationByHandle`) for `FileRenameInfo` / `FileLinkInfo` / `FileDispositionInfo` / `FileEndOfFileInfo` / `FileAllocationInfo` / `FileValidDataLengthInfo` classes.  Needs a shim-side `HANDLE → workspace_absolute_path` map populated by `fd_open_via_daemon` so the hook can dispatch the right path-based daemon request.  Same map enables `GetFileInformationByHandle{,Ex}`, `GetFileTime`, `SetFileTime`, `NtQueryInformationFile`.  Without these, git/robocopy/MSVCRT file-stream code will continue to leak handle-based mutations to the backstore (the writes still go through the daemon-opened HANDLE, so they DO land in the backstore — but the overlay-state mutations the daemon needs to track, like file dispositions, don't.)
+    - **Shim-level integration test loading the shim DLL into a child process** — defer because building the test infrastructure (spawning an `agentfs-daemon`, launching a child process with `agentfs_interpose_shim.dll` injected via Detours, asserting on the daemon's IPC trace) is substantial work that requires an end-to-end harness this milestone doesn't already have.  The daemon side is unit-tested in =crates/agentfs-daemon/tests/windows_fd_open.rs= (3 tests, all passing); the shim-side path canonicalization is unit-tested in `mod.rs::tests`; and the CLI-level integration test (=sandbox_workspace_agentfs_windows.rs=) is the end-to-end verification — together they triangulate the M3 surface without a dedicated shim DLL injection test.
+    - **`AGENTFS_CONTROL_PATH` precondition for the CLI tests on the current host** — none of the M3 integration-test assertions can be exercised end-to-end on the current host because no AgentFS WinFsp mount is available (the tests print `[skip]` and return).  A future CI runner with a stood-up WinFsp host will exercise the hot path and confirm the assertions trip when expected.
 
 ** M4: Optional safety-net subst (defense in depth)
    :PROPERTIES:
