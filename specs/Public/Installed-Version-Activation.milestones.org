@@ -1,13 +1,13 @@
 #+TITLE: Installed Version Activation Milestones
 
-# cspell:words AppImage appdir dpkg gcroots Incus LaunchAgent LaunchDaemon LaunchServices nixpkgs nix-prefetch pacman PowerShell ProgramData qcow2 RestartIfChanged WinFsp WinRM
+# cspell:words AppImage appdir bootout darwinConfigurations dpkg gcroots Incus kickstart LaunchAgent launchctl LaunchDaemon LaunchServices nixpkgs nix-prefetch pacman plutil PowerShell ProgramData qcow2 RestartIfChanged sshpass WinFsp WinRM
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Home Manager and NixOS switch proofs are complete; commit the local package-build fixes, rerun the dotfiles validation target, then add Darwin runtime proof before completion.
+  :next_steps: M2 Home Manager, NixOS, and local dotfiles proofs are complete; run `just test-nix-darwin-switch` against a prepared macOS guest or dedicated Darwin host and attach the evidence before completion.
   :last_updated: 2026-05-26
   :current_milestone: M2 (in progress)
-  :executive_summary: Specs define installed-version activation; Nix switch proofs pass, and local dotfiles validation target is implemented but still needs a committed package-build rerun.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, and the nix-darwin runtime proof harness is implemented but not yet executed.
   :END:
 
 * Introduction
@@ -226,6 +226,7 @@
     - [X] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.
     - [X] Add a container-backed Home Manager switch test.
     - [X] Add NixOS VM or Incus system-container switch tests.
+    - [X] Add an executable nix-darwin switch-flow runtime proof target for prepared macOS guests or dedicated Darwin hosts.
 
 *** Verification
     - test_name: home_manager_module_orchestrates_nix_activate_installed_version
@@ -253,10 +254,14 @@
       status: completed
     - test_name: local_dotfiles_agent_harbor_build_uses_tier2_installed_version_contract
       description: Builds Agent Harbor from the committed local checkout with `git+file:`, evaluates the user's dotfiles NixOS host with `AH_DEV_STORE_PATH` and the committed local nixpkgs fork override, and verifies the installed-version activation contract without running a live switch.
+      status: completed
+      evidence: Commit `9cc8782081fb9a84627ce39cf6c666663344cbdc` completed the committed-state target on 2026-05-26. `just test-local-dotfiles-agent-harbor-build` passed with evidence directory `target/test-logs/local-dotfiles-agent-harbor-build/20260526T143948Z-750681`, including the built Agent Harbor store path, flake metadata, dotfiles package resolution, activation script content, snapshot daemon `restartIfChanged=false`, and NixOS toplevel derivation evaluation. No `system-switch`, `home-switch`, `deploy-local-ah-build --nix`, `nixos-rebuild switch`, or Darwin switch was run.
+    - test_name: nix_darwin_rebuild_switch_preserves_live_sessions
+      description: Runs a real `darwin-rebuild switch` from version N to N+1 on a prepared macOS guest or dedicated Darwin host, verifies LaunchAgent-managed daemon handoff, proves an old `ah agent record` runner survives, and proves new sessions use N+1.
       status: pending
-      evidence: Target `just test-local-dotfiles-agent-harbor-build` was added on 2026-05-26 and failed against committed Agent Harbor `0241c729a` because the committed package build could not complete. After uncommitted package-build fixes, `nix build .#agent-harbor --no-link --print-out-paths` produced `/nix/store/xq55kjvkl9d8sgji7pc36zs31rl5ab07-agent-harbor`, and focused dotfiles evals with `AH_DEV_STORE_PATH=/nix/store/xq55kjvkl9d8sgji7pc36zs31rl5ab07-agent-harbor` plus `--override-input nixpkgs git+file:///home/zahary/blocksense/agent-harbor/nixpkgs?rev=7b5861b0631d88c918b685641ce717bd12f78995` proved package resolution, activation script content, `restartIfChanged=false`, and NixOS toplevel derivation evaluation. The committed-state target must be rerun after those package fixes are committed; no live switch was run.
+      evidence: Target `just test-nix-darwin-switch` was added on 2026-05-26. It creates unique evidence under `target/test-logs/nix-darwin-switch/`, runs locally only on an explicitly approved dedicated Darwin host, or connects to a supplied macOS guest over SSH with `AH_NIX_DARWIN_SWITCH_HOST` and related user/port/key/password variables. A Linux invocation without `AH_NIX_DARWIN_SWITCH_HOST` is an expected-failure guard validation only: it fails before any Darwin mutation, writes `error.log`, and tells the operator to supply a prepared macOS target or explicitly approved local Darwin host. The Darwin switch proof has not run in this workspace because no prepared macOS guest was supplied; the local `.#macos-sonoma-vm` dry run would build the VM from derivations rather than use a prepared guest.
     - test_name: m2_milestone_and_package_docs_track_nix_activation_contract
-      description: Verifies the M2 milestone state stays consistent with the public package activation contract and keeps switch-flow work pending until proven.
+      description: Verifies the M2 milestone state stays consistent with the public package activation contract and keeps the Darwin runtime proof pending until executed.
       status: completed
 
 *** Implementation Details
@@ -338,24 +343,40 @@
     user's current-host dotfiles NixOS configuration with
     `AH_DEV_STORE_PATH=<built store path>`, `--impure`, and a pinned
     `git+file:` override for the local nixpkgs fork, then asserts package
-    resolution, activation-script content, and snapshot daemon
-    `restartIfChanged=false`. The initial run correctly failed before
-    dotfiles evaluation because committed Agent Harbor `0241c729a` could not
-    build: the package had a stale `fuser` fixed-output hash, and after that
-    was fixed locally, the Nix source fileset was missing
-    `ide-plugins/vscode/package.json`. Focused dirty-tree checks on
-    2026-05-26 proved those package fixes allow the local dotfiles tier-2
-    evals to resolve the built store path and generate the expected activation
-    contract, but the committed-state validation remains pending until a later
-    review accepts and commits the package-build fixes. No `system-switch`,
-    `home-switch`, `deploy-local-ah-build --nix`, `nixos-rebuild switch`, or
-    Darwin switch was run.
+    resolution, activation-script content, snapshot daemon
+    `restartIfChanged=false`, and NixOS toplevel derivation evaluation. Commit
+    `9cc8782081fb9a84627ce39cf6c666663344cbdc` completed that committed-state
+    validation on 2026-05-26 with evidence in
+    `target/test-logs/local-dotfiles-agent-harbor-build/20260526T143948Z-750681`.
+    No `system-switch`, `home-switch`, `deploy-local-ah-build --nix`,
+    `nixos-rebuild switch`, or Darwin switch was run.
 
-    M2 remains incomplete until dotfiles-driven end-user validation is done.
+    The nix-darwin runtime proof harness now exists as
+    `just test-nix-darwin-switch`. The host runner creates unique evidence
+    under `target/test-logs/nix-darwin-switch/` and either runs on an
+    explicitly approved dedicated local Darwin host or copies the current
+    checkout to a supplied macOS guest over SSH. The guest driver refuses to run
+    anywhere but macOS, builds the real Darwin `.#ah` package from the repo,
+    creates package roots N and N+1 around that real binary with
+    `nix/lib/agent-harbor-wrapper.nix`, writes a temporary nix-darwin
+    configuration importing `nix/darwin-module.nix`, and executes
+    `darwin-rebuild switch` from N to N+1. The assertions collect
+    activation-store current metadata, daemon PID before and after the switch,
+    runner manifests and payload roots, live references, indirect Nix GC-root
+    symlinks, LaunchAgent plist and launchctl state proving stable
+    `ProgramArguments`, `/run/current-system/sw/bin/ah` resolution to N+1 for
+    new sessions, and logs from `darwin-rebuild`, launchd, daemon, and runners
+    where available. The target is intentionally not a structural eval: it
+    fails on Linux without a supplied macOS guest, writes an evidence
+    `error.log` for that expected-failure guard, and has not executed the
+    Darwin switch proof in this workspace because no prepared macOS guest was
+    supplied.
+
+    M2 remains incomplete until the Darwin runtime proof passes.
     The current coverage now proves Home Manager and NixOS Linux switch flows
-    under real Linux service-manager boundaries, but does not yet prove
-    dotfiles-driven updates or real Darwin switch runtime behavior preserve
-    live daemons and session runners.
+    under real Linux service-manager boundaries and proves the local dotfiles
+    tier-2 build/eval path, but does not yet prove real Darwin switch runtime
+    behavior preserves live daemons and session runners.
 
     The Home Manager test runs in a Docker or Incus Linux container with a
     writable fake home and real Nix profile state. The NixOS service-manager
@@ -376,6 +397,7 @@
     - nix/nixos-modules/tests/ah-user-daemon-switch-test.nix - NixOS VM-backed system switch-flow integration test.
     - tests/nix-nixos-system-switch - Host runner for the NixOS VM-backed system switch-flow proof.
     - tests/local-dotfiles-agent-harbor-build.sh - Local dotfiles tier-2 build/eval validation target.
+    - tests/nix-darwin-switch - Host runner, guest driver, and test package roots for the nix-darwin runtime switch proof.
     - nix/darwin-module.nix - nix-darwin activation and LaunchAgent wiring.
     - nix/nixos-modules.nix - System-level NixOS service integration.
     - tests/nix-install-test/docker-test.sh - Existing Nix install container pattern.
@@ -394,8 +416,10 @@
     - [X] Add local evaluation tests for NixOS user-service and Darwin activation scripts.
     - [X] Add a Docker-backed Home Manager test that runs real `home-manager switch`.
     - [X] Add a NixOS VM or Incus system-container test that runs a real system switch.
-    - [ ] Rerun `just test-local-dotfiles-agent-harbor-build` after the package-build fixes are committed.
-    - [ ] Validate against the user's local dotfiles workflow once the committed-state target passes.
+    - [X] Rerun `just test-local-dotfiles-agent-harbor-build` after the package-build fixes are committed.
+    - [X] Validate against the user's local dotfiles workflow once the committed-state target passes.
+    - [X] Add the executable nix-darwin runtime switch proof target.
+    - [ ] Run `just test-nix-darwin-switch` against a prepared macOS guest or dedicated Darwin host and attach the evidence.
 
 ** M3: Native Linux Package Activation
    :PROPERTIES:

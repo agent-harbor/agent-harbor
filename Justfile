@@ -343,6 +343,11 @@ test-nix-home-manager-switch:
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
+# Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
+# macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
+test-nix-darwin-switch:
+    {{root-dir}}/tests/nix-darwin-switch/run-switch-test.sh
+
 # Build/evaluate the user's local dotfiles tier-2 Agent Harbor path without
 # running system-switch, home-switch, or any live activation.
 test-local-dotfiles-agent-harbor-build:
