@@ -49,20 +49,16 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Locate the `ah.exe` binary built by `cargo build`. Prefers release.
-fn find_ah_binary() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let target_root = std::path::Path::new(manifest_dir).join("..").join("..").join("target");
-    for profile in ["release", "debug"] {
-        let candidate = target_root.join(profile).join("ah.exe");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    panic!(
-        "ah.exe not found under {}; build with `cargo build --release -p ah-cli`",
-        target_root.display()
-    );
+/// Path to the `ah.exe` integration tests should drive. Cargo populates
+/// `CARGO_BIN_EXE_ah` automatically for integration tests in the
+/// ah-cli crate (the test sees the same binary nextest just built),
+/// which is the canonical pattern used by every other ah-cli
+/// integration test. We never run `cargo build` from inside a test —
+/// the binaries are built ahead-of-time by
+/// `just build-rust-test-binaries` (see `CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS`
+/// in the Justfile).
+fn ah_binary_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ah"))
 }
 
 /// Resolve an AgentFS WinFsp control endpoint, or `None` when no mount
@@ -149,7 +145,7 @@ fn assert_sandbox_does_not_leak(provider: &str) {
         return;
     };
 
-    let ah = find_ah_binary();
+    let ah = ah_binary_path();
     let workspace = fresh_git_workspace();
     let ws_path = workspace.path();
 
