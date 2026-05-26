@@ -19,6 +19,7 @@ use crate::ahr_events;
 use crate::config::DeploymentMode;
 use crate::conversation_export;
 use crate::error::ServerError;
+use crate::handlers::agentfs::{require_agentfs_branch_access, require_agentfs_snapshot_access};
 use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::models::InternalSession;
@@ -613,11 +614,15 @@ async fn build_timeline_data(
 
     let mut snapshots = state
         .agentfs_snapshots
-        .list_snapshots(&ListSnapshotsQuery {
-            workspace_path: None,
-            session_id: Some(session_id.to_string()),
-            branch_id: None,
-        })?
+        .list_snapshots_for_tenant(
+            &ListSnapshotsQuery {
+                workspace_path: None,
+                session_id: Some(session_id.to_string()),
+                branch_id: None,
+            },
+            &tenant_id_string(tenant_ctx),
+            false,
+        )?
         .snapshots;
     snapshots.sort_by(|left, right| {
         left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id))
@@ -876,6 +881,7 @@ async fn resolve_timeline_snapshot(
 
 async fn resolve_branch_snapshot(
     state: &AppState,
+    tenant_ctx: &TenantContext,
     parent_session_id: &str,
     request: &SessionBranchRequest,
 ) -> ServerResult<SnapshotMetadata> {
@@ -888,17 +894,24 @@ async fn resolve_branch_snapshot(
     let snapshot_by_id = request
         .snapshot_id
         .as_deref()
-        .map(|id| state.agentfs_snapshots.get_snapshot(id))
+        .map(|id| {
+            require_agentfs_snapshot_access(state, tenant_ctx, id)?;
+            state.agentfs_snapshots.get_snapshot(id)
+        })
         .transpose()?;
 
     let snapshot_by_moment = if let Some(moment_id) = request.moment_id.as_deref() {
         let snapshots = state
             .agentfs_snapshots
-            .list_snapshots(&ListSnapshotsQuery {
-                workspace_path: None,
-                session_id: Some(parent_session_id.to_string()),
-                branch_id: None,
-            })?
+            .list_snapshots_for_tenant(
+                &ListSnapshotsQuery {
+                    workspace_path: None,
+                    session_id: Some(parent_session_id.to_string()),
+                    branch_id: None,
+                },
+                &tenant_id_string(tenant_ctx),
+                false,
+            )?
             .snapshots;
         snapshots.into_iter().find(|snapshot| {
             snapshot.id == moment_id
@@ -1259,7 +1272,7 @@ async fn create_session_branch_from_request(
 
     let parent = require_tenant_session(state, tenant_ctx, parent_session_id).await?;
 
-    let snapshot = resolve_branch_snapshot(state, parent_session_id, &request).await?;
+    let snapshot = resolve_branch_snapshot(state, tenant_ctx, parent_session_id, &request).await?;
     let child_session_id = uuid::Uuid::new_v4().to_string();
     let workspace_path =
         child_workspace_path(&parent.session.workspace.mount_path, &child_session_id)?;
@@ -1568,7 +1581,7 @@ pub async fn create_session_checkpoint(
         .map(|message| message.trim().to_string())
         .filter(|message| !message.is_empty())
         .unwrap_or_else(|| "Agent Harbor checkpoint".to_string());
-    let branch = resolve_session_checkpoint_branch(&state, &internal_session).await?;
+    let branch = resolve_session_checkpoint_branch(&state, &tenant_ctx, &internal_session).await?;
     let branch_id = branch.as_ref().map(|branch| branch.id.clone());
     let base_snapshot = branch
         .as_ref()
@@ -1639,18 +1652,24 @@ pub async fn create_session_checkpoint(
 
 async fn resolve_session_checkpoint_branch(
     state: &AppState,
+    tenant_ctx: &TenantContext,
     internal_session: &InternalSession,
 ) -> ServerResult<Option<AgentFsBranchInfo>> {
     if let Some(branch_id) = internal_session.session.agentfs_branch_id.as_deref() {
+        require_agentfs_branch_access(state, tenant_ctx, branch_id)?;
         return Ok(Some(state.agentfs_snapshots.get_branch(branch_id)?));
     }
 
     let branches = state
         .agentfs_snapshots
-        .list_branches(&ListAgentFsBranchesQuery {
-            workspace_path: None,
-            session_id: Some(internal_session.session.id.clone()),
-        })?
+        .list_branches_for_tenant(
+            &ListAgentFsBranchesQuery {
+                workspace_path: None,
+                session_id: Some(internal_session.session.id.clone()),
+            },
+            &tenant_id_string(tenant_ctx),
+            false,
+        )?
         .branches;
 
     Ok(branches.into_iter().max_by(|left, right| {
@@ -1922,10 +1941,14 @@ pub async fn get_session_diff(
 
     let branches = state
         .agentfs_snapshots
-        .list_branches(&ListAgentFsBranchesQuery {
-            workspace_path: None,
-            session_id: Some(session_id.clone()),
-        })?
+        .list_branches_for_tenant(
+            &ListAgentFsBranchesQuery {
+                workspace_path: None,
+                session_id: Some(session_id.clone()),
+            },
+            &tenant_id_string(&tenant_ctx),
+            false,
+        )?
         .branches;
 
     if let Some(branch) = branches.iter().max_by(|left, right| {
@@ -1953,11 +1976,15 @@ pub async fn get_session_diff(
 
     let snapshots = state
         .agentfs_snapshots
-        .list_snapshots(&ListSnapshotsQuery {
-            workspace_path: None,
-            session_id: Some(session_id.clone()),
-            branch_id: None,
-        })?
+        .list_snapshots_for_tenant(
+            &ListSnapshotsQuery {
+                workspace_path: None,
+                session_id: Some(session_id.clone()),
+                branch_id: None,
+            },
+            &tenant_id_string(&tenant_ctx),
+            false,
+        )?
         .snapshots;
     let Some(first) = snapshots.first() else {
         return Err(ServerError::NotFound(format!(
@@ -2179,11 +2206,15 @@ async fn resolve_session_file_context(
 
     let snapshots = state
         .agentfs_snapshots
-        .list_snapshots(&ListSnapshotsQuery {
-            workspace_path: None,
-            session_id: Some(session_id.to_string()),
-            branch_id: None,
-        })?
+        .list_snapshots_for_tenant(
+            &ListSnapshotsQuery {
+                workspace_path: None,
+                session_id: Some(session_id.to_string()),
+                branch_id: None,
+            },
+            &tenant_id_string(tenant_ctx),
+            false,
+        )?
         .snapshots;
     let first = snapshots.first().ok_or_else(|| {
         ServerError::NotFound(format!(
@@ -2193,6 +2224,7 @@ async fn resolve_session_file_context(
     })?;
 
     if let Some(snapshot_id) = snapshot_id {
+        require_agentfs_snapshot_access(state, tenant_ctx, snapshot_id)?;
         let snapshot = state.agentfs_snapshots.get_snapshot(snapshot_id)?;
         if snapshot.session_id.as_deref() != Some(session_id) {
             return Err(ServerError::BadRequest(format!(
@@ -2201,12 +2233,12 @@ async fn resolve_session_file_context(
             )));
         }
 
-        let base_snapshot = snapshot
-            .branch_id
-            .as_deref()
-            .and_then(|branch_id| state.agentfs_snapshots.get_branch(branch_id).ok())
-            .map(|branch| branch.base_snapshot)
-            .unwrap_or_else(|| snapshot_reference(first));
+        let base_snapshot = if let Some(branch_id) = snapshot.branch_id.as_deref() {
+            require_agentfs_branch_access(state, tenant_ctx, branch_id)?;
+            state.agentfs_snapshots.get_branch(branch_id)?.base_snapshot
+        } else {
+            snapshot_reference(first)
+        };
 
         return Ok(SessionFileContext {
             session_id: session_id.to_string(),
@@ -2217,10 +2249,14 @@ async fn resolve_session_file_context(
 
     let branches = state
         .agentfs_snapshots
-        .list_branches(&ListAgentFsBranchesQuery {
-            workspace_path: None,
-            session_id: Some(session_id.to_string()),
-        })?
+        .list_branches_for_tenant(
+            &ListAgentFsBranchesQuery {
+                workspace_path: None,
+                session_id: Some(session_id.to_string()),
+            },
+            &tenant_id_string(tenant_ctx),
+            false,
+        )?
         .branches;
     if let Some(branch) = branches.iter().max_by(|left, right| {
         left.updated_at

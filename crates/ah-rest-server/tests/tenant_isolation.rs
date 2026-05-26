@@ -32,6 +32,7 @@ use ah_rest_api_contract::{
 };
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
+    agentfs_snapshots::CreateAgentFsBranch,
     ahr_events::{AhrEventWriterRegistry, events_ahr_path},
     mock_dependencies::MockServerDependencies,
     models::InternalSession,
@@ -3160,7 +3161,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
 
     let tenant_b_workspace =
         agentfs_workspace(temp.path(), "tenant-b-workspace", "tenant B workspace\n");
-    let (tenant_b_task_id, _) = create_tenant_session_with_workspace(
+    let (tenant_b_task_id, tenant_b_session_id) = create_tenant_session_with_workspace(
         &client,
         &base_url,
         tenant_b,
@@ -3198,6 +3199,41 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
             && !tenant_b_task_diff_body.contains("tenant A updated")
             && !tenant_b_task_diff_body.contains("secret.txt"),
         "tenant B task diff must not aggregate tenant A AgentFS branch data from poisoned session metadata: {tenant_b_task_diff_body}"
+    );
+
+    let poisoned_branch = state
+        .agentfs_snapshots
+        .create_branch(CreateAgentFsBranch {
+            from_snapshot: head_snapshot_id.clone(),
+            session_id: Some(tenant_b_session_id.clone()),
+            name: Some("tenant-a-branch-poisoned-onto-tenant-b-session".to_string()),
+            workspace_path: Some(tenant_b_workspace.to_string_lossy().to_string()),
+            tenant_id: Some(tenant_a.to_string()),
+        })
+        .expect("insert poisoned cross-tenant branch metadata");
+    let tenant_b_session_file = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/files/content/secret.txt",
+            base_url, tenant_b_session_id
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B session file read with poisoned branch metadata");
+    let tenant_b_session_file_status = tenant_b_session_file.status().as_u16();
+    let tenant_b_session_file_body = tenant_b_session_file.text().await.unwrap_or_default();
+    log.record(format!(
+        "tenant_b_session_file_poisoned_branch={} status={} body={}",
+        poisoned_branch.id, tenant_b_session_file_status, tenant_b_session_file_body
+    ));
+    assert_ne!(
+        tenant_b_session_file_status, 200,
+        "tenant B must not read tenant A file content through poisoned session branch metadata"
+    );
+    assert!(
+        !tenant_b_session_file_body.contains("tenant A initial")
+            && !tenant_b_session_file_body.contains("tenant A updated"),
+        "tenant B session file response must not contain tenant A snapshot content: {tenant_b_session_file_body}"
     );
 
     let owner_manifest = client
