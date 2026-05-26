@@ -101,12 +101,32 @@ in
       export AH_NIX_GC_ROOTS_DIR=${doubleQuote gcRootsDirShell}
       export AH_NIX_STORE_BIN=${lib.escapeShellArg cfg.nixStoreBin}
       export AH_BIN=${lib.escapeShellArg "${cfg.package}/bin/ah"}
-      ${lib.escapeShellArg "${cfg.package}/bin/ah"} daemon activate-installed-version \
-        --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
-        --storage-mode external-immutable \
-        --runtime-channel nix \
-        --activation-store ${doubleQuote activationStoreShell} \
-        --runtime-pin ${doubleQuote daemonGcRootShell}
+
+      agent_harbor_activate_installed_version() {
+        ${lib.escapeShellArg "${cfg.package}/bin/ah"} daemon activate-installed-version \
+          --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
+          --storage-mode external-immutable \
+          --runtime-channel nix \
+          --activation-store ${doubleQuote activationStoreShell} \
+          --runtime-pin ${doubleQuote daemonGcRootShell}
+      }
+
+      if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -S "''${XDG_RUNTIME_DIR}/bus" ]; then
+        ${lib.escapeShellArg "${pkgs.systemd}/bin/systemd-run"} \
+          --user \
+          --scope \
+          --quiet \
+          --collect \
+          --unit="agent-harbor-activate-installed-version-$$" \
+          ${lib.escapeShellArg "${cfg.package}/bin/ah"} daemon activate-installed-version \
+            --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
+            --storage-mode external-immutable \
+            --runtime-channel nix \
+            --activation-store ${doubleQuote activationStoreShell} \
+            --runtime-pin ${doubleQuote daemonGcRootShell}
+      else
+        agent_harbor_activate_installed_version
+      fi
     '';
 
     systemd.user.services.agent-harbor = lib.mkIf cfg.enableService {

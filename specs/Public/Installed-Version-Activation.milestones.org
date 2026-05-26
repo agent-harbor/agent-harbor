@@ -4,7 +4,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Home Manager container switch proof is complete; add NixOS system switch proof and dotfiles validation before completion.
+  :next_steps: M2 Home Manager and NixOS switch proofs are complete; add dotfiles validation and Darwin runtime proof before completion.
   :last_updated: 2026-05-26
   :current_milestone: M2 (in progress)
   :executive_summary: Specs define installed-version activation; package gates use maintained Docker, Incus, VM, or host base artifacts.
@@ -225,7 +225,7 @@
     - [X] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.
     - [X] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.
     - [X] Add a container-backed Home Manager switch test.
-    - [ ] Add NixOS VM or Incus system-container switch tests.
+    - [X] Add NixOS VM or Incus system-container switch tests.
 
 *** Verification
     - test_name: home_manager_module_orchestrates_nix_activate_installed_version
@@ -245,8 +245,9 @@
       status: completed
       evidence: `just test-nix-home-manager-switch` passed on 2026-05-26; evidence directory `target/test-logs/nix-home-manager-switch/20260526T122402Z-215393`.
     - test_name: system_nixos_rebuild_switch_preserves_live_sessions
-      description: Runs `nixos-rebuild switch` in a NixOS VM or Incus system container and verifies daemon activation without killing live sessions.
-      status: pending
+      description: Runs prebuilt NixOS specialisation `switch-to-configuration switch` in a NixOS VM, exercising real system activation and systemd user-service semantics without killing live sessions.
+      status: completed
+      evidence: `just test-nixos-system-switch` passed on 2026-05-26; evidence directory `target/test-logs/nix-nixos-system-switch/20260526T131630Z-3222357`.
     - test_name: nixpkgs_package_exports_same_activation_contract
       description: Verifies the nixpkgs fork package and module expose the same activation behavior as the in-repo flake.
       status: completed
@@ -308,20 +309,39 @@
     live references, indirect Nix GC roots, and the generated systemd user
     service `X-RestartIfChanged=false` plus N+1 `ExecStart`.
 
-    M2 remains incomplete until the NixOS system switch flow is proven. The
-    current coverage does not yet prove `nixos-rebuild switch`, Darwin
-    activation, or dotfiles-driven end-user updates preserve live daemons and
-    session runners under their real service-manager boundaries.
+    The NixOS VM switch-flow test now boots the in-repo
+    `services.agent-harbor.user-daemon` module with package version N and
+    carries package version N+1 as a prebuilt NixOS specialisation. The guest
+    switches with the specialisation's `switch-to-configuration switch`, which
+    exercises real NixOS system activation, `system.userActivationScripts`, and
+    systemd user-unit reload/restart decisions under systemd. The test starts
+    a live daemon and long-running `ah agent record` runner from N, verifies N
+    activation-store metadata, performs the N+1 system switch, checks that
+    systemd reports `NOT restarting the following user units:
+    agent-harbor.service`, verifies the daemon successor publishes a new PID
+    and N+1 current metadata, proves the old N runner remains live, launches a
+    new post-switch runner from `/run/current-system/sw/bin/ah`, and records
+    daemon/runner live references plus indirect Nix GC roots for both
+    generations. The module runs the activation CLI through a transient user
+    scope when a user manager is available so successor daemons are not reaped
+    with `nixos-activation.service`'s cgroup while still using the generic
+    `ah daemon activate-installed-version` command.
 
-    The Home Manager test can run in a Docker or Incus Linux container with a
+    M2 remains incomplete until dotfiles-driven end-user validation is done.
+    The current coverage now proves Home Manager and NixOS Linux switch flows
+    under real Linux service-manager boundaries, but does not yet prove
+    dotfiles-driven updates or real Darwin switch runtime behavior preserve
+    live daemons and session runners.
+
+    The Home Manager test runs in a Docker or Incus Linux container with a
     writable fake home and real Nix profile state. The NixOS service-manager
-    path needs either a NixOS VM or an Incus system container that can run
-    systemd. Both paths install version N through the same flake or nixpkgs
-    package path an end user uses, start the daemon and multiple
-    `ah agent record` sessions against a mocked LLM endpoint, then execute a
-    normal switch to version N+1. The guest-side driver records daemon PIDs,
-    runner manifests, Nix GC roots, service-manager events, and current-version
-    metadata before copying the evidence directory back to the host.
+    test runs in a NixOS VM with real systemd and NixOS activation semantics.
+    Both paths install version N through the same flake or nixpkgs package
+    path an end user uses, start the daemon and `ah agent record` sessions,
+    then execute a switch to version N+1. The guest-side drivers record daemon
+    PIDs, runner manifests, Nix GC roots, service-manager events, and
+    current-version metadata before copying the evidence directory back to the
+    host.
 
 *** Key Source Files
     - flake.nix - Public flake outputs consumed by end-user dotfiles.
@@ -329,6 +349,8 @@
     - nix/home-manager-module.nix - Home Manager switch activation.
     - tests/nix-home-manager-switch - Docker-backed Home Manager N to N+1 switch-flow integration test and base-image recipe.
     - nix/nixos-modules/ah-user-daemon.nix - NixOS system-wide user daemon activation.
+    - nix/nixos-modules/tests/ah-user-daemon-switch-test.nix - NixOS VM-backed system switch-flow integration test.
+    - tests/nix-nixos-system-switch - Host runner for the NixOS VM-backed system switch-flow proof.
     - nix/darwin-module.nix - nix-darwin activation and LaunchAgent wiring.
     - nix/nixos-modules.nix - System-level NixOS service integration.
     - tests/nix-install-test/docker-test.sh - Existing Nix install container pattern.
@@ -346,7 +368,7 @@
     - [X] Add local structural tests for Home Manager, wrapper runner pins, and nixpkgs fork package/module activation.
     - [X] Add local evaluation tests for NixOS user-service and Darwin activation scripts.
     - [X] Add a Docker-backed Home Manager test that runs real `home-manager switch`.
-    - [ ] Add a NixOS VM or Incus system-container test that runs a real system switch.
+    - [X] Add a NixOS VM or Incus system-container test that runs a real system switch.
     - [ ] Validate against the user's local dotfiles workflow once tests pass.
 
 ** M3: Native Linux Package Activation

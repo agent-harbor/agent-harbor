@@ -506,8 +506,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             milestone: "M2",
             test_name: "system_nixos_rebuild_switch_preserves_live_sessions",
             description_terms: &[
-                "nixos-rebuild switch",
-                "NixOS VM or Incus system container",
+                "switch-to-configuration switch",
+                "NixOS VM",
                 "without killing live sessions",
             ],
         },

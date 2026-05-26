@@ -339,6 +339,10 @@ prepare-nix-home-manager-switch-base:
 test-nix-home-manager-switch:
     {{root-dir}}/tests/nix-home-manager-switch/run-switch-test.sh
 
+# Run the NixOS VM-backed N -> N+1 system switch-flow integration test.
+test-nixos-system-switch:
+    {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
+
 # Update install.nix with current store path for the local system
 # This updates the default path for the current architecture (or sets to null if not built)
 test-nix-install-update:

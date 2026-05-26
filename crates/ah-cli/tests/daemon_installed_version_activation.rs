@@ -537,6 +537,12 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
             "export AH_RUNTIME_GC_ROOT=\"/home/test/.local/state/agent-harbor/nix-gcroots/daemon-hash-agent-harbor\"",
             "export AH_NIX_GC_ROOTS_DIR=\"/home/test/.local/state/agent-harbor/nix-gcroots\"",
             "export AH_NIX_STORE_BIN=/nix/store/hash-nix/bin/nix-store",
+            "agent_harbor_activate_installed_version()",
+            "/nix/store/hash-systemd/bin/systemd-run",
+            "--user",
+            "--scope",
+            "--collect",
+            "--unit=\"agent-harbor-activate-installed-version-$$\"",
             "/nix/store/hash-agent-harbor/bin/ah daemon activate-installed-version",
             "--installed-version-dir /nix/store/hash-agent-harbor",
             "--storage-mode external-immutable",
@@ -983,7 +989,7 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
             "- [X] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.",
             "- [X] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.",
             "- [X] Add a container-backed Home Manager switch test.",
-            "- [ ] Add NixOS VM or Incus system-container switch tests.",
+            "- [X] Add NixOS VM or Incus system-container switch tests.",
             "test_name: home_manager_module_orchestrates_nix_activate_installed_version",
             "test_name: nix_wrapper_creates_runner_runtime_pin",
             "test_name: nixos_module_switch_does_not_restart_live_user_daemon",
@@ -994,13 +1000,17 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
             "test_name: container_nix_home_manager_switch_preserves_live_sessions",
             "evidence: `just test-nix-home-manager-switch` passed",
             "test_name: system_nixos_rebuild_switch_preserves_live_sessions",
-            "status: pending",
+            "evidence: `just test-nixos-system-switch` passed",
+            "`switch-to-configuration switch`",
             "The nixpkgs fork package now wraps the release `ah` binary",
             "The in-repo NixOS module set now includes an optional",
             "The in-repo flake now exports a nix-darwin module",
             "declare launchd `Sockets` entries yet",
             "The Docker-backed Home Manager switch-flow test now runs",
-            "M2 remains incomplete until the NixOS system switch flow is proven",
+            "The NixOS VM switch-flow test now boots",
+            "transient user",
+            "successor daemons are not reaped",
+            "M2 remains incomplete until dotfiles-driven end-user validation is done",
         ],
         &log,
     );
@@ -1109,6 +1119,7 @@ let
     agent-harbor = "/nix/store/hash-agent-harbor";
     ah = "/nix/store/hash-agent-harbor";
     nix = "/nix/store/hash-nix";
+    systemd = "/nix/store/hash-systemd";
   };
   config = {
     services.agent-harbor.user-daemon = {
