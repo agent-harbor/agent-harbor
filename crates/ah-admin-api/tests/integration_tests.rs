@@ -5,7 +5,7 @@
 //!
 //! These tests verify the full request/response cycle for all admin endpoints.
 
-use ah_admin_api::{AdminApiState, create_admin_router};
+use ah_admin_api::{AdminApiState, AdminAuthConfig, create_admin_router_with_auth};
 use ah_local_db::Database;
 use axum::{
     body::Body,
@@ -17,15 +17,279 @@ use sqlx::Row;
 use std::sync::Arc;
 use tower::ServiceExt; // for `oneshot` and `ready`
 
+const TEST_ADMIN_TOKEN: &str = "test-admin-token";
+
 /// Helper to create a test app with in-memory database.
 async fn create_test_app() -> (Router, Database) {
     let db = Database::open_in_memory().await.unwrap();
     let state = Arc::new(AdminApiState::new(db.clone()));
-    let app = create_admin_router(state);
+    let auth_config = AdminAuthConfig::new([TEST_ADMIN_TOKEN]).unwrap();
+    let app = create_admin_router_with_auth(state, auth_config);
     (app, db)
 }
 
 use axum::Router;
+
+fn admin_request() -> axum::http::request::Builder {
+    Request::builder().header("authorization", format!("Bearer {}", TEST_ADMIN_TOKEN))
+}
+
+async fn seed_test_tenant(db: &Database, slug: &str) -> String {
+    let tenant_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+    sqlx::query(
+        "INSERT INTO tenants (id, name, slug, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'active', ?, ?)",
+    )
+    .bind(&tenant_id)
+    .bind(format!("Tenant {}", slug))
+    .bind(slug)
+    .bind(&now)
+    .bind(&now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    tenant_id
+}
+
+async fn seed_test_api_key(db: &Database, tenant_id: &str) -> String {
+    let key_id = uuid::Uuid::new_v4().to_string();
+    let key_data = serde_json::json!({
+        "id": key_id,
+        "tenant_id": tenant_id,
+        "description": "seeded test key",
+        "key_prefix": "ah_seeded...",
+        "key_hash": "$argon2id$v=19$m=19456,t=2,p=1$seed$hash",
+        "is_active": true,
+        "expires_at": null,
+        "last_used_at": null,
+        "created_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+    });
+
+    sqlx::query("INSERT INTO kv (scope, k, v) VALUES (?, ?, ?)")
+        .bind("api_keys")
+        .bind(format!("api_key:{}:{}", tenant_id, key_id))
+        .bind(key_data.to_string())
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    key_id
+}
+
+async fn assert_admin_request_rejected(app: &Router, request: Request<Body>) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+// =============================================================================
+// Test: Admin Authentication Required
+// =============================================================================
+
+/// Test that admin API surfaces reject requests without valid admin auth.
+///
+/// Verifies unauthorized callers cannot read or mutate tenant state, quotas,
+/// usage/audit data, or tenant API keys.
+#[tokio::test]
+async fn test_admin_routes_require_valid_bearer_auth() {
+    let (app, db) = create_test_app().await;
+    let tenant_id = seed_test_tenant(&db, "auth-required").await;
+    let key_id = seed_test_api_key(&db, &tenant_id).await;
+
+    let unauthorized_requests = vec![
+        Request::builder()
+            .method("GET")
+            .uri("/admin/tenants")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("GET")
+            .uri("/admin/docs/openapi.json")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("POST")
+            .uri("/admin/tenants")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "Unauthorized Tenant",
+                    "slug": "unauthorized-tenant"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/admin/tenants/{}", tenant_id))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "status": "suspended"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/admin/tenants/{}", tenant_id))
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/admin/tenants/{}/quotas", tenant_id))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "max_requests_per_day": 1
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/admin/tenants/{}/usage", tenant_id))
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("GET")
+            .uri("/admin/audit-logs?limit=10&offset=0")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "description": "unauthorized key"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/admin/tenants/{}/api-keys/{}", tenant_id, key_id))
+            .body(Body::empty())
+            .unwrap(),
+    ];
+
+    for request in unauthorized_requests {
+        assert_admin_request_rejected(&app, request).await;
+    }
+
+    let invalid_auth_requests = vec![
+        Request::builder()
+            .method("GET")
+            .uri("/admin/tenants")
+            .header("authorization", "Bearer wrong-admin-token")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("POST")
+            .uri("/admin/tenants")
+            .header("authorization", "Basic test-admin-token")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "Malformed Auth Tenant",
+                    "slug": "malformed-auth-tenant"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/admin/tenants/{}/quotas", tenant_id))
+            .header("authorization", "Bearer")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "max_requests_per_day": 2
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
+            .header("authorization", "Bearer wrong-admin-token")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
+            .header("authorization", "Basic test-admin-token")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "description": "malformed auth key"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/admin/tenants/{}/api-keys/{}", tenant_id, key_id))
+            .header("authorization", "Bearer wrong-admin-token")
+            .body(Body::empty())
+            .unwrap(),
+    ];
+
+    for request in invalid_auth_requests {
+        assert_admin_request_rejected(&app, request).await;
+    }
+
+    let tenant_status: String = sqlx::query_scalar("SELECT status FROM tenants WHERE id = ?")
+        .bind(&tenant_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(tenant_status, "active");
+
+    let created_unauthorized_tenant: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE slug IN (?, ?)")
+            .bind("unauthorized-tenant")
+            .bind("malformed-auth-tenant")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(created_unauthorized_tenant, 0);
+
+    let settings: Option<String> = sqlx::query_scalar("SELECT settings FROM tenants WHERE id = ?")
+        .bind(&tenant_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(settings.is_none());
+
+    let key_data: String = sqlx::query_scalar("SELECT v FROM kv WHERE scope = ? AND k = ?")
+        .bind("api_keys")
+        .bind(format!("api_key:{}:{}", tenant_id, key_id))
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&key_data).unwrap()["is_active"],
+        true
+    );
+
+    let created_key_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM kv WHERE scope = ? AND k LIKE ?")
+            .bind("api_keys")
+            .bind(format!("api_key:{}:%", tenant_id))
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(created_key_count, 1);
+}
 
 // =============================================================================
 // Test: Tenant CRUD Validation
@@ -43,7 +307,7 @@ async fn test_tenant_crud_validation() {
     let (app, _db) = create_test_app().await;
 
     // Test 1: Invalid tenant name (empty string)
-    let invalid_name_req = Request::builder()
+    let invalid_name_req = admin_request()
         .method("POST")
         .uri("/admin/tenants")
         .header("content-type", "application/json")
@@ -60,7 +324,7 @@ async fn test_tenant_crud_validation() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     // Test 2: Invalid slug (uppercase letters)
-    let invalid_slug_req = Request::builder()
+    let invalid_slug_req = admin_request()
         .method("POST")
         .uri("/admin/tenants")
         .header("content-type", "application/json")
@@ -77,7 +341,7 @@ async fn test_tenant_crud_validation() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     // Test 3: Valid tenant creation
-    let valid_req = Request::builder()
+    let valid_req = admin_request()
         .method("POST")
         .uri("/admin/tenants")
         .header("content-type", "application/json")
@@ -94,7 +358,7 @@ async fn test_tenant_crud_validation() {
     assert_eq!(response.status(), StatusCode::CREATED);
 
     // Test 4: Duplicate slug (should fail)
-    let duplicate_req = Request::builder()
+    let duplicate_req = admin_request()
         .method("POST")
         .uri("/admin/tenants")
         .header("content-type", "application/json")
@@ -126,7 +390,7 @@ async fn test_quota_enforcement_accuracy() {
     let (app, _db) = create_test_app().await;
 
     // Create a tenant first
-    let create_req = Request::builder()
+    let create_req = admin_request()
         .method("POST")
         .uri("/admin/tenants")
         .header("content-type", "application/json")
@@ -147,7 +411,7 @@ async fn test_quota_enforcement_accuracy() {
     let tenant_id = tenant["id"].as_str().unwrap();
 
     // Set quotas
-    let set_quotas_req = Request::builder()
+    let set_quotas_req = admin_request()
         .method("PUT")
         .uri(format!("/admin/tenants/{}/quotas", tenant_id))
         .header("content-type", "application/json")
@@ -175,7 +439,7 @@ async fn test_quota_enforcement_accuracy() {
     assert_eq!(quotas["max_executors"], 10);
 
     // Get quotas and verify they persisted
-    let get_quotas_req = Request::builder()
+    let get_quotas_req = admin_request()
         .method("GET")
         .uri(format!("/admin/tenants/{}/quotas", tenant_id))
         .body(Body::empty())
@@ -207,7 +471,7 @@ async fn test_api_key_generation_entropy() {
     let (app, _db) = create_test_app().await;
 
     // Create a tenant first
-    let create_req = Request::builder()
+    let create_req = admin_request()
         .method("POST")
         .uri("/admin/tenants")
         .header("content-type", "application/json")
@@ -229,7 +493,7 @@ async fn test_api_key_generation_entropy() {
     let mut generated_keys = std::collections::HashSet::new();
 
     for i in 0..5 {
-        let create_key_req = Request::builder()
+        let create_key_req = admin_request()
             .method("POST")
             .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
             .header("content-type", "application/json")
@@ -286,7 +550,7 @@ async fn test_admin_cannot_access_other_admin_tenants() {
 
     // Create two tenants
     for slug in ["tenant-a", "tenant-b"] {
-        let create_req = Request::builder()
+        let create_req = admin_request()
             .method("POST")
             .uri("/admin/tenants")
             .header("content-type", "application/json")
@@ -304,11 +568,7 @@ async fn test_admin_cannot_access_other_admin_tenants() {
     }
 
     // List all tenants (admin can see all tenants)
-    let list_req = Request::builder()
-        .method("GET")
-        .uri("/admin/tenants")
-        .body(Body::empty())
-        .unwrap();
+    let list_req = admin_request().method("GET").uri("/admin/tenants").body(Body::empty()).unwrap();
 
     let response = app.clone().oneshot(list_req).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -343,7 +603,7 @@ async fn test_soft_delete_preserves_audit_trail() {
     let (app, db) = create_test_app().await;
 
     // Create a tenant
-    let create_req = Request::builder()
+    let create_req = admin_request()
         .method("POST")
         .uri("/admin/tenants")
         .header("content-type", "application/json")
@@ -374,7 +634,7 @@ async fn test_soft_delete_preserves_audit_trail() {
     assert_eq!(status_before, "active");
 
     // Soft delete the tenant
-    let delete_req = Request::builder()
+    let delete_req = admin_request()
         .method("DELETE")
         .uri(format!("/admin/tenants/{}", tenant_id))
         .body(Body::empty())
@@ -398,11 +658,7 @@ async fn test_soft_delete_preserves_audit_trail() {
     assert_eq!(status_after, "deleted", "Status should be 'deleted'");
 
     // Verify deleted tenant doesn't appear in normal listings
-    let list_req = Request::builder()
-        .method("GET")
-        .uri("/admin/tenants")
-        .body(Body::empty())
-        .unwrap();
+    let list_req = admin_request().method("GET").uri("/admin/tenants").body(Body::empty()).unwrap();
 
     let response = app.clone().oneshot(list_req).await.unwrap();
     let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -416,7 +672,7 @@ async fn test_soft_delete_preserves_audit_trail() {
     );
 
     // Verify we can still retrieve the tenant directly (for audit purposes)
-    let get_req = Request::builder()
+    let get_req = admin_request()
         .method("GET")
         .uri(format!("/admin/tenants/{}", tenant_id))
         .body(Body::empty())
@@ -445,7 +701,7 @@ async fn test_usage_statistics_calculation() {
     let (app, _db) = create_test_app().await;
 
     // Create a tenant
-    let create_req = Request::builder()
+    let create_req = admin_request()
         .method("POST")
         .uri("/admin/tenants")
         .header("content-type", "application/json")
@@ -464,7 +720,7 @@ async fn test_usage_statistics_calculation() {
     let tenant_id = tenant["id"].as_str().unwrap();
 
     // Get usage statistics
-    let stats_req = Request::builder()
+    let stats_req = admin_request()
         .method("GET")
         .uri(format!("/admin/tenants/{}/usage", tenant_id))
         .body(Body::empty())
@@ -503,7 +759,7 @@ async fn test_audit_log_query_filtering() {
     let (app, _db) = create_test_app().await;
 
     // Query audit logs with various filters
-    let query_req = Request::builder()
+    let query_req = admin_request()
         .method("GET")
         .uri("/admin/audit-logs?limit=10&offset=0&denied_only=true")
         .body(Body::empty())

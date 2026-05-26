@@ -19,15 +19,17 @@
 
 pub mod api_keys;
 pub mod audit;
+pub mod auth;
 pub mod models;
 pub mod quotas;
 pub mod tenants;
 pub mod usage;
 
+pub use auth::{ADMIN_BEARER_TOKENS_ENV, AdminAuthConfig, AdminAuthConfigError};
 pub use tenants::{AdminApiError, AdminApiState};
 
 use axum::{
-    Router,
+    Router, middleware,
     routing::{delete, get, post, put},
 };
 use std::sync::Arc;
@@ -108,18 +110,27 @@ pub struct ApiDoc;
 ///
 /// # Example
 /// ```no_run
-/// use ah_admin_api::{create_admin_router, AdminApiState};
+/// use ah_admin_api::{AdminApiState, AdminAuthConfig, create_admin_router_with_auth};
 /// use ah_local_db::Database;
 /// use std::sync::Arc;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let db = Database::open_in_memory().await?;
 /// let state = Arc::new(AdminApiState::new(db));
-/// let router = create_admin_router(state);
+/// let auth = AdminAuthConfig::new(["test-admin-token"])?;
+/// let router = create_admin_router_with_auth(state, auth);
 /// # Ok(())
 /// # }
 /// ```
 pub fn create_admin_router(state: Arc<AdminApiState>) -> Router {
+    create_admin_router_with_auth(state, AdminAuthConfig::deny_all())
+}
+
+/// Create the admin API router with explicit admin authentication.
+pub fn create_admin_router_with_auth(
+    state: Arc<AdminApiState>,
+    auth_config: AdminAuthConfig,
+) -> Router {
     // Create API routes
     let api_routes = Router::new()
         // Tenant CRUD
@@ -148,8 +159,10 @@ pub fn create_admin_router(state: Arc<AdminApiState>) -> Router {
     let swagger =
         SwaggerUi::new("/admin/docs/swagger-ui").url("/admin/docs/openapi.json", ApiDoc::openapi());
 
-    // Combine API routes with Swagger UI
-    Router::new().nest("/admin", api_routes).merge(swagger)
+    // Combine API routes with Swagger UI and protect every mounted admin route.
+    Router::new().nest("/admin", api_routes).merge(swagger).route_layer(
+        middleware::from_fn_with_state(auth_config, auth::require_admin_auth),
+    )
 }
 
 #[cfg(test)]
@@ -162,7 +175,8 @@ mod tests {
         // Test that the router can be created without panicking
         let db = Database::open_in_memory().await.unwrap();
         let state = Arc::new(AdminApiState::new(db));
-        let _router = create_admin_router(state);
+        let auth_config = AdminAuthConfig::new(["test-admin-token"]).unwrap();
+        let _router = create_admin_router_with_auth(state, auth_config);
     }
 
     #[test]

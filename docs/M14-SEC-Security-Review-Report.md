@@ -14,6 +14,8 @@
 
 **Status:** PASS WITH CRITICAL FIXES APPLIED
 
+**Admin Auth Remediation Update:** 2026-05-26
+
 ## Executive Summary
 
 This security review evaluates the Admin Dashboard Backend API implementation (M14), which provides REST API endpoints for administering multi-tenant Agent Harbor deployments. The implementation includes tenant management, quota configuration, API key generation, usage statistics, and audit log querying.
@@ -23,23 +25,24 @@ This security review evaluates the Admin Dashboard Backend API implementation (M
 1. **SQL Injection in `list_tenants`** - LIMIT and OFFSET values were directly interpolated into SQL query string
 2. **SQL Injection in `query_audit_logs`** - LIMIT and OFFSET values were directly interpolated into SQL query string
 3. **Weak Random Number Generator for API Keys** - Used `rand::thread_rng()` instead of cryptographically secure `OsRng`
+4. **Missing Authentication Middleware** - Admin routes now require explicit admin bearer token authentication
 
 **Design Issues Requiring Future Work:**
 
-1. **Missing Authentication Middleware** - Admin endpoints lack role-based access control
+1. **Missing Role-Based Authorization** - Admin bearer tokens grant super-admin access; scoped admin roles are not implemented
 2. **Missing Rate Limiting** - Admin API does not integrate with existing rate limiting middleware
 3. **Missing CSRF Protection** - State-changing endpoints lack CSRF tokens
 4. **Incomplete Audit Logging** - Admin operations are not logged to the audit trail
 
-**Overall Assessment:** After applying the critical fixes, the implementation is **suitable for deployment behind an authenticated reverse proxy**. However, the API should NOT be exposed directly to the internet without additional authentication middleware.
+**Overall Assessment:** After applying the critical fixes and the 2026-05-26 admin authentication remediation, the implementation requires explicit admin bearer token authentication for tenant, quota, usage, audit-log, and API-key routes. Additional hardening remains required before broad exposure, including rate limiting, admin operation audit logging, and scoped admin authorization if delegated administration is needed.
 
 ## Security Checklist Results
 
-### 1. Admin Authentication and Authorization - FAIL (Design Issue)
+### 1. Admin Authentication and Authorization - PASS WITH FOLLOW-UP
 
-**Finding:** The Admin API endpoints do not implement any authentication or authorization checks. The code contains documentation claiming "Requires admin role authentication" but no actual middleware enforces this.
+**Finding:** The original Admin API endpoints did not implement any authentication or authorization checks. The code contained documentation claiming "Requires admin role authentication" but no middleware enforced this.
 
-**Evidence:**
+**Original Evidence:**
 
 ```rust
 // From lib.rs - No authentication middleware applied
@@ -50,7 +53,15 @@ let api_routes = Router::new()
     .with_state(state);
 ```
 
-**Severity:** HIGH
+**Fix Applied 2026-05-26:**
+
+- Added router-level admin bearer token middleware in `crates/ah-admin-api/src/auth.rs`
+- Added explicit `AdminAuthConfig` and `create_admin_router_with_auth`
+- Made the production binary require `ADMIN_API_BEARER_TOKENS` / `--admin-bearer-tokens`
+- Kept the default library router fail-closed with no accepted tokens
+- Added regression coverage for unauthenticated, malformed, and wrong-token requests across tenant CRUD, quota updates, usage/audit reads, and API-key creation/list/revocation
+
+**Severity:** HIGH (fixed for authentication)
 
 **Risk:** Any client with network access to the admin API can:
 
@@ -59,13 +70,13 @@ let api_routes = Router::new()
 - View all audit logs and usage statistics
 - Modify quotas for any tenant
 
-**Recommendation:**
+**Remaining Recommendation:**
 
-1. Integrate with the existing `auth_middleware` from `ah-rest-server`
-2. Add role-based access control requiring `admin` role in JWT claims
-3. Consider scoped admin access (tenant-admin vs super-admin)
+1. Add role-based access control if delegated administration is needed
+2. Consider scoped admin access (tenant-admin vs super-admin)
+3. Continue deploying only over TLS and with operational secret management for admin bearer tokens
 
-**Status:** Not fixed - requires architectural decision
+**Status:** Fixed for required admin authentication. Scoped/role-based authorization remains future work.
 
 ### 2. Tenant Isolation - PASS WITH CONCERNS
 
@@ -301,32 +312,31 @@ AdminApiError::Database(err) => {
 
 ## Recommendations Summary
 
-### Must Fix Before Production
+### Must Fix Before Broad Exposure
 
-1. **Add Authentication Middleware** - Integrate with existing JWT/API key auth from `ah-rest-server`
-2. **Add Role-Based Authorization** - Require `admin` role in JWT claims for all admin endpoints
-3. **Add Rate Limiting** - Apply rate limiting middleware to prevent abuse
+1. **Add Rate Limiting** - Apply rate limiting middleware to prevent abuse
+2. **Add Admin Audit Logging** - Log all admin operations with actor identity
+3. **Add Role-Based Authorization** - If delegated administration is required, require scoped admin privileges for all admin endpoints
 
 ### Should Fix Soon
 
-4. **Add Admin Audit Logging** - Log all admin operations with actor identity
-5. **Complete API Key Features** - Implement key listing and expiration enforcement
-6. **Add CSRF Protection** - If browser access is planned
+4. **Complete API Key Features** - Implement key listing and expiration enforcement
+5. **Add CSRF Protection** - If browser access is planned
 
 ### Consider for Future
 
-7. **Scoped Admin Roles** - Tenant-specific admin permissions
-8. **Admin Session Management** - Track and revoke admin sessions
-9. **Two-Factor Authentication** - For sensitive admin operations
+6. **Scoped Admin Roles** - Tenant-specific admin permissions
+7. **Admin Session Management** - Track and revoke admin sessions
+8. **Two-Factor Authentication** - For sensitive admin operations
 
 ## Sign-Off
 
-This security review identifies significant design gaps in authentication and authorization that must be addressed before the Admin API can be safely exposed. The SQL injection vulnerabilities have been fixed, and API key generation now uses a cryptographically secure random number generator.
+This security review identified significant design gaps in authentication and authorization. The SQL injection vulnerabilities have been fixed, API key generation now uses a cryptographically secure random number generator, and the Admin API now requires explicit admin bearer authentication.
 
-**Verdict:** CONDITIONAL PASS - Safe for deployment behind authenticated reverse proxy (e.g., with OAuth2/OIDC proxy). NOT safe for direct internet exposure until authentication middleware is implemented.
+**Verdict:** CONDITIONAL PASS - Authentication is enforced, but remaining hardening work includes rate limiting, admin audit logging, and scoped admin authorization where delegated administration is needed.
 
-**Fixes Applied:** 3 (2 CRITICAL, 1 MEDIUM)
-**Outstanding Issues:** 5 (1 HIGH, 3 MEDIUM, 1 LOW)
+**Fixes Applied:** 4 (2 CRITICAL, 1 HIGH, 1 MEDIUM)
+**Outstanding Issues:** 4 (3 MEDIUM, 1 LOW)
 
 ---
 

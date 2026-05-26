@@ -21,6 +21,7 @@
 //! # Environment Variables
 //!
 //! - `DATABASE_URL`: Database connection URL (PostgreSQL or SQLite)
+//! - `ADMIN_API_BEARER_TOKENS`: Comma-separated admin bearer token(s)
 //! - `BIND_ADDRESS`: Address to bind to (default: 127.0.0.1)
 //! - `PORT`: Port to listen on (default: 3001)
 //! - `RUST_LOG`: Log level (default: info)
@@ -28,7 +29,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use ah_admin_api::{AdminApiState, create_admin_router};
+use ah_admin_api::{AdminApiState, AdminAuthConfig, create_admin_router_with_auth};
 use ah_local_db::{Database, PoolConfig};
 use clap::Parser;
 use tokio::net::TcpListener;
@@ -66,6 +67,10 @@ struct Args {
     /// Minimum database connections in pool
     #[arg(long, env = "DB_MIN_CONNECTIONS", default_value = "1")]
     db_min_connections: u32,
+
+    /// Comma-separated admin bearer token(s) accepted in Authorization headers
+    #[arg(long, env = "ADMIN_API_BEARER_TOKENS", value_delimiter = ',')]
+    admin_bearer_tokens: Vec<String>,
 }
 
 #[tokio::main]
@@ -101,9 +106,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Create application state
     let state = Arc::new(AdminApiState::new(db));
+    let auth_config = AdminAuthConfig::new(args.admin_bearer_tokens)?;
 
     // Build the router
-    let app = create_admin_router(state);
+    let app = create_admin_router_with_auth(state, auth_config);
 
     // Add health check endpoints at root level
     let app = app
