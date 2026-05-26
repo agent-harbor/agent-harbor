@@ -6,6 +6,7 @@ use ah_cli::daemon::{DaemonSubcommands, InstalledVersionStorageMode};
 use ah_cli::{Cli, Commands};
 use clap::Parser;
 use serde_json::Value;
+use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -498,6 +499,255 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     );
 }
 
+#[test]
+fn nix_wrapper_creates_runner_runtime_pin() {
+    let mut log = TestLog::new("nix_wrapper_creates_runner_runtime_pin");
+    let package_path = repo_root().join("nix/packages.nix");
+    assert_nix_file_parses(&package_path, &mut log, "in_repo_packages_parse");
+
+    let packages = read_path(&package_path);
+    assert_contains_all(
+        "in-repo Nix wrapper",
+        &packages,
+        &[
+            "rm -f \"$out/bin/ah\"",
+            "export AH_RUNTIME_ROOT=",
+            "export AH_RUNTIME_ROOT_CHANNEL=",
+            "export AH_BIN=",
+            "export AH_NIX_STORE_BIN=",
+            "AH_ACTIVATION_STORE",
+            "AH_RUNTIME_GC_ROOT",
+            "[ \"\\''${1:-}\" = \"agent\" ]",
+            "[ \"\\''${2:-}\" = \"record\" ]",
+            "AH_NIX_GC_ROOTS_DIR",
+            "candidate_gc_root=\"\\$gc_roots_dir/runner-\\$runtime_name-\\$\\$\"",
+            "--add-root \"\\$candidate_gc_root\" --indirect --realise \"\\$AH_RUNTIME_ROOT\"",
+            "export AH_RUNTIME_GC_ROOT=\"\\$candidate_gc_root\"",
+            "exec ${agent-harbor-cli}/bin/ah \"\\$@\"",
+        ],
+        &log,
+    );
+    assert!(
+        !packages.contains("daemon nix-activate") && !packages.contains("daemon activate-root"),
+        "Nix wrapper should not depend on a Nix-specific daemon command or old activation alias; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+fn nixpkgs_package_exports_same_activation_contract() {
+    let mut log = TestLog::new("nixpkgs_package_exports_same_activation_contract");
+    let checkout = nixpkgs_checkout();
+    assert!(
+        checkout.is_dir(),
+        "nixpkgs checkout is missing at {}; set AGENT_HARBOR_NIXPKGS_CHECKOUT to the fork checkout; {}",
+        checkout.display(),
+        log.failure_hint()
+    );
+
+    let package_path = checkout.join("pkgs/by-name/ag/agent-harbor/package.nix");
+    let module_path = checkout.join("nixos/modules/services/misc/agent-harbor.nix");
+    let update_path = checkout.join("pkgs/by-name/ag/agent-harbor/update.sh");
+    assert_nix_file_parses(&package_path, &mut log, "nixpkgs_package_parse");
+    assert_nix_file_parses(&module_path, &mut log, "nixpkgs_module_parse");
+
+    let package = read_path(&package_path);
+    assert_contains_all(
+        "nixpkgs package wrapper",
+        &package,
+        &[
+            "nix,",
+            "$out/libexec/agent-harbor/ah",
+            "cat > \"$out/bin/ah\" <<EOF",
+            "export AH_RUNTIME_ROOT=",
+            "export AH_RUNTIME_ROOT_CHANNEL=",
+            "export AH_BIN=",
+            "export AH_NIX_STORE_BIN=",
+            "AH_ACTIVATION_STORE",
+            "AH_RUNTIME_GC_ROOT",
+            "[ \"\\''${1:-}\" = \"agent\" ]",
+            "[ \"\\''${2:-}\" = \"record\" ]",
+            "AH_NIX_GC_ROOTS_DIR",
+            "candidate_gc_root=\"\\$gc_roots_dir/runner-\\$runtime_name-\\$\\$\"",
+            "--add-root \"\\$candidate_gc_root\" --indirect --realise \"\\$AH_RUNTIME_ROOT\"",
+            "export AH_RUNTIME_GC_ROOT=\"\\$candidate_gc_root\"",
+            "exec \"$out/libexec/agent-harbor/ah\" \"\\$@\"",
+        ],
+        &log,
+    );
+    assert!(
+        !package.contains("daemon nix-activate") && !package.contains("daemon activate-root"),
+        "nixpkgs wrapper should use only the generic daemon activation contract; {}",
+        log.failure_hint()
+    );
+
+    let module = read_path(&module_path);
+    assert_contains_all(
+        "nixpkgs NixOS module activation",
+        &module,
+        &[
+            "activationStore",
+            "gcRootsDir",
+            "nixStoreBin",
+            "system.activationScripts.agentHarborActivateInstalledVersion.text",
+            "--add-root ${lib.escapeShellArg daemonGcRoot} --indirect --realise",
+            "export AH_RUNTIME_ROOT=",
+            "export AH_RUNTIME_ROOT_CHANNEL=nix",
+            "export AH_RUNTIME_GC_ROOT=",
+            "export AH_NIX_STORE_BIN=",
+            "daemon activate-installed-version",
+            "--installed-version-dir",
+            "--storage-mode external-immutable",
+            "--runtime-channel nix",
+            "--runtime-pin",
+            "restartIfChanged = false;",
+        ],
+        &log,
+    );
+    assert!(
+        !module.contains("activate-root")
+            && !module.contains("--runtime-root")
+            && !module.contains("--runtime-gc-root"),
+        "nixpkgs module should not expose old public activation command or flags; {}",
+        log.failure_hint()
+    );
+
+    let eval = Command::new("nix-instantiate")
+        .current_dir(&checkout)
+        .arg("--eval")
+        .arg("--json")
+        .arg("--strict")
+        .arg("--expr")
+        .arg(NIXPKGS_NIXOS_EVAL_EXPR)
+        .output()
+        .expect("run nix-instantiate --eval on nixpkgs module");
+    write_output(&mut log, "nixpkgs_module_eval", &eval);
+    assert!(
+        eval.status.success(),
+        "nixpkgs module structural eval failed; {}",
+        log.failure_hint()
+    );
+    let evaluated: Value = serde_json::from_slice(&eval.stdout).expect("parse nixpkgs eval JSON");
+    let activation_script = evaluated["activation"].as_str().unwrap_or_default();
+    assert_contains_all(
+        "evaluated nixpkgs activation script",
+        activation_script,
+        &[
+            "/nix/store/hash-nix/bin/nix-store --add-root /var/lib/agent-harbor/test-gcroots/daemon-hash-agent-harbor --indirect --realise /nix/store/hash-agent-harbor",
+            "AH_ACTIVATION_STORE=/var/lib/agent-harbor/test-activation-store",
+            "AH_RUNTIME_ROOT=/nix/store/hash-agent-harbor",
+            "AH_RUNTIME_ROOT_CHANNEL=nix",
+            "AH_RUNTIME_GC_ROOT=/var/lib/agent-harbor/test-gcroots/daemon-hash-agent-harbor",
+            "AH_NIX_STORE_BIN=/nix/store/hash-nix/bin/nix-store",
+            "/nix/store/hash-agent-harbor/bin/ah daemon activate-installed-version",
+            "--installed-version-dir /nix/store/hash-agent-harbor",
+            "--storage-mode external-immutable",
+            "--runtime-channel nix",
+            "--activation-store /var/lib/agent-harbor/test-activation-store",
+            "--runtime-pin /var/lib/agent-harbor/test-gcroots/daemon-hash-agent-harbor",
+        ],
+        &log,
+    );
+    assert_eq!(
+        evaluated["service"]["restartIfChanged"],
+        false,
+        "NixOS module should avoid restarting live service generations on package path changes; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        evaluated["service"]["serviceConfig"]["ExecStart"],
+        "/nix/store/hash-agent-harbor/bin/ah-fs-snapshots-daemon --socket-path /run/agent-harbor/ah-fs-snapshots-daemon.sock",
+        "snapshot daemon should keep using the package service binary; {}",
+        log.failure_hint()
+    );
+    let tmpfiles = evaluated["tmpfiles"].as_array().expect("tmpfiles array");
+    for expected in [
+        "d /var/lib/agent-harbor 0755 root root -",
+        "d /run/agent-harbor 0755 root root -",
+        "d /var/lib/agent-harbor/test-activation-store 0755 root root -",
+        "d /var/lib/agent-harbor/test-gcroots 0755 root root -",
+    ] {
+        assert!(
+            tmpfiles.iter().any(|entry| entry.as_str() == Some(expected)),
+            "nixpkgs module tmpfiles missing {expected}; {}",
+            log.failure_hint()
+        );
+    }
+
+    let update_script = read_path(&update_path);
+    assert_contains_all(
+        "nixpkgs update script",
+        &update_script,
+        &[
+            "PKG_NIX=\"$ROOT/package.nix\"",
+            "agent-harbor-portable-${LATEST_VER}-x86_64-linux.tar.gz",
+            "nix-prefetch",
+        ],
+        &log,
+    );
+}
+
+#[test]
+fn m2_milestone_and_package_docs_track_nix_activation_contract() {
+    let log = TestLog::new("m2_milestone_and_package_docs_track_nix_activation_contract");
+    let milestones = read_repo("specs/Public/Installed-Version-Activation.milestones.org");
+    let m2 = org_milestone_section(&milestones, "M2")
+        .expect("Installed-Version-Activation.milestones.org must contain M2");
+    assert_contains_all(
+        "M2 milestone state",
+        m2,
+        &[
+            ":status: in_progress",
+            "- [X] Update the in-repo flake and Home Manager module to call `activate-installed-version`.",
+            "- [X] Ensure package wrappers create daemon and runner GC roots outside the Rust binary.",
+            "- [X] Port the activation contract to the agent-harbor/nixpkgs fork package and NixOS module.",
+            "- [ ] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.",
+            "- [ ] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.",
+            "test_name: home_manager_module_orchestrates_nix_activate_installed_version",
+            "test_name: nix_wrapper_creates_runner_runtime_pin",
+            "test_name: nixpkgs_package_exports_same_activation_contract",
+            "test_name: m2_milestone_and_package_docs_track_nix_activation_contract",
+            "status: completed",
+            "test_name: container_nix_home_manager_switch_preserves_live_sessions",
+            "test_name: system_nixos_rebuild_switch_preserves_live_sessions",
+            "status: pending",
+            "The nixpkgs fork package now wraps the release `ah` binary",
+            "M2 remains incomplete until real switch-flow tests run",
+        ],
+        &log,
+    );
+
+    let packaging = read_repo("specs/Public/Packaging.md");
+    assert_contains_all(
+        "Packaging.md Nix contract",
+        &packaging,
+        &[
+            "External immutable installed version",
+            "--runtime-pin <PATH>",
+            "are created by packaging",
+            "Rust\ndaemon binary",
+            "Nix profile/home-manager",
+            "GC root",
+        ],
+        &log,
+    );
+
+    let hot_upgrades = read_repo("specs/Public/Daemon-Hot-Upgrades.md");
+    assert_contains_all(
+        "Daemon-Hot-Upgrades.md Nix contract",
+        &hot_upgrades,
+        &[
+            "The `ah` binary does not have a Nix-specific activation subcommand.",
+            "The Nix Home Manager module and Nix package wrapper are responsible",
+            "`nix-store --add-root --indirect`",
+            "`AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL=nix`",
+            "`AH_BIN`, `AH_NIX_STORE_BIN`, and `AH_NIX_GC_ROOTS_DIR`",
+            "`ah agent record` invocations",
+        ],
+        &log,
+    );
+}
+
 const HOME_MANAGER_EVAL_EXPR: &str = r#"
 let
   module = import ./nix/home-manager-module.nix;
@@ -542,6 +792,59 @@ in
   activation = result.config.home.activation.agentHarborActivateInstalledVersion;
   env = result.config.home.sessionVariables;
   service = result.config.systemd.user.services.agent-harbor;
+}
+"#;
+
+const NIXPKGS_NIXOS_EVAL_EXPR: &str = r#"
+let
+  module = import ./nixos/modules/services/misc/agent-harbor.nix;
+  lib = rec {
+    mkEnableOption = description: {
+      type = "bool";
+      default = false;
+      inherit description;
+    };
+    mkPackageOption = pkgs: name: _attrs: {
+      type = "package";
+      default = pkgs.${name};
+      description = "fake package option for ${name}";
+    };
+    mkOption = attrs: attrs;
+    mkIf = condition: attrs: if condition then attrs else {};
+    mkDefault = value: value;
+    literalExpression = value: value;
+    escapeShellArg = value: value;
+    types = {
+      package = "package";
+      bool = "bool";
+      str = "str";
+      listOf = type: "listOf ${type}";
+    };
+  };
+  pkgs = {
+    agent-harbor = "/nix/store/hash-agent-harbor";
+    nix = "/nix/store/hash-nix";
+  };
+  config = {
+    services.agent-harbor = {
+      enable = true;
+      package = "/nix/store/hash-agent-harbor";
+      activationStore = "/var/lib/agent-harbor/test-activation-store";
+      gcRootsDir = "/var/lib/agent-harbor/test-gcroots";
+      nixStoreBin = "/nix/store/hash-nix/bin/nix-store";
+      snapshotDaemon.readWritePaths = [
+        "/var/lib/agent-harbor"
+        "/run/agent-harbor"
+      ];
+    };
+  };
+  result = module { inherit config lib pkgs; };
+in
+{
+  activation = result.config.system.activationScripts.agentHarborActivateInstalledVersion.text;
+  service = result.config.systemd.services."ah-fs-snapshots-daemon";
+  tmpfiles = result.config.systemd.tmpfiles.rules;
+  systemPackages = result.config.environment.systemPackages;
 }
 "#;
 
@@ -592,7 +895,60 @@ fn write_output(log: &mut TestLog, label: &str, output: &Output) {
 }
 
 fn read_repo(path: &str) -> String {
-    fs::read_to_string(repo_root().join(path)).expect("read repo file")
+    read_path(&repo_root().join(path))
+}
+
+fn read_path(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+fn assert_nix_file_parses(path: &Path, log: &mut TestLog, label: &str) {
+    let output = Command::new("nix-instantiate")
+        .arg("--parse")
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "run nix-instantiate --parse on {}: {error}; {}",
+                path.display(),
+                log.failure_hint()
+            )
+        });
+    write_output(log, label, &output);
+    assert!(
+        output.status.success(),
+        "Nix file does not parse: {}; {}",
+        path.display(),
+        log.failure_hint()
+    );
+}
+
+fn assert_contains_all(label: &str, haystack: &str, needles: &[&str], log: &TestLog) {
+    for needle in needles {
+        assert!(
+            haystack.contains(needle),
+            "{label} missing `{needle}`; {}",
+            log.failure_hint()
+        );
+    }
+}
+
+fn nixpkgs_checkout() -> PathBuf {
+    env::var_os("AGENT_HARBOR_NIXPKGS_CHECKOUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().parent().expect("repo parent").join("nixpkgs"))
+}
+
+fn org_milestone_section<'a>(content: &'a str, milestone_id: &str) -> Option<&'a str> {
+    let heading = format!("** {milestone_id}:");
+    let start = content.find(&heading)?;
+    let rest = &content[start..];
+    let end = rest
+        .char_indices()
+        .skip(heading.len())
+        .find_map(|(index, _)| rest[index..].starts_with("\n** ").then_some(index))
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
 }
 
 fn repo_root() -> PathBuf {
