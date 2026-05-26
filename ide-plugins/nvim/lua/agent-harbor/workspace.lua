@@ -113,19 +113,35 @@ local function session_ids_for_task(task_id)
   return ids, sessions
 end
 
-local function branches_for_sessions(session_ids)
+local function session_id_set(session_ids)
   local wanted = {}
   for _, id in ipairs(session_ids or {}) do
     wanted[id] = true
   end
+  return wanted
+end
 
+local function branches_for_sessions(session_ids, all_branches)
+  local wanted = session_id_set(session_ids)
   local branches = {}
-  for _, branch in ipairs(rest.list_branches(daemon.endpoint, { timeout_ms = 1500 }) or {}) do
+  for _, branch in ipairs(all_branches or rest.list_branches(daemon.endpoint, { timeout_ms = 1500 }) or {}) do
     if wanted[branch_session_id(branch)] then
       table.insert(branches, branch)
     end
   end
   return branches
+end
+
+local function find_branch_by_id(branches, id)
+  if not id then
+    return nil
+  end
+  for _, branch in ipairs(branches or {}) do
+    if branch_id(branch) == id then
+      return branch
+    end
+  end
+  return nil
 end
 
 local function latest_branch(branches)
@@ -144,12 +160,28 @@ local function resolve_branch(task_id, requested_branch_id)
   end
 
   local session_ids, sessions = session_ids_for_task(task_id)
-  local branches = branches_for_sessions(session_ids)
+  local all_branches = rest.list_branches(daemon.endpoint, { timeout_ms = 1500 }) or {}
+  local branches = branches_for_sessions(session_ids, all_branches)
   if requested_branch_id then
-    for _, branch in ipairs(branches) do
-      if branch_id(branch) == requested_branch_id then
-        return branch
-      end
+    local branch = find_branch_by_id(branches, requested_branch_id)
+    if branch then
+      return branch
+    end
+
+    local direct_branch = find_branch_by_id(all_branches, requested_branch_id)
+    local direct_session_id = direct_branch and branch_session_id(direct_branch) or nil
+    local wanted = session_id_set(session_ids)
+    if direct_branch and (#session_ids == 0 or (direct_session_id and wanted[direct_session_id])) then
+      -- Task-session metadata can lag branch creation briefly under full-suite load.
+      -- An explicit branch id is still authoritative once the daemon lists that branch.
+      return direct_branch
+    elseif direct_branch then
+      error(
+        "Branch "
+          .. tostring(requested_branch_id)
+          .. " is not associated with task "
+          .. tostring(task_id)
+      )
     end
   end
   for _, session in ipairs(sessions or {}) do

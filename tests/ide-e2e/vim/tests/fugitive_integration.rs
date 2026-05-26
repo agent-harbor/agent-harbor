@@ -74,7 +74,18 @@ vim.wait(3000, function()
 end, 50)
 local text_a, name_a = fugitive_text()
 
+local rest = require("agent-harbor.rest")
+local original_task_sessions = rest.task_sessions
+local lagged_task_sessions = 0
+rest.task_sessions = function(base_url, task_id, opts)
+  if task_id == {task_b_json} then
+    lagged_task_sessions = lagged_task_sessions + 1
+    return {{}}
+  end
+  return original_task_sessions(base_url, task_id, opts)
+end
 workspace.focus({task_b_json}, {{ branch_id = {branch_b_json} }})
+rest.task_sessions = original_task_sessions
 local reached = vim.wait(5000, function()
   local text = fugitive_text()
   return text:find({b_only_lua}, 1, true) ~= nil
@@ -87,6 +98,7 @@ local payload = {{
   textB = text_b,
   nameA = name_a,
   nameB = name_b,
+  laggedTaskSessions = lagged_task_sessions,
   cwd = vim.fn.getcwd(0, 0),
   scm = require("agent-harbor.test").scm_state({root_b_json}),
 }}
@@ -113,6 +125,10 @@ vim.cmd("quitall!")
     assert_eq!(
         state["reached"], true,
         "fugitive status should converge after reroot: {state}"
+    );
+    assert!(
+        state["laggedTaskSessions"].as_u64().unwrap_or_default() >= 1,
+        "test precondition should simulate lagged task-session metadata: {state}"
     );
     assert!(
         state["textA"].as_str().unwrap_or_default().contains(BRANCH_A_ONLY),

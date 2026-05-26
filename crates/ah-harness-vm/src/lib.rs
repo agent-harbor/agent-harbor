@@ -135,6 +135,7 @@ pub mod windows;
 pub use ah_followerd::EnrollmentRecord;
 
 use anyhow::{Context, Result};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -144,6 +145,8 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
+
+const QEMU_START_PORT_RETRY_ATTEMPTS: usize = 5;
 
 /// Escape a string for safe use in shell commands.
 ///
@@ -391,10 +394,37 @@ impl VMInstance {
             )));
         }
 
+        let mut last_port_conflict: Option<VMError> = None;
+        for attempt in 1..=QEMU_START_PORT_RETRY_ATTEMPTS {
+            match self.start_with_script(&run_vm_script).await {
+                Ok(()) => return Ok(()),
+                Err(VMError::StartFailed(message)) => {
+                    if qemu_start_failed_due_to_hostfwd_port_conflict(&message)
+                        && attempt < QEMU_START_PORT_RETRY_ATTEMPTS
+                    {
+                        warn!(
+                            "QEMU could not bind SSH forwarding port {} on attempt {}/{}; retrying with a new port",
+                            self.config.ssh_port, attempt, QEMU_START_PORT_RETRY_ATTEMPTS
+                        );
+                        last_port_conflict = Some(VMError::StartFailed(message));
+                        self.config.ssh_port = pick_available_host_forward_port()?;
+                    } else {
+                        return Err(VMError::StartFailed(message));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(last_port_conflict
+            .unwrap_or_else(|| VMError::StartFailed("QEMU start retry loop exhausted".to_string())))
+    }
+
+    async fn start_with_script(&mut self, run_vm_script: &Path) -> Result<(), VMError> {
         // Start the QEMU process with daemonization.
         // The -daemonize flag causes QEMU to fork and run in the background.
         // We capture stdout/stderr for debugging purposes.
-        let mut child = Command::new(&run_vm_script)
+        let mut child = Command::new(run_vm_script)
             .arg("-daemonize")
             .env("AH_VM_SSH_PORT", self.config.ssh_port.to_string())
             .stdout(Stdio::piped())
@@ -1126,6 +1156,17 @@ impl Drop for VMInstance {
     }
 }
 
+fn qemu_start_failed_due_to_hostfwd_port_conflict(message: &str) -> bool {
+    message.contains("hostfwd=") && message.contains("Could not set up host forwarding rule")
+}
+
+fn pick_available_host_forward_port() -> Result<u16, VMError> {
+    TcpListener::bind("0.0.0.0:0")
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .map_err(|err| VMError::StartFailed(format!("Failed to allocate retry SSH port: {err}")))
+}
+
 #[cfg(unix)]
 fn send_sigterm(pid: i32) -> std::result::Result<(), String> {
     nix::sys::signal::kill(
@@ -1203,5 +1244,17 @@ mod tests {
         assert_eq!(config.vm_package, "ubuntu-2404-vm");
         assert_eq!(config.ssh_port, 2224);
         assert_eq!(config.ssh_username, "agent");
+    }
+
+    #[test]
+    fn qemu_host_forward_conflict_detection_matches_qemu_stderr() {
+        let stderr = "QEMU process exited with status exit status: 1: \
+            qemu-system-x86_64: -netdev user,id=net0,hostfwd=tcp::44347-:22: \
+            Could not set up host forwarding rule 'tcp::44347-:22'\n";
+
+        assert!(qemu_start_failed_due_to_hostfwd_port_conflict(stderr));
+        assert!(!qemu_start_failed_due_to_hostfwd_port_conflict(
+            "QEMU process exited with status exit status: 1: disk image is corrupt"
+        ));
     }
 }

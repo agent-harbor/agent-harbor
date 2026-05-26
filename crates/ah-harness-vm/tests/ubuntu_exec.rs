@@ -89,17 +89,20 @@ fn init_logging(log_file: &PathBuf) {
     tracing_subscriber::registry().with(file_layer).with(console_layer).init();
 }
 
-/// Pick an available local TCP port for SSH forwarding.
+/// Reserve a local TCP port for SSH forwarding.
 ///
-/// This binds to port 0 to let the OS select a free port, then releases it
-/// immediately. While there's a small race window, it avoids hard-coded ports
-/// that can collide when tests run in parallel.
+/// This binds to port 0 to let the OS select a free port and keeps the listener
+/// open. `test_ubuntu_exec` passes the reserved port to QEMU first so the VM
+/// start path must detect the host-forward conflict and retry with a new port.
 #[cfg(target_os = "linux")]
-fn pick_available_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
+fn reserve_available_port() -> (u16, std::net::TcpListener) {
+    let listener =
+        std::net::TcpListener::bind("0.0.0.0:0").expect("Failed to reserve an available TCP port");
+    let port = listener
+        .local_addr()
         .map(|addr| addr.port())
-        .expect("Failed to allocate an available TCP port")
+        .expect("Failed to allocate an available TCP port");
+    (port, listener)
 }
 
 /// Ensures the log file path is printed on test failure.
@@ -162,7 +165,15 @@ async fn test_ubuntu_exec() {
 
     // Create VM configuration.
     // We use the same configuration pattern as ubuntu_lifecycle test.
-    let ssh_port = pick_available_port();
+    let (ssh_port, reserved_ssh_port) = reserve_available_port();
+    eprintln!(
+        "[test_ubuntu_exec] Reserved initial SSH port {} to force QEMU host-forward retry",
+        ssh_port
+    );
+    info!(
+        "Reserved initial SSH port {} to force QEMU host-forward retry",
+        ssh_port
+    );
     let config = VMConfig {
         name: "test-ubuntu-exec".to_string(),
         vm_package: "ubuntu-2404-vm".to_string(),
@@ -186,6 +197,12 @@ async fn test_ubuntu_exec() {
     eprintln!("[test_ubuntu_exec] Starting VM (QEMU will daemonize)...");
     info!("Starting VM (QEMU will daemonize)");
     vm.start().await.expect("Failed to start VM");
+    assert_ne!(
+        vm.ssh_port(),
+        ssh_port,
+        "VM start should retry with a new SSH port when the initial host-forward port is reserved"
+    );
+    drop(reserved_ssh_port);
     eprintln!("[test_ubuntu_exec] VM started, waiting for SSH...");
     info!("VM started successfully");
 
@@ -193,11 +210,11 @@ async fn test_ubuntu_exec() {
     // We use a 2-minute timeout which should be sufficient for cloud-init to complete.
     eprintln!(
         "[test_ubuntu_exec] Waiting for SSH on port {} (timeout: 120s)",
-        ssh_port
+        vm.ssh_port()
     );
     info!(
         "Waiting for SSH on port {} (timeout: 120 seconds)",
-        ssh_port
+        vm.ssh_port()
     );
     vm.wait_for_ssh(Duration::from_secs(120))
         .await

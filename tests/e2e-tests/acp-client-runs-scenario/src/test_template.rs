@@ -271,7 +271,7 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
                     turn.prompt
                 );
 
-                let prompt_response = send_prompt_turn(&connection, &session_id, turn)
+                let prompt_response = send_prompt_turn(&connection, &session_id, turn, &context)
                     .await
                     .with_context(|| format!("Prompt turn {} failed", turn_idx + 1))?;
 
@@ -393,6 +393,7 @@ async fn send_prompt_turn(
     connection: &impl acp::Agent,
     session_id: &acp::SessionId,
     turn: &ScenarioTurn,
+    context: &Arc<Mutex<TestContext>>,
 ) -> Result<acp::PromptResponse> {
     let prompt_request = acp::PromptRequest {
         session_id: session_id.clone(),
@@ -408,11 +409,18 @@ async fn send_prompt_turn(
     tokio::pin!(prompt_future);
 
     if turn.cancel_session {
+        let baseline = cancel_activity_baseline(context).await;
         tokio::select! {
             response = &mut prompt_future => {
                 return response.context("Prompt failed before cancellation could be sent");
             }
-            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            observed = wait_for_cancel_ready_activity(context, baseline, Duration::from_secs(2)) => {
+                anyhow::ensure!(
+                    observed,
+                    "No streamed agent activity observed before cancellation for prompt turn: {}",
+                    turn.prompt
+                );
+            }
         }
 
         info!("Sending session/cancel for prompt turn: {}", turn.prompt);
@@ -429,6 +437,48 @@ async fn send_prompt_turn(
         .await
         .context("Prompt timed out after 120s")?
         .context("Prompt failed")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CancelActivityBaseline {
+    thought_chunks: usize,
+    agent_message_chunks: usize,
+    tool_call_updates: usize,
+}
+
+async fn cancel_activity_baseline(context: &Arc<Mutex<TestContext>>) -> CancelActivityBaseline {
+    let ctx = context.lock().await;
+    CancelActivityBaseline {
+        thought_chunks: ctx.thought_chunks.len(),
+        agent_message_chunks: ctx.agent_message_chunks.len(),
+        tool_call_updates: ctx.tool_call_updates.len(),
+    }
+}
+
+async fn wait_for_cancel_ready_activity(
+    context: &Arc<Mutex<TestContext>>,
+    baseline: CancelActivityBaseline,
+    timeout_duration: Duration,
+) -> bool {
+    let started_at = std::time::Instant::now();
+
+    loop {
+        {
+            let ctx = context.lock().await;
+            if ctx.thought_chunks.len() > baseline.thought_chunks
+                || ctx.agent_message_chunks.len() > baseline.agent_message_chunks
+                || ctx.tool_call_updates.len() > baseline.tool_call_updates
+            {
+                return true;
+            }
+        }
+
+        if started_at.elapsed() >= timeout_duration {
+            return false;
+        }
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn assert_prompt_response_matches_turn(
