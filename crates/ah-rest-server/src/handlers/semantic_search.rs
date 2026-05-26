@@ -11,9 +11,16 @@
 //! - `POST /api/v1/semantic-search` - Query the workspace's semantic index.
 //! - `GET /api/v1/semantic-search/status` - Check if a workspace's index exists.
 
+use crate::config::DeploymentMode;
 use crate::error::{ServerError, ServerResult};
+use crate::state::AppState;
+use ah_local_db::{RepoStore, SessionStore as DbSessionStore, TenantContext};
+use ah_rest_api_contract::FilterQuery;
 use ah_semantic_index::{DocType, QueryOptions, RankedResult, SemanticIndex, SqliteSemanticIndex};
-use axum::{Json, extract::Query};
+use axum::{
+    Extension, Json,
+    extract::{Query, State},
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tracing::debug;
@@ -71,6 +78,87 @@ fn parse_doc_type(s: &str) -> Option<DocType> {
     }
 }
 
+fn paths_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+
+    let left = std::path::Path::new(left);
+    let right = std::path::Path::new(right);
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+async fn tenant_owns_workspace_path(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    workspace_path: &str,
+) -> ServerResult<bool> {
+    if matches!(state.config.deployment_mode, DeploymentMode::SingleUser) {
+        return Ok(true);
+    }
+
+    let tenant_id = tenant_ctx.tenant_id().as_ref();
+    let sessions = state
+        .session_store
+        .list_sessions_for_tenant(
+            &FilterQuery {
+                status: None,
+                agent: None,
+                project_id: None,
+                tenant_id: None,
+                task_id: None,
+            },
+            tenant_id,
+            false,
+        )
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to list tenant sessions: {e}")))?;
+    if sessions
+        .iter()
+        .any(|session| paths_match(&session.workspace.mount_path, workspace_path))
+    {
+        return Ok(true);
+    }
+
+    let db_session_store = DbSessionStore::new(state.db.pool(), tenant_ctx);
+    let db_sessions = db_session_store
+        .list()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to list tenant session rows: {e}")))?;
+    if db_sessions
+        .iter()
+        .filter_map(|session| session.workspace_path.as_deref())
+        .any(|session_workspace_path| paths_match(session_workspace_path, workspace_path))
+    {
+        return Ok(true);
+    }
+
+    let repo_store = RepoStore::new(state.db.pool(), tenant_ctx);
+    let repos = repo_store
+        .list()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to list tenant repositories: {e}")))?;
+    Ok(repos
+        .iter()
+        .filter_map(|repo| repo.root_path.as_deref())
+        .any(|root_path| paths_match(root_path, workspace_path)))
+}
+
+async fn require_tenant_workspace_path(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    workspace_path: &str,
+) -> ServerResult<()> {
+    if tenant_owns_workspace_path(state, tenant_ctx, workspace_path).await? {
+        Ok(())
+    } else {
+        Err(ServerError::NotFound("Workspace not found".to_string()))
+    }
+}
+
 // =============================================================================
 // Endpoints
 // =============================================================================
@@ -82,8 +170,12 @@ fn parse_doc_type(s: &str) -> Option<DocType> {
 /// Opens `{workspace_path}/.ah/semantic-index.db` and runs a hybrid search.
 /// If the index does not exist, returns an empty result set (not an error).
 pub async fn search(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
     Json(request): Json<SemanticSearchRequest>,
 ) -> ServerResult<Json<SemanticSearchResponse>> {
+    require_tenant_workspace_path(&state, &tenant_ctx, &request.workspace_path).await?;
+
     let path = db_path(&request.workspace_path);
 
     debug!(db = %path.display(), query = %request.query, "semantic search");
@@ -138,8 +230,12 @@ pub async fn search(
 ///
 /// GET /api/v1/semantic-search/status?workspace_path=...
 pub async fn status(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
     Query(query): Query<SemanticSearchStatusQuery>,
 ) -> ServerResult<Json<SemanticSearchStatusResponse>> {
+    require_tenant_workspace_path(&state, &tenant_ctx, &query.workspace_path).await?;
+
     let path = db_path(&query.workspace_path);
     let exists = path.exists();
 

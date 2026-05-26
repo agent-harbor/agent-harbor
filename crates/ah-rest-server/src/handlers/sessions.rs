@@ -24,8 +24,10 @@ use crate::handlers::tasks::validate_workspace_path;
 use crate::models::InternalSession;
 use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
-    FsSnapshotRecord, FsSnapshotStore, TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext,
+    FsSnapshotRecord, FsSnapshotStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
+    TaskStore, TenantContext,
 };
 use ah_rest_api_contract::*;
 use axum::{
@@ -355,12 +357,26 @@ fn allow_unscoped_sessions(state: &AppState) -> bool {
     matches!(state.config.deployment_mode, DeploymentMode::SingleUser)
 }
 
+fn default_session_agent() -> AgentChoice {
+    AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    }
+}
+
 async fn require_tenant_session(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<InternalSession> {
-    state
+    if let Some(session) = state
         .session_store
         .get_session_for_tenant(
             session_id,
@@ -368,7 +384,136 @@ async fn require_tenant_session(
             allow_unscoped_sessions(state),
         )
         .await?
-        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))
+    {
+        return Ok(session);
+    }
+
+    if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+        return Ok(legacy_internal_session(tenant_ctx, session_id));
+    }
+
+    Err(ServerError::SessionNotFound(session_id.to_string()))
+}
+
+async fn require_tenant_parent_sessions(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    parent_session_ids: &[String],
+    continues_from: Option<&str>,
+) -> ServerResult<()> {
+    let mut unique_parent_ids = HashSet::new();
+    for parent_session_id in parent_session_ids {
+        if parent_session_id.trim().is_empty() {
+            return Err(ServerError::BadRequest(
+                "parent session id cannot be empty".to_string(),
+            ));
+        }
+        unique_parent_ids.insert(parent_session_id.as_str());
+    }
+    if let Some(parent_session_id) = continues_from {
+        if parent_session_id.trim().is_empty() {
+            return Err(ServerError::BadRequest(
+                "continuesFrom cannot be empty".to_string(),
+            ));
+        }
+        unique_parent_ids.insert(parent_session_id);
+    }
+
+    for parent_session_id in unique_parent_ids {
+        require_tenant_session(state, tenant_ctx, parent_session_id).await?;
+    }
+
+    Ok(())
+}
+
+async fn legacy_session_material_exists(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<bool> {
+    if !allow_unscoped_sessions(state) {
+        return Ok(false);
+    }
+
+    if let Ok(events) = state.session_store.get_session_events(session_id).await {
+        if !events.is_empty() {
+            return Ok(true);
+        }
+    }
+
+    if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
+        let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+        if ahr_events::reconstruct_session_events(&events_path)
+            .is_ok_and(|events| !events.is_empty())
+        {
+            return Ok(true);
+        }
+    }
+
+    let snapshots = state.agentfs_snapshots.list_snapshots_for_tenant(
+        &ListSnapshotsQuery {
+            workspace_path: None,
+            session_id: Some(session_id.to_string()),
+            branch_id: None,
+        },
+        &tenant_id_string(tenant_ctx),
+        true,
+    )?;
+    Ok(!snapshots.snapshots.is_empty())
+}
+
+fn legacy_internal_session(tenant_ctx: &TenantContext, session_id: &str) -> InternalSession {
+    let now = Utc::now();
+    InternalSession {
+        session: Session {
+            id: session_id.to_string(),
+            tenant_id: Some(tenant_id_string(tenant_ctx)),
+            project_id: None,
+            task: TaskInfo {
+                prompt: String::new(),
+                attachments: HashMap::new(),
+                labels: HashMap::new(),
+            },
+            agent: default_session_agent(),
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: WorkspaceInfo {
+                snapshot_provider: "in_place".to_string(),
+                mount_path: "/tmp/workspace".to_string(),
+                host: None,
+                devcontainer_details: None,
+            },
+            vcs: VcsInfo {
+                repo_url: None,
+                branch: None,
+                commit: None,
+            },
+            sandbox: None,
+            llm_provider: None,
+            status: SessionStatus::Completed,
+            started_at: Some(now),
+            ended_at: Some(now),
+            parent_session_ids: Vec::new(),
+            continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: None,
+            head_snapshot: None,
+            links: SessionLinks {
+                self_link: format!("/api/v1/sessions/{session_id}"),
+                events: format!("/api/v1/sessions/{session_id}/events"),
+                logs: format!("/api/v1/sessions/{session_id}/logs"),
+            },
+        },
+        created_at: now,
+        updated_at: now,
+        logs: Vec::new(),
+        events: Vec::new(),
+        observed_timeline: None,
+    }
 }
 
 fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<HeaderValue> {
@@ -843,6 +988,7 @@ pub async fn create_session(
 
     // Use workspace path from the request
     let workspace_path = request.workspace_path.clone();
+    let task_id = request.task_id.clone();
 
     // Validate workspace path if provided
     if let Some(ref ws_path) = workspace_path {
@@ -854,6 +1000,18 @@ pub async fn create_session(
             );
             ServerError::BadRequest(e)
         })?;
+    }
+
+    if let Some(task_id) = task_id.as_ref() {
+        let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+        if task_store
+            .get(&TaskId(task_id.clone()))
+            .await
+            .map_err(|err| ServerError::Internal(format!("Failed to look up task: {err}")))?
+            .is_none()
+        {
+            return Err(ServerError::TaskNotFound(task_id.clone()));
+        }
     }
 
     // Generate a session ID
@@ -882,6 +1040,13 @@ pub async fn create_session(
             parent_session_ids.push(parent_id.clone());
         }
     }
+    require_tenant_parent_sessions(
+        &state,
+        &tenant_ctx,
+        &parent_session_ids,
+        request.continues_from.as_deref(),
+    )
+    .await?;
 
     let session_record = SessionRecord {
         id: session_id.clone(),
@@ -946,6 +1111,66 @@ pub async fn create_session(
         ServerError::Internal(format!("Failed to create task launch params: {}", e))
     })?;
 
+    let now = chrono::Utc::now();
+    let internal_session = InternalSession {
+        session: Session {
+            id: session_id.clone(),
+            tenant_id: Some(tenant_id_string(&tenant_ctx)),
+            project_id: None,
+            task: TaskInfo {
+                prompt: request.prompt.clone(),
+                attachments: HashMap::new(),
+                labels: request.labels.clone(),
+            },
+            agent: request.agent.clone().unwrap_or_else(default_session_agent),
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: WorkspaceInfo {
+                snapshot_provider: "in_place".to_string(),
+                mount_path: workspace_path.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
+                host: None,
+                devcontainer_details: None,
+            },
+            vcs: VcsInfo {
+                repo_url: None,
+                branch: None,
+                commit: None,
+            },
+            sandbox: request.sandbox.clone(),
+            llm_provider: None,
+            status: SessionStatus::Queued,
+            started_at: Some(now),
+            ended_at: None,
+            parent_session_ids: parent_session_ids.clone(),
+            continues_from: request.continues_from.clone(),
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: None,
+            head_snapshot: None,
+            links: SessionLinks {
+                self_link: format!("/api/v1/sessions/{}", session_id),
+                events: format!("/api/v1/sessions/{}/events", session_id),
+                logs: format!("/api/v1/sessions/{}/logs", session_id),
+            },
+        },
+        created_at: now,
+        updated_at: now,
+        logs: Vec::new(),
+        events: Vec::new(),
+        observed_timeline: None,
+    };
+    state
+        .session_store
+        .cache_persisted_session(internal_session, task_id.clone())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, session_id = %session_id, "Failed to cache persisted session");
+            ServerError::Internal(format!("Failed to cache persisted session: {}", e))
+        })?;
+
     // Register parent-child relationship for event fan-out if parent_session_id is provided
     if let Some(ref parent_id) = request.parent_session_id {
         state
@@ -977,7 +1202,7 @@ pub async fn create_session(
 
     Ok(Json(CreateSessionResponse {
         session_id: session_id.clone(),
-        task_id: request.task_id,
+        task_id,
         status: SessionStatus::Queued,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", session_id),

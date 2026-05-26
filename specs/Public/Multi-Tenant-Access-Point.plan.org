@@ -1169,6 +1169,48 @@
      - test_api_list_only_shows_tenant_tasks: PASSED
      - test_session_routes_are_isolated_by_authenticated_tenant: PASSED
      - test_agentfs_routes_are_isolated_by_authenticated_tenant: PASSED
+     - test_task_lifecycle_fanout_is_scoped_to_authenticated_tenant: PASSED
+     - test_voice_always_on_streams_are_isolated_by_authenticated_tenant: PASSED
+     - test_voice_call_state_is_isolated_by_authenticated_tenant: PASSED
+     - test_manager_thinking_assistants_are_isolated_by_authenticated_tenant: PASSED
+     - test_manager_channels_are_isolated_by_authenticated_tenant: PASSED
+     - test_starting_points_are_isolated_by_authenticated_tenant: PASSED
+     - test_unregistered_starting_points_are_hidden_in_multi_tenant_mode: PASSED
+     - test_repository_rest_endpoints_are_isolated_by_authenticated_tenant: PASSED
+     - test_user_preferences_are_isolated_by_authenticated_tenant: PASSED
+     - test_semantic_search_workspace_path_is_scoped_to_authenticated_tenant: PASSED
+     - test_recording_append_and_finalize_are_scoped_to_authenticated_tenant: PASSED
+     - test_parent_session_references_are_scoped_to_authenticated_tenant: PASSED
+     - test_manager_notifications_use_sdk_token_tenant_channel_registry: PASSED
+     - test_agentfs_rest_resources_are_isolated_by_authenticated_tenant: PASSED
+     - test_workspace_prefix_boundary_attack_blocked: PASSED
+     - test_multi_tenant_accepts_tenant_scoped_sdk_token: PASSED
+     - e2e_complete_rest_m19_sdk_token_inside_manager_agent: PASSED
+
+     Follow-up security hardening completed on 2026-05-25 added explicit
+     negative regressions for:
+     - Cross-tenant session/task IDOR through direct session routes
+     - Authenticated task/session spoofing via client-supplied tenant_id fields
+     - Cross-tenant task lifecycle fanout, SDK sub-session creation, and SDK
+       sub-session parent/continuation references
+     - Tenant-scoped manager SDK token issuance and AhSdkToken tenant resolution
+     - Cross-tenant AgentFS snapshot, branch, blob, import, share revocation,
+       and editor sandbox-diff branch access
+     - Cross-tenant AgentFS raw workspacePath snapshot capture attempts
+     - Cross-tenant in-memory voice always-on stream and voice call IDs
+     - Cross-tenant in-memory manager-thinking assistant IDs
+     - Cross-tenant manager-channel registry access and notifications
+     - Cross-tenant starting-point provider access, including preexisting
+       provider entries without durable tenant ownership
+     - Cross-tenant repository list, branch, file, and autocomplete access,
+       including path autocomplete constrained to tenant-owned repository roots
+     - Workspace prefix boundary bypasses where sibling directories share an
+       allowed prefix string
+     - Cross-tenant user-preference file reads and overwrites
+     - Cross-tenant semantic-search workspace path access
+     - Cross-tenant recording append/finalize by session ID
+     - Cross-tenant parent-session references during REST and SDK task/session
+       creation
 
 *** Implementation Details
     *Findings Summary*

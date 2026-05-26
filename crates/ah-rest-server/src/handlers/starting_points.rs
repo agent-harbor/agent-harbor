@@ -24,12 +24,16 @@
 //! See the *Session Starting Points* specification for the full design:
 //! `specs/Public/Session-Starting-Points.md`
 
-use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+use crate::{
+    config::DeploymentMode,
+    error::{ServerError, ServerResult},
+};
 use ah_domain_types::starting_point::{BuildConfig, StartingPointId, StartingPointKind};
+use ah_local_db::TenantContext;
 use ah_starting_point::StartingPointProvider;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
@@ -158,6 +162,10 @@ fn get_provider(state: &AppState) -> ServerResult<&Arc<dyn StartingPointProvider
     })
 }
 
+fn allow_unregistered_starting_points(state: &AppState) -> bool {
+    matches!(state.config.deployment_mode, DeploymentMode::SingleUser)
+}
+
 // ---------------------------------------------------------------------------
 // Query parameters
 // ---------------------------------------------------------------------------
@@ -182,6 +190,7 @@ pub struct ListStartingPointsQuery {
 /// underlying [`StartingPointProvider`].
 pub async fn create_starting_point(
     State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     Json(request): Json<CreateStartingPointRequest>,
 ) -> ServerResult<Json<StartingPointResponse>> {
     let provider = get_provider(&state)?;
@@ -227,6 +236,8 @@ pub async fn create_starting_point(
         ServerError::Internal(format!("failed to create starting point: {e}"))
     })?;
 
+    state.starting_point_ownership.register(sp.id.as_str(), &tenant_ctx).await;
+
     debug!(id = %sp.id, "starting point created");
     Ok(Json(to_response(&sp)))
 }
@@ -241,6 +252,7 @@ pub async fn create_starting_point(
 /// known repository URLs.
 pub async fn list_starting_points(
     State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     Query(query): Query<ListStartingPointsQuery>,
 ) -> ServerResult<Json<ListStartingPointsResponse>> {
     let provider = get_provider(&state)?;
@@ -272,7 +284,20 @@ pub async fn list_starting_points(
         all
     };
 
-    let responses: Vec<StartingPointResponse> = starting_points.iter().map(to_response).collect();
+    let mut responses = Vec::new();
+    for sp in &starting_points {
+        if state
+            .starting_point_ownership
+            .is_visible_to_tenant(
+                sp.id.as_str(),
+                &tenant_ctx,
+                allow_unregistered_starting_points(&state),
+            )
+            .await
+        {
+            responses.push(to_response(sp));
+        }
+    }
     let count = responses.len();
 
     Ok(Json(ListStartingPointsResponse {
@@ -286,15 +311,26 @@ pub async fn list_starting_points(
 /// `GET /api/v1/starting-points/:id`
 pub async fn get_starting_point(
     State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<StartingPointResponse>> {
     let provider = get_provider(&state)?;
+
+    if !state
+        .starting_point_ownership
+        .is_visible_to_tenant(&id, &tenant_ctx, allow_unregistered_starting_points(&state))
+        .await
+    {
+        return Err(ServerError::NotFound(format!(
+            "starting point not found: {id}"
+        )));
+    }
 
     let sp_id = StartingPointId::new(id.clone());
     let sp = provider.get(&sp_id).await.map_err(|e| {
         // Distinguish "not found" from other errors by checking the message.
         if e.to_string().contains("not found") {
-            ServerError::BadRequest(format!("starting point not found: {id}"))
+            ServerError::NotFound(format!("starting point not found: {id}"))
         } else {
             ServerError::Internal(format!("failed to get starting point: {e}"))
         }
@@ -308,9 +344,20 @@ pub async fn get_starting_point(
 /// `DELETE /api/v1/starting-points/:id`
 pub async fn delete_starting_point(
     State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<serde_json::Value>> {
     let provider = get_provider(&state)?;
+
+    if !state
+        .starting_point_ownership
+        .is_visible_to_tenant(&id, &tenant_ctx, allow_unregistered_starting_points(&state))
+        .await
+    {
+        return Err(ServerError::NotFound(format!(
+            "starting point not found: {id}"
+        )));
+    }
 
     let sp_id = StartingPointId::new(id.clone());
 
@@ -318,11 +365,13 @@ pub async fn delete_starting_point(
 
     provider.delete(&sp_id).await.map_err(|e| {
         if e.to_string().contains("not found") {
-            ServerError::BadRequest(format!("starting point not found: {id}"))
+            ServerError::NotFound(format!("starting point not found: {id}"))
         } else {
             ServerError::Internal(format!("failed to delete starting point: {e}"))
         }
     })?;
+
+    state.starting_point_ownership.unregister(&id).await;
 
     debug!(id = %id, "starting point deleted");
     Ok(Json(serde_json::json!({ "deleted": id })))

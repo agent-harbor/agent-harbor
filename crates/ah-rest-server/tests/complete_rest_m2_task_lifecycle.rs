@@ -216,6 +216,9 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
         agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
         mock_control_state: None,
         starting_point_provider: None,
+        starting_point_ownership: Arc::new(
+            ah_rest_server::state::StartingPointOwnershipRegistry::new(),
+        ),
         host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
         sandbox_host_capacity: Arc::new(
             ah_rest_server::sandbox_defaults::SystemSandboxHostCapacityProvider,

@@ -128,10 +128,7 @@ fn read_justfile(workspace_root: &Path) -> anyhow::Result<String> {
 /// whitespace and end-of-line), which is what every catalog recipe uses.
 fn recipe_body(justfile: &str, recipe_name: &str) -> Option<String> {
     let mut lines = justfile.lines();
-    let header_prefixes = [
-        format!("{recipe_name}:"),
-        format!("{recipe_name} *args:"),
-    ];
+    let header_prefixes = [format!("{recipe_name}:"), format!("{recipe_name} *args:")];
 
     while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
@@ -286,7 +283,10 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
     // (1) Verify the recipe exists in the Justfile and wraps the expected command.
     let justfile = read_justfile(&workspace_root)?;
     let body = recipe_body(&justfile, "lint-test-catalog").unwrap_or_else(|| {
-        let _ = append_to_log(&log, "ERROR: lint-test-catalog recipe not found in Justfile");
+        let _ = append_to_log(
+            &log,
+            "ERROR: lint-test-catalog recipe not found in Justfile",
+        );
         panic_with_log("lint-test-catalog recipe not found in Justfile", &log);
     });
     append_to_log(&log, &format!("recipe body: {body}"))?;
@@ -441,7 +441,10 @@ fn e2e_just_list_test_catalog_works() -> anyhow::Result<()> {
     // (1) Verify the recipe exists in the Justfile and wraps the expected command.
     let justfile = read_justfile(&workspace_root)?;
     let body = recipe_body(&justfile, "list-test-catalog").unwrap_or_else(|| {
-        let _ = append_to_log(&log, "ERROR: list-test-catalog recipe not found in Justfile");
+        let _ = append_to_log(
+            &log,
+            "ERROR: list-test-catalog recipe not found in Justfile",
+        );
         panic_with_log("list-test-catalog recipe not found in Justfile", &log);
     });
     append_to_log(&log, &format!("recipe body: {body}"))?;

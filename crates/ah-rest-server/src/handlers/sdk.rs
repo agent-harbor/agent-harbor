@@ -3,11 +3,12 @@
 
 //! Manager-facing TaskOrchestrationSDK REST subset.
 
+use crate::config::DeploymentMode;
 use crate::error::{ServerError, ServerResult};
+use crate::handlers::manager_channels::load_registry_for_tenant;
 use crate::models::InternalSession;
 use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
-use ah_core::channel_registry::ChannelRegistry;
 use ah_core::communication::{ChannelMessage, ChannelRouter, MessageId, Urgency};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{TaskId, TaskLaunchParamsRecord, TaskStore, TenantContext};
@@ -23,7 +24,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -200,9 +201,16 @@ pub async fn spawn_sub_session(
             "sub-session prompt cannot be empty".to_string(),
         ));
     }
+    require_tenant_parent_sessions(
+        &state,
+        &tenant_ctx,
+        &request.parent_session_ids,
+        request.continues_from.as_deref(),
+    )
+    .await?;
 
     let task = task_record(&state, &tenant_ctx, &task_id).await?;
-    let existing = task_sessions(&state, &task_id).await?;
+    let existing = task_sessions(&state, &tenant_ctx, &task_id).await?;
     let template = existing.first();
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
@@ -235,7 +243,7 @@ pub async fn spawn_sub_session(
 
     let session = Session {
         id: session_id.clone(),
-        tenant_id: template.and_then(|session| session.tenant_id.clone()),
+        tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
         project_id: template.and_then(|session| session.project_id.clone()),
         task: TaskInfo {
             prompt: prompt.clone(),
@@ -556,6 +564,8 @@ pub async fn search_memory(
 
 pub async fn send_notification(
     Extension(_sdk): Extension<SdkAuthContext>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
     Json(request): Json<SendNotificationRequest>,
 ) -> ServerResult<Json<SendNotificationResponse>> {
     if request.title.trim().is_empty() || request.body.trim().is_empty() {
@@ -582,7 +592,7 @@ pub async fn send_notification(
         conversation: None,
     };
 
-    let registry = ChannelRegistry::load(&workspace_root());
+    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
     let router = ChannelRouter::from_registry(&registry);
     match router.route(&message) {
         Ok(message_id) => Ok(Json(SendNotificationResponse {
@@ -596,6 +606,47 @@ pub async fn send_notification(
             error: Some(err.to_string()),
         })),
     }
+}
+
+async fn require_tenant_parent_sessions(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    parent_session_ids: &[String],
+    continues_from: Option<&str>,
+) -> ServerResult<()> {
+    let mut unique_parent_ids = HashSet::new();
+    for parent_session_id in parent_session_ids {
+        if parent_session_id.trim().is_empty() {
+            return Err(ServerError::BadRequest(
+                "parent session id cannot be empty".to_string(),
+            ));
+        }
+        unique_parent_ids.insert(parent_session_id.as_str());
+    }
+    if let Some(parent_session_id) = continues_from {
+        if parent_session_id.trim().is_empty() {
+            return Err(ServerError::BadRequest(
+                "continuesFrom cannot be empty".to_string(),
+            ));
+        }
+        unique_parent_ids.insert(parent_session_id);
+    }
+
+    let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
+    for parent_session_id in unique_parent_ids {
+        state
+            .session_store
+            .get_session_for_tenant(
+                parent_session_id,
+                tenant_ctx.tenant_id().as_ref(),
+                allow_unscoped,
+            )
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to look up parent session: {e}")))?
+            .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
+    }
+
+    Ok(())
 }
 
 fn ensure_sdk_task(sdk: &SdkAuthContext, task_id: &str) -> ServerResult<()> {
@@ -629,16 +680,24 @@ fn task_workspace(task: &ah_local_db::TaskRecord, task_id: &str) -> ServerResult
     Ok(PathBuf::from(workspace))
 }
 
-async fn task_sessions(state: &AppState, task_id: &str) -> ServerResult<Vec<Session>> {
+async fn task_sessions(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<Vec<Session>> {
     state
         .session_store
-        .list_sessions(&FilterQuery {
-            status: None,
-            agent: None,
-            project_id: None,
-            tenant_id: None,
-            task_id: Some(task_id.to_string()),
-        })
+        .list_sessions_for_tenant(
+            &FilterQuery {
+                status: None,
+                agent: None,
+                project_id: None,
+                tenant_id: None,
+                task_id: Some(task_id.to_string()),
+            },
+            tenant_ctx.tenant_id().as_ref(),
+            false,
+        )
         .await
         .map_err(|err| ServerError::Internal(format!("failed to list task sessions: {err}")))
 }
@@ -956,10 +1015,6 @@ fn parse_urgency(value: &str) -> ServerResult<Urgency> {
             "unsupported notification urgency '{other}'"
         ))),
     }
-}
-
-fn workspace_root() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 #[cfg(test)]

@@ -51,6 +51,7 @@
 
 use crate::auth::{AuthConfig, Claims};
 use crate::config::DeploymentMode;
+use crate::sdk_auth::SdkTokenIssuer;
 use crate::state::HostedPlatformStore;
 use ah_local_db::{TenantContext, TenantId};
 use axum::{
@@ -74,6 +75,8 @@ pub struct TenantMiddlewareConfig {
     pub auth_config: AuthConfig,
     /// Hosted browser session store used for cookie-authenticated hosted routes.
     pub hosted_platform: Option<Arc<HostedPlatformStore>>,
+    /// SDK token issuer used to extract tenant scope from AhSdkToken requests.
+    pub sdk_tokens: Option<Arc<SdkTokenIssuer>>,
 }
 
 impl Default for TenantMiddlewareConfig {
@@ -82,6 +85,7 @@ impl Default for TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::SingleUser,
             auth_config: AuthConfig::default(),
             hosted_platform: None,
+            sdk_tokens: None,
         }
     }
 }
@@ -117,6 +121,10 @@ pub async fn tenant_middleware(
         return next.run(req).await;
     }
 
+    if req.extensions().get::<TenantContext>().is_some() {
+        return next.run(req).await;
+    }
+
     let credentials = TenantRequestCredentials::from_request(&req);
 
     // Resolve tenant based on deployment mode
@@ -125,6 +133,7 @@ pub async fn tenant_middleware(
         credentials,
         config.auth_config.clone(),
         config.hosted_platform.clone(),
+        config.sdk_tokens.clone(),
     )
     .await
     {
@@ -190,6 +199,7 @@ async fn resolve_tenant_context(
     credentials: TenantRequestCredentials,
     auth_config: AuthConfig,
     hosted_platform: Option<Arc<HostedPlatformStore>>,
+    sdk_tokens: Option<Arc<SdkTokenIssuer>>,
 ) -> Result<TenantContext, TenantError> {
     match deployment_mode {
         DeploymentMode::SingleUser => {
@@ -207,6 +217,7 @@ async fn resolve_tenant_context(
                 credentials.csrf,
                 auth_config,
                 hosted_platform,
+                sdk_tokens,
             )
             .await
         }
@@ -251,6 +262,7 @@ async fn resolve_tenant_from_request_credentials(
     csrf: Option<String>,
     auth_config: AuthConfig,
     hosted_platform: Option<Arc<HostedPlatformStore>>,
+    sdk_tokens: Option<Arc<SdkTokenIssuer>>,
 ) -> Result<TenantContext, TenantError> {
     let token = match auth_header.as_deref() {
         Some(auth) if auth.starts_with("Bearer ") => auth.trim_start_matches("Bearer "),
@@ -260,9 +272,7 @@ async fn resolve_tenant_from_request_credentials(
             ));
         }
         Some(auth) if auth.starts_with("AhSdkToken ") => {
-            return Err(TenantError::Unauthorized(
-                "AhSdkToken authentication is not allowed in multi-tenant mode".to_string(),
-            ));
+            return resolve_tenant_from_sdk_token(auth, sdk_tokens);
         }
         _ => {
             if let Some(session_id) = session_id {
@@ -287,6 +297,27 @@ async fn resolve_tenant_from_request_credentials(
 
     // Extract tenant_id from claims
     extract_tenant_from_claims(&claims)
+}
+
+fn resolve_tenant_from_sdk_token(
+    auth: &str,
+    sdk_tokens: Option<Arc<SdkTokenIssuer>>,
+) -> Result<TenantContext, TenantError> {
+    let token = auth.trim_start_matches("AhSdkToken ").trim();
+    let Some(issuer) = sdk_tokens else {
+        return Err(TenantError::Unauthorized(
+            "AhSdkToken authentication is not configured".to_string(),
+        ));
+    };
+    let claims = issuer
+        .validate(token)
+        .map_err(|err| TenantError::Unauthorized(format!("Invalid SDK token: {err}")))?;
+    let tenant_id = claims.tenant_id.ok_or_else(|| {
+        TenantError::Forbidden("SDK token is missing tenant scope in multi-tenant mode".to_string())
+    })?;
+    let tenant_id = TenantId::new(tenant_id)
+        .map_err(|err| TenantError::Forbidden(format!("SDK token tenant is invalid: {err}")))?;
+    Ok(TenantContext::new(tenant_id))
 }
 
 async fn resolve_tenant_from_hosted_session(
@@ -394,6 +425,7 @@ mod tests {
             deployment_mode: DeploymentMode::SingleUser,
             auth_config: AuthConfig::default(),
             hosted_platform: None,
+            sdk_tokens: None,
         };
 
         let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
@@ -403,6 +435,7 @@ mod tests {
             TenantRequestCredentials::from_request(&req),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
+            config.sdk_tokens.clone(),
         )
         .await;
         assert!(result.is_ok());
@@ -420,6 +453,7 @@ mod tests {
             deployment_mode: DeploymentMode::MultiTenant,
             auth_config: AuthConfig::default(),
             hosted_platform: None,
+            sdk_tokens: None,
         };
 
         let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
@@ -429,6 +463,7 @@ mod tests {
             TenantRequestCredentials::from_request(&req),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
+            config.sdk_tokens.clone(),
         )
         .await;
         assert!(result.is_err());
@@ -444,6 +479,7 @@ mod tests {
             deployment_mode: DeploymentMode::MultiTenant,
             auth_config: AuthConfig::with_api_key("secret-api-key".to_string()),
             hosted_platform: None,
+            sdk_tokens: None,
         };
 
         let req = HttpRequest::builder()
@@ -457,6 +493,7 @@ mod tests {
             TenantRequestCredentials::from_request(&req),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
+            config.sdk_tokens.clone(),
         )
         .await;
         assert!(matches!(result, Err(TenantError::Unauthorized(msg)) if msg.contains("ApiKey")));
@@ -468,6 +505,7 @@ mod tests {
             deployment_mode: DeploymentMode::MultiTenant,
             auth_config: AuthConfig::default(),
             hosted_platform: None,
+            sdk_tokens: None,
         };
 
         let req = HttpRequest::builder()
@@ -481,6 +519,7 @@ mod tests {
             TenantRequestCredentials::from_request(&req),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
+            config.sdk_tokens.clone(),
         )
         .await;
         assert!(
@@ -489,11 +528,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_multi_tenant_accepts_tenant_scoped_sdk_token() {
+        let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+        let issuer = Arc::new(SdkTokenIssuer::with_secret(b"tenant-sdk-secret".to_vec()));
+        let token = issuer
+            .mint_manager_token_for_tenant("task-1", Some(tenant_id))
+            .expect("mint tenant SDK token");
+        let config = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            auth_config: AuthConfig::default(),
+            hosted_platform: None,
+            sdk_tokens: Some(issuer),
+        };
+
+        let req = HttpRequest::builder()
+            .uri("/api/v1/tasks/task-1/loop-state")
+            .header(header::AUTHORIZATION, format!("AhSdkToken {token}"))
+            .body(Body::empty())
+            .unwrap();
+
+        let tenant_ctx = resolve_tenant_context(
+            config.deployment_mode,
+            TenantRequestCredentials::from_request(&req),
+            config.auth_config.clone(),
+            config.hosted_platform.clone(),
+            config.sdk_tokens.clone(),
+        )
+        .await
+        .expect("tenant SDK token should resolve tenant context");
+        assert_eq!(tenant_ctx.tenant_id().as_str(), tenant_id);
+    }
+
+    #[tokio::test]
     async fn test_single_user_preserves_api_key_and_sdk_default_tenant_behavior() {
         let config = TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::SingleUser,
             auth_config: AuthConfig::with_api_key("secret-api-key".to_string()),
             hosted_platform: None,
+            sdk_tokens: None,
         };
 
         for auth in ["ApiKey secret-api-key", "AhSdkToken token"] {
@@ -507,6 +579,7 @@ mod tests {
                 TenantRequestCredentials::from_request(&req),
                 config.auth_config.clone(),
                 config.hosted_platform.clone(),
+                config.sdk_tokens.clone(),
             )
             .await
             .expect("tenant context");

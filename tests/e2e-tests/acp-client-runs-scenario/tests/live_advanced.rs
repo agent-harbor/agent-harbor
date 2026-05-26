@@ -26,7 +26,6 @@ use acp_client_runs_scenario::{
     agent_types::{AgentType, get_agent_behavior},
     client::TestAcpClient,
     orchestrator::TestOrchestrator,
-    port_allocator::allocate_port,
 };
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::Scenario;
@@ -122,15 +121,12 @@ async fn e2e_live_session_load() -> Result<()> {
 
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
-    info!("Proxy spawned on port {}", proxy.port());
+    let port = proxy.port();
+    info!("Proxy spawned on port {}", port);
 
     // Spawn agent
     info!("Spawning OpenCode agent...");
@@ -340,15 +336,12 @@ async fn e2e_live_cancellation() -> Result<()> {
 
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
-    info!("Proxy spawned on port {}", proxy.port());
+    let port = proxy.port();
+    info!("Proxy spawned on port {}", port);
 
     // Spawn agent
     info!("Spawning OpenCode agent...");
@@ -596,15 +589,12 @@ async fn e2e_live_permission_request() -> Result<()> {
 
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
-    info!("Proxy spawned on port {}", proxy.port());
+    let port = proxy.port();
+    info!("Proxy spawned on port {}", port);
 
     // Spawn agent
     info!("Spawning OpenCode agent...");
@@ -808,15 +798,12 @@ async fn e2e_live_mode_change() -> Result<()> {
 
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
-    info!("Proxy spawned on port {}", proxy.port());
+    let port = proxy.port();
+    info!("Proxy spawned on port {}", port);
 
     // Spawn agent
     info!("Spawning OpenCode agent...");
@@ -1099,15 +1086,12 @@ async fn e2e_live_plan_updates() -> Result<()> {
 
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
-    info!("Proxy spawned on port {}", proxy.port());
+    let port = proxy.port();
+    info!("Proxy spawned on port {}", port);
 
     // Spawn agent
     info!("Spawning OpenCode agent...");
@@ -1264,15 +1248,12 @@ async fn e2e_live_thinking_blocks() -> Result<()> {
 
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
-    info!("Proxy spawned on port {}", proxy.port());
+    let port = proxy.port();
+    info!("Proxy spawned on port {}", port);
 
     // Spawn agent
     info!("Spawning OpenCode agent...");

@@ -178,10 +178,12 @@ pub trait AgentFsSnapshotManager: Send + Sync {
     fn create_import(
         &self,
         request: CreateAgentFsImportRequest,
+        tenant_id: Option<String>,
     ) -> ServerResult<CreateAgentFsImportResponse>;
     fn create_import_from_ahr_payload(
         &self,
         payload: AhrSnapshotPayload,
+        tenant_id: Option<String>,
     ) -> ServerResult<CreateAgentFsImportResponse>;
     fn export_branch_ahr(
         &self,
@@ -193,7 +195,12 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         id: &str,
         include_snapshot: AgentFsAhrIncludeSnapshot,
     ) -> ServerResult<AgentFsAhrExport>;
-    fn delete_import(&self, import_id: &str) -> ServerResult<DeleteAgentFsImportResponse>;
+    fn delete_import(
+        &self,
+        import_id: &str,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<DeleteAgentFsImportResponse>;
     fn prefetch_branch(
         &self,
         branch_id: &str,
@@ -203,8 +210,14 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         &self,
         request: CreateAgentFsShareRequest,
         public_base_url: &Url,
+        tenant_id: Option<String>,
     ) -> ServerResult<CreateAgentFsShareResponse>;
-    fn revoke_share(&self, token_id: &str) -> ServerResult<DeleteAgentFsShareResponse>;
+    fn revoke_share(
+        &self,
+        token_id: &str,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<DeleteAgentFsShareResponse>;
     fn authorize_share_manifest(
         &self,
         token: &str,
@@ -300,6 +313,7 @@ impl ShareScope {
 struct ShareTokenRecord {
     scope: ShareScope,
     identifier: String,
+    tenant_id: Option<String>,
     expires_at_unix_ms: u64,
     revoked: bool,
 }
@@ -359,6 +373,7 @@ impl BranchMutation {
 struct ImportedBranch {
     import_id: String,
     branch_id: String,
+    tenant_id: Option<String>,
     mount_path: PathBuf,
     runtime: Arc<ImportedBranchRuntime>,
     _mount_session: ImportMountSession,
@@ -962,6 +977,32 @@ impl AgentFsSnapshotService {
             return Ok(None);
         };
         Ok(state.imports.get(import_id).map(|imported| imported.runtime.clone()))
+    }
+
+    fn ensure_import_branch_id_available_locked(
+        state: &SnapshotServiceState,
+        branch_id: &str,
+    ) -> ServerResult<()> {
+        if state.branches.contains_key(branch_id) || state.imports_by_branch.contains_key(branch_id)
+        {
+            return Err(ServerError::BadRequest(format!(
+                "AgentFS import branch '{}' already exists",
+                branch_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn local_import_branch_id(
+        source_branch_id: &str,
+        tenant_id: Option<&str>,
+        import_id: &str,
+    ) -> String {
+        if tenant_id.is_some() {
+            format!("{source_branch_id}-import-{import_id}")
+        } else {
+            source_branch_id.to_string()
+        }
     }
 
     fn mutate_local_branch_head(
@@ -1673,6 +1714,13 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             .state
             .lock()
             .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+        if let Some(import_id) = state.imports_by_branch.get(id) {
+            let imported = state
+                .imports
+                .get(import_id)
+                .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?;
+            return Ok(imported.tenant_id.clone());
+        }
         let record = state
             .branches
             .get(id)
@@ -1856,6 +1904,26 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             }
         }
 
+        let imported_runtimes = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            state
+                .imports
+                .values()
+                .filter(|imported| {
+                    Self::tenant_visible(imported.tenant_id.as_deref(), tenant_id, allow_unscoped)
+                })
+                .map(|imported| imported.runtime.clone())
+                .collect::<Vec<_>>()
+        };
+        for runtime in imported_runtimes {
+            if runtime.manifest.entries.iter().any(|entry| entry.hash == hash) {
+                return Ok(true);
+            }
+        }
+
         Ok(false)
     }
 
@@ -1962,6 +2030,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
     fn create_import(
         &self,
         request: CreateAgentFsImportRequest,
+        tenant_id: Option<String>,
     ) -> ServerResult<CreateAgentFsImportResponse> {
         let CreateAgentFsImportRequest {
             url,
@@ -1972,9 +2041,11 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let spec = parse_import_url(&url, self.rendezvous_url.as_ref())?;
         let token = token.or_else(|| spec.token.clone());
         match mode {
-            AgentFsImportMaterializationMode::Lazy => self.create_lazy_import(url, spec, token),
+            AgentFsImportMaterializationMode::Lazy => {
+                self.create_lazy_import(url, spec, token, tenant_id)
+            }
             AgentFsImportMaterializationMode::FullAhr => {
-                self.create_full_ahr_import(url, spec, token)
+                self.create_full_ahr_import(url, spec, token, tenant_id)
             }
         }
     }
@@ -1982,6 +2053,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
     fn create_import_from_ahr_payload(
         &self,
         payload: AhrSnapshotPayload,
+        tenant_id: Option<String>,
     ) -> ServerResult<CreateAgentFsImportResponse> {
         let branch_id = branch_id_for_ahr_payload(&payload);
         let source_url = format!("agent-harbor://fs/ahr/{}", payload.manifest.manifest_hash);
@@ -1991,6 +2063,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             branch_id,
             source_url,
             source_base_url,
+            tenant_id,
         )
     }
 
@@ -2012,12 +2085,26 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         self.export_ahr_for_manifest(manifest, include_snapshot)
     }
 
-    fn delete_import(&self, import_id: &str) -> ServerResult<DeleteAgentFsImportResponse> {
+    fn delete_import(
+        &self,
+        import_id: &str,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<DeleteAgentFsImportResponse> {
         let imported = {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            let imported = state.imports.get(import_id).ok_or_else(|| {
+                ServerError::NotFound(format!("import '{}' not found", import_id))
+            })?;
+            if !Self::tenant_visible(imported.tenant_id.as_deref(), tenant_id, allow_unscoped) {
+                return Err(ServerError::NotFound(format!(
+                    "import '{}' not found",
+                    import_id
+                )));
+            }
             let imported = state.imports.remove(import_id).ok_or_else(|| {
                 ServerError::NotFound(format!("import '{}' not found", import_id))
             })?;
@@ -2054,6 +2141,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         &self,
         request: CreateAgentFsShareRequest,
         public_base_url: &Url,
+        tenant_id: Option<String>,
     ) -> ServerResult<CreateAgentFsShareResponse> {
         let scope = ShareScope::parse(request.scope.trim())?;
         let identifier = request.identifier.trim();
@@ -2090,6 +2178,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let record = ShareTokenRecord {
             scope: scope.clone(),
             identifier: identifier.to_string(),
+            tenant_id,
             expires_at_unix_ms,
             revoked: false,
         };
@@ -2118,7 +2207,12 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         })
     }
 
-    fn revoke_share(&self, token_id: &str) -> ServerResult<DeleteAgentFsShareResponse> {
+    fn revoke_share(
+        &self,
+        token_id: &str,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> ServerResult<DeleteAgentFsShareResponse> {
         let mut state = self
             .state
             .lock()
@@ -2131,6 +2225,12 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let record = state.share_tokens_by_hash.get_mut(&token_hash).ok_or_else(|| {
             ServerError::NotFound(format!("share token '{}' not found", token_id))
         })?;
+        if !Self::tenant_visible(record.tenant_id.as_deref(), tenant_id, allow_unscoped) {
+            return Err(ServerError::NotFound(format!(
+                "share token '{}' not found",
+                token_id
+            )));
+        }
         record.revoked = true;
         tracing::info!(
             audit_event = "agentfs.share_token_revoked",
@@ -2193,7 +2293,18 @@ impl AgentFsSnapshotService {
         source_url: String,
         spec: ParsedImportUrl,
         token: Option<String>,
+        tenant_id: Option<String>,
     ) -> ServerResult<CreateAgentFsImportResponse> {
+        let import_id = Uuid::new_v4().to_string();
+        let local_branch_id =
+            Self::local_import_branch_id(&spec.local_branch_id, tenant_id.as_deref(), &import_id);
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            Self::ensure_import_branch_id_available_locked(&state, &local_branch_id)?;
+        }
         let manifest = fetch_source_manifest(
             &spec.source_base_url,
             &spec.source_kind,
@@ -2202,7 +2313,6 @@ impl AgentFsSnapshotService {
             spec.source_host_id.as_deref(),
             spec.proxy_mode.as_deref(),
         )?;
-        let import_id = Uuid::new_v4().to_string();
         let mount_path = self.import_mount_path(&import_id);
         remove_dir_all_if_exists(mount_path.parent().unwrap_or(&mount_path))?;
         fs::create_dir_all(&mount_path).map_err(|err| {
@@ -2214,7 +2324,7 @@ impl AgentFsSnapshotService {
 
         let runtime = Arc::new(ImportedBranchRuntime::new(ImportedBranchRuntimeConfig {
             import_id: import_id.clone(),
-            branch_id: spec.local_branch_id.clone(),
+            branch_id: local_branch_id.clone(),
             source_base_url: spec.source_base_url,
             ahr_offline_source: false,
             token,
@@ -2226,7 +2336,8 @@ impl AgentFsSnapshotService {
         let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
         let imported = ImportedBranch {
             import_id: import_id.clone(),
-            branch_id: spec.local_branch_id.clone(),
+            branch_id: local_branch_id.clone(),
+            tenant_id,
             mount_path: mount_path.clone(),
             runtime,
             _mount_session: mount_session,
@@ -2236,12 +2347,13 @@ impl AgentFsSnapshotService {
             .state
             .lock()
             .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
-        state.imports_by_branch.insert(spec.local_branch_id.clone(), import_id.clone());
+        Self::ensure_import_branch_id_available_locked(&state, &local_branch_id)?;
+        state.imports_by_branch.insert(local_branch_id.clone(), import_id.clone());
         state.imports.insert(import_id.clone(), imported);
 
         Ok(CreateAgentFsImportResponse {
             import_id,
-            branch_id: spec.local_branch_id,
+            branch_id: local_branch_id,
             mount_path: mount_path.to_string_lossy().to_string(),
             source_url,
         })
@@ -2252,6 +2364,7 @@ impl AgentFsSnapshotService {
         source_url: String,
         spec: ParsedImportUrl,
         token: Option<String>,
+        tenant_id: Option<String>,
     ) -> ServerResult<CreateAgentFsImportResponse> {
         let payload = self.fetch_source_ahr_payload(&spec, &token)?;
         validate_full_ahr_payload(&payload)?;
@@ -2260,6 +2373,7 @@ impl AgentFsSnapshotService {
             spec.local_branch_id,
             source_url,
             spec.source_base_url,
+            tenant_id,
         )
     }
 
@@ -2269,7 +2383,18 @@ impl AgentFsSnapshotService {
         branch_id: String,
         source_url: String,
         source_base_url: Url,
+        tenant_id: Option<String>,
     ) -> ServerResult<CreateAgentFsImportResponse> {
+        let import_id = Uuid::new_v4().to_string();
+        let local_branch_id =
+            Self::local_import_branch_id(&branch_id, tenant_id.as_deref(), &import_id);
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            Self::ensure_import_branch_id_available_locked(&state, &local_branch_id)?;
+        }
         for blob in payload.blobs.values() {
             if blob.algorithm != "b3" {
                 return Err(ServerError::BadRequest(format!(
@@ -2296,7 +2421,6 @@ impl AgentFsSnapshotService {
             }
         }
 
-        let import_id = Uuid::new_v4().to_string();
         for hash in payload.blobs.keys() {
             self.cas.pin_blob(hash, &import_id).map_err(|err| {
                 ServerError::Internal(format!("failed to pin AHR snapshot blob: {err}"))
@@ -2315,7 +2439,7 @@ impl AgentFsSnapshotService {
 
         let runtime = Arc::new(ImportedBranchRuntime::new(ImportedBranchRuntimeConfig {
             import_id: import_id.clone(),
-            branch_id: branch_id.clone(),
+            branch_id: local_branch_id.clone(),
             source_base_url,
             ahr_offline_source: true,
             token: None,
@@ -2331,7 +2455,8 @@ impl AgentFsSnapshotService {
         let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
         let imported = ImportedBranch {
             import_id: import_id.clone(),
-            branch_id: branch_id.clone(),
+            branch_id: local_branch_id.clone(),
+            tenant_id,
             mount_path: mount_path.clone(),
             runtime,
             _mount_session: mount_session,
@@ -2341,12 +2466,13 @@ impl AgentFsSnapshotService {
             .state
             .lock()
             .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
-        state.imports_by_branch.insert(branch_id.clone(), import_id.clone());
+        Self::ensure_import_branch_id_available_locked(&state, &local_branch_id)?;
+        state.imports_by_branch.insert(local_branch_id.clone(), import_id.clone());
         state.imports.insert(import_id.clone(), imported);
 
         Ok(CreateAgentFsImportResponse {
             import_id,
-            branch_id,
+            branch_id: local_branch_id,
             mount_path: mount_path.to_string_lossy().to_string(),
             source_url,
         })

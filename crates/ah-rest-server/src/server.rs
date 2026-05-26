@@ -110,6 +110,7 @@ impl Server {
             deployment_mode: config.deployment_mode,
             auth_config,
             hosted_platform: Some(state.hosted_platform.clone()),
+            sdk_tokens: Some(state.sdk_tokens.clone()),
         };
 
         // Build middleware stack

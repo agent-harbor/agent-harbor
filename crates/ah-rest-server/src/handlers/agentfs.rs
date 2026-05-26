@@ -166,22 +166,25 @@ pub async fn branch_status(
 }
 
 pub async fn create_import(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Json(request): Json<CreateAgentFsImportRequest>,
 ) -> ServerResult<Json<CreateAgentFsImportResponse>> {
     let snapshots = state.agentfs_snapshots.clone();
-    let response =
-        tokio::task::spawn_blocking(move || snapshots.create_import(request))
-            .await
-            .map_err(|err| ServerError::Internal(format!("AgentFS import task failed: {err}")))??;
+    let tenant_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
+    let response = tokio::task::spawn_blocking(move || snapshots.create_import(request, tenant_id))
+        .await
+        .map_err(|err| ServerError::Internal(format!("AgentFS import task failed: {err}")))??;
     Ok(Json(response))
 }
 
 pub async fn create_ahr_import(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     body: Bytes,
 ) -> ServerResult<Json<CreateAgentFsImportResponse>> {
     let snapshots = state.agentfs_snapshots.clone();
+    let tenant_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
     let response = tokio::task::spawn_blocking(move || {
         let temp = tempfile::NamedTempFile::new().map_err(|err| {
             ServerError::Internal(format!("failed to create temporary AHR import file: {err}"))
@@ -197,7 +200,7 @@ pub async fn create_ahr_import(
                     "AHR file does not contain a SNAPSHOT_MANIFEST payload".to_string(),
                 )
             })?;
-        snapshots.create_import_from_ahr_payload(payload)
+        snapshots.create_import_from_ahr_payload(payload, tenant_id)
     })
     .await
     .map_err(|err| ServerError::Internal(format!("AgentFS AHR import task failed: {err}")))??;
@@ -205,15 +208,18 @@ pub async fn create_ahr_import(
 }
 
 pub async fn delete_import(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(import_id): Path<String>,
 ) -> ServerResult<Json<DeleteAgentFsImportResponse>> {
     let snapshots = state.agentfs_snapshots.clone();
-    let response = tokio::task::spawn_blocking(move || snapshots.delete_import(&import_id))
-        .await
-        .map_err(|err| {
-            ServerError::Internal(format!("AgentFS import delete task failed: {err}"))
-        })??;
+    let tenant_id = tenant_id_string(&tenant_ctx);
+    let allow_unscoped = allow_unscoped_agentfs(&state);
+    let response = tokio::task::spawn_blocking(move || {
+        snapshots.delete_import(&import_id, &tenant_id, allow_unscoped)
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("AgentFS import delete task failed: {err}")))??;
     Ok(Json(response))
 }
 
@@ -231,16 +237,24 @@ pub async fn create_share(
         _ => {}
     }
     let public_base_url = public_base_url_from_headers(&headers)?;
-    Ok(Json(
-        state.agentfs_snapshots.create_share(request, &public_base_url)?,
-    ))
+    let tenant_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
+    Ok(Json(state.agentfs_snapshots.create_share(
+        request,
+        &public_base_url,
+        tenant_id,
+    )?))
 }
 
 pub async fn delete_share(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(token_id): Path<String>,
 ) -> ServerResult<Json<DeleteAgentFsShareResponse>> {
-    Ok(Json(state.agentfs_snapshots.revoke_share(&token_id)?))
+    Ok(Json(state.agentfs_snapshots.revoke_share(
+        &token_id,
+        &tenant_id_string(&tenant_ctx),
+        allow_unscoped_agentfs(&state),
+    )?))
 }
 
 pub async fn prefetch_branch(
@@ -386,12 +400,47 @@ pub(crate) fn require_agentfs_branch_access(
     }
 }
 
+pub(crate) fn require_agentfs_branch_reference_access(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    branch_id: &str,
+) -> ServerResult<()> {
+    let tenant_id = tenant_id_string(tenant_ctx);
+    match state.agentfs_snapshots.branch_tenant_id(branch_id) {
+        Ok(owner)
+            if agentfs_owner_visible(
+                owner.as_deref(),
+                &tenant_id,
+                allow_unscoped_agentfs(state),
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(ServerError::NotFound(format!(
+            "branch '{}' not found",
+            branch_id
+        ))),
+        Err(ServerError::NotFound(_)) if allow_unscoped_agentfs(state) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn require_agentfs_blob_access(
     state: &AppState,
     tenant_ctx: &TenantContext,
     algorithm: &str,
     hash: &str,
 ) -> ServerResult<()> {
+    if algorithm != "b3" {
+        return Err(ServerError::BadRequest(format!(
+            "unsupported AgentFS blob algorithm '{algorithm}'"
+        )));
+    }
+    if !is_valid_b3_hash(hash) {
+        return Err(ServerError::BadRequest(format!(
+            "invalid AgentFS b3 blob hash '{hash}'"
+        )));
+    }
     let tenant_id = tenant_id_string(tenant_ctx);
     if state.agentfs_snapshots.blob_visible_to_tenant(
         algorithm,
@@ -406,6 +455,10 @@ fn require_agentfs_blob_access(
             hash
         )))
     }
+}
+
+fn is_valid_b3_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn agentfs_owner_visible(owner: Option<&str>, tenant_id: &str, allow_unscoped: bool) -> bool {

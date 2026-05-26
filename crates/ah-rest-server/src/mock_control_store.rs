@@ -191,6 +191,14 @@ impl SessionStore for MockControlSessionStore {
         Ok(())
     }
 
+    async fn cache_persisted_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.insert_session(session, task_id, None).await
+    }
+
     async fn associate_session_with_task(
         &self,
         session_id: &str,

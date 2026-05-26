@@ -15,7 +15,7 @@ use crate::{
     tray_metrics::TokenRateAggregator,
 };
 use ah_domain_types::AgentCatalog;
-use ah_local_db::Database;
+use ah_local_db::{DEFAULT_TENANT_ID, Database, TenantContext};
 use ah_rest_api_contract::{ContextFile, EditorWindowFocusEvent, EditorWindowInfo};
 use ah_starting_point::StartingPointProvider;
 use argon2::{
@@ -74,6 +74,63 @@ impl TaskContextFileRegistry {
     pub async fn remove(&self, task_id: &str) -> bool {
         let mut guard = self.inner.write().await;
         guard.remove(task_id).is_some()
+    }
+}
+
+/// Tenant ownership registry for provider-backed starting points.
+///
+/// The current `StartingPointProvider` trait is process-global and does not
+/// accept a `TenantContext`. REST-created starting points are therefore
+/// recorded here immediately after provider creation so list/get/delete
+/// handlers can enforce tenant boundaries before exposing provider data.
+#[derive(Default)]
+pub struct StartingPointOwnershipRegistry {
+    inner: RwLock<HashMap<String, String>>,
+}
+
+impl StartingPointOwnershipRegistry {
+    /// Construct a new empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record ownership for a starting point ID. Replaces stale ownership for
+    /// the same ID, which keeps retries/id reuse deterministic in tests.
+    pub async fn register(&self, starting_point_id: &str, tenant_ctx: &TenantContext) {
+        let mut guard = self.inner.write().await;
+        guard.insert(
+            starting_point_id.to_string(),
+            tenant_ctx.tenant_id().as_str().to_string(),
+        );
+    }
+
+    /// Remove ownership for a starting point ID after a successful provider
+    /// delete.
+    pub async fn unregister(&self, starting_point_id: &str) {
+        let mut guard = self.inner.write().await;
+        guard.remove(starting_point_id);
+    }
+
+    /// Return true when `tenant_ctx` may access `starting_point_id`.
+    ///
+    /// In single-user mode, unregistered provider entries remain visible to
+    /// the default tenant to preserve compatibility with entries created
+    /// before this REST ownership registry existed. Multi-tenant handlers pass
+    /// `false` so provider entries without durable tenant ownership are hidden.
+    pub async fn is_visible_to_tenant(
+        &self,
+        starting_point_id: &str,
+        tenant_ctx: &TenantContext,
+        allow_unregistered_default_tenant: bool,
+    ) -> bool {
+        let guard = self.inner.read().await;
+        match guard.get(starting_point_id) {
+            Some(owner) => owner == tenant_ctx.tenant_id().as_str(),
+            None => {
+                allow_unregistered_default_tenant
+                    && tenant_ctx.tenant_id().as_str() == DEFAULT_TENANT_ID
+            }
+        }
     }
 }
 
@@ -217,6 +274,7 @@ impl VoiceAlwaysOnStore {
     /// Insert a new session. Returns an error when the bounded store is full.
     pub async fn insert(
         &self,
+        tenant_id: &str,
         options: VoiceAlwaysOnOptions,
     ) -> Result<VoiceAlwaysOnSessionSnapshot, String> {
         let mut guard = self.inner.write().await;
@@ -227,25 +285,34 @@ impl VoiceAlwaysOnStore {
             ));
         }
         let stream_id = uuid::Uuid::new_v4().to_string();
-        let session = VoiceAlwaysOnSession::new(stream_id.clone(), options);
+        let session = VoiceAlwaysOnSession::new(stream_id.clone(), tenant_id.to_string(), options);
         let snapshot = session.snapshot();
         guard.insert(stream_id, session);
         Ok(snapshot)
     }
 
-    /// Apply a mutation to one session and return its result.
-    pub async fn with_session<R>(
+    /// Apply a mutation to one tenant-owned session and return its result.
+    pub async fn with_session_for_tenant<R>(
         &self,
+        tenant_id: &str,
         stream_id: &str,
         update: impl FnOnce(&mut VoiceAlwaysOnSession) -> R,
     ) -> Option<R> {
         let mut guard = self.inner.write().await;
-        guard.get_mut(stream_id).map(update)
+        let session = guard.get_mut(stream_id)?;
+        (session.tenant_id == tenant_id).then(|| update(session))
     }
 
-    /// Remove and return one session.
-    pub async fn remove(&self, stream_id: &str) -> Option<VoiceAlwaysOnSession> {
+    /// Remove and return one tenant-owned session.
+    pub async fn remove_for_tenant(
+        &self,
+        tenant_id: &str,
+        stream_id: &str,
+    ) -> Option<VoiceAlwaysOnSession> {
         let mut guard = self.inner.write().await;
+        if guard.get(stream_id)?.tenant_id != tenant_id {
+            return None;
+        }
         guard.remove(stream_id)
     }
 }
@@ -277,6 +344,7 @@ impl Default for VoiceAlwaysOnOptions {
 /// Mutable per-stream VAD state.
 pub struct VoiceAlwaysOnSession {
     pub stream_id: String,
+    pub tenant_id: String,
     pub options: VoiceAlwaysOnOptions,
     pub sample_rate: Option<u32>,
     pub next_sequence: u64,
@@ -286,9 +354,10 @@ pub struct VoiceAlwaysOnSession {
 }
 
 impl VoiceAlwaysOnSession {
-    fn new(stream_id: String, options: VoiceAlwaysOnOptions) -> Self {
+    fn new(stream_id: String, tenant_id: String, options: VoiceAlwaysOnOptions) -> Self {
         Self {
             stream_id,
+            tenant_id,
             options,
             sample_rate: None,
             next_sequence: 0,
@@ -352,6 +421,7 @@ pub struct VoiceCallBridgeSnapshot {
 
 #[derive(Clone)]
 struct VoiceCallRecord {
+    tenant_id: String,
     session: SharedRestVoiceCallSession,
     metadata: VoiceCallContextMetadata,
     policy: VoiceCallTimeoutPolicy,
@@ -377,6 +447,7 @@ impl VoiceCallStore {
     /// Insert a new call session. Returns an error when the bounded store is full.
     pub(crate) async fn insert(
         &self,
+        tenant_id: &str,
         call_id: String,
         session: RestVoiceCallSession,
         metadata: VoiceCallContextMetadata,
@@ -392,6 +463,7 @@ impl VoiceCallStore {
         guard.insert(
             call_id,
             VoiceCallRecord {
+                tenant_id: tenant_id.to_string(),
                 session: Arc::new(Mutex::new(session)),
                 metadata,
                 policy,
@@ -402,23 +474,42 @@ impl VoiceCallStore {
         Ok(())
     }
 
-    /// Remove and return one call session.
-    pub(crate) async fn remove(&self, call_id: &str) -> Option<SharedRestVoiceCallSession> {
+    /// Remove and return one tenant-owned call session.
+    pub(crate) async fn remove(
+        &self,
+        tenant_id: &str,
+        call_id: &str,
+    ) -> Option<SharedRestVoiceCallSession> {
         let mut guard = self.inner.lock().await;
+        if guard.get(call_id)?.tenant_id != tenant_id {
+            return None;
+        }
         guard.remove(call_id).map(|record| record.session)
     }
 
-    /// Return companion metadata for an active call.
-    pub(crate) async fn metadata(&self, call_id: &str) -> Option<VoiceCallContextMetadata> {
+    /// Return companion metadata for an active tenant-owned call.
+    pub(crate) async fn metadata(
+        &self,
+        tenant_id: &str,
+        call_id: &str,
+    ) -> Option<VoiceCallContextMetadata> {
         let guard = self.inner.lock().await;
-        guard.get(call_id).map(|record| record.metadata.clone())
+        let record = guard.get(call_id)?;
+        (record.tenant_id == tenant_id).then(|| record.metadata.clone())
     }
 
-    /// Return current call state and timeout metadata without mutating the call.
-    pub(crate) async fn snapshot(&self, call_id: &str) -> Option<VoiceCallBridgeSnapshot> {
+    /// Return current tenant-owned call state and timeout metadata without mutating the call.
+    pub(crate) async fn snapshot(
+        &self,
+        tenant_id: &str,
+        call_id: &str,
+    ) -> Option<VoiceCallBridgeSnapshot> {
         let (session, policy, started_at, last_activity_at) = {
             let guard = self.inner.lock().await;
             let record = guard.get(call_id)?;
+            if record.tenant_id != tenant_id {
+                return None;
+            }
             (
                 Arc::clone(&record.session),
                 record.policy,
@@ -439,12 +530,13 @@ impl VoiceCallStore {
     /// Return active state or close/remove the call if a lifetime policy fired.
     pub(crate) async fn reconnect(
         &self,
+        tenant_id: &str,
         call_id: &str,
     ) -> Option<ah_voice::Result<(VoiceCallBridgeSnapshot, Vec<ah_voice::VoiceCallEvent>)>> {
-        let expired = self.expired_reason(call_id).await?;
+        let expired = self.expired_reason(tenant_id, call_id).await?;
         if let Some(reason) = expired {
-            let expired_snapshot = self.snapshot(call_id).await?;
-            let session = self.remove(call_id).await?;
+            let expired_snapshot = self.snapshot(tenant_id, call_id).await?;
+            let session = self.remove(tenant_id, call_id).await?;
             let mut session = session.lock().await;
             let events = session.terminate(reason);
             let snapshot = VoiceCallBridgeSnapshot {
@@ -456,21 +548,26 @@ impl VoiceCallStore {
             };
             return Some(Ok((snapshot, events)));
         }
-        Some(Ok((self.snapshot(call_id).await?, Vec::new())))
+        Some(Ok((self.snapshot(tenant_id, call_id).await?, Vec::new())))
     }
 
     /// Push one audio chunk into an active call.
     pub(crate) async fn push_chunk(
         &self,
+        tenant_id: &str,
         call_id: &str,
         chunk: ah_voice::VoiceCallAudioChunk,
     ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, ah_voice::VoiceCallState)>> {
-        if let Some(reason) = self.expired_reason(call_id).await? {
-            return self.terminate(call_id, reason).await;
+        if let Some(reason) = self.expired_reason(tenant_id, call_id).await? {
+            return self.terminate(tenant_id, call_id, reason).await;
         }
         let session = {
             let guard = self.inner.lock().await;
-            guard.get(call_id).map(|record| Arc::clone(&record.session))?
+            let record = guard.get(call_id)?;
+            if record.tenant_id != tenant_id {
+                return None;
+            }
+            Arc::clone(&record.session)
         };
         let mut session = session.lock().await;
         let result = async {
@@ -481,18 +578,19 @@ impl VoiceCallStore {
         .await;
         drop(session);
         if result.as_ref().map(|(_, state)| !state.closed).unwrap_or(false) {
-            self.mark_activity(call_id).await;
+            self.mark_activity(tenant_id, call_id).await;
         }
         Some(result)
     }
 
-    /// Remove and finish an active call.
+    /// Remove and finish an active tenant-owned call.
     pub(crate) async fn finish(
         &self,
+        tenant_id: &str,
         call_id: &str,
         reason: ah_voice::VoiceCallEndReason,
     ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, ah_voice::VoiceCallState)>> {
-        let session = self.remove(call_id).await?;
+        let session = self.remove(tenant_id, call_id).await?;
         let mut session = session.lock().await;
         Some(session.finish(reason).await.map(|events| {
             let state = session.state();
@@ -503,26 +601,36 @@ impl VoiceCallStore {
     /// Remove and immediately terminate an active call without flushing open audio.
     async fn terminate(
         &self,
+        tenant_id: &str,
         call_id: &str,
         reason: ah_voice::VoiceCallEndReason,
     ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, ah_voice::VoiceCallState)>> {
-        let session = self.remove(call_id).await?;
+        let session = self.remove(tenant_id, call_id).await?;
         let mut session = session.lock().await;
         let events = session.terminate(reason);
         let state = session.state();
         Some(Ok((events, state)))
     }
 
-    async fn mark_activity(&self, call_id: &str) {
+    async fn mark_activity(&self, tenant_id: &str, call_id: &str) {
         let mut guard = self.inner.lock().await;
         if let Some(record) = guard.get_mut(call_id) {
-            record.last_activity_at = Instant::now();
+            if record.tenant_id == tenant_id {
+                record.last_activity_at = Instant::now();
+            }
         }
     }
 
-    async fn expired_reason(&self, call_id: &str) -> Option<Option<ah_voice::VoiceCallEndReason>> {
+    async fn expired_reason(
+        &self,
+        tenant_id: &str,
+        call_id: &str,
+    ) -> Option<Option<ah_voice::VoiceCallEndReason>> {
         let guard = self.inner.lock().await;
         let record = guard.get(call_id)?;
+        if record.tenant_id != tenant_id {
+            return None;
+        }
         let duration_ms = millis_since(record.started_at);
         if duration_ms >= record.policy.max_duration_ms {
             return Some(Some(ah_voice::VoiceCallEndReason::MaxDuration));
@@ -572,19 +680,28 @@ impl ManagerThinkingAssistantStore {
         Ok(assistant)
     }
 
-    pub async fn get(&self, assistant_id: &str) -> Option<ManagerThinkingAssistant> {
+    pub async fn get_for_tenant(
+        &self,
+        tenant_id: &str,
+        assistant_id: &str,
+    ) -> Option<ManagerThinkingAssistant> {
         let guard = self.inner.read().await;
-        guard.get(assistant_id).cloned()
+        let assistant = guard.get(assistant_id)?;
+        (assistant.tenant_id == tenant_id).then(|| assistant.clone())
     }
 
-    pub async fn append_report(
+    pub async fn append_report_for_tenant(
         &self,
+        tenant_id: &str,
         assistant_id: &str,
         report: ManagerThinkingReport,
         now_ms: i64,
     ) -> Option<ManagerThinkingAssistant> {
         let mut guard = self.inner.write().await;
         let assistant = guard.get_mut(assistant_id)?;
+        if assistant.tenant_id != tenant_id {
+            return None;
+        }
         assistant.status = report.status.clone();
         assistant.last_report_at_ms = Some(report.reported_at_ms);
         assistant.updated_at_ms = now_ms;
@@ -592,14 +709,18 @@ impl ManagerThinkingAssistantStore {
         Some(assistant.clone())
     }
 
-    pub async fn append_intervention(
+    pub async fn append_intervention_for_tenant(
         &self,
+        tenant_id: &str,
         assistant_id: &str,
         intervention: ManagerThinkingIntervention,
         now_ms: i64,
     ) -> Option<ManagerThinkingAssistant> {
         let mut guard = self.inner.write().await;
         let assistant = guard.get_mut(assistant_id)?;
+        if assistant.tenant_id != tenant_id {
+            return None;
+        }
         assistant.updated_at_ms = now_ms;
         assistant.interventions.push(intervention);
         Some(assistant.clone())
@@ -609,6 +730,7 @@ impl ManagerThinkingAssistantStore {
 #[derive(Clone, Debug)]
 pub struct ManagerThinkingAssistant {
     pub assistant_id: String,
+    pub tenant_id: String,
     pub call_id: String,
     pub task_id: Option<String>,
     pub source: String,
@@ -1426,6 +1548,9 @@ pub struct AppState {
     ///
     /// When `None`, the starting-points endpoints return 501 Not Implemented.
     pub starting_point_provider: Option<Arc<dyn StartingPointProvider>>,
+
+    /// Tenant ownership for IDs stored by the global starting point provider.
+    pub starting_point_ownership: Arc<StartingPointOwnershipRegistry>,
 
     /// Dynamic host registry for executor fleet management.
     ///

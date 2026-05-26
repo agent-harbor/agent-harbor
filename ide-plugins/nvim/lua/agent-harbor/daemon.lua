@@ -13,6 +13,7 @@ local M = {
   last_capabilities = nil,
   last_error = nil,
   timer = nil,
+  refresh_scheduled = false,
   process = nil,
 }
 
@@ -198,13 +199,24 @@ function M.start_monitor()
   end
   M.state = "starting"
   M.timer = uv.new_timer()
-  M.timer:start(0, config.get().daemon.poll_interval_ms, vim.schedule_wrap(function()
-    M.refresh()
-  end))
+  M.timer:start(0, config.get().daemon.poll_interval_ms, function()
+    if M.timer == nil or M.refresh_scheduled then
+      return
+    end
+    M.refresh_scheduled = true
+    vim.schedule(function()
+      M.refresh_scheduled = false
+      if M.timer == nil then
+        return
+      end
+      M.refresh()
+    end)
+  end)
   return M.timer
 end
 
 function M.stop_monitor()
+  M.refresh_scheduled = false
   if M.timer then
     M.timer:stop()
     M.timer:close()

@@ -18,7 +18,7 @@
 //!
 //! See: specs/Public/Long-Horizon-Task-Execution.md for the Task/Session model.
 
-use crate::config::ExecutionConfig;
+use crate::config::{DeploymentMode, ExecutionConfig};
 use crate::error::{ServerError, ServerResult};
 use crate::fleet_assignment::{FleetAssignmentError, assign_fleet};
 use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
@@ -56,16 +56,18 @@ pub fn validate_workspace_path(
     workspace_path: &str,
     config: &ExecutionConfig,
 ) -> Result<(), String> {
-    let normalized = normalize_workspace_path(workspace_path)?;
+    let normalized = normalize_workspace_path_buf(workspace_path)?;
 
     // If no prefixes are configured, all paths are allowed
     let Some(ref prefixes) = config.allowed_workspace_prefixes else {
         return Ok(());
     };
 
-    // Check if the path is within any of the allowed prefixes
+    // Check component boundaries, not raw string prefixes, so a prefix such as
+    // `/workspaces/tenant-a` does not also allow `/workspaces/tenant-a-evil`.
     for prefix in prefixes {
-        if normalized.starts_with(&prefix.to_string_lossy().to_string()) {
+        let normalized_prefix = normalize_path_for_validation(prefix)?;
+        if normalized.starts_with(&normalized_prefix) {
             return Ok(());
         }
     }
@@ -76,10 +78,7 @@ pub fn validate_workspace_path(
     ))
 }
 
-/// Normalize a workspace path for validation.
-///
-/// Resolves relative paths, symlinks, and validates the path format.
-fn normalize_workspace_path(workspace_path: &str) -> Result<String, String> {
+fn normalize_workspace_path_buf(workspace_path: &str) -> Result<PathBuf, String> {
     let path = FilePath::new(workspace_path);
 
     // Must be an absolute path
@@ -90,21 +89,20 @@ fn normalize_workspace_path(workspace_path: &str) -> Result<String, String> {
         ));
     }
 
-    // Resolve the path to handle .. and . components
-    // Note: We use canonicalize only if the path exists, otherwise normalize manually.
-    // On WinFSP / user-mode filesystem mounts, canonicalize can fail with OS error
-    // 1005 (ERROR_UNRECOGNIZED_VOLUME) because GetFinalPathNameByHandleW is not
-    // supported.  In that case fall back to manual normalization.
-    let normalized = if path.exists() {
-        dunce::canonicalize(path).unwrap_or_else(|_| {
-            normalize_path_components(path).unwrap_or_else(|_| path.to_path_buf())
-        })
-    } else {
-        // For non-existent paths, manually normalize
-        normalize_path_components(path)?
-    };
+    normalize_path_for_validation(path)
+}
 
-    Ok(normalized.to_string_lossy().to_string())
+fn normalize_path_for_validation(path: &FilePath) -> Result<PathBuf, String> {
+    // Resolve the path to handle .. and . components. Use canonicalize only
+    // when the path exists; otherwise normalize manually so new workspace
+    // directories can still be validated before they are created.
+    if path.exists() {
+        Ok(dunce::canonicalize(path).unwrap_or_else(|_| {
+            normalize_path_components(path).unwrap_or_else(|_| path.to_path_buf())
+        }))
+    } else {
+        normalize_path_components(path)
+    }
 }
 
 /// Manually normalize path components when the path doesn't exist.
@@ -136,6 +134,25 @@ fn normalize_path_components(path: &FilePath) -> Result<PathBuf, String> {
     }
 
     Ok(normalized)
+}
+
+async fn require_tenant_parent_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    parent_session_id: &str,
+) -> ServerResult<()> {
+    let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
+    state
+        .session_store
+        .get_session_for_tenant(
+            parent_session_id,
+            tenant_ctx.tenant_id().as_ref(),
+            allow_unscoped,
+        )
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up parent session: {e}")))?
+        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
+    Ok(())
 }
 
 // =============================================================================
@@ -262,6 +279,10 @@ pub async fn create_task(
             );
             ServerError::BadRequest(e)
         })?;
+    }
+
+    if let Some(parent_session_id) = request.parent_session_id.as_deref() {
+        require_tenant_parent_session(&state, &tenant_ctx, parent_session_id).await?;
     }
 
     // Perform fleet assignment if fleet configuration is provided
@@ -468,11 +489,13 @@ pub async fn create_task(
                             .to_string(),
                     )
                 })?;
-            executor_config = executor_config.env_vars(crate::sdk_auth::manager_sdk_environment(
-                &state.sdk_tokens,
-                &task_id,
-                &sdk_base_url,
-            )?);
+            executor_config =
+                executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
+                    &state.sdk_tokens,
+                    &task_id,
+                    Some(tenant_ctx.tenant_id().as_ref()),
+                    &sdk_base_url,
+                )?);
 
             // Forward the ACP agent command from the first agent config, if present.
             if let Some(acp_cmd) =
@@ -601,11 +624,13 @@ pub async fn create_task(
                             .to_string(),
                     )
                 })?;
-            executor_config = executor_config.env_vars(crate::sdk_auth::manager_sdk_environment(
-                &state.sdk_tokens,
-                &task_id,
-                &sdk_base_url,
-            )?);
+            executor_config =
+                executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
+                    &state.sdk_tokens,
+                    &task_id,
+                    Some(tenant_ctx.tenant_id().as_ref()),
+                    &sdk_base_url,
+                )?);
 
             // Pass the startup session ID so the manager harness includes it as
             // parentSessionId in all sub-session creation requests.
@@ -1199,7 +1224,7 @@ async fn task_lifecycle_fanout(
     };
     let sessions = state
         .session_store
-        .list_sessions(&filters)
+        .list_sessions_for_tenant(&filters, tenant_ctx.tenant_id().as_ref(), false)
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list task sessions: {e}")))?;
 

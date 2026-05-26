@@ -113,6 +113,19 @@ pub trait SessionStore: Send + Sync {
         let _ = (task_id, launch_params);
         self.update_session(&session.session.id, &session).await
     }
+    /// Register a session that was already persisted by the HTTP handler.
+    ///
+    /// Some test stores are not backed by the SQL database but still provide
+    /// live event broadcasters for SSE. This hook lets the REST create-session
+    /// path seed those stores without asking database-backed stores to rewrite
+    /// rows that have already been inserted under the request tenant context.
+    async fn cache_persisted_session(
+        &self,
+        _session: InternalSession,
+        _task_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Associate an already-created session with its task.
     ///
     /// Stores backed directly by the database already persist this relationship
@@ -201,9 +214,18 @@ pub trait SessionStore: Send + Sync {
 
 fn session_matches_tenant(session: &Session, tenant_id: &str, allow_unscoped: bool) -> bool {
     match session.tenant_id.as_deref() {
+        Some(session_tenant_id)
+            if allow_unscoped && is_legacy_unscoped_session_tenant(session_tenant_id) =>
+        {
+            true
+        }
         Some(session_tenant_id) => session_tenant_id == tenant_id,
         None => allow_unscoped,
     }
+}
+
+fn is_legacy_unscoped_session_tenant(tenant_id: &str) -> bool {
+    tenant_id == "default" || TenantId::new(tenant_id).is_err()
 }
 
 /// In-memory session store implementation (for development/testing)
@@ -369,6 +391,14 @@ impl SessionStore for InMemorySessionStore {
         }
         self.broadcasters.write().await.insert(session_id, tx);
         Ok(())
+    }
+
+    async fn cache_persisted_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.insert_session(session, task_id, None).await
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
@@ -1265,6 +1295,29 @@ impl SessionStore for DatabaseSessionStore {
             task_store.insert(&launch_params).await?;
         }
 
+        Ok(())
+    }
+
+    async fn cache_persisted_session(
+        &self,
+        session: InternalSession,
+        _task_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        let session_id = session.session.id.clone();
+        self.sessions.write().await.insert(session_id.clone(), session.clone());
+
+        let (tx, _) = broadcast::channel(128);
+        for (idx, event) in session.events.iter().enumerate() {
+            let _ = tx.send(event.clone());
+            write_event_to_ahr(
+                self.ahr_event_writers.as_ref(),
+                &session_id,
+                event,
+                idx as u32,
+            );
+        }
+        self.broadcasters.write().await.insert(session_id.clone(), tx);
+        self.events.write().await.insert(session_id, session.events.clone());
         Ok(())
     }
 

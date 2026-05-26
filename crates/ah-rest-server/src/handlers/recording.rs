@@ -13,14 +13,16 @@
 
 use crate::ServerResult;
 use crate::ahr_events::events_ahr_path;
+use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::state::AppState;
+use ah_local_db::TenantContext;
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
     RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse,
 };
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, header::CONTENT_TYPE},
@@ -34,14 +36,35 @@ const JSON_CONTENT_TYPE: &str = "application/json";
 const HEADER_LAST_EVENT_SEQ: &str = "x-ah-last-event-seq";
 const HEADER_FRAME_COUNT: &str = "x-ah-frame-count";
 
+async fn require_tenant_recording_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    if matches!(state.config.deployment_mode, DeploymentMode::SingleUser) {
+        return Ok(());
+    }
+
+    state
+        .session_store
+        .get_session_for_tenant(session_id, tenant_ctx.tenant_id().as_ref(), false)
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to look up session: {e}")))?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    Ok(())
+}
+
 /// Append a batch of length-prefixed AHR record frames to the session's
 /// `events.ahr` file.
 pub async fn append_recording(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ServerResult<Json<RecordingAppendResponse>> {
+    require_tenant_recording_session(&state, &tenant_ctx, &session_id).await?;
+
     let registry = state.ahr_event_writers.as_ref().ok_or_else(|| {
         ServerError::NotImplemented("AHR event writer not configured on this server".into())
     })?;
@@ -79,10 +102,13 @@ pub async fn append_recording(
 /// Mark the session's recording as finalized by writing a sidecar
 /// `events.finalized` file containing the RFC-3339 timestamp.
 pub async fn finalize_recording(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(_body): Json<RecordingFinalizeRequest>,
 ) -> ServerResult<Json<RecordingFinalizeResponse>> {
+    require_tenant_recording_session(&state, &tenant_ctx, &session_id).await?;
+
     let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
         ServerError::NotImplemented("recordings_dir not configured on this server".into())
     })?;

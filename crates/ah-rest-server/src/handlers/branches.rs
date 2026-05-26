@@ -62,7 +62,10 @@ pub async fn create_branch(
                 allow_unscoped_agentfs(&state),
             )
             .await?;
-        if visible.is_none() {
+        if visible.is_none()
+            && !(allow_unscoped_agentfs(&state)
+                && state.session_store.get_session(session_id).await?.is_none())
+        {
             return Err(ServerError::SessionNotFound(session_id.to_string()));
         }
     }

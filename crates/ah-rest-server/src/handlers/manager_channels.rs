@@ -8,11 +8,16 @@
 //! `/api/v1/manager/...`.
 
 use crate::ServerResult;
+use crate::config::{DeploymentMode, ServerConfig};
 use crate::error::ServerError;
+use crate::state::AppState;
+use ah_local_db::TenantContext;
+use axum::Extension;
 use axum::Json;
-use axum::extract::Path;
+use axum::extract::{Path, State};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
 use utoipa::ToSchema;
 
 use ah_core::channel_registry::ChannelRegistry;
@@ -62,8 +67,55 @@ pub struct TestMessageResponse {
 ///
 /// In production the server is typically started inside a workspace;
 /// the CLI does the same thing (`ah manager channels` uses the cwd).
-fn workspace_root() -> std::path::PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+fn workspace_root() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn manager_channel_storage_root(config: &ServerConfig) -> PathBuf {
+    config
+        .recordings_dir
+        .as_ref()
+        .map(|recordings_dir| recordings_dir.join("manager-channels"))
+        .unwrap_or_else(|| workspace_root().join(".ah").join("manager-channels"))
+}
+
+fn registry_path(config: &ServerConfig, tenant_ctx: &TenantContext) -> PathBuf {
+    match config.deployment_mode {
+        DeploymentMode::SingleUser => workspace_root().join(".ah").join("channels.toml"),
+        DeploymentMode::MultiTenant => manager_channel_storage_root(config)
+            .join("tenants")
+            .join(tenant_ctx.tenant_id().as_str())
+            .join("channels.toml"),
+    }
+}
+
+fn load_registry(path: &FsPath) -> ChannelRegistry {
+    if path.exists() {
+        let content = std::fs::read_to_string(path).unwrap_or_default();
+        toml::from_str(&content).unwrap_or_default()
+    } else {
+        ChannelRegistry::default()
+    }
+}
+
+pub(crate) fn load_registry_for_tenant(
+    config: &ServerConfig,
+    tenant_ctx: &TenantContext,
+) -> ChannelRegistry {
+    load_registry(&registry_path(config, tenant_ctx))
+}
+
+fn save_registry(registry: &ChannelRegistry, path: &FsPath) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content =
+        toml::to_string_pretty(registry).map_err(|e| std::io::Error::other(e.to_string()))?;
+    std::fs::write(path, content)
+}
+
+fn channel_not_found(id: &str) -> ServerError {
+    ServerError::NotFound(format!("Channel '{id}' not found"))
 }
 
 /// Mask sensitive config values (tokens, secrets) the same way the CLI does.
@@ -100,8 +152,11 @@ fn mask_config(config: &HashMap<String, String>) -> HashMap<String, String> {
         (status = 200, description = "Manager status", body = ManagerStatusResponse)
     )
 )]
-pub async fn get_status() -> ServerResult<Json<ManagerStatusResponse>> {
-    let registry = ChannelRegistry::load(&workspace_root());
+pub async fn get_status(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+) -> ServerResult<Json<ManagerStatusResponse>> {
+    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
     Ok(Json(ManagerStatusResponse {
         online: true,
         channels_count: registry.channels.len(),
@@ -119,8 +174,11 @@ pub async fn get_status() -> ServerResult<Json<ManagerStatusResponse>> {
         (status = 200, description = "List of registered channels", body = Vec<ChannelResponse>)
     )
 )]
-pub async fn list_channels() -> ServerResult<Json<Vec<ChannelResponse>>> {
-    let registry = ChannelRegistry::load(&workspace_root());
+pub async fn list_channels(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+) -> ServerResult<Json<Vec<ChannelResponse>>> {
+    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
     let channels: Vec<ChannelResponse> = registry
         .channels
         .iter()
@@ -147,6 +205,8 @@ pub async fn list_channels() -> ServerResult<Json<Vec<ChannelResponse>>> {
     )
 )]
 pub async fn create_channel(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
     Json(request): Json<ChannelRequest>,
 ) -> ServerResult<Json<ChannelResponse>> {
     if request.channel_type.is_empty() {
@@ -155,11 +215,10 @@ pub async fn create_channel(
         ));
     }
 
-    let root = workspace_root();
-    let mut registry = ChannelRegistry::load(&root);
+    let path = registry_path(&state.config, &tenant_ctx);
+    let mut registry = load_registry(&path);
     registry.join(&request.channel_type, request.config.clone());
-    registry
-        .save(&root)
+    save_registry(&registry, &path)
         .map_err(|e| ServerError::Internal(format!("Failed to save channel registry: {e}")))?;
 
     // Return the freshly created entry (with masked config).
@@ -184,12 +243,13 @@ pub async fn create_channel(
         (status = 404, description = "Channel not found")
     )
 )]
-pub async fn get_channel(Path(id): Path<String>) -> ServerResult<Json<ChannelResponse>> {
-    let registry = ChannelRegistry::load(&workspace_root());
-    let reg = registry
-        .channels
-        .get(&id)
-        .ok_or_else(|| ServerError::BadRequest(format!("Channel '{id}' not found")))?;
+pub async fn get_channel(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<ChannelResponse>> {
+    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
+    let reg = registry.channels.get(&id).ok_or_else(|| channel_not_found(&id))?;
 
     Ok(Json(ChannelResponse {
         id: id.clone(),
@@ -215,16 +275,15 @@ pub async fn get_channel(Path(id): Path<String>) -> ServerResult<Json<ChannelRes
     )
 )]
 pub async fn update_channel(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
     Json(request): Json<ChannelRequest>,
 ) -> ServerResult<Json<ChannelResponse>> {
-    let root = workspace_root();
-    let mut registry = ChannelRegistry::load(&root);
+    let path = registry_path(&state.config, &tenant_ctx);
+    let mut registry = load_registry(&path);
 
-    let existing = registry
-        .channels
-        .get_mut(&id)
-        .ok_or_else(|| ServerError::BadRequest(format!("Channel '{id}' not found")))?;
+    let existing = registry.channels.get_mut(&id).ok_or_else(|| channel_not_found(&id))?;
 
     // Merge incoming config into the existing config.
     for (key, value) in &request.config {
@@ -243,8 +302,7 @@ pub async fn update_channel(
         registered_at: existing.registered_at.clone(),
     };
 
-    registry
-        .save(&root)
+    save_registry(&registry, &path)
         .map_err(|e| ServerError::Internal(format!("Failed to save channel registry: {e}")))?;
 
     Ok(Json(response))
@@ -262,16 +320,19 @@ pub async fn update_channel(
         (status = 404, description = "Channel not found")
     )
 )]
-pub async fn delete_channel(Path(id): Path<String>) -> ServerResult<Json<serde_json::Value>> {
-    let root = workspace_root();
-    let mut registry = ChannelRegistry::load(&root);
+pub async fn delete_channel(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<serde_json::Value>> {
+    let path = registry_path(&state.config, &tenant_ctx);
+    let mut registry = load_registry(&path);
 
     if !registry.leave(&id) {
-        return Err(ServerError::BadRequest(format!("Channel '{id}' not found")));
+        return Err(channel_not_found(&id));
     }
 
-    registry
-        .save(&root)
+    save_registry(&registry, &path)
         .map_err(|e| ServerError::Internal(format!("Failed to save channel registry: {e}")))?;
 
     Ok(Json(serde_json::json!({ "removed": id })))
@@ -289,11 +350,15 @@ pub async fn delete_channel(Path(id): Path<String>) -> ServerResult<Json<serde_j
         (status = 404, description = "Channel not found")
     )
 )]
-pub async fn test_channel(Path(id): Path<String>) -> ServerResult<Json<TestMessageResponse>> {
-    let registry = ChannelRegistry::load(&workspace_root());
+pub async fn test_channel(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<TestMessageResponse>> {
+    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
 
     if !registry.channels.contains_key(&id) {
-        return Err(ServerError::BadRequest(format!("Channel '{id}' not found")));
+        return Err(channel_not_found(&id));
     }
 
     let router = ChannelRouter::from_registry(&registry);
@@ -335,23 +400,36 @@ mod tests {
         Router,
         body::Body,
         http::{Request, StatusCode},
-        routing::{delete, get, post},
+        routing::{delete, get, patch, post},
     };
     use tower::ServiceExt;
 
-    fn test_router() -> Router {
-        Router::new()
+    async fn test_router() -> (Router, tempfile::TempDir) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config = ServerConfig {
+            recordings_dir: Some(temp.path().join("recordings")),
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .unwrap()
+            .into_state();
+        let app = Router::new()
             .route("/status", get(get_status))
             .route("/channels", get(list_channels))
             .route("/channels", post(create_channel))
             .route("/channels/:id", get(get_channel))
+            .route("/channels/:id", patch(update_channel))
             .route("/channels/:id", delete(delete_channel))
             .route("/channels/:id/test", post(test_channel))
+            .with_state(state)
+            .layer(Extension(TenantContext::default()));
+        (app, temp)
     }
 
     #[tokio::test]
     async fn test_get_status() {
-        let app = test_router();
+        let (app, _temp) = test_router().await;
         let req = Request::builder().uri("/status").body(Body::empty()).unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
@@ -364,7 +442,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_channels_empty() {
-        let app = test_router();
+        let (app, _temp) = test_router().await;
         let req = Request::builder().uri("/channels").body(Body::empty()).unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
@@ -378,11 +456,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_channel_not_found() {
-        let app = test_router();
+        let (app, _temp) = test_router().await;
         let req = Request::builder().uri("/channels/nonexistent").body(Body::empty()).unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

@@ -3,12 +3,12 @@
 
 //! Business logic services
 
+use crate::error::{ServerError, ServerResult};
 use crate::models::SessionStore;
 use ah_core::{
-    BranchesEnumerator, DefaultWorkspaceTermsEnumerator, WorkspaceFilesEnumerator,
-    WorkspaceTermsEnumerator, local_branches_enumerator::LocalBranchesEnumerator,
+    DefaultWorkspaceTermsEnumerator, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
 };
-use ah_local_db::Database;
+use ah_local_db::{Database, RepoRecord, RepoStore, TenantContext};
 use ah_rest_api_contract::{
     AutocompleteFile, AutocompleteResponse, AutocompleteWorkflow, AutocompleteWorkspaceTerm,
     BranchInfo, CreateTaskRequest, CreateTaskResponse, FilterQuery, LogEntry, LogQuery, Session,
@@ -16,7 +16,7 @@ use ah_rest_api_contract::{
 };
 use futures::StreamExt;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 /// Session service for managing session lifecycle
@@ -167,49 +167,89 @@ impl RepositoryService {
     /// Get branches for a repository
     pub async fn get_repository_branches(
         &self,
+        tenant_ctx: &TenantContext,
         repository_id: &str,
-    ) -> anyhow::Result<Vec<BranchInfo>> {
-        use ah_core::DatabaseManager;
-        let db_manager = DatabaseManager::with_database((*self.database).clone());
-        let branches_enumerator = LocalBranchesEnumerator::new(db_manager);
-        let branches = branches_enumerator.list_branches(repository_id).await;
-        Ok(branches
-            .into_iter()
-            .map(|branch| BranchInfo {
-                name: branch.name,
-                is_default: branch.is_default,
-                last_commit: branch.last_commit,
-            })
-            .collect())
+    ) -> ServerResult<Vec<BranchInfo>> {
+        let repo_record = self.get_tenant_repository(tenant_ctx, repository_id).await?;
+        let root_path = Self::repository_root_path_from_record(&repo_record, repository_id)?;
+        let repo = ah_repo::VcsRepo::new(&root_path).map_err(|e| {
+            ServerError::Internal(format!(
+                "Failed to open repository at {}: {}",
+                root_path.display(),
+                e
+            ))
+        })?;
+
+        match repo.list_branches_with_info() {
+            Ok(branches) => Ok(branches
+                .into_iter()
+                .map(|branch| BranchInfo {
+                    name: branch.name,
+                    is_default: branch.is_default,
+                    last_commit: branch.tip_commit,
+                })
+                .collect()),
+            Err(e) => {
+                tracing::debug!(
+                    "Falling back to simple branch list for {}: {}",
+                    root_path.display(),
+                    e
+                );
+                let current_branch = repo.current_branch().ok();
+                let branch_names = repo.branches().map_err(|err| {
+                    ServerError::Internal(format!(
+                        "Failed to get branches from repository {}: {}",
+                        root_path.display(),
+                        err
+                    ))
+                })?;
+
+                Ok(branch_names
+                    .into_iter()
+                    .map(|name| BranchInfo {
+                        is_default: repo_record
+                            .default_branch
+                            .as_deref()
+                            .map(|default| default == name)
+                            .unwrap_or_else(|| {
+                                current_branch.as_ref().map(|c| c == &name).unwrap_or(false)
+                                    || name == "main"
+                                    || name == "master"
+                            }),
+                        name,
+                        last_commit: None,
+                    })
+                    .collect())
+            }
+        }
     }
 
     /// Get files for a repository
     pub async fn get_repository_files(
         &self,
+        tenant_ctx: &TenantContext,
         repository_id: &str,
-    ) -> anyhow::Result<Vec<ah_core::workspace_files_enumerator::RepositoryFile>> {
-        use ah_core::DatabaseManager;
-        let db_manager = DatabaseManager::with_database((*self.database).clone());
+    ) -> ServerResult<Vec<ah_core::workspace_files_enumerator::RepositoryFile>> {
+        let repo_record = self.get_tenant_repository(tenant_ctx, repository_id).await?;
+        let root_path = Self::repository_root_path_from_record(&repo_record, repository_id)?;
+        self.get_repository_files_for_root(&root_path).await
+    }
 
-        // Get repository info from database
-        let repo_record = db_manager
-            .get_repository_by_id(repository_id.parse::<i64>()?)
-            .await
-            .map_err(|e| anyhow::anyhow!("Database error: {}", e))?
-            .ok_or_else(|| anyhow::anyhow!("Repository not found: {}", repository_id))?;
+    async fn get_repository_files_for_root(
+        &self,
+        root_path: &std::path::Path,
+    ) -> ServerResult<Vec<ah_core::workspace_files_enumerator::RepositoryFile>> {
+        let vcs_repo = ah_repo::VcsRepo::new(root_path).map_err(|e| {
+            ServerError::Internal(format!(
+                "Failed to open repository at {}: {}",
+                root_path.display(),
+                e
+            ))
+        })?;
 
-        let root_path = repo_record
-            .root_path
-            .ok_or_else(|| anyhow::anyhow!("Repository has no root path: {}", repository_id))?;
-
-        // Use VcsRepo to get files
-        let vcs_repo = ah_repo::VcsRepo::new(&root_path)
-            .map_err(|e| anyhow::anyhow!("Failed to open repository at {}: {}", root_path, e))?;
-
-        let mut stream = vcs_repo
-            .stream_repository_files()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to stream repository files: {}", e))?;
+        let mut stream = vcs_repo.stream_repository_files().await.map_err(|e| {
+            ServerError::Internal(format!("Failed to stream repository files: {e}"))
+        })?;
 
         let mut files = Vec::new();
         while let Some(result) = stream.next().await {
@@ -218,11 +258,39 @@ impl RepositoryService {
                     path: file.path,
                     detail: file.detail,
                 }),
-                Err(e) => return Err(anyhow::anyhow!("Error reading file: {}", e)),
+                Err(e) => {
+                    return Err(ServerError::Internal(format!("Error reading file: {e}")));
+                }
             }
         }
 
         Ok(files)
+    }
+
+    async fn get_tenant_repository(
+        &self,
+        tenant_ctx: &TenantContext,
+        repository_id: &str,
+    ) -> ServerResult<RepoRecord> {
+        let repo_id = repository_id
+            .parse::<i64>()
+            .map_err(|_| ServerError::NotFound(format!("Repository not found: {repository_id}")))?;
+        let repo_store = RepoStore::new(self.database.pool(), tenant_ctx);
+        repo_store
+            .get_by_id(repo_id)
+            .await?
+            .ok_or_else(|| ServerError::NotFound(format!("Repository not found: {repository_id}")))
+    }
+
+    fn repository_root_path_from_record(
+        repo_record: &RepoRecord,
+        repository_id: &str,
+    ) -> ServerResult<PathBuf> {
+        repo_record
+            .root_path
+            .as_ref()
+            .map(PathBuf::from)
+            .ok_or_else(|| ServerError::NotFound(format!("Repository not found: {repository_id}")))
     }
 
     /// Unified autocomplete for files and workflows.
@@ -247,6 +315,7 @@ impl RepositoryService {
     #[allow(clippy::too_many_arguments)]
     pub async fn autocomplete(
         &self,
+        tenant_ctx: &TenantContext,
         repository_id: &str,
         query: Option<&str>,
         include_files: bool,
@@ -257,39 +326,50 @@ impl RepositoryService {
         include_hidden: Option<bool>,
         current_path: Option<&str>,
         limit: u32,
-    ) -> anyhow::Result<AutocompleteResponse> {
+    ) -> ServerResult<AutocompleteResponse> {
+        let repo_record = self.get_tenant_repository(tenant_ctx, repository_id).await?;
+        let root_path = Self::repository_root_path_from_record(&repo_record, repository_id)?;
         let query_str = query.unwrap_or("");
         let limit = limit.min(50) as usize;
 
         let files = if include_files {
-            Some(self.search_files_internal(repository_id, query, limit).await?)
+            Some(self.search_files_internal(&root_path, query, limit).await?)
         } else {
             None
         };
 
         let workflows = if include_workflows {
-            Some(self.search_workflows_internal(repository_id, query, limit).await?)
+            Some(self.search_workflows_internal(&root_path, query, limit).await?)
         } else {
             None
         };
 
         let workspace_terms = if include_workspace_terms {
-            Some(self.search_workspace_terms_internal(repository_id, query, limit).await?)
+            Some(
+                self.search_workspace_terms_internal(
+                    tenant_ctx,
+                    &repo_record,
+                    &root_path,
+                    query,
+                    limit,
+                )
+                .await?,
+            )
         } else {
             None
         };
 
         let paths = if include_paths {
             let current_path = current_path.filter(|path| !path.trim().is_empty());
-            let default_path = if current_path.is_none() {
-                self.repository_root_path(repository_id).await.ok()
-            } else {
-                None
-            };
-            let current_path = current_path.map(PathBuf::from).or(default_path);
+            let current_path = self.autocomplete_current_path(&root_path, current_path)?;
+            self.require_path_completion_within_root(
+                &root_path,
+                query_str,
+                Some(current_path.as_path()),
+            )?;
             Some(ah_core::autocomplete::complete_filesystem_paths(
                 query_str,
-                current_path.as_deref(),
+                Some(current_path.as_path()),
                 include_hidden.unwrap_or(false),
                 limit,
             ))
@@ -317,28 +397,67 @@ impl RepositoryService {
         })
     }
 
-    async fn repository_root_path(&self, repository_id: &str) -> anyhow::Result<PathBuf> {
-        use ah_core::DatabaseManager;
-        let db_manager = DatabaseManager::with_database((*self.database).clone());
-        let repo_record = db_manager
-            .get_repository_by_id(repository_id.parse::<i64>()?)
-            .await
-            .map_err(|e| anyhow::anyhow!("Database error: {}", e))?
-            .ok_or_else(|| anyhow::anyhow!("Repository not found: {}", repository_id))?;
-        let root_path = repo_record
-            .root_path
-            .ok_or_else(|| anyhow::anyhow!("Repository has no root path: {}", repository_id))?;
-        Ok(PathBuf::from(root_path))
+    fn autocomplete_current_path(
+        &self,
+        root_path: &Path,
+        current_path: Option<&str>,
+    ) -> ServerResult<PathBuf> {
+        let candidate = current_path.map(PathBuf::from).unwrap_or_else(|| root_path.to_path_buf());
+        Self::canonical_path_within_root(root_path, &candidate)
+            .map(|_| candidate)
+            .ok_or_else(|| ServerError::NotFound("Repository path not found".to_string()))
+    }
+
+    fn require_path_completion_within_root(
+        &self,
+        root_path: &Path,
+        query: &str,
+        current_path: Option<&Path>,
+    ) -> ServerResult<()> {
+        let Some(read_dir) = Self::path_completion_read_dir(query, current_path) else {
+            return Err(ServerError::NotFound(
+                "Repository path not found".to_string(),
+            ));
+        };
+        Self::canonical_path_within_root(root_path, &read_dir)
+            .map(|_| ())
+            .ok_or_else(|| ServerError::NotFound("Repository path not found".to_string()))
+    }
+
+    fn path_completion_read_dir(query: &str, current_path: Option<&Path>) -> Option<PathBuf> {
+        let trimmed = query.trim();
+        let prefix = if trimmed.starts_with('~') {
+            return None;
+        } else {
+            let path = Path::new(trimmed);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                current_path?.join(trimmed)
+            }
+        };
+
+        if trimmed.is_empty() || prefix.to_string_lossy().ends_with(std::path::MAIN_SEPARATOR) {
+            Some(prefix)
+        } else {
+            prefix.parent().map(Path::to_path_buf)
+        }
+    }
+
+    fn canonical_path_within_root(root_path: &Path, candidate: &Path) -> Option<PathBuf> {
+        let root = root_path.canonicalize().ok()?;
+        let candidate = candidate.canonicalize().ok()?;
+        candidate.starts_with(&root).then_some(candidate)
     }
 
     /// Internal file search implementation.
     async fn search_files_internal(
         &self,
-        repository_id: &str,
+        root_path: &std::path::Path,
         query: Option<&str>,
         limit: usize,
-    ) -> anyhow::Result<Vec<AutocompleteFile>> {
-        let all_files = self.get_repository_files(repository_id).await?;
+    ) -> ServerResult<Vec<AutocompleteFile>> {
+        let all_files = self.get_repository_files_for_root(root_path).await?;
         let query_lower = query.map(|q| q.to_lowercase());
 
         let mut scored_files: Vec<(AutocompleteFile, f64)> = all_files
@@ -381,24 +500,11 @@ impl RepositoryService {
     /// Internal workflow search implementation.
     async fn search_workflows_internal(
         &self,
-        repository_id: &str,
+        root_path: &std::path::Path,
         query: Option<&str>,
         limit: usize,
-    ) -> anyhow::Result<Vec<AutocompleteWorkflow>> {
-        use ah_core::DatabaseManager;
-        let db_manager = DatabaseManager::with_database((*self.database).clone());
-
-        let repo_record = db_manager
-            .get_repository_by_id(repository_id.parse::<i64>()?)
-            .await
-            .map_err(|e| anyhow::anyhow!("Database error: {}", e))?
-            .ok_or_else(|| anyhow::anyhow!("Repository not found: {}", repository_id))?;
-
-        let root_path = repo_record
-            .root_path
-            .ok_or_else(|| anyhow::anyhow!("Repository has no root path: {}", repository_id))?;
-
-        let workflows_dir = std::path::Path::new(&root_path).join(".agents/workflows");
+    ) -> ServerResult<Vec<AutocompleteWorkflow>> {
+        let workflows_dir = root_path.join(".agents/workflows");
         let mut workflows = Vec::new();
 
         if workflows_dir.exists() && workflows_dir.is_dir() {
@@ -416,7 +522,7 @@ impl RepositoryService {
 
                                 let description = Self::extract_workflow_description(&path);
                                 let rel_path = path
-                                    .strip_prefix(&root_path)
+                                    .strip_prefix(root_path)
                                     .map(|p| p.to_string_lossy().to_string())
                                     .unwrap_or_else(|_| path.to_string_lossy().to_string());
 
@@ -461,17 +567,21 @@ impl RepositoryService {
     /// scanned yet), returns an empty list.
     async fn search_workspace_terms_internal(
         &self,
-        repository_id: &str,
+        tenant_ctx: &TenantContext,
+        repo_record: &RepoRecord,
+        root_path: &std::path::Path,
         query: Option<&str>,
         limit: usize,
-    ) -> anyhow::Result<Vec<AutocompleteWorkspaceTerm>> {
+    ) -> ServerResult<Vec<AutocompleteWorkspaceTerm>> {
         let query_str = query.unwrap_or("");
         if query_str.is_empty() {
             return Ok(Vec::new());
         }
 
         // Get or create a cached workspace terms enumerator for this repository
-        let terms_enum = self.get_or_create_workspace_terms_enumerator(repository_id).await?;
+        let terms_enum = self
+            .get_or_create_workspace_terms_enumerator(tenant_ctx, repo_record, root_path)
+            .await?;
 
         let outcome = terms_enum.lookup(query_str, limit);
 
@@ -494,36 +604,22 @@ impl RepositoryService {
     /// and the enumerator persists across multiple autocomplete requests.
     async fn get_or_create_workspace_terms_enumerator(
         &self,
-        repository_id: &str,
-    ) -> anyhow::Result<Arc<dyn WorkspaceTermsEnumerator>> {
+        tenant_ctx: &TenantContext,
+        repo_record: &RepoRecord,
+        root_path: &std::path::Path,
+    ) -> ServerResult<Arc<dyn WorkspaceTermsEnumerator>> {
+        let cache_key = format!("{}:{}", tenant_ctx.tenant_id().as_str(), repo_record.id);
         // First check if we already have a cached enumerator
         {
             let cache = self.workspace_terms_cache.read().unwrap();
-            if let Some(enumerator) = cache.get(repository_id) {
+            if let Some(enumerator) = cache.get(&cache_key) {
                 return Ok(Arc::clone(enumerator));
             }
         }
 
-        // Build a workspace-terms enumerator for this repository. The local
-        // backend keeps the term dictionary in-memory; the server mirrors this
-        // by constructing one on-the-fly from the repository's file index.
-        use ah_core::DatabaseManager;
-        let db_manager = DatabaseManager::with_database((*self.database).clone());
-
-        let repo_record = db_manager
-            .get_repository_by_id(repository_id.parse::<i64>()?)
-            .await
-            .map_err(|e| anyhow::anyhow!("Database error: {}", e))?
-            .ok_or_else(|| anyhow::anyhow!("Repository not found: {}", repository_id))?;
-
-        let root_path = repo_record
-            .root_path
-            .ok_or_else(|| anyhow::anyhow!("Repository has no root path: {}", repository_id))?;
-
         // Build a workspace-terms enumerator from the repository's file list.
-        let root = std::path::PathBuf::from(&root_path);
-        let vcs_repo = ah_repo::VcsRepo::new(&root)
-            .map_err(|e| anyhow::anyhow!("Failed to open repo: {e}"))?;
+        let vcs_repo = ah_repo::VcsRepo::new(root_path)
+            .map_err(|e| ServerError::Internal(format!("Failed to open repo: {e}")))?;
         let files_enum: Arc<dyn WorkspaceFilesEnumerator> = Arc::new(vcs_repo);
         let terms_enum: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
             DefaultWorkspaceTermsEnumerator::new(Arc::clone(&files_enum)),
@@ -532,7 +628,7 @@ impl RepositoryService {
         // Cache the enumerator for future use
         {
             let mut cache = self.workspace_terms_cache.write().unwrap();
-            cache.insert(repository_id.to_string(), Arc::clone(&terms_enum));
+            cache.insert(cache_key, Arc::clone(&terms_enum));
         }
 
         Ok(terms_enum)

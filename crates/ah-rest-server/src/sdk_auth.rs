@@ -9,9 +9,10 @@
 //! narrow SDK allowlist below. Normal REST callers keep using the existing
 //! local/JWT/API-key paths; holding an SDK token never grants full REST access.
 
+use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::state::AppState;
-use ah_local_db::{TaskId, TaskStore, TenantContext};
+use ah_local_db::{TaskId, TaskStore, TenantContext, TenantId};
 use ah_rest_api_contract::FilterQuery;
 use axum::{
     extract::{Request, State},
@@ -31,6 +32,7 @@ const DEFAULT_TOKEN_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdkAuthContext {
     pub task_id: String,
+    pub tenant_id: Option<String>,
     pub subject: String,
     pub role: String,
 }
@@ -43,6 +45,8 @@ pub struct SdkTokenClaims {
     pub scope: String,
     #[serde(rename = "taskId")]
     pub task_id: String,
+    #[serde(rename = "tenantId", skip_serializing_if = "Option::is_none", default)]
+    pub tenant_id: Option<String>,
     pub role: String,
 }
 
@@ -75,12 +79,22 @@ impl SdkTokenIssuer {
 
     /// Mint a manager-scoped SDK token for one task.
     pub fn mint_manager_token(&self, task_id: &str) -> Result<String, ServerError> {
+        self.mint_manager_token_for_tenant(task_id, None)
+    }
+
+    /// Mint a manager-scoped SDK token for one task and tenant.
+    pub fn mint_manager_token_for_tenant(
+        &self,
+        task_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<String, ServerError> {
         let exp = chrono::Utc::now().timestamp() + self.ttl_secs;
         let claims = SdkTokenClaims {
             sub: format!("manager:{task_id}"),
             exp: exp as usize,
             scope: SDK_SCOPE.to_string(),
             task_id: task_id.to_string(),
+            tenant_id: tenant_id.map(str::to_string),
             role: "manager".to_string(),
         };
         encode(
@@ -125,10 +139,20 @@ pub fn manager_sdk_environment(
     task_id: &str,
     sdk_base_url: &str,
 ) -> Result<Vec<(String, String)>, ServerError> {
+    manager_sdk_environment_for_tenant(issuer, task_id, None, sdk_base_url)
+}
+
+/// Build manager SDK environment variables scoped to a tenant.
+pub fn manager_sdk_environment_for_tenant(
+    issuer: &SdkTokenIssuer,
+    task_id: &str,
+    tenant_id: Option<&str>,
+    sdk_base_url: &str,
+) -> Result<Vec<(String, String)>, ServerError> {
     Ok(vec![
         (
             "AH_SDK_TOKEN".to_string(),
-            issuer.mint_manager_token(task_id)?,
+            issuer.mint_manager_token_for_tenant(task_id, tenant_id)?,
         ),
         ("AH_SDK_BASE_URL".to_string(), sdk_base_url.to_string()),
     ])
@@ -165,26 +189,57 @@ pub async fn sdk_auth_middleware(
         Ok(claims) => claims,
         Err(err) => return err.into_response(),
     };
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+        && claims.tenant_id.is_none()
+    {
+        return ServerError::Forbidden(
+            "SDK token is missing tenant scope in multi-tenant mode".to_string(),
+        )
+        .into_response();
+    }
 
-    if let Err(err) = ensure_task_not_terminal(&state, &claims.task_id).await {
+    let tenant_ctx = sdk_tenant_context(&claims).map_err(|err| err.into_response());
+    let tenant_ctx = match tenant_ctx {
+        Ok(tenant_ctx) => tenant_ctx,
+        Err(response) => return response,
+    };
+
+    if let Err(err) = ensure_task_not_terminal(&state, &tenant_ctx, &claims.task_id).await {
         return err.into_response();
     }
 
-    if let Err(err) = authorize_sdk_request(&state, &claims, req.method(), req.uri().path()).await {
+    if let Err(err) =
+        authorize_sdk_request(&state, &tenant_ctx, &claims, req.method(), req.uri().path()).await
+    {
         return err.into_response();
     }
 
+    req.extensions_mut().insert(tenant_ctx);
     req.extensions_mut().insert(SdkAuthContext {
         task_id: claims.task_id,
+        tenant_id: claims.tenant_id,
         subject: claims.sub,
         role: claims.role,
     });
     next.run(req).await
 }
 
-async fn ensure_task_not_terminal(state: &AppState, task_id: &str) -> Result<(), ServerError> {
-    let tenant = TenantContext::default();
-    let store = TaskStore::new(state.db.pool(), &tenant);
+fn sdk_tenant_context(claims: &SdkTokenClaims) -> Result<TenantContext, ServerError> {
+    if let Some(tenant_id) = claims.tenant_id.as_deref() {
+        let tenant_id = TenantId::new(tenant_id.to_string())
+            .map_err(|err| ServerError::Forbidden(format!("SDK token tenant is invalid: {err}")))?;
+        Ok(TenantContext::new(tenant_id))
+    } else {
+        Ok(TenantContext::default())
+    }
+}
+
+async fn ensure_task_not_terminal(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> Result<(), ServerError> {
+    let store = TaskStore::new(state.db.pool(), tenant_ctx);
     let Some(task) = store
         .get(&TaskId(task_id.to_string()))
         .await
@@ -209,6 +264,7 @@ async fn ensure_task_not_terminal(state: &AppState, task_id: &str) -> Result<(),
 
 async fn authorize_sdk_request(
     state: &AppState,
+    tenant_ctx: &TenantContext,
     claims: &SdkTokenClaims,
     method: &Method,
     path: &str,
@@ -235,7 +291,7 @@ async fn authorize_sdk_request(
     }
 
     if let Some((session_id, tail)) = parse_session_path(rest) {
-        if !session_belongs_to_task(state, session_id, &claims.task_id).await? {
+        if !session_belongs_to_task(state, tenant_ctx, session_id, &claims.task_id).await? {
             return Err(ServerError::Forbidden(
                 "SDK token cannot access a session from another task".to_string(),
             ));
@@ -282,18 +338,23 @@ fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerE
 
 async fn session_belongs_to_task(
     state: &AppState,
+    tenant_ctx: &TenantContext,
     session_id: &str,
     task_id: &str,
 ) -> Result<bool, ServerError> {
     let sessions = state
         .session_store
-        .list_sessions(&FilterQuery {
-            status: None,
-            agent: None,
-            project_id: None,
-            tenant_id: None,
-            task_id: Some(task_id.to_string()),
-        })
+        .list_sessions_for_tenant(
+            &FilterQuery {
+                status: None,
+                agent: None,
+                project_id: None,
+                tenant_id: None,
+                task_id: Some(task_id.to_string()),
+            },
+            tenant_ctx.tenant_id().as_ref(),
+            false,
+        )
         .await
         .map_err(|err| ServerError::Internal(format!("failed to list SDK task sessions: {err}")))?;
     Ok(sessions.iter().any(|session| session.id == session_id))

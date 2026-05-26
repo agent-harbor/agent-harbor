@@ -4,10 +4,10 @@
 //! Project and repository management endpoints
 
 use crate::{ServerResult, state::AppState};
-use ah_core::DatabaseManager;
+use ah_local_db::{RepoStore, TenantContext};
 use ah_rest_api_contract::{Project, Repository};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Query, State},
 };
 use std::collections::HashMap;
@@ -31,11 +31,11 @@ pub async fn list_projects(
 /// List repositories
 pub async fn list_repositories(
     State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     Query(_params): Query<HashMap<String, String>>,
 ) -> ServerResult<Json<Vec<Repository>>> {
-    let db_manager = DatabaseManager::with_database((*state.db).clone());
-
-    let repo_records = db_manager.list_repositories().await.map_err(|err| {
+    let repo_store = RepoStore::new(state.db.pool(), &tenant_ctx);
+    let repo_records = repo_store.list().await.map_err(|err| {
         tracing::error!("Failed to list repositories from database: {}", err);
         crate::error::ServerError::Internal("failed to list repositories".into())
     })?;

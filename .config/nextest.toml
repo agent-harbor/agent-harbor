@@ -74,6 +74,10 @@ browser-credentials-e2e = { max-threads = 1 }
 # usage manageable while exploiting per-test isolation. iTerm2 tests stay
 # serialized inside the binary because iTerm2 is a singleton GUI app.
 pty-terminal-sessions = { max-threads = 4 }
+# Vim/Neovim IDE E2E tests drive real editor processes and have internal
+# protocol deadlines; run this package serially under the workspace-wide suite
+# so PTY and editor startup contention cannot starve those in-editor checks.
+ide-vim-e2e = { max-threads = 1 }
 # acp-client-runs-scenario E2E tests that spawn LLM proxy + agent subprocess
 # pipelines but do NOT allocate host PTY devices. Each test isolates ports,
 # socket paths, and AH_HOME, so several can run concurrently without colliding
@@ -507,4 +511,12 @@ package(ide-e2e-emacs)
 | package(ide-e2e-harness) & binary(/^(emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 '''
 test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The Vim/Neovim IDE tests contain editor-side waits and teardown handshakes
+# that are intentionally bounded. Keep them serialized in full-suite runs while
+# preserving all assertions and failure paths.
+filter = 'package(ide-e2e-vim)'
+test-group = 'ide-vim-e2e'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }

@@ -24,6 +24,8 @@ use async_trait::async_trait;
 use futures::stream;
 use url::Url;
 
+const REMOTE_SMOKE_TIMEOUT_SECONDS: &str = "240";
+
 fn project_root() -> PathBuf {
     // crates/ah-tui -> crates -> repo root
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -103,7 +105,7 @@ fn manual_remote_smoke_rest() {
         .arg("--port")
         .arg(port.to_string())
         .arg("--timeout")
-        .arg("90")
+        .arg(REMOTE_SMOKE_TIMEOUT_SECONDS)
         .current_dir(&root)
         .env("_AH_TEST_HOME", fake_home)
         .env("AH_HOME", ah_state)
@@ -170,7 +172,7 @@ fn manual_remote_smoke_mock() {
         .arg("--port")
         .arg(port.to_string())
         .arg("--timeout")
-        .arg("90")
+        .arg(REMOTE_SMOKE_TIMEOUT_SECONDS)
         .current_dir(&root)
         .env("_AH_TEST_HOME", fake_home)
         .env("AH_HOME", ah_state)

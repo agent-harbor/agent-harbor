@@ -3,15 +3,17 @@
 
 //! User preferences endpoints
 //!
-//! Stores per-user preferences in a local JSON file at
-//! `~/.config/agent-harbor/preferences.json`. For the platform (multi-user)
-//! version this would be backed by a database table keyed on tenant/user id;
-//! the file-based approach is sufficient for the single-user local mode.
+//! Stores user preferences in local JSON files. Single-user mode keeps the
+//! legacy `~/.config/agent-harbor/preferences.json` location, while
+//! multi-tenant mode scopes files by tenant ID.
 
 use crate::ServerResult;
+use crate::config::{DeploymentMode, ServerConfig};
 use crate::error::ServerError;
+use crate::state::AppState;
+use ah_local_db::TenantContext;
 use ah_rest_api_contract::{UpdatePreferencesRequest, UserPreferences, UserVoicePreferences};
-use axum::Json;
+use axum::{Extension, Json, extract::State};
 use std::path::PathBuf;
 
 const PREFERENCES_PATH_ENV: &str = "AH_USER_PREFERENCES_PATH";
@@ -21,7 +23,7 @@ const PREFERENCES_PATH_ENV: &str = "AH_USER_PREFERENCES_PATH";
 /// Uses the `dirs` crate to locate the platform config directory
 /// (`~/.config` on Linux/macOS, `%APPDATA%` on Windows) and appends
 /// `agent-harbor/preferences.json`.
-fn preferences_path() -> Result<PathBuf, ServerError> {
+fn single_user_preferences_path() -> Result<PathBuf, ServerError> {
     if let Some(path) = std::env::var_os(PREFERENCES_PATH_ENV) {
         return Ok(PathBuf::from(path));
     }
@@ -32,10 +34,46 @@ fn preferences_path() -> Result<PathBuf, ServerError> {
     Ok(config_dir.join("agent-harbor").join("preferences.json"))
 }
 
+fn multi_tenant_preferences_path(
+    config: &ServerConfig,
+    tenant_ctx: &TenantContext,
+) -> Result<PathBuf, ServerError> {
+    let storage_root = if let Some(recordings_dir) = &config.recordings_dir {
+        recordings_dir.join("user-preferences")
+    } else if let Some(path) = std::env::var_os(PREFERENCES_PATH_ENV) {
+        let path = PathBuf::from(path);
+        path.parent()
+            .map(|parent| parent.join("tenant-preferences"))
+            .unwrap_or_else(|| PathBuf::from(".ah").join("tenant-preferences"))
+    } else {
+        std::env::current_dir()
+            .map_err(|e| {
+                ServerError::Internal(format!("Unable to determine current directory: {e}"))
+            })?
+            .join(".ah")
+            .join("user-preferences")
+    };
+
+    Ok(storage_root.join(tenant_ctx.tenant_id().as_str()).join("preferences.json"))
+}
+
+fn preferences_path(
+    config: &ServerConfig,
+    tenant_ctx: &TenantContext,
+) -> Result<PathBuf, ServerError> {
+    match config.deployment_mode {
+        DeploymentMode::SingleUser => single_user_preferences_path(),
+        DeploymentMode::MultiTenant => multi_tenant_preferences_path(config, tenant_ctx),
+    }
+}
+
 /// Read the current preferences from disk, returning defaults when the file
 /// does not yet exist.
-fn read_preferences() -> Result<UserPreferences, ServerError> {
-    let path = preferences_path()?;
+fn read_preferences(
+    config: &ServerConfig,
+    tenant_ctx: &TenantContext,
+) -> Result<UserPreferences, ServerError> {
+    let path = preferences_path(config, tenant_ctx)?;
     if !path.exists() {
         return Ok(UserPreferences::default());
     }
@@ -47,8 +85,12 @@ fn read_preferences() -> Result<UserPreferences, ServerError> {
 }
 
 /// Write preferences to disk, creating the parent directory if necessary.
-fn write_preferences(prefs: &UserPreferences) -> Result<(), ServerError> {
-    let path = preferences_path()?;
+fn write_preferences(
+    config: &ServerConfig,
+    tenant_ctx: &TenantContext,
+    prefs: &UserPreferences,
+) -> Result<(), ServerError> {
+    let path = preferences_path(config, tenant_ctx)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             ServerError::Internal(format!("Failed to create preferences directory: {}", e))
@@ -118,8 +160,11 @@ fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) 
         (status = 200, description = "Current user preferences", body = UserPreferences)
     )
 )]
-pub async fn get_preferences() -> ServerResult<Json<UserPreferences>> {
-    let prefs = read_preferences()?;
+pub async fn get_preferences(
+    State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+) -> ServerResult<Json<UserPreferences>> {
+    let prefs = read_preferences(&state.config, &tenant_ctx)?;
     Ok(Json(prefs))
 }
 
@@ -137,12 +182,14 @@ pub async fn get_preferences() -> ServerResult<Json<UserPreferences>> {
     )
 )]
 pub async fn update_preferences(
+    State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     Json(body): Json<UpdatePreferencesRequest>,
 ) -> ServerResult<Json<UserPreferences>> {
-    let mut existing = read_preferences()?;
+    let mut existing = read_preferences(&state.config, &tenant_ctx)?;
     merge_preferences(&mut existing, body.preferences);
 
-    write_preferences(&existing)?;
+    write_preferences(&state.config, &tenant_ctx, &existing)?;
     Ok(Json(existing))
 }
 

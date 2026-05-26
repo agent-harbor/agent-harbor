@@ -299,6 +299,48 @@ fn test_absolute_path_outside_allowed_dirs_blocked() {
     }
 }
 
+/// Verifies that sibling paths sharing the same string prefix are blocked.
+///
+/// A raw `starts_with` check would treat `/allowed/workspace-evil` as being
+/// under `/allowed/workspace`. The validator must compare path components so
+/// only the exact prefix or real descendants are accepted.
+///
+/// @tag security
+/// @tag rest-api
+/// @tag integration
+#[test]
+fn test_workspace_prefix_boundary_attack_blocked() {
+    let config = config_with_abs_prefixes(vec!["/allowed/workspace"]);
+
+    for valid_path in [
+        abs("/allowed/workspace"),
+        abs("/allowed/workspace/project"),
+        abs("/allowed/workspace/project/src"),
+    ] {
+        let result = validate_workspace_path(&valid_path, &config);
+        assert!(
+            result.is_ok(),
+            "Legitimate workspace path '{}' should be accepted: {:?}",
+            valid_path,
+            result
+        );
+    }
+
+    for attack_path in [
+        abs("/allowed/workspace-evil"),
+        abs("/allowed/workspace-evil/secret"),
+        abs("/allowed/workspace_evil"),
+        abs("/allowed/workspace2/project"),
+    ] {
+        let result = validate_workspace_path(&attack_path, &config);
+        assert!(
+            result.is_err(),
+            "Sibling path '{}' must not be accepted just because it shares the allowed prefix string",
+            attack_path
+        );
+    }
+}
+
 /// Verifies that null byte injection attacks are handled.
 ///
 /// Null byte injection is a technique where attackers insert null bytes (\0)
@@ -899,15 +941,9 @@ fn test_empty_prefix_list_rejects_all() {
 
 /// Verifies that paths with trailing slashes are handled correctly.
 ///
-/// Note: Path normalization in Rust's std::path removes trailing slashes,
-/// so the normalized path "/allowed/workspace/" becomes "/allowed/workspace".
-/// This means prefix matching must account for this behavior:
-/// - Prefix "/allowed/workspace" will match normalized path "/allowed/workspace"
-/// - Prefix "/allowed/workspace/" will NOT match normalized path "/allowed/workspace"
-///   (because the normalized path doesn't start with the prefix string)
-///
-/// The current implementation uses string `starts_with`, so trailing slashes
-/// in the prefix configuration matter.
+/// Path normalization in Rust's `std::path` removes trailing slashes. The
+/// validator normalizes both the workspace path and the configured prefix, so
+/// a trailing slash in configuration does not change the security boundary.
 ///
 /// @tag security
 /// @tag rest-api
@@ -941,16 +977,13 @@ fn test_trailing_slash_handling() {
         );
     }
 
-    // Note: Prefix WITH trailing slash has quirky behavior due to normalization.
-    // The path "/allowed/workspace/" normalizes to "/allowed/workspace" (no trailing slash),
-    // which does NOT start with "/allowed/workspace/" (with trailing slash).
-    // This is documented here as expected behavior - users should NOT use trailing
-    // slashes in their prefix configuration.
+    // Prefix WITH trailing slash should behave the same after normalization.
     let config_with_slash = config_with_abs_prefixes(vec!["/allowed/workspace/"]);
 
-    // These paths, after normalization, start with the prefix + separator
     let paths_with_subdir: Vec<String> = vec![
-        "/allowed/workspace/project",  // normalizes to prefix + sep + "project"
+        "/allowed/workspace",
+        "/allowed/workspace/",
+        "/allowed/workspace/project", // normalizes to prefix + sep + "project"
         "/allowed/workspace/project/", // normalizes to prefix + sep + "project"
     ]
     .into_iter()
@@ -969,20 +1002,12 @@ fn test_trailing_slash_handling() {
         );
     }
 
-    // The exact workspace path with trailing slash will NOT match
-    // because normalized it loses the trailing slash and doesn't start with prefix+sep
-    // This is a known quirk - document it rather than change the test
-    let trailing = abs("/allowed/workspace/");
-    let result = validate_workspace_path(&trailing, &config_with_slash);
-    // This actually FAILS to match due to normalization - document this edge case
+    let sibling = abs("/allowed/workspace-evil");
+    let result = validate_workspace_path(&sibling, &config_with_slash);
     assert!(
         result.is_err(),
-        "Note: '{}' normalized to '{}' doesn't match prefix '{}{}' - \
-         this is expected behavior. Use prefixes WITHOUT trailing slashes.",
-        trailing,
-        abs("/allowed/workspace"),
-        abs("/allowed/workspace"),
-        sep,
+        "Trailing-slash prefix must still reject sibling directory '{}'",
+        sibling
     );
 }
 

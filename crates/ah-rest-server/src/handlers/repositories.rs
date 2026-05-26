@@ -3,14 +3,15 @@
 
 //! Repository-related handlers
 
-use crate::error::{ServerError, ServerResult};
+use crate::error::ServerResult;
 use crate::services::RepositoryService;
 use crate::state::AppState;
+use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
     AutocompleteQuery, AutocompleteResponse, BranchInfo, RepositoryBranchesResponse,
     RepositoryFile, RepositoryFilesResponse,
 };
-use axum::{Json, extract::Path, extract::Query, extract::State};
+use axum::{Extension, Json, extract::Path, extract::Query, extract::State};
 
 /// Get branches for a repository
 #[utoipa::path(
@@ -27,19 +28,12 @@ use axum::{Json, extract::Path, extract::Query, extract::State};
 )]
 pub async fn get_repository_branches(
     State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     Path(repository_id): Path<String>,
 ) -> ServerResult<Json<RepositoryBranchesResponse>> {
     let repository_service = RepositoryService::new(state.db.clone());
 
-    let branches =
-        repository_service.get_repository_branches(&repository_id).await.map_err(|e| {
-            tracing::error!(
-                "Failed to get branches for repository {}: {}",
-                repository_id,
-                e
-            );
-            ServerError::Internal("Failed to get repository branches".to_string())
-        })?;
+    let branches = repository_service.get_repository_branches(&tenant_ctx, &repository_id).await?;
 
     let response = RepositoryBranchesResponse {
         repository_id: repository_id.clone(),
@@ -71,18 +65,12 @@ pub async fn get_repository_branches(
 )]
 pub async fn get_repository_files(
     State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     Path(repository_id): Path<String>,
 ) -> ServerResult<Json<RepositoryFilesResponse>> {
     let repository_service = RepositoryService::new(state.db.clone());
 
-    let files = repository_service.get_repository_files(&repository_id).await.map_err(|e| {
-        tracing::error!(
-            "Failed to get files for repository {}: {}",
-            repository_id,
-            e
-        );
-        ServerError::Internal("Failed to get repository files".to_string())
-    })?;
+    let files = repository_service.get_repository_files(&tenant_ctx, &repository_id).await?;
 
     let response = RepositoryFilesResponse {
         repository_id: repository_id.clone(),
@@ -120,6 +108,7 @@ pub async fn get_repository_files(
 )]
 pub async fn autocomplete(
     State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     Path(repository_id): Path<String>,
     Query(query): Query<AutocompleteQuery>,
 ) -> ServerResult<Json<AutocompleteResponse>> {
@@ -138,6 +127,7 @@ pub async fn autocomplete(
 
     let response = repository_service
         .autocomplete(
+            &tenant_ctx,
             &repository_id,
             query_str,
             include_files,
@@ -149,15 +139,7 @@ pub async fn autocomplete(
             query.current_path.as_deref(),
             limit,
         )
-        .await
-        .map_err(|e| {
-            tracing::error!(
-                "Failed to get autocomplete for repository {}: {}",
-                repository_id,
-                e
-            );
-            ServerError::Internal("Failed to get autocomplete results".to_string())
-        })?;
+        .await?;
 
     Ok(Json(response))
 }

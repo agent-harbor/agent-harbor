@@ -4,6 +4,7 @@
 //! Editor-support REST extensions for branch change manifests and dirty-buffer stash.
 
 use crate::error::{ServerError, ServerResult};
+use crate::handlers::agentfs::require_agentfs_branch_access;
 use crate::handlers::file_content::raw_file_response;
 use crate::state::AppState;
 use ah_local_db::{SessionStore as DbSessionStore, TaskId, TaskStore, TenantContext};
@@ -135,6 +136,8 @@ pub async fn sandbox_diff(
     Query(query): Query<SandboxDiffQuery>,
 ) -> ServerResult<Json<SandboxRetargetResponse>> {
     resolve_editor_scope(&tenant_ctx, &state, &id).await?;
+    require_agentfs_branch_access(&state, &tenant_ctx, &query.from)?;
+    require_agentfs_branch_access(&state, &tenant_ctx, &query.to)?;
 
     Ok(Json(branch_change_manifest(
         &state,
@@ -276,13 +279,17 @@ async fn resolve_editor_scope(
     if let Some(task) = task_store.get(&TaskId::from_string(id)).await? {
         let sessions = state
             .session_store
-            .list_sessions(&FilterQuery {
-                status: None,
-                agent: None,
-                project_id: None,
-                tenant_id: None,
-                task_id: Some(id.to_string()),
-            })
+            .list_sessions_for_tenant(
+                &FilterQuery {
+                    status: None,
+                    agent: None,
+                    project_id: None,
+                    tenant_id: None,
+                    task_id: Some(id.to_string()),
+                },
+                tenant_ctx.tenant_id().as_ref(),
+                false,
+            )
             .await
             .map_err(|err| ServerError::Internal(format!("failed to list task sessions: {err}")))?;
         let workspace_path = task
@@ -297,7 +304,10 @@ async fn resolve_editor_scope(
         });
     }
 
-    let internal_session = state.session_store.get_session(id).await?;
+    let internal_session = state
+        .session_store
+        .get_session_for_tenant(id, tenant_ctx.tenant_id().as_ref(), false)
+        .await?;
     let db_session_store = DbSessionStore::new(state.db.pool(), tenant_ctx);
     let db_session = db_session_store.get(id).await?;
 

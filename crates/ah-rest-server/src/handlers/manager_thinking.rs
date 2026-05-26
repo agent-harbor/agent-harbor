@@ -437,6 +437,7 @@ pub async fn get_voice_descriptors() -> Json<ManagerVoiceDescriptorsResponse> {
 }
 
 pub async fn spawn_thinking_assistant(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Json(request): Json<SpawnThinkingAssistantRequest>,
 ) -> ServerResult<Json<ThinkingAssistantResponse>> {
@@ -491,6 +492,7 @@ pub async fn spawn_thinking_assistant(
     );
     let assistant = ManagerThinkingAssistant {
         assistant_id: uuid::Uuid::new_v4().to_string(),
+        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
         call_id: call_id.to_string(),
         task_id,
         source: request.source.unwrap_or_else(|| "voice-call".to_string()),
@@ -521,11 +523,15 @@ pub async fn spawn_thinking_assistant(
 }
 
 pub async fn get_thinking_assistant(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(assistant_id): Path<String>,
 ) -> ServerResult<Json<ThinkingAssistantResponse>> {
-    let assistant =
-        state.manager_thinking_assistants.get(&assistant_id).await.ok_or_else(|| {
+    let assistant = state
+        .manager_thinking_assistants
+        .get_for_tenant(tenant_ctx.tenant_id().as_str(), &assistant_id)
+        .await
+        .ok_or_else(|| {
             ServerError::NotFound(format!("thinking assistant {assistant_id} was not found"))
         })?;
     Ok(Json(assistant_response(&assistant, now_ms())))
@@ -543,8 +549,11 @@ pub async fn post_thinking_report(
             "summary must not be empty".to_string(),
         ));
     }
-    let assistant =
-        state.manager_thinking_assistants.get(&assistant_id).await.ok_or_else(|| {
+    let assistant = state
+        .manager_thinking_assistants
+        .get_for_tenant(tenant_ctx.tenant_id().as_str(), &assistant_id)
+        .await
+        .ok_or_else(|| {
             ServerError::NotFound(format!("thinking assistant {assistant_id} was not found"))
         })?;
 
@@ -563,7 +572,12 @@ pub async fn post_thinking_report(
     };
     let assistant = state
         .manager_thinking_assistants
-        .append_report(&assistant_id, report, now_ms)
+        .append_report_for_tenant(
+            tenant_ctx.tenant_id().as_str(),
+            &assistant_id,
+            report,
+            now_ms,
+        )
         .await
         .ok_or_else(|| {
             ServerError::NotFound(format!("thinking assistant {assistant_id} was not found"))
@@ -577,8 +591,11 @@ pub async fn post_thinking_intervention(
     Path(assistant_id): Path<String>,
     Json(request): Json<ThinkingAssistantInterventionRequest>,
 ) -> ServerResult<Json<InterventionAttemptResponse>> {
-    let assistant =
-        state.manager_thinking_assistants.get(&assistant_id).await.ok_or_else(|| {
+    let assistant = state
+        .manager_thinking_assistants
+        .get_for_tenant(tenant_ctx.tenant_id().as_str(), &assistant_id)
+        .await
+        .ok_or_else(|| {
             ServerError::NotFound(format!("thinking assistant {assistant_id} was not found"))
         })?;
     let now = now_ms();
@@ -639,7 +656,12 @@ pub async fn post_thinking_intervention(
     };
     let assistant = state
         .manager_thinking_assistants
-        .append_intervention(&assistant_id, intervention.clone(), now)
+        .append_intervention_for_tenant(
+            tenant_ctx.tenant_id().as_str(),
+            &assistant_id,
+            intervention.clone(),
+            now,
+        )
         .await
         .ok_or_else(|| {
             ServerError::NotFound(format!("thinking assistant {assistant_id} was not found"))
