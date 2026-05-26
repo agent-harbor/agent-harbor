@@ -1665,9 +1665,10 @@ mod tests {
             .status();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut alive = true;
+        #[cfg(windows)]
+        let mut server_alive_after_deadline = true;
         while std::time::Instant::now() < deadline {
-            alive = new_tmux_command()
+            let alive = new_tmux_command()
                 .args(["-L", socket, "has-session"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1676,6 +1677,10 @@ mod tests {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if !alive {
+                #[cfg(windows)]
+                {
+                    server_alive_after_deadline = false;
+                }
                 break;
             }
             thread::sleep(Duration::from_millis(50));
@@ -1690,7 +1695,7 @@ mod tests {
         // taskkill /T /F walks the full process tree rooted at the captured
         // server PID and terminates it forcefully.
         #[cfg(windows)]
-        if alive {
+        if server_alive_after_deadline {
             if let Some(pid) = server_pid {
                 let _ = std::process::Command::new("taskkill")
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
