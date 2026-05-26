@@ -53,6 +53,8 @@ use super::error_map::{
     STATUS_DAEMON_UNREACHABLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
     posix_errno_to_ntstatus,
 };
+use super::log::{Outcome, log_hook_str};
+use super::skiplist::is_path_skipped_normalized;
 
 // ─── NT-API types ───────────────────────────────────────────────────────────
 //
@@ -206,6 +208,32 @@ fn object_attributes_path(oa: *const OBJECT_ATTRIBUTES) -> Option<String> {
     }
 }
 
+/// Returns true if the NT-form path matches the shim's hard skip-list.
+/// Strips the `\??\` NT-namespace prefix before consulting the skip-list
+/// so the patterns documented in `windows::skiplist` (which target
+/// Win32-style paths) match consistently.
+fn nt_should_skip_path(raw: &str) -> bool {
+    // Strip the NT-namespace prefix `\??\` for skip-list lookup.  The
+    // skip-list patterns are keyed against either Win32-form pipe
+    // paths (`\\.\pipe\…`) or the `\Device\NamedPipe\…` device form;
+    // an NT-API call against a pipe arrives as e.g.
+    // `\??\pipe\foo` or `\Device\NamedPipe\foo` — both already on the
+    // skip-list.  After stripping, basename matching still works for
+    // DLL names regardless of namespace prefix.
+    let stripped = raw
+        .strip_prefix(r"\??\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .unwrap_or(raw);
+    let normalised = stripped.replace('/', "\\").to_lowercase();
+    if is_path_skipped_normalized(&normalised) {
+        return true;
+    }
+    // Also check the original (non-stripped) form so `\??\pipe\foo` and
+    // `\Device\NamedPipe\…` resolve through the prefix patterns.
+    let raw_normalised = raw.replace('/', "\\").to_lowercase();
+    is_path_skipped_normalized(&raw_normalised)
+}
+
 /// Convert NT DesiredAccess + CreateDisposition + CreateOptions to the
 /// POSIX flags the daemon's `FdOpen` handler understands.
 pub(crate) fn nt_to_posix_flags(
@@ -297,7 +325,14 @@ unsafe fn write_iosb(iosb: *mut IO_STATUS_BLOCK, status: NTSTATUS, information: 
 
 /// Forward an open to the daemon and write the resulting HANDLE into
 /// `*FileHandle`. Returns the NTSTATUS the hook should hand back.
+///
+/// `api` is the NT-API name label used in the structured log channel
+/// (e.g. `"NtCreateFile"`, `"NtOpenFile"`).  `raw_path` is the path
+/// the application passed in the OBJECT_ATTRIBUTES (typically NT-form
+/// `\??\C:\…`); `abs_path` is the canonicalised workspace-absolute form.
 unsafe fn nt_fd_open_via_daemon(
+    api: &'static str,
+    raw_path: &str,
     file_handle: *mut HANDLE,
     iosb: *mut IO_STATUS_BLOCK,
     abs_path: &str,
@@ -306,6 +341,7 @@ unsafe fn nt_fd_open_via_daemon(
     create_options: u32,
 ) -> NTSTATUS {
     if file_handle.is_null() {
+        log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(STATUS_INVALID_PARAMETER as u32));
         write_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
         return STATUS_INVALID_PARAMETER;
     }
@@ -322,14 +358,17 @@ unsafe fn nt_fd_open_via_daemon(
             // from the daemon which one happened, so we report FILE_OPENED
             // (1) — most callers don't inspect this for path-based opens.
             write_iosb(iosb, STATUS_SUCCESS, 1);
+            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
             STATUS_SUCCESS
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
             let status = daemon_error_to_ntstatus(resp);
+            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(status as u32));
             write_iosb(iosb, status, 0);
             status
         }
         Some(Ok(_)) => {
+            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(STATUS_UNSUCCESSFUL as u32));
             write_iosb(iosb, STATUS_UNSUCCESSFUL, 0);
             STATUS_UNSUCCESSFUL
         }
@@ -337,6 +376,7 @@ unsafe fn nt_fd_open_via_daemon(
             // Daemon unreachable / transport failure. Per AgentFS.md
             // :127-134 we MUST NOT fall back to real ntdll — return an
             // error.
+            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32));
             write_iosb(iosb, STATUS_DAEMON_UNREACHABLE, 0);
             STATUS_DAEMON_UNREACHABLE
         }
@@ -373,14 +413,27 @@ stackable_hooks::hook! {
             }
         };
 
+        // Hard skip-list: named-pipe paths, the shim's own DLL, MSYS2
+        // runtime DLLs.  See windows::skiplist for rationale.  Critical
+        // for the MSYS2-loader case: bash's loader maps msys-2.0.dll via
+        // NtCreateFile at startup — if the shim forwarded that to the
+        // daemon (which can't service it), bash would fail with "error
+        // while loading shared libraries" before printing its prompt.
+        if nt_should_skip_path(&raw_path) {
+            log_hook_str("NtCreateFile", Some(&raw_path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(
+                FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+                CreateOptions, EaBuffer, EaLength
+            );
+        }
+
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
             None => {
                 // Out-of-scope path. Pass through — the shim only mediates
                 // the workspace.
-                super::log(&format!(
-                    "NtCreateFile: out-of-scope path={} — passthrough", raw_path
-                ));
+                log_hook_str("NtCreateFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                     AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
@@ -389,14 +442,10 @@ stackable_hooks::hook! {
             }
         };
 
-        super::log(&format!(
-            "NtCreateFile: path={} access=0x{:x} disposition={} options=0x{:x}",
-            abs_path, DesiredAccess, CreateDisposition, CreateOptions
-        ));
-
         let _ = (AllocationSize, FileAttributes, ShareAccess, EaBuffer, EaLength);
 
         nt_fd_open_via_daemon(
+            "NtCreateFile", &raw_path,
             FileHandle, IoStatusBlock, &abs_path,
             DesiredAccess, CreateDisposition, CreateOptions,
         )
@@ -422,12 +471,18 @@ stackable_hooks::hook! {
             }
         };
 
+        if nt_should_skip_path(&raw_path) {
+            log_hook_str("NtOpenFile", Some(&raw_path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(
+                FileHandle, DesiredAccess, ObjectAttributes,
+                IoStatusBlock, ShareAccess, OpenOptions
+            );
+        }
+
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
             None => {
-                super::log(&format!(
-                    "NtOpenFile: out-of-scope path={} — passthrough", raw_path
-                ));
+                log_hook_str("NtOpenFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     FileHandle, DesiredAccess, ObjectAttributes,
                     IoStatusBlock, ShareAccess, OpenOptions
@@ -435,16 +490,12 @@ stackable_hooks::hook! {
             }
         };
 
-        super::log(&format!(
-            "NtOpenFile: path={} access=0x{:x} options=0x{:x}",
-            abs_path, DesiredAccess, OpenOptions
-        ));
-
         let _ = ShareAccess;
 
         // NtOpenFile is by definition an open-existing (no FILE_CREATE
         // disposition), so map it to FILE_OPEN.
         nt_fd_open_via_daemon(
+            "NtOpenFile", &raw_path,
             FileHandle, IoStatusBlock, &abs_path,
             DesiredAccess, FILE_OPEN, OpenOptions,
         )
@@ -455,15 +506,34 @@ stackable_hooks::hook! {
 /// `(NTSTATUS, Option<StatData>)` — on success the stat snapshot is in the
 /// second element; on error the second element is None and the NTSTATUS
 /// carries the failure code.
+///
+/// Emits a structured log line under the calling API's name; the caller
+/// is responsible only for filling the result struct (`FILE_BASIC_INFORMATION`
+/// vs `FILE_NETWORK_OPEN_INFORMATION`).
 unsafe fn nt_query_attrs_via_daemon(
+    api: &'static str,
+    raw_path: &str,
     abs_path: &str,
 ) -> (NTSTATUS, Option<agentfs_proto::messages::StatData>) {
     let request = Request::stat(abs_path.to_string());
     match send_daemon_request(request) {
-        Some(Ok(Response::Stat(stat_resp))) => (STATUS_SUCCESS, Some(stat_resp.stat)),
-        Some(Ok(ref resp @ Response::Error(_))) => (daemon_error_to_ntstatus(resp), None),
-        Some(Ok(_)) => (STATUS_UNSUCCESSFUL, None),
-        Some(Err(_)) | None => (STATUS_DAEMON_UNREACHABLE, None),
+        Some(Ok(Response::Stat(stat_resp))) => {
+            log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Ok);
+            (STATUS_SUCCESS, Some(stat_resp.stat))
+        }
+        Some(Ok(ref resp @ Response::Error(_))) => {
+            let status = daemon_error_to_ntstatus(resp);
+            log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Error(status as u32));
+            (status, None)
+        }
+        Some(Ok(_)) => {
+            log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Error(STATUS_UNSUCCESSFUL as u32));
+            (STATUS_UNSUCCESSFUL, None)
+        }
+        Some(Err(_)) | None => {
+            log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32));
+            (STATUS_DAEMON_UNREACHABLE, None)
+        }
     }
 }
 
@@ -490,18 +560,25 @@ stackable_hooks::hook! {
             None => return stackable_hooks::call_next!(ObjectAttributes, FileInformation),
         };
 
+        if nt_should_skip_path(&raw_path) {
+            log_hook_str("NtQueryAttributesFile", Some(&raw_path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(ObjectAttributes, FileInformation);
+        }
+
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(ObjectAttributes, FileInformation),
+            None => {
+                log_hook_str("NtQueryAttributesFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
+                return stackable_hooks::call_next!(ObjectAttributes, FileInformation);
+            }
         };
 
-        super::log(&format!("NtQueryAttributesFile: path={}", abs_path));
-
         if FileInformation.is_null() {
+            log_hook_str("NtQueryAttributesFile", Some(&raw_path), Some(&abs_path), "Stat", Outcome::Error(STATUS_INVALID_PARAMETER as u32));
             return STATUS_INVALID_PARAMETER;
         }
 
-        let (status, maybe_stat) = nt_query_attrs_via_daemon(&abs_path);
+        let (status, maybe_stat) = nt_query_attrs_via_daemon("NtQueryAttributesFile", &raw_path, &abs_path);
         if let Some(stat) = maybe_stat {
             unsafe { fill_basic_info(&mut *FileInformation, &stat); }
             STATUS_SUCCESS
@@ -521,18 +598,25 @@ stackable_hooks::hook! {
             None => return stackable_hooks::call_next!(ObjectAttributes, FileInformation),
         };
 
+        if nt_should_skip_path(&raw_path) {
+            log_hook_str("NtQueryFullAttributesFile", Some(&raw_path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(ObjectAttributes, FileInformation);
+        }
+
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(ObjectAttributes, FileInformation),
+            None => {
+                log_hook_str("NtQueryFullAttributesFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
+                return stackable_hooks::call_next!(ObjectAttributes, FileInformation);
+            }
         };
 
-        super::log(&format!("NtQueryFullAttributesFile: path={}", abs_path));
-
         if FileInformation.is_null() {
+            log_hook_str("NtQueryFullAttributesFile", Some(&raw_path), Some(&abs_path), "Stat", Outcome::Error(STATUS_INVALID_PARAMETER as u32));
             return STATUS_INVALID_PARAMETER;
         }
 
-        let (status, maybe_stat) = nt_query_attrs_via_daemon(&abs_path);
+        let (status, maybe_stat) = nt_query_attrs_via_daemon("NtQueryFullAttributesFile", &raw_path, &abs_path);
         if let Some(stat) = maybe_stat {
             unsafe {
                 let out = &mut *FileInformation;

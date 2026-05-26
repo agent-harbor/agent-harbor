@@ -34,6 +34,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::error_map::{ERROR_GEN_FAILURE, posix_errno_to_win32};
+use super::log::{Outcome, log_hook_str};
+use super::skiplist::is_path_skipped_normalized;
 
 // ─── Win32 constants ─────────────────────────────────────────────────────────
 
@@ -147,12 +149,29 @@ fn workspace_path(input: &str) -> Option<String> {
     super::workspace_absolute(input)
 }
 
+/// Returns true if `path` matches the shim's hard skip-list and the
+/// hook should pass through to the real OS API immediately, BEFORE any
+/// workspace-membership check.  See `windows::skiplist` for the full
+/// rationale.  Lowercase + backslash normalisation is applied here so
+/// each hook just needs the original string.
+fn should_skip_path(path: &str) -> bool {
+    let normalised = path.replace('/', "\\").to_lowercase();
+    is_path_skipped_normalized(&normalised)
+}
+
 // ─── Open / Create ───────────────────────────────────────────────────────────
 
 /// Shared core of the FdOpen-via-daemon flow. Returns the HANDLE the hook
 /// should hand back to the caller, or `INVALID_HANDLE_VALUE` after setting
 /// the appropriate `SetLastError` value.
+///
+/// `api` is the API-name label used in the structured log channel — pass
+/// `"CreateFileW"`, `"CreateFile2"`, etc.  `raw_path` is the path the
+/// application originally provided (pre-canonicalisation); `abs_path` is
+/// the workspace-absolute form the daemon will consume.
 unsafe fn fd_open_via_daemon(
+    api: &'static str,
+    raw_path: &str,
     abs_path: &str,
     desired_access: u32,
     creation_disposition: u32,
@@ -161,20 +180,25 @@ unsafe fn fd_open_via_daemon(
     let request = Request::fd_open(abs_path.to_string(), posix_flags, 0o644);
     match send_daemon_request(request) {
         Some(Ok(Response::FdOpenWindows(resp))) => {
+            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
             // The daemon transferred ownership of the HANDLE into our process
             // via DuplicateHandle; cast back to HANDLE and return.
             resp.handle as usize as HANDLE
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
-            set_last_error(daemon_error_to_win32(resp));
+            let code = daemon_error_to_win32(resp);
+            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(code));
+            set_last_error(code);
             INVALID_HANDLE_VALUE
         }
         Some(Ok(_)) => {
+            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(ERROR_GEN_FAILURE));
             // Unexpected response variant; treat as error.
             set_last_error(ERROR_GEN_FAILURE);
             INVALID_HANDLE_VALUE
         }
         Some(Err(_)) | None => {
+            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(ERROR_GEN_FAILURE));
             // Daemon unreachable or transport failure. Per AgentFS.md:127-134,
             // NEVER fall back to the unhooked CreateFileW — fail the call.
             set_last_error(ERROR_GEN_FAILURE);
@@ -204,15 +228,25 @@ stackable_hooks::hook! {
             }
         };
 
+        // Hard skip-list: pipe paths, the shim's own DLL, MSYS2 runtime
+        // DLLs.  These MUST pass through to the real CreateFileW BEFORE
+        // any workspace check — see windows::skiplist module docs.
+        if should_skip_path(&path) {
+            log_hook_str("CreateFileW", Some(&path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(
+                lpFileName, dwDesiredAccess, dwShareMode,
+                lpSecurityAttributes, dwCreationDisposition,
+                dwFlagsAndAttributes, hTemplateFile
+            );
+        }
+
         let abs_path = match workspace_path(&path) {
             Some(p) => p,
             None => {
                 // Path outside the workspace: pass through to the real
                 // CreateFileW (this is the only legitimate passthrough — the
                 // shim mediates the workspace, not unrelated paths).
-                super::log(&format!(
-                    "CreateFileW: out-of-scope path={} — passthrough", path
-                ));
+                log_hook_str("CreateFileW", Some(&path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     lpFileName, dwDesiredAccess, dwShareMode,
                     lpSecurityAttributes, dwCreationDisposition,
@@ -221,12 +255,7 @@ stackable_hooks::hook! {
             }
         };
 
-        super::log(&format!(
-            "CreateFileW: path={} access=0x{:x} disposition={}",
-            abs_path, dwDesiredAccess, dwCreationDisposition
-        ));
-
-        fd_open_via_daemon(&abs_path, dwDesiredAccess, dwCreationDisposition)
+        fd_open_via_daemon("CreateFileW", &path, &abs_path, dwDesiredAccess, dwCreationDisposition)
     }
 }
 
@@ -248,9 +277,18 @@ stackable_hooks::hook! {
             }
         };
 
+        if should_skip_path(&path) {
+            log_hook_str("CreateFile2", Some(&path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(
+                lpFileName, dwDesiredAccess, dwShareMode,
+                dwCreationDisposition, pCreateExParams
+            );
+        }
+
         let abs_path = match workspace_path(&path) {
             Some(p) => p,
             None => {
+                log_hook_str("CreateFile2", Some(&path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     lpFileName, dwDesiredAccess, dwShareMode,
                     dwCreationDisposition, pCreateExParams
@@ -258,12 +296,7 @@ stackable_hooks::hook! {
             }
         };
 
-        super::log(&format!(
-            "CreateFile2: path={} access=0x{:x} disposition={}",
-            abs_path, dwDesiredAccess, dwCreationDisposition
-        ));
-
-        fd_open_via_daemon(&abs_path, dwDesiredAccess, dwCreationDisposition)
+        fd_open_via_daemon("CreateFile2", &path, &abs_path, dwDesiredAccess, dwCreationDisposition)
     }
 }
 
@@ -282,17 +315,26 @@ stackable_hooks::hook! {
             }
         };
 
+        if should_skip_path(&path) {
+            log_hook_str("GetFileAttributesExW", Some(&path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(lpFileName, fInfoLevelId, lpFileInformation);
+        }
+
         let abs_path = match workspace_path(&path) {
             Some(p) => p,
             None => {
+                log_hook_str("GetFileAttributesExW", Some(&path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(lpFileName, fInfoLevelId, lpFileInformation);
             }
         };
 
+        let raw_path = path.clone();
+        let log_path = abs_path.clone();
         let request = Request::stat(abs_path);
         match send_daemon_request(request) {
             Some(Ok(Response::Stat(stat_resp))) => {
                 if fInfoLevelId != 0 || lpFileInformation.is_null() {
+                    log_hook_str("GetFileAttributesExW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Error(ERROR_INVALID_PARAMETER));
                     set_last_error(ERROR_INVALID_PARAMETER);
                     return 0;
                 }
@@ -320,17 +362,22 @@ stackable_hooks::hook! {
                     (*attr_data).nFileSizeHigh = (stat.st_size >> 32) as u32;
                     (*attr_data).nFileSizeLow = stat.st_size as u32;
                 }
+                log_hook_str("GetFileAttributesExW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Ok);
                 1 // TRUE
             }
             Some(Ok(ref resp @ Response::Error(_))) => {
-                set_last_error(daemon_error_to_win32(resp));
+                let code = daemon_error_to_win32(resp);
+                log_hook_str("GetFileAttributesExW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Error(code));
+                set_last_error(code);
                 0
             }
             Some(Ok(_)) => {
+                log_hook_str("GetFileAttributesExW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
                 0
             }
             Some(Err(_)) | None => {
+                log_hook_str("GetFileAttributesExW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
                 0
             }
@@ -349,17 +396,26 @@ stackable_hooks::hook! {
             }
         };
 
+        if should_skip_path(&path) {
+            log_hook_str("GetFileAttributesW", Some(&path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(lpFileName);
+        }
+
         let abs_path = match workspace_path(&path) {
             Some(p) => p,
             None => {
+                log_hook_str("GetFileAttributesW", Some(&path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(lpFileName);
             }
         };
 
+        let raw_path = path.clone();
+        let log_path = abs_path.clone();
         let request = Request::stat(abs_path);
         match send_daemon_request(request) {
             Some(Ok(Response::Stat(stat_resp))) => {
                 let stat = &stat_resp.stat;
+                log_hook_str("GetFileAttributesW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Ok);
                 if stat.st_mode & 0o170000 == 0o040000 {
                     FILE_ATTRIBUTE_DIRECTORY
                 } else {
@@ -367,10 +423,13 @@ stackable_hooks::hook! {
                 }
             }
             Some(Ok(ref resp @ Response::Error(_))) => {
-                set_last_error(daemon_error_to_win32(resp));
+                let code = daemon_error_to_win32(resp);
+                log_hook_str("GetFileAttributesW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Error(code));
+                set_last_error(code);
                 INVALID_FILE_ATTRIBUTES
             }
             Some(Ok(_)) | Some(Err(_)) | None => {
+                log_hook_str("GetFileAttributesW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
                 INVALID_FILE_ATTRIBUTES
             }
@@ -390,9 +449,15 @@ stackable_hooks::hook! {
             }
         };
 
+        if should_skip_path(&path) {
+            log_hook_str("SetFileAttributesW", Some(&path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(lpFileName, dwFileAttributes);
+        }
+
         let abs_path = match workspace_path(&path) {
             Some(p) => p,
             None => {
+                log_hook_str("SetFileAttributesW", Some(&path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(lpFileName, dwFileAttributes);
             }
         };
@@ -406,14 +471,22 @@ stackable_hooks::hook! {
             0o644
         };
 
+        let raw_path = path.clone();
+        let log_path = abs_path.clone();
         let request = Request::chmod(abs_path, mode);
         match send_daemon_request(request) {
-            Some(Ok(Response::Chmod(_))) => 1,
+            Some(Ok(Response::Chmod(_))) => {
+                log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "Chmod", Outcome::Ok);
+                1
+            }
             Some(Ok(ref resp @ Response::Error(_))) => {
-                set_last_error(daemon_error_to_win32(resp));
+                let code = daemon_error_to_win32(resp);
+                log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "Chmod", Outcome::Error(code));
+                set_last_error(code);
                 0
             }
             Some(Ok(_)) | Some(Err(_)) | None => {
+                log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "Chmod", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
                 0
             }
@@ -430,21 +503,35 @@ stackable_hooks::hook! {
             None => return stackable_hooks::call_next!(lpFileName),
         };
 
+        if should_skip_path(&path) {
+            log_hook_str("DeleteFileW", Some(&path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(lpFileName);
+        }
+
         let abs_path = match workspace_path(&path) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(lpFileName),
+            None => {
+                log_hook_str("DeleteFileW", Some(&path), None, "passthrough", Outcome::Ok);
+                return stackable_hooks::call_next!(lpFileName);
+            }
         };
 
-        super::log(&format!("DeleteFileW: path={}", abs_path));
-
+        let raw_path = path.clone();
+        let log_path = abs_path.clone();
         let request = Request::unlink(abs_path);
         match send_daemon_request(request) {
-            Some(Ok(Response::Unlink(_))) => 1,
+            Some(Ok(Response::Unlink(_))) => {
+                log_hook_str("DeleteFileW", Some(&raw_path), Some(&log_path), "Unlink", Outcome::Ok);
+                1
+            }
             Some(Ok(ref resp @ Response::Error(_))) => {
-                set_last_error(daemon_error_to_win32(resp));
+                let code = daemon_error_to_win32(resp);
+                log_hook_str("DeleteFileW", Some(&raw_path), Some(&log_path), "Unlink", Outcome::Error(code));
+                set_last_error(code);
                 0
             }
             Some(Ok(_)) | Some(Err(_)) | None => {
+                log_hook_str("DeleteFileW", Some(&raw_path), Some(&log_path), "Unlink", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
                 0
             }
@@ -459,19 +546,35 @@ stackable_hooks::hook! {
             None => return stackable_hooks::call_next!(lpPathName),
         };
 
+        if should_skip_path(&path) {
+            log_hook_str("RemoveDirectoryW", Some(&path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(lpPathName);
+        }
+
         let abs_path = match workspace_path(&path) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(lpPathName),
+            None => {
+                log_hook_str("RemoveDirectoryW", Some(&path), None, "passthrough", Outcome::Ok);
+                return stackable_hooks::call_next!(lpPathName);
+            }
         };
 
+        let raw_path = path.clone();
+        let log_path = abs_path.clone();
         let request = Request::rmdir(abs_path);
         match send_daemon_request(request) {
-            Some(Ok(Response::Rmdir(_))) => 1,
+            Some(Ok(Response::Rmdir(_))) => {
+                log_hook_str("RemoveDirectoryW", Some(&raw_path), Some(&log_path), "Rmdir", Outcome::Ok);
+                1
+            }
             Some(Ok(ref resp @ Response::Error(_))) => {
-                set_last_error(daemon_error_to_win32(resp));
+                let code = daemon_error_to_win32(resp);
+                log_hook_str("RemoveDirectoryW", Some(&raw_path), Some(&log_path), "Rmdir", Outcome::Error(code));
+                set_last_error(code);
                 0
             }
             Some(Ok(_)) | Some(Err(_)) | None => {
+                log_hook_str("RemoveDirectoryW", Some(&raw_path), Some(&log_path), "Rmdir", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
                 0
             }
@@ -489,19 +592,35 @@ stackable_hooks::hook! {
             None => return stackable_hooks::call_next!(lpPathName, lpSecurityAttributes),
         };
 
+        if should_skip_path(&path) {
+            log_hook_str("CreateDirectoryW", Some(&path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(lpPathName, lpSecurityAttributes);
+        }
+
         let abs_path = match workspace_path(&path) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(lpPathName, lpSecurityAttributes),
+            None => {
+                log_hook_str("CreateDirectoryW", Some(&path), None, "passthrough", Outcome::Ok);
+                return stackable_hooks::call_next!(lpPathName, lpSecurityAttributes);
+            }
         };
 
+        let raw_path = path.clone();
+        let log_path = abs_path.clone();
         let request = Request::mkdir(abs_path, 0o755);
         match send_daemon_request(request) {
-            Some(Ok(Response::Mkdir(_))) => 1,
+            Some(Ok(Response::Mkdir(_))) => {
+                log_hook_str("CreateDirectoryW", Some(&raw_path), Some(&log_path), "Mkdir", Outcome::Ok);
+                1
+            }
             Some(Ok(ref resp @ Response::Error(_))) => {
-                set_last_error(daemon_error_to_win32(resp));
+                let code = daemon_error_to_win32(resp);
+                log_hook_str("CreateDirectoryW", Some(&raw_path), Some(&log_path), "Mkdir", Outcome::Error(code));
+                set_last_error(code);
                 0
             }
             Some(Ok(_)) | Some(Err(_)) | None => {
+                log_hook_str("CreateDirectoryW", Some(&raw_path), Some(&log_path), "Mkdir", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
                 0
             }
@@ -510,22 +629,37 @@ stackable_hooks::hook! {
 }
 
 /// Shared rename implementation for `MoveFile{Ex,W,WithProgress}W`.
-unsafe fn rename_via_daemon(old_w: *const u16, new_w: *const u16) -> Option<i32> {
+/// `api` is the structured-log label for the calling hook
+/// (e.g. `"MoveFileExW"`).
+unsafe fn rename_via_daemon(api: &'static str, old_w: *const u16, new_w: *const u16) -> Option<i32> {
     let old_path = wide_to_string(old_w)?;
     let new_path = wide_to_string(new_w)?;
+    // If either side is on the skip-list, refuse to handle it here —
+    // return None so the caller passes through to the real OS API
+    // with the original wide-pointer arguments intact.
+    if should_skip_path(&old_path) || should_skip_path(&new_path) {
+        log_hook_str(api, Some(&old_path), Some(&new_path), "skip", Outcome::Ok);
+        return None;
+    }
     let old_abs = workspace_path(&old_path)?;
     let new_abs = workspace_path(&new_path)?;
 
-    super::log(&format!("MoveFile*W: {} -> {}", old_abs, new_abs));
-
+    let raw_combined = format!("{} -> {}", old_path, new_path);
+    let resolved_combined = format!("{} -> {}", old_abs, new_abs);
     let request = Request::rename(old_abs, new_abs);
     Some(match send_daemon_request(request) {
-        Some(Ok(Response::Rename(_))) => 1,
+        Some(Ok(Response::Rename(_))) => {
+            log_hook_str(api, Some(&raw_combined), Some(&resolved_combined), "Rename", Outcome::Ok);
+            1
+        }
         Some(Ok(ref resp @ Response::Error(_))) => {
-            set_last_error(daemon_error_to_win32(resp));
+            let code = daemon_error_to_win32(resp);
+            log_hook_str(api, Some(&raw_combined), Some(&resolved_combined), "Rename", Outcome::Error(code));
+            set_last_error(code);
             0
         }
         Some(Ok(_)) | Some(Err(_)) | None => {
+            log_hook_str(api, Some(&raw_combined), Some(&resolved_combined), "Rename", Outcome::Error(ERROR_GEN_FAILURE));
             set_last_error(ERROR_GEN_FAILURE);
             0
         }
@@ -539,7 +673,7 @@ stackable_hooks::hook! {
         dwFlags: u32
     ) -> i32 => agentfs_MoveFileExW {
         let _ = dwFlags; // MOVEFILE_REPLACE_EXISTING / etc — daemon's rename already replaces
-        match rename_via_daemon(lpExistingFileName, lpNewFileName) {
+        match rename_via_daemon("MoveFileExW", lpExistingFileName, lpNewFileName) {
             Some(r) => r,
             None => stackable_hooks::call_next!(lpExistingFileName, lpNewFileName, dwFlags),
         }
@@ -551,7 +685,7 @@ stackable_hooks::hook! {
         lpExistingFileName: *const u16,
         lpNewFileName: *const u16
     ) -> i32 => agentfs_MoveFileW {
-        match rename_via_daemon(lpExistingFileName, lpNewFileName) {
+        match rename_via_daemon("MoveFileW", lpExistingFileName, lpNewFileName) {
             Some(r) => r,
             None => stackable_hooks::call_next!(lpExistingFileName, lpNewFileName),
         }
@@ -567,7 +701,7 @@ stackable_hooks::hook! {
         dwFlags: u32
     ) -> i32 => agentfs_MoveFileWithProgressW {
         let _ = (lpProgressRoutine, lpData, dwFlags);
-        match rename_via_daemon(lpExistingFileName, lpNewFileName) {
+        match rename_via_daemon("MoveFileWithProgressW", lpExistingFileName, lpNewFileName) {
             Some(r) => r,
             None => stackable_hooks::call_next!(
                 lpExistingFileName, lpNewFileName, lpProgressRoutine, lpData, dwFlags
@@ -590,7 +724,7 @@ stackable_hooks::hook! {
         // The backup-file step is best-effort and we skip it for now (it
         // doesn't affect the isolation property — any backup file requested
         // is *also* a workspace path and would route through the shim).
-        match rename_via_daemon(lpReplacementFileName, lpReplacedFileName) {
+        match rename_via_daemon("ReplaceFileW", lpReplacementFileName, lpReplacedFileName) {
             Some(r) => r,
             None => stackable_hooks::call_next!(
                 lpReplacedFileName, lpReplacementFileName, lpBackupFileName,
@@ -619,27 +753,48 @@ stackable_hooks::hook! {
             ),
         };
 
+        if should_skip_path(&new_path) || should_skip_path(&old_path) {
+            log_hook_str("CreateHardLinkW", Some(&old_path), Some(&new_path), "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(
+                lpFileName, lpExistingFileName, lpSecurityAttributes
+            );
+        }
+
         let new_abs = match workspace_path(&new_path) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(
-                lpFileName, lpExistingFileName, lpSecurityAttributes
-            ),
+            None => {
+                log_hook_str("CreateHardLinkW", Some(&new_path), None, "passthrough", Outcome::Ok);
+                return stackable_hooks::call_next!(
+                    lpFileName, lpExistingFileName, lpSecurityAttributes
+                );
+            }
         };
         let old_abs = match workspace_path(&old_path) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(
-                lpFileName, lpExistingFileName, lpSecurityAttributes
-            ),
+            None => {
+                log_hook_str("CreateHardLinkW", Some(&old_path), None, "passthrough", Outcome::Ok);
+                return stackable_hooks::call_next!(
+                    lpFileName, lpExistingFileName, lpSecurityAttributes
+                );
+            }
         };
 
+        let raw_combined = format!("{} -> {}", old_path, new_path);
+        let resolved_combined = format!("{} -> {}", old_abs, new_abs);
         let request = Request::link(old_abs, new_abs);
         match send_daemon_request(request) {
-            Some(Ok(Response::Link(_))) => 1,
+            Some(Ok(Response::Link(_))) => {
+                log_hook_str("CreateHardLinkW", Some(&raw_combined), Some(&resolved_combined), "Link", Outcome::Ok);
+                1
+            }
             Some(Ok(ref resp @ Response::Error(_))) => {
-                set_last_error(daemon_error_to_win32(resp));
+                let code = daemon_error_to_win32(resp);
+                log_hook_str("CreateHardLinkW", Some(&raw_combined), Some(&resolved_combined), "Link", Outcome::Error(code));
+                set_last_error(code);
                 0
             }
             Some(Ok(_)) | Some(Err(_)) | None => {
+                log_hook_str("CreateHardLinkW", Some(&raw_combined), Some(&resolved_combined), "Link", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
                 0
             }
@@ -667,21 +822,39 @@ stackable_hooks::hook! {
             ),
         };
 
+        if should_skip_path(&link_path) {
+            log_hook_str("CreateSymbolicLinkW", Some(&link_path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(
+                lpSymlinkFileName, lpTargetFileName, dwFlags
+            );
+        }
+
         let link_abs = match workspace_path(&link_path) {
             Some(p) => p,
-            None => return stackable_hooks::call_next!(
-                lpSymlinkFileName, lpTargetFileName, dwFlags
-            ),
+            None => {
+                log_hook_str("CreateSymbolicLinkW", Some(&link_path), None, "passthrough", Outcome::Ok);
+                return stackable_hooks::call_next!(
+                    lpSymlinkFileName, lpTargetFileName, dwFlags
+                );
+            }
         };
 
+        let raw_combined = format!("{} -> {}", link_path, target);
+        let resolved_combined = format!("{} -> {}", link_abs, target);
         let request = Request::symlink(target, link_abs);
         match send_daemon_request(request) {
-            Some(Ok(Response::Symlink(_))) => 1,
+            Some(Ok(Response::Symlink(_))) => {
+                log_hook_str("CreateSymbolicLinkW", Some(&raw_combined), Some(&resolved_combined), "Symlink", Outcome::Ok);
+                1
+            }
             Some(Ok(ref resp @ Response::Error(_))) => {
-                set_last_error(daemon_error_to_win32(resp));
+                let code = daemon_error_to_win32(resp);
+                log_hook_str("CreateSymbolicLinkW", Some(&raw_combined), Some(&resolved_combined), "Symlink", Outcome::Error(code));
+                set_last_error(code);
                 0
             }
             Some(Ok(_)) | Some(Err(_)) | None => {
+                log_hook_str("CreateSymbolicLinkW", Some(&raw_combined), Some(&resolved_combined), "Symlink", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
                 0
             }
@@ -802,33 +975,54 @@ unsafe fn dir_iter_close(daemon_handle: u64) {
 /// Shared implementation of `FindFirstFile{,Ex}W`. Returns either a valid
 /// synthetic HANDLE (registered in `DIR_ITERATORS`) or `INVALID_HANDLE_VALUE`
 /// after setting the appropriate `SetLastError` value. Returns `None` when
-/// the path is outside the workspace, signalling the caller to pass through.
+/// the path is outside the workspace or on the skip-list, signalling the
+/// caller to pass through.
 unsafe fn find_first_via_daemon(
+    api: &'static str,
     raw_path: *const u16,
     find_data: *mut WIN32_FIND_DATAW,
 ) -> Option<HANDLE> {
     let path = wide_to_string(raw_path)?;
+    if should_skip_path(&path) {
+        log_hook_str(api, Some(&path), None, "skip", Outcome::Ok);
+        return None;
+    }
     let dir_only = strip_search_wildcard(&path);
-    let abs_path = workspace_path(&dir_only)?;
+    let abs_path = match workspace_path(&dir_only) {
+        Some(p) => p,
+        None => {
+            log_hook_str(api, Some(&path), None, "passthrough", Outcome::Ok);
+            return None;
+        }
+    };
 
+    let raw_path_for_log = path.clone();
+    let log_path = abs_path.clone();
     let daemon_handle = match dir_iter_open(&abs_path) {
         Some(h) => h,
-        None => return Some(INVALID_HANDLE_VALUE),
+        None => {
+            log_hook_str(api, Some(&raw_path_for_log), Some(&log_path), "DirOpen", Outcome::Error(ERROR_GEN_FAILURE));
+            return Some(INVALID_HANDLE_VALUE);
+        }
     };
 
     let entries = match dir_iter_read(daemon_handle) {
         Some(e) => e,
         None => {
+            log_hook_str(api, Some(&raw_path_for_log), Some(&log_path), "DirRead", Outcome::Error(ERROR_GEN_FAILURE));
             dir_iter_close(daemon_handle);
             return Some(INVALID_HANDLE_VALUE);
         }
     };
 
     if entries.is_empty() {
+        log_hook_str(api, Some(&raw_path_for_log), Some(&log_path), "DirRead", Outcome::Error(ERROR_FILE_NOT_FOUND));
         dir_iter_close(daemon_handle);
         set_last_error(ERROR_FILE_NOT_FOUND);
         return Some(INVALID_HANDLE_VALUE);
     }
+
+    log_hook_str(api, Some(&raw_path_for_log), Some(&log_path), "DirOpen", Outcome::Ok);
 
     let (first_name, first_kind) = (&entries[0].0, entries[0].1);
     write_find_data(find_data, first_name, first_kind);
@@ -857,7 +1051,7 @@ stackable_hooks::hook! {
         dwAdditionalFlags: u32
     ) -> HANDLE => agentfs_FindFirstFileExW {
         let _ = (fInfoLevelId, fSearchOp, lpSearchFilter, dwAdditionalFlags);
-        match find_first_via_daemon(lpFileName, lpFindFileData as *mut WIN32_FIND_DATAW) {
+        match find_first_via_daemon("FindFirstFileExW", lpFileName, lpFindFileData as *mut WIN32_FIND_DATAW) {
             Some(h) => h,
             None => stackable_hooks::call_next!(
                 lpFileName, fInfoLevelId, lpFindFileData,
@@ -872,7 +1066,7 @@ stackable_hooks::hook! {
         lpFileName: *const u16,
         lpFindFileData: *mut core::ffi::c_void
     ) -> HANDLE => agentfs_FindFirstFileW {
-        match find_first_via_daemon(lpFileName, lpFindFileData as *mut WIN32_FIND_DATAW) {
+        match find_first_via_daemon("FindFirstFileW", lpFileName, lpFindFileData as *mut WIN32_FIND_DATAW) {
             Some(h) => h,
             None => stackable_hooks::call_next!(lpFileName, lpFindFileData),
         }
@@ -902,6 +1096,7 @@ stackable_hooks::hook! {
                     state.index = 0;
                 }
                 _ => {
+                    log_hook_str("FindNextFileW", None, None, "DirRead", Outcome::Error(ERROR_NO_MORE_FILES));
                     set_last_error(ERROR_NO_MORE_FILES);
                     return 0;
                 }
@@ -911,6 +1106,7 @@ stackable_hooks::hook! {
         let (name, kind) = (state.pending[state.index].0.clone(), state.pending[state.index].1);
         state.index += 1;
         write_find_data(lpFindFileData as *mut WIN32_FIND_DATAW, &name, kind);
+        log_hook_str("FindNextFileW", Some(&name), None, "DirRead", Outcome::Ok);
         1
     }
 }
@@ -922,6 +1118,7 @@ stackable_hooks::hook! {
         match removed {
             Some(state) => {
                 unsafe { dir_iter_close(state.daemon_handle); }
+                log_hook_str("FindClose", None, None, "DirClose", Outcome::Ok);
                 1
             }
             None => stackable_hooks::call_next!(hFindFile),

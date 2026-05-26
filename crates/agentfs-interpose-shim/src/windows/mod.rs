@@ -22,7 +22,9 @@
 pub mod connection;
 pub mod error_map;
 pub mod hooks;
+pub mod log;
 pub mod nt_hooks;
+pub mod skiplist;
 
 use once_cell::sync::OnceCell;
 use std::sync::Mutex;
@@ -51,12 +53,19 @@ static INIT_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 /// Called from `#[ctor::ctor]` during DLL attach. Only reads environment
 /// variables — no I/O or blocking calls (loader lock is held).
 pub fn init() {
+    // Initialise the per-hook log gate from the environment.  This is a
+    // single AtomicBool write; every subsequent hook invocation does a
+    // relaxed load and short-circuits to no-op when disabled (see
+    // `windows::log` module docs).  Reading the env var once here keeps
+    // the hot path free of getenv() calls.
+    log::init();
+
     // Diagnostic: emit a single line whenever the shim's ctor fires, gated on
     // AGENTFS_INTERPOSE_LOG=1 to keep production runs silent.  Helpful when
     // diagnosing "DLL didn't load" vs "DLL loaded but env was missing" — the
     // first shows nothing in the child stderr, the second shows this line
     // with `<unset>` for the missing var.
-    if std::env::var("AGENTFS_INTERPOSE_LOG").map(|v| v == "1").unwrap_or(false) {
+    if log::is_enabled() {
         let pid = std::process::id();
         let pipe = std::env::var("AGENTFS_INTERPOSE_PIPE").unwrap_or_else(|_| "<unset>".into());
         let workdir =
@@ -278,7 +287,7 @@ pub fn ensure_connected() -> bool {
         None => return false,
     };
 
-    let log_enabled = std::env::var("AGENTFS_INTERPOSE_LOG").map(|v| v == "1").unwrap_or(false);
+    let log_enabled = log::is_enabled();
 
     if log_enabled {
         eprintln!("[agentfs-interpose-shim] connecting to {}", pipe_name);
@@ -319,15 +328,23 @@ pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
     CONNECTION.get()
 }
 
-/// Returns true if AGENTFS_INTERPOSE_LOG=1 is set.
+/// Returns true if `AGENTFS_INTERPOSE_LOG=1` was set when `init()` ran.
+///
+/// Cheap (single relaxed atomic load) so hooks can call it on every
+/// invocation.  The env var is read exactly once at shim init, not per
+/// call — the on/off state is fixed for the lifetime of the process.
 pub fn log_enabled() -> bool {
-    std::env::var("AGENTFS_INTERPOSE_LOG").map(|v| v == "1").unwrap_or(false)
+    log::is_enabled()
 }
 
-/// Log a diagnostic message if `AGENTFS_INTERPOSE_LOG=1` is set.
+/// Log a free-form diagnostic message if logging is enabled.  Retained
+/// for backward compatibility with existing call sites in `hooks.rs`
+/// and `nt_hooks.rs` that emit ad-hoc messages.  New per-hook logging
+/// should prefer `log::log_hook` / `log::log_hook_str`, which emit a
+/// structured key=value line.
 #[allow(dead_code)]
 pub fn log(msg: &str) {
-    if log_enabled() {
+    if log::is_enabled() {
         eprintln!("[agentfs-interpose-shim] {}", msg);
     }
 }

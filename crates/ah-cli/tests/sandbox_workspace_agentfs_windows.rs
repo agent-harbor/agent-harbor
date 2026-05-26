@@ -958,3 +958,300 @@ fn match_balanced_brace(src: &str, open_idx: usize) -> Option<usize> {
     }
     None
 }
+
+// ── M5: Hook-coverage parity + observability ─────────────────────────
+//
+// The two tests below cover the M5 deliverables in
+// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org`:
+//
+//   1. `e2e_windows_sandbox_interpose_hook_coverage_complete`
+//      — runs a sandboxed bash that exercises a curated set of the
+//      hooks landed in M3 + M3.5, asserts the `AGENTFS_INTERPOSE_LOG`
+//      stderr channel produced a `hook=<API>` line for each.  This
+//      catches regressions where a previously-working hook stops
+//      being reached.
+//
+//   2. `e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls`
+//      — runs a sandboxed MSYS2 `bash -c "echo hello"` and verifies
+//      the loader successfully maps the MSYS2 runtime DLLs
+//      (msys-2.0.dll etc.) before bash reaches `main()`.  This pins
+//      the skip-list invariant: paths matching the loader's runtime-
+//      DLL allow-list must short-circuit before the daemon ever sees
+//      them, otherwise bash exits with "error while loading shared
+//      libraries" and never prints its prompt.
+//
+// Both tests skip with `[skip] AgentFS WinFsp mount not available`
+// when no AgentFS daemon mount is reachable (the existing convention).
+// The loader test additionally skips with `[skip] MSYS2 bash not
+// available` when `bash.exe` cannot be located.
+
+/// Run `ah agent sandbox` with `AGENTFS_INTERPOSE_LOG=1` injected, and
+/// return `(exit_code, stdout, stderr)`.  Mirrors `run_sandbox` above
+/// but adds the env-var that triggers per-hook structured logging in
+/// the child's shim.
+fn run_sandbox_with_log(
+    ah: &std::path::Path,
+    cwd: &std::path::Path,
+    provider: &str,
+    bash_cmd: &str,
+    control_path: &std::path::Path,
+) -> (i32, String, String) {
+    let output = Command::new(ah)
+        .args([
+            "agent",
+            "sandbox",
+            "--fs-snapshots",
+            provider,
+            "--",
+            "bash",
+            "-c",
+            bash_cmd,
+        ])
+        .env("AGENTFS_CONTROL_PATH", control_path)
+        .env("AGENTFS_INTERPOSE_LOG", "1")
+        .current_dir(cwd)
+        .output()
+        .expect("ah agent sandbox spawn");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// M5 deliverable 1 — hook-coverage parity audit verification.
+///
+/// Drives a sandboxed bash through a curated sequence of filesystem
+/// operations and asserts the structured `AGENTFS_INTERPOSE_LOG`
+/// stderr channel produced a `hook=<API>` line for each expected hook.
+///
+/// The exercised hooks are limited to the M3 + M3.5 surface (the path-
+/// based hooks; handle-based hooks are M3.6 deferred).  Section H
+/// (file mapping, ReadFile / WriteFile) is intentionally NOT hooked
+/// per `Windows-FS-Hooks.md` — once the daemon forwards a real NTFS
+/// handle, data I/O bypasses the shim by design.
+///
+/// Skips with `[skip] AgentFS WinFsp mount not available` when no
+/// AgentFS daemon mount is reachable.
+#[test]
+fn e2e_windows_sandbox_interpose_hook_coverage_complete() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let pid = std::process::id();
+
+    // The bash command exercises the following hooks.  Each operation
+    // is paired with the API we expect to see in the log:
+    //   touch f.txt              → CreateFileW or NtCreateFile (open
+    //                              for write with O_CREAT)
+    //   cat f.txt                → CreateFileW or NtCreateFile (open
+    //                              for read) + ReadFile (unhooked)
+    //   ls .                     → FindFirstFileW / FindNextFileW /
+    //                              FindClose OR NtQueryDirectoryFile
+    //   stat f.txt               → GetFileAttributesExW or
+    //                              NtQueryFullAttributesFile
+    //   mv f.txt g.txt           → MoveFileW / MoveFileExW or
+    //                              NtSetInformationFile (M3.6)
+    //   rm g.txt                 → DeleteFileW or NtSetInformationFile
+    //   mkdir d                  → CreateDirectoryW or NtCreateFile
+    //                              (with FILE_DIRECTORY_FILE)
+    //   rmdir d                  → RemoveDirectoryW
+    //
+    // We accept either the Win32 form OR the NT-API form (MSYS2's
+    // glibc tends to route through ntdll directly, so seeing only
+    // the NT-side hook is also valid).
+    let bash_cmd = format!(
+        "set -e; \
+         echo content > 'cov_{pid}.txt'; \
+         cat 'cov_{pid}.txt' > /dev/null; \
+         ls . > /dev/null; \
+         stat 'cov_{pid}.txt' > /dev/null 2>&1 || true; \
+         mv 'cov_{pid}.txt' 'cov_{pid}_renamed.txt'; \
+         rm 'cov_{pid}_renamed.txt'; \
+         mkdir 'cov_dir_{pid}'; \
+         rmdir 'cov_dir_{pid}'"
+    );
+
+    let (rc, _stdout, stderr) =
+        run_sandbox_with_log(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    assert_eq!(
+        rc, 0,
+        "ah agent sandbox (M5 coverage) exited non-zero ({rc}).\nstderr:\n{stderr}",
+    );
+
+    // Each expected operation maps to one OR another hook name.  We
+    // accept either match — the underlying Win32 / NT-API split is a
+    // detail of which entry point bash's libc + MSYS2 chose.  If
+    // NEITHER fires for a given op, the hook surface has regressed.
+    struct Expectation {
+        description: &'static str,
+        any_of: &'static [&'static str],
+    }
+    let expectations: &[Expectation] = &[
+        Expectation {
+            description: "open for write (create file)",
+            any_of: &["hook=CreateFileW", "hook=NtCreateFile"],
+        },
+        Expectation {
+            description: "open for read (cat)",
+            any_of: &["hook=CreateFileW", "hook=NtCreateFile", "hook=NtOpenFile"],
+        },
+        Expectation {
+            description: "directory enumeration (ls)",
+            any_of: &[
+                "hook=FindFirstFileW",
+                "hook=FindFirstFileExW",
+                "hook=FindNextFileW",
+                // NT-side dir enum is the M3.6 handle-based hook — not
+                // landed yet, but accept it here in case M3.6 ships
+                // alongside M5 in the future.
+                "hook=NtQueryDirectoryFile",
+            ],
+        },
+        Expectation {
+            description: "rename",
+            any_of: &[
+                "hook=MoveFileW",
+                "hook=MoveFileExW",
+                "hook=MoveFileWithProgressW",
+                "hook=ReplaceFileW",
+                // NtSetInformationFile is the M3.6 NT-side rename.
+                "hook=NtSetInformationFile",
+            ],
+        },
+        Expectation {
+            description: "delete",
+            any_of: &["hook=DeleteFileW", "hook=NtSetInformationFile"],
+        },
+        Expectation {
+            description: "mkdir",
+            any_of: &["hook=CreateDirectoryW", "hook=NtCreateFile"],
+        },
+        Expectation {
+            description: "rmdir",
+            any_of: &["hook=RemoveDirectoryW", "hook=NtSetInformationFile"],
+        },
+    ];
+
+    let mut missing: Vec<&'static str> = Vec::new();
+    for exp in expectations {
+        let matched = exp.any_of.iter().any(|pat| stderr.contains(pat));
+        if !matched {
+            missing.push(exp.description);
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "M5 hook-coverage parity: the following operations did NOT \
+         produce any expected `hook=<API>` log line in \
+         AGENTFS_INTERPOSE_LOG output: {missing:?}.  This means one \
+         or more shim hooks regressed — search the stderr below for \
+         the specific operation that should have been hooked.\n\
+         Full stderr:\n{stderr}",
+    );
+}
+
+/// M5 deliverable 2 — loader-DLL skip-list verification.
+///
+/// A sandboxed MSYS2 bash starts cleanly without "error while loading
+/// shared libraries" — confirms the skip-list prevents the daemon-
+/// forward from masking the loader's view of MSYS2 runtime DLLs.
+///
+/// Without the skip-list, bash's loader-time NtCreateFile on
+/// `msys-2.0.dll` would be intercepted by the shim, routed to the
+/// daemon, and (because the daemon can't return a real Windows DLL
+/// handle through its FdOpen surface for a non-workspace path) would
+/// fail — bash would exit with the canonical loader error message
+/// before reaching `main()`.
+///
+/// Skips with:
+///   - `[skip] MSYS2 bash not available` if `bash.exe` can't be located
+///   - `[skip] AgentFS WinFsp mount not available` if no daemon mount
+#[test]
+fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    // Pre-check that bash.exe is on PATH.  If it isn't (e.g. a CI
+    // runner without MSYS2 / git-bash installed) we have nothing to
+    // exercise.  We probe via `where bash` because `which` isn't
+    // available on stock Windows.
+    let bash_check = Command::new("where")
+        .arg("bash")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !bash_check {
+        eprintln!(
+            "[skip] MSYS2 bash not available — install MSYS2 or git for \
+             Windows and ensure `bash.exe` is on PATH before running this test."
+        );
+        return;
+    }
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    // The sandboxed command is trivial — its purpose is to exercise
+    // bash's startup path, not anything bash does post-init.  If bash
+    // reaches `echo hello` it has successfully loaded msys-2.0.dll
+    // (and friends) through the loader's normal LoadLibrary path.
+    let (rc, stdout, stderr) =
+        run_sandbox(&ah, ws_path, "agentfs-interpose", "echo hello", &control_path);
+
+    assert_eq!(
+        rc, 0,
+        "ah agent sandbox -- bash -c 'echo hello' exited non-zero \
+         ({rc}).  If the rc is something like 127 or the stderr \
+         mentions a missing DLL, the skip-list isn't matching the \
+         MSYS2 runtime DLL paths — check \
+         `crates/agentfs-interpose-shim/src/windows/skiplist.rs` and \
+         the `nt_should_skip_path` helper in `nt_hooks.rs`.\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+
+    assert!(
+        stdout.contains("hello"),
+        "bash startup succeeded but `echo hello` produced unexpected \
+         output. stdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+
+    // The diagnostic strings from the Windows loader and from glibc's
+    // dynamic loader (cygwin/msys's ld.so equivalent).  Both surface
+    // when a runtime DLL can't be loaded.
+    let loader_errors = [
+        "error while loading shared libraries",
+        "cannot open shared object file",
+        // Windows loader's own variant:
+        "The program can't start because",
+        // glibc-style "is missing":
+        "is missing from your computer",
+    ];
+    for needle in &loader_errors {
+        assert!(
+            !stderr.contains(needle),
+            "Loader-failure marker `{needle}` was found in stderr — \
+             this is the symptom of the skip-list NOT covering a \
+             runtime DLL the MSYS2 bash needs at startup.  Add the \
+             DLL's basename to `SKIP_DLL_BASENAMES` in \
+             `crates/agentfs-interpose-shim/src/windows/skiplist.rs`.\n\
+             stderr:\n{stderr}",
+        );
+    }
+}
