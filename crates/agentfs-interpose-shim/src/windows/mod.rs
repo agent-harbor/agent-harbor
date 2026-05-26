@@ -21,6 +21,8 @@
 
 pub mod connection;
 pub mod error_map;
+pub mod handle_hooks;
+pub mod handle_map;
 pub mod hooks;
 pub mod log;
 pub mod nt_hooks;

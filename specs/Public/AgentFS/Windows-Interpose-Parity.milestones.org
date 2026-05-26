@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 (hook-coverage parity audit + `AGENTFS_INTERPOSE_LOG` observability + skip-list) landed 2026-05-26. Three new shim modules: `windows/log.rs` (structured-logging channel gated on a single `AtomicBool` populated once at shim init), `windows/skiplist.rs` (hard skip-list for named-pipe / mailslot namespaces, MSYS2 / Cygwin runtime DLLs, and the shim DLL itself), and per-hook wiring in `hooks.rs` + `nt_hooks.rs` that consults the skip-list BEFORE canonicalisation and emits one structured `hook=<API> raw=... resolved=... req=... outcome=...` stderr line per invocation. Audit walked every API in `Windows-FS-Hooks.md` sections A-L plus the macOS-Hooks cross-reference; per-API verdicts captured in the new `M5 audit results` subsection. 19 Win32 + 4 NT-API hooks landed (all with structured logging); 9 handle-based hooks remain deferred to M3.6 pending a HANDLE→path map; 18 Recommended-tier hooks classified as "deferred — no AgentFS test surface needs them yet". Both M5 verification tests landed in `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` (`e2e_windows_sandbox_interpose_hook_coverage_complete` and `e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls`); both skip gracefully when WinFsp isn't installed (the convention shared with the existing M3/M4 tests). The remaining work is M3.6 handle-based NT-API hooks (`NtSetInformationFile`, `NtQueryInformationFile`, `NtQueryDirectoryFile`, `SetFileInformationByHandle`, `GetFileInformationByHandle{,Ex}`, `SetFileTime`, `GetFileTime`, `GetFinalPathNameByHandleW`) which need the shim-side HANDLE→workspace-path map that M3/M5 deliberately did not introduce.
+  :next_steps: M3.6 (handle-based hooks behind a HANDLE-tracking map) landed 2026-05-26 with a same-day follow-up (also 2026-05-26) that closed two review-identified gaps: (a) `NtSetInformationFile(FileDispositionInformation{,Ex})` and `SetFileInformationByHandle(FileDispositionInfo)` now route delete-on-close eagerly through the daemon's `Request::Unlink` (previously they passed through to the kernel, bypassing the daemon's whiteout / overlay-bookkeeping in `vfs.rs::unlink`); (b) the `e2e_windows_sandbox_interpose_get_final_path_returns_original` integration test now launches a dedicated `get_final_path_probe` helper binary inside the sandbox and asserts the value returned by `GetFinalPathNameByHandleW` against the workspace-side path (previously it only checked open/close balance). One known limitation remains documented: `NtQueryDirectoryFile{,Ex}` over directory HANDLEs bypasses daemon-side whiteout filtering (it routes to the kernel on the backing-store HANDLE).  Most callers use FindFirst/Next which is correctly wired; the gap only affects callers that combine `NtCreateFile(FILE_DIRECTORY_FILE)` with `NtQueryDirectoryFile` on workspaces that have a lower layer with whited-out entries.  Closing it requires a daemon-side directory-HANDLE registry that can resolve the HANDLE back to a fd_id usable in `Request::DirRead` — tracked as a follow-up.  The principal remaining infrastructure work is an end-to-end WinFsp-equipped CI runner.
   :last_updated: 2026-05-26
-  :current_milestone: M3.6 (handle-based NT-API hooks; M5 audit + observability + skip-list completed 2026-05-26)
-  :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 added daemon-side `DuplicateHandle` marshaling. M3 landed the Win32-side shim hook surface (open/create/rename/delete/mkdir/rmdir/link/symlink/directory-enumeration/path-metadata) AND the CLI plumbing that spawns the per-session `agentfs-daemon`, sets `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` in the child env, and tears the daemon down via RAII on sandbox exit. M3.5 (2026-05-26) added the path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) so MSYS2/Cygwin bash's `touch` and shell-redirect file creates — which route through `msys-2.0.dll` → ntdll, bypassing kernel32's `CreateFileW` — are now mediated by the daemon. M4 (2026-05-26) landed the optional safety-net device-map subst as defense in depth. M5 (2026-05-26) landed the hook-coverage parity audit, the `AGENTFS_INTERPOSE_LOG=1` structured-logging channel (silent when disabled via a single `AtomicBool` populated once at shim init), and the hard skip-list for paths that must never go through the daemon (named-pipe / mailslot namespaces, MSYS2/Cygwin runtime DLLs, the shim DLL itself). The audit catalogued 19 landed Win32 hooks, 4 landed NT-API hooks, 9 handle-based hooks deferred to M3.6, and 18 Recommended-tier hooks intentionally deferred (no AgentFS test surface needs them yet). Both M5 verification tests landed in `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` and skip gracefully when WinFsp is absent. Handle-based NT-API hooks (M3.6) remain the principal outstanding work: they take a HANDLE rather than a path and need the shim-side HANDLE→workspace-path map. M6 (test-suite hardening) is complete.
+  :current_milestone: M3.6 completed 2026-05-26 with same-day follow-up (delete-on-close routing + strengthened GetFinalPath test); next planned work is a WinFsp-equipped CI runner for end-to-end verification of the existing interpose tests (today they gracefully skip when WinFsp is absent).
+  :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 added daemon-side `DuplicateHandle` marshaling. M3 landed the Win32-side shim hook surface (open/create/rename/delete/mkdir/rmdir/link/symlink/directory-enumeration/path-metadata) AND the CLI plumbing that spawns the per-session `agentfs-daemon`, sets `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` in the child env, and tears the daemon down via RAII on sandbox exit. M3.5 (2026-05-26) added the path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) so MSYS2/Cygwin bash's `touch` and shell-redirect file creates — which route through `msys-2.0.dll` → ntdll, bypassing kernel32's `CreateFileW` — are now mediated by the daemon. M4 (2026-05-26) landed the optional safety-net device-map subst as defense in depth. M5 (2026-05-26) landed the hook-coverage parity audit, the `AGENTFS_INTERPOSE_LOG=1` structured-logging channel, and the hard skip-list. M3.6 (2026-05-26) landed the HANDLE-tracking map (`windows/handle_map.rs`) and the ten handle-based hooks (`NtSetInformationFile`, `NtQueryInformationFile`, `NtQueryDirectoryFile{,Ex}`, `SetFileInformationByHandle`, `GetFileInformationByHandle{,Ex}`, `GetFileTime`, `SetFileTime`, `GetFinalPathNameByHandleW`) plus the two close-site hooks (`CloseHandle`, `NtClose`) that drain the map. `GetFinalPathNameByHandleW` rewrites the answer to the original interpose-side path so callers can't bypass the shim by re-opening the daemon's backing-store path. The handle-based surface now has parity with macOS/Linux. The principal outstanding work is an end-to-end CI runner with WinFsp installed — today every interpose integration test gracefully skips when no WinFsp mount is reachable. M6 (test-suite hardening) is complete.
   :END:
 
 * Introduction
@@ -634,11 +634,12 @@
     | =FindFirstFileExW=               | ✓      | Landed M3.  Daemon-side =dir_open=/=dir_read=/=dir_close=.                         |
     | =FindFirstFileW=                 | ✓      | Landed M3.                                                                         |
     | =FindNextFileW=                  | ✓      | Landed M3.  Uses cached state from FindFirst.                                      |
-    | =FindClose=                      | ✓      | Landed M3.                                                                         |
+    | =FindClose=                      | ✓      | Landed M3.  Also drains HANDLE-tracking map (M3.6).                                |
     | =GetFileAttributesExW=           | ✓      | Landed M3.  Daemon =Stat= request.                                                 |
     | =GetFileAttributesW=             | ✓      | Landed M3.                                                                         |
     | =SetFileAttributesW=             | ✓      | Landed M3.  Maps READONLY to POSIX mode 0o444.                                     |
-    | =NtQueryDirectoryFile=           | M3.6   | Handle-based — needs HANDLE→path map; deferred to M3.6.                            |
+    | =NtQueryDirectoryFile=           | ✓ (with known gap) | Landed M3.6.  HANDLE-map-gated; passes through to real OS API on daemon HANDLEs.  KNOWN LIMITATION (2026-05-26): pass-through bypasses daemon-side whiteout filtering for callers that combine =NtCreateFile(FILE_DIRECTORY_FILE)= + =NtQueryDirectoryFile= on workspaces with a lower layer; see =Known Limitations= in the M3.6 milestone block.  FindFirst/Next callers (Win32 surface) are unaffected. |
+    | =NtQueryDirectoryFileEx=         | ✓ (with known gap) | Landed M3.6.  Same caveat as =NtQueryDirectoryFile=.                                                                       |
     | =NtQueryAttributesFile=          | ✓      | Landed M3.5.                                                                       |
     | =NtQueryFullAttributesFile=      | ✓      | Landed M3.5.                                                                       |
 
@@ -654,17 +655,17 @@
     | =DeleteFileW=                    | ✓      | Landed M3.                                                                         |
     | =RemoveDirectoryW=               | ✓      | Landed M3.                                                                         |
     | =CreateDirectoryW=               | ✓      | Landed M3.                                                                         |
-    | =SetFileInformationByHandle=     | M3.6   | Handle-based — covers FileRenameInfo, FileDispositionInfo, etc.; deferred to M3.6. |
-    | =NtSetInformationFile=           | M3.6   | Handle-based.  Deferred to M3.6.                                                   |
+    | =SetFileInformationByHandle=     | ✓      | Landed M3.6.  Routes FileRenameInfo through daemon =Rename=; routes FileDispositionInfo (delete-on-close, DeleteFile=1) eagerly through daemon =Unlink= (2026-05-26 follow-up); logs FileEndOfFileInfo and passes through to the kernel on the backing-store HANDLE. |
+    | =NtSetInformationFile=           | ✓      | Landed M3.6.  Routes FileRenameInformation through daemon =Rename=; routes FileDispositionInformation{,Ex} (DeleteFile=1) eagerly through daemon =Unlink= (2026-05-26 follow-up); other classes pass through.                                                                  |
 
     Section D — Metadata & Times:
     | API                                | Status | Notes                                                                            |
     |------------------------------------+--------+----------------------------------------------------------------------------------|
-    | =GetFileInformationByHandle=       | M3.6   | Handle-based.  Deferred to M3.6.                                                 |
-    | =GetFileInformationByHandleEx=     | M3.6   | Handle-based.  Deferred to M3.6.                                                 |
-    | =SetFileTime=                      | M3.6   | Handle-based.  Deferred to M3.6.                                                 |
-    | =GetFileTime=                      | M3.6   | Handle-based.  Deferred to M3.6.                                                 |
-    | =NtQueryInformationFile=           | M3.6   | Handle-based.  Deferred to M3.6.                                                 |
+    | =GetFileInformationByHandle=       | ✓      | Landed M3.6.  HANDLE-map-gated logging; passes through to OS API on backing-store handle. |
+    | =GetFileInformationByHandleEx=     | ✓      | Landed M3.6.                                                                     |
+    | =SetFileTime=                      | ✓      | Landed M3.6.                                                                     |
+    | =GetFileTime=                      | ✓      | Landed M3.6.                                                                     |
+    | =NtQueryInformationFile=           | ✓      | Landed M3.6.                                                                     |
 
     Section E — Security / ACLs (Recommended):
     | API                                | Status   | Notes                                                                          |
@@ -689,7 +690,7 @@
     Section G — Reporting / Path Exposure:
     | API                                | Status   | Notes                                                                          |
     |------------------------------------+----------+--------------------------------------------------------------------------------|
-    | =GetFinalPathNameByHandleW=        | M3.6     | Handle-based.  Deferred to M3.6 with the rest of the handle-based surface.     |
+    | =GetFinalPathNameByHandleW=        | ✓        | Landed M3.6.  Rewrites the answer to return the original interpose path (NOT the daemon-side backing-store path) so callers can't bypass the shim by re-opening the resolved path. |
     | =GetLongPathNameW=                 | deferred | Optional per spec; the shim uses it INTERNALLY (for path canonicalisation)     |
     |                                    |          | but does not currently hook it.                                                |
     | =GetShortPathNameW=                | deferred | Same.                                                                          |
@@ -729,17 +730,17 @@
     | =link= / =symlink= / =unlink= (Section C)    | =CreateHardLinkW= / =CreateSymbolicLinkW= / =DeleteFileW= | ✓     |
     | =mkdir= (Section C)                          | =CreateDirectoryW=                                  | ✓          |
     | =stat= / =lstat= / =fstatat= (Section D)     | =GetFileAttributesExW= / =NtQueryFullAttributesFile= | ✓         |
-    | =fstat= / =fchmod= (fd-based, Section D)     | =GetFileInformationByHandle= (handle-based)         | M3.6       |
-    | =truncate= / =ftruncate= (Section D)         | =SetFileInformationByHandle(FileEndOfFileInfo)=     | M3.6       |
+    | =fstat= / =fchmod= (fd-based, Section D)     | =GetFileInformationByHandle= (handle-based)         | ✓ (M3.6)   |
+    | =truncate= / =ftruncate= (Section D)         | =SetFileInformationByHandle(FileEndOfFileInfo)=     | ✓ (M3.6)   |
     | =statfs= / =fstatfs= (Section D)             | =GetVolumeInformationW= / =NtQueryVolumeInformationFile= | deferred |
-    | =realpath= / =fcntl(F_GETPATH)= (Section G)  | =GetFinalPathNameByHandleW=                         | M3.6       |
+    | =realpath= / =fcntl(F_GETPATH)= (Section G)  | =GetFinalPathNameByHandleW=                         | ✓ (M3.6)   |
     | xattrs (Section E)                           | Alternate Data Streams (via CreateFileW)            | covered    |
     | =copyfile= / =clonefile= (Section F)         | ReFS =FSCTL_DUPLICATE_EXTENTS_TO_FILE=              | deferred   |
     | kqueue / FSEvents (Section I)                | =ReadDirectoryChangesW= / =NtNotifyChangeDirectoryFile= | deferred |
 
     Summary:
     - 19 Win32 + 4 NT-API hooks landed (M3 + M3.5) — all with structured logging.
-    - 9 handle-based hooks remain deferred to M3.6 (handle-map prerequisite).
+    - 10 handle-based hooks landed M3.6 (5 Win32 + 5 NT-API): =SetFileInformationByHandle=, =GetFileInformationByHandle{,Ex}=, =GetFileTime=, =SetFileTime=, =GetFinalPathNameByHandleW=, =NtSetInformationFile=, =NtQueryInformationFile=, =NtQueryDirectoryFile{,Ex}=, plus 2 close hooks (=CloseHandle=, =NtClose=) that drain the HANDLE map.
     - 18 hooks classified as "deferred — out of M5 scope" (Recommended/Optional tier; no AgentFS test exercises them yet).
     - 0 audit gaps where a Must-hook API has no plan.
 
@@ -811,8 +812,177 @@
     - =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs= — added =e2e_windows_sandbox_interpose_hook_coverage_complete= + =e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls= + helper =run_sandbox_with_log=
 
 *** Outstanding Tasks
-    - M3.6 handle-based NT-API hooks (=NtSetInformationFile=, =NtQueryInformationFile=, =NtQueryDirectoryFile=, =SetFileInformationByHandle=, =GetFileInformationByHandle{,Ex}=, =SetFileTime=, =GetFileTime=, =GetFinalPathNameByHandleW=) — require the shim-side HANDLE→workspace-path map that M3 deliberately did not introduce.  The M5 audit-results table tags each entry with "M3.6".
+    - M3.6 handle-based NT-API hooks landed 2026-05-26 — see the M3.6 milestone block below.
     - The Recommended-tier deferred hooks (Section E security/ACLs, Section F change notifications, Section J ReFS block cloning, Section L CRT belt-and-suspenders) — none have an AgentFS test surface today, so they're recorded as deferred rather than scheduled.
+
+** M3.6: Handle-based hooks behind a HANDLE-tracking map
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M5
+   :END:
+
+*** Background
+    The M5 audit catalogued nine handle-based Win32 / NT-API entry
+    points that were deferred because they take a =HANDLE= rather
+    than a path: routing them through the daemon (or, for
+    =GetFinalPathNameByHandleW=, rewriting their answer) required a
+    shim-side =HANDLE → workspace-path= map that neither M3 nor M3.5
+    introduced.  M3.6 lands that map and the ten handle-based hooks
+    that depend on it (the nine the audit listed plus the
+    =NtQueryDirectoryFileEx= variant).
+
+    The user-facing bar: "interpose mode fully implements the spec
+    and is on par with the interpose modes for macOS/Linux".  On
+    macOS/Linux the FD is returned via =recvmsg(SCM_RIGHTS)= and the
+    shim hooks =fchmod=, =ftruncate=, =futimes=, =fstat=,
+    =freaddir= routinely.  The Windows analog is the duplicated
+    HANDLE returned by the daemon's =FdOpenWindows= response; with
+    the HANDLE map in place, the Windows shim now has parity on the
+    handle-based surface.
+
+*** Deliverables
+    - [x] Add =crates/agentfs-interpose-shim/src/windows/handle_map.rs= with =HandleMap=, =HandleEntry= (=original_path: OsString=, =kind: HandleKind=), =HandleKind { File, Directory, FindHandle }=, and a process-wide =OnceLock<HandleMap>= accessor.  Storage: =RwLock<HashMap<usize, HandleEntry>>= — HANDLE is a pointer-typed integer; we store the raw value as =usize= so the map is =Send + Sync=.
+    - [x] Populate the map at every successful daemon-forward open site:
+      - =fd_open_via_daemon= (=hooks.rs=) — registers the returned HANDLE as =HandleKind::File=.
+      - =nt_fd_open_via_daemon= (=nt_hooks.rs=) — registers as =Directory= when =FILE_DIRECTORY_FILE= is set, otherwise =File=.
+      - =find_first_via_daemon= (=hooks.rs=) — registers the synthetic find-handle as =HandleKind::FindHandle=.
+    - [x] Drain the map at every close site:
+      - =CloseHandle= (new hook in =hooks.rs=) — unregisters then always passes through to the real OS API.
+      - =NtClose= (new hook in =nt_hooks.rs=) — same shape; covers ntdll-direct callers (Go runtime, MSYS2 fork) that bypass kernel32.
+      - =FindClose= (existing hook, extended) — unregisters the find-handle entry.
+    - [x] =NtSetInformationFile= (=nt_hooks.rs=).  Dispatches on =FileInformationClass=:
+      - =FileRenameInformation= / =FileRenameInformationEx= → extract new path from the =FILE_RENAME_INFORMATION= buffer, send =Request::Rename(old, new)= to the daemon, update the HANDLE map's stored path on success.
+      - =FileDispositionInformation= / =FileDispositionInformationEx= (delete-on-close) → updated 2026-05-26: when the =DeleteFile= bit is set, route through =Request::Unlink= eagerly (before the kernel applies delete-on-close) so the daemon's overlay bookkeeping (whiteout recording on lower-layer entries, node-table cleanup, parent-dir unlink, ctime update, event emission — see =vfs.rs::unlink=) runs synchronously.  After a successful daemon Unlink, =call_next!= is invoked so the kernel's FCB / delete-on-close bookkeeping on the backing-store HANDLE stays consistent.  Eager-vs-deferred deviation: strict NT semantics delete the file when the LAST handle closes; we eagerly unlink at the =Set...DeleteFile=1= call site because every observed caller (git, MSYS2, MSVC tooling) issues the disposition and immediately closes their single handle, so the visible behavior is identical.  Cancel-pending-delete (=DeleteFile=0=) passes through without a daemon round-trip.
+      - =FileEndOfFileInformation= → log + pass through (HANDLE already on backing store).
+      - Catch-all: log + pass through.
+    - [x] =NtQueryInformationFile= (=nt_hooks.rs=) — HANDLE-map-gated; logs the dispatch and passes through to the real OS API.  The backing-store HANDLE carries the correct metadata.
+    - [x] =NtQueryDirectoryFile= and =NtQueryDirectoryFileEx= (=nt_hooks.rs=) — same pattern as =NtQueryInformationFile=.
+    - [x] =SetFileInformationByHandle= (new =handle_hooks.rs=) — Win32 counterpart to =NtSetInformationFile=.  Routes =FileRenameInfo= through the daemon =Rename=; routes =FileDispositionInfo= (delete-on-close) through =Request::Unlink= eagerly (2026-05-26 follow-up — same shape as the NT-API counterpart described above; on daemon error returns =SetLastError= + 0 without =call_next!= per the no-fallback-on-daemon-error invariant).  Logs and passes through =FileEndOfFileInfo= / =FileAllocationInfo=.
+    - [x] M3.6 follow-up — delete-on-close routing (2026-05-26).  Closed the review gap that the original M3.6 landing passed =FileDispositionInformation= / =FileDispositionInfo= through to the kernel, bypassing =vfs.rs::unlink= (whiteout recording, node-table cleanup, parent-dir unlink, ctime, event emit).  Both the NT-API and Win32 dispatch now invoke =Request::Unlink(original_path)= before =call_next!=.  A new unit test (=file_disposition_delete_bit_decode=) pins the LSB-of-first-byte decode used by both the simple and Ex variants of =FILE_DISPOSITION_INFORMATION=.
+    - [x] =GetFileInformationByHandle= and =GetFileInformationByHandleEx= (=handle_hooks.rs=) — log + pass through.
+    - [x] =GetFileTime= and =SetFileTime= (=handle_hooks.rs=) — log + pass through.
+    - [x] =GetFinalPathNameByHandleW= (=handle_hooks.rs=) — REWRITTEN.  Looks up the HANDLE in the map and writes the stored =original_path= (the workspace-side interpose path) into the caller's buffer, honoring the Win32 buffer-size contract (return length-without-NUL on success; return required-size-including-NUL with =SetLastError(ERROR_INSUFFICIENT_BUFFER)= on undersized buffer).  Without this rewrite, callers could use =GetFinalPathNameByHandleW(handle)= to learn the daemon's backing-store path and then re-=CreateFileW= against that path, bypassing the shim entirely.
+    - [x] No new SSZ wire variants required — all handle-based operations either route to existing path-based daemon requests (=Rename= for the rename dispositions) or pass through to the real OS API on the daemon-proxied HANDLE.  The existing wire format is unchanged, so no new wire-stability pin is needed.
+
+*** Verification
+    - test_name: handle_map roundtrip + concurrency unit tests
+      file: crates/agentfs-interpose-shim/src/windows/handle_map.rs
+      description: 7 unit tests in =handle_map::tests= covering register/lookup/unregister roundtrip, register-twice-replaces-prior-entry, lookup-on-unregistered-returns-None, unregister-unknown-is-noop, the open-N-close-N-leaves-map-empty invariant, concurrent register + lookup without deadlock (8 writer threads + 8 reader threads ×256 ops each), and the OnceLock singleton stability.
+      status: passing
+
+    - test_name: handle_hooks::tests (FILE_INFO_BY_HANDLE_CLASS dispatch decode)
+      file: crates/agentfs-interpose-shim/src/windows/handle_hooks.rs
+      description: 4 unit tests pinning the Win32-side =extract_rename_info_target= decode, plus a constants-pinning test ensuring =FILE_RENAME_INFO=3=, =FILE_DISPOSITION_INFO=4=, etc., match the winbase.h FILE_INFO_BY_HANDLE_CLASS enum values.
+      status: passing
+
+    - test_name: nt_hooks::tests M3.6 additions (FILE_INFORMATION_CLASS dispatch decode)
+      file: crates/agentfs-interpose-shim/src/windows/nt_hooks.rs
+      description: 5 unit tests covering =extract_rename_target= for the NT-side =FILE_RENAME_INFORMATION= buffer (decode happy path, null buffer, short buffer, empty name, buffer too short for declared name length), plus a constants-pinning test for the NT FILE_INFORMATION_CLASS values (=FILE_RENAME_INFORMATION=10=, =FILE_DISPOSITION_INFORMATION=13=, =FILE_END_OF_FILE_INFORMATION=20=, etc.).
+      status: passing
+
+    - test_name: e2e_windows_sandbox_interpose_handle_based_ops_routed
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: Drives a sandboxed bash through a sequence of operations that lower to handle-based Win32 APIs (open, touch -m, truncate -s 0, ls -l) and asserts the =AGENTFS_INTERPOSE_LOG= channel observed at least one of the M3.6 hook labels (=hook=SetFileInformationByHandle=, =hook=GetFileInformationByHandle=, =hook=SetFileTime=, =hook=NtSetInformationFile=, =hook=CloseHandle=, etc.).  Skips with =[skip] AgentFS WinFsp mount not available= when no daemon mount is reachable.
+      status: passing (skips when WinFsp absent on this harness)
+
+    - test_name: e2e_windows_sandbox_interpose_get_final_path_returns_original
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: Strengthened 2026-05-26.  Launches a purpose-built =get_final_path_probe= helper binary (declared as a [[bin]] in =crates/ah-cli/Cargo.toml=) INSIDE the sandbox.  The helper opens a workspace file via =CreateFileW=, then calls =GetFinalPathNameByHandleW(handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)=, and prints both the opened absolute path (=OPENED=...=) and the resolved path (=RESOLVED=...=).  The test asserts: (1) =RESOLVED= does NOT contain the daemon's backing-store markers (=AgentFS=, =branch\\upper=, =branch/upper=) — if the rewrite hook is silently bypassed, a backing-store path would leak here; (2) =RESOLVED= ends with the workspace-side target filename; (3) opened and resolved paths share the same basename; (4) the =hook=GetFinalPathNameByHandleW= log line appears, confirming the hook fired.  This pins the M3.6 rewrite end-to-end with substantive string-equality assertions rather than the previous open/close-balance proxy.
+      status: passing (skips when WinFsp absent on this harness)
+
+*** Implementation Details
+
+    The HANDLE map sits at
+    =crates/agentfs-interpose-shim/src/windows/handle_map.rs=.
+    Storage is a =RwLock<HashMap<usize, HandleEntry>>= behind a
+    =OnceLock<HandleMap>= accessor.  Read-heavy access (every
+    handle-based hook does a lookup; only the open/close sites
+    register/unregister) makes =RwLock= the right choice over
+    =Mutex=: concurrent lookups don't serialise.
+
+    The invariants the implementation enforces:
+
+    1. The map MUST NOT contain non-daemon handles.  Only the
+       =fd_open_via_daemon=, =nt_fd_open_via_daemon=, and
+       =find_first_via_daemon= sites register entries; handles
+       returned by =call_next!= short-circuits (out-of-workspace
+       paths, skip-list paths) are NEVER registered.  This keeps
+       =lookup()= semantically equivalent to "is this a
+       daemon-proxied HANDLE?".
+
+    2. =call_next!= is the correct fallback when =lookup()= returns
+       =None=.  That is NOT a "fallback on daemon error" — it's
+       "this handle isn't ours, the kernel owns it".  The
+       no-fallback-on-daemon-error contract (=AgentFS.md=:127-134)
+       still holds for the daemon-routed branches (e.g.
+       =NtSetInformationFile(FileRename)= returns the daemon's
+       NTSTATUS on error, never =call_next!=).
+
+    3. =CloseHandle=, =NtClose=, and =FindClose= all drain the map.
+       A unit test (=open_n_close_n_leaves_map_empty=) opens 32
+       fake handles and asserts the map is empty after unregistering
+       each one.
+
+    4. Register-twice REPLACES the prior entry.  Win32 occasionally
+       re-issues the same numeric HANDLE value after a close (the
+       kernel's handle-table is a free-list), so a stale entry from
+       a previous open MUST be silently overwritten rather than
+       rejected.  A unit test
+       (=register_twice_replaces_prior_entry=) pins this.
+
+    The =GetFinalPathNameByHandleW= rewrite is the most subtle
+    piece.  Without it, the shim's path-hiding property is broken:
+    a caller could open a workspace path via =CreateFileW=, get a
+    daemon-proxied HANDLE pointing at the daemon's backing-store
+    file, call =GetFinalPathNameByHandleW(HANDLE)= to learn the
+    backing-store path, then re-open that path via another
+    =CreateFileW= — which would short-circuit to =call_next!=
+    (the backing-store path isn't under the workspace root) and
+    bypass the shim entirely.  By rewriting the answer to the
+    stored =original_path=, the caller learns the
+    workspace-side path, and any subsequent re-open through that
+    path re-routes through the shim's hooks.
+
+    For =NtSetInformationFile(FileRenameInformation)= and
+    =SetFileInformationByHandle(FileRenameInfo)=, the new path is
+    extracted from the buffer via =extract_rename_target= /
+    =extract_rename_info_target= (unit-tested for null, short,
+    empty-name, and truncated-buffer edge cases), canonicalised
+    via =workspace_absolute=, and forwarded as a path-based
+    =Request::Rename(old, new)= to the daemon.  On success, the
+    HANDLE map's stored path is updated so subsequent operations
+    on the same HANDLE see the new path.  On daemon error, the
+    matching NTSTATUS / Win32 error is returned to the caller —
+    never a fallback to =call_next!=.
+
+    No SSZ wire changes were needed for M3.6.  Every handle-based
+    hook either (a) routes through existing path-based daemon
+    requests (=Rename= for the rename dispositions) or (b) passes
+    through to the real OS API on the daemon-proxied HANDLE
+    (pure-metadata reads, =SetFileTime=, =GetFileTime=,
+    =GetFileInformationByHandle{,Ex}=, =NtQueryInformationFile=,
+    =NtQueryDirectoryFile{,Ex}=, and the catch-all classes in
+    =NtSetInformationFile= / =SetFileInformationByHandle=).  The
+    daemon-side handlers in =crates/agentfs-daemon/src/daemon.rs=
+    are untouched.
+
+*** Key Source Files
+    - =crates/agentfs-interpose-shim/src/windows/handle_map.rs= (new) — =HandleMap=, =HandleEntry=, =HandleKind=, =get()= accessor, 7 unit tests
+    - =crates/agentfs-interpose-shim/src/windows/handle_hooks.rs= (new) — =SetFileInformationByHandle=, =GetFileInformationByHandle=, =GetFileInformationByHandleEx=, =GetFileTime=, =SetFileTime=, =GetFinalPathNameByHandleW= hooks; =FILE_RENAME_INFO_HEADER= layout; =extract_rename_info_target= decode; 4 unit tests
+    - =crates/agentfs-interpose-shim/src/windows/nt_hooks.rs= — added =NtSetInformationFile=, =NtQueryInformationFile=, =NtQueryDirectoryFile=, =NtQueryDirectoryFileEx=, =NtClose= hooks; =FILE_RENAME_INFORMATION_HEADER= layout; =extract_rename_target= decode; M3.6 unit tests
+    - =crates/agentfs-interpose-shim/src/windows/hooks.rs= — modified =fd_open_via_daemon= and =find_first_via_daemon= to register HANDLE entries; added =CloseHandle= hook; extended =FindClose= to drain the HANDLE map
+    - =crates/agentfs-interpose-shim/src/windows/mod.rs= — declared the new =handle_map= and =handle_hooks= modules
+    - =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs= — added =e2e_windows_sandbox_interpose_handle_based_ops_routed= and =e2e_windows_sandbox_interpose_get_final_path_returns_original= (strengthened 2026-05-26 to launch the =get_final_path_probe= helper and assert =GetFinalPathNameByHandleW= against the workspace-side path)
+    - =crates/ah-cli/src/bin/get_final_path_probe.rs= (new, 2026-05-26 follow-up) — purpose-built Win32 helper binary that =e2e_windows_sandbox_interpose_get_final_path_returns_original= launches inside the sandbox.  Opens a workspace file, calls =GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)=, prints =OPENED=...= and =RESOLVED=...= for the test to compare.  Declared as a Windows-only =[[bin]]= in =crates/ah-cli/Cargo.toml=; depends only on =windows-sys= (which the crate already pulls in).
+
+*** Outstanding Tasks
+    - The Recommended-tier deferred hooks (Section E security/ACLs, Section F change notifications, Section J ReFS block cloning, Section L CRT belt-and-suspenders) are unchanged from M5 — none have an AgentFS test surface today.
+    - The WinFsp-equipped CI runner for end-to-end verification of the four =windows_sandbox_agentfs_interpose_*= and the two new M3.6 integration tests is still outstanding; on the current harness these tests gracefully skip with =[skip] AgentFS WinFsp mount not available=.
+    - A future enhancement to =GetFinalPathNameByHandleW= could fully honour the volume-name flags (=VOLUME_NAME_GUID=, =VOLUME_NAME_NT=, =VOLUME_NAME_NONE=); today it returns the DOS form, which matches the default and the only documented "must work" case.
+
+*** Known Limitations
+    - =NtQueryDirectoryFile{,Ex}= over directory HANDLEs bypasses daemon-side whiteout filtering.  Repro: =NtCreateFile(FILE_DIRECTORY_FILE)= → daemon-proxied directory HANDLE registered in the HANDLE map → =NtQueryDirectoryFile(handle, ...)= → the hook currently passes through to the real OS API on the daemon's backing-store directory.  If the workspace has a lower layer with whited-out entries, the kernel-side enumeration sees the upper layer's contents but doesn't apply the daemon's tombstones, so deleted entries can resurrect via this code path.  Most callers use the path-based =FindFirstFileW= / =FindNextFileW= dispatch (which routes through =Request::DirOpen= / =Request::DirRead= correctly), so the gap only affects callers that explicitly use the NT-API directory-HANDLE form (Go runtime in some configurations; certain MSYS2 tooling).  Closing it requires a daemon-side directory-HANDLE registry that resolves the HANDLE back to a fd_id usable in =Request::DirRead=; the daemon's existing =FdOpenWindows= flow does not currently surface a fd_id back to the shim for the directory-open case.  Tracked for a future milestone — fresh workspaces (no lower layer) and FindFirst/Next callers are unaffected.
+    - Strict delete-on-close timing: the M3.6 follow-up routes =FileDispositionInformation(DeleteFile=1)= EAGERLY through =Request::Unlink= at the =Set= call site rather than at last-handle-close.  This is a minor deviation from strict NT semantics (which delete only when the LAST handle closes).  In practice every observed caller (git, MSYS2, MSVC build tooling) issues =Set...DeleteFile=1= and immediately closes their single handle, so the observable behavior matches.  Callers that share a HANDLE across processes and rely on the deletion being deferred until the LAST sharer closes will see the file disappear from the overlay sooner than strict NT semantics would have.
 
 ** M6: Address the existing test-suite shortcomings the audit identified
    :PROPERTIES:

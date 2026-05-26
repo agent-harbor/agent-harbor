@@ -1255,3 +1255,275 @@ fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
         );
     }
 }
+
+// ── M3.6: handle-based hook coverage ────────────────────────────────
+//
+// These tests verify the new HANDLE-tracking map in the shim
+// (`crates/agentfs-interpose-shim/src/windows/handle_map.rs`) and the
+// handle-based hooks it enables.  When a sandboxed process opens a
+// workspace file via `CreateFileW` / `NtCreateFile`, the daemon
+// `DuplicateHandle`s a real NTFS HANDLE into the process; the shim
+// registers that HANDLE in its map so subsequent handle-based ops
+// (`SetFileTime`, `SetFileInformationByHandle(FileEndOfFileInfo)`,
+// `GetFileInformationByHandle`, `GetFinalPathNameByHandleW`) can be
+// routed correctly:
+//
+//   * pure metadata reads (`GetFileInformationByHandle`,
+//     `GetFileTime`) pass through to the real OS API — the HANDLE
+//     already points at the right backing-store file.
+//   * mutations that affect overlay state
+//     (`SetFileInformationByHandle(FileRenameInfo)`) route through
+//     the daemon's `Rename` request.
+//   * `GetFinalPathNameByHandleW` is REWRITTEN to return the
+//     original interpose-side path so callers don't learn the
+//     backing-store location.
+//
+// Both tests skip with `[skip] AgentFS WinFsp mount not available`
+// when no daemon mount is reachable.
+
+/// M3.6 deliverable 1 — handle-based ops are observed by the daemon.
+///
+/// Drives a sandboxed bash through operations that lower to
+/// handle-based Win32 APIs: open file via `:>` (CreateFileW), use
+/// `touch -m` (which calls `SetFileTime` on the opened handle),
+/// `truncate -s 0` (which calls `SetFileInformationByHandle` with
+/// `FileEndOfFileInfo`), then `stat` reads via
+/// `GetFileInformationByHandle`.  Asserts the `AGENTFS_INTERPOSE_LOG`
+/// channel observed at least one of the M3.6 hook labels.
+#[test]
+fn e2e_windows_sandbox_interpose_handle_based_ops_routed() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let pid = std::process::id();
+
+    // bash recipe that exercises the handle-based surface:
+    //  - `: > f.txt` opens for write (CreateFileW) and closes; this
+    //    seeds the HANDLE map with f.txt's path so subsequent ops can
+    //    route.
+    //  - `touch -m f.txt` updates mtime; on Windows MSYS2 this lowers
+    //    to `utimensat` which the MSYS2 runtime translates to
+    //    `SetFileInformationByHandle(FileBasicInfo)` (or equivalent).
+    //  - `truncate -s 0 f.txt` lowers to
+    //    `SetFileInformationByHandle(FileEndOfFileInfo)` on the
+    //    open handle.
+    //  - `ls -l` lowers to `GetFileInformationByHandle`.
+    let bash_cmd = format!(
+        "set -e; \
+         : > 'hb_{pid}.txt'; \
+         touch -m 'hb_{pid}.txt'; \
+         truncate -s 0 'hb_{pid}.txt' 2>/dev/null || true; \
+         ls -l 'hb_{pid}.txt' > /dev/null"
+    );
+
+    let (rc, _stdout, stderr) =
+        run_sandbox_with_log(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    assert_eq!(
+        rc, 0,
+        "ah agent sandbox (M3.6 handle-based) exited non-zero ({rc}).\nstderr:\n{stderr}",
+    );
+
+    // The handle-based hook surface lives in
+    // `crates/agentfs-interpose-shim/src/windows/handle_hooks.rs`
+    // and `nt_hooks.rs`.  At least ONE of these labels must appear in
+    // the log channel — if none do, either the HANDLE map isn't
+    // being populated at the open site or the hooks themselves
+    // regressed.
+    let handle_based_hook_labels = [
+        "hook=SetFileInformationByHandle",
+        "hook=GetFileInformationByHandle",
+        "hook=GetFileInformationByHandleEx",
+        "hook=SetFileTime",
+        "hook=GetFileTime",
+        "hook=NtSetInformationFile",
+        "hook=NtQueryInformationFile",
+        "hook=NtQueryDirectoryFile",
+        "hook=NtQueryDirectoryFileEx",
+        "hook=CloseHandle",
+        "hook=NtClose",
+    ];
+    let observed: Vec<&str> = handle_based_hook_labels
+        .iter()
+        .filter(|lbl| stderr.contains(*lbl))
+        .copied()
+        .collect();
+
+    assert!(
+        !observed.is_empty(),
+        "M3.6 hook-coverage: NONE of the handle-based hook labels \
+         appeared in AGENTFS_INTERPOSE_LOG output. This means \
+         either the HANDLE-tracking map isn't being populated at the \
+         CreateFileW / NtCreateFile call site (check \
+         fd_open_via_daemon / nt_fd_open_via_daemon in \
+         hooks.rs / nt_hooks.rs), or the handle-based hooks in \
+         handle_hooks.rs / nt_hooks.rs are not being reached. \n\
+         Expected at least one of: {handle_based_hook_labels:?}\n\
+         Full stderr:\n{stderr}",
+    );
+}
+
+/// M3.6 deliverable 2 — `GetFinalPathNameByHandleW` returns the
+/// original interpose path, NOT the daemon-side backing-store path.
+///
+/// Without this rewrite, callers can use:
+///   1. `CreateFileW(workspace_path)` → daemon-proxied HANDLE
+///   2. `GetFinalPathNameByHandleW(HANDLE)` → backing-store path
+///   3. Re-`CreateFileW(backing_store_path)` → bypasses the shim
+///      entirely (the backing-store path isn't under workspace root)
+///
+/// We launch a purpose-built helper binary
+/// (`get_final_path_probe.exe`, declared as a `[[bin]]` in this
+/// crate's Cargo.toml) INSIDE the sandbox.  Because the sandbox
+/// injects the shim into the child, the helper's CreateFileW +
+/// GetFinalPathNameByHandleW calls go through the shim's hooks.
+/// The helper prints two lines to stdout:
+///   `OPENED=<absolute workspace path it passed to CreateFileW>`
+///   `RESOLVED=<the path GetFinalPathNameByHandleW returned>`
+/// The test parses these and asserts RESOLVED refers to the
+/// workspace-side path, NOT the daemon's backing-store directory
+/// (which would contain a tell-tale `AgentFS` or `\\branch\\upper`
+/// component).
+#[test]
+fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let pid = std::process::id();
+
+    // Locate the helper binary. Cargo populates CARGO_BIN_EXE_<name>
+    // for every [[bin]] in the same crate's tests, so this is the
+    // canonical lookup.
+    let probe_path = PathBuf::from(env!("CARGO_BIN_EXE_get_final_path_probe"));
+    assert!(
+        probe_path.exists(),
+        "get_final_path_probe binary not found at {} — did Cargo \
+         build it? See [[bin]] declaration in crates/ah-cli/Cargo.toml.",
+        probe_path.display(),
+    );
+
+    // Seed a test file in the workspace; the helper will open it.
+    let target_name = format!("gfp_probe_{pid}.txt");
+    std::fs::write(ws_path.join(&target_name), b"probe-content")
+        .expect("seed probe target file");
+
+    // The helper runs INSIDE the sandbox (so the shim is injected
+    // into it).  We use the helper's Windows-side path because
+    // `ah agent sandbox` on Windows runs the command via bash but
+    // expands `$(...)` and forwards argv as-is to the child.  We
+    // pass the helper path with forward slashes (bash-safe) and
+    // the file's basename — the helper resolves it against its
+    // own cwd (which is the workspace).
+    let probe_path_bash = probe_path.to_string_lossy().replace('\\', "/");
+    let bash_cmd = format!("'{probe_path_bash}' '{target_name}'");
+
+    let (rc, stdout, stderr) =
+        run_sandbox_with_log(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    assert_eq!(
+        rc, 0,
+        "ah agent sandbox (M3.6 GetFinalPathNameByHandleW probe) exited \
+         non-zero ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+
+    // Parse OPENED= and RESOLVED= lines from the probe's stdout.
+    let opened = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("OPENED="))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            panic!(
+                "probe did not emit an `OPENED=` line.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            )
+        });
+    let resolved = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("RESOLVED="))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            panic!(
+                "probe did not emit a `RESOLVED=` line.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            )
+        });
+
+    // Strip extended-length / NT-namespace prefixes for comparison.
+    fn normalize(p: &str) -> String {
+        let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+        let p = p.strip_prefix(r"\??\").unwrap_or(p);
+        p.to_ascii_lowercase()
+    }
+    let opened_norm = normalize(&opened);
+    let resolved_norm = normalize(&resolved);
+
+    // The CRITICAL assertion: resolved path must NOT reveal the
+    // daemon's backing-store directory.  AgentFS lays the upper
+    // layer out under a path that contains `AgentFS` and / or
+    // `branch\\upper`; if the rewrite hook isn't firing, RESOLVED
+    // will contain one of these tell-tale components.
+    let backing_store_markers = ["agentfs", "branch\\upper", "branch/upper"];
+    for marker in &backing_store_markers {
+        assert!(
+            !resolved_norm.contains(marker),
+            "M3.6 GetFinalPathNameByHandleW LEAK: the resolved path \
+             returned by GetFinalPathNameByHandleW contained the \
+             daemon's backing-store marker `{marker}`.  The rewrite \
+             hook in handle_hooks.rs::GetFinalPathNameByHandleW is \
+             not firing for this HANDLE, so a caller could round-trip \
+             the path back through CreateFileW and bypass the shim \
+             entirely.\nOPENED={opened}\nRESOLVED={resolved}\n\
+             stderr:\n{stderr}",
+        );
+    }
+
+    // Stronger assertion: the resolved path must refer to the same
+    // workspace-side location as the opened path.  We tail-match on
+    // the workspace-relative target name — the resolved path may
+    // differ in volume-prefix form (\\?\ vs C:\) but the suffix
+    // MUST end with our target file's name.
+    assert!(
+        resolved_norm.ends_with(&target_name.to_ascii_lowercase()),
+        "M3.6 GetFinalPathNameByHandleW rewrite: resolved path does \
+         not end with the workspace-side target name \
+         `{target_name}`.\nOPENED={opened}\nRESOLVED={resolved}\n\
+         stderr:\n{stderr}",
+    );
+
+    // Sanity: both paths should agree on the basename + the
+    // workspace-side root segment.  We don't pin volume-prefix
+    // form (the helper passes an absolute path that may or may not
+    // have a `\\?\` prefix, and the rewrite stores whatever the
+    // original CreateFileW caller passed).
+    let opened_tail = opened_norm.rsplit('\\').next().unwrap_or(&opened_norm);
+    let resolved_tail = resolved_norm.rsplit('\\').next().unwrap_or(&resolved_norm);
+    assert_eq!(
+        opened_tail,
+        resolved_tail,
+        "M3.6 GetFinalPathNameByHandleW: opened/resolved tail \
+         components disagree.\nOPENED={opened}\nRESOLVED={resolved}",
+    );
+
+    // Belt-and-braces: confirm the hook fired in the log channel.
+    assert!(
+        stderr.contains("hook=GetFinalPathNameByHandleW"),
+        "M3.6 GetFinalPathNameByHandleW: hook did not log even \
+         though the helper invoked it.  Check that the hook is \
+         wired into the shim's hook list and that \
+         AGENTFS_INTERPOSE_LOG is honored.\nstderr:\n{stderr}",
+    );
+}

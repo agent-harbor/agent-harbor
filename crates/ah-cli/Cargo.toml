@@ -14,6 +14,17 @@ repository.workspace = true
 name = "ah"
 path = "src/main.rs"
 
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+#  e2e_windows_sandbox_interpose_get_final_path_returns_original`
+# to pin the M3.6 `GetFinalPathNameByHandleW` rewrite end-to-end.
+# The integration test launches this binary INSIDE the `ah agent
+# sandbox` child (so the shim is loaded into it) and asserts the
+# resolved path matches the workspace-side path the helper opened.
+[[bin]]
+name = "get_final_path_probe"
+path = "src/bin/get_final_path_probe.rs"
+
 [features]
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:
@@ -227,7 +238,9 @@ winapi = { version = "0.3", features = [
   "winioctl",
   "errhandlingapi",
 ] }
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
   "Win32_System_IO",
 ] }

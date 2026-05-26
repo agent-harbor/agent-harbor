@@ -183,7 +183,17 @@ unsafe fn fd_open_via_daemon(
             log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
             // The daemon transferred ownership of the HANDLE into our process
             // via DuplicateHandle; cast back to HANDLE and return.
-            resp.handle as usize as HANDLE
+            let handle = resp.handle as usize as HANDLE;
+            // M3.6: register the HANDLE so handle-based hooks
+            // (NtSetInformationFile, GetFileInformationByHandle, etc.)
+            // can map it back to the workspace path.  Only registered
+            // handles incur the daemon-routing indirection in those hooks.
+            super::handle_map::get().register(
+                handle,
+                std::ffi::OsString::from(abs_path),
+                super::handle_map::HandleKind::File,
+            );
+            handle
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
             let code = daemon_error_to_win32(resp);
@@ -1038,7 +1048,20 @@ unsafe fn find_first_via_daemon(
         .lock()
         .unwrap()
         .insert(raw as u64, Box::from_raw(raw));
-    Some(raw as usize as HANDLE)
+    let find_handle = raw as usize as HANDLE;
+    // M3.6: also register in the global HANDLE map so the audit-level
+    // visibility into "is this a daemon-proxied handle?" is uniform
+    // across File handles and FindHandles.  Note: FindHandles are
+    // synthetic (not real OS HANDLEs) so CloseHandle won't see them;
+    // FindClose drains them.  `log_path` is a clone of the workspace
+    // path the daemon's dir_open consumed (abs_path was moved into
+    // the DirIterState above).
+    super::handle_map::get().register(
+        find_handle,
+        std::ffi::OsString::from(log_path),
+        super::handle_map::HandleKind::FindHandle,
+    );
+    Some(find_handle)
 }
 
 stackable_hooks::hook! {
@@ -1118,10 +1141,43 @@ stackable_hooks::hook! {
         match removed {
             Some(state) => {
                 unsafe { dir_iter_close(state.daemon_handle); }
+                // M3.6: drain the HANDLE map entry that find_first_via_daemon
+                // registered.  Symmetric with the open site so the
+                // open-N-close-N invariant holds.
+                super::handle_map::get().unregister(hFindFile);
                 log_hook_str("FindClose", None, None, "DirClose", Outcome::Ok);
                 1
             }
             None => stackable_hooks::call_next!(hFindFile),
         }
+    }
+}
+
+// ─── HANDLE-table close site (M3.6) ─────────────────────────────────────────
+//
+// `CloseHandle` is the universal close API for non-find HANDLEs
+// (Win32 file/directory handles returned by `CreateFileW`,
+// `CreateFile2`, `NtCreateFile`, `NtOpenFile`).  We hook it so the
+// shim's HANDLE-tracking map drains in sync with the kernel.
+//
+// Important: `CloseHandle` is called for MANY non-file objects
+// (events, mutexes, processes, threads, …) — almost all of those
+// HANDLEs will NOT be in our map.  We unregister unconditionally
+// (HashMap::remove on a missing key is a noop) and always pass
+// through to the real `CloseHandle`.  The hook is essentially a
+// passive observer for daemon-proxied file handles.
+stackable_hooks::hook! {
+    unsafe fn CloseHandle(hObject: HANDLE) -> i32 => agentfs_CloseHandle {
+        // Drain the map entry if this is a daemon-proxied handle.
+        // For non-file HANDLEs (events, processes, etc.) `unregister`
+        // is a no-op — we don't care because the real OS close still
+        // runs below.
+        let was_registered = super::handle_map::get().unregister(hObject).is_some();
+        if was_registered {
+            log_hook_str("CloseHandle", None, None, "HandleClose", Outcome::Ok);
+        }
+        // Always pass through to the real CloseHandle so the kernel
+        // releases the handle.  The shim never "swallows" a close.
+        stackable_hooks::call_next!(hObject)
     }
 }

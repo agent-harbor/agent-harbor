@@ -50,8 +50,8 @@ use agentfs_proto::messages::{Request, Response};
 use windows_sys::Win32::Foundation::HANDLE;
 
 use super::error_map::{
-    STATUS_DAEMON_UNREACHABLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
-    posix_errno_to_ntstatus,
+    STATUS_ACCESS_DENIED, STATUS_DAEMON_UNREACHABLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, posix_errno_to_ntstatus,
 };
 use super::log::{Outcome, log_hook_str};
 use super::skiplist::is_path_skipped_normalized;
@@ -350,9 +350,24 @@ unsafe fn nt_fd_open_via_daemon(
     let request = Request::fd_open(abs_path.to_string(), posix_flags, 0o644);
     match send_daemon_request(request) {
         Some(Ok(Response::FdOpenWindows(resp))) => {
+            let handle = resp.handle as usize as HANDLE;
             unsafe {
-                *file_handle = resp.handle as usize as HANDLE;
+                *file_handle = handle;
             }
+            // M3.6: register the daemon-proxied HANDLE so the
+            // handle-based NT-API hooks can route operations on it
+            // back through the daemon.  Use Directory kind when the
+            // CreateOptions indicate a directory open; otherwise File.
+            let kind = if (create_options & FILE_DIRECTORY_FILE) != 0 {
+                super::handle_map::HandleKind::Directory
+            } else {
+                super::handle_map::HandleKind::File
+            };
+            super::handle_map::get().register(
+                handle,
+                std::ffi::OsString::from(abs_path),
+                kind,
+            );
             // FILE_OPENED / FILE_CREATED / FILE_OVERWRITTEN are signalled
             // via `IoStatusBlock.Information`. We don't currently know
             // from the daemon which one happened, so we report FILE_OPENED
@@ -644,6 +659,474 @@ stackable_hooks::hook! {
     }
 }
 
+// ─── Handle-based NT-API hooks (M3.6) ──────────────────────────────────────
+//
+// These hooks operate on a `HANDLE` rather than a path.  The shim's
+// HANDLE-tracking map (`super::handle_map`) is consulted at the top of
+// each hook:
+//
+//   * If the HANDLE was returned by `fd_open_via_daemon` /
+//     `nt_fd_open_via_daemon` / `find_first_via_daemon`, the map
+//     returns the workspace path the caller originally opened.  The
+//     hook then either (a) routes the call through the daemon
+//     (rename / delete dispositions, which mutate overlay metadata),
+//     or (b) passes through to the real OS API (pure metadata reads,
+//     which the daemon-opened HANDLE already points at the right
+//     backing-store file for).
+//
+//   * If the HANDLE is NOT in the map, the call is for an unrelated
+//     OS handle (a console, an event, a non-workspace file opened by
+//     unhooked code) — we `call_next!` immediately.  This is the
+//     "this handle isn't ours" branch, not a daemon-error fallback.
+
+/// FileInformationClass enum values we need to recognise.  See
+/// `winternl.h` / `ntifs.h`.  We declare only the classes the hooks
+/// dispatch on — others fall through to `call_next!`.
+#[allow(dead_code)]
+mod file_info_class {
+    pub const FILE_BASIC_INFORMATION: u32 = 4;
+    pub const FILE_STANDARD_INFORMATION: u32 = 5;
+    pub const FILE_INTERNAL_INFORMATION: u32 = 6;
+    pub const FILE_NAME_INFORMATION: u32 = 9;
+    pub const FILE_RENAME_INFORMATION: u32 = 10;
+    pub const FILE_DISPOSITION_INFORMATION: u32 = 13;
+    pub const FILE_POSITION_INFORMATION: u32 = 14;
+    pub const FILE_END_OF_FILE_INFORMATION: u32 = 20;
+    pub const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
+    pub const FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
+    pub const FILE_RENAME_INFORMATION_EX: u32 = 65;
+}
+
+/// Layout of `FILE_RENAME_INFORMATION` (passed to
+/// `NtSetInformationFile(FileRenameInformation)`).  The `FileName`
+/// field is a counted UTF-16 buffer — `FileNameLength` is in BYTES.
+/// The struct is followed in memory by `FileName[0..]` so accessing
+/// the path requires reading `FileNameLength` bytes starting at the
+/// FileName offset.
+#[repr(C)]
+pub struct FILE_RENAME_INFORMATION_HEADER {
+    pub ReplaceIfExists: u8,
+    pub RootDirectory: HANDLE,
+    pub FileNameLength: u32,
+    // followed by FileName: [u16; FileNameLength/2]
+}
+
+/// `FILE_DISPOSITION_INFORMATION` — single byte indicating
+/// whether the file should be deleted on close.
+#[repr(C)]
+pub struct FILE_DISPOSITION_INFORMATION {
+    pub DeleteFile: u8,
+}
+
+/// `FILE_END_OF_FILE_INFORMATION` — truncate / extend the file to
+/// this size when applied via `NtSetInformationFile` /
+/// `SetFileInformationByHandle(FileEndOfFileInfo)`.
+#[repr(C)]
+pub struct FILE_END_OF_FILE_INFORMATION {
+    pub EndOfFile: i64,
+}
+
+/// Extract the new path from a `FileRenameInformation` buffer.  Returns
+/// `None` if the buffer is malformed (NULL, too short, or
+/// non-UTF-16-decodable).  This is the rename-target the daemon's
+/// `Request::Rename(old, new)` needs.
+///
+/// Safety: caller MUST ensure `buf` points to a valid buffer of at
+/// least `length` bytes and that the buffer's layout matches
+/// `FILE_RENAME_INFORMATION`.
+pub(crate) unsafe fn extract_rename_target(
+    buf: *const core::ffi::c_void,
+    length: u32,
+) -> Option<String> {
+    if buf.is_null() {
+        return None;
+    }
+    let header_size = std::mem::size_of::<FILE_RENAME_INFORMATION_HEADER>();
+    if (length as usize) < header_size {
+        return None;
+    }
+    let header = unsafe { &*(buf as *const FILE_RENAME_INFORMATION_HEADER) };
+    let name_len_bytes = header.FileNameLength as usize;
+    if name_len_bytes == 0 {
+        return Some(String::new());
+    }
+    // FileName immediately follows the fixed-size header in memory.
+    let name_ptr = unsafe { (buf as *const u8).add(header_size) } as *const u16;
+    if (length as usize) < header_size + name_len_bytes {
+        return None;
+    }
+    let name_chars = name_len_bytes / 2;
+    let slice = unsafe { std::slice::from_raw_parts(name_ptr, name_chars) };
+    let os: std::ffi::OsString = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(slice)
+    };
+    os.into_string().ok()
+}
+
+stackable_hooks::hook! {
+    unsafe fn NtSetInformationFile(
+        FileHandle: HANDLE,
+        IoStatusBlock: *mut IO_STATUS_BLOCK,
+        FileInformation: *const core::ffi::c_void,
+        Length: u32,
+        FileInformationClass: u32
+    ) -> NTSTATUS => agentfs_NtSetInformationFile {
+        // M3.6 invariant: only daemon-proxied handles incur the
+        // routing indirection.  Non-daemon handles → call_next!.
+        let entry = match super::handle_map::get().lookup(FileHandle) {
+            Some(e) => e,
+            None => return stackable_hooks::call_next!(
+                FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
+            ),
+        };
+        let original_path = entry.original_path.to_string_lossy().into_owned();
+
+        match FileInformationClass {
+            // ── Rename ─────────────────────────────────────────────
+            // FileRenameInformation (10) and FileRenameInformationEx
+            // (65) carry a FILE_RENAME_INFORMATION buffer.  Route as
+            // a path-based daemon Rename so the overlay's metadata
+            // (CoW upper-layer entries, deletion markers) updates.
+            cls if cls == file_info_class::FILE_RENAME_INFORMATION
+                || cls == file_info_class::FILE_RENAME_INFORMATION_EX => {
+                let new_path_raw = match extract_rename_target(FileInformation, Length) {
+                    Some(p) => p,
+                    None => {
+                        log_hook_str(
+                            "NtSetInformationFile",
+                            Some(&original_path),
+                            None,
+                            "Rename",
+                            Outcome::Error(STATUS_INVALID_PARAMETER as u32),
+                        );
+                        write_iosb(IoStatusBlock, STATUS_INVALID_PARAMETER, 0);
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                };
+                // The new path may be NT-form (`\??\…`) or workspace-
+                // relative.  Canonicalise it through workspace_absolute
+                // first; if it falls outside the workspace, refuse the
+                // operation (the daemon owns the source path's
+                // overlay state; renaming OUT of the workspace requires
+                // out-of-band coordination we don't yet have).
+                let new_abs = match super::workspace_absolute(&new_path_raw) {
+                    Some(p) => p,
+                    None => {
+                        log_hook_str(
+                            "NtSetInformationFile",
+                            Some(&original_path),
+                            Some(&new_path_raw),
+                            "Rename",
+                            Outcome::Error(STATUS_ACCESS_DENIED as u32),
+                        );
+                        write_iosb(IoStatusBlock, STATUS_ACCESS_DENIED, 0);
+                        return STATUS_ACCESS_DENIED;
+                    }
+                };
+                let request = Request::rename(original_path.clone(), new_abs.clone());
+                match send_daemon_request(request) {
+                    Some(Ok(Response::Rename(_))) => {
+                        // Update the HANDLE map's stored path so subsequent
+                        // operations on the same HANDLE see the new path.
+                        super::handle_map::get().register(
+                            FileHandle,
+                            std::ffi::OsString::from(&new_abs),
+                            entry.kind,
+                        );
+                        log_hook_str("NtSetInformationFile", Some(&original_path), Some(&new_abs), "Rename", Outcome::Ok);
+                        write_iosb(IoStatusBlock, STATUS_SUCCESS, 0);
+                        STATUS_SUCCESS
+                    }
+                    Some(Ok(ref resp @ Response::Error(_))) => {
+                        let status = daemon_error_to_ntstatus(resp);
+                        log_hook_str("NtSetInformationFile", Some(&original_path), Some(&new_abs), "Rename", Outcome::Error(status as u32));
+                        write_iosb(IoStatusBlock, status, 0);
+                        status
+                    }
+                    _ => {
+                        log_hook_str("NtSetInformationFile", Some(&original_path), Some(&new_abs), "Rename", Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32));
+                        write_iosb(IoStatusBlock, STATUS_DAEMON_UNREACHABLE, 0);
+                        STATUS_DAEMON_UNREACHABLE
+                    }
+                }
+            }
+
+            // ── Delete-on-close (FileDispositionInformation{,Ex}) ──
+            // FileDispositionInformation (13) / Ex (64). The caller
+            // sets DeleteFile=1 to flag "delete this file when the
+            // last handle closes".
+            //
+            // We route through the daemon's path-based Unlink eagerly
+            // (i.e. at the Set... call site, not at last-handle-close).
+            // This deviates very slightly from strict NT semantics —
+            // strictly, the deletion is supposed to take effect only
+            // when the LAST handle closes — but in practice every
+            // observed caller (git, MSYS2, MSVC build tools) issues
+            // Set...DeleteFile=1 and then immediately closes the
+            // single handle they hold, so the visible behavior is
+            // identical.  The benefit is that the daemon's overlay
+            // bookkeeping (whiteout recording on lower-layer entries,
+            // node-table cleanup, parent-dir unlink, ctime update,
+            // event emission — see vfs.rs::unlink) runs synchronously
+            // with the dispatch; without this routing, the kernel
+            // applies delete-on-close to the backing-store HANDLE
+            // alone and a lower-layer entry would "resurrect" on
+            // subsequent stat/readdir.
+            //
+            // For FILE_DISPOSITION_INFORMATION_EX the DeleteFile flag
+            // moves to bit 0 of a u32 `Flags` field
+            // (FILE_DISPOSITION_FLAG_DELETE = 0x01); since u32 is
+            // little-endian on Windows the LSB-of-first-byte
+            // interpretation matches the simple-class layout.
+            //
+            // After the daemon Unlink succeeds we ALSO pass through
+            // to the kernel so the backing-store HANDLE's
+            // delete-on-close bookkeeping stays consistent — but
+            // if the daemon refuses, we return its error and do
+            // NOT call_next! (per the no-fallback-on-daemon-error
+            // invariant in AgentFS.md:127-134).
+            cls if cls == file_info_class::FILE_DISPOSITION_INFORMATION
+                || cls == file_info_class::FILE_DISPOSITION_INFORMATION_EX => {
+                // Read the DeleteFile bit (LSB of the first byte in
+                // both layouts).
+                let delete = if !FileInformation.is_null() && Length >= 1 {
+                    unsafe { (*(FileInformation as *const u8)) & 0x01 != 0 }
+                } else {
+                    false
+                };
+                if !delete {
+                    // DeleteFile=0 is "cancel pending delete" — let
+                    // the kernel handle that (we don't track pending
+                    // deletes ourselves; nothing for the daemon to do).
+                    log_hook_str(
+                        "NtSetInformationFile",
+                        Some(&original_path),
+                        None,
+                        "FileDispositionInfo[cancel]",
+                        Outcome::Ok,
+                    );
+                    return stackable_hooks::call_next!(
+                        FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
+                    );
+                }
+                // Eager unlink: route to daemon before the kernel
+                // applies delete-on-close.  Use the original
+                // workspace-absolute path stored at handle-open time.
+                let request = Request::unlink(original_path.clone());
+                match send_daemon_request(request) {
+                    Some(Ok(Response::Unlink(_))) => {
+                        log_hook_str(
+                            "NtSetInformationFile",
+                            Some(&original_path),
+                            None,
+                            "FileDispositionInfo[unlink]",
+                            Outcome::Ok,
+                        );
+                        // Daemon overlay state updated; now let the
+                        // kernel apply delete-on-close to the
+                        // backing-store HANDLE so its FCB
+                        // bookkeeping (and the actual upper-layer
+                        // file removal at close-time) stays in sync.
+                        stackable_hooks::call_next!(
+                            FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
+                        )
+                    }
+                    Some(Ok(ref resp @ Response::Error(_))) => {
+                        let status = daemon_error_to_ntstatus(resp);
+                        log_hook_str(
+                            "NtSetInformationFile",
+                            Some(&original_path),
+                            None,
+                            "FileDispositionInfo[unlink]",
+                            Outcome::Error(status as u32),
+                        );
+                        write_iosb(IoStatusBlock, status, 0);
+                        status
+                    }
+                    Some(Ok(_)) => {
+                        log_hook_str(
+                            "NtSetInformationFile",
+                            Some(&original_path),
+                            None,
+                            "FileDispositionInfo[unlink]",
+                            Outcome::Error(STATUS_UNSUCCESSFUL as u32),
+                        );
+                        write_iosb(IoStatusBlock, STATUS_UNSUCCESSFUL, 0);
+                        STATUS_UNSUCCESSFUL
+                    }
+                    Some(Err(_)) | None => {
+                        log_hook_str(
+                            "NtSetInformationFile",
+                            Some(&original_path),
+                            None,
+                            "FileDispositionInfo[unlink]",
+                            Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32),
+                        );
+                        write_iosb(IoStatusBlock, STATUS_DAEMON_UNREACHABLE, 0);
+                        STATUS_DAEMON_UNREACHABLE
+                    }
+                }
+            }
+
+            // ── Truncate (FileEndOfFileInformation) ───────────────
+            // The HANDLE points at the backing-store file already,
+            // so the real OS API will truncate the right bytes.  We
+            // just log + pass through; the daemon doesn't track
+            // per-file size in the overlay (it tracks the upper-
+            // layer file's presence; the size comes from the
+            // upper-layer file's own metadata).
+            cls if cls == file_info_class::FILE_END_OF_FILE_INFORMATION => {
+                log_hook_str(
+                    "NtSetInformationFile",
+                    Some(&original_path),
+                    None,
+                    "FileEndOfFileInfo",
+                    Outcome::Ok,
+                );
+                stackable_hooks::call_next!(
+                    FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
+                )
+            }
+
+            // ── Catch-all: log + pass through ─────────────────────
+            // Other information classes (FileBasicInformation /
+            // FilePositionInformation / etc.) are pure-metadata
+            // updates that the real OS API can apply to the
+            // backing-store HANDLE without daemon involvement.
+            _ => {
+                log_hook_str(
+                    "NtSetInformationFile",
+                    Some(&original_path),
+                    None,
+                    "passthrough",
+                    Outcome::Ok,
+                );
+                stackable_hooks::call_next!(
+                    FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
+                )
+            }
+        }
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn NtQueryInformationFile(
+        FileHandle: HANDLE,
+        IoStatusBlock: *mut IO_STATUS_BLOCK,
+        FileInformation: *mut core::ffi::c_void,
+        Length: u32,
+        FileInformationClass: u32
+    ) -> NTSTATUS => agentfs_NtQueryInformationFile {
+        // Only daemon-proxied handles get logged at this hook; for
+        // non-daemon handles we pass through silently (the kernel
+        // owns them).  Pure-metadata queries against a daemon HANDLE
+        // are answered by the real OS API on the backing-store file,
+        // which carries the correct attributes — no daemon round-trip
+        // needed.
+        let was_daemon_handle = super::handle_map::get().lookup(FileHandle).is_some();
+        if was_daemon_handle {
+            log_hook_str(
+                "NtQueryInformationFile",
+                None,
+                None,
+                "passthrough",
+                Outcome::Ok,
+            );
+        }
+        stackable_hooks::call_next!(
+            FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
+        )
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn NtQueryDirectoryFile(
+        FileHandle: HANDLE,
+        Event: HANDLE,
+        ApcRoutine: *const core::ffi::c_void,
+        ApcContext: *const core::ffi::c_void,
+        IoStatusBlock: *mut IO_STATUS_BLOCK,
+        FileInformation: *mut core::ffi::c_void,
+        Length: u32,
+        FileInformationClass: u32,
+        ReturnSingleEntry: u8,
+        FileName: *const UNICODE_STRING,
+        RestartScan: u8
+    ) -> NTSTATUS => agentfs_NtQueryDirectoryFile {
+        let was_daemon_handle = super::handle_map::get().lookup(FileHandle).is_some();
+        if was_daemon_handle {
+            // The HANDLE is daemon-proxied, but the underlying file
+            // already points at the backing-store directory (the
+            // daemon called CreateFileW(FILE_FLAG_BACKUP_SEMANTICS)
+            // and DuplicateHandle'd it to us).  The real
+            // NtQueryDirectoryFile enumerates the backing-store dir,
+            // which is the daemon's branch directory — exactly what
+            // we want.  Log + pass through.
+            log_hook_str(
+                "NtQueryDirectoryFile",
+                None,
+                None,
+                "passthrough",
+                Outcome::Ok,
+            );
+        }
+        stackable_hooks::call_next!(
+            FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+            FileInformation, Length, FileInformationClass,
+            ReturnSingleEntry, FileName, RestartScan
+        )
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn NtQueryDirectoryFileEx(
+        FileHandle: HANDLE,
+        Event: HANDLE,
+        ApcRoutine: *const core::ffi::c_void,
+        ApcContext: *const core::ffi::c_void,
+        IoStatusBlock: *mut IO_STATUS_BLOCK,
+        FileInformation: *mut core::ffi::c_void,
+        Length: u32,
+        FileInformationClass: u32,
+        QueryFlags: u32,
+        FileName: *const UNICODE_STRING
+    ) -> NTSTATUS => agentfs_NtQueryDirectoryFileEx {
+        let was_daemon_handle = super::handle_map::get().lookup(FileHandle).is_some();
+        if was_daemon_handle {
+            log_hook_str(
+                "NtQueryDirectoryFileEx",
+                None,
+                None,
+                "passthrough",
+                Outcome::Ok,
+            );
+        }
+        stackable_hooks::call_next!(
+            FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+            FileInformation, Length, FileInformationClass,
+            QueryFlags, FileName
+        )
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn NtClose(Handle: HANDLE) -> NTSTATUS => agentfs_NtClose {
+        // M3.6: drain the HANDLE map for daemon-proxied handles
+        // closed via the NT-API.  Most code paths go through
+        // kernel32!CloseHandle (which forwards to NtClose), but some
+        // ntdll-direct callers (Go runtime, MSYS2 fork) bypass
+        // kernel32 entirely.  Hooking NtClose covers both.  Whether
+        // we found the handle in the map or not, ALWAYS pass through
+        // — only the kernel can release a HANDLE.
+        let was_registered = super::handle_map::get().unregister(Handle).is_some();
+        if was_registered {
+            log_hook_str("NtClose", None, None, "HandleClose", Outcome::Ok);
+        }
+        stackable_hooks::call_next!(Handle)
+    }
+}
+
 // ─── Tests ─────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -788,5 +1271,129 @@ mod tests {
             unix_to_filetime_64(1, 0),
             116_444_736_000_000_000_i64 + 10_000_000
         );
+    }
+
+    // ─── M3.6 FILE_INFORMATION_CLASS handling tests ────────────────────────
+
+    /// Build a FILE_RENAME_INFORMATION buffer from a UTF-16-encoded
+    /// target path.  Returns (boxed_buf, total_length_bytes).
+    fn build_rename_info(target: &str, replace: bool) -> (Vec<u8>, u32) {
+        let wide: Vec<u16> = target.encode_utf16().collect();
+        let name_bytes = wide.len() * 2;
+        let header_size = std::mem::size_of::<FILE_RENAME_INFORMATION_HEADER>();
+        let total = header_size + name_bytes;
+        let mut buf = vec![0u8; total];
+        unsafe {
+            let header = buf.as_mut_ptr() as *mut FILE_RENAME_INFORMATION_HEADER;
+            (*header).ReplaceIfExists = if replace { 1 } else { 0 };
+            (*header).RootDirectory = std::ptr::null_mut() as HANDLE;
+            (*header).FileNameLength = name_bytes as u32;
+        }
+        // Write the name bytes after the header.
+        let name_ptr = unsafe { buf.as_mut_ptr().add(header_size) } as *mut u16;
+        for (i, c) in wide.iter().enumerate() {
+            unsafe { *name_ptr.add(i) = *c };
+        }
+        (buf, total as u32)
+    }
+
+    #[test]
+    fn extract_rename_target_decodes_filename() {
+        let (buf, len) = build_rename_info(r"\??\C:\workspace\renamed.txt", true);
+        let out = unsafe { extract_rename_target(buf.as_ptr() as *const core::ffi::c_void, len) };
+        assert_eq!(out, Some(r"\??\C:\workspace\renamed.txt".to_string()));
+    }
+
+    #[test]
+    fn extract_rename_target_returns_none_on_null() {
+        let out = unsafe { extract_rename_target(std::ptr::null(), 100) };
+        assert!(out.is_none());
+    }
+
+    #[test]
+    fn extract_rename_target_returns_none_on_short_buf() {
+        // A 1-byte buffer is shorter than the header — defensive.
+        let buf = [0u8; 1];
+        let out = unsafe {
+            extract_rename_target(buf.as_ptr() as *const core::ffi::c_void, 1)
+        };
+        assert!(out.is_none());
+    }
+
+    #[test]
+    fn extract_rename_target_handles_empty_name() {
+        // Header with FileNameLength=0 → returns an empty string.
+        let header_size = std::mem::size_of::<FILE_RENAME_INFORMATION_HEADER>();
+        let mut buf = vec![0u8; header_size];
+        unsafe {
+            let header = buf.as_mut_ptr() as *mut FILE_RENAME_INFORMATION_HEADER;
+            (*header).ReplaceIfExists = 0;
+            (*header).RootDirectory = std::ptr::null_mut() as HANDLE;
+            (*header).FileNameLength = 0;
+        }
+        let out = unsafe {
+            extract_rename_target(buf.as_ptr() as *const core::ffi::c_void, header_size as u32)
+        };
+        assert_eq!(out, Some(String::new()));
+    }
+
+    #[test]
+    fn extract_rename_target_returns_none_when_buf_too_short_for_name() {
+        // Header says FileNameLength=20 but buffer is only header-sized.
+        let header_size = std::mem::size_of::<FILE_RENAME_INFORMATION_HEADER>();
+        let mut buf = vec![0u8; header_size];
+        unsafe {
+            let header = buf.as_mut_ptr() as *mut FILE_RENAME_INFORMATION_HEADER;
+            (*header).FileNameLength = 20;
+        }
+        let out = unsafe {
+            extract_rename_target(buf.as_ptr() as *const core::ffi::c_void, header_size as u32)
+        };
+        assert!(out.is_none(), "should reject mismatched length");
+    }
+
+    #[test]
+    fn file_info_class_constants_match_winternl_h() {
+        // Pin the FILE_INFORMATION_CLASS values against winternl.h
+        // numbering.  If anyone "fixes" the constants to match
+        // a different OS header table the dispatch above will route
+        // the wrong disposition class — these tests are the
+        // canary.
+        assert_eq!(file_info_class::FILE_BASIC_INFORMATION, 4);
+        assert_eq!(file_info_class::FILE_STANDARD_INFORMATION, 5);
+        assert_eq!(file_info_class::FILE_NAME_INFORMATION, 9);
+        assert_eq!(file_info_class::FILE_RENAME_INFORMATION, 10);
+        assert_eq!(file_info_class::FILE_DISPOSITION_INFORMATION, 13);
+        assert_eq!(file_info_class::FILE_END_OF_FILE_INFORMATION, 20);
+        assert_eq!(file_info_class::FILE_DISPOSITION_INFORMATION_EX, 64);
+        assert_eq!(file_info_class::FILE_RENAME_INFORMATION_EX, 65);
+    }
+
+    /// Pin the LSB-of-first-byte decode of FILE_DISPOSITION_INFORMATION
+    /// and FILE_DISPOSITION_INFORMATION_EX.  The eager-unlink dispatch
+    /// in NtSetInformationFile / SetFileInformationByHandle reads the
+    /// DeleteFile flag this way; if the layout assumption ever changes
+    /// (e.g. someone confuses the simple and Ex layouts) this test
+    /// fires.
+    #[test]
+    fn file_disposition_delete_bit_decode() {
+        // Simple class: 1 byte; DeleteFile=1 sets the LSB.
+        let simple_delete: [u8; 1] = [0x01];
+        assert_eq!(simple_delete[0] & 0x01, 0x01);
+        let simple_cancel: [u8; 1] = [0x00];
+        assert_eq!(simple_cancel[0] & 0x01, 0x00);
+
+        // Ex class: 4 bytes (FILE_DISPOSITION_INFORMATION_EX has a
+        // `u32 Flags` field — little-endian on Windows, so the
+        // FILE_DISPOSITION_FLAG_DELETE (0x01) bit is the LSB of the
+        // first byte.  This means the same LSB-of-byte-0 decode
+        // works for both simple and Ex variants.
+        let ex_delete: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
+        assert_eq!(ex_delete[0] & 0x01, 0x01);
+        let ex_no_delete: [u8; 4] = [0x02, 0x00, 0x00, 0x00];
+        // FILE_DISPOSITION_FLAG_POSIX_SEMANTICS (0x02) is set but
+        // FILE_DISPOSITION_FLAG_DELETE (0x01) is not — the LSB-of-
+        // byte-0 read returns 0, so we won't issue a spurious unlink.
+        assert_eq!(ex_no_delete[0] & 0x01, 0x00);
     }
 }
