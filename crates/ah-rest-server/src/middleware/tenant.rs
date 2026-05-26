@@ -329,7 +329,7 @@ async fn resolve_tenant_from_hosted_session(
     let store = hosted_platform.as_ref().ok_or_else(|| {
         TenantError::Unauthorized("Hosted browser sessions are not configured".to_string())
     })?;
-    let session = store.browser_session(session_id).await.ok_or_else(|| {
+    let (session, _user) = store.browser_session_user(session_id).await.ok_or_else(|| {
         TenantError::Unauthorized("Invalid hosted browser session cookie".to_string())
     })?;
     if is_state_changing_method(&method) {

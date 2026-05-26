@@ -816,7 +816,16 @@ pub struct HostedUser {
     pub tenant_id: String,
     pub email: String,
     pub name: Option<String>,
+    pub role: String,
+    pub roles: Vec<String>,
     pub password_hash: String,
+}
+
+impl HostedUser {
+    pub fn is_platform_admin(&self) -> bool {
+        self.role == "admin"
+            || self.roles.iter().any(|role| role == "admin" || role == "platform_admin")
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -929,6 +938,8 @@ impl HostedPlatformStore {
             tenant_id,
             email: normalized_email.clone(),
             name,
+            role: "member".to_string(),
+            roles: vec!["user".to_string()],
             password_hash,
         };
         guard.users_by_email.insert(normalized_email, user.clone());
@@ -1011,6 +1022,23 @@ impl HostedPlatformStore {
             return None;
         }
         Some(session.clone())
+    }
+
+    pub async fn browser_session_user(
+        &self,
+        session_id: &str,
+    ) -> Option<(HostedBrowserSession, HostedUser)> {
+        let mut guard = self.inner.lock().await;
+        let session = guard.sessions.get(session_id)?;
+        if session.is_expired() {
+            guard.sessions.remove(session_id);
+            return None;
+        }
+        let user = guard.users_by_id.get(&session.user_id)?;
+        if user.tenant_id != session.tenant_id {
+            return None;
+        }
+        Some((session.clone(), user.clone()))
     }
 
     pub async fn delete_browser_session(&self, session_id: &str) -> bool {

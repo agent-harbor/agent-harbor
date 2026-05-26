@@ -461,6 +461,111 @@ async fn e2e_logged_out_app_hostname_redirects_to_marketing() {
 }
 
 #[tokio::test]
+async fn hosted_current_user_requires_session_and_reports_non_admin_role() {
+    let mut log = TestLog::new("hosted-current-user-contract");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+
+    let unauthenticated = client
+        .get(format!("{base_url}/api/v1/user/me"))
+        .send()
+        .await
+        .expect("unauthenticated current-user request");
+    let unauthenticated_status = unauthenticated.status();
+    let unauthenticated_body: Value =
+        unauthenticated.json().await.expect("unauthenticated current-user json");
+    log.record(format!(
+        "unauthenticated current-user status: {unauthenticated_status}, body: {unauthenticated_body}"
+    ));
+    assert_eq!(unauthenticated_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthenticated_body["error"], "unauthorized");
+
+    let session = signup_and_signin(&client, &base_url, &mut log).await;
+    let me = client
+        .get(format!("{base_url}/api/v1/user/me"))
+        .header(header::COOKIE, &session.cookie_header)
+        .send()
+        .await
+        .expect("authenticated current-user request");
+    let me_status = me.status();
+    let me_body: Value = me.json().await.expect("authenticated current-user json");
+    log.record(format!(
+        "authenticated current-user status: {me_status}, body: {me_body}"
+    ));
+
+    assert_eq!(me_status, StatusCode::OK);
+    assert_eq!(me_body["id"], session.body["user"]["id"]);
+    assert_eq!(me_body["tenantId"], session.body["tenantId"]);
+    assert_eq!(me_body["tenant_id"], session.body["tenant_id"]);
+    assert_eq!(me_body["role"], "member");
+    assert_eq!(me_body["platformRole"], "member");
+    assert_eq!(me_body["isPlatformAdmin"], false);
+    assert_eq!(me_body["roles"], json!(["user"]));
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(hosted_env)]
+async fn hosted_non_admin_session_cannot_fetch_admin_webui_shell() {
+    let mut log = TestLog::new("hosted-non-admin-admin-webui-boundary");
+    let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
+    let client = Client::builder().redirect(Policy::none()).build().expect("redirectless client");
+    let session = signup_and_signin(&client, &base_url, &mut log).await;
+
+    let portal = client
+        .get(format!("{base_url}/portal"))
+        .header(header::HOST, "agent-harbor.com")
+        .header(header::ACCEPT, "text/html")
+        .header(header::COOKIE, &session.cookie_header)
+        .send()
+        .await
+        .expect("portal app shell request");
+    let portal_status = portal.status();
+    let portal_body = portal.text().await.expect("portal app shell body");
+    log.record(format!(
+        "portal app shell status: {portal_status}, body: {portal_body}"
+    ));
+    assert_eq!(portal_status, StatusCode::OK);
+    assert!(
+        portal_body.contains("hosted app shell"),
+        "authenticated non-admin users should still receive the portal shell"
+    );
+
+    let admin = client
+        .get(format!("{base_url}/admin"))
+        .header(header::HOST, "agent-harbor.com")
+        .header(header::ACCEPT, "text/html")
+        .header(header::COOKIE, &session.cookie_header)
+        .send()
+        .await
+        .expect("admin app shell request");
+    let admin_status = admin.status();
+    let admin_content_type = admin
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let admin_body = admin.text().await.expect("admin response body");
+    log.record(format!(
+        "admin app shell status: {admin_status}, content-type: {admin_content_type}, body: {admin_body}"
+    ));
+
+    assert_eq!(admin_status, StatusCode::FORBIDDEN);
+    assert!(admin_content_type.starts_with("application/json"));
+    assert!(
+        !admin_body.contains("hosted app shell"),
+        "non-admin hosted sessions must not receive the admin WebUI shell"
+    );
+    let admin_json: Value = serde_json::from_str(&admin_body).expect("admin forbidden json");
+    assert_eq!(admin_json["error"], "forbidden");
+    assert_eq!(admin_json["message"], "Administrator access required");
+
+    handle.abort();
+}
+
+#[tokio::test]
 #[serial(hosted_env)]
 async fn test_cookie_session_lifecycle() {
     let mut log = TestLog::new("hosted-cookie-session-lifecycle");

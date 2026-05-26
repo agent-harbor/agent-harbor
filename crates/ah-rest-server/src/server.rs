@@ -806,6 +806,10 @@ impl Server {
                     post(handlers::hosted_platform::logout),
                 )
                 .route(
+                    "/api/v1/user/me",
+                    get(handlers::hosted_platform::current_user),
+                )
+                .route(
                     "/api/v1/auth/oauth/github",
                     post(handlers::hosted_platform::github_oauth_start),
                 )

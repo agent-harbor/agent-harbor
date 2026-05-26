@@ -139,6 +139,12 @@ pub struct HostedUserResponse {
     id: String,
     email: String,
     name: Option<String>,
+    role: String,
+    #[serde(rename = "platformRole")]
+    platform_role: String,
+    roles: Vec<String>,
+    #[serde(rename = "isPlatformAdmin")]
+    is_platform_admin: bool,
 }
 
 pub async fn browser_entrypoint_redirect(headers: HeaderMap) -> Response {
@@ -206,7 +212,12 @@ pub async fn hosted_webui_access_middleware(
         .and_then(|value| value.to_str().ok())
         .and_then(|cookie| cookie_value(cookie, HOSTED_SESSION_COOKIE));
     if let Some(session_id) = session_id {
-        if state.hosted_platform.browser_session(&session_id).await.is_some() {
+        if let Some((_session, user)) =
+            state.hosted_platform.browser_session_user(&session_id).await
+        {
+            if is_admin_hosted_webui_path(&path) && !user.is_platform_admin() {
+                return json_forbidden("Administrator access required");
+            }
             return next.run(req).await;
         }
     }
@@ -298,6 +309,22 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Server
     }
 
     Ok(logout_cookie_response())
+}
+
+pub async fn current_user(
+    State(state): State<AppState>,
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    headers: HeaderMap,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let (_session, user) = hosted_session_user_from_headers(&state, &headers).await?;
+    if user.tenant_id != tenant_ctx.tenant_id().as_str() {
+        return Err(ServerError::Forbidden(
+            "hosted session tenant does not match request tenant".to_string(),
+        ));
+    }
+
+    Ok(Json(current_user_response(&user)))
 }
 
 pub async fn github_oauth_start(
@@ -719,8 +746,26 @@ fn auth_response(user: &HostedUser, session: &HostedBrowserSession) -> HostedAut
             id: user.id.clone(),
             email: user.email.clone(),
             name: user.name.clone(),
+            role: user.role.clone(),
+            platform_role: user.role.clone(),
+            roles: user.roles.clone(),
+            is_platform_admin: user.is_platform_admin(),
         },
     }
+}
+
+fn current_user_response(user: &HostedUser) -> Value {
+    json!({
+        "id": user.id.clone(),
+        "email": user.email.clone(),
+        "name": user.name.clone(),
+        "tenantId": user.tenant_id.clone(),
+        "tenant_id": user.tenant_id.clone(),
+        "role": user.role.clone(),
+        "platformRole": user.role.clone(),
+        "roles": user.roles.clone(),
+        "isPlatformAdmin": user.is_platform_admin(),
+    })
 }
 
 fn auth_cookie_response(user: &HostedUser, session: &HostedBrowserSession) -> Response {
@@ -807,6 +852,10 @@ fn is_public_hosted_webui_path(path: &str) -> bool {
         || is_static_asset_path(path)
 }
 
+fn is_admin_hosted_webui_path(path: &str) -> bool {
+    path == "/admin" || path.starts_with("/admin/")
+}
+
 fn is_static_asset_path(path: &str) -> bool {
     let Some((_, extension)) = path.rsplit_once('.') else {
         return false;
@@ -853,6 +902,18 @@ fn json_unauthorized(message: &str) -> Response {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .expect("valid unauthorized response")
+}
+
+fn json_forbidden(message: &str) -> Response {
+    let body = json!({
+        "error": "forbidden",
+        "message": message,
+    });
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("valid forbidden response")
 }
 
 fn redirect_response(location: String) -> Response {
@@ -1121,9 +1182,9 @@ async fn hosted_claims(state: &AppState, headers: &HeaderMap) -> ServerResult<Cl
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| ServerError::Forbidden("CSRF token is required".to_string()))?;
 
-    let session = state
+    let (session, user) = state
         .hosted_platform
-        .browser_session(&session_id)
+        .browser_session_user(&session_id)
         .await
         .ok_or_else(|| ServerError::Auth("invalid hosted session cookie".to_string()))?;
     if csrf != session.csrf_token {
@@ -1136,8 +1197,25 @@ async fn hosted_claims(state: &AppState, headers: &HeaderMap) -> ServerResult<Cl
         aud: None,
         tenant_id: Some(session.tenant_id),
         project_id: None,
-        roles: vec!["user".to_string()],
+        roles: user.roles,
     })
+}
+
+async fn hosted_session_user_from_headers(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> ServerResult<(HostedBrowserSession, HostedUser)> {
+    let session_id = headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookie| cookie_value(cookie, HOSTED_SESSION_COOKIE))
+        .ok_or_else(|| ServerError::Auth("missing hosted session cookie".to_string()))?;
+
+    state
+        .hosted_platform
+        .browser_session_user(&session_id)
+        .await
+        .ok_or_else(|| ServerError::Auth("invalid hosted session cookie".to_string()))
 }
 
 fn require_claim_tenant(claims: &Claims) -> ServerResult<&str> {
