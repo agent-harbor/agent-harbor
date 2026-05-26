@@ -2,69 +2,72 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 — wire `ah agent sandbox` on Windows to `SandboxSession::setup_device_map_per_process` against the *workspace's own drive letter*, so the sandboxed process tree keeps using its familiar paths (`D:\code\repo`) while the kernel resolves `D:` to the AgentFS branch root for that subtree only. Error out cleanly when `NtSetInformationProcess(ProcessDeviceMap)` is unavailable.
+  :next_steps: M2 — extend the AgentFS daemon with a Windows-side `FdOpen` handler that uses `OpenProcess(PROCESS_DUP_HANDLE)` + `DuplicateHandle` to push an NTFS backstore HANDLE into the requesting (shim-loaded) process, mirroring the Unix shim's `SCM_RIGHTS` flow.
   :last_updated: 2026-05-26
   :current_milestone: M2
-  :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 redirects the workspace drive via per-process device-map (NOT a free letter + env var); shim then only forwards snapshot/branch metadata + handles NT-namespace edge cases.
+  :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2–M5 implement Unix-parity daemon-forward FD-forwarding on Windows (daemon-side `DuplicateHandle` marshaling + ~25 path/handle hooks per Windows-FS-Hooks.md).
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Bring `ah agent sandbox --fs-snapshots agentfs[-interpose]` on Windows to functional parity with the macOS/Linux interpose modes — same write-isolation, CoW, and snapshot semantics. Achieve this through the Windows-native primitives (WinFsp lower-layer fallthrough + per-process NT device map) rather than porting the Unix `FdOpen`/`SCM_RIGHTS` daemon-forward architecture, which would re-implement WinFsp's job inside the daemon at a per-syscall RTT cost. The end state: the sandboxed process tree continues to operate on its familiar drive letter (e.g. `D:`); the kernel resolves that drive letter to the AgentFS branch root for the tree only; reads fall through to the host filesystem via the WinFsp adapter's overlay; writes upperize into the branch.
-  :related_specs: [[file:AgentFS.md][AgentFS.md]], [[file:AgentFS-WinFsp-Adapter.md][AgentFS-WinFsp-Adapter.md]], [[file:Branch-Directory-Architecture.md][Branch-Directory-Architecture.md]], [[file:Retarget-Behavior-Windows.md][Retarget-Behavior-Windows.md]], [[file:../Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]], [[file:../FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:../../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
+  :initiative_goals: Bring `ah agent sandbox --fs-snapshots agentfs-interpose` on Windows to functional parity with the macOS/Linux interpose modes. Interpose mode is the daemon-forward / FD-forwarding architecture defined in =AgentFS.md=:26-28, =AgentFS.md=:115-118, and =Windows-FS-Hooks.md= — the shim hooks every path-level Win32/NT call, forwards it to the AgentFS daemon, the daemon opens a real NTFS handle against the backstore (eagerly upperizing) and returns the HANDLE to the shim via `DuplicateHandle`, the process then issues data I/O natively on that real handle (the daemon is out of the data path). This is the Windows equivalent of the Unix shim's `SCM_RIGHTS` design and is distinct from the WinFsp / kernel-FS-driver mode (`--fs-snapshots agentfs` on Windows), which is covered by a separate initiative.
+  :related_specs: [[file:AgentFS.md][AgentFS.md]], [[file:Windows-FS-Hooks.md][Windows-FS-Hooks.md]], [[file:macOS-FS-Hooks.md][macOS-FS-Hooks.md]], [[file:AgentFS-WinFsp-Adapter.md][AgentFS-WinFsp-Adapter.md]], [[file:Branch-Directory-Architecture.md][Branch-Directory-Architecture.md]], [[file:Retarget-Behavior-Windows.md][Retarget-Behavior-Windows.md]], [[file:../Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]], [[file:../FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:../../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
-  *Why this initiative exists.* The 2026-05 bench audit caught
-  =ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'touch
-  _leaked.txt'= leaking the file straight to the host NTFS. Two layers
-  were broken: DLL injection (the CLI tried to set =LD_PRELOAD=, which
-  is a no-op on Windows native processes and a fatal load error in
-  Cygwin/MSYS bash) and per-syscall redirection (the shim's =CreateFileW=
-  hook is a deliberate pass-through stub because Unix-style =FdOpen=
-  with =SCM_RIGHTS= has no clean Windows counterpart). M0 fixed the
-  injection layer; the rest of this initiative fixes the redirection
-  layer.
+  *Two modes, do not conflate.* On Windows, =--fs-snapshots agentfs=
+  uses the WinFsp adapter: AgentFS is mounted as a kernel filesystem
+  over a drive letter; `subst` (or per-process device map) replaces
+  the workspace drive with the WinFsp overlay; the kernel routes all
+  FS calls through the adapter, which applies CoW. The shim is not
+  in the picture and the daemon is not in the data path. This is
+  the simpler-on-Windows architecture and is covered elsewhere.
 
-  *The correct Windows architecture, in one sentence.* The user keeps
-  their source on its normal drive letter; the launcher attaches a
-  *per-process* NT device map to the sandboxed root that redirects
-  THAT drive letter to the AgentFS branch; the WinFsp adapter
-  resolves opens through the branch's lower-layer overlay (the host
-  filesystem), upperizing on write. The shim is NOT in the file-I/O
-  hot path. It exists only for (a) snapshot/branch metadata
-  bookkeeping (=DeleteFileW=, =RemoveDirectoryW=, etc. forwarding to
-  the daemon), and (b) handling the small set of NT-namespace
-  absolute paths (`\??\D:\…`, `\Device\HarddiskVolumeN\…`) that
-  bypass per-process device maps and must be rejected or rewritten
-  explicitly.
+  =--fs-snapshots agentfs-interpose= is a different architecture
+  entirely. There is no kernel-level mount. The shim DLL is injected
+  into each sandboxed process via Detours
+  (=DetourCreateProcessWithDllsW=) and hooks the Win32 + NT path-
+  level APIs listed in =Windows-FS-Hooks.md= sections A-F. Each
+  hooked path-op is forwarded to the AgentFS daemon over a named
+  pipe; the daemon resolves the path through the active branch
+  (eagerly upperizing on first write), opens a real NTFS handle
+  against the backstore, and pushes that HANDLE into the shim's
+  process via =DuplicateHandle=. The shim returns the HANDLE to the
+  caller, and read/write/mmap proceed directly to the kernel on
+  that real NTFS handle — the daemon is out of the data path. This
+  is the Windows analog of the Unix shim's =SCM_RIGHTS= flow.
 
-  *Why this differs from the Unix shim.* On Unix there is no
-  in-tree filesystem comparable to WinFsp; the daemon implements the
-  CoW VFS itself, and the shim is the only way to make a process see
-  it. On Windows, WinFsp does the CoW VFS at kernel level
-  (=crates/agentfs-core/src/overlay.rs:233= +
-  =crates/agentfs/src/modes/winfsp.rs:157-169= already support
-  lower-layer fallthrough to the host filesystem); the shim's job is
-  much smaller. The "discrepancy" between the Unix and Windows
-  interpose architectures is therefore deliberate and the right
-  call — they target the same semantics through different platform
-  primitives.
+  *subst is optional in interpose mode.* Per the user-confirmed
+  intent (and consistent with =AgentFS.md=:122-144 "Interpose Mode:
+  Critical Requirements" which never lists subst as a requirement),
+  drive substitution exists in interpose mode only as a *belt-and-
+  suspenders safety net*: it ensures that if the shim fails to
+  inject or a hook misses an API, the unhooked syscall hits a
+  substed-away drive rather than the real host filesystem. The
+  primary write-isolation mechanism is the shim's hook coverage +
+  daemon-side FD forwarding. subst is not required for correctness;
+  it's required only if we want defense-in-depth against shim bugs.
 
-  *Why a free-drive-letter + env-var design is wrong here.* An
-  earlier draft of this initiative used =SandboxSession::setup= (a
-  free-drive-letter session-global subst) and an
-  =AH_SANDBOX_OVERLAY_DRIVE= env var the shim would consult to
-  rewrite paths from the user's actual drive to the picked free one.
-  That approach is rejected because: (1) session-global subst
-  pollutes EVERY process in the user's session — IDEs, other
-  shells, the bench harness itself — so it can corrupt unrelated
-  open handles; (2) a per-process redirect that the shim has to
-  enforce at every CreateFileW means re-implementing exactly the
-  hot path that WinFsp + per-process device map already do at
-  kernel level; (3) the spec's "developer illusion" requirement
-  (=Local-Sandboxing-on-Windows.md=:3, 186) is "familiar drive
-  letters … in their usual locations" — picking a fresh letter
-  defeats it.
+  *Why this differs from the Unix shim — and why that's fine.* The
+  Unix shim hooks ~95 libc functions and uses =SCM_RIGHTS= over a
+  Unix socket. The Windows shim must hook the ~25 Win32 + NT entry
+  points listed in =Windows-FS-Hooks.md= (smaller surface because
+  Windows API shape is different — `SetFileInformationByHandle` is
+  a choke point that covers several Unix calls' equivalents) and
+  use =DuplicateHandle= over a named pipe. The architectures are
+  the same; the platform primitives differ.
+
+  *Current state, 2026-05-26.* M0 (Detours injection wiring) and M1
+  (CLI-level integration test infrastructure) are complete. The
+  shim DLL is now injected into the sandboxed child via Detours;
+  the integration test
+  =windows_sandbox_agentfs_interpose_does_not_leak_writes= fires
+  the right code path. But the existing Windows shim's
+  =CreateFileW= hook is an explicit pass-through stub
+  (=crates/agentfs-interpose-shim/src/windows/hooks.rs=:137-159), and
+  the daemon side has no Windows =FdOpen= handler — the daemon's
+  current `DuplicateHandle` use (=crates/agentfs-daemon/src/named_pipe.rs=:204-224)
+  is in-process `try_clone()`, not cross-process marshaling. Both
+  must be added.
 
 * Milestones
 
@@ -84,12 +87,7 @@
 *** Verification
     - test_name: windows_sandbox_agentfs_interpose_does_not_leak_writes
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
-      description: End-to-end check that =ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'touch <marker>'= does NOT leave =<marker>= on the host workspace. Today this test FAILS because of the M2 gap (the DLL is loaded but the kernel still resolves `D:` to the host NTFS); it transitions to passing at M2.
-      status: failing
-
-    - test_name: windows_sandbox_agentfs_auto_does_not_leak_writes
-      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
-      description: Same as above but with =--fs-snapshots agentfs= (auto-pick mode). The DLL is now passed for both =agentfs= and =agentfs-interpose= so this test exercises the same wiring.
+      description: End-to-end check that =ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'touch <marker>'= does NOT leave =<marker>= on the host workspace. Today this test FAILS because the shim is injected but its hooks pass through to the real filesystem; transitions to passing at M3.
       status: failing
 
 *** Implementation Details
@@ -129,11 +127,6 @@
       description: Same test as M0 verification — listed here too because this milestone is where the test first exists.
       status: failing
 
-    - test_name: windows_sandbox_agentfs_auto_does_not_leak_writes
-      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
-      description: Same test as M0 verification.
-      status: failing
-
 *** Implementation Details
     Before this milestone, every test in
     =crates/ah-sandbox-windows-e2e-tests/tests/*.rs= (smoke,
@@ -154,151 +147,179 @@
 
 *** Outstanding Tasks
 
-** M2: Redirect the workspace drive via per-process NT device map
+** M2: Daemon-side Windows FD forwarding (DuplicateHandle marshaling)
    :PROPERTIES:
    :status: planned
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] In =ah-cli/src/sandbox.rs= Windows branch (around line 1548), when AgentFS is the active provider, derive the workspace drive letter from the resolved repo path (e.g. =D:\code\repo= → =D=) and pass that to =SandboxSession::setup_device_map_per_process=. The session must NOT call =SandboxSession::setup= (the free-letter session-global subst path) for AgentFS workloads.
-    - [ ] =SandboxSession::setup_device_map_per_process= creates a session-scoped private NT object directory (=\??\ah-sandbox-<session>= or similar) containing a symlink for the workspace drive letter pointing at =\??\{winfsp_drive}\branches\{branch_id}=, and installs that directory as the sandboxed process's =ProcessDeviceMap= via =NtSetInformationProcess=.
-    - [ ] Drop =AH_SANDBOX_OVERLAY_DRIVE= from the child env for AgentFS sessions — the sandboxed process tree continues to use its normal drive letter, so there's no separate "overlay drive" to announce. (The variable can remain in the legacy =setup= path for callers that still want session-global subst.)
-    - [ ] If =NtSetInformationProcess(ProcessDeviceMap)= is unavailable (older Windows builds, blocked privilege, or the open of the existing drive's =\??\<drive>:= symlink fails because another process holds a lock that prevents per-process replacement), error out from =ah agent sandbox= with a clear actionable message — do NOT fall back to a free-letter subst, because that violates the developer-illusion contract.
-    - [ ] The agentfs-winfsp-host's branch root must be configured so that the workspace path under the branch (=Z:\branches\<id>\<workspace-subpath>=) resolves through =OverlayConfig::lower_root= back to the actual workspace path on the host. (If the WinFsp adapter doesn't currently auto-configure lower_root per-branch from a host path, that wiring is part of this milestone.)
-    - [ ] Teardown: when the sandbox session ends, the per-process device map vanishes with the process; the AgentFS branch is cleaned up via the existing =FsSnapshotProvider::cleanup_workspace= path.
+    - [ ] Add a Windows-only handler in =crates/agentfs-daemon/src/daemon.rs= for the existing =Request::FdOpen= variant. The Unix handler at =daemon.rs:2368=/=2393= opens the file in the daemon and pushes the fd back via `send_fd_response` over `SCM_RIGHTS`; the Windows equivalent must instead =OpenProcess(PROCESS_DUP_HANDLE, FALSE, requesting_pid)= → =DuplicateHandle(GetCurrentProcess(), daemon_handle, requesting_process, &new_handle, 0, FALSE, DUPLICATE_SAME_ACCESS)= → close the daemon's own handle → send `new_handle` (a `usize` HANDLE value) as part of the response body.
+    - [ ] Extend =agentfs-proto::messages::FdOpenResponse= to carry the HANDLE value in a Windows-specific field (or a new platform-tagged variant) so the existing Unix-side serialization is untouched.
+    - [ ] Make the requesting process PID available to the daemon. The named-pipe server can call =GetNamedPipeClientProcessId= on the connected pipe (in =crates/agentfs-daemon/src/named_pipe.rs= alongside the existing connection setup) to discover the shim's PID without trusting any shim-supplied value.
+    - [ ] Eagerly upperize the file on FD open per =AgentFS.md=:28 — "When FD-forwarding is enabled, the system **always returns an upper handle**." Use =VfsCore::eager_upperize_for_write= when the path has no upper entry yet.
+    - [ ] If the daemon cannot satisfy FD forwarding for a given open (file too large for bounded copy AND backstore doesn't support reflink, daemon error, etc.), return a structured "decline" response. The shim treats decline per =AgentFS.md=:134 — "the shim must fail the operation with an appropriate error code, not silently fall back to the real filesystem."
+    - [ ] Refuse FD-forwarding requests for paths classified as Blacklisted in the active =PathPolicyConfig= (=~/.ssh=, =~/.gnupg=, etc.). =AgentFS.md=:180 — these must return =EACCES=, never pass through.
+
+*** Verification
+    - test_name: test_daemon_windows_fd_open_duplicates_handle_into_caller
+      description: Unit test in =crates/agentfs-daemon/src/daemon.rs= (or its tests/ submodule) that simulates a client process connecting via named pipe, sends an `FdOpen` for a workspace-relative path, and verifies the response contains a HANDLE value that the simulated client can successfully `ReadFile` against. The daemon's own handle to the file should be closed after the duplicate succeeds.
+      status: pending
+
+    - test_name: test_daemon_windows_fd_open_eager_upperize_on_first_write
+      description: When `FdOpen` is requested with write access for a path that has no upper entry, the daemon copies the lower-layer content into the branch's upper layer (or reflinks it on a backstore that supports it) before returning the HANDLE. A subsequent read of the same path via the daemon shows the upperized content.
+      status: pending
+
+    - test_name: test_daemon_windows_fd_open_declines_when_path_blacklisted
+      description: An `FdOpen` for a path matching the active PathPolicy's Blacklisted list returns a structured error (ERROR_ACCESS_DENIED or equivalent); the daemon does NOT issue a HANDLE.
+      status: pending
+
+*** Implementation Details
+    The named-pipe transport carries the FdOpen request body and the
+    response body. The Windows-specific part is the daemon side of
+    the response: a raw HANDLE value (a 64-bit integer) is a pointer
+    in the requesting process's handle table. =DuplicateHandle=
+    transfers ownership; the daemon must NOT also keep the original
+    handle open (that would leak). The shim receives the HANDLE,
+    wraps it as a Rust =HANDLE= (just a u64 cast), and returns it as
+    the result of the hooked Win32 API.
+
+    Path policy enforcement happens daemon-side (the shim is
+    untrusted code in a sandboxed process; it cannot be relied on to
+    refuse blacklisted opens). =FsConfig.path_policies= is checked
+    in the FdOpen handler before any filesystem access.
+
+*** Key Source Files
+    - =crates/agentfs-daemon/src/daemon.rs:2368= — existing `Request::FdOpen` dispatch (Unix path); add the Windows branch here.
+    - =crates/agentfs-daemon/src/named_pipe.rs= — connection accept; add `GetNamedPipeClientProcessId` to populate the request context.
+    - =crates/agentfs-proto/src/messages.rs= — extend `FdOpenResponse` for a Windows HANDLE field or new variant.
+    - =crates/agentfs-core/src/vfs.rs:4691= — existing `eager_upperize_for_write`; called from the new handler.
+
+*** Outstanding Tasks
+
+** M3: Windows shim hook surface per Windows-FS-Hooks.md
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Replace the =CreateFileW= pass-through stub (=crates/agentfs-interpose-shim/src/windows/hooks.rs:137-159=) with an `FdOpen` request to the daemon. Receive the HANDLE from the response, return it as the hook's result. No more =call_next!=.
+    - [ ] Hook =CreateFile2= (Win8+) — modern variant with the same FD-forwarding flow as =CreateFileW=.
+    - [ ] Hook =NtCreateFile= and =NtOpenFile= (=ntdll=) — needed because Cygwin/MSYS bash and the Go stdlib call these directly, bypassing kernel32. Handle the =\??\D:\…= and =\??\C:\…= NT-namespace path forms; pass the resolved absolute path to the daemon's `FdOpen` handler.
+    - [ ] Hook =FindFirstFileExW=, =FindFirstFileW=, =FindNextFileW=, =FindClose= — directory enumeration; use the daemon's existing dir-read protocol (already wired for Unix) and synthesize =WIN32_FIND_DATA= records from the daemon response.
+    - [ ] Hook =NtQueryDirectoryFile= — NT-API directory enumeration counterpart.
+    - [ ] Hook =GetFileAttributesW=, =SetFileAttributesW= (the plain variants — `Ex` is already hooked); =GetFileTime=, =SetFileTime=.
+    - [ ] Hook =NtQueryAttributesFile=, =NtQueryFullAttributesFile=.
+    - [ ] Hook =MoveFileExW=, =MoveFileW=, =MoveFileWithProgressW=, =ReplaceFileW= — and fix the existing =MoveFileExW= hook to route through the daemon's rename handler instead of also calling the real `MoveFileExW` after.
+    - [ ] Hook =CreateHardLinkW=, =CreateSymbolicLinkW= — daemon-side `link` / `symlink` flow.
+    - [ ] Hook =DeleteFileW=, =RemoveDirectoryW=, =CreateDirectoryW= — and fix the existing hooks so they don't also pass through to the real API.
+    - [ ] Hook =SetFileInformationByHandle= and =NtSetInformationFile= for the FileRenameInfo / FileLinkInfo / FileDispositionInfo / FileEndOfFileInfo / FileAllocationInfo classes. This is the Windows-specific "single choke point" called out by =Windows-FS-Hooks.md= section C.
+    - [ ] Hook =GetFileInformationByHandle=, =GetFileInformationByHandleEx=, =NtQueryInformationFile= for metadata that must reflect the branch's upper-layer state.
+    - [ ] Per =AgentFS.md=:122-144 "Interpose Mode: Critical Requirements", **no hook may fall back to the unhooked syscall**. If the daemon is unreachable or returns an error, the hook returns the appropriate Win32 error (e.g. =ERROR_ACCESS_DENIED= → set via =SetLastError= → return =INVALID_HANDLE_VALUE=).
 
 *** Verification
     - test_name: windows_sandbox_agentfs_interpose_does_not_leak_writes
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
-      description: Transitions from =failing= to =passing= at this milestone without further changes. The sandboxed bash's =touch <marker>= resolves =<workspace-drive>:<workspace>\<marker>= through the per-process device map to the AgentFS branch; the file lands in the branch's upper layer, not on the host workspace.
+      description: Transitions to =passing= after =CreateFileW=, =NtCreateFile=, =NtOpenFile= are wired up — the MSYS2 bash `touch` invocation no longer reaches host NTFS.
       status: failing
 
-    - test_name: windows_sandbox_agentfs_auto_does_not_leak_writes
-      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
-      description: Same expectation as above.
-      status: failing
-
-    - test_name: e2e_windows_sandbox_workspace_drive_unchanged_visible_path
-      description: =ah agent sandbox --fs-snapshots agentfs-interpose -- cmd /c "echo %CD%"= prints the SAME path the user invoked it from (e.g. =D:\code\repo=) — not =S:\code\repo= or any other rewritten drive. Confirms the developer-illusion is preserved.
+    - test_name: e2e_windows_sandbox_interpose_msys2_bash_full_isolation
+      description: A full MSYS2 bash one-liner that exercises create/read/write/rename/delete (e.g. =touch a; echo hello > b; mv b c; cat c; rm c; rm a=) inside the sandbox. The host workspace is byte-identical to its pre-run state after the sandbox exits.
       status: pending
 
-    - test_name: e2e_windows_sandbox_errors_when_device_map_unsupported
-      description: On a hypothetical platform where =NtSetInformationProcess(ProcessDeviceMap)= is unavailable, =ah agent sandbox --fs-snapshots agentfs-interpose= fails up-front with a non-zero exit code and a message naming the missing capability, instead of silently falling back to a session-global subst. (Verified via a test stub that returns ERROR_INVALID_FUNCTION from the wrapper.)
+    - test_name: e2e_windows_sandbox_interpose_directory_enumeration
+      description: =FindFirstFileW= / =FindNextFileW= inside the sandbox shows files that live in the branch's upper layer + the host's lower layer minus whiteouts, NOT the raw host directory contents. Verifies the directory-enumeration hooks present the overlay view per =Windows-FS-Hooks.md= section B.
       status: pending
 
-*** Implementation Details
-    The mechanism is described in =Retarget-Behavior-Windows.md=:
-    create a private =\??\ah-sandbox-<session>= directory containing
-    a =\??\D:= symlink whose target is =\??\Z:\branches\<id>=, then
-    apply =NtSetInformationProcess(handle, ProcessDeviceMap,
-    &directory_handle, sizeof(HANDLE))=. The child process inherits
-    that device map; subsequent file-namespace resolution for =D:\foo=
-    in the child traverses =\??\D:= → =\??\Z:\branches\<id>= →
-    AgentFS WinFsp mount → branch overlay → host filesystem lower
-    layer.
-
-    The launcher's existing =setup_device_map_per_process= (line 140
-    of =launcher.rs=) provides the scaffolding; it currently expects
-    the caller to supply a =sandbox_drive: &str=. The work in this
-    milestone is to pass the *workspace's* drive letter rather than
-    a free letter, and to route =ah agent sandbox= through this
-    constructor instead of =SandboxSession::setup=.
-
-*** Key Source Files
-    - =crates/ah-cli/src/sandbox.rs= — the Windows branch around line 1548 that today calls =run_in_job_object_with_dlls= directly; must extract the workspace drive letter and invoke =SandboxSession::setup_device_map_per_process= when AgentFS is active.
-    - =crates/ah-sandbox-windows/src/launcher.rs:140-167= — =setup_device_map_per_process=, parameterized by the drive letter the caller wants substituted.
-    - =crates/ah-sandbox-windows/src/device_map_per_process.rs= — the lower-level wrapper for =NtSetInformationProcess(ProcessDeviceMap)= and the private NT object directory creation.
-    - =crates/agentfs/src/modes/winfsp.rs:157-169= — confirms =OverlayConfig::lower_root= is set per-branch. Verify the wiring places the workspace path as the lower-layer root for the branch (or implement that if it's not yet automated).
-
-*** Outstanding Tasks
-
-** M3: Snapshot/branch metadata bookkeeping under per-process redirect
-   :PROPERTIES:
-   :status: planned
-   :depends_on: M2
-   :END:
-
-*** Deliverables
-    - [ ] Confirm the existing five hooks in =crates/agentfs-interpose-shim/src/windows/hooks.rs= (=GetFileAttributesExW=, =DeleteFileW=, =RemoveDirectoryW=, =CreateDirectoryW=, =MoveFileExW=) still forward correctly to the daemon when the path is resolved through the per-process device map. The shim's incoming path is the unrewritten one (=D:\code\foo=); the daemon needs to see it relative to the branch root.
-    - [ ] If the daemon's =Request= variants currently encode paths as already-relative to the mount, add path normalization in the shim so device-map-resolved paths are reported consistently.
-    - [ ] Verify that on the post-M2 read/write hot path, the shim's hooks do NOT interpose — file I/O is meant to traverse the kernel device-map + WinFsp natively. Remove =CreateFileW=' stub status by replacing it with a *no-op interceptor* that calls the real API: this is essentially a documentation-shaped hook so the next maintainer doesn't reintroduce a pass-through bug.
-
-*** Verification
-    - test_name: e2e_windows_sandbox_branch_lists_post_run_modifications
-      description: After a sandboxed run that modifies several files (mkdir/touch/mv/rm), =ah agent fs snapshots --json= against the branch shows the expected delta: new directories, new files, renames, removals. Confirms the metadata-bookkeeping hooks observed each operation.
-      status: pending
-
-    - test_name: e2e_windows_sandbox_createfilew_is_not_a_pass_through
-      description: The shim's =CreateFileW= hook is no longer a stub. A trace (e.g. via the agentfs interpose-log channel) confirms it is invoked by the sandboxed process and emits a "passthrough-after-device-map" trace entry for each open, but does not rewrite paths.
-      status: pending
-
-*** Implementation Details
-
-*** Key Source Files
-    - =crates/agentfs-interpose-shim/src/windows/hooks.rs= — the five existing hook blocks (and the now-renamed =CreateFileW= hook)
-
-*** Outstanding Tasks
-
-** M4: NT-namespace edge cases
-   :PROPERTIES:
-   :status: planned
-   :depends_on: M2
-   :END:
-
-*** Deliverables
-    - [ ] Identify Win32 / NT-API entry points that resolve paths through the *system* namespace rather than the per-process device map: =\??\D:\…= when opened via =NtCreateFile= with =OBJ_KERNEL_HANDLE= or via =\\?\D:\…= Win32 namespace, =\Device\HarddiskVolume<n>\…= absolute device paths, and =\\.\<drive>:= raw-device opens.
-    - [ ] Decide per-case: either deny the operation (cleanest for the sandbox-isolation contract), or rewrite the resolved path back into the per-process namespace, or pass through (only for paths outside the workspace drive). Document each in the spec.
-    - [ ] Hook =NtCreateFile= and =NtOpenFile= to perform the chosen behavior. These are the entry points MSYS2/Cygwin's runtime uses, so they are critical for the bench (the bench's =touch= goes through them).
-
-*** Verification
-    - test_name: e2e_windows_sandbox_nt_absolute_path_does_not_bypass_redirect
-      description: A sandboxed process that opens =\??\D:\code\repo\file.txt= via =NtCreateFile= directly receives an opens that lands in the branch (or is denied), NOT a raw open of the host's =D:\code\repo\file.txt=.
-      status: pending
-
-    - test_name: e2e_windows_sandbox_msys2_bash_full_isolation
-      description: A full MSYS2 bash invocation =touch x; echo $$ > y; mv x z; rm z; rm y= inside the sandbox — Cygwin's runtime uses NT-API calls extensively. The host workspace is byte-identical to its pre-run state after the sandbox exits.
+    - test_name: e2e_windows_sandbox_interpose_blacklisted_path_denied
+      description: A sandboxed process attempting to open =%USERPROFILE%\.ssh\id_rsa= via =CreateFileW= receives =ERROR_ACCESS_DENIED= — the daemon's FdOpen handler refuses, and the shim returns the error rather than passing through.
       status: pending
 
     - test_name: just bench-nim
       file: Justfile
-      description: The Nim bootstrap bench's =sandbox-agentfs-interpose= cell runs to completion without leaking artifacts to the host. The Nim workload is entirely MSYS2 bash + gcc + linker, all of which use NT-API calls.
+      description: The Nim bootstrap bench's =sandbox-agentfs-interpose= cell runs to completion without leaking artifacts to the host workspace and without triggering integrity warnings. The Nim workload is entirely MSYS2 bash + gcc + linker.
+      status: pending
+
+*** Implementation Details
+    Each new hook follows the same shape: receive the Win32/NT
+    parameters, resolve the path to an absolute form (handle
+    =\??\=-prefix and =\\?\=-prefix forms for NT and Win32
+    long-path namespaces respectively), send a request to the
+    daemon, wait for the response, translate the daemon's
+    error/handle back into the platform-appropriate return value.
+    A shared helper crate function should canonicalize paths
+    consistently across all hooks.
+
+    Coverage of =SetFileInformationByHandle= is critical because
+    Windows tools (notably =robocopy=, =git=, and the C++ runtime's
+    file-stream code) prefer the HANDLE-based mutation path over
+    the file-name-based rename/delete APIs. The Unix shim has no
+    direct equivalent because Unix uses separate calls per
+    operation; the Windows shim must dispatch on the
+    `FILE_INFORMATION_CLASS` value within a single hook.
+
+*** Key Source Files
+    - =crates/agentfs-interpose-shim/src/windows/hooks.rs= — new hooks for each API listed in =Windows-FS-Hooks.md= sections A-D; reworked versions of the existing five hooks
+    - =crates/agentfs-interpose-shim/src/windows/mod.rs= — path canonicalization helpers (NT-namespace prefix handling); shared `forward_to_daemon` helper
+    - =crates/agentfs-interpose-shim/src/windows/connection.rs= — existing daemon-connection plumbing; should be reusable
+
+*** Outstanding Tasks
+
+** M4: Optional safety-net subst (defense in depth)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] When =ah agent sandbox --fs-snapshots agentfs-interpose= starts on Windows, optionally install a per-process device map (via =SandboxSession::setup_device_map_per_process= in =crates/ah-sandbox-windows/src/launcher.rs:140=) that redirects the workspace's drive letter to an unreachable target (a non-existent NT directory). Goal: if any future hook regression lets an unhooked syscall through, the unhooked path resolves to nothing instead of the real host workspace.
+    - [ ] Gate the safety-net behind a config flag (`AgentFsInterposeSafetyNet` or similar) defaulting to ON for `agentfs-interpose` sessions. The flag exists so that the test infrastructure can disable it and verify the shim's hook coverage is genuinely complete (rather than masked by the safety net).
+    - [ ] Document explicitly (in the spec and in code comments) that subst is NOT the primary mechanism in interpose mode — the shim's hook coverage is. If subst were the primary mechanism, we'd be in WinFsp mode.
+
+*** Verification
+    - test_name: e2e_windows_sandbox_interpose_no_safety_net_still_isolates
+      description: With the safety-net subst explicitly disabled (via the new config flag), the M3 verification tests still pass — proves the shim's hook coverage alone provides isolation. This is the test that catches "hook missing for API X" regressions.
+      status: pending
+
+    - test_name: e2e_windows_sandbox_interpose_safety_net_catches_hook_gap
+      description: With one hook deliberately disabled (e.g. a test build of the shim that does NOT hook =NtCreateFile=) AND the safety net ON, an attempt to use the unhooked API from the sandboxed process returns an error rather than touching the host filesystem. Documents the defense-in-depth value.
       status: pending
 
 *** Implementation Details
 
 *** Key Source Files
-    - =crates/agentfs-interpose-shim/src/windows/hooks.rs= — new =NtCreateFile= / =NtOpenFile= hooks
-    - =crates/agentfs-interpose-shim/src/windows/mod.rs= — NT-path skip-list + classification helpers
+    - =crates/ah-cli/src/sandbox.rs= — Windows branch; invoke `setup_device_map_per_process` when the safety-net flag is on
+    - =crates/ah-sandbox-windows/src/launcher.rs:140= — `setup_device_map_per_process` is parameterizable; pass an unreachable target for interpose-mode safety-net use
+    - =crates/agentfs-core/src/config.rs= — add the `AgentFsInterposeSafetyNet` config option
 
 *** Outstanding Tasks
 
-** M5: Hardening, observability, and tests for the legacy free-letter path
+** M5: Hook-coverage parity audit + observability
    :PROPERTIES:
    :status: planned
-   :depends_on: M2 M3 M4
+   :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] Add a logging channel that captures every hook invocation when =AGENTFS_INTERPOSE_LOG=1= is set, so future regressions surface as "hook X fired for path Y; rewrote to Z" or "passthrough on path Y".
-    - [ ] Add a deny-list / skip-list in =crates/agentfs-interpose-shim/src/windows/mod.rs= for paths that must NEVER be redirected: the shim DLL's own location, Detours' control payloads, the daemon's named-pipe endpoints, =\\.\pipe\…=, MSYS2 runtime DLLs the loader needs to find at child startup.
-    - [ ] Add a CLI flag / config option that opts the user into the legacy =SandboxSession::setup= (free-letter session-global subst) for environments where per-process device maps are unavailable. Default OFF; documented as a compatibility shim.
-    - [ ] Audit the existing =crates/ah-sandbox-windows-e2e-tests/tests/*.rs= suite: today every test there uses the test-only =inject::launch_with_dll()= helper. Add comments at the top of each file explaining what each test covers (low-level Detours / Job Object mechanics) and pointing at =sandbox_workspace_agentfs_windows.rs= for CLI-level coverage, so the gap that allowed the original bug doesn't reopen.
+    - [ ] Walk every entry in =macOS-FS-Hooks.md= and =Windows-FS-Hooks.md=; ensure the Windows shim has a hook for each Win32/NT counterpart of every macOS hook (or document explicitly why the platform doesn't need an equivalent). Examples to audit: kqueue / FSEvents → =ReadDirectoryChangesW= + =NtNotifyChangeDirectoryFile=; xattrs → alternate data streams; APFS clonefile / copyfile → ReFS block cloning; statfs/fstatfs → =GetVolumeInformationW= / =NtQueryVolumeInformationFile=.
+    - [ ] Add =AGENTFS_INTERPOSE_LOG=1= debug channel that logs every hook invocation: API name, original path, resolved path, daemon request type, daemon response shape (ok or error code). The Unix shim already has equivalent (=crates/agentfs-interpose-shim/src/windows/mod.rs:170= references =AGENTFS_INTERPOSE_LOG=); ensure it covers all M3 hooks and is silent (no perf penalty) when disabled.
+    - [ ] Add a skip-list for paths that must never go through the daemon: the shim's named-pipe endpoint (=\\.\pipe\…=), the loader's standard DLL search paths (=msys-2.0.dll= etc., or any DLL inside the sandboxed process's image directory), the Detours payload itself. These must pass through to the real OS API or be denied early.
+    - [ ] Update =crates/ah-sandbox-windows-e2e-tests/tests/README.md= (new file) explaining that the existing helper-based tests (`inject::launch_with_dll`) test Detours mechanics at the low level, while CLI-level coverage lives in =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs=. Prevents the audit-blind-spot that allowed the original LD_PRELOAD bug to ship.
 
 *** Verification
-    - test_name: e2e_windows_sandbox_skiplist_does_not_break_loader
-      description: With M2+M3+M4 in place, a sandboxed bash starts cleanly without "error while loading shared libraries" — confirms the skip-list prevents the redirect from masking the loader's view of MSYS2 runtime DLLs.
+    - test_name: e2e_windows_sandbox_interpose_hook_coverage_complete
+      description: A coverage test that exercises every API listed in =Windows-FS-Hooks.md= section A through F from inside the sandbox and asserts each one was observed by the daemon (via the AGENTFS_INTERPOSE_LOG channel). Failures point at specific missing hooks.
       status: pending
 
-    - test_name: e2e_windows_sandbox_daemon_named_pipe_unaffected
-      description: The shim's named-pipe connection to the daemon is not redirected by any hook — paths starting with =\\.\pipe\= are skipped.
+    - test_name: e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls
+      description: A sandboxed MSYS2 bash starts cleanly without "error while loading shared libraries" — confirms the skip-list prevents the daemon-forward from masking the loader's view of MSYS2 runtime DLLs.
       status: pending
 
 *** Implementation Details
 
 *** Key Source Files
     - =crates/agentfs-interpose-shim/src/windows/mod.rs= — skip-list + logging glue
-    - =crates/ah-cli/src/agent/access_point.rs= or equivalent — CLI flag for legacy fallback
-    - =crates/ah-sandbox-windows-e2e-tests/tests/README.md= (new) — header comments pointing at the CLI-level coverage
+    - =crates/ah-sandbox-windows-e2e-tests/tests/README.md= (new)
 
 *** Outstanding Tasks
