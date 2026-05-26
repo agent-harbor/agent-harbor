@@ -371,21 +371,11 @@ impl Drop for DefaultWorkspaceTermsEnumerator {
     ///
     /// See `specs/Internal/Threading-Model.md` for the full convention.
     fn drop(&mut self) {
-        if let Some(abort) = self
-            .indexing_task
-            .lock()
-            .expect("lock poisoned")
-            .take()
-        {
+        if let Some(abort) = self.indexing_task.lock().expect("lock poisoned").take() {
             abort.abort();
         }
 
-        if let Some(join_handle) = self
-            .indexing_thread
-            .lock()
-            .expect("lock poisoned")
-            .take()
-        {
+        if let Some(join_handle) = self.indexing_thread.lock().expect("lock poisoned").take() {
             let deadline = Instant::now() + INDEXER_DROP_TIMEOUT;
             // Poll the thread for completion — there is no public API to
             // join with a timeout on a `std::thread::JoinHandle`, so we

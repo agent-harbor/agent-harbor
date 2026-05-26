@@ -3,8 +3,6 @@
 
 mod common;
 
-use std::net::TcpListener;
-
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_rest_server::{
     Server, ServerConfig, config::AcpConfig, fleet_assignment::DynamicHostRegistry,
@@ -19,25 +17,14 @@ use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-/// Reuse the minimal server harness from terminal parity tests so we can inject PTY backlog frames.
-fn free_port() -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr
-}
-
 async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandle<()>) {
-    let rest_addr = free_port();
-    let acp_addr = free_port();
-
     let acp_cfg = AcpConfig {
         enabled: true,
-        bind_addr: acp_addr,
+        bind_addr: "127.0.0.1:0".parse().expect("valid ACP bind addr"),
         ..AcpConfig::default()
     };
     let config = ServerConfig {
-        bind_addr: rest_addr,
+        bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
         api_key: Some("secret".into()),
         acp: acp_cfg,
         ..ServerConfig::default()
@@ -81,6 +68,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");
+    let acp_addr = server.acp_bind_addr().expect("ACP gateway should bind");
     let handle = tokio::spawn(async move {
         server.run().await.expect("server run");
     });
