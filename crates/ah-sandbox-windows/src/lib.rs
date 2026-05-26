@@ -111,21 +111,45 @@ impl Default for WindowsSandboxProvider {
 
 /// Run a command inside a Job Object container and return its exit code.
 ///
-/// This is the low-level entry point for CLI sandbox integration. It:
-/// 1. Creates a Job Object with `KILL_ON_JOB_CLOSE`
-/// 2. Spawns the process suspended via `CreateProcessW` with handle inheritance
-/// 3. Assigns the process to the Job Object
-/// 4. Resumes and waits for completion
+/// Convenience wrapper for the no-DLL-injection case. Equivalent to
+/// `run_in_job_object_with_dlls(command, working_dir, env_vars, &[])`.
 ///
-/// DLL injection is intentionally NOT used here because the spawned process
-/// is a management process (`ah tui acp-client`) that needs full system access.
-/// API-level sandbox hooks would interfere with its IPC and process management.
-///
-/// On non-Windows platforms, returns an error.
+/// Originally this function spawned management processes
+/// (`ah tui acp-client`) which deliberately ran without API hooks so
+/// the supervisor's named-pipe IPC and process orchestration aren't
+/// intercepted. Workloads that DO want interpose hooks (AgentFS
+/// CoW overlay, command tracing, etc.) must use
+/// `run_in_job_object_with_dlls` and pass the relevant DLL paths.
 pub fn run_in_job_object(
     command: &[String],
     working_dir: &std::path::Path,
     env_vars: &[(String, String)],
+) -> Result<i32, String> {
+    run_in_job_object_with_dlls(command, working_dir, env_vars, &[])
+}
+
+/// Run a command inside a Job Object container with optional DLL injection.
+///
+/// Steps:
+/// 1. Create a Job Object with `KILL_ON_JOB_CLOSE`.
+/// 2. Spawn the process suspended — via `DetourCreateProcessWithDllsW`
+///    when `inject_dlls` is non-empty, falling back to plain
+///    `CreateProcessW` when no DLLs are requested.
+/// 3. Assign the process to the Job Object.
+/// 4. Resume and wait for completion.
+///
+/// Each path in `inject_dlls` must point to a real `.dll` on disk; the
+/// path is converted to a C string and passed to Detours, which loads
+/// the DLL into the child during process initialization and runs its
+/// `DllMain`. Failure to load any DLL aborts the spawn with the OS
+/// error from `DetourCreateProcessWithDllsW`.
+///
+/// On non-Windows platforms, returns an error.
+pub fn run_in_job_object_with_dlls(
+    command: &[String],
+    working_dir: &std::path::Path,
+    env_vars: &[(String, String)],
+    inject_dlls: &[&std::path::Path],
 ) -> Result<i32, String> {
     if command.is_empty() {
         return Err("No command specified".to_string());
@@ -133,7 +157,7 @@ pub fn run_in_job_object(
 
     #[cfg(windows)]
     {
-        use std::ffi::c_void;
+        use std::ffi::{CString, c_void};
         use windows_sys::Win32::Foundation::{
             CloseHandle, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
         };
@@ -145,14 +169,6 @@ pub fn run_in_job_object(
             PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
             TerminateProcess, WaitForSingleObject,
         };
-
-        // Note: DLL injection is NOT used here. This function spawns the
-        // management process (ah tui acp-client) which needs full system access
-        // to orchestrate the agent. The interpose DLL hooks would interfere with
-        // its named-pipe IPC, process management, and network operations.
-        // Sandbox isolation is provided by:
-        // 1. Job Object containment (KILL_ON_JOB_CLOSE for the entire process tree)
-        // 2. The agent subprocess itself applies DLL-based hooks when needed
 
         // Create Job Object
         let job_config = job_object::JobObjectConfig::default();
@@ -214,24 +230,81 @@ pub fn run_in_job_object(
 
         let create_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
 
-        let result = unsafe {
-            CreateProcessW(
-                std::ptr::null(),
-                cmd_wide.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1, // bInheritHandles = TRUE
-                create_flags,
-                env_block.as_ptr() as *const c_void,
-                cwd_wide.as_ptr(),
-                &si,
-                &mut pi,
-            )
+        // Materialize each DLL path as a UTF-8 C string. CStrings own the
+        // backing buffer; we hand Detours raw `*const i8` pointers into
+        // those buffers, so the CStrings must outlive the
+        // `DetourCreateProcessWithDllsW` call (held in `_dll_cstrings`).
+        let mut _dll_cstrings: Vec<CString> = Vec::with_capacity(inject_dlls.len());
+        let mut dll_ptrs: Vec<*const i8> = Vec::with_capacity(inject_dlls.len());
+        for dll in inject_dlls {
+            let bytes = dll.to_string_lossy().into_owned();
+            let cstr = CString::new(bytes)
+                .map_err(|e| format!("Invalid DLL path {}: {e}", dll.display()))?;
+            dll_ptrs.push(cstr.as_ptr());
+            _dll_cstrings.push(cstr);
+        }
+
+        let api_name;
+        let result = if dll_ptrs.is_empty() {
+            api_name = "CreateProcessW";
+            unsafe {
+                CreateProcessW(
+                    std::ptr::null(),
+                    cmd_wide.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1, // bInheritHandles = TRUE
+                    create_flags,
+                    env_block.as_ptr() as *const c_void,
+                    cwd_wide.as_ptr(),
+                    &si,
+                    &mut pi,
+                )
+            }
+        } else {
+            api_name = "DetourCreateProcessWithDllsW";
+            // Link to Detours statically (the agentfs-winfsp-host build
+            // also pulls Detours; vendored via third_party/detours).
+            #[link(name = "detours", kind = "static")]
+            unsafe extern "system" {
+                fn DetourCreateProcessWithDllsW(
+                    lpApplicationName: *const u16,
+                    lpCommandLine: *mut u16,
+                    lpProcessAttributes: *const c_void,
+                    lpThreadAttributes: *const c_void,
+                    bInheritHandles: i32,
+                    dwCreationFlags: u32,
+                    lpEnvironment: *const c_void,
+                    lpCurrentDirectory: *const u16,
+                    lpStartupInfo: *const STARTUPINFOW,
+                    lpProcessInformation: *mut PROCESS_INFORMATION,
+                    nDlls: u32,
+                    rlpDlls: *mut *const i8,
+                    pfCreateProcessW: *const c_void,
+                ) -> i32;
+            }
+            unsafe {
+                DetourCreateProcessWithDllsW(
+                    std::ptr::null(),
+                    cmd_wide.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1, // bInheritHandles = TRUE
+                    create_flags,
+                    env_block.as_ptr() as *const c_void,
+                    cwd_wide.as_ptr(),
+                    &si,
+                    &mut pi,
+                    dll_ptrs.len() as u32,
+                    dll_ptrs.as_mut_ptr(),
+                    std::ptr::null(),
+                )
+            }
         };
 
         if result == 0 {
             return Err(format!(
-                "CreateProcessW failed: {}",
+                "{api_name} failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -274,7 +347,7 @@ pub fn run_in_job_object(
 
     #[cfg(not(windows))]
     {
-        let _ = (working_dir, env_vars);
+        let _ = (working_dir, env_vars, inject_dlls);
         Err("Job Objects are only available on Windows".to_string())
     }
 }

@@ -1574,9 +1574,57 @@ impl SandboxRunArgs {
                 "Executing command in sandbox"
             );
 
-            let exit_code =
-                ah_sandbox_windows::run_in_job_object(&command, &sandbox_working_dir, &env_vars)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Collect the DLLs that Detours should inject into the
+            // sandboxed child. On Windows, the env-var preload trick
+            // (LD_PRELOAD / DYLD_INSERT_LIBRARIES) does NOT work — the
+            // loader ignores those vars for native processes, and Cygwin
+            // bash that DOES honor LD_PRELOAD parses `:` as a separator
+            // and mis-loads Windows `D:\...` paths. The Windows-correct
+            // mechanism is Detours-based DLL injection at CreateProcess
+            // time, which `run_in_job_object_with_dlls` performs via
+            // `DetourCreateProcessWithDllsW`.
+            //
+            // We inject the AgentFS interpose shim whenever the
+            // workspace was prepared by the AgentFS provider — both
+            // `--fs-snapshots agentfs` and `--fs-snapshots agentfs-interpose`
+            // need the shim loaded so file ops issued by the child get
+            // routed into the active AgentFS branch overlay. Without
+            // this, the sandboxed process talks straight to NTFS and
+            // every write leaks to the host workspace.
+            #[allow(unused_mut)]
+            let mut interpose_dll_paths: Vec<std::path::PathBuf> = Vec::new();
+            if provider_kind == SnapshotProviderKind::AgentFs
+                && matches!(
+                    fs_snapshots,
+                    FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
+                )
+            {
+                if let Some(shim) = find_agentfs_interpose_shim() {
+                    tracing::info!(
+                        target: "ah::sandbox::agentfs",
+                        shim = %shim.display(),
+                        "Injecting AgentFS interpose shim via Detours"
+                    );
+                    interpose_dll_paths.push(shim);
+                } else {
+                    tracing::warn!(
+                        "AgentFS interpose shim not found; writes inside the \
+                         sandbox will NOT be redirected to the AgentFS branch — \
+                         file isolation is effectively disabled. Build with: \
+                         cargo build -p agentfs-interpose-shim"
+                    );
+                }
+            }
+            let interpose_dll_refs: Vec<&std::path::Path> =
+                interpose_dll_paths.iter().map(|p| p.as_path()).collect();
+
+            let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
+                &command,
+                &sandbox_working_dir,
+                &env_vars,
+                &interpose_dll_refs,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
