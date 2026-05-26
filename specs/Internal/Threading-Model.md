@@ -138,9 +138,92 @@ impl Drop for DefaultWorkspaceTermsEnumerator {
 }
 ```
 
+## Termination strategies and test interaction
+
+The four valid values for `termination:` each map to a specific contract under
+[`cargo-nextest`'s leak detection](https://nexte.st/docs/features/leaky-tests/),
+which the project uses as the enforcement signal for unowned background work.
+
+### 1. `joined on Drop via <field>`
+
+Owner stores a `JoinHandle`; `Drop` blocks until the worker finishes (bounded
+per Rule 3). The worker is gone before the test function returns, so nextest
+sees no leak. This is the default and preferred strategy for *bounded-finite*
+workers like the workspace-terms indexer above. **No LEAK marker.**
+
+### 2. `aborted on Drop via <field>` / `cooperative cancellation via <token>`
+
+Owner stores a `tokio::task::AbortHandle` or signals via a `CancellationToken`
+/ `AtomicBool`. The worker observes the signal and exits promptly; `Drop` then
+joins. Faster than waiting for natural completion when the work is
+interruptible. **No LEAK marker.**
+
+### 3. `bounded_finite, relies on leak-timeout`
+
+For one-shot work whose maximum duration is known to be small AND whose owner
+deliberately does not store a join handle. The per-filterset
+[`leak-timeout`](https://nexte.st/docs/configuration/reference/) in
+`.config/nextest.toml` MUST be set generously above the worker's documented max
+duration, and the `ah-thread:` block MUST name the upper bound so reviewers can
+sanity-check the timeout. **No LEAK marker** as long as the worker really does
+finish within the timeout. Strategies 1 and 2 are usually cleaner; use this
+only when wiring a handle would be disproportionate to the work.
+
+### 4. `let the OS terminate at app exit` — the `os_at_exit` model
+
+For threads/tasks that legitimately live for the app's lifetime and where
+**fast shutdown is a feature** — e.g., a tray-icon poll loop, a metrics
+emitter, a background watcher whose graceful drain isn't worth the latency at
+exit. The OS reaps the thread when the process exits. This is a first-class
+strategy, not an exception to Rule 2; Rule 2's `"let the OS terminate at app
+exit"` carve-out makes it explicit.
+
+Using it requires:
+
+- The `ah-thread:` block's `spec:` field MUST link to the spec section that
+  justifies fast shutdown over graceful drain.
+- An entry in `.config/nextest.toml` MUST set a per-filterset `leak-timeout`
+  for the tests that exercise this code path. The entry MUST carry a comment
+  pointing back at the `ah-thread:` site:
+
+  ```toml
+  # ah-thread os_at_exit: crates/<crate>/src/<file>.rs:<line>
+  # The daemon documented at the site above lives for the app's lifetime by
+  # design. The LEAK marker that nextest emits for tests in this filterset is
+  # expected and informational.
+  [[profile.default.overrides]]
+  filter = 'package(some-crate) & test(/daemon_thread_/)'
+  leak-timeout = "1s"
+  ```
+
+  `leak-timeout` here only controls the wait period; nextest has **no
+  documented mechanism to fully suppress the LEAK marker** (per the
+  [leaky-tests reference](https://nexte.st/docs/features/leaky-tests/), the
+  only documented `result` value is `"fail"`, which escalates the marker to a
+  test failure — the opposite of what we want). The default keeps the marker
+  as a pass-with-warning.
+
+- The LEAK marker on these tests is **accepted, not silenced**. It is the
+  visible cue that this test exercises an `os_at_exit` code path. CI may grep
+  observed LEAK markers and require each one to map to an
+  `ah-thread: ... termination: ... os_at_exit` site somewhere in the test's
+  reachable code; any unexplained marker is a real defect, not noise.
+
+## Picking a strategy
+
+| Situation | Strategy |
+|---|---|
+| `Drop` joining the worker is acceptably fast | **1 — joined on Drop** |
+| Worker may take long but is interruptible | **2 — aborted / cooperative cancellation** |
+| Small one-shot work, wiring a handle is disproportionate | **3 — `bounded_finite` with `leak-timeout` margin** |
+| True daemon, fast shutdown matters more than graceful drain | **4 — `os_at_exit`, accept LEAK marker** |
+
 ## Enforcement
 
 - Reviewers MUST reject diffs that introduce a spawn site without an
   `ah-thread:` block.
 - A future lint can grep for unannotated callsites; the consistent token is
   designed to make that lint trivial to write.
+- A CI check should walk the latest full-suite output for `LEAK` markers and
+  verify each one corresponds to an `os_at_exit` site with a `.config/nextest.toml`
+  override referencing it. Unexplained markers fail the check.
