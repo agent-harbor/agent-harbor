@@ -43,12 +43,10 @@ use ah_core::SessionEvent;
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
-use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// A captured screenshot with metadata.
 #[derive(Debug, Clone)]
@@ -138,19 +136,12 @@ impl ScreenshotTestHarness {
         let theme = Theme::default();
         let scenario_name = scenario_name.into();
 
-        // Use stub autocomplete dependencies that do NOT spawn background
-        // indexing threads. Without this, every harness instance triggers a
-        // fresh `DefaultWorkspaceTermsEnumerator` thread (via the live
-        // workspace VcsRepo path), which nextest reports as a leak when tests
-        // construct multiple harnesses and exit before indexing completes.
-        let autocomplete = Some(Arc::new(AutocompleteDependencies::for_test()));
-
         let vm = AgentSessionViewModel::new(
             scenario_name.clone(),
             Vec::new(),
             10, // Default viewport rows
             settings.clone(),
-            autocomplete,
+            None,
             theme.clone(),
         );
 
@@ -180,14 +171,13 @@ impl ScreenshotTestHarness {
         viewport_rows: usize,
     ) -> Self {
         let scenario_name = scenario_name.into();
-        let autocomplete = Some(Arc::new(AutocompleteDependencies::for_test()));
 
         let vm = AgentSessionViewModel::new(
             scenario_name.clone(),
             Vec::new(),
             viewport_rows,
             settings.clone(),
-            autocomplete,
+            None,
             theme.clone(),
         );
 
@@ -214,15 +204,13 @@ impl ScreenshotTestHarness {
     /// Sets the viewport rows for the view model.
     pub fn with_viewport_rows(mut self, rows: usize) -> Self {
         self.viewport_rows = rows;
-        // Recreate VM with new viewport rows. Use stub autocomplete
-        // dependencies (see `new` for the rationale).
-        let autocomplete = Some(Arc::new(AutocompleteDependencies::for_test()));
+        // Recreate VM with new viewport rows
         self.vm = AgentSessionViewModel::new(
             self.scenario_name.clone(),
             Vec::new(),
             rows,
             self.settings.clone(),
-            autocomplete,
+            None,
             self.theme.clone(),
         );
         self
@@ -231,15 +219,13 @@ impl ScreenshotTestHarness {
     /// Sets the theme for rendering.
     pub fn with_theme(mut self, theme: Theme) -> Self {
         self.theme = theme.clone();
-        // Recreate VM with new theme. Use stub autocomplete dependencies
-        // (see `new` for the rationale).
-        let autocomplete = Some(Arc::new(AutocompleteDependencies::for_test()));
+        // Recreate VM with new theme
         self.vm = AgentSessionViewModel::new(
             self.scenario_name.clone(),
             Vec::new(),
             self.viewport_rows,
             self.settings.clone(),
-            autocomplete,
+            None,
             theme,
         );
         self
