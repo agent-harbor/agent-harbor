@@ -1,4 +1,4 @@
-<!-- cspell:words AHR ACP AppImage Cellar deconfigure FSKit Homebrew LaunchDaemon NSIS Piper PTY SSE WebUI WinFsp WinFSP ggml preremove -->
+<!-- cspell:words AHR ACP AppImage Cellar deconfigure dpkg FSKit Homebrew Incus LaunchDaemon NSIS pacman Piper PTY qcow SSE WebUI WinFsp WinFSP ggml preremove -->
 
 # Daemon Hot Upgrade Integration Test Design
 
@@ -40,6 +40,10 @@ packaged behavior.
   managers may be represented by local simulators only when the simulator
   executes the same scripts, file moves, locking checks, and process lifecycle
   decisions the real package path uses.
+- Linux package-manager release gates run in Docker or Incus containers using
+  the real package manager for the target distro. macOS and Windows package
+  release gates run in VMs or dedicated disposable hosts because their
+  installer, service-manager, and file-lock behavior is platform-specific.
 
 ## Architecture Under Test
 
@@ -228,6 +232,92 @@ simulator:
 The simulator records every `systemctl`, `launchctl`, file removal, and current
 pointer mutation. Assertions compare exact command intent, not broad log text.
 
+### Container and VM Package Execution
+
+Package hook simulations are fast contract tests, not the final proof that
+developed packages upgrade safely. The release gate has a host-side controller
+and a guest-side driver:
+
+1. Build version N and N+1 package artifacts from the same checkout with
+   deterministic version markers.
+2. Start a clean guest environment for the package family:
+   - Docker or Incus containers for Linux `.deb`, `.rpm`, `.apk`, Arch, APT,
+     YUM/DNF, Alpine, and Arch repository flows.
+   - A NixOS VM or Incus system container for `nixos-rebuild switch` behavior.
+   - A macOS VM or dedicated disposable macOS host for Homebrew, cask, app
+     bundle, LaunchAgent, and LaunchDaemon behavior.
+   - A Windows VM for NSIS/MSI, Restart Manager, named pipes, and locked
+     EXE/DLL behavior.
+3. Install version N through the real package manager or installer.
+4. Start the real daemon, multiple real `ah agent record` sessions, and a
+   mocked LLM endpoint.
+5. Upgrade to N+1 through the real package-manager command, not by directly
+   mutating activation-store files.
+6. Start a post-upgrade session and assert it uses N+1.
+7. Assert old runner PIDs are still alive, still point at version N, and still
+   complete their work.
+8. Run cleanup and assert it refuses live old versions with exact blocker
+   evidence.
+9. Copy the evidence directory out of the guest and destroy or roll back the
+   guest.
+
+The Linux path extends the repository's existing container packaging practice:
+`just verify-deb`, `just verify-rpm`, `just verify-arch`,
+`just verify-alpine`, repository verification scripts, and install-script E2E
+already install packages in Docker-style containers. The hot-upgrade package
+tests add a second package version, live daemon/session workload, activation
+handoff, and cleanup assertions to that model. Incus system containers are used
+when systemd or a stronger distro service-manager boundary is required.
+
+### Prepared Guest Environments and Leasing
+
+Package tests do not build or provision operating systems as part of the test
+body. They start from prepared guest artifacts:
+
+- Docker tests use maintained base images with the required distro packages,
+  test user, package-manager tooling, and Agent Harbor development
+  prerequisites.
+- Incus tests use maintained base images or snapshots, especially for
+  system-container cases that need systemd or stronger service-manager
+  fidelity.
+- VM tests use maintained base snapshots with SSH or WinRM access, VM guest
+  additions, package-manager tooling, compiler/runtime dependencies,
+  code-signing or installer prerequisites where applicable, and enough cached
+  dependencies to build or install the package artifacts under test.
+
+The host-side controller follows this lifecycle for every prepared guest run:
+
+1. Acquire an execution slot or exclusive lease for a guest matching the
+   required platform, package family, architecture, and capability labels.
+2. Wait when every matching slot is busy. Concurrent test processes must not
+   reuse a mutable Incus container or VM at the same time.
+3. Start from the prepared base artifact: launch a fresh Docker container from
+   the base image, clone or restore an Incus guest from the base image/snapshot,
+   or restore a leased VM to its named base snapshot.
+4. Boot or start the guest and wait for its health check and remote execution
+   channel.
+5. Run the guest-side package upgrade driver and collect its evidence
+   directory.
+6. Destroy the disposable container or restore the mutable Incus/VM guest to the
+   base snapshot in a cleanup path that runs on success, failure, and timeout.
+7. Release the slot only after cleanup succeeds or after the guest is marked
+   quarantined for manual repair.
+
+The lease implementation must be process-safe across concurrent local and CI
+runs. It can be backed by lock files, a small SQLite lease database, the guest
+manager's native lock primitive, or a service API, but it must record the test
+run id, owner PID or CI job id, guest id, base artifact id, lease start time,
+and last heartbeat. Stale leases are not automatically stolen while a mutable
+guest is running; they are surfaced as operator-visible maintenance actions.
+
+The base images and snapshots are maintained artifacts, separate from the
+hot-upgrade test suite. Each has its own recipe and validation checks because
+operating-system components, package managers, signing tools, language
+runtimes, and the Agent Harbor development environment evolve over time.
+Updating a base artifact is a deliberate maintenance operation: rebuild or
+refresh it, run validation checks, publish the new artifact id, and retire old
+artifacts only after no test pool references them.
+
 ### Filesystem Host Survival
 
 Filesystem components have different lifecycle owners from the daemon:
@@ -303,14 +393,15 @@ The platform package tests prove the component stance from `Packaging.md`:
 - Docker: the in-place hot-upgrade command reports that Docker deployments need
   rolling replacement or host-side runners.
 
-M5 makes this matrix executable in
+M5 makes the local contract matrix executable in
 `crates/ah-activation-store/tests/m5_platform_package_matrix.rs`. Each test
 uses the shared activation-store cleanup model from M2/M4, writes a unique
 `target/test-logs/ah-activation-store/<test>-<pid>-<nonce>.log`, and keeps
 static packaging assertions paired with a side-by-side activation simulation.
 Static text/config checks are used only to verify that package sources and
 installer documentation still advertise the same contract the activation store
-executes.
+executes. M6 then proves the developed packages through the container/VM
+package execution model above.
 
 - `e2e_native_linux_nfpm_package_contract_stages_versioned_payloads` reads the
   real nFPM manifests and hook scripts. It asserts native Linux package

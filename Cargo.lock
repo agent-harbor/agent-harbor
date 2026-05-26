@@ -2240,6 +2240,7 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "ah-acp-bridge",
+ "ah-activation-store",
  "ah-agents",
  "ah-client-api",
  "ah-core",

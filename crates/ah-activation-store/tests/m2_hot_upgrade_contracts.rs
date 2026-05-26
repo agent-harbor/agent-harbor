@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_activation_store::{
-    ActivationStore, ActivationStoreError, CleanupOutcome, LiveReference, LiveReferenceKind,
-    VersionId,
+    ActivationStore, ActivationStoreError, CleanupOutcome, ImmutableLiveReferenceRecord,
+    LiveReference, LiveReferenceKind, RuntimeRootSource, VersionId,
 };
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -321,11 +322,13 @@ fn e2e_nix_reference_removal_refuses_non_symlink_gc_root() {
     fs::write(&gc_root, "not a symlink\n").expect("write unsafe gc root file");
 
     store
-        .write_live_reference(&LiveReference::nix_runner(
+        .write_live_reference(&LiveReference::immutable_package_root_with_gc_root(
             "nix-runner-unsafe",
-            7171,
+            LiveReferenceKind::Runner,
+            Some(7171),
+            "nix",
             nix_store_path,
-            gc_root.clone(),
+            Some(gc_root.clone()),
         ))
         .expect("write unsafe nix reference");
 
@@ -349,6 +352,60 @@ fn e2e_nix_reference_removal_refuses_non_symlink_gc_root() {
             .iter()
             .any(|reference| reference.reference_id == "nix-runner-unsafe"),
         "live reference was removed after GC-root refusal; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn e2e_nix_current_root_points_to_immutable_store_path() {
+    let log = TestLog::new("e2e_nix_current_root_points_to_immutable_store_path");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("state/agent-harbor")).expect("store");
+    let nix_store_path = temp.path().join("nix/store/hash-agent-harbor-0.2.0");
+    fs::create_dir_all(nix_store_path.join("bin")).expect("create fake nix store path");
+    fs::write(nix_store_path.join("bin/ah"), "nix-current\n").expect("write fake ah");
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert("runtime_channel".to_string(), "nix".to_string());
+    metadata.insert("activation_tool".to_string(), "home-manager".to_string());
+    metadata.insert("flake_input".to_string(), "agent-harbor".to_string());
+    let current = store
+        .activate_immutable_package_root("nix", nix_store_path.clone(), metadata.clone())
+        .expect("activate immutable package root");
+
+    assert_eq!(current.root, nix_store_path, "{}", log.failure_hint());
+    assert_eq!(
+        current.source,
+        RuntimeRootSource::ImmutablePackageRoot {
+            channel: "nix".to_string()
+        },
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(current.metadata, metadata, "{}", log.failure_hint());
+    assert_eq!(
+        store.current_root().expect("current root").as_ref(),
+        Some(&nix_store_path),
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        store.current_version().expect("current version"),
+        None,
+        "Nix current roots must not be misreported as activation-store versions; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        store.current_runtime().expect("current runtime").as_ref(),
+        Some(&current),
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        fs::read_link(store.root().join("current")).expect("current symlink"),
+        nix_store_path,
+        "{}",
         log.failure_hint()
     );
 }
@@ -512,19 +569,23 @@ fn e2e_nix_runner_gc_root_preserves_live_closure() {
     let gc_roots = temp.path().join("nix/var/nix/gcroots/per-user/tester");
     fs::create_dir_all(nix_store_path.join("bin")).expect("create fake nix store path");
     fs::write(nix_store_path.join("bin/ah"), "nix-runner\n").expect("write fake nix payload");
+    let gc_root = gc_roots.join("nix-runner-01");
+    create_symlink_gc_root(&nix_store_path, &gc_root);
 
     let reference = store
-        .record_nix_runner_reference(
-            "nix-runner-01",
-            6161,
-            nix_store_path.clone(),
-            gc_roots.clone(),
-        )
-        .expect("record nix runner reference");
-    let gc_root = reference.runtime_root.gc_root.clone().expect("gc root recorded");
+        .record_immutable_live_reference(ImmutableLiveReferenceRecord {
+            reference_id: "nix-runner-01".to_string(),
+            kind: LiveReferenceKind::Runner,
+            pid: 6161,
+            channel: "nix".to_string(),
+            root: nix_store_path.clone(),
+            gc_root: Some(gc_root.clone()),
+            metadata: BTreeMap::new(),
+        })
+        .expect("record runner reference");
     assert!(
-        gc_root.exists(),
-        "nix runner did not create a GC root; {}",
+        reference.runtime_root.gc_root.as_ref() == Some(&gc_root),
+        "runner did not record the package-manager GC root; {}",
         log.failure_hint()
     );
     assert_live_blocker(
@@ -539,6 +600,154 @@ fn e2e_nix_runner_gc_root_preserves_live_closure() {
     assert!(
         !gc_root.exists(),
         "nix runner GC root remained after reference removal; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        store.cleanup_external_root(&nix_store_path).expect("external cleanup guard"),
+        CleanupOutcome::ExternalRootNotManaged {
+            root: nix_store_path
+        },
+        "{}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn e2e_immutable_live_reference_uses_package_manager_gc_root_without_creating_it() {
+    let log = TestLog::new(
+        "e2e_immutable_live_reference_uses_package_manager_gc_root_without_creating_it",
+    );
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("state/agent-harbor")).expect("store");
+    let nix_store_dir = temp.path().join("nix/store");
+    let nix_store_path = nix_store_dir.join("hash-agent-harbor-0.3.0");
+    let gc_roots = temp.path().join("state/agent-harbor/nix-gcroots");
+    let gc_root = gc_roots.join("runner-created-by-wrapper");
+    fs::create_dir_all(nix_store_path.join("bin")).expect("create fake nix store path");
+    create_symlink_gc_root(&nix_store_path, &gc_root);
+
+    let reference = store
+        .record_immutable_live_reference(ImmutableLiveReferenceRecord {
+            reference_id: "nix-indirect-root-runner".to_string(),
+            kind: LiveReferenceKind::Runner,
+            pid: 6363,
+            channel: "nix".to_string(),
+            root: nix_store_path.clone(),
+            gc_root: Some(gc_root.clone()),
+            metadata: BTreeMap::new(),
+        })
+        .expect("record runner reference with externally-created GC root");
+
+    assert_eq!(
+        reference.runtime_root.gc_root.as_ref(),
+        Some(&gc_root),
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        fs::read_link(&gc_root).expect("gc root symlink"),
+        nix_store_path,
+        "{}",
+        log.failure_hint()
+    );
+
+    store
+        .remove_live_reference("nix-indirect-root-runner")
+        .expect("remove runner reference");
+    assert!(
+        !gc_root.exists(),
+        "indirect GC-root symlink remained after reference removal; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn e2e_nix_daemon_and_runner_gc_roots_preserve_live_closure() {
+    let log = TestLog::new("e2e_nix_daemon_and_runner_gc_roots_preserve_live_closure");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("state/agent-harbor")).expect("store");
+    let nix_store_path = temp.path().join("nix/store/hash-agent-harbor-0.2.1");
+    let gc_roots = temp.path().join("nix/var/nix/gcroots/per-user/tester");
+    fs::create_dir_all(nix_store_path.join("bin")).expect("create fake nix store path");
+    fs::write(nix_store_path.join("bin/ah"), "nix-daemon-runner\n").expect("write fake ah");
+    let daemon_gc = gc_roots.join("nix-daemon-01");
+    let runner_gc = gc_roots.join("nix-runner-02");
+    create_symlink_gc_root(&nix_store_path, &daemon_gc);
+    create_symlink_gc_root(&nix_store_path, &runner_gc);
+
+    let daemon = store
+        .record_immutable_live_reference(ImmutableLiveReferenceRecord {
+            reference_id: "nix-daemon-01".to_string(),
+            kind: LiveReferenceKind::Daemon,
+            pid: 6261,
+            channel: "nix".to_string(),
+            root: nix_store_path.clone(),
+            gc_root: Some(daemon_gc.clone()),
+            metadata: BTreeMap::new(),
+        })
+        .expect("record daemon reference");
+    let runner = store
+        .record_immutable_live_reference(ImmutableLiveReferenceRecord {
+            reference_id: "nix-runner-02".to_string(),
+            kind: LiveReferenceKind::Runner,
+            pid: 6262,
+            channel: "nix".to_string(),
+            root: nix_store_path.clone(),
+            gc_root: Some(runner_gc.clone()),
+            metadata: BTreeMap::new(),
+        })
+        .expect("record runner reference");
+
+    assert_eq!(daemon.runtime_root.gc_root.as_ref(), Some(&daemon_gc));
+    assert_eq!(runner.runtime_root.gc_root.as_ref(), Some(&runner_gc));
+    assert_eq!(
+        fs::read_link(&daemon_gc).expect("daemon gc symlink"),
+        nix_store_path,
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        fs::read_link(&runner_gc).expect("runner gc symlink"),
+        nix_store_path,
+        "{}",
+        log.failure_hint()
+    );
+    assert_live_blockers_exactly(
+        store.cleanup_external_root(&nix_store_path),
+        &[
+            ("nix-daemon-01", LiveReferenceKind::Daemon),
+            ("nix-runner-02", LiveReferenceKind::Runner),
+        ],
+        &log,
+    );
+
+    store
+        .remove_live_reference("nix-daemon-01")
+        .expect("remove nix daemon reference");
+    assert!(
+        !daemon_gc.exists(),
+        "daemon GC root remained after reference removal; {}",
+        log.failure_hint()
+    );
+    assert!(
+        runner_gc.exists(),
+        "runner GC root was removed with the daemon reference; {}",
+        log.failure_hint()
+    );
+    assert_live_blocker(
+        store.cleanup_external_root(&nix_store_path),
+        "nix-runner-02",
+        &log,
+    );
+
+    store
+        .remove_live_reference("nix-runner-02")
+        .expect("remove nix runner reference");
+    assert!(
+        !runner_gc.exists(),
+        "runner GC root remained after reference removal; {}",
         log.failure_hint()
     );
     assert_eq!(
@@ -676,6 +885,16 @@ fn repo_root() -> PathBuf {
         .nth(2)
         .expect("repo root")
         .to_path_buf()
+}
+
+#[cfg(unix)]
+fn create_symlink_gc_root(target: &Path, gc_root: &Path) {
+    use std::os::unix::fs::symlink;
+
+    if let Some(parent) = gc_root.parent() {
+        fs::create_dir_all(parent).expect("create GC-root parent");
+    }
+    symlink(target, gc_root).expect("create package-manager GC root");
 }
 
 struct TestLog {

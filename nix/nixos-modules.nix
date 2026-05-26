@@ -26,6 +26,11 @@
       ah-autoscaler = import ./nixos-modules/ah-autoscaler.nix;
       ah-observability = import ./nixos-modules/ah-observability.nix;
     };
+
+    homeManagerModules = {
+      agent-harbor = import ./home-manager-module.nix;
+      default = import ./home-manager-module.nix;
+    };
   };
 
   # Per-system outputs (tests, etc.)

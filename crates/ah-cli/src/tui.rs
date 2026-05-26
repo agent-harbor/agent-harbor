@@ -2621,7 +2621,9 @@ controlling TTY is available for tmux.",
             let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
             let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
             let exe =
-                std::env::current_exe().context("locating current executable for daemon spawn")?;
+                std::env::var_os("AH_BIN").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
+                    std::env::current_exe().context("locating current executable for daemon spawn")
+                })?;
             let log_file = ah_logging::get_standard_log_path_for_component("daemon");
             if let Some(parent) = log_file.parent() {
                 let _ = std::fs::create_dir_all(parent);

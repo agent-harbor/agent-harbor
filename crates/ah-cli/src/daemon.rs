@@ -16,8 +16,11 @@ use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
+
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -47,6 +50,8 @@ pub enum DaemonSubcommands {
     Serve(Box<ServeArgs>),
     /// Print whether the daemon is running based on the PID file.
     Status(StatusArgs),
+    /// Activate an immutable runtime root and hand off a running daemon.
+    ActivateRoot(ActivateRootArgs),
     /// Measure the daemon's RSS, FD, thread, and idle CPU footprint at
     /// three load points (cold, warm, post_load) and emit JSON. Feeds the
     /// Regime A vs Regime B decision in `Auto-Daemonization.md`.
@@ -154,11 +159,60 @@ pub struct StatusArgs {
     pub pid_file: Option<PathBuf>,
 }
 
+/// Arguments for `ah daemon activate-root`.
+#[derive(Args, Debug, Clone)]
+pub struct ActivateRootArgs {
+    /// Immutable runtime root to make current for new Agent Harbor processes.
+    #[arg(long = "runtime-root", value_name = "PATH")]
+    pub runtime_root: PathBuf,
+
+    /// Daemon executable to start from the runtime root. Defaults to
+    /// `{runtime-root}/bin/ah`, which matches packaged Agent Harbor layouts.
+    #[arg(long = "daemon-bin", value_name = "PATH")]
+    pub daemon_bin: Option<PathBuf>,
+
+    /// Activation store path used for current-root metadata and live references.
+    #[arg(
+        long = "activation-store",
+        value_name = "PATH",
+        env = "AH_ACTIVATION_STORE"
+    )]
+    pub activation_store: PathBuf,
+
+    /// Package-manager channel or installer family that supplied the runtime root.
+    #[arg(
+        long = "runtime-channel",
+        value_name = "NAME",
+        env = "AH_RUNTIME_ROOT_CHANNEL",
+        default_value = "package"
+    )]
+    pub runtime_channel: String,
+
+    /// Optional package-manager-owned live root for this daemon generation.
+    #[arg(
+        long = "runtime-gc-root",
+        value_name = "PATH",
+        env = "AH_RUNTIME_GC_ROOT",
+        hide = true
+    )]
+    pub runtime_gc_root: Option<PathBuf>,
+
+    /// Override the daemon PID file inspected for a live old generation.
+    #[arg(long, hide = true)]
+    pub pid_file: Option<PathBuf>,
+
+    /// Override the control socket passed to a successor daemon when the PID file
+    /// does not carry one. Normal activations use the socket in the PID file.
+    #[arg(long, hide = true)]
+    pub control_sock: Option<PathBuf>,
+}
+
 impl DaemonArgs {
     pub async fn run(self) -> Result<()> {
         match self.command {
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run().await,
+            DaemonSubcommands::ActivateRoot(args) => args.run().await,
             DaemonSubcommands::Footprint(args) => args.run().await,
         }
     }
@@ -194,6 +248,198 @@ impl ServeArgs {
     }
 }
 
+impl ActivateRootArgs {
+    pub async fn run(self) -> Result<()> {
+        run_activate_root(self)
+    }
+}
+
+fn run_activate_root(args: ActivateRootArgs) -> Result<()> {
+    let runtime_root = absolutize(&args.runtime_root);
+    let activation_store = absolutize(&args.activation_store);
+    let runtime_gc_root = args.runtime_gc_root.as_ref().map(|path| absolutize(path));
+
+    let daemon_bin = args
+        .daemon_bin
+        .as_ref()
+        .map(|path| absolutize(path))
+        .unwrap_or_else(|| runtime_root.join("bin/ah"));
+    validate_runtime_root(&runtime_root)?;
+    validate_daemon_binary_runs(&daemon_bin)?;
+
+    let store = ah_activation_store::ActivationStore::open(&activation_store)
+        .with_context(|| format!("opening activation store {}", activation_store.display()))?;
+    let mut metadata = BTreeMap::new();
+    metadata.insert("runtime_channel".to_string(), args.runtime_channel.clone());
+    metadata.insert(
+        "runtime_root".to_string(),
+        runtime_root.to_string_lossy().into_owned(),
+    );
+    metadata.insert(
+        "daemon_bin".to_string(),
+        daemon_bin.to_string_lossy().into_owned(),
+    );
+    store
+        .activate_immutable_package_root(
+            args.runtime_channel.clone(),
+            runtime_root.clone(),
+            metadata,
+        )
+        .with_context(|| format!("activating runtime root {}", runtime_root.display()))?;
+
+    let pid_file_path = resolve_pid_file_path(args.pid_file.as_deref());
+    let Some(existing) = read_pid_file_opt(&pid_file_path)
+        .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
+    else {
+        info!(
+            runtime_root = %runtime_root.display(),
+            activation_store = %activation_store.display(),
+            "activated runtime root; no daemon PID file present"
+        );
+        return Ok(());
+    };
+
+    if !is_pid_alive(existing.pid) {
+        info!(
+            old_pid = existing.pid,
+            runtime_root = %runtime_root.display(),
+            "activated runtime root; daemon PID file is stale"
+        );
+        return Ok(());
+    }
+
+    spawn_activation_successor(ActivationSuccessor {
+        runtime_root: &runtime_root,
+        daemon_bin: &daemon_bin,
+        activation_store: &activation_store,
+        runtime_channel: &args.runtime_channel,
+        runtime_gc_root: runtime_gc_root.as_deref(),
+        pid_file_path: &pid_file_path,
+        existing: &existing,
+        control_sock_override: args.control_sock.as_deref(),
+    })
+}
+
+fn validate_runtime_root(runtime_root: &Path) -> Result<()> {
+    if !runtime_root.is_dir() {
+        bail!("runtime root {} is not a directory", runtime_root.display());
+    }
+    Ok(())
+}
+
+fn validate_daemon_binary_runs(daemon_bin: &Path) -> Result<()> {
+    if !daemon_bin.is_file() {
+        bail!(
+            "runtime daemon binary {} is not a file",
+            daemon_bin.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(daemon_bin)
+            .with_context(|| format!("inspecting {}", daemon_bin.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o111 == 0 {
+            bail!(
+                "runtime daemon binary {} is not executable",
+                daemon_bin.display()
+            );
+        }
+    }
+    let output = StdCommand::new(daemon_bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("executing {} --version", daemon_bin.display()))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        bail!(
+            "{} --version failed with status {}: {}",
+            daemon_bin.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+}
+
+struct ActivationSuccessor<'a> {
+    runtime_root: &'a Path,
+    daemon_bin: &'a Path,
+    activation_store: &'a Path,
+    runtime_channel: &'a str,
+    runtime_gc_root: Option<&'a Path>,
+    pid_file_path: &'a Path,
+    existing: &'a DaemonPidFile,
+    control_sock_override: Option<&'a Path>,
+}
+
+fn spawn_activation_successor(successor: ActivationSuccessor<'_>) -> Result<()> {
+    let control_sock = successor
+        .control_sock_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| successor.existing.control_sock.clone());
+    let mut cmd = StdCommand::new(successor.daemon_bin);
+    cmd.arg("daemon")
+        .arg("serve")
+        .arg("--daemon-child")
+        .arg("--upgrade-from")
+        .arg(successor.pid_file_path)
+        .arg("--pid-file")
+        .arg(successor.pid_file_path)
+        .arg("--control-sock")
+        .arg(control_sock)
+        .env("AH_ACTIVATION_STORE", successor.activation_store)
+        .env("AH_RUNTIME_ROOT", successor.runtime_root)
+        .env("AH_RUNTIME_ROOT_CHANNEL", successor.runtime_channel)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(runtime_gc_root) = successor.runtime_gc_root {
+        cmd.env("AH_RUNTIME_GC_ROOT", runtime_gc_root);
+    }
+    if let Some(store_name) = successor.runtime_root.file_name().and_then(|name| name.to_str()) {
+        cmd.env("AH_RUNTIME_VERSION", store_name)
+            .env("AH_DAEMON_PAYLOAD_VERSION", store_name)
+            .env("AH_RUNNER_VERSION", store_name);
+    }
+
+    if let Some(task_manager_sock) = successor.existing.task_manager_sock.as_ref() {
+        cmd.arg("--task-manager-sock").arg(task_manager_sock);
+    } else {
+        cmd.arg("--no-recording");
+    }
+    if let Some(acp_sock) = successor.existing.acp_sock.as_ref() {
+        cmd.arg("--acp-sock").arg(acp_sock);
+    } else {
+        cmd.arg("--no-acp");
+    }
+    if let Some(rest) = successor.existing.rest.as_ref() {
+        cmd.arg("--rest-port").arg(rest.port.to_string());
+    } else {
+        cmd.arg("--no-rest");
+    }
+
+    let child = cmd.spawn().with_context(|| {
+        format!(
+            "spawning successor daemon from {} for old pid {}",
+            successor.daemon_bin.display(),
+            successor.existing.pid
+        )
+    })?;
+    info!(
+        old_pid = successor.existing.pid,
+        new_pid = child.id(),
+        runtime_root = %successor.runtime_root.display(),
+        "spawned successor daemon"
+    );
+    Ok(())
+}
+
 #[cfg(not(unix))]
 async fn run_serve(args: ServeArgs) -> Result<()> {
     let _ = args;
@@ -214,6 +460,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
     let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+    let _runtime_root_pin =
+        pin_daemon_runtime_root_if_configured().context("pinning daemon runtime root")?;
 
     let pid_file_path = resolve_pid_file_path(args.pid_file.as_deref());
     let control_sock_path = resolve_control_socket_path(args.control_sock.as_deref());
@@ -735,6 +983,74 @@ fn should_reconcile_stale_recordings_on_startup(upgrade_from: Option<&Path>) -> 
             ah_activation_store::LiveReferenceKind::Runner
         ) && reference.pid.is_none_or(is_pid_alive)
     })
+}
+
+#[cfg(unix)]
+struct RuntimeRootLiveReferenceGuard {
+    store: ah_activation_store::ActivationStore,
+    reference_id: String,
+}
+
+#[cfg(unix)]
+impl Drop for RuntimeRootLiveReferenceGuard {
+    fn drop(&mut self) {
+        if let Err(err) = self.store.remove_live_reference(&self.reference_id) {
+            warn!(
+                reference_id = %self.reference_id,
+                error = %err,
+                "failed to remove daemon runtime-root live reference"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pin_daemon_runtime_root_if_configured() -> Result<Option<RuntimeRootLiveReferenceGuard>> {
+    let Some(store_path) = std::env::var_os("AH_ACTIVATION_STORE").map(PathBuf::from) else {
+        return Ok(None);
+    };
+    let Some(runtime_root) = runtime_root_from_env("AH_DAEMON_PAYLOAD_ROOT") else {
+        return Ok(None);
+    };
+    let runtime_gc_root = std::env::var_os("AH_RUNTIME_GC_ROOT").map(PathBuf::from);
+    let runtime_channel =
+        std::env::var("AH_RUNTIME_ROOT_CHANNEL").unwrap_or_else(|_| "package".to_string());
+
+    let store = ah_activation_store::ActivationStore::open(&store_path)
+        .with_context(|| format!("opening activation store {}", store_path.display()))?;
+    let reference_id = format!("daemon-{}", std::process::id());
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        "runtime_root".to_string(),
+        runtime_root.to_string_lossy().into_owned(),
+    );
+    metadata.insert(
+        "runtime_version".to_string(),
+        std::env::var("AH_RUNTIME_VERSION")
+            .or_else(|_| std::env::var("AH_DAEMON_PAYLOAD_VERSION"))
+            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+    );
+    store
+        .record_immutable_live_reference(ah_activation_store::ImmutableLiveReferenceRecord {
+            reference_id: reference_id.clone(),
+            kind: ah_activation_store::LiveReferenceKind::Daemon,
+            pid: std::process::id(),
+            channel: runtime_channel,
+            root: runtime_root,
+            gc_root: runtime_gc_root,
+            metadata,
+        })
+        .context("recording daemon runtime-root live reference")?;
+    Ok(Some(RuntimeRootLiveReferenceGuard {
+        store,
+        reference_id,
+    }))
+}
+
+fn runtime_root_from_env(legacy_fallback: &str) -> Option<PathBuf> {
+    std::env::var_os("AH_RUNTIME_ROOT")
+        .or_else(|| std::env::var_os(legacy_fallback))
+        .map(PathBuf::from)
 }
 
 #[cfg(unix)]

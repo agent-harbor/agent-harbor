@@ -10,6 +10,43 @@ This document outlines a comprehensive plan for creating Nix-based VM recipes to
 
 ## Requirements Analysis
 
+### Prepared Guest Artifacts and Test Pools
+
+Container-backed and VM-backed tests use prepared guest artifacts, not one-off
+operating-system provisioning inside the test body. Docker tests start from
+maintained base images. Incus tests start from maintained images or snapshots.
+VM tests lease prepared VMs with maintained base snapshots. Each base artifact
+contains the operating system, remote access where needed, package-manager
+tooling, compiler and runtime dependencies, guest tools, and the Agent Harbor
+development prerequisites required by the tests that target that platform.
+
+The test harness acquires a slot or exclusive lease for a guest whose labels
+match the requested operating system, architecture, package family, and
+capabilities. If all matching mutable guests are busy, the test waits instead
+of starting a concurrent run on an in-use Incus container or VM. A host may
+expose multiple guests with the same labels to increase parallelism. Docker
+base images can usually support multiple fresh containers concurrently, but the
+same pool abstraction still records resource limits and run ownership.
+
+The required lifecycle is:
+
+1. Acquire a slot or lease and record the owner, run id, guest id, base artifact
+   id, lease start time, and heartbeat.
+2. Start from the base artifact: launch a fresh Docker container, clone or
+   restore an Incus guest, or restore a VM to its base snapshot.
+3. Boot or start the guest and wait for the remote execution health check.
+4. Run the test workload.
+5. Collect logs and evidence.
+6. Destroy the disposable container or stop and restore the mutable Incus/VM
+   guest to the base artifact.
+7. Release the slot only after cleanup succeeds. Failed cleanup marks the guest
+   quarantined for manual repair.
+
+Base image and snapshot construction is a separate recipe with its own
+validation. It is maintained over time as system packages, language runtimes,
+package managers, installer tooling, and the Agent Harbor development
+environment evolve.
+
 ### From Multi-OS Testing Specs
 
 **M5 Milestone Requirements** (`Multi-OS-Testing.status.md:139-147`):

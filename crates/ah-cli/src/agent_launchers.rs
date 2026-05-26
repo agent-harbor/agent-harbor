@@ -79,7 +79,9 @@ fn build_no_record_command() -> (String, Vec<String>) {
     let mut env_args: Vec<String> = std::env::args().collect();
 
     // The first element is the program name (the `ah` binary).
-    let program = if env_args.is_empty() {
+    let program = if let Some(ah_bin) = std::env::var_os("AH_BIN") {
+        ah_bin.to_string_lossy().to_string()
+    } else if env_args.is_empty() {
         // Fallback: resolve from current exe
         std::env::current_exe()
             .ok()

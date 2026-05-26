@@ -36,7 +36,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -1605,7 +1605,10 @@ fn daemon_spawn_args_for_recording() -> (
     Vec<std::ffi::OsString>,
     Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah"));
+    let exe = std::env::var_os("AH_BIN")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("ah"));
     let log_file = ah_logging::get_standard_log_path_for_component("daemon");
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1661,7 +1664,31 @@ fn open_daemon_session_client(session_id: &str) -> ah_daemon::recorder::DaemonSe
     )
 }
 
-fn write_runner_manifest(args: &RecordArgs) -> Result<()> {
+#[derive(Debug, Clone)]
+enum RuntimeRootPinStatus {
+    NotConfigured,
+    Pinned,
+    GcUnpinned { reason: String },
+}
+
+impl RuntimeRootPinStatus {
+    fn as_manifest_status(&self) -> &'static str {
+        match self {
+            Self::NotConfigured => "not_configured",
+            Self::Pinned => "pinned",
+            Self::GcUnpinned { .. } => "gc_unpinned",
+        }
+    }
+
+    fn manifest_reason(&self) -> Option<&str> {
+        match self {
+            Self::GcUnpinned { reason } => Some(reason.as_str()),
+            Self::NotConfigured | Self::Pinned => None,
+        }
+    }
+}
+
+fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -> Result<()> {
     let Some(path) = args.runner_manifest.as_ref() else {
         return Ok(());
     };
@@ -1672,8 +1699,11 @@ fn write_runner_manifest(args: &RecordArgs) -> Result<()> {
     }
 
     let current_exe = std::env::current_exe().ok().map(|path| path.to_string_lossy().to_string());
-    let payload_root = std::env::var("AH_RUNNER_PAYLOAD_ROOT").ok();
-    let payload_version = std::env::var("AH_RUNNER_VERSION")
+    let runtime_root = std::env::var("AH_RUNTIME_ROOT")
+        .or_else(|_| std::env::var("AH_RUNNER_PAYLOAD_ROOT"))
+        .ok();
+    let runtime_version = std::env::var("AH_RUNTIME_VERSION")
+        .or_else(|_| std::env::var("AH_RUNNER_VERSION"))
         .or_else(|_| std::env::var("AH_DAEMON_PAYLOAD_VERSION"))
         .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
     let runner_protocol_version = std::env::var("AH_RUNNER_PROTOCOL_VERSION")
@@ -1684,14 +1714,18 @@ fn write_runner_manifest(args: &RecordArgs) -> Result<()> {
         "schema": "agent-harbor.runner-manifest.v1",
         "pid": std::process::id(),
         "session_id": args.session_id,
-        "payload_version": payload_version,
-        "payload_root": payload_root,
+        "payload_version": runtime_version,
+        "payload_root": runtime_root,
         "runner_protocol_version": runner_protocol_version,
         "executable": current_exe,
         "command": args.command,
         "args": args.args,
         "task_manager_socket": args.task_manager_socket,
         "session_socket": args.session_socket,
+        "runtime_root_pin": {
+            "status": pin_status.as_manifest_status(),
+            "reason": pin_status.manifest_reason(),
+        },
         "started_at_unix_ms": chrono::Utc::now().timestamp_millis(),
     });
 
@@ -1701,6 +1735,130 @@ fn write_runner_manifest(args: &RecordArgs) -> Result<()> {
     fs::rename(&tmp, path)
         .with_context(|| format!("publishing runner manifest {}", path.display()))?;
     Ok(())
+}
+
+struct RuntimeRootLiveReferenceGuard {
+    store: ah_activation_store::ActivationStore,
+    reference_id: String,
+}
+
+impl Drop for RuntimeRootLiveReferenceGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.store.remove_live_reference(&self.reference_id) {
+            warn!(
+                reference_id = %self.reference_id,
+                error = %error,
+                "Failed to remove runner runtime-root live reference"
+            );
+        }
+    }
+}
+
+fn pin_runner_runtime_root_if_configured(
+    args: &RecordArgs,
+) -> Result<Option<RuntimeRootLiveReferenceGuard>> {
+    let Some(activation_store) = env::var_os("AH_ACTIVATION_STORE").map(PathBuf::from) else {
+        return Ok(None);
+    };
+    let Some(runtime_root) = env::var_os("AH_RUNTIME_ROOT")
+        .or_else(|| env::var_os("AH_RUNNER_PAYLOAD_ROOT"))
+        .map(PathBuf::from)
+    else {
+        return Ok(None);
+    };
+    let activation_store = absolute_runtime_path(activation_store)?;
+    let runtime_root = absolute_runtime_path(runtime_root)?;
+    let runtime_gc_root = env::var_os("AH_RUNTIME_GC_ROOT")
+        .map(PathBuf::from)
+        .map(absolute_runtime_path)
+        .transpose()?;
+    let runtime_channel = env::var("AH_RUNTIME_ROOT_CHANNEL").unwrap_or_else(|_| "package".into());
+
+    let reference_id = sanitized_live_reference_id(
+        "runner",
+        args.session_id.as_deref().unwrap_or("unknown-session"),
+        std::process::id(),
+    );
+    let runner_protocol_version = env::var("AH_RUNNER_PROTOCOL_VERSION")
+        .ok()
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .unwrap_or(ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT);
+    let runtime_version = env::var("AH_RUNTIME_VERSION")
+        .or_else(|_| env::var("AH_RUNNER_VERSION"))
+        .or_else(|_| env::var("AH_DAEMON_PAYLOAD_VERSION"))
+        .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+    let mut metadata = BTreeMap::new();
+    if let Some(session_id) = args.session_id.as_ref() {
+        metadata.insert("session_id".to_string(), session_id.clone());
+    }
+    metadata.insert("runtime_version".to_string(), runtime_version);
+    metadata.insert(
+        "runner_protocol_version".to_string(),
+        runner_protocol_version.to_string(),
+    );
+
+    let store = ah_activation_store::ActivationStore::open(&activation_store)
+        .with_context(|| format!("opening activation store {}", activation_store.display()))?;
+    store
+        .record_immutable_live_reference(ah_activation_store::ImmutableLiveReferenceRecord {
+            reference_id: reference_id.clone(),
+            kind: ah_activation_store::LiveReferenceKind::Runner,
+            pid: std::process::id(),
+            channel: runtime_channel,
+            root: runtime_root,
+            gc_root: runtime_gc_root,
+            metadata,
+        })
+        .context("recording runner runtime-root live reference")?;
+    Ok(Some(RuntimeRootLiveReferenceGuard {
+        store,
+        reference_id,
+    }))
+}
+
+fn pin_runner_runtime_root_for_manifest(
+    args: &RecordArgs,
+) -> (Option<RuntimeRootLiveReferenceGuard>, RuntimeRootPinStatus) {
+    let pinning_expected = env::var_os("AH_ACTIVATION_STORE").is_some()
+        && (env::var_os("AH_RUNTIME_ROOT").is_some()
+            || env::var_os("AH_RUNNER_PAYLOAD_ROOT").is_some());
+    match pin_runner_runtime_root_if_configured(args) {
+        Ok(Some(guard)) => (Some(guard), RuntimeRootPinStatus::Pinned),
+        Ok(None) => (None, RuntimeRootPinStatus::NotConfigured),
+        Err(error) => {
+            warn!(%error, "Failed to pin runner runtime root; continuing unpinned");
+            let status = if pinning_expected {
+                RuntimeRootPinStatus::GcUnpinned {
+                    reason: format!("{error:#}"),
+                }
+            } else {
+                RuntimeRootPinStatus::NotConfigured
+            };
+            (None, status)
+        }
+    }
+}
+
+fn sanitized_live_reference_id(prefix: &str, stable_part: &str, pid: u32) -> String {
+    let mut out = format!("{prefix}-");
+    for ch in stable_part.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out.push('-');
+    out.push_str(&pid.to_string());
+    out
+}
+
+fn absolute_runtime_path(path: PathBuf) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
 }
 
 async fn send_sse_event(
@@ -2596,7 +2754,8 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
 
     // Publish the runner manifest before child execution so upgrade tests and
     // package hooks can observe the process that owns the long-lived session.
-    write_runner_manifest(&args)?;
+    let (_runtime_root_pin, pin_status) = pin_runner_runtime_root_for_manifest(&args);
+    write_runner_manifest(&args, &pin_status)?;
 
     // Parse environment variables
     let mut env_vars: Vec<(String, String)> = args
@@ -3075,7 +3234,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         info!("Session ID: {}", session_id);
     }
 
-    write_runner_manifest(&args)?;
+    let (_runtime_root_pin, pin_status) = pin_runner_runtime_root_for_manifest(&args);
+    write_runner_manifest(&args, &pin_status)?;
 
     let initial_input = args
         .initial_input
@@ -6137,6 +6297,139 @@ fn output_csv(branch_points: &ah_recorder::BranchPointsResult) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod runner_manifest_tests {
+    use super::{
+        RecordArgs, RuntimeRootPinStatus, pin_runner_runtime_root_for_manifest,
+        write_runner_manifest,
+    };
+    use clap::Parser;
+    use serde_json::Value;
+    use std::io::Write;
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        old_value: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let old_value = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old_value }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.old_value.as_ref() {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_tui_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create test log");
+            Self { file, path: dir }
+        }
+
+        fn failure_hint(&self) -> String {
+            format!("full test log: {}", self.path.display())
+        }
+    }
+
+    #[test]
+    fn runner_manifest_marks_gc_unpinned_when_expected_runtime_pin_fails() {
+        let _env_lock = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            TestLog::new("runner_manifest_marks_gc_unpinned_when_expected_runtime_pin_fails");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manifest_path = temp.path().join("runner.json");
+        let activation_store = temp.path().join("activation-store-file");
+        let runtime_root = temp.path().join("runtime-root");
+        let runtime_gc_root = temp.path().join("runtime-root.gc");
+        std::fs::create_dir_all(&runtime_root).expect("runtime root");
+        std::fs::write(&activation_store, b"not a directory").expect("activation store blocker");
+        std::fs::write(&runtime_gc_root, b"package-manager live root")
+            .expect("runtime gc root placeholder");
+
+        let _activation_store_guard = EnvGuard::set("AH_ACTIVATION_STORE", &activation_store);
+        let _runtime_root_guard = EnvGuard::set("AH_RUNTIME_ROOT", &runtime_root);
+        let _runtime_gc_root_guard = EnvGuard::set("AH_RUNTIME_GC_ROOT", &runtime_gc_root);
+
+        let args = RecordArgs::parse_from([
+            "record",
+            "--session-id",
+            "session-runtime-pin-failure",
+            "--runner-manifest",
+            manifest_path.to_str().expect("manifest path utf8"),
+            "true",
+        ]);
+        let (pin_guard, status) = pin_runner_runtime_root_for_manifest(&args);
+        assert!(
+            pin_guard.is_none(),
+            "pinning should fail before creating a live guard; {}",
+            log.failure_hint()
+        );
+        let RuntimeRootPinStatus::GcUnpinned { reason } = &status else {
+            panic!(
+                "expected gc_unpinned pin status, got {status:?}; {}",
+                log.failure_hint()
+            );
+        };
+        writeln!(log.file, "pin_failure_reason={reason}").expect("write test log");
+        assert!(
+            reason.contains(activation_store.to_string_lossy().as_ref()),
+            "reason should name the failed activation store; reason={reason}; {}",
+            log.failure_hint()
+        );
+
+        write_runner_manifest(&args, &status).expect("write runner manifest");
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(&manifest_path).expect("read runner manifest"),
+        )
+        .expect("parse runner manifest");
+        assert_eq!(
+            manifest["runtime_root_pin"]["status"],
+            "gc_unpinned",
+            "runner manifest should record machine-readable unpinned status: {manifest:#}; {}",
+            log.failure_hint()
+        );
+        assert!(
+            manifest["runtime_root_pin"]["reason"]
+                .as_str()
+                .is_some_and(|raw| raw.contains(activation_store.to_string_lossy().as_ref())),
+            "runner manifest should record unpinned reason: {manifest:#}; {}",
+            log.failure_hint()
+        );
+    }
 }
 
 #[cfg(test)]

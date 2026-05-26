@@ -1687,8 +1687,13 @@ async fn spawn_task_event_forwarder(
 
     let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
     let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
-    let spawn_args: Vec<std::ffi::OsString> =
-        vec![std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah")).into()];
+    let spawn_args: Vec<std::ffi::OsString> = vec![
+        std::env::var_os("AH_BIN")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("ah"))
+            .into(),
+    ];
     let client = ah_daemon::recorder::DaemonSessionClient::open(
         session_id.clone(),
         pid_file_path,
@@ -2110,8 +2115,13 @@ fn spawn_command_trace_forwarder(
     let _ = socket_path;
     let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
     let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
-    let spawn_args: Vec<std::ffi::OsString> =
-        vec![std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah")).into()];
+    let spawn_args: Vec<std::ffi::OsString> = vec![
+        std::env::var_os("AH_BIN")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("ah"))
+            .into(),
+    ];
     let client = ah_daemon::recorder::DaemonSessionClient::open(
         session_id.clone(),
         pid_file_path,

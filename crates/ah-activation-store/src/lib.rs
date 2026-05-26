@@ -70,6 +70,17 @@ pub struct ActivationStore {
     root: PathBuf,
 }
 
+#[derive(Clone, Debug)]
+pub struct ImmutableLiveReferenceRecord {
+    pub reference_id: String,
+    pub kind: LiveReferenceKind,
+    pub pid: u32,
+    pub channel: String,
+    pub root: PathBuf,
+    pub gc_root: Option<PathBuf>,
+    pub metadata: BTreeMap<String, String>,
+}
+
 impl ActivationStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, ActivationStoreError> {
         let root = root.into();
@@ -125,10 +136,34 @@ impl ActivationStore {
             });
         }
 
-        self.write_current_pointer(version, &version_root)
+        self.write_current_runtime(&CurrentRuntime::activation_store_version(
+            version.clone(),
+            version_root,
+            BTreeMap::new(),
+        ))
     }
 
-    pub fn current_version(&self) -> Result<Option<VersionId>, ActivationStoreError> {
+    pub fn activate_immutable_package_root(
+        &self,
+        channel: impl Into<String>,
+        root: impl Into<PathBuf>,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<CurrentRuntime, ActivationStoreError> {
+        let root = absolute_path(root.into())?;
+        let current = CurrentRuntime::immutable_package_root(channel, root, metadata);
+        self.write_current_runtime(&current)?;
+        Ok(current)
+    }
+
+    pub fn current_runtime(&self) -> Result<Option<CurrentRuntime>, ActivationStoreError> {
+        let current_json = self.root.join(CURRENT_JSON);
+        match read_current_runtime_json(&current_json) {
+            Ok(pointer) => return Ok(Some(pointer)),
+            Err(ActivationStoreError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+
         #[cfg(unix)]
         {
             let current = self.root.join(CURRENT_POINTER);
@@ -139,11 +174,14 @@ impl ActivationStore {
                     } else {
                         self.root.join(target)
                     };
-                    return target
+                    let version = target
                         .file_name()
                         .and_then(|name| name.to_str())
                         .map(VersionId::new)
-                        .transpose();
+                        .transpose()?;
+                    return Ok(version.map(|version| {
+                        CurrentRuntime::activation_store_version(version, target, BTreeMap::new())
+                    }));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(source) => {
@@ -156,15 +194,20 @@ impl ActivationStore {
             }
         }
 
-        let current_json = self.root.join(CURRENT_JSON);
-        match read_json::<CurrentPointer>(&current_json) {
-            Ok(pointer) => Ok(Some(pointer.version)),
-            Err(ActivationStoreError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+        Ok(None)
+    }
+
+    pub fn current_root(&self) -> Result<Option<PathBuf>, ActivationStoreError> {
+        Ok(self.current_runtime()?.map(|runtime| runtime.root))
+    }
+
+    pub fn current_version(&self) -> Result<Option<VersionId>, ActivationStoreError> {
+        match self.current_runtime()? {
+            Some(CurrentRuntime {
+                source: RuntimeRootSource::ActivationStoreVersion { version },
+                ..
+            }) => Ok(Some(version)),
+            _ => Ok(None),
         }
     }
 
@@ -178,22 +221,23 @@ impl ActivationStore {
         write_json_atomically(&path, reference)
     }
 
-    pub fn record_nix_runner_reference(
+    pub fn record_immutable_live_reference(
         &self,
-        reference_id: impl Into<String>,
-        pid: u32,
-        store_path: impl Into<PathBuf>,
-        gc_roots_dir: impl Into<PathBuf>,
+        record: ImmutableLiveReferenceRecord,
     ) -> Result<LiveReference, ActivationStoreError> {
-        let reference_id = reference_id.into();
-        validate_reference_id(&reference_id)?;
-        let store_path = absolute_path(store_path.into())?;
-        let gc_roots_dir = absolute_path(gc_roots_dir.into())?;
-        create_dir_all(&gc_roots_dir)?;
-        let gc_root = gc_roots_dir.join(&reference_id);
-        replace_symlink_or_manifest(&gc_root, &store_path)?;
+        validate_reference_id(&record.reference_id)?;
+        let root = absolute_path(record.root)?;
+        let gc_root = record.gc_root.map(absolute_path).transpose()?;
 
-        let reference = LiveReference::nix_runner(reference_id, pid, store_path, gc_root);
+        let mut reference = LiveReference::immutable_package_root_with_gc_root(
+            record.reference_id,
+            record.kind,
+            Some(record.pid),
+            record.channel,
+            root,
+            gc_root,
+        );
+        reference.metadata = record.metadata;
         self.write_live_reference(&reference)?;
         Ok(reference)
     }
@@ -298,25 +342,14 @@ impl ActivationStore {
         self.live_references_dir().join(format!("{reference_id}.json"))
     }
 
-    fn write_current_pointer(
-        &self,
-        version: &VersionId,
-        version_root: &Path,
-    ) -> Result<(), ActivationStoreError> {
+    fn write_current_runtime(&self, current: &CurrentRuntime) -> Result<(), ActivationStoreError> {
         #[cfg(unix)]
         {
-            let current = self.root.join(CURRENT_POINTER);
-            replace_symlink_or_manifest(&current, version_root)?;
+            let pointer_path = self.root.join(CURRENT_POINTER);
+            replace_symlink_or_manifest(&pointer_path, &current.root)?;
         }
 
-        write_json_atomically(
-            &self.root.join(CURRENT_JSON),
-            &CurrentPointer {
-                schema_version: SCHEMA_VERSION,
-                version: version.clone(),
-                root: version_root.to_path_buf(),
-            },
-        )
+        write_json_atomically(&self.root.join(CURRENT_JSON), current)
     }
 }
 
@@ -464,6 +497,17 @@ impl LiveReference {
         channel: impl Into<String>,
         root: impl Into<PathBuf>,
     ) -> Self {
+        Self::immutable_package_root_with_gc_root(reference_id, kind, pid, channel, root, None)
+    }
+
+    pub fn immutable_package_root_with_gc_root(
+        reference_id: impl Into<String>,
+        kind: LiveReferenceKind,
+        pid: Option<u32>,
+        channel: impl Into<String>,
+        root: impl Into<PathBuf>,
+        gc_root: Option<PathBuf>,
+    ) -> Self {
         Self::new(
             reference_id,
             kind,
@@ -473,25 +517,7 @@ impl LiveReference {
                 source: RuntimeRootSource::ImmutablePackageRoot {
                     channel: channel.into(),
                 },
-                gc_root: None,
-            },
-        )
-    }
-
-    pub fn nix_runner(
-        reference_id: impl Into<String>,
-        pid: u32,
-        store_path: impl Into<PathBuf>,
-        gc_root: impl Into<PathBuf>,
-    ) -> Self {
-        Self::new(
-            reference_id,
-            LiveReferenceKind::Runner,
-            Some(pid),
-            RuntimeRoot {
-                root: store_path.into(),
-                source: RuntimeRootSource::NixStorePath,
-                gc_root: Some(gc_root.into()),
+                gc_root,
             },
         )
     }
@@ -510,6 +536,57 @@ impl LiveReference {
             runtime_root,
             created_at_unix_seconds: unix_seconds_now(),
             metadata: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CurrentRuntime {
+    pub schema_version: u32,
+    pub root: PathBuf,
+    pub source: RuntimeRootSource,
+    pub activated_at_unix_seconds: u64,
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl CurrentRuntime {
+    pub fn activation_store_version(
+        version: VersionId,
+        root: impl Into<PathBuf>,
+        metadata: BTreeMap<String, String>,
+    ) -> Self {
+        Self::new(
+            root,
+            RuntimeRootSource::ActivationStoreVersion { version },
+            metadata,
+        )
+    }
+
+    pub fn immutable_package_root(
+        channel: impl Into<String>,
+        root: impl Into<PathBuf>,
+        metadata: BTreeMap<String, String>,
+    ) -> Self {
+        Self::new(
+            root,
+            RuntimeRootSource::ImmutablePackageRoot {
+                channel: channel.into(),
+            },
+            metadata,
+        )
+    }
+
+    fn new(
+        root: impl Into<PathBuf>,
+        source: RuntimeRootSource,
+        metadata: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            root: root.into(),
+            source,
+            activated_at_unix_seconds: unix_seconds_now(),
+            metadata,
         }
     }
 }
@@ -535,8 +612,16 @@ pub struct RuntimeRoot {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeRootSource {
-    ActivationStoreVersion { version: VersionId },
-    ImmutablePackageRoot { channel: String },
+    ActivationStoreVersion {
+        version: VersionId,
+    },
+    ImmutablePackageRoot {
+        channel: String,
+    },
+    /// Legacy compatibility for current/live-reference manifests written by
+    /// pre-M7 development builds. New package integrations should use
+    /// `ImmutablePackageRoot { channel }` and keep package-manager-specific
+    /// pinning outside this crate.
     NixStorePath,
     ExternalDependency,
 }
@@ -651,10 +736,34 @@ pub enum ActivationStoreError {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct CurrentPointer {
+struct LegacyCurrentPointer {
     schema_version: u32,
     version: VersionId,
     root: PathBuf,
+}
+
+fn read_current_runtime_json(path: &Path) -> Result<CurrentRuntime, ActivationStoreError> {
+    let raw = fs::read_to_string(path).map_err(|source| ActivationStoreError::Io {
+        op: "read current JSON file",
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    if let Ok(current) = serde_json::from_str::<CurrentRuntime>(&raw) {
+        return Ok(current);
+    }
+
+    let legacy = serde_json::from_str::<LegacyCurrentPointer>(&raw).map_err(|source| {
+        ActivationStoreError::Json {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    Ok(CurrentRuntime::activation_store_version(
+        legacy.version,
+        legacy.root,
+        BTreeMap::new(),
+    ))
 }
 
 fn create_dir_all(path: &Path) -> Result<(), ActivationStoreError> {
