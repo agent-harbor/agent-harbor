@@ -21,6 +21,7 @@
 use crate::config::{DeploymentMode, ExecutionConfig};
 use crate::error::{ServerError, ServerResult};
 use crate::fleet_assignment::{FleetAssignmentError, assign_fleet};
+use crate::handlers::agentfs::require_agentfs_branch_access;
 use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
 use crate::state::AppState;
 use ah_core::task_executor::TaskExecutor as _;
@@ -31,17 +32,18 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
-    CreateTaskResponse, FleetAssignment, LlmApiStyle, LlmProviderConfig,
-    LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest, ResumeTaskRequest,
-    SessionStatus, TaskControlAffectedSession, TaskControlFailedSession, TaskControlResponse,
-    TaskControlSkippedSession, TaskControlStatus, TaskDiffResponse, TaskExecutorEngineConfig,
-    TaskFilterQuery, TaskLinks, TaskSessionsResponse,
+    CreateTaskResponse, FilterQuery, FleetAssignment, ListAgentFsBranchesQuery, LlmApiStyle,
+    LlmProviderConfig, LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest,
+    ResumeTaskRequest, SessionStatus, SnapshotDiffFileStat, TaskControlAffectedSession,
+    TaskControlFailedSession, TaskControlResponse, TaskControlSkippedSession, TaskControlStatus,
+    TaskDiffResponse, TaskExecutorEngineConfig, TaskFilterQuery, TaskLinks, TaskSessionsResponse,
 };
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FilePath;
 use std::path::PathBuf;
 
@@ -1472,13 +1474,13 @@ pub async fn get_task_sessions(
 // Task Diff Endpoint
 // =============================================================================
 
-/// Get the accumulated git diff for a task's workspace.
+/// Get the accumulated diff for a task.
 ///
 /// `GET /api/v1/tasks/{id}/diff`
 ///
-/// Looks up the task by ID to find its workspace path, then runs git commands
-/// to produce a unified diff of all changes (tracked and untracked) relative
-/// to HEAD. This captures every file written by agents during task execution.
+/// For AgentFS-backed tasks, this aggregates the snapshot-backed branch diffs
+/// from every task session so multi-session tasks surface files across branches.
+/// Tasks without AgentFS branches fall back to the legacy live-workspace git diff.
 pub async fn get_task_diff(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -1507,10 +1509,38 @@ pub async fn get_task_diff(
         )));
     }
 
-    // 2. Get untracked files
+    let diff = if let Some(diff) =
+        agentfs_task_branch_diff(&state, &tenant_ctx, &task_id, &workspace_path).await?
+    {
+        diff
+    } else {
+        legacy_workspace_task_diff(&task_id, &workspace_path).await?
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert("Deprecation", HeaderValue::from_static("true"));
+    headers.insert(
+        "Sunset",
+        HeaderValue::from_static("Thu, 31 Dec 2026 23:59:59 GMT"),
+    );
+    headers.insert(
+        "Warning",
+        HeaderValue::from_static(
+            "299 - \"GET /api/v1/tasks/{id}/diff is deprecated; use snapshot, branch, or session diff endpoints\"",
+        ),
+    );
+
+    Ok((headers, Json(diff)))
+}
+
+async fn legacy_workspace_task_diff(
+    task_id: &str,
+    workspace_path: &str,
+) -> ServerResult<TaskDiffResponse> {
+    // Get untracked files.
     let untracked_output = tokio::process::Command::new("git")
         .args(["ls-files", "--others", "--exclude-standard"])
-        .current_dir(&workspace_path)
+        .current_dir(workspace_path)
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git ls-files: {e}")))?;
@@ -1521,41 +1551,41 @@ pub async fn get_task_diff(
         .map(|l| l.to_string())
         .collect();
 
-    // 3. Stage all files (including untracked) so we can diff them
-    //    We use `git add -N` (intent-to-add) so untracked files appear in diff
-    //    without actually staging their content.
+    // Stage all files (including untracked) so we can diff them. We use
+    // `git add -N` (intent-to-add) so untracked files appear in diff without
+    // actually staging their content.
     if !untracked_files.is_empty() {
         let _ = tokio::process::Command::new("git")
             .args(["add", "-N", "."])
-            .current_dir(&workspace_path)
+            .current_dir(workspace_path)
             .output()
             .await;
     }
 
-    // 4. Run `git diff HEAD` for the full unified diff
+    // Run `git diff HEAD` for the full unified diff.
     let diff_output = tokio::process::Command::new("git")
         .args(["diff", "HEAD"])
-        .current_dir(&workspace_path)
+        .current_dir(workspace_path)
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git diff: {e}")))?;
 
     let diff = String::from_utf8_lossy(&diff_output.stdout).to_string();
 
-    // 5. Run `git diff --stat HEAD` for the summary
+    // Run `git diff --stat HEAD` for the summary.
     let stat_output = tokio::process::Command::new("git")
         .args(["diff", "--stat", "HEAD"])
-        .current_dir(&workspace_path)
+        .current_dir(workspace_path)
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git diff --stat: {e}")))?;
 
     let stat = String::from_utf8_lossy(&stat_output.stdout).to_string();
 
-    // 6. Run `git diff --numstat HEAD` to get precise line counts
+    // Run `git diff --numstat HEAD` to get precise line counts.
     let numstat_output = tokio::process::Command::new("git")
         .args(["diff", "--numstat", "HEAD"])
-        .current_dir(&workspace_path)
+        .current_dir(workspace_path)
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git diff --numstat: {e}")))?;
@@ -1584,32 +1614,129 @@ pub async fn get_task_diff(
         "Task diff computed"
     );
 
-    let mut headers = HeaderMap::new();
-    headers.insert("Deprecation", HeaderValue::from_static("true"));
-    headers.insert(
-        "Sunset",
-        HeaderValue::from_static("Thu, 31 Dec 2026 23:59:59 GMT"),
-    );
-    headers.insert(
-        "Warning",
-        HeaderValue::from_static(
-            "299 - \"GET /api/v1/tasks/{id}/diff is deprecated; use snapshot, branch, or session diff endpoints\"",
-        ),
+    Ok(TaskDiffResponse {
+        task_id: task_id.to_string(),
+        workspace_path: workspace_path.to_string(),
+        diff,
+        stat,
+        files_changed,
+        lines_added,
+        lines_removed,
+        untracked_files,
+    })
+}
+
+async fn agentfs_task_branch_diff(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    workspace_path: &str,
+) -> ServerResult<Option<TaskDiffResponse>> {
+    let filters = FilterQuery {
+        status: None,
+        agent: None,
+        project_id: None,
+        tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
+        task_id: Some(task_id.to_string()),
+    };
+
+    let sessions = state
+        .session_store
+        .list_sessions_for_tenant(&filters, tenant_ctx.tenant_id().as_ref(), false)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to list sessions: {e}")))?;
+
+    let mut branch_ids: BTreeSet<String> = sessions
+        .iter()
+        .filter_map(|session| session.agentfs_branch_id.clone())
+        .collect();
+
+    for session in &sessions {
+        let branches = state.agentfs_snapshots.list_branches_for_tenant(
+            &ListAgentFsBranchesQuery {
+                workspace_path: None,
+                session_id: Some(session.id.clone()),
+            },
+            tenant_ctx.tenant_id().as_ref(),
+            false,
+        )?;
+        branch_ids.extend(branches.branches.into_iter().map(|branch| branch.id));
+    }
+
+    if branch_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let mut diff_chunks = Vec::new();
+    let mut stat_chunks = Vec::new();
+    let mut files_by_path: BTreeMap<String, SnapshotDiffFileStat> = BTreeMap::new();
+
+    for branch_id in branch_ids {
+        if let Err(err) = require_agentfs_branch_access(state, tenant_ctx, &branch_id) {
+            tracing::debug!(
+                task_id = %task_id,
+                branch_id = %branch_id,
+                error = %err,
+                "Skipping unauthorized AgentFS branch while aggregating task diff"
+            );
+            continue;
+        }
+        match state.agentfs_snapshots.diff_branch(&branch_id) {
+            Ok(branch_diff) => {
+                if !branch_diff.diff.trim().is_empty() {
+                    diff_chunks.push(branch_diff.diff);
+                }
+                if !branch_diff.stat.trim().is_empty() {
+                    stat_chunks.push(branch_diff.stat);
+                }
+                for file in branch_diff.files {
+                    files_by_path
+                        .entry(file.path.clone())
+                        .and_modify(|existing| {
+                            existing.lines_added += file.lines_added;
+                            existing.lines_removed += file.lines_removed;
+                            existing.binary |= file.binary;
+                        })
+                        .or_insert(file);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    task_id = %task_id,
+                    branch_id = %branch_id,
+                    error = %err,
+                    "Skipping unavailable AgentFS branch while aggregating task diff"
+                );
+            }
+        }
+    }
+
+    if files_by_path.is_empty() && diff_chunks.is_empty() && stat_chunks.is_empty() {
+        return Ok(None);
+    }
+
+    let files_changed = files_by_path.len();
+    let lines_added = files_by_path.values().map(|file| file.lines_added).sum();
+    let lines_removed = files_by_path.values().map(|file| file.lines_removed).sum();
+
+    tracing::debug!(
+        task_id = %task_id,
+        files_changed,
+        lines_added,
+        lines_removed,
+        "Task diff computed from AgentFS branch snapshots"
     );
 
-    Ok((
-        headers,
-        Json(TaskDiffResponse {
-            task_id,
-            workspace_path,
-            diff,
-            stat,
-            files_changed,
-            lines_added,
-            lines_removed,
-            untracked_files,
-        }),
-    ))
+    Ok(Some(TaskDiffResponse {
+        task_id: task_id.to_string(),
+        workspace_path: workspace_path.to_string(),
+        diff: diff_chunks.join("\n"),
+        stat: stat_chunks.join("\n"),
+        files_changed,
+        lines_added,
+        lines_removed,
+        untracked_files: Vec::new(),
+    }))
 }
 
 // =============================================================================

@@ -194,7 +194,8 @@ pub async fn hosted_webui_access_middleware(
     };
 
     let path = req.uri().path().to_string();
-    if is_public_hosted_webui_path(&path) {
+    let is_admin_path = is_admin_hosted_webui_path(&path);
+    if !is_admin_path && is_public_hosted_webui_path(&path) {
         return next.run(req).await;
     }
 
@@ -215,7 +216,7 @@ pub async fn hosted_webui_access_middleware(
         if let Some((_session, user)) =
             state.hosted_platform.browser_session_user(&session_id).await
         {
-            if is_admin_hosted_webui_path(&path) && !user.is_platform_admin() {
+            if is_admin_path && !user.is_platform_admin() {
                 return json_forbidden("Administrator access required");
             }
             return next.run(req).await;

@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use ah_core::task_manager_wire::{CommandChunkPayload, TaskManagerMessage};
 use ah_rest_server::{
@@ -134,21 +134,13 @@ async fn acp_prompt_scenario_streams_events() {
 /// events with terminal data. Scenario playback cannot produce terminal events
 /// because they bypass the SessionEvent broadcast channel entirely.
 async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let rest_addr = listener.local_addr().unwrap();
-    drop(listener);
-
-    let acp_listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let acp_addr = acp_listener.local_addr().unwrap();
-    drop(acp_listener);
-
     let acp_cfg = AcpConfig {
         enabled: true,
-        bind_addr: acp_addr,
+        bind_addr: "127.0.0.1:0".parse().expect("valid ACP bind addr"),
         ..AcpConfig::default()
     };
     let config = ServerConfig {
-        bind_addr: rest_addr,
+        bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
         api_key: Some("secret".into()),
         acp: acp_cfg,
         ..ServerConfig::default()
@@ -192,6 +184,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");
+    let acp_addr = server.acp_bind_addr().expect("ACP gateway should bind");
     let handle = tokio::spawn(async move {
         server.run().await.expect("server run");
     });

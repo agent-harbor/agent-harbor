@@ -511,6 +511,78 @@ async fn hosted_non_admin_session_cannot_fetch_admin_webui_shell() {
     let mut log = TestLog::new("hosted-non-admin-admin-webui-boundary");
     let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
     let client = Client::builder().redirect(Policy::none()).build().expect("redirectless client");
+
+    let public_asset = client
+        .get(format!("{base_url}/assets/app.js"))
+        .header(header::HOST, "agent-harbor.com")
+        .send()
+        .await
+        .expect("public asset request");
+    let public_asset_status = public_asset.status();
+    let public_asset_body = public_asset.text().await.expect("public asset body");
+    log.record(format!(
+        "public asset status: {public_asset_status}, body: {public_asset_body}"
+    ));
+    assert_eq!(public_asset_status, StatusCode::OK);
+    assert!(
+        public_asset_body.contains("hosted app"),
+        "legitimate public assets under /assets must remain public"
+    );
+
+    let public_auth = client
+        .get(format!("{base_url}/auth/login"))
+        .header(header::HOST, "agent-harbor.com")
+        .header(header::ACCEPT, "text/html")
+        .send()
+        .await
+        .expect("public auth route request");
+    let public_auth_status = public_auth.status();
+    let public_auth_body = public_auth.text().await.expect("public auth body");
+    log.record(format!(
+        "public auth status: {public_auth_status}, body: {public_auth_body}"
+    ));
+    assert_eq!(public_auth_status, StatusCode::OK);
+    assert!(
+        public_auth_body.contains("hosted app shell"),
+        "public auth WebUI paths must remain public"
+    );
+
+    for path in ["/admin/unknown-bundle.js", "/admin/unknown-manifest.json"] {
+        let unauthenticated_admin_asset = client
+            .get(format!("{base_url}{path}"))
+            .header(header::HOST, "agent-harbor.com")
+            .header(header::ACCEPT, "text/html")
+            .send()
+            .await
+            .unwrap_or_else(|err| panic!("unauthenticated admin asset request {path}: {err}"));
+        let status = unauthenticated_admin_asset.status();
+        let location = unauthenticated_admin_asset
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = unauthenticated_admin_asset
+            .text()
+            .await
+            .unwrap_or_else(|err| panic!("unauthenticated admin asset body {path}: {err}"));
+        log.record(format!(
+            "unauthenticated admin asset path {path} status: {status}, location: {location:?}, body: {body}"
+        ));
+        assert!(
+            status.is_redirection(),
+            "logged-out admin WebUI path {path} must redirect, got {status} with body {body}"
+        );
+        let location = location.expect("logged-out admin redirect location");
+        assert!(
+            location.starts_with("https://get.agent-harbor.com"),
+            "logged-out admin WebUI path {path} must redirect to marketing, got {location}"
+        );
+        assert!(
+            !body.contains("hosted app shell"),
+            "logged-out users must not receive the admin WebUI shell for {path}"
+        );
+    }
+
     let session = signup_and_signin(&client, &base_url, &mut log).await;
 
     let portal = client
@@ -561,6 +633,42 @@ async fn hosted_non_admin_session_cannot_fetch_admin_webui_shell() {
     let admin_json: Value = serde_json::from_str(&admin_body).expect("admin forbidden json");
     assert_eq!(admin_json["error"], "forbidden");
     assert_eq!(admin_json["message"], "Administrator access required");
+
+    for path in ["/admin/unknown-bundle.js", "/admin/unknown-manifest.json"] {
+        let admin_asset = client
+            .get(format!("{base_url}{path}"))
+            .header(header::HOST, "agent-harbor.com")
+            .header(header::ACCEPT, "text/html")
+            .header(header::COOKIE, &session.cookie_header)
+            .send()
+            .await
+            .unwrap_or_else(|err| panic!("non-admin admin asset request {path}: {err}"));
+        let status = admin_asset.status();
+        let content_type = admin_asset
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = admin_asset
+            .text()
+            .await
+            .unwrap_or_else(|err| panic!("non-admin admin asset body {path}: {err}"));
+        log.record(format!(
+            "non-admin admin asset path {path} status: {status}, content-type: {content_type}, body: {body}"
+        ));
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(content_type.starts_with("application/json"));
+        assert!(
+            !body.contains("hosted app shell"),
+            "non-admin hosted sessions must not receive the admin WebUI shell for {path}"
+        );
+        let forbidden_json: Value =
+            serde_json::from_str(&body).expect("non-admin admin asset forbidden json");
+        assert_eq!(forbidden_json["error"], "forbidden");
+        assert_eq!(forbidden_json["message"], "Administrator access required");
+    }
 
     handle.abort();
 }

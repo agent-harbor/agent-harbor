@@ -34,7 +34,6 @@
 
 mod common;
 
-use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,14 +51,6 @@ use common::test_controller::TestTaskController;
 use reqwest::Client;
 use tokio::task::JoinHandle;
 
-/// Finds an available port for the test server.
-fn free_port() -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr
-}
-
 /// Test harness that sets up the REST server with an in-memory session store
 /// and a TestTaskController for injecting PTY frames.
 struct PassthroughRecorderTestHarness {
@@ -73,19 +64,16 @@ struct PassthroughRecorderTestHarness {
 impl PassthroughRecorderTestHarness {
     /// Create and start a test server with an in-memory session store.
     async fn new() -> Self {
-        let rest_addr = free_port();
-        let acp_addr = free_port();
-
         let controller = TestTaskController::new();
 
         let acp_cfg = AcpConfig {
             enabled: false, // We only need REST for this test
-            bind_addr: acp_addr,
+            bind_addr: "127.0.0.1:0".parse().expect("valid ACP bind addr"),
             ..AcpConfig::default()
         };
 
         let config = ServerConfig {
-            bind_addr: rest_addr,
+            bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
             api_key: Some("test-key".into()),
             acp: acp_cfg,
             ..ServerConfig::default()
@@ -130,8 +118,10 @@ impl PassthroughRecorderTestHarness {
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
+        let bound = server.bind().await.expect("server bind");
+        let rest_addr = bound.local_addr();
         let server_handle = tokio::spawn(async move {
-            let _ = server.run().await;
+            let _ = bound.serve().await;
         });
 
         // Give the server a moment to start

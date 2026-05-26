@@ -17,7 +17,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -129,20 +128,18 @@ async fn spawn_server_with_config(config: ServerConfig) -> (String, JoinHandle<(
 }
 
 async fn spawn_server_with_state(config: ServerConfig) -> (String, JoinHandle<()>, AppState) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let mut config = config;
-    config.bind_addr = addr;
+    config.bind_addr = "127.0.0.1:0".parse().expect("bind addr");
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let state = deps.into_state();
     let server = Server::with_state(config, state.clone()).await.expect("server");
+    let bound = server.bind().await.expect("server bind");
+    let addr = bound.local_addr();
     let bind = format!("http://{}", addr);
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server serve");
     });
 
     wait_for_health(&bind).await;
@@ -153,12 +150,8 @@ async fn spawn_server_with_ahr_event_writers(
     config: ServerConfig,
 ) -> (String, JoinHandle<()>, AppState) {
     let (bind, handle, state) = {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-        let addr = listener.local_addr().expect("port");
-        drop(listener);
-
         let mut config = config;
-        config.bind_addr = addr;
+        config.bind_addr = "127.0.0.1:0".parse().expect("bind addr");
 
         let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
         let mut state = deps.into_state();
@@ -169,10 +162,12 @@ async fn spawn_server_with_ahr_event_writers(
             )));
         }
         let server = Server::with_state(config, state.clone()).await.expect("server");
+        let bound = server.bind().await.expect("server bind");
+        let addr = bound.local_addr();
         let bind = format!("http://{}", addr);
 
         let handle = tokio::spawn(async move {
-            server.run().await.expect("server run");
+            bound.serve().await.expect("server serve");
         });
 
         (bind, handle, state)
@@ -186,21 +181,19 @@ async fn spawn_server_with_starting_point_provider(
     config: ServerConfig,
     provider: Arc<dyn StartingPointProvider>,
 ) -> (String, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let mut config = config;
-    config.bind_addr = addr;
+    config.bind_addr = "127.0.0.1:0".parse().expect("bind addr");
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let mut state = deps.into_state();
     state.starting_point_provider = Some(provider);
     let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("server bind");
+    let addr = bound.local_addr();
     let bind = format!("http://{}", addr);
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server serve");
     });
 
     wait_for_health(&bind).await;
@@ -502,6 +495,15 @@ kind = "fixture"
 }
 
 async fn insert_poisoned_task_session(state: &AppState, tenant_id: &str, task_id: &str) -> String {
+    insert_poisoned_task_session_with_branch(state, tenant_id, task_id, None).await
+}
+
+async fn insert_poisoned_task_session_with_branch(
+    state: &AppState,
+    tenant_id: &str,
+    task_id: &str,
+    agentfs_branch_id: Option<String>,
+) -> String {
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let session = Session {
@@ -548,7 +550,7 @@ async fn insert_poisoned_task_session(state: &AppState, tenant_id: &str, task_id
         parent_session_ids: Vec::new(),
         continues_from: None,
         forked_from: None,
-        agentfs_branch_id: None,
+        agentfs_branch_id,
         base_snapshot: None,
         head_snapshot: None,
         links: SessionLinks {
@@ -2909,7 +2911,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
 
     let temp = tempfile::tempdir().expect("tenant AgentFS tempdir");
     let workspace = agentfs_workspace(temp.path(), "tenant-a-workspace", "tenant A initial\n");
-    let (base_url, handle) = spawn_server_with_config(config).await;
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
     let client = Client::new();
     let token_a = create_jwt_token(Some(tenant_a));
     let token_b = create_jwt_token(Some(tenant_b));
@@ -3155,6 +3157,48 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
             "{label} should not reveal or allow tenant A AgentFS state to tenant B"
         );
     }
+
+    let tenant_b_workspace =
+        agentfs_workspace(temp.path(), "tenant-b-workspace", "tenant B workspace\n");
+    let (tenant_b_task_id, _) = create_tenant_session_with_workspace(
+        &client,
+        &base_url,
+        tenant_b,
+        "tenant B task with poisoned AgentFS branch metadata",
+        &tenant_b_workspace,
+    )
+    .await;
+    let poisoned_session = insert_poisoned_task_session_with_branch(
+        &state,
+        tenant_b,
+        &tenant_b_task_id,
+        Some(branch_id.clone()),
+    )
+    .await;
+    let tenant_b_task_diff = client
+        .get(format!(
+            "{}/api/v1/tasks/{}/diff",
+            base_url, tenant_b_task_id
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B task diff with poisoned AgentFS branch metadata");
+    let tenant_b_task_diff_status = tenant_b_task_diff.status().as_u16();
+    let tenant_b_task_diff_body = tenant_b_task_diff.text().await.unwrap_or_default();
+    log.record(format!(
+        "tenant_b_task_diff_poisoned_session={poisoned_session} status={tenant_b_task_diff_status} body={tenant_b_task_diff_body}"
+    ));
+    assert_eq!(
+        tenant_b_task_diff_status, 200,
+        "tenant B should still be able to read its own task diff despite poisoned metadata"
+    );
+    assert!(
+        !tenant_b_task_diff_body.contains("tenant A initial")
+            && !tenant_b_task_diff_body.contains("tenant A updated")
+            && !tenant_b_task_diff_body.contains("secret.txt"),
+        "tenant B task diff must not aggregate tenant A AgentFS branch data from poisoned session metadata: {tenant_b_task_diff_body}"
+    );
 
     let owner_manifest = client
         .get(format!(

@@ -183,6 +183,32 @@ fn run_git(workspace: &Path, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn create_task_bound_session(
+    http: &reqwest::Client,
+    base_url: &str,
+    task_id: &str,
+    workspace: &Path,
+    prompt: &str,
+) -> anyhow::Result<String> {
+    let response: serde_json::Value = http
+        .post(format!("{base_url}/api/v1/sessions"))
+        .json(&serde_json::json!({
+            "task_id": task_id,
+            "prompt": prompt,
+            "workspace_path": workspace.to_string_lossy().to_string(),
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    response["session_id"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("session creation response missing session_id: {response}"))
+}
+
 #[tokio::test]
 async fn test_snapshot_diff_matches_workspace_delta_cases() -> anyhow::Result<()> {
     let mut log = TestLog::new("snapshot-delta-cases");
@@ -284,6 +310,112 @@ async fn test_snapshot_diff_matches_workspace_delta_cases() -> anyhow::Result<()
         !diff.diff.contains("from/") && !diff.diff.contains("to/"),
         "snapshot diff paths should be normalized: {}",
         diff.diff
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_legacy_task_diff_aggregates_agentfs_branch_files_for_task_sessions()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("task-diff-agentfs-branch-aggregation");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("src"))?;
+    fs::write(workspace.join(".gitkeep"), "base\n")?;
+
+    let server = create_m9_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let http = reqwest::Client::new();
+    let task = client
+        .create_task(&sample_task_request(
+            &workspace,
+            "complete REST M9 task diff branch aggregation",
+        ))
+        .await?;
+    let m0_session_id = task.session_ids.first().expect("session id").clone();
+    let m1_session_id = create_task_bound_session(
+        &http,
+        &server.base_url,
+        &task.task_id,
+        &workspace,
+        "second milestone session",
+    )
+    .await?;
+
+    let base = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(m0_session_id.clone()),
+            branch_id: None,
+            name: Some("task-base".to_string()),
+        })
+        .await?;
+    let m0_branch = client
+        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+            from_snapshot: base.id.clone(),
+            name: Some("task-m0".to_string()),
+            session_id: Some(m0_session_id.clone()),
+        })
+        .await?;
+    fs::write(workspace.join("src/greeting.txt"), "greeting=hello\n")?;
+    let m0_head = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(m0_session_id.clone()),
+            branch_id: Some(m0_branch.id.clone()),
+            name: Some("task-m0-head".to_string()),
+        })
+        .await?;
+
+    fs::remove_file(workspace.join("src/greeting.txt"))?;
+    let m1_branch = client
+        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+            from_snapshot: base.id.clone(),
+            name: Some("task-m1".to_string()),
+            session_id: Some(m1_session_id.clone()),
+        })
+        .await?;
+    fs::write(workspace.join("src/farewell.txt"), "farewell=goodbye\n")?;
+    let m1_head = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(m1_session_id.clone()),
+            branch_id: Some(m1_branch.id.clone()),
+            name: Some("task-m1-head".to_string()),
+        })
+        .await?;
+
+    let diff = client.get_task_diff(&task.task_id).await?;
+    log.record(format!(
+        "task {} m0 {} {} -> {} m1 {} {} -> {}",
+        task.task_id,
+        m0_session_id,
+        m0_branch.id,
+        m0_head.id,
+        m1_session_id,
+        m1_branch.id,
+        m1_head.id
+    ));
+    assert_eq!(diff.files_changed, 2);
+    assert_eq!(diff.lines_added, 2);
+    assert_eq!(diff.lines_removed, 0);
+    assert!(
+        diff.stat.contains("src/greeting.txt"),
+        "task diff should include M0 branch file: {diff:#?}"
+    );
+    assert!(
+        diff.stat.contains("src/farewell.txt"),
+        "task diff should include M1 branch file: {diff:#?}"
+    );
+    assert!(
+        diff.diff.contains("greeting=hello"),
+        "task diff should include M0 branch content: {diff:#?}"
+    );
+    assert!(
+        diff.diff.contains("farewell=goodbye"),
+        "task diff should include M1 branch content: {diff:#?}"
     );
 
     server.stop().await;

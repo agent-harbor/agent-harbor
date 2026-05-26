@@ -1,8 +1,6 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::net::TcpListener;
-
 use ah_rest_server::{
     Server, ServerConfig, config::AcpConfig, mock_dependencies::MockServerDependencies,
 };
@@ -148,22 +146,14 @@ async fn acp_session_new_infers_tenant_from_jwt() {
     use jsonwebtoken::{EncodingKey, Header};
     use tungstenite::client::IntoClientRequest;
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-
-    let acp_listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let acp_addr = acp_listener.local_addr().unwrap();
-    drop(acp_listener);
-
     let acp_cfg = AcpConfig {
         enabled: true,
-        bind_addr: acp_addr,
+        bind_addr: "127.0.0.1:0".parse().expect("valid ACP bind addr"),
         ..AcpConfig::default()
     };
 
     let config = ServerConfig {
-        bind_addr: addr,
+        bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
         enable_cors: true,
         jwt_secret: Some("secret".into()),
         acp: acp_cfg,
@@ -172,6 +162,7 @@ async fn acp_session_new_infers_tenant_from_jwt() {
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("deps");
     let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let acp_addr = server.acp_bind_addr().expect("ACP gateway should bind");
     let handle = tokio::spawn(async move { server.run().await.expect("server run") });
     let acp_url = format!("ws://{}/acp/v1/connect", acp_addr);
 
