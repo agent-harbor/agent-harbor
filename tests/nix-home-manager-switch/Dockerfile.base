@@ -1,0 +1,15 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+FROM nixos/nix:2.28.5
+
+RUN mkdir -p /workspace /evidence && \
+    printf '%s\n' \
+      'experimental-features = nix-command flakes' \
+      'accept-flake-config = true' \
+      >> /etc/nix/nix.conf
+
+ENV HOME=/root
+ENV USER=root
+ENV NIX_CONFIG="experimental-features = nix-command flakes"
+WORKDIR /workspace

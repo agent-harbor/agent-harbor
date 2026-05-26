@@ -331,6 +331,14 @@ test-nix-install-pr-build-context:
 test-nix-install-native-tmux:
     {{root-dir}}/tests/nix-install-test/test-native-installer-tmux.sh
 
+# Build the reusable Docker image used by the Home Manager switch-flow test.
+prepare-nix-home-manager-switch-base:
+    {{root-dir}}/tests/nix-home-manager-switch/prepare-base-image.sh
+
+# Run the Docker-backed Home Manager N -> N+1 switch-flow integration test.
+test-nix-home-manager-switch:
+    {{root-dir}}/tests/nix-home-manager-switch/run-switch-test.sh
+
 # Update install.nix with current store path for the local system
 # This updates the default path for the current architecture (or sets to null if not built)
 test-nix-install-update:

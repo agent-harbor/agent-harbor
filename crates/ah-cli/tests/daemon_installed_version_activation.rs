@@ -484,11 +484,14 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     );
 
     let packages = read_repo("nix/packages.nix");
+    let wrapper = read_repo("nix/lib/agent-harbor-wrapper.nix");
     assert!(
-        packages.contains("export AH_RUNTIME_ROOT=")
-            && packages.contains("export AH_BIN=")
-            && packages.contains("--add-root")
-            && packages.contains("AH_NIX_GC_ROOTS_DIR"),
+        packages.contains("import ./lib/agent-harbor-wrapper.nix")
+            && packages.contains("ahExecutable = \"${agent-harbor-cli}/bin/ah\"")
+            && wrapper.contains("export AH_RUNTIME_ROOT=")
+            && wrapper.contains("export AH_BIN=")
+            && wrapper.contains("--add-root")
+            && wrapper.contains("AH_NIX_GC_ROOTS_DIR"),
         "agent-harbor Nix wrapper should own Nix-specific runtime-root orchestration; {}",
         log.failure_hint()
     );
@@ -763,14 +766,27 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
 fn nix_wrapper_creates_runner_runtime_pin() {
     let mut log = TestLog::new("nix_wrapper_creates_runner_runtime_pin");
     let package_path = repo_root().join("nix/packages.nix");
+    let wrapper_path = repo_root().join("nix/lib/agent-harbor-wrapper.nix");
     assert_nix_file_parses(&package_path, &mut log, "in_repo_packages_parse");
+    assert_nix_file_parses(&wrapper_path, &mut log, "in_repo_wrapper_parse");
 
     let packages = read_path(&package_path);
+    let wrapper = read_path(&wrapper_path);
     assert_contains_all(
-        "in-repo Nix wrapper",
+        "in-repo Nix package wrapper call site",
         &packages,
         &[
+            "import ./lib/agent-harbor-wrapper.nix",
             "rm -f \"$out/bin/ah\"",
+            "ahExecutable = \"${agent-harbor-cli}/bin/ah\"",
+            "sandboxToolsDir = \"${agent-harbor-cli-internal}\"",
+        ],
+        &log,
+    );
+    assert_contains_all(
+        "in-repo Nix wrapper builder",
+        &wrapper,
+        &[
             "export AH_RUNTIME_ROOT=",
             "export AH_RUNTIME_ROOT_CHANNEL=",
             "export AH_BIN=",
@@ -786,7 +802,7 @@ fn nix_wrapper_creates_runner_runtime_pin() {
             "candidate_gc_root=\"\\$gc_roots_dir/runner-\\$runtime_name-\\$\\$\"",
             "--add-root \"\\$candidate_gc_root\" --indirect --realise \"\\$AH_RUNTIME_ROOT\"",
             "export AH_RUNTIME_GC_ROOT=\"\\$candidate_gc_root\"",
-            "exec ${agent-harbor-cli}/bin/ah \"\\$@\"",
+            "exec ${ahExecutable} \"\\$@\"",
         ],
         &log,
     );
@@ -966,6 +982,8 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
             "- [X] Port the activation contract to the agent-harbor/nixpkgs fork package and NixOS module.",
             "- [X] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.",
             "- [X] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.",
+            "- [X] Add a container-backed Home Manager switch test.",
+            "- [ ] Add NixOS VM or Incus system-container switch tests.",
             "test_name: home_manager_module_orchestrates_nix_activate_installed_version",
             "test_name: nix_wrapper_creates_runner_runtime_pin",
             "test_name: nixos_module_switch_does_not_restart_live_user_daemon",
@@ -974,13 +992,15 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
             "test_name: m2_milestone_and_package_docs_track_nix_activation_contract",
             "status: completed",
             "test_name: container_nix_home_manager_switch_preserves_live_sessions",
+            "evidence: `just test-nix-home-manager-switch` passed",
             "test_name: system_nixos_rebuild_switch_preserves_live_sessions",
             "status: pending",
             "The nixpkgs fork package now wraps the release `ah` binary",
             "The in-repo NixOS module set now includes an optional",
             "The in-repo flake now exports a nix-darwin module",
             "declare launchd `Sockets` entries yet",
-            "M2 remains incomplete until real switch-flow tests run",
+            "The Docker-backed Home Manager switch-flow test now runs",
+            "M2 remains incomplete until the NixOS system switch flow is proven",
         ],
         &log,
     );
