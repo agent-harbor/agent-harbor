@@ -80,7 +80,7 @@ in
       AH_BIN = "${cfg.package}/bin/ah";
     };
 
-    home.activation.agentHarborActivateRoot = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    home.activation.agentHarborActivateInstalledVersion = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
       if [ "${if pkgs.stdenv.hostPlatform.isLinux then "1" else "0"}" = "1" ]; then
         mkdir -p ${lib.escapeShellArg activationStore} ${lib.escapeShellArg gcRootsDir}
         rm -f ${lib.escapeShellArg daemonGcRoot}
@@ -92,11 +92,12 @@ in
         export AH_NIX_GC_ROOTS_DIR=${lib.escapeShellArg gcRootsDir}
         export AH_NIX_STORE_BIN=${lib.escapeShellArg nixStoreBin}
         export AH_BIN=${lib.escapeShellArg "${cfg.package}/bin/ah"}
-        ${lib.escapeShellArg "${cfg.package}/bin/ah"} daemon activate-root \
-          --runtime-root ${lib.escapeShellArg "${cfg.package}"} \
+        ${lib.escapeShellArg "${cfg.package}/bin/ah"} daemon activate-installed-version \
+          --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
+          --storage-mode external-immutable \
           --runtime-channel nix \
           --activation-store ${lib.escapeShellArg activationStore} \
-          --runtime-gc-root ${lib.escapeShellArg daemonGcRoot}
+          --runtime-pin ${lib.escapeShellArg daemonGcRoot}
       fi
     '';
 

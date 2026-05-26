@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use tracing::{info, warn};
 
 pub use ah_daemon::pidfile::{
@@ -50,7 +50,10 @@ pub enum DaemonSubcommands {
     Serve(Box<ServeArgs>),
     /// Print whether the daemon is running based on the PID file.
     Status(StatusArgs),
-    /// Activate an immutable runtime root and hand off a running daemon.
+    /// Activate an installed Agent Harbor version and hand off a running daemon.
+    ActivateInstalledVersion(ActivateInstalledVersionArgs),
+    /// Compatibility alias for pre-installed-version package hooks.
+    #[command(name = "activate-root", hide = true)]
     ActivateRoot(ActivateRootArgs),
     /// Measure the daemon's RSS, FD, thread, and idle CPU footprint at
     /// three load points (cold, warm, post_load) and emit JSON. Feeds the
@@ -159,15 +162,79 @@ pub struct StatusArgs {
     pub pid_file: Option<PathBuf>,
 }
 
-/// Arguments for `ah daemon activate-root`.
+/// How the installed-version directory is owned.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum InstalledVersionStorageMode {
+    /// Agent Harbor owns the version under the activation store.
+    Managed,
+    /// A package manager owns an immutable version directory.
+    ExternalImmutable,
+}
+
+/// Arguments for `ah daemon activate-installed-version`.
+#[derive(Args, Debug, Clone)]
+pub struct ActivateInstalledVersionArgs {
+    /// Complete installed Agent Harbor version directory to make current.
+    #[arg(long = "installed-version-dir", value_name = "PATH")]
+    pub installed_version_dir: PathBuf,
+
+    /// How the installed version's lifecycle is owned.
+    #[arg(
+        long = "storage-mode",
+        value_name = "managed|external-immutable",
+        value_enum
+    )]
+    pub storage_mode: InstalledVersionStorageMode,
+
+    /// Stable installed-version identifier. Required for managed storage.
+    #[arg(long = "version-id", value_name = "ID")]
+    pub version_id: Option<String>,
+
+    /// Daemon executable to start from the installed version. Defaults to
+    /// `<installed-version-dir>/bin/ah`.
+    #[arg(long = "daemon-bin", value_name = "PATH")]
+    pub daemon_bin: Option<PathBuf>,
+
+    /// Activation store path used for current-version metadata and live references.
+    #[arg(
+        long = "activation-store",
+        value_name = "PATH",
+        env = "AH_ACTIVATION_STORE"
+    )]
+    pub activation_store: PathBuf,
+
+    /// Package-manager channel or installer family that supplied the runtime root.
+    #[arg(
+        long = "runtime-channel",
+        value_name = "NAME",
+        env = "AH_RUNTIME_ROOT_CHANNEL",
+        default_value = "package"
+    )]
+    pub runtime_channel: String,
+
+    /// Optional package-manager-owned pin for this daemon generation.
+    #[arg(long = "runtime-pin", value_name = "PATH", env = "AH_RUNTIME_GC_ROOT")]
+    pub runtime_pin: Option<PathBuf>,
+
+    /// Override the daemon PID file inspected for a live old generation.
+    #[arg(long, hide = true)]
+    pub pid_file: Option<PathBuf>,
+
+    /// Override the control socket passed to a successor daemon when the PID file
+    /// does not carry one. Normal activations use the socket in the PID file.
+    #[arg(long, hide = true)]
+    pub control_sock: Option<PathBuf>,
+}
+
+/// Hidden compatibility arguments for `ah daemon activate-root`.
 #[derive(Args, Debug, Clone)]
 pub struct ActivateRootArgs {
     /// Immutable runtime root to make current for new Agent Harbor processes.
     #[arg(long = "runtime-root", value_name = "PATH")]
     pub runtime_root: PathBuf,
 
-    /// Daemon executable to start from the runtime root. Defaults to
-    /// `{runtime-root}/bin/ah`, which matches packaged Agent Harbor layouts.
+    /// Daemon executable to start from the runtime root.
     #[arg(long = "daemon-bin", value_name = "PATH")]
     pub daemon_bin: Option<PathBuf>,
 
@@ -192,8 +259,7 @@ pub struct ActivateRootArgs {
     #[arg(
         long = "runtime-gc-root",
         value_name = "PATH",
-        env = "AH_RUNTIME_GC_ROOT",
-        hide = true
+        env = "AH_RUNTIME_GC_ROOT"
     )]
     pub runtime_gc_root: Option<PathBuf>,
 
@@ -212,6 +278,7 @@ impl DaemonArgs {
         match self.command {
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run().await,
+            DaemonSubcommands::ActivateInstalledVersion(args) => args.run().await,
             DaemonSubcommands::ActivateRoot(args) => args.run().await,
             DaemonSubcommands::Footprint(args) => args.run().await,
         }
@@ -248,23 +315,74 @@ impl ServeArgs {
     }
 }
 
-impl ActivateRootArgs {
+impl ActivateInstalledVersionArgs {
     pub async fn run(self) -> Result<()> {
-        run_activate_root(self)
+        run_activate_installed_version(ActivationRequest::from(self))
     }
 }
 
-fn run_activate_root(args: ActivateRootArgs) -> Result<()> {
-    let runtime_root = absolutize(&args.runtime_root);
+impl ActivateRootArgs {
+    pub async fn run(self) -> Result<()> {
+        run_activate_installed_version(ActivationRequest::from(self))
+    }
+}
+
+#[derive(Debug)]
+struct ActivationRequest {
+    installed_version_dir: PathBuf,
+    storage_mode: InstalledVersionStorageMode,
+    version_id: Option<String>,
+    daemon_bin: Option<PathBuf>,
+    activation_store: PathBuf,
+    runtime_channel: String,
+    runtime_pin: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
+    control_sock: Option<PathBuf>,
+}
+
+impl From<ActivateInstalledVersionArgs> for ActivationRequest {
+    fn from(args: ActivateInstalledVersionArgs) -> Self {
+        Self {
+            installed_version_dir: args.installed_version_dir,
+            storage_mode: args.storage_mode,
+            version_id: args.version_id,
+            daemon_bin: args.daemon_bin,
+            activation_store: args.activation_store,
+            runtime_channel: args.runtime_channel,
+            runtime_pin: args.runtime_pin,
+            pid_file: args.pid_file,
+            control_sock: args.control_sock,
+        }
+    }
+}
+
+impl From<ActivateRootArgs> for ActivationRequest {
+    fn from(args: ActivateRootArgs) -> Self {
+        Self {
+            installed_version_dir: args.runtime_root,
+            storage_mode: InstalledVersionStorageMode::ExternalImmutable,
+            version_id: None,
+            daemon_bin: args.daemon_bin,
+            activation_store: args.activation_store,
+            runtime_channel: args.runtime_channel,
+            runtime_pin: args.runtime_gc_root,
+            pid_file: args.pid_file,
+            control_sock: args.control_sock,
+        }
+    }
+}
+
+fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
+    let installed_version_dir = absolutize(&args.installed_version_dir);
     let activation_store = absolutize(&args.activation_store);
-    let runtime_gc_root = args.runtime_gc_root.as_ref().map(|path| absolutize(path));
+    let runtime_pin = args.runtime_pin.as_ref().map(|path| absolutize(path));
 
     let daemon_bin = args
         .daemon_bin
         .as_ref()
         .map(|path| absolutize(path))
-        .unwrap_or_else(|| runtime_root.join("bin/ah"));
-    validate_runtime_root(&runtime_root)?;
+        .unwrap_or_else(|| installed_version_dir.join("bin/ah"));
+    validate_installed_version_dir(&installed_version_dir)?;
     validate_daemon_binary_runs(&daemon_bin)?;
 
     let store = ah_activation_store::ActivationStore::open(&activation_store)
@@ -272,29 +390,64 @@ fn run_activate_root(args: ActivateRootArgs) -> Result<()> {
     let mut metadata = BTreeMap::new();
     metadata.insert("runtime_channel".to_string(), args.runtime_channel.clone());
     metadata.insert(
-        "runtime_root".to_string(),
-        runtime_root.to_string_lossy().into_owned(),
+        "installed_version_dir".to_string(),
+        installed_version_dir.to_string_lossy().into_owned(),
     );
     metadata.insert(
         "daemon_bin".to_string(),
         daemon_bin.to_string_lossy().into_owned(),
     );
-    store
-        .activate_immutable_package_root(
-            args.runtime_channel.clone(),
-            runtime_root.clone(),
-            metadata,
-        )
-        .with_context(|| format!("activating runtime root {}", runtime_root.display()))?;
+    metadata.insert(
+        "storage_mode".to_string(),
+        storage_mode_name(args.storage_mode).to_string(),
+    );
+    if let Some(version_id) = args.version_id.as_ref() {
+        metadata.insert("version_id".to_string(), version_id.clone());
+    }
+
+    match args.storage_mode {
+        InstalledVersionStorageMode::ExternalImmutable => {
+            store
+                .activate_immutable_package_root(
+                    args.runtime_channel.clone(),
+                    installed_version_dir.clone(),
+                    metadata,
+                )
+                .with_context(|| {
+                    format!(
+                        "activating external immutable installed version {}",
+                        installed_version_dir.display()
+                    )
+                })?;
+        }
+        InstalledVersionStorageMode::Managed => {
+            let version_id = args
+                .version_id
+                .as_deref()
+                .context("--version-id is required for --storage-mode managed")?;
+            let version = ah_activation_store::VersionId::new(version_id.to_string())?;
+            let expected_dir = absolutize(&store.version_root(&version));
+            if installed_version_dir != expected_dir {
+                bail!(
+                    "managed installed version {} must be the activation-store version directory {}",
+                    installed_version_dir.display(),
+                    expected_dir.display()
+                );
+            }
+            store
+                .activate_version(&version)
+                .with_context(|| format!("activating managed installed version {version}"))?;
+        }
+    }
 
     let pid_file_path = resolve_pid_file_path(args.pid_file.as_deref());
     let Some(existing) = read_pid_file_opt(&pid_file_path)
         .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
     else {
         info!(
-            runtime_root = %runtime_root.display(),
+            installed_version_dir = %installed_version_dir.display(),
             activation_store = %activation_store.display(),
-            "activated runtime root; no daemon PID file present"
+            "activated installed version; no daemon PID file present"
         );
         return Ok(());
     };
@@ -302,27 +455,37 @@ fn run_activate_root(args: ActivateRootArgs) -> Result<()> {
     if !is_pid_alive(existing.pid) {
         info!(
             old_pid = existing.pid,
-            runtime_root = %runtime_root.display(),
-            "activated runtime root; daemon PID file is stale"
+            installed_version_dir = %installed_version_dir.display(),
+            "activated installed version; daemon PID file is stale"
         );
         return Ok(());
     }
 
     spawn_activation_successor(ActivationSuccessor {
-        runtime_root: &runtime_root,
+        runtime_root: &installed_version_dir,
         daemon_bin: &daemon_bin,
         activation_store: &activation_store,
         runtime_channel: &args.runtime_channel,
-        runtime_gc_root: runtime_gc_root.as_deref(),
+        runtime_gc_root: runtime_pin.as_deref(),
         pid_file_path: &pid_file_path,
         existing: &existing,
         control_sock_override: args.control_sock.as_deref(),
     })
 }
 
-fn validate_runtime_root(runtime_root: &Path) -> Result<()> {
-    if !runtime_root.is_dir() {
-        bail!("runtime root {} is not a directory", runtime_root.display());
+fn storage_mode_name(mode: InstalledVersionStorageMode) -> &'static str {
+    match mode {
+        InstalledVersionStorageMode::Managed => "managed",
+        InstalledVersionStorageMode::ExternalImmutable => "external-immutable",
+    }
+}
+
+fn validate_installed_version_dir(installed_version_dir: &Path) -> Result<()> {
+    if !installed_version_dir.is_dir() {
+        bail!(
+            "installed version directory {} is not a directory",
+            installed_version_dir.display()
+        );
     }
     Ok(())
 }
@@ -330,7 +493,7 @@ fn validate_runtime_root(runtime_root: &Path) -> Result<()> {
 fn validate_daemon_binary_runs(daemon_bin: &Path) -> Result<()> {
     if !daemon_bin.is_file() {
         bail!(
-            "runtime daemon binary {} is not a file",
+            "installed version daemon binary {} is not a file",
             daemon_bin.display()
         );
     }
@@ -343,7 +506,7 @@ fn validate_daemon_binary_runs(daemon_bin: &Path) -> Result<()> {
             .mode();
         if mode & 0o111 == 0 {
             bail!(
-                "runtime daemon binary {} is not executable",
+                "installed version daemon binary {} is not executable",
                 daemon_bin.display()
             );
         }

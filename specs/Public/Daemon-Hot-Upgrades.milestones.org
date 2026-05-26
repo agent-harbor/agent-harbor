@@ -7,7 +7,7 @@
   :next_steps: Complete focused M7 verification, then decide whether NixOS system-level module activation should share the Home Manager command contract or use systemd socket activation first.
   :last_updated: 2026-05-25
   :current_milestone: M7
-  :executive_summary: M7 implements the simple Nix flake/Home Manager upgrade path: current roots may be immutable package roots, Nix wrappers create GC roots, `ah daemon activate-root` performs package-manager-neutral handoff, and the Linux Home Manager module avoids package-path-triggered daemon restarts.
+  :executive_summary: M7 implements the simple Nix flake/Home Manager upgrade path: current roots may be immutable package roots, Nix wrappers create GC roots, `ah daemon activate-installed-version` performs package-manager-neutral handoff, and the Linux Home Manager module avoids package-path-triggered daemon restarts.
   :END:
 
 * Introduction
@@ -714,10 +714,10 @@
 *** Deliverables
     - [X] Allow activation-store `current` to point at an immutable package root and expose current-root metadata without misreporting it as a managed `versions/<id>` activation.
     - [X] Record live daemon and runner runtime-root references, including package-manager-owned GC roots when one is supplied.
-    - [X] Add generic `ah daemon activate-root` for activation hooks. It updates immutable runtime-root metadata and starts `${runtimeRoot}/bin/ah daemon serve --upgrade-from <pid-file>` when a live old daemon is present.
+    - [X] Add generic `ah daemon activate-installed-version` for activation hooks. It updates immutable installed-version metadata and starts `${installedVersionDir}/bin/ah daemon serve --upgrade-from <pid-file>` when a live old daemon is present. A hidden `activate-root` alias remains only as a temporary compatibility path.
     - [X] Make `ah daemon serve` record `AH_RUNTIME_ROOT` when `AH_ACTIVATION_STORE` is configured.
     - [X] Make `ah agent record` record `AH_RUNTIME_ROOT` and optional `AH_RUNTIME_GC_ROOT` for long-running runner processes while they run.
-    - [X] Export a Linux-focused Home Manager module that installs the package, creates the Nix daemon GC root, runs `daemon activate-root` during activation, and declares the systemd user service with `X-RestartIfChanged = false`.
+    - [X] Export a Linux-focused Home Manager module that installs the package, creates the Nix daemon GC root, runs `daemon activate-installed-version` during activation, and declares the systemd user service with `X-RestartIfChanged = false`.
     - [X] Wrap the Nix `agent-harbor` package entry point so Nix-specific GC-root creation and `AH_BIN` self-reexec orchestration stay in Nix packaging rather than in the Rust daemon binary.
     - [ ] Add NixOS system-level module wiring. The M7 implementation exports the activation command and Home Manager module first; NixOS service/socket policy remains a follow-up.
 
@@ -734,26 +734,30 @@
       file: crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs
       description: Proves daemon and runner Nix live references create separate GC roots, block cleanup while live, and remove only their own roots when drained.
       status: passed locally 2026-05-25 via `just test-rust-package ah-activation-store --test m2_hot_upgrade_contracts`; included in 11/11 passing tests.
-    - test_name: daemon_activate_root_cli_parses_contract_flags
-      file: crates/ah-cli/tests/daemon_nix_activation.rs
-      description: Proves the generic activation subcommand accepts runtime root, activation store, runtime channel, optional runtime GC root, PID file, and control socket contract flags.
-      status: passed locally 2026-05-25 via `just test-rust-package ah-cli --test daemon_nix_activation`; included in 5/5 passing tests.
-    - test_name: daemon_activate_root_updates_current_root_without_old_daemon
-      file: crates/ah-cli/tests/daemon_nix_activation.rs
-      description: Proves activation without a live daemon updates the current immutable package root and exits successfully without creating live roots in the binary.
-      status: passed locally 2026-05-25 via `just test-rust-package ah-cli --test daemon_nix_activation`; included in 5/5 passing tests.
-    - test_name: daemon_activate_root_rejects_invalid_runtime_root_without_changing_current
-      file: crates/ah-cli/tests/daemon_nix_activation.rs
+    - test_name: daemon_activate_installed_version_cli_parses_contract_flags
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
+      description: Proves the generic activation subcommand accepts installed-version directory, storage mode, activation store, runtime channel, optional runtime pin, PID file, and control socket contract flags.
+      status: passed locally 2026-05-26 via `just test-rust-package ah-cli --test daemon_installed_version_activation`; included in 6/6 passing tests.
+    - test_name: daemon_activate_installed_version_external_immutable_updates_current
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
+      description: Proves activation without a live daemon updates the current external immutable installed version and exits successfully without creating live roots in the binary.
+      status: passed locally 2026-05-26 via `just test-rust-package ah-cli --test daemon_installed_version_activation`; included in 6/6 passing tests.
+    - test_name: daemon_activate_installed_version_rejects_invalid_payload
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
       description: Proves activation validates the daemon binary before publishing a new current root and leaves the prior `current.json` untouched on invalid packages.
-      status: passed locally 2026-05-25 via `just test-rust-package ah-cli --test daemon_nix_activation`; included in 5/5 passing tests.
-    - test_name: daemon_activate_root_rejects_unrunnable_daemon_binary_without_changing_current
-      file: crates/ah-cli/tests/daemon_nix_activation.rs
-      description: Proves activation probes `bin/ah --version` before publishing a new current root and leaves the prior `current.json` untouched when the executable cannot be spawned by the kernel.
-      status: passed locally 2026-05-25 via `just test-rust-package ah-cli --test daemon_nix_activation`; included in 5/5 passing tests.
-    - test_name: home_manager_module_orchestrates_nix_activation_and_disables_restart_if_changed
-      file: crates/ah-cli/tests/daemon_nix_activation.rs
-      description: Structurally evaluates the Home Manager module and proves the activation script creates the Nix GC root, invokes generic `daemon activate-root`, passes Nix wrapper environment, and marks the systemd user service with `X-RestartIfChanged = false`.
-      status: passed locally 2026-05-25 via `just test-rust-package ah-cli --test daemon_nix_activation`; included in 5/5 passing tests.
+      status: passed locally 2026-05-26 via `just test-rust-package ah-cli --test daemon_installed_version_activation`; included in 6/6 passing tests.
+    - test_name: daemon_activate_installed_version_managed_updates_current_version
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
+      description: Proves managed activation-store versions are published atomically and retain live-reference safety.
+      status: passed locally 2026-05-26 via `just test-rust-package ah-cli --test daemon_installed_version_activation`; included in 6/6 passing tests.
+    - test_name: home_manager_module_orchestrates_nix_activate_installed_version
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
+      description: Structurally evaluates the Home Manager module and proves the activation script creates the Nix GC root, invokes generic `daemon activate-installed-version`, passes Nix wrapper environment, and marks the systemd user service with `X-RestartIfChanged = false`.
+      status: passed locally 2026-05-26 via `just test-rust-package ah-cli --test daemon_installed_version_activation`; included in 6/6 passing tests.
+    - test_name: daemon_activate_root_hidden_alias_remains_compatible
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
+      description: Proves the hidden `activate-root` compatibility alias remains available without appearing in public help.
+      status: passed locally 2026-05-26 via `just test-rust-package ah-cli --test daemon_installed_version_activation`; included in 6/6 passing tests.
     - test_name: runner_manifest_marks_gc_unpinned_when_expected_runtime_pin_fails
       file: crates/ah-tui/src/record.rs
       description: Proves `ah agent record` writes `runtime_root_pin.status = "gc_unpinned"` with a diagnostic reason when runtime-root pinning is configured but cannot be recorded.
@@ -784,18 +788,19 @@
     Nix-specific behavior lives in Nix packaging. The Home Manager activation
     script creates the daemon's indirect GC root with `nix-store --add-root
     --indirect` while realizing the package before invoking `ah daemon
-    activate-root`. The Nix
+    activate-installed-version`. The Nix
     package wrapper exports `AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL=nix`,
     `AH_BIN`, `AH_NIX_STORE_BIN`, and `AH_NIX_GC_ROOTS_DIR`; for `ah agent
     record` it creates a per-runner indirect GC root and passes it as
     `AH_RUNTIME_GC_ROOT`.
 
-    `ah daemon activate-root` is designed for activation scripts, not manual
-    service management. It is idempotent when no daemon is running. When an old
-    daemon is live, the command starts the new package's `bin/ah daemon serve`
-    with `--upgrade-from`, reuses socket paths from the PID file, and passes
-    the generic activation-store and runtime-root environment needed for daemon
-    and runner live-reference recording.
+    `ah daemon activate-installed-version` is designed for activation scripts,
+    not manual service management. It is idempotent when no daemon is running.
+    When an old daemon is live, the command starts the new package's `bin/ah
+    daemon serve` with `--upgrade-from`, reuses socket paths from the PID file,
+    and passes the generic activation-store and runtime-root environment needed
+    for daemon and runner live-reference recording. The hidden `activate-root`
+    alias exists only for temporary compatibility with older package hooks.
 
     The Home Manager module sets `home.sessionVariables` for shells and child
     processes, installs the package, runs the activation command after
@@ -804,12 +809,12 @@
 
 *** Key Source Files
     - crates/ah-activation-store/src/lib.rs - Current-runtime metadata and daemon/runner live-reference APIs.
-    - crates/ah-cli/src/daemon.rs - Generic `daemon activate-root` and daemon runtime-root live-reference recording.
+    - crates/ah-cli/src/daemon.rs - Generic `daemon activate-installed-version`, hidden compatibility alias, and daemon runtime-root live-reference recording.
     - crates/ah-tui/src/record.rs - Runner runtime-root live-reference recording for `ah agent record`.
     - nix/packages.nix - Nix package wrapper that owns Nix-specific runtime-root environment and per-runner GC-root creation.
     - nix/home-manager-module.nix - Linux Home Manager activation and user service module.
     - nix/nixos-modules.nix - Flake export for the Home Manager module.
-    - crates/ah-cli/tests/daemon_nix_activation.rs - CLI and module contract tests.
+    - crates/ah-cli/tests/daemon_installed_version_activation.rs - CLI and module contract tests.
     - crates/ah-activation-store/tests/m2_hot_upgrade_contracts.rs - Nix current-root and GC-root live-reference contract tests.
 
 *** Follow-up Tasks

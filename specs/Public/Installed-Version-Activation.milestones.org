@@ -4,9 +4,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review the completed M0 verification, then hand M1 to an implementation agent.
+  :next_steps: M1 verification passed; begin M2 Nix flake, Home Manager, NixOS, Darwin, and nixpkgs activation work.
   :last_updated: 2026-05-26
-  :current_milestone: M0
+  :current_milestone: M1 (completed)
   :executive_summary: Specs define installed-version activation; package gates use maintained Docker, Incus, VM, or host base artifacts.
   :END:
 
@@ -19,8 +19,9 @@
   This initiative finishes the package-facing activation layer for daemon hot
   upgrades. The desired state is documented in the packaging, CLI, and daemon
   hot-upgrade specs. This file records the current implementation state and the
-  path from the current `activate-root` Nix-focused implementation to the
-  package-manager-neutral `activate-installed-version` contract.
+  path from the initial `activate-root` Nix-focused implementation to the
+  package-manager-neutral `activate-installed-version` contract. After M1,
+  `activate-root` remains only as a hidden temporary compatibility alias.
 
   The complete build scope is:
 
@@ -81,14 +82,18 @@
       status: completed
 
 *** Implementation Details
-    Current repo state at the start of this plan:
+    Baseline repo state at the start of this plan, before M1 renamed the
+    public activation command:
 
-    - The implemented CLI command is `ah daemon activate-root`, with flags such
-      as `--runtime-root`, `--activation-store`, `--runtime-channel`, and
-      `--runtime-gc-root`.
-    - The Nix Home Manager module on this branch calls `activate-root`, creates
-      a daemon GC root, exports Nix runtime metadata, and sets the systemd user
-      service `X-RestartIfChanged = false`.
+    - Before M1, the implemented CLI command was `ah daemon activate-root`,
+      with flags such as `--runtime-root`, `--activation-store`,
+      `--runtime-channel`, and `--runtime-gc-root`. M1 supersedes this public
+      name and keeps `activate-root` only as a hidden temporary compatibility
+      alias.
+    - Before M1, the Nix Home Manager module on this branch called
+      `activate-root`, created a daemon GC root, exported Nix runtime metadata,
+      and set the systemd user service `X-RestartIfChanged = false`. M1 updates
+      the module to call `activate-installed-version`.
     - The Nix package wrapper creates per-runner GC roots for
       `ah agent record` and exposes runtime metadata through environment
       variables.
@@ -100,16 +105,16 @@
     - The nixpkgs fork packaging path has not yet been wired to the same
       activation hook as the in-repo flake and Home Manager module.
 
-    Detailed survey on 2026-05-26:
+    Baseline survey before M1 implementation on 2026-05-26:
 
-    | Area | Current implementation | Existing coverage | Required gap owner |
+    | Area | Baseline before M1 | Existing coverage | Required gap owner |
     |------+------------------------+-------------------+--------------------|
-    | Generic activation CLI | `ah daemon activate-root` publishes external immutable roots, validates `{runtime-root}/bin/ah --version`, updates current metadata, and starts a successor daemon when a live PID file exists. It still exposes "root" and Nix-oriented flag names. | `crates/ah-cli/tests/daemon_nix_activation.rs` covers argument parsing, invalid root/binary failure, current metadata, Home Manager activation script content, and Nix wrapper behavior. | M1 renames the command and flags to `activate-installed-version`, adds storage-mode semantics, and updates tests/docs. |
+    | Generic activation CLI | Before M1, `ah daemon activate-root` published external immutable roots, validated `{runtime-root}/bin/ah --version`, updated current metadata, and started a successor daemon when a live PID file existed. It exposed "root" and Nix-oriented flag names. M1 keeps this only as a hidden temporary compatibility alias. | `crates/ah-cli/tests/daemon_nix_activation.rs` covered argument parsing, invalid root/binary failure, current metadata, Home Manager activation script content, and Nix wrapper behavior. | M1 renames the command and flags to `activate-installed-version`, adds storage-mode semantics, and updates tests/docs. |
     | Activation store | `ah-activation-store` has staged managed versions, external immutable roots, current metadata, live references for daemon/runner/mount/mapped-shim/voice, cleanup refusal, and GC-root removal guards. | `m2_hot_upgrade_contracts.rs`, `m4_filesystem_upgrade_safety.rs`, `m5_platform_package_matrix.rs`, and `m6_cleanup_gate.rs` cover local activation and cleanup contracts. | M1-M6 must connect package hooks and real package managers to these APIs instead of using direct test staging. |
     | Daemon live references | `ah daemon serve` records an immutable daemon live reference when `AH_ACTIVATION_STORE` and runtime-root environment are present. Runtime naming remains in env vars and logs. | CLI and activation-store tests cover reference creation/removal indirectly; daemon handoff tests cover successor adoption in the existing hot-upgrade campaign. | M1 renames public terms where possible; M2-M6 prove package launchers provide the env needed in production installs. |
     | Session runner live references | `ah agent record` writes runner manifests and records runner live references with runtime root, channel, version, and optional GC root. | `crates/ah-tui/src/record.rs` has regression coverage for manifest failure paths; activation-store tests cover runner cleanup blockers and Nix runner GC roots. | M2-M6 must prove real packaged runners keep old payloads pinned while new sessions use the activated version. |
-    | In-repo Nix flake package | `nix/packages.nix` wraps `ah` to export Nix runtime metadata and create per-runner indirect GC roots before `ah agent record`. | `daemon_nix_activation.rs` inspects wrapper text and runner GC-root intent. | M2 must switch to the generic command and run real Home Manager/NixOS/nix-darwin/nixpkgs switch flows. |
-    | Home Manager module | `nix/home-manager-module.nix` installs the package, creates a daemon GC root, calls `activate-root`, and sets `X-RestartIfChanged = false` for the Linux systemd user service. Darwin daemon management is explicitly unsupported. | `daemon_nix_activation.rs` evaluates the module and asserts the activation script content. | M2 must add real switch tests in Docker/Incus or NixOS VMs, add nix-darwin activation, and port the contract to the nixpkgs fork. |
+    | In-repo Nix flake package | `nix/packages.nix` wraps `ah` to export Nix runtime metadata and create per-runner indirect GC roots before `ah agent record`. | `daemon_nix_activation.rs` inspects wrapper text and runner GC-root intent. | M1 switches the public activation command; M2 must run real Home Manager/NixOS/nix-darwin/nixpkgs switch flows. |
+    | Home Manager module | Before M1, `nix/home-manager-module.nix` installed the package, created a daemon GC root, called `activate-root`, and set `X-RestartIfChanged = false` for the Linux systemd user service. Darwin daemon management was explicitly unsupported. | `daemon_nix_activation.rs` evaluated the module and asserted the activation script content. | M1 switches the public activation command; M2 must add real switch tests in Docker/Incus or NixOS VMs, add nix-darwin activation, and port the contract to the nixpkgs fork. |
     | NixOS modules | Existing flake exports service modules and NixOS VM tests for other services, but not an Agent Harbor hot-upgrade switch test. | `nix/nixos-modules/tests` shows the NixOS VM-test pattern. | M2 must add a NixOS VM or Incus system-container switch test that proves no live user daemon/session interruption. |
     | agent-harbor/nixpkgs fork | The `agent-harbor` branch contains `pkgs/by-name/ag/agent-harbor/package.nix`, `pkgs/by-name/ag/agent-harbor/update.sh`, and `nixos/modules/services/misc/agent-harbor.nix`. The package installs release tarball binaries directly into `$out/bin` for `x86_64-linux`; the NixOS module manages only the root snapshot daemon socket/service with `ExecStart = ${cfg.package}/bin/ah-fs-snapshots-daemon ...`. | No smooth-upgrade tests are wired from this repository to that fork yet. | M2 must port the wrapper, activation command invocation, GC-root orchestration, and switch tests to the fork before nixpkgs users can get graceful upgrades from a normal update. |
     | Native Linux nFPM packages | nFPM manifests install stable launchers in `/usr/bin` and versioned package source under `/usr/lib/agent-harbor/pkg/${VERSION}`. `postinstall.sh` only reloads systemd; `preremove.sh` avoids stopping the snapshot daemon on upgrade and stops it on final removal. No hook stages `/var/lib/agent-harbor/versions/<version>` or calls activation. | `m5_platform_package_matrix.rs` checks file layout and launcher fallback; `m2`/`m4` check lifecycle scripts do not stop services on upgrade. `scripts/verify-*-install.sh` smoke-test installs in Docker. | M3 must implement managed activation hooks and package-manager upgrade tests for dpkg, rpm/dnf, apk, and pacman. |
@@ -129,8 +134,8 @@
     - specs/Public/CLI.md - Desired CLI contract for package activation hooks.
     - specs/Public/Daemon-Hot-Upgrades.md - Desired daemon handoff, runner adoption, and platform upgrade behavior.
     - specs/Public/Installed-Version-Activation.milestones.org - Current-state and execution plan for this activation layer.
-    - crates/ah-cli/src/daemon.rs - Current implementation of `ah daemon activate-root`.
-    - crates/ah-cli/tests/daemon_nix_activation.rs - Current activation command, Home Manager, and Nix wrapper tests.
+    - crates/ah-cli/src/daemon.rs - Activation command implementation and hidden `activate-root` compatibility alias.
+    - crates/ah-cli/tests/daemon_installed_version_activation.rs - Installed-version activation command, Home Manager, and Nix wrapper tests.
     - crates/ah-activation-store/tests - Current local hot-upgrade, package contract, filesystem, and cleanup tests.
     - crates/ah-tui/src/record.rs - Current runner manifest and live-reference pinning implementation.
     - nix/home-manager-module.nix - Current in-repo Home Manager activation hook.
@@ -145,11 +150,11 @@
     - [X] Run focused documentation and milestone validation.
     - [X] Add the M0 automated spec-verification tests.
     - [X] Update this milestone file after M0 verification passed.
-    - [ ] Hand M1 to an implementation agent after M0 verification passes.
+    - [X] Hand M1 to an implementation agent after M0 verification passes.
 
 ** M1: Rename Generic Activation CLI
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
@@ -159,25 +164,25 @@
    and tested if package migration requires it.
 
 *** Deliverables
-    - [ ] Add `ah daemon activate-installed-version`.
-    - [ ] Replace `--runtime-root` with `--installed-version-dir`.
-    - [ ] Add explicit `--storage-mode <managed|external-immutable>`.
-    - [ ] Preserve package-manager-neutral daemon handoff behavior.
-    - [ ] Update help text, CLI docs, tests, and Nix callers.
+    - [X] Add `ah daemon activate-installed-version`.
+    - [X] Replace `--runtime-root` with `--installed-version-dir`.
+    - [X] Add explicit `--storage-mode <managed|external-immutable>`.
+    - [X] Preserve package-manager-neutral daemon handoff behavior.
+    - [X] Update help text, CLI docs, tests, and Nix callers.
 
 *** Verification
     - test_name: daemon_activate_installed_version_cli_parses_contract_flags
       description: Verifies the new command accepts the documented installed-version activation flags.
-      status: pending
+      status: completed
     - test_name: daemon_activate_installed_version_rejects_invalid_payload
       description: Verifies activation fails before publishing current metadata when the installed version is incomplete.
-      status: pending
+      status: completed
     - test_name: daemon_activate_installed_version_external_immutable_updates_current
       description: Verifies Nix-style immutable store paths are published as current without copying package files.
-      status: pending
+      status: completed
     - test_name: daemon_activate_installed_version_managed_updates_current_version
       description: Verifies managed activation-store versions are published atomically and retain live-reference safety.
-      status: pending
+      status: completed
 
 *** Implementation Details
     The current code path can be renamed without changing the underlying
@@ -185,17 +190,23 @@
     help, tests that inspect the Home Manager activation script, and any
     environment names that unnecessarily expose "root" terminology.
 
+    M1 keeps a hidden `activate-root` compatibility alias for one release. The
+    alias maps old `--runtime-root` and `--runtime-gc-root` invocations to
+    external immutable installed-version activation, while public help, docs,
+    tests, and Nix callers use `activate-installed-version`,
+    `--installed-version-dir`, `--storage-mode`, and `--runtime-pin`.
+
 *** Key Source Files
     - crates/ah-cli/src/daemon.rs - CLI parser and activation handoff implementation.
-    - crates/ah-cli/tests/daemon_nix_activation.rs - Current Nix activation CLI and module tests.
+    - crates/ah-cli/tests/daemon_installed_version_activation.rs - Installed-version activation CLI and module tests.
     - crates/ah-activation-store/src/lib.rs - Activation-store current metadata and live-reference model.
     - nix/home-manager-module.nix - Home Manager activation command invocation.
     - nix/packages.nix - Package wrapper environment and runner runtime pinning.
 
 *** Outstanding Tasks
-    - [ ] Decide whether a hidden `activate-root` alias is required for one release.
-    - [ ] Rename tests so their names reflect installed-version activation.
-    - [ ] Run the focused CLI and activation-store test packages.
+    - [X] Decide whether a hidden `activate-root` alias is required for one release.
+    - [X] Rename tests so their names reflect installed-version activation.
+    - [X] Run the focused CLI and activation-store test packages.
 
 ** M2: Complete Nix Flake, Home Manager, NixOS, Darwin, and nixpkgs Activation
    :PROPERTIES:
@@ -208,7 +219,7 @@
    embedding Nix-specific behavior in the `ah` binary.
 
 *** Deliverables
-    - [ ] Update the in-repo flake and Home Manager module to call `activate-installed-version`.
+    - [X] Update the in-repo flake and Home Manager module to call `activate-installed-version`.
     - [ ] Ensure package wrappers create daemon and runner GC roots outside the Rust binary.
     - [ ] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.
     - [ ] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.
@@ -237,9 +248,10 @@
 
 *** Implementation Details
     Current Nix support is the strongest path but is not yet complete. The
-    in-repo Home Manager module and wrapper exist on this branch, but they use
-    `activate-root`. The nixpkgs fork is outside this repository and needs a
-    corresponding package/module update after the generic contract is renamed.
+    in-repo Home Manager module now calls `activate-installed-version`, and the
+    wrapper supplies Nix runtime metadata and runner GC roots. M2 still needs
+    real switch-flow tests and the corresponding package/module update in the
+    nixpkgs fork.
 
     The Home Manager test can run in a Docker or Incus Linux container with a
     writable fake home and real Nix profile state. The NixOS service-manager
