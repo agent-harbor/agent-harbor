@@ -2,6 +2,41 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Integration tests for sandbox functionality
+//!
+//! Platform-gating note (intentional — do NOT generalize)
+//! ------------------------------------------------------
+//!
+//! Every test in this file is gated to `target_os = "linux"` or
+//! `target_os = "macos"`. That is by design, not an oversight: these
+//! tests exercise mechanisms that are **intrinsically POSIX**:
+//!
+//!   * Linux user / mount / PID / UTS / IPC / net **namespaces** —
+//!     no Windows equivalent (Windows uses Job Objects + AppContainer,
+//!     a different model entirely).
+//!   * Linux **cgroups** v2 quota enforcement — Windows uses Job Object
+//!     limits which are surfaced through a different crate
+//!     (`ah-sandbox-windows`).
+//!   * macOS **Seatbelt SBPL** profile builder — no Windows equivalent.
+//!   * `ah-macos-launcher` binary integration — macOS-only by name.
+//!
+//! There is **no Windows port of `sandbox_core` or `sandbox_fs`**;
+//! attempting to make these tests run on Windows would require porting
+//! the underlying crate, which is out of scope and not even desired
+//! (Windows isolation lives elsewhere: see
+//! `crates/ah-sandbox-windows` + `crates/ah-cli/src/sandbox.rs`'s
+//! Windows branch).
+//!
+//! File-isolation coverage for the `ah agent sandbox` CLI lives in:
+//!
+//!   * `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`
+//!     (Windows-gated, asserts host workspace stays clean after
+//!     `--fs-snapshots agentfs-interpose` writes a marker)
+//!   * `crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs`
+//!     (Linux-gated counterpart)
+//!   * `crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs`
+//!     (macOS-gated counterpart)
+//!   * `crates/ah-cli/tests/sandbox_workspace_agentfs.rs`
+//!     (Unix-gated, additional macOS coverage)
 
 // Use structured logging
 #![allow(clippy::disallowed_methods)]

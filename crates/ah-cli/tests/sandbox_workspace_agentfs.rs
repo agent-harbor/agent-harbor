@@ -1,6 +1,40 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Why this file is `#![cfg(unix)]`-gated
+// ---------------------------------------
+//
+// This file is intentionally restricted to Unix targets. It is heavily
+// macOS/Linux-coupled by design:
+//
+//   * It uses `std::os::unix::fs::PermissionsExt` to chmod scripts to
+//     0o755 before invoking them — there is no portable Windows
+//     equivalent because Windows does not have the POSIX mode bits.
+//
+//   * Several tests (`test_macos_sandbox_integration`,
+//     `test_ah_macos_launcher_binary_wrapper`,
+//     `test_sandbox_workspace_agentfs_managed`,
+//     `test_sandbox_workspace_git`, `test_sandbox_git_snapshot_isolation`)
+//     are macOS-specific: they invoke `ah-macos-launcher`, exercise
+//     Seatbelt SBPL profiles, or hit POSIX-only paths like
+//     `/System/Library`.
+//
+//   * The shell scripts written by these tests are bash one-liners that
+//     assume POSIX semantics (`set -euo pipefail`, `/bin/echo`,
+//     `chmod`).
+//
+// The Windows counterpart of this file lives at
+// `sandbox_workspace_agentfs_windows.rs` and asserts the same
+// filesystem-isolation property in a way that's tractable on Windows:
+// it invokes `ah agent sandbox` and checks host workspace state
+// after the sandbox exits.
+//
+// Future maintainers: please do NOT try to remove this gate. Removing
+// it without rewriting the macOS-coupled tests would only break the
+// file's compile on Windows; it would not add Windows coverage. If you
+// want to add Windows coverage, add tests to
+// `sandbox_workspace_agentfs_windows.rs` (and, for Linux-specific
+// coverage, see `sandbox_workspace_agentfs_linux.rs`).
 #![cfg(unix)]
 
 //! Integration tests for sandbox workspace preparation

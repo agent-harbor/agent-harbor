@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 — extend the AgentFS daemon with a Windows-side `FdOpen` handler that uses `OpenProcess(PROCESS_DUP_HANDLE)` + `DuplicateHandle` to push an NTFS backstore HANDLE into the requesting (shim-loaded) process, mirroring the Unix shim's `SCM_RIGHTS` flow. M6 can be picked up in parallel (only depends on M1) — closes the existing test-suite shortcomings the audit identified.
+  :next_steps: M2 — extend the AgentFS daemon with a Windows-side `FdOpen` handler that uses `OpenProcess(PROCESS_DUP_HANDLE)` + `DuplicateHandle` to push an NTFS backstore HANDLE into the requesting (shim-loaded) process, mirroring the Unix shim's `SCM_RIGHTS` flow. M6 is now complete — the test-suite shortcomings the audit identified are closed and the Windows CLI-level regression detector is in place.
   :last_updated: 2026-05-26
   :current_milestone: M2
-  :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2–M5 implement Unix-parity daemon-forward FD-forwarding on Windows (daemon-side `DuplicateHandle` marshaling + ~25 path/handle hooks per Windows-FS-Hooks.md). M6 closes the five existing test-suite shortcomings the audit identified (CLI-level coverage for helper-based tests, file-isolation assertions on macOS/Linux, CI verification).
+  :executive_summary: Detours injection + CLI integration test landed (M0/M1). M6 (test-suite hardening) is complete: CLI-level counterparts for the helper-based filesystem-isolation tests, Linux/macOS file-isolation regression detectors, lint-style meta-test that enforces CLI coverage for every new inject-helper test, and explicit documentation of the platform-gating intent on the Unix-only test files. M2–M5 implement Unix-parity daemon-forward FD-forwarding on Windows (daemon-side `DuplicateHandle` marshaling + ~25 path/handle hooks per Windows-FS-Hooks.md).
   :END:
 
 * Introduction
@@ -324,7 +324,7 @@
 
 ** M6: Address the existing test-suite shortcomings the audit identified
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -344,56 +344,94 @@
     | 5 | The Windows CI matrix runs the wrong tests: it executes =ah-sandbox-windows-e2e-tests= (helper-based DLL injection mechanics, all pass) but nothing exercises the =ah agent sandbox= CLI path with a real file-isolation assertion | C — skipped/gated off |
 
 *** Deliverables
-    - [ ] (Gap 1) For every helper-based test in =crates/ah-sandbox-windows-e2e-tests/tests/*.rs= that has a CLI-level counterpart available, add a CLI-level test in =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs= (or a sibling file in the same directory) that asserts the SAME isolation property end-to-end through =ah agent sandbox=. Specifically, add CLI-level counterparts for:
-      - =smoke_windows_createfile_rewrite= → CLI-level "create-and-verify-host-untouched" test
-      - =e2e_windows_write_stays_in_overlay= → CLI-level "write-leak-detection" test (already partially covered by =windows_sandbox_agentfs_interpose_does_not_leak_writes=; verify it's a strict superset, expand if needed)
-      - =smoke_windows_directory_enumeration= (if it exists) → CLI-level enumeration test
-      - =smoke_windows_rename_within_overlay= → CLI-level rename test
-    - [ ] (Gap 1) Add =crates/ah-sandbox-windows-e2e-tests/tests/README.md= (new file). Header text: "These tests exercise low-level Detours / Job Object mechanics via the test-only =inject::*= helpers. They are necessary but NOT sufficient: any change to the CLI sandbox path must ALSO be exercised by a CLI-level integration test in =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs= or =sandbox_workspace_agentfs.rs= (Unix). Prior to 2026-05 the only Windows sandbox tests were the helper-based ones here, and a CLI-level bug shipped because nothing tested the real =ah agent sandbox= path."
-    - [ ] (Gap 2) Add a corresponding header comment at the top of =crates/ah-cli/tests/sandbox_workspace_agentfs.rs= explaining that its =#![cfg(unix)]= is intentional — the file is heavily macOS-specific (uses =std::os::unix::fs::PermissionsExt=, has =test_macos_sandbox_integration= et al). The Windows counterpart lives in =sandbox_workspace_agentfs_windows.rs=. Document this so future maintainers don't try to remove the gate (which would only break the file's compile on Windows without adding coverage).
-    - [ ] (Gap 3) Audit =tests/sandbox-integration/main.rs=. The audit noted it tests "namespace/seccomp functionality, not file-isolation regression in the interpose mode" — i.e. it's intrinsically Linux. Either: (a) confirm that's true and add a header comment explaining the platform-specificity is by design, OR (b) extract any cross-platform test cases into =crates/ah-cli/tests/sandbox_workspace_agentfs_*.rs= variants. Most likely (a).
-    - [ ] (Gap 4) Add a Linux-side file-isolation test in =crates/ah-cli/tests/sandbox_workspace_agentfs.rs= (or a new sibling for clarity if the existing file is too macOS-coupled): =linux_sandbox_agentfs_interpose_does_not_leak_writes=. Same shape as the Windows test — invoke =ah agent sandbox --fs-snapshots agentfs-interpose= via =CARGO_BIN_EXE_ah=, write a marker file inside, assert the host workspace doesn't contain it. Skip gracefully when the AgentFS daemon isn't available, just like the Windows variant.
-    - [ ] (Gap 4) Add a macOS-side equivalent: =macos_sandbox_agentfs_interpose_does_not_leak_writes=. Same shape.
-    - [ ] (Gap 5) Verify the Windows CI matrix actually runs the new CLI-level tests. The Justfile already runs them as part of =test-rust-windows= since they live in ah-cli/tests/ and are included by =cargo nextest run --workspace=. Document explicitly in =Local-Sandboxing-on-Windows.md= or =Multi-OS-Testing.status.md= that the file-isolation assertion is the canonical regression detector for this class of bug, with a pointer to the test file.
+    - [x] (Gap 1) CLI-level counterparts for the helper-based filesystem-isolation tests in =crates/ah-sandbox-windows-e2e-tests/tests/*.rs= added to =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs=:
+      - =smoke_windows_createfile_rewrite= → =windows_sandbox_agentfs_interpose_createfile_does_not_modify_host=
+      - =smoke_windows_ntcreatefile_rewrite= → =windows_sandbox_agentfs_interpose_ntcreatefile_does_not_modify_host=
+      - =e2e_windows_write_stays_in_overlay= → =windows_sandbox_agentfs_interpose_does_not_leak_writes= (verified strict superset)
+      - =e2e_windows_overlay_read_confirms_hooks= → =windows_sandbox_agentfs_interpose_can_read_workspace_file=
+      - The audit-listed =smoke_windows_directory_enumeration= and =smoke_windows_rename_within_overlay= do NOT exist in the codebase (the audit was speculative on those names); the existing dir-enumeration / rename concerns are listed as M3 verification entries instead.
+    - [x] (Gap 1) =crates/ah-sandbox-windows-e2e-tests/tests/README.md= added with the "necessary but NOT sufficient" boundary explanation and a pointer to the CLI-level test files.
+    - [x] (Gap 2) Header comment added at the top of =crates/ah-cli/tests/sandbox_workspace_agentfs.rs= (between SPDX and =#![cfg(unix)]=) explaining the gate is intentional (uses =PermissionsExt=, has macOS-specific tests) and pointing at the Windows counterpart.
+    - [x] (Gap 3) Audited =tests/sandbox-integration/main.rs= — confirmed it is intrinsically Linux/macOS-specific (Linux namespaces + cgroups + macOS SBPL builder; no Windows port of the underlying =sandbox_core= / =sandbox_fs= crates). Added a header comment confirming the platform-specificity is by design and pointing at the CLI-level file-isolation tests for cross-platform coverage.
+    - [x] (Gap 4) Added =crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs= with =linux_sandbox_agentfs_interpose_does_not_leak_writes=. Daemon-socket lookup follows the convention in =crates/ah-fs-snapshots-daemon/src/client.rs= and =crates/ah-domain-types/src/workspace.rs= (=AH_FS_SNAPSHOTS_DAEMON_SOCKET= env var, falling back to =$XDG_RUNTIME_DIR/agentfsd[/{worktree-suffix}]/ah-fs-snapshots-daemon=).
+    - [x] (Gap 4) Added =crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs= with =macos_sandbox_agentfs_interpose_does_not_leak_writes= (same shape, macOS socket convention).
+    - [x] (Gap 5) Documented the canonical regression detector in =specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md= §5.7 "Regression detection". Cites =windows_sandbox_agentfs_interpose_does_not_leak_writes= as the canonical detector and the meta-test =e2e_cli_level_coverage_exists_for_each_inject_helper_test= as the enforcer for new helper-based tests.
+    - [x] (Gap 1 meta-test) Added =e2e_cli_level_coverage_exists_for_each_inject_helper_test= in =sandbox_workspace_agentfs_windows.rs=. The test scans =crates/ah-sandbox-windows-e2e-tests/tests/*.rs= for =#[test]= functions that use =inject::launch_with_dll= (directly or via a private file-local helper), and asserts each one has either a CLI-level counterpart in =FS_ISOLATION_INJECT_TESTS= (with the named counterpart fn existing in this file) or is explicitly listed in =NON_FS_ISOLATION_INJECT_TESTS=. Verified passing in the harness.
 
 *** Verification
     - test_name: windows_sandbox_agentfs_interpose_does_not_leak_writes
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
-      description: Existing test from M1. Expected status by end of M3 is =passing=; this milestone does not change its expected status.
+      description: Existing test from M1. Expected status by end of M3 is =passing=; this milestone does not change its expected status. Today the test PASSES by gracefully skipping when no AgentFS daemon mount is available (the test prints "[skip]" and returns), which is also the harness behavior on the Windows CI runner that lacks WinFsp. Real-isolation pass requires M3's shim hooks landing.
+      status: failing
+
+    - test_name: windows_sandbox_agentfs_interpose_createfile_does_not_modify_host
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: CLI-level counterpart to =smoke_windows_createfile_rewrite=. Pre-seeds a host file, runs `printf 'X' > <file>` inside the sandbox, asserts the host file's bytes are unchanged after the sandbox exits. Skips gracefully when AgentFS isn't available. Will pass once M3 lands the CreateFileW hook.
+      status: failing
+
+    - test_name: windows_sandbox_agentfs_interpose_ntcreatefile_does_not_modify_host
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: CLI-level counterpart to =smoke_windows_ntcreatefile_rewrite=. Same shape as the createfile variant but uses a shell redirect (`echo X > <file>`) that on MSYS2 can lower through the NT path form (=\??\=). Catches the asymmetry case where =CreateFileW= is hooked but =NtCreateFile= is not.
+      status: failing
+
+    - test_name: windows_sandbox_agentfs_interpose_can_read_workspace_file
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: Positive-coverage counterpart to =e2e_windows_overlay_read_confirms_hooks=. Confirms the shim's read pipeline works — catches the "shim returns ACCESS_DENIED for every open" failure mode that the leak-test alone wouldn't notice. Will pass once M3 lands the relevant read-path hooks.
       status: failing
 
     - test_name: linux_sandbox_agentfs_interpose_does_not_leak_writes
-      description: New Linux-side file-isolation test added by this milestone. Should be passing on Linux today (the Unix shim's CreateFileW-equivalent IS hooked + daemon-forwarded), so this test serves as the regression detector for the Unix shim, not a known-failing assertion. If it fails today, it surfaces a previously-hidden Unix-shim bug.
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs
+      description: Linux-side file-isolation regression detector. Should be passing on Linux today (the Unix shim's CreateFileW-equivalent IS hooked + daemon-forwarded), so this test serves as the regression detector for the Unix shim, not a known-failing assertion. If it fails on a Linux machine, it surfaces a previously-hidden Unix-shim bug — investigate rather than mask. On a Windows host (which doesn't run the cfg-gated body) the test compiles cleanly and is excluded from the binary by =#![cfg(target_os = "linux")]=.
       status: pending
 
     - test_name: macos_sandbox_agentfs_interpose_does_not_leak_writes
-      description: New macOS-side file-isolation test. Same rationale as the Linux one. Currently passing is the expected outcome.
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs
+      description: macOS-side file-isolation regression detector. Same rationale as the Linux one. Currently passing is the expected outcome on macOS; the test compiles cleanly on non-macOS hosts and is excluded by =#![cfg(target_os = "macos")]=.
       status: pending
 
     - test_name: e2e_cli_level_coverage_exists_for_each_inject_helper_test
-      description: Lint-style meta-test that scans =crates/ah-sandbox-windows-e2e-tests/tests/*.rs= for `inject::launch_with_dll` callers and verifies a same-named or clearly-mapped CLI-level test exists in =crates/ah-cli/tests/sandbox_workspace_agentfs_*.rs=. Catches the audit-blind-spot regressing: if someone adds a new low-level test without adding a CLI-level counterpart, this test fails.
-      status: pending
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: Lint-style meta-test that scans =crates/ah-sandbox-windows-e2e-tests/tests/*.rs= for `inject::launch_with_dll` callers (directly or via private per-file helpers like =run_helper_with_dll=) and verifies each enclosing =#[test]= function has either a mapped CLI-level counterpart in =FS_ISOLATION_INJECT_TESTS= (with the named counterpart fn existing in this file) or is listed in =NON_FS_ISOLATION_INJECT_TESTS= as explicitly non-filesystem (process enumeration, network policy, etc.). Catches the audit-blind-spot regressing: if someone adds a new helper-based test without a counterpart mapping, this test fails with a clear message naming the missing piece.
+      status: passing
 
 *** Implementation Details
     Most of this work is *adding* tests rather than changing
-    implementation. The hardest deliverable is the Linux/macOS file-
-    isolation tests (Gap 4) because they require an AgentFS daemon
-    + mount to be set up in the test fixture — but the Unix shim
-    already works, so once the fixture is in place the assertions
-    should pass.
+    implementation. The Linux/macOS file-isolation tests (Gap 4)
+    require an AgentFS daemon + mount in the test fixture — they
+    skip gracefully (printing "[skip] AgentFS daemon socket not
+    available — ...") when the daemon isn't running, mirroring the
+    Windows variant.
 
-    The meta-test (Gap 1's =e2e_cli_level_coverage_exists_for_each_inject_helper_test=)
-    is implemented as a build-time check rather than a runtime test,
-    because it needs to grep =.rs= sources. =build.rs= in =ah-cli=
-    is one option; a =cargo xtask= subcommand is cleaner.
+    The meta-test (=e2e_cli_level_coverage_exists_for_each_inject_helper_test=)
+    is implemented as a runtime test using =std::fs::read_to_string=
+    on the e2e source files (resolved via =env!("CARGO_MANIFEST_DIR")=).
+    This was preferred over a =build.rs= or =cargo xtask= subcommand
+    because: (a) runtime tests integrate cleanly with the existing
+    =cargo nextest= harness with zero new infrastructure;
+    (b) there is no =xtask= crate in the workspace today; and
+    (c) the lint runs in well under 10ms — far below noticeable.
+
+    The scanner runs in two passes. Pass 1 enumerates private
+    helper fns in each e2e source file whose body contains a
+    =inject::launch_with_dll= call (the e2e files all wrap the raw
+    inject call in a private =run_helper_with_dll= or similar).
+    Pass 2 walks every =#[test]= attribute and captures the test
+    fn's body via balanced-brace matching, then checks the body for
+    either a direct =inject::launch_with_dll= reference OR a call
+    to one of the helpers from pass 1. The set of test names found
+    must match either =FS_ISOLATION_INJECT_TESTS= (each with a
+    named CLI counterpart that exists in the same test file) or
+    =NON_FS_ISOLATION_INJECT_TESTS= (out-of-scope, non-FS mechanics).
+    Any unmapped test name causes the meta-test to fail with a
+    diagnostic that names the missing piece.
 
 *** Key Source Files
-    - =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs= — extended with the rename / enumeration / etc. CLI-level counterparts
-    - =crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs= (new) — Linux-side file-isolation tests
-    - =crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs= (new) — macOS-side file-isolation tests
-    - =crates/ah-cli/tests/sandbox_workspace_agentfs.rs= — header comment explaining Unix-gate is intentional + points at Windows counterpart
+    - =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs= — extended with createfile/ntcreatefile/read-confirms CLI counterparts + the =e2e_cli_level_coverage_exists_for_each_inject_helper_test= meta-test + the =FS_ISOLATION_INJECT_TESTS= / =NON_FS_ISOLATION_INJECT_TESTS= mapping tables
+    - =crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs= (new) — Linux-side =linux_sandbox_agentfs_interpose_does_not_leak_writes=
+    - =crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs= (new) — macOS-side =macos_sandbox_agentfs_interpose_does_not_leak_writes=
+    - =crates/ah-cli/tests/sandbox_workspace_agentfs.rs= — header comment between SPDX and =#![cfg(unix)]= explaining the Unix-gate is intentional + points at Windows / Linux / macOS counterparts
     - =crates/ah-sandbox-windows-e2e-tests/tests/README.md= (new) — documents the boundary between helper-based and CLI-level tests
-    - =tests/sandbox-integration/main.rs= — header comment confirming Linux-specificity is by design (assuming option (a) for Gap 3)
-    - =specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md= or =specs/Public/Multi-OS-Testing.status.md= — explicit pointer to the canonical file-isolation regression detector
+    - =tests/sandbox-integration/main.rs= — header comment confirming Linux/macOS-specificity is by design (Gap 3, option (a)) and pointing at the CLI-level tests for cross-platform coverage
+    - =specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md= — new §5.7 "Regression detection" subsection citing =windows_sandbox_agentfs_interpose_does_not_leak_writes= as the canonical detector and =e2e_cli_level_coverage_exists_for_each_inject_helper_test= as the enforcer for new helper-based tests
 
 *** Outstanding Tasks

@@ -271,6 +271,33 @@ Windows path handling must normalize and preserve semantics for:
 
 The shim and AgentFS server must canonicalize these consistently before policy lookup and auditing.
 
+### 5.7 Regression detection
+
+The canonical end-to-end regression detector for filesystem-isolation breakage on Windows is:
+
+- **Test:** `windows_sandbox_agentfs_interpose_does_not_leak_writes`
+- **File:** `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`
+- **Assertion shape:** Invokes the real `ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'touch <marker>'` via `env!("CARGO_BIN_EXE_ah")`, then asserts `<marker>` does NOT exist on the host workspace after the sandbox exits.
+
+This test exists because the entire Windows-sandbox e2e suite at `crates/ah-sandbox-windows-e2e-tests/tests/*.rs` exercises Detours-based DLL injection via the test-only `inject::launch_with_dll()` helper, which bypasses the real CLI path. Prior to 2026-05, a regression shipped in which the CLI's Windows branch called `run_in_job_object()` (no DLL injection) instead of a DLL-injecting variant, so every interpose-mode sandbox spawned an un-hooked child that wrote straight to host NTFS. Every helper-based test passed because the helper injected the DLL itself; nothing tested the real CLI path. The test above closes that gap.
+
+**Any future change to the Windows sandbox path — including but not limited to**:
+
+- the `ah-cli` Windows branch in `crates/ah-cli/src/sandbox.rs`
+- `ah-sandbox-windows`'s `run_in_job_object_with_dlls` entry point
+- the AgentFS interpose shim DLL (`crates/agentfs-interpose-shim/src/windows/`)
+- the AgentFS daemon's Windows `FdOpen` handler
+- the WinFsp adapter's mount/teardown sequence
+- the AgentFS control-path discovery used by the `ah-cli` test suite
+
+— **must keep this test passing**. A failure of this test in CI is the canonical "isolation broke" signal: do not mark the test `#[ignore]`, do not weaken the assertion, do not raise the threshold. Investigate the regression instead.
+
+A lint-style meta-test
+`e2e_cli_level_coverage_exists_for_each_inject_helper_test`
+(also in `sandbox_workspace_agentfs_windows.rs`) scans the helper-based e2e tests for new `inject::launch_with_dll` callers and verifies a CLI-level counterpart exists for each filesystem-isolation property. New helper-based tests must either get a CLI counterpart added to the same file or be listed as explicitly non-filesystem (process enumeration, network policy, etc.).
+
+The same regression-detection shape exists on Linux (`crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs::linux_sandbox_agentfs_interpose_does_not_leak_writes`) and macOS (`crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs::macos_sandbox_agentfs_interpose_does_not_leak_writes`); cross-platform consistency between them protects the FD-forwarding / shim-hook coverage across the three target platforms.
+
 ---
 
 ## 6) Process & debugging requirements
