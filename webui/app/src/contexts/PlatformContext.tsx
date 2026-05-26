@@ -27,6 +27,25 @@ export interface PlatformCapabilities {
 }
 
 /**
+ * Current user payload returned by /api/v1/user/me in hosted platform modes.
+ *
+ * The endpoint shape is intentionally small here because the WebUI only needs
+ * the server-authored identity and explicit platform-admin role signals for
+ * route gating.
+ */
+export interface PlatformUser {
+  id?: string;
+  email?: string;
+  name?: string;
+  isPlatformAdmin?: boolean;
+  platformRole?: string;
+  role?: string;
+  roles?: string[];
+}
+
+export type PlatformAuthStatus = 'disabled' | 'loading' | 'authenticated' | 'unauthenticated';
+
+/**
  * Default capabilities (local/OSS mode — all features disabled).
  */
 const DEFAULT_CAPABILITIES: PlatformCapabilities = {
@@ -41,12 +60,26 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
 interface PlatformContextValue {
   capabilities: () => PlatformCapabilities;
   loading: () => boolean;
+  user: () => PlatformUser | null;
+  authStatus: () => PlatformAuthStatus;
+  sessionLoading: () => boolean;
+  authRequired: () => boolean;
+  authenticated: () => boolean;
+  isPlatformAdmin: () => boolean;
 }
 
-const PlatformContext = createContext<PlatformContextValue>({
+const DEFAULT_CONTEXT_VALUE: PlatformContextValue = {
   capabilities: () => DEFAULT_CAPABILITIES,
   loading: () => false,
-});
+  user: () => null,
+  authStatus: () => 'disabled',
+  sessionLoading: () => false,
+  authRequired: () => false,
+  authenticated: () => true,
+  isPlatformAdmin: () => false,
+};
+
+const PlatformContext = createContext<PlatformContextValue>(DEFAULT_CONTEXT_VALUE);
 
 async function fetchCapabilities(): Promise<PlatformCapabilities> {
   try {
@@ -64,19 +97,88 @@ async function fetchCapabilities(): Promise<PlatformCapabilities> {
   }
 }
 
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function fetchCurrentUser(): Promise<PlatformUser | null> {
+  try {
+    const response = await fetch('/api/v1/user/me', { credentials: 'same-origin' });
+    if (!response.ok) {
+      return null;
+    }
+
+    const payload: unknown = await response.json();
+    if (!isObjectRecord(payload)) {
+      return null;
+    }
+
+    return payload as PlatformUser;
+  } catch {
+    return null;
+  }
+}
+
+export function isHostedAuthEnabled(capabilities: PlatformCapabilities): boolean {
+  return capabilities.auth === true && capabilities.mode !== 'local';
+}
+
+export function isPlatformAdminUser(user: PlatformUser | null): boolean {
+  if (!user) {
+    return false;
+  }
+
+  if (user.isPlatformAdmin === true) {
+    return true;
+  }
+
+  if (user.platformRole === 'admin' || user.role === 'admin') {
+    return true;
+  }
+
+  return user.roles?.some(role => role === 'admin' || role === 'platform_admin') === true;
+}
+
 export function PlatformProvider(props: { children: JSX.Element }) {
   const [capabilities, setCapabilities] = createSignal<PlatformCapabilities>(DEFAULT_CAPABILITIES);
   const [loading, setLoading] = createSignal(true);
+  const [user, setUser] = createSignal<PlatformUser | null>(null);
+  const [authStatus, setAuthStatus] = createSignal<PlatformAuthStatus>('disabled');
+  const [sessionLoading, setSessionLoading] = createSignal(false);
 
   onMount(async () => {
     setLoading(true);
-    setCapabilities(await fetchCapabilities());
-    setLoading(false);
+    setSessionLoading(false);
+    setUser(null);
+    setAuthStatus('disabled');
+
+    try {
+      const nextCapabilities = await fetchCapabilities();
+      setCapabilities(nextCapabilities);
+
+      if (isHostedAuthEnabled(nextCapabilities)) {
+        setSessionLoading(true);
+        setAuthStatus('loading');
+
+        const currentUser = await fetchCurrentUser();
+        setUser(currentUser);
+        setAuthStatus(currentUser ? 'authenticated' : 'unauthenticated');
+      }
+    } finally {
+      setSessionLoading(false);
+      setLoading(false);
+    }
   });
 
   const value: PlatformContextValue = {
     capabilities,
     loading,
+    user,
+    authStatus,
+    sessionLoading,
+    authRequired: () => isHostedAuthEnabled(capabilities()),
+    authenticated: () => !isHostedAuthEnabled(capabilities()) || authStatus() === 'authenticated',
+    isPlatformAdmin: () => isPlatformAdminUser(user()),
   };
 
   return <PlatformContext.Provider value={value}>{props.children}</PlatformContext.Provider>;
