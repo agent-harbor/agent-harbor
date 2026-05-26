@@ -1635,6 +1635,28 @@ mod tests {
     /// All steps tolerate failure: `kill-server` is a no-op when no server is
     /// running, and the poll simply exits once the socket is dead.
     fn reap_tmux_server(socket: &str) {
+        // Capture the server PID up-front for the Windows force-kill backstop
+        // below. If the server is already gone, this fails harmlessly. The
+        // PID is only consulted if the polite kill-server below doesn't take
+        // effect within the deadline.
+        #[cfg(windows)]
+        let server_pid: Option<u32> = new_tmux_command()
+            .args(["-L", socket, "display-message", "-p", "#{pid}"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| {
+                if o.status.success() {
+                    String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+                } else {
+                    None
+                }
+            });
+
+        // Polite shutdown: ask tmux to kill the server, then poll until the
+        // socket is unreachable. `has-session` without `-t` fails fast once
+        // the server is down.
         let _ = new_tmux_command()
             .args(["-L", socket, "kill-server"])
             .stdin(Stdio::null())
@@ -1642,11 +1664,10 @@ mod tests {
             .stderr(Stdio::null())
             .status();
 
-        // Poll until the server is unreachable (up to ~5s). `has-session`
-        // without `-t` fails fast once the server is down.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let alive = new_tmux_command()
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            alive = new_tmux_command()
                 .args(["-L", socket, "has-session"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1654,10 +1675,30 @@ mod tests {
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
-            if !alive || std::time::Instant::now() >= deadline {
+            if !alive {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
+        }
+
+        // Force-kill backstop on Windows. On Linux/macOS, when the tmux
+        // server exits, the OS sends SIGHUP to its pane shells which exit
+        // promptly, and the polite path above is enough. On Windows the OS
+        // does NOT reap a parent's subprocesses automatically — a tmux pane's
+        // shell can outlive the polite kill-server and keep the server's
+        // socket alive past our 2s deadline, surfacing as a nextest LEAK.
+        // taskkill /T /F walks the full process tree rooted at the captured
+        // server PID and terminates it forcefully.
+        #[cfg(windows)]
+        if alive {
+            if let Some(pid) = server_pid {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
     }
 
