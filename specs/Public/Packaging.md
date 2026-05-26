@@ -5,9 +5,10 @@
 ## Overview
 
 This document describes the design rationale and constraints that govern how Agent Harbor is
-packaged for distribution. It captures _why_ packaging decisions were made, not _what_ has been
-implemented — for implementation status and milestone tracking, see
-[Packaging.milestones.org](Packaging.milestones.org).
+packaged for distribution. It captures the target packaging contract rather
+than the current implementation status. The implementation path for
+interruption-free package upgrades is tracked in
+[Installed-Version-Activation.milestones.org](Installed-Version-Activation.milestones.org).
 
 Agent Harbor ships on three platforms:
 
@@ -127,6 +128,48 @@ The key invariant is: upgrading a package may change the current pointer for
 new sessions, but it must not delete or overwrite the runtime payload of any
 live daemon or session runner.
 
+### Installed Version Activation Model
+
+The package/daemon boundary is an **installed version**, not a filesystem
+"root". An installed version is a complete directory containing every file that
+a new Agent Harbor daemon, session runner, helper process, sandbox shim, or
+packaged asset may need after the package manager finishes its upgrade.
+
+There are two storage modes:
+
+- **Managed installed version**: the installer stages or copies the payload into
+  the Agent Harbor activation store, normally
+  `versions/<version-id>`. Agent Harbor owns the current pointer and may clean
+  up the directory after all live references drain.
+- **External immutable installed version**: the package manager already provides
+  an immutable version directory, such as a Nix store path. Agent Harbor records
+  that directory as current and records live references to it, but cleanup and
+  pinning stay with the package manager.
+
+Installers activate either mode with the same CLI contract:
+
+```text
+ah daemon activate-installed-version \
+  --installed-version-dir <PATH> \
+  --activation-store <PATH> \
+  --storage-mode <managed|external-immutable> \
+  --runtime-channel <NAME>
+```
+
+For managed installations, `--version-id <ID>` is required and
+`--installed-version-dir` must be the finalized version directory under the
+activation store. For external immutable installations, the package manager must
+ensure the directory cannot be garbage-collected or cleaned while live Agent
+Harbor processes reference it; package-specific pins such as Nix GC roots are
+passed as `--runtime-pin <PATH>` and are created by packaging, not by the Rust
+daemon binary.
+
+The CLI command validates and publishes the installed version, then starts the
+new daemon generation with the handoff protocol if an old daemon is live. It
+does not copy package files, create Nix GC roots, install LaunchDaemons, rewrite
+Homebrew kegs, or disable MSI Restart Manager behavior. Those steps remain the
+responsibility of the package integration.
+
 ### Canonical Locations
 
 | Channel                  | Package source                                       | Activation store                                                                                                                                                                             | Current launcher                             |
@@ -140,7 +183,7 @@ live daemon or session runner.
 | Windows NSIS/MSI         | `<install dir>\\resources\\`                         | `%ProgramData%\\Agent Harbor\\versions\\<version>\\` for per-machine installs or `%LOCALAPPDATA%\\Agent Harbor\\versions\\<version>\\` for per-user installs                                 | Stable `ah.exe` launcher                     |
 | Docker image             | Immutable image layer                                | Container filesystem                                                                                                                                                                         | Not hot-upgrade capable in-place             |
 
-The activation store should contain every file a runner may need after the
+The activation store contains every file a runner may need after the
 package source changes: `ah`, `llm-api-proxy`, bundled agent helpers, `ah-lib`,
 sandbox/interpose helpers, and platform-specific DLLs or dylibs. If a platform
 uses direct immutable execution instead of copying into the activation store,
@@ -151,14 +194,19 @@ the runner must record that immutable root and prevent cleanup while active.
 Installers and package post-install hooks activate a new version as follows:
 
 1. Stage the new payload into a temporary activation directory on the same
-   filesystem as the final activation store.
+   filesystem as the final activation store, or prove that the package manager
+   already supplies an immutable installed-version directory.
 2. Verify signatures, checksums, executable bits, code-signing metadata, and
    required bundled files.
-3. Rename the staged directory into `versions/<version>` atomically.
-4. Atomically update the current pointer.
-5. Ask an active Agent Harbor daemon to run the hot-upgrade handoff. If no
-   daemon is active, activation succeeds and the next `ah` invocation starts
-   the new version.
+3. For managed installations, rename the staged directory into
+   `versions/<version>` atomically.
+4. Call `ah daemon activate-installed-version` with the finalized installed
+   version directory, storage mode, runtime channel, and any package-manager
+   pin.
+5. The activation command atomically updates the current pointer and asks an
+   active Agent Harbor daemon to run the hot-upgrade handoff. If no daemon is
+   active, activation succeeds and the next `ah` invocation starts the new
+   version.
 6. Leave older activation directories in place while runner manifests or daemon
    PID files reference them.
 
@@ -205,32 +253,6 @@ Format-specific requirements:
   can shut down applications and services associated with files in use:
   <https://learn.microsoft.com/en-us/windows/win32/rstmgr/restart-manager-portal>.
 
-### Current Packaging Gaps
-
-The following repository paths still need production wiring before every
-package format can claim fully automated interruption-free daemon hot upgrades:
-
-- `packaging/nfpm/*.yaml` now install stable `/usr/bin/*` launchers and stage
-  package-source payloads under `/usr/lib/agent-harbor/pkg/<version>/`, and
-  `packaging/nfpm/scripts/preremove.sh` is upgrade-aware. Native Linux package
-  post-install activation from the package-source root into
-  `/var/lib/agent-harbor/versions` still needs a production command hook.
-- `install/install-native.sh` now moves an existing
-  `/Applications/Agent Harbor.app` aside instead of deleting it before copying
-  the new app bundle, and it points `/usr/local/bin/ah` at the app-bundled
-  stable launcher. Automated user and privileged activation-store staging from
-  the newly copied bundle still needs production app/CLI wiring.
-- `packaging/homebrew/agent-harbor.rb` installs `ah` directly from the Cellar.
-  It still needs activation-store execution or explicit runner pinning before
-  Homebrew formula cleanup is safe. The cask exposes the app-bundled stable
-  launcher rather than the runtime `ah` binary.
-- `electron-app/electron-builder.yml` places Windows runner-capable binaries
-  under installer-owned `resources/cli/`. The app or installer must activate
-  them into `%ProgramData%` or `%LOCALAPPDATA%` before launching daemon or
-  runner processes.
-- Docker image replacement is not an in-place daemon hot upgrade. Docker
-  deployments need a separate rolling-deployment design or host-side runners.
-
 ### Packaged Component Upgrade Stance
 
 Every packaged component must have an explicit upgrade policy. The default is:
@@ -245,8 +267,8 @@ daemon handoff claim.
 | `ah agent record` runner mode                        | Same binary as `ah`                                                     | Per-session runner process                               | Existing runner processes stay on their original version. They own PTY/stdio, follower sockets, and backlog. New sessions use the current activated `ah`.                                                       |
 | Direct agent launchers (`ah codex`, `ah claude`)     | Same binary as `ah`                                                     | Short parent CLI plus child runner/agent process         | Recording-enabled launches re-enter through `ah agent record`; old launch parents may exit, while runner and agent payloads remain pinned. Non-recording launches are not adoption targets.                     |
 | `llm-api-proxy`                                      | Nix, native Linux, Homebrew, Electron, Windows, portable, Docker        | Daemon/session sidecar or test harness                   | Treat as runner-capable. Session-scoped proxy processes remain on their started version; new sessions use current. Shared daemon-owned proxy instances must drain and reconnect clients.                        |
-| `ah-lib` runtime assets                              | All full packages and Electron bundles                                  | Agents, loop driver, review/workflow code                | Versioned data payload. Each runner records the `ah-lib` root it started with. New sessions use current. Cleanup refuses roots still referenced by runner manifests.                                            |
-| Bundled AI tools: `codex`, `codex-acp`               | nFPM `agent-harbor-ai-tools`, Nix, selected bundles, portable           | Third-party agent subprocesses                           | Existing child processes are never restarted for package upgrade. Bundled executable roots are pinned per session. New sessions use the activated current tool payload.                                         |
+| `ah-lib` runtime assets                              | All full packages and Electron bundles                                  | Agents, loop driver, review/workflow code                | Versioned data payload. Each runner records the `ah-lib` directory it started with. New sessions use current. Cleanup refuses directories still referenced by runner manifests.                                 |
+| Bundled AI tools: `codex`, `codex-acp`               | nFPM `agent-harbor-ai-tools`, Nix, selected bundles, portable           | Third-party agent subprocesses                           | Existing child processes are never restarted for package upgrade. Bundled executable directories are pinned per session. New sessions use the activated current tool payload.                                   |
 | `claude-code-acp` and npm payload                    | nFPM `agent-harbor-ai-tools`, Nix, selected bundles, portable           | Third-party ACP subprocess and Node.js module tree       | Same as bundled AI tools. The whole adapter tree is a versioned payload because lazy module loads can occur after upgrade. External Node.js itself is an OS dependency.                                         |
 | Node.js runtime                                      | NixOS WebUI module, native Linux dependency, Electron/Windows payloads  | WebUI server process, Electron, ACP adapters             | Treat as an external runtime dependency. Agent Harbor must not kill live Node.js-backed sessions or services during package upgrade; immutable Nix store paths or package-manager ownership pin live processes. |
 | `agentfs-fuse` / `agentfs-fuse-host`                 | `agent-harbor-fs`, full native Linux, Nix, selected bundles, portable   | Mount host process                                       | Active mounts keep their original host process and payload. Package upgrade must not unmount. New mounts use current. Cleanup refuses payloads with live mount hosts.                                           |
@@ -257,12 +279,12 @@ daemon handoff claim.
 | systemd and launchd service metadata                 | Native Linux, Homebrew/macOS install flow, Electron macOS resources     | Service manager                                          | Metadata may be installed and reloaded during upgrade. Running services are not stopped on package upgrade; changed `ExecStart` takes effect on explicit restart or socket activation.                          |
 | macOS FSKit extension                                | Electron macOS bundle                                                   | macOS system extension service                           | Not hot-swapped under active mounts. Upgrade is staged, then activated only after OS approval and mount drain; old extension payload remains until inactive.                                                    |
 | Electron app resources and GUI shell                 | Electron packages, native Linux/nFPM, Homebrew cask                     | Desktop UI process                                       | GUI may be relaunched independently. Running GUI processes are not force-quit to protect active sessions. CLI/runtime payloads are activated outside the app bundle.                                            |
-| Windows voice models and local voice runtime         | Windows Electron installer                                              | `ah voice` and voice-enabled sessions                    | Versioned data/runtime payload under activation store. Existing voice sessions keep the model/runtime root they opened. New sessions use current. Cleanup refuses live references.                              |
+| Windows voice models and local voice runtime         | Windows Electron installer                                              | `ah voice` and voice-enabled sessions                    | Versioned data/runtime payload under activation store. Existing voice sessions keep the model/runtime directory they opened. New sessions use current. Cleanup refuses live references.                         |
 | Desktop automation tools (`sway`, Appium, OCR)       | Nix closure or native package dependencies                              | OS packages or child processes                           | External dependencies are not hot-upgraded by Agent Harbor. AH package hooks must not kill existing desktop sessions; new sessions may observe the OS package manager's current version.                        |
-| Browser/Playwright/Electron automation payloads      | Nix closure, Electron bundle, native dependencies                       | Browser automation child processes                       | Session-owned browser processes keep their started binaries and profile roots. New sessions use current. Package-level replacement must not delete active profiles or payloads.                                 |
+| Browser/Playwright/Electron automation payloads      | Nix closure, Electron bundle, native dependencies                       | Browser automation child processes                       | Session-owned browser processes keep their started binaries and profile directories. New sessions use current. Package-level replacement must not delete active profiles or payloads.                           |
 | Shell completions, desktop entries, URL handlers     | Native Linux, Homebrew, Electron installers                             | Stateless shell/desktop integration                      | Safe to replace during upgrade. These files do not carry session state and are not part of runner adoption.                                                                                                     |
 | Stable launchers and current pointers                | All non-Nix side-by-side installs                                       | Short wrapper process                                    | Must be tiny, backward-compatible, and replaceable. They select the current version for new invocations only and never rewrite live payloads.                                                                   |
-| Docker image payload                                 | Docker image                                                            | Container process tree                                   | Not an in-place hot upgrade. Use rolling replacement, or put session runners outside the container before claiming uninterrupted upgrades.                                                                      |
+| Docker image payload                                 | Docker image                                                            | Container process tree                                   | Not an in-place hot upgrade. Use rolling replacement, or run host-side runners outside the container before claiming uninterrupted upgrades.                                                                    |
 | Portable tarball and AppImage                        | Portable release artifacts                                              | User-managed extracted path or AppImage                  | Hot upgrade requires user-managed side-by-side extraction/current pointer. Overwriting an extracted live directory voids the guarantee.                                                                         |
 | Package hooks and installer scripts                  | nFPM scripts, Homebrew formula/cask, Electron NSIS/MSI, install scripts | Package managers, service managers, app installers       | Upgrade hooks may activate payloads and reload metadata, but must not stop live user daemons, session runners, mount hosts, or snapshot services. Final removal is the only stop path.                          |
 | `ah-followerd` and fleet follower payloads           | Nix, VM recipes                                                         | Fleet follower daemon and VM harnesses                   | Outside the per-user daemon handoff. Fleet followers use service-manager or VM rolling replacement; upgrades must not kill local session runners or delete payloads used by active followers.                   |
@@ -483,19 +505,18 @@ files in conventional locations, but new daemon and runner processes must be
 started through the stable launcher described in
 [Upgrade-Compatible Runtime Layout](#upgrade-compatible-runtime-layout).
 
-For native packages, `/usr/bin/ah` should become a small launcher or wrapper.
-It resolves the active payload in `/var/lib/agent-harbor/current` and then
+For native packages, `/usr/bin/ah` is a small launcher or wrapper. It resolves
+the active payload in `/var/lib/agent-harbor/current` and then
 execs `versions/<version>/bin/ah`. Package post-install hooks are responsible
 for activating the newly installed payload into `/var/lib/agent-harbor/versions`
-before asking an existing daemon to upgrade.
+before invoking `ah daemon activate-installed-version`.
 
-The `ah-fs-snapshots-daemon` systemd unit should also avoid a package-manager
-owned binary path for long-running service execution. It can use a stable
-launcher in `/usr/bin` as `ExecStart`, but that launcher must resolve to the
-activated version at service start. Package upgrades should run
-`systemctl daemon-reload` only. They must not stop or restart the service unless
-the package is being removed or the user explicitly requests a privileged
-service upgrade.
+The `ah-fs-snapshots-daemon` systemd unit avoids package-manager-owned binary
+paths for long-running service execution. It can use a stable launcher in
+`/usr/bin` as `ExecStart`, but that launcher resolves to the activated version
+at service start. Package upgrades run `systemctl daemon-reload` only. They do
+not stop or restart the service unless the package is being removed or the user
+explicitly requests a privileged service upgrade.
 
 ---
 
@@ -574,10 +595,10 @@ an Electron GUI), the Electron app serves both roles: it provides the desktop GU
 acts as the host for the system extension. This gives users a single app to install.
 
 **Hot-upgrade role:** Files under `Contents/Resources/` are the package source
-for activation. Long-running user daemons and `ah agent record` runners should
-execute from `~/Library/Application Support/Agent Harbor/versions/<version>/`,
-not directly from the app bundle. The privileged snapshot daemon should execute
-from `/Library/Application Support/Agent Harbor/privileged/versions/<version>/`
+for activation. Long-running user daemons and `ah agent record` runners execute
+from `~/Library/Application Support/Agent Harbor/versions/<version>/`, not
+directly from the app bundle. The privileged snapshot daemon executes from
+`/Library/Application Support/Agent Harbor/privileged/versions/<version>/`
 after its `install` subcommand stages that payload with root-owned permissions.
 
 The app bundle includes `sandbox-tools` under `Contents/Resources/sandbox-tools/`
@@ -608,13 +629,13 @@ interpose shims to work.
 - On macOS 15.4+ with FSKit, the filesystem extension intercepts operations at the VFS
   layer, eliminating the need for interpose shims in many (but not all) scenarios
 
-**Current state:**
+**Packaged layout:**
 
-- In the Nix flake: `sandbox-tools` is a `symlinkJoin` of the GNU packages above, and
-  `ah-binary` is wrapped with `AH_SANDBOX_TOOLS_DIR` pointing to it
-- In the DMG: electron-builder copies `nix-out/sandbox-tools/bin` and
+- The Nix flake provides `sandbox-tools` as a `symlinkJoin` of the GNU packages
+  above, and `ah-binary` is wrapped with `AH_SANDBOX_TOOLS_DIR` pointing to it.
+- The DMG copies `nix-out/sandbox-tools/bin` and
   `nix-out/sandbox-tools/lib` into `Contents/Resources/sandbox-tools/`; the
-  activation step must preserve that relative layout for runners.
+  activation step preserves that relative layout for runners.
 
 ### What Goes in the DMG vs. What's Separate
 

@@ -1,0 +1,970 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn verify_packaging_spec_describes_installed_version_activation() {
+    let mut log = TestLog::new("verify_packaging_spec_describes_installed_version_activation");
+    let packaging = read_repo("specs/Public/Packaging.md", &log);
+
+    let activation = markdown_section(&packaging, "### Installed Version Activation Model")
+        .expect("Packaging.md must have Installed Version Activation Model section");
+    writeln!(log.file, "activation_section_bytes={}", activation.len()).expect("write log");
+
+    assert_all_present(
+        "Packaging.md installed-version activation section",
+        &activation,
+        &[
+            "The package/daemon boundary is an **installed version**",
+            "Managed installed version",
+            "External immutable installed version",
+            "ah daemon activate-installed-version",
+            "--installed-version-dir <PATH>",
+            "--activation-store <PATH>",
+            "--storage-mode <managed|external-immutable>",
+            "--runtime-channel <NAME>",
+            "--version-id <ID>",
+            "--runtime-pin <PATH>",
+            "does not copy package files",
+            "responsibility of the package integration",
+        ],
+        &log,
+    );
+
+    let canonical_rows = markdown_table_after(&packaging, "### Canonical Locations", &log);
+    assert_table_headers(
+        "Packaging.md Canonical Locations",
+        &canonical_rows,
+        &[
+            "Channel",
+            "Package source",
+            "Activation store",
+            "Current launcher",
+        ],
+        &log,
+    );
+    let canonical_by_channel = table_by_first_column(&canonical_rows);
+    let expected_channels = [
+        "Nix profile/home-manager",
+        "Linux native packages",
+        "Linux AppImage",
+        "Portable tarball",
+        "macOS DMG/cask",
+        "Homebrew formula",
+        "Windows NSIS/MSI",
+        "Docker image",
+    ];
+    for channel in expected_channels {
+        assert!(
+            canonical_by_channel.contains_key(channel),
+            "Packaging.md Canonical Locations table is missing `{channel}`; rows={:?}; {}",
+            canonical_by_channel.keys().collect::<Vec<_>>(),
+            log.failure_hint()
+        );
+    }
+
+    assert_row_mentions(
+        &canonical_by_channel,
+        "Nix profile/home-manager",
+        &["/nix/store", "GC root", "Profile `bin/ah`"],
+        &log,
+    );
+    assert_row_mentions(
+        &canonical_by_channel,
+        "Linux native packages",
+        &[
+            "/usr/lib/agent-harbor/pkg/<version>/",
+            "/var/lib/agent-harbor/versions/<version>/",
+            "/usr/bin/ah",
+        ],
+        &log,
+    );
+    assert_row_mentions(
+        &canonical_by_channel,
+        "macOS DMG/cask",
+        &[
+            "/Applications/Agent Harbor.app/Contents/Resources/",
+            "Application Support/Agent Harbor/versions/<version>/",
+            "privileged/versions/<version>",
+        ],
+        &log,
+    );
+    assert_row_mentions(
+        &canonical_by_channel,
+        "Windows NSIS/MSI",
+        &[
+            "%ProgramData%\\\\Agent Harbor\\\\versions\\\\<version>\\\\",
+            "%LOCALAPPDATA%\\\\Agent Harbor\\\\versions\\\\<version>\\\\",
+            "Stable `ah.exe` launcher",
+        ],
+        &log,
+    );
+    assert_row_mentions(
+        &canonical_by_channel,
+        "Docker image",
+        &["Immutable image layer", "Not hot-upgrade capable in-place"],
+        &log,
+    );
+
+    let procedure = markdown_section(&packaging, "### Activation Procedure")
+        .expect("Packaging.md must have Activation Procedure section");
+    assert_all_present(
+        "Packaging.md Activation Procedure",
+        &procedure,
+        &[
+            "Stage the new payload",
+            "Verify signatures, checksums, executable bits, code-signing metadata",
+            "rename the staged directory into",
+            "Call `ah daemon activate-installed-version`",
+            "Leave older activation directories in place",
+        ],
+        &log,
+    );
+}
+
+#[test]
+fn verify_cli_spec_describes_activate_installed_version() {
+    let log = TestLog::new("verify_cli_spec_describes_activate_installed_version");
+    let cli = read_repo("specs/Public/CLI.md", &log);
+    let activation_area = markdown_section(&cli, "### 0) Daemon Activation and Package Hooks")
+        .expect("CLI.md must have daemon activation package-hooks section");
+    let section = markdown_section(&cli, "#### ah daemon activate-installed-version")
+        .expect("CLI.md must have ah daemon activate-installed-version section");
+
+    assert_all_present(
+        "CLI.md daemon activation area",
+        &activation_area,
+        &[
+            "package-manager-neutral",
+            "boundary",
+            "installed Agent Harbor version",
+            "activation-store metadata",
+            "handoff",
+            "does **not** understand how a package manager stages, pins, or garbage-collects",
+        ],
+        &log,
+    );
+
+    assert_all_present(
+        "CLI.md activate-installed-version section",
+        &section,
+        &[
+            "ah daemon activate-installed-version [OPTIONS]",
+            "installed Agent Harbor version",
+            "hot-upgrade handoff",
+            "DESCRIPTION",
+            "OPTIONS",
+            "ARGUMENTS",
+            "Examples",
+            "None.",
+        ],
+        &log,
+    );
+
+    let options = parse_cli_options(&section);
+    let expected_options = BTreeMap::from([
+        (
+            "--installed-version-dir",
+            vec!["<PATH>", "Complete Agent Harbor version directory"],
+        ),
+        ("--activation-store", vec!["<PATH>", "AH_ACTIVATION_STORE"]),
+        (
+            "--storage-mode",
+            vec![
+                "<managed|external-immutable>",
+                "managed",
+                "external-immutable",
+            ],
+        ),
+        ("--version-id", vec!["<ID>", "Required for", "managed"]),
+        (
+            "--runtime-channel",
+            vec![
+                "<NAME>",
+                "nix",
+                "native-linux",
+                "homebrew",
+                "macos-app",
+                "windows-msi",
+            ],
+        ),
+        (
+            "--daemon-bin",
+            vec!["<PATH>", "<installed-version-dir>/bin/ah"],
+        ),
+        ("--runtime-pin", vec!["<PATH>", "Nix", "GC root"]),
+        ("--pid-file", vec!["<PATH>", "Hidden package/test override"]),
+        (
+            "--control-sock",
+            vec!["<PATH>", "Hidden package/test override"],
+        ),
+    ]);
+
+    assert_eq!(
+        options.keys().collect::<Vec<_>>(),
+        expected_options.keys().collect::<Vec<_>>(),
+        "CLI.md activate-installed-version options drifted; parsed options={options:#?}; {}",
+        log.failure_hint()
+    );
+    for (option, required_terms) in expected_options {
+        let line = options
+            .get(option)
+            .unwrap_or_else(|| panic!("missing option `{option}`; {}", log.failure_hint()));
+        for term in required_terms {
+            assert!(
+                line.contains(term),
+                "CLI.md option `{option}` must mention `{term}`; line={line:?}; {}",
+                log.failure_hint()
+            );
+        }
+    }
+
+    assert_all_present(
+        "CLI.md examples",
+        &activation_area,
+        &[
+            "--storage-mode external-immutable",
+            "--runtime-channel nix",
+            "--runtime-pin",
+            "--storage-mode managed",
+            "--version-id 1.2.3",
+            "--runtime-channel native-linux",
+        ],
+        &log,
+    );
+}
+
+#[test]
+fn verify_current_state_gap_matrix_is_complete() {
+    let log = TestLog::new("verify_current_state_gap_matrix_is_complete");
+    let milestones = read_repo(
+        "specs/Public/Installed-Version-Activation.milestones.org",
+        &log,
+    );
+    let m0 = org_milestone_section(&milestones, "M0")
+        .expect("Installed-Version-Activation.milestones.org must contain M0");
+    assert!(
+        m0.contains(":status: completed"),
+        "M0 must be marked completed after verification passes; {}",
+        log.failure_hint()
+    );
+
+    let verification_entries = parse_verification_entries(m0);
+    let verification_names: BTreeSet<_> = verification_entries.keys().copied().collect();
+    let expected_m0_tests = BTreeSet::from([
+        "verify_packaging_spec_describes_installed_version_activation",
+        "verify_cli_spec_describes_activate_installed_version",
+        "verify_current_state_gap_matrix_is_complete",
+        "verify_every_planned_package_family_has_vm_or_container_release_gate",
+    ]);
+    assert_eq!(
+        verification_names,
+        expected_m0_tests,
+        "M0 Verification list must match the automated tests exactly; {}",
+        log.failure_hint()
+    );
+    for (name, entry) in verification_entries {
+        assert_eq!(
+            entry.status,
+            "completed",
+            "M0 verification `{name}` must be marked completed; {}",
+            log.failure_hint()
+        );
+    }
+
+    let matrix = org_table_after(m0, "Detailed survey", &log);
+    assert_table_headers(
+        "M0 current-state gap matrix",
+        &matrix,
+        &[
+            "Area",
+            "Current implementation",
+            "Existing coverage",
+            "Required gap owner",
+        ],
+        &log,
+    );
+    let matrix_by_area = table_by_first_column(&matrix);
+
+    let required_rows = [
+        MatrixRequirement {
+            area: "Generic activation CLI",
+            current_terms: &["`ah daemon activate-root`", "external immutable roots"],
+            coverage_terms: &["daemon_nix_activation.rs"],
+            owner_terms: &["M1", "`activate-installed-version`"],
+        },
+        MatrixRequirement {
+            area: "Activation store",
+            current_terms: &[
+                "staged managed versions",
+                "external immutable roots",
+                "live references",
+            ],
+            coverage_terms: &["m2_hot_upgrade_contracts.rs", "m6_cleanup_gate.rs"],
+            owner_terms: &["M1-M6", "real package managers"],
+        },
+        MatrixRequirement {
+            area: "Daemon live references",
+            current_terms: &["`ah daemon serve`", "immutable daemon live reference"],
+            coverage_terms: &["activation-store tests", "daemon handoff tests"],
+            owner_terms: &["M1", "M2-M6"],
+        },
+        MatrixRequirement {
+            area: "Session runner live references",
+            current_terms: &["`ah agent record`", "runner manifests", "live references"],
+            coverage_terms: &["runner cleanup blockers", "Nix runner GC roots"],
+            owner_terms: &["M2-M6", "real packaged runners"],
+        },
+        MatrixRequirement {
+            area: "In-repo Nix flake package",
+            current_terms: &["`nix/packages.nix`", "GC roots", "runtime metadata"],
+            coverage_terms: &["daemon_nix_activation.rs"],
+            owner_terms: &["M2", "Home Manager/NixOS/nix-darwin/nixpkgs switch flows"],
+        },
+        MatrixRequirement {
+            area: "Home Manager module",
+            current_terms: &["`nix/home-manager-module.nix`", "`activate-root`"],
+            coverage_terms: &["daemon_nix_activation.rs"],
+            owner_terms: &["M2", "Docker/Incus", "nix-darwin", "nixpkgs fork"],
+        },
+        MatrixRequirement {
+            area: "NixOS modules",
+            current_terms: &[
+                "NixOS VM tests",
+                "not an Agent Harbor hot-upgrade switch test",
+            ],
+            coverage_terms: &["`nix/nixos-modules/tests`"],
+            owner_terms: &["M2", "NixOS VM or Incus system-container switch test"],
+        },
+        MatrixRequirement {
+            area: "agent-harbor/nixpkgs fork",
+            current_terms: &[
+                "`agent-harbor` branch",
+                "`pkgs/by-name/ag/agent-harbor/package.nix`",
+                "`pkgs/by-name/ag/agent-harbor/update.sh`",
+                "`nixos/modules/services/misc/agent-harbor.nix`",
+                "`ExecStart = ${cfg.package}/bin/ah-fs-snapshots-daemon ...`",
+            ],
+            coverage_terms: &["No smooth-upgrade tests"],
+            owner_terms: &[
+                "M2",
+                "wrapper",
+                "activation command invocation",
+                "GC-root orchestration",
+            ],
+        },
+        MatrixRequirement {
+            area: "Native Linux nFPM packages",
+            current_terms: &[
+                "nFPM",
+                "/usr/lib/agent-harbor/pkg/${VERSION}",
+                "postinstall.sh",
+                "preremove.sh",
+            ],
+            coverage_terms: &[
+                "m5_platform_package_matrix.rs",
+                "scripts/verify-*-install.sh",
+            ],
+            owner_terms: &["M3", "dpkg", "rpm/dnf", "apk", "pacman"],
+        },
+        MatrixRequirement {
+            area: "Native Linux repositories and install script",
+            current_terms: &[
+                "Repository/install-script tests",
+                "install-time command availability",
+            ],
+            coverage_terms: &[
+                "scripts/verify-install-script-e2e.sh",
+                "tests/nix-install-test/docker-test.sh",
+            ],
+            owner_terms: &["M3/M6", "N to N+1 upgrades"],
+        },
+        MatrixRequirement {
+            area: "Homebrew formula",
+            current_terms: &["Cellar prefix", "does not stage an activation store"],
+            coverage_terms: &["Formula verification", "Homebrew-like roots"],
+            owner_terms: &["M4", "macOS VM or disposable host"],
+        },
+        MatrixRequirement {
+            area: "Homebrew cask and install-native path",
+            current_terms: &["cask exposes `ah-launcher`", "install/install-native.sh"],
+            coverage_terms: &["m5_platform_package_matrix.rs"],
+            owner_terms: &["M4", "LaunchAgent/LaunchDaemon evidence"],
+        },
+        MatrixRequirement {
+            area: "macOS Electron app and privileged daemon",
+            current_terms: &[
+                "electron-builder.yml",
+                "LaunchDaemon plist",
+                "ah-fs-snapshots-daemon",
+            ],
+            coverage_terms: &[
+                "m5_platform_package_matrix.rs",
+                "macOS signing/bundle Just targets",
+            ],
+            owner_terms: &["M4", "stable launchers", "root-owned activation store"],
+        },
+        MatrixRequirement {
+            area: "Windows Electron installers",
+            current_terms: &[
+                "NSIS/MSI",
+                "WinFsp",
+                "ProgramData/LocalAppData activation hook",
+            ],
+            coverage_terms: &[
+                "windows_packaging_contract_tests.rs",
+                "m5_platform_package_matrix.rs",
+            ],
+            owner_terms: &["M5", "locked EXE/DLL/model files"],
+        },
+        MatrixRequirement {
+            area: "Docker deployment",
+            current_terms: &[
+                "rolling-replacement",
+                "not an in-place hot-upgrade package family",
+            ],
+            coverage_terms: &["Docker boundary"],
+            owner_terms: &["M6", "Linux package test guests"],
+        },
+        MatrixRequirement {
+            area: "Portable/AppImage/tarball",
+            current_terms: &[
+                "Side-by-side extraction/current-pointer",
+                "outside the guarantee",
+            ],
+            coverage_terms: &["side-by-side cleanup behavior"],
+            owner_terms: &["M3/M7", "overwrite-in-place"],
+        },
+        MatrixRequirement {
+            area: "Prepared Linux guests",
+            current_terms: &[
+                "Docker install scripts",
+                "Incus",
+                "no package-upgrade guest driver",
+            ],
+            coverage_terms: &["tests/fleet-container-harness"],
+            owner_terms: &["M6", "base-image recipes", "lease/queue/quarantine"],
+        },
+        MatrixRequirement {
+            area: "Prepared macOS/Windows guests",
+            current_terms: &[
+                "nix/vm-recipes/default.nix",
+                "no smooth-upgrade VM pool harness",
+            ],
+            coverage_terms: &["VM recipe docs", "Nix outputs"],
+            owner_terms: &["M4-M6", "base snapshots", "evidence extraction"],
+        },
+        MatrixRequirement {
+            area: "Release gate",
+            current_terms: &["no single gate proves all developed package artifacts"],
+            coverage_terms: &["just test-rust", "just lint-rust", "prek run"],
+            owner_terms: &["M6/M7", "real managers/installers"],
+        },
+    ];
+
+    assert_eq!(
+        matrix_by_area.len(),
+        required_rows.len(),
+        "M0 current-state gap matrix must contain only the reviewed rows; rows={:?}; {}",
+        matrix_by_area.keys().collect::<Vec<_>>(),
+        log.failure_hint()
+    );
+    for requirement in required_rows {
+        assert_matrix_requirement(&matrix_by_area, requirement, &log);
+    }
+}
+
+#[test]
+fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
+    let log = TestLog::new("verify_every_planned_package_family_has_vm_or_container_release_gate");
+    let milestones = read_repo(
+        "specs/Public/Installed-Version-Activation.milestones.org",
+        &log,
+    );
+
+    let planned_gates = [
+        ReleaseGateRequirement {
+            family: "Nix Home Manager",
+            milestone: "M2",
+            test_name: "container_nix_home_manager_switch_preserves_live_sessions",
+            description_terms: &[
+                "Home Manager switch",
+                "Docker or Incus Linux container",
+                "live runners survive",
+            ],
+        },
+        ReleaseGateRequirement {
+            family: "NixOS system package",
+            milestone: "M2",
+            test_name: "system_nixos_rebuild_switch_preserves_live_sessions",
+            description_terms: &[
+                "nixos-rebuild switch",
+                "NixOS VM or Incus system container",
+                "without killing live sessions",
+            ],
+        },
+        ReleaseGateRequirement {
+            family: "agent-harbor/nixpkgs fork",
+            milestone: "M2",
+            test_name: "nixpkgs_package_exports_same_activation_contract",
+            description_terms: &[
+                "nixpkgs fork package",
+                "same activation behavior",
+                "in-repo flake",
+            ],
+        },
+        ReleaseGateRequirement {
+            family: "Debian native Linux",
+            milestone: "M3",
+            test_name: "container_native_linux_deb_upgrade_preserves_live_sessions",
+            description_terms: &[
+                "dpkg or apt",
+                "Ubuntu or Debian container",
+                "live sessions survive",
+            ],
+        },
+        ReleaseGateRequirement {
+            family: "RPM native Linux",
+            milestone: "M3",
+            test_name: "container_native_linux_rpm_upgrade_preserves_live_sessions",
+            description_terms: &["rpm or dnf", "Fedora-family container", "live sessions"],
+        },
+        ReleaseGateRequirement {
+            family: "APK and pacman native Linux",
+            milestone: "M3",
+            test_name: "container_native_linux_apk_and_pacman_upgrade_hooks_are_safe",
+            description_terms: &[
+                "Alpine and Arch container upgrades",
+                "activate N+1",
+                "live daemon or runner processes",
+            ],
+        },
+        ReleaseGateRequirement {
+            family: "Homebrew",
+            milestone: "M4",
+            test_name: "vm_macos_homebrew_upgrade_preserves_live_sessions",
+            description_terms: &[
+                "Homebrew formula or cask upgrade",
+                "macOS VM or dedicated macOS test host",
+                "live runners survive",
+            ],
+        },
+        ReleaseGateRequirement {
+            family: "macOS app bundle",
+            milestone: "M4",
+            test_name: "vm_macos_app_bundle_upgrade_preserves_privileged_payloads",
+            description_terms: &[
+                "app bundle",
+                "macOS VM or dedicated macOS test host",
+                "privileged activation payloads",
+            ],
+        },
+        ReleaseGateRequirement {
+            family: "Windows NSIS",
+            milestone: "M5",
+            test_name: "vm_windows_nsis_upgrade_preserves_live_sessions",
+            description_terms: &["NSIS", "Windows VM", "locked DLLs survive"],
+        },
+        ReleaseGateRequirement {
+            family: "Windows MSI",
+            milestone: "M5",
+            test_name: "vm_windows_msi_upgrade_preserves_live_sessions",
+            description_terms: &[
+                "MSI",
+                "Windows VM",
+                "Restart Manager does not terminate live work",
+            ],
+        },
+        ReleaseGateRequirement {
+            family: "Cross-package release matrix",
+            milestone: "M6",
+            test_name: "container_vm_package_upgrade_matrix_uses_real_package_managers",
+            description_terms: &[
+                "dpkg/rpm/apk/pacman/Homebrew/NSIS/MSI/Nix",
+                "local-only simulators",
+            ],
+        },
+        ReleaseGateRequirement {
+            family: "Prepared guest base artifacts",
+            milestone: "M6",
+            test_name: "prepared_guest_runs_start_from_base_artifact_and_cleanup",
+            description_terms: &[
+                "Docker image",
+                "Incus snapshot",
+                "VM snapshot",
+                "host profile",
+            ],
+        },
+    ];
+
+    for gate in planned_gates {
+        let section = org_milestone_section(&milestones, gate.milestone)
+            .unwrap_or_else(|| panic!("missing {}; {}", gate.milestone, log.failure_hint()));
+        let verifications = parse_verification_entries(section);
+        let entry = verifications.get(gate.test_name).unwrap_or_else(|| {
+            panic!(
+                "{} release gate `{}` is missing from {}; entries={:?}; {}",
+                gate.family,
+                gate.test_name,
+                gate.milestone,
+                verifications.keys().collect::<Vec<_>>(),
+                log.failure_hint()
+            )
+        });
+        for term in gate.description_terms {
+            assert!(
+                entry.description.contains(term),
+                "{} release gate `{}` must mention `{term}`; description={:?}; {}",
+                gate.family,
+                gate.test_name,
+                entry.description,
+                log.failure_hint()
+            );
+        }
+    }
+
+    let m6 = org_milestone_section(&milestones, "M6").expect("M6 must exist");
+    assert_all_present(
+        "M6 package-upgrade release-gate narrative",
+        m6,
+        &[
+            "real package artifacts installed",
+            "Docker or Incus guests",
+            "leases prepared VMs",
+            "real package managers",
+            "A package family is\n    considered hot-upgrade-capable only after its container-backed or VM-backed\n    test is passing",
+            "Local simulators remain useful",
+            "they do not satisfy this milestone's release gate",
+        ],
+        &log,
+    );
+}
+
+struct MatrixRequirement {
+    area: &'static str,
+    current_terms: &'static [&'static str],
+    coverage_terms: &'static [&'static str],
+    owner_terms: &'static [&'static str],
+}
+
+struct ReleaseGateRequirement {
+    family: &'static str,
+    milestone: &'static str,
+    test_name: &'static str,
+    description_terms: &'static [&'static str],
+}
+
+#[derive(Debug)]
+struct VerificationEntry {
+    description: String,
+    status: String,
+}
+
+fn assert_matrix_requirement(
+    matrix_by_area: &BTreeMap<String, Vec<String>>,
+    requirement: MatrixRequirement,
+    log: &TestLog,
+) {
+    let row = matrix_by_area.get(requirement.area).unwrap_or_else(|| {
+        panic!(
+            "M0 current-state gap matrix missing `{}`; rows={:?}; {}",
+            requirement.area,
+            matrix_by_area.keys().collect::<Vec<_>>(),
+            log.failure_hint()
+        )
+    });
+    assert_eq!(
+        row.len(),
+        4,
+        "matrix row `{}` must have four columns; row={row:?}; {}",
+        requirement.area,
+        log.failure_hint()
+    );
+    for term in requirement.current_terms {
+        assert!(
+            row[1].contains(term),
+            "matrix row `{}` Current implementation must mention `{term}`; row={row:?}; {}",
+            requirement.area,
+            log.failure_hint()
+        );
+    }
+    for term in requirement.coverage_terms {
+        assert!(
+            row[2].contains(term),
+            "matrix row `{}` Existing coverage must mention `{term}`; row={row:?}; {}",
+            requirement.area,
+            log.failure_hint()
+        );
+    }
+    for term in requirement.owner_terms {
+        assert!(
+            row[3].contains(term),
+            "matrix row `{}` Required gap owner must mention `{term}`; row={row:?}; {}",
+            requirement.area,
+            log.failure_hint()
+        );
+    }
+}
+
+fn assert_all_present(context: &str, content: &str, required_terms: &[&str], log: &TestLog) {
+    let normalized_content = normalize_whitespace(content);
+    for term in required_terms {
+        let normalized_term = normalize_whitespace(term);
+        assert!(
+            content.contains(term) || normalized_content.contains(&normalized_term),
+            "{context} must mention `{term}`; {}",
+            log.failure_hint()
+        );
+    }
+}
+
+fn normalize_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn assert_table_headers(context: &str, rows: &[Vec<String>], expected: &[&str], log: &TestLog) {
+    assert!(
+        !rows.is_empty(),
+        "{context} must contain a parseable table; {}",
+        log.failure_hint()
+    );
+    let headers: Vec<_> = rows[0].iter().map(String::as_str).collect();
+    assert_eq!(
+        headers,
+        expected,
+        "{context} table headers drifted; rows={rows:#?}; {}",
+        log.failure_hint()
+    );
+}
+
+fn assert_row_mentions(
+    table_by_first_column: &BTreeMap<String, Vec<String>>,
+    key: &str,
+    required_terms: &[&str],
+    log: &TestLog,
+) {
+    let row = table_by_first_column
+        .get(key)
+        .unwrap_or_else(|| panic!("missing table row `{key}`; {}", log.failure_hint()));
+    for term in required_terms {
+        assert!(
+            row.iter().any(|cell| cell.contains(term)),
+            "row `{key}` must mention `{term}`; row={row:?}; {}",
+            log.failure_hint()
+        );
+    }
+}
+
+fn markdown_section(content: &str, heading: &str) -> Option<String> {
+    let heading_level = heading.chars().take_while(|ch| *ch == '#').count();
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.iter().position(|line| line.trim() == heading)?;
+    let mut end = lines.len();
+    let mut in_fence = false;
+
+    for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+        let trimmed = line.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if lower.starts_with("#+begin_") {
+            in_fence = true;
+            continue;
+        }
+        if lower.starts_with("#+end_") {
+            in_fence = false;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        let level = trimmed.chars().take_while(|ch| *ch == '#').count();
+        if level > 0 && level <= heading_level && trimmed.chars().nth(level) == Some(' ') {
+            end = idx;
+            break;
+        }
+    }
+
+    Some(lines[start..end].join("\n"))
+}
+
+fn markdown_table_after(content: &str, heading: &str, log: &TestLog) -> Vec<Vec<String>> {
+    let section = markdown_section(content, heading).unwrap_or_else(|| {
+        panic!(
+            "missing Markdown section `{heading}`; {}",
+            log.failure_hint()
+        )
+    });
+    parse_first_table(&section)
+}
+
+fn org_table_after(content: &str, marker: &str, log: &TestLog) -> Vec<Vec<String>> {
+    let start = content
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing marker `{marker}`; {}", log.failure_hint()));
+    parse_first_table(&content[start..])
+}
+
+fn parse_first_table(content: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut in_table = false;
+    for line in content.lines() {
+        if line.trim_start().starts_with('|') {
+            in_table = true;
+            let row = split_table_row(line);
+            if row.iter().all(|cell| {
+                !cell.is_empty()
+                    && cell.chars().all(|ch| ch == '-' || ch == '+' || ch == ':' || ch == ' ')
+            }) {
+                continue;
+            }
+            rows.push(row);
+        } else if in_table && !line.trim().is_empty() {
+            break;
+        }
+    }
+    rows
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn table_by_first_column(rows: &[Vec<String>]) -> BTreeMap<String, Vec<String>> {
+    rows.iter()
+        .skip(1)
+        .map(|row| {
+            (
+                row.first().expect("table row must have first column").clone(),
+                row.clone(),
+            )
+        })
+        .collect()
+}
+
+fn parse_cli_options(section: &str) -> BTreeMap<&str, String> {
+    let option_re = Regex::new(r"^- `(?P<option>--[a-z0-9-]+)(?:\s+[^`]*)?`:").unwrap();
+    let mut options = BTreeMap::new();
+    let mut current_option: Option<&str> = None;
+    for line in section.lines() {
+        if let Some(capture) = option_re.captures(line) {
+            let option = capture.name("option").expect("option capture").as_str();
+            options.insert(option, line.to_string());
+            current_option = Some(option);
+            continue;
+        }
+
+        if line.starts_with("- `") {
+            current_option = None;
+            continue;
+        }
+
+        if let Some(option) = current_option {
+            if !line.trim().is_empty() && line.starts_with("  ") {
+                options.get_mut(option).expect("current option exists").push_str(line.trim());
+            }
+        }
+    }
+    options
+}
+
+fn org_milestone_section<'a>(content: &'a str, milestone_id: &str) -> Option<&'a str> {
+    let heading = format!("** {milestone_id}:");
+    let start = content.find(&heading)?;
+    let tail = &content[start..];
+    let end = tail.find("\n** M").filter(|idx| *idx > 0).unwrap_or(tail.len());
+    Some(&tail[..end])
+}
+
+fn parse_verification_entries(section: &str) -> BTreeMap<&str, VerificationEntry> {
+    let mut entries = BTreeMap::new();
+    let mut current_name: Option<&str> = None;
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed.strip_prefix("- test_name: ") {
+            entries.insert(
+                name,
+                VerificationEntry {
+                    description: String::new(),
+                    status: String::new(),
+                },
+            );
+            current_name = Some(name);
+            continue;
+        }
+        let Some(name) = current_name else {
+            continue;
+        };
+        if let Some(description) = trimmed.strip_prefix("description: ") {
+            entries.get_mut(name).expect("verification entry exists").description =
+                description.to_string();
+        } else if let Some(status) = trimmed.strip_prefix("status: ") {
+            entries.get_mut(name).expect("verification entry exists").status = status.to_string();
+        }
+    }
+    entries
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("crate must live under <repo>/crates/ah-status-lint")
+        .to_path_buf()
+}
+
+fn read_repo(path: &str, log: &TestLog) -> String {
+    let full = repo_root().join(path);
+    fs::read_to_string(&full)
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to read {}: {err}; {}",
+                full.display(),
+                log.failure_hint()
+            )
+        })
+        .replace("\r\n", "\n")
+}
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(test_name: &str) -> Self {
+        let log_dir = repo_root().join("target/test-logs/ah-status-lint");
+        fs::create_dir_all(&log_dir).expect("create log dir");
+        let path = log_dir.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            TEST_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create test log");
+        writeln!(file, "test_name={test_name}").expect("write test log header");
+        Self { path, file }
+    }
+
+    fn failure_hint(&self) -> String {
+        format!("full test log: {}", self.path.display())
+    }
+}

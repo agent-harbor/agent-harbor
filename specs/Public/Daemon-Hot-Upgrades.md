@@ -627,8 +627,9 @@ from that version is still alive.
 
 Package-manager-owned files are only a source payload unless the package
 manager already provides immutable side-by-side execution paths. Session
-runners should execute from the activation store or an immutable package root,
-not from files that an installer may overwrite or remove during upgrade.
+runners should execute from the activation store or an immutable
+installed-version directory, not from files that an installer may overwrite or
+remove during upgrade.
 
 The per-component policy is maintained in
 [Packaging.md](Packaging.md#packaged-component-upgrade-stance). Any component
@@ -842,21 +843,21 @@ failed solely because the daemon changed generation.
 
 - Install or activate each version into a side-by-side runtime payload.
 - Treat package-manager-owned files as package source unless the package
-  manager already provides immutable runtime roots.
+  manager already provides immutable installed-version directories.
 - Expose `ah` through a stable launcher, symlink, shim, or package-manager
   wrapper that resolves the current version at process start.
 - Keep old activation payloads until no daemon or session runner process is
   executing files from them.
 - Record active process references in runner manifests and a small install
   manifest so cleanup can be retried later.
-- Package post-install should run `ah daemon upgrade --from-package` when an
-  active daemon advertises hot-upgrade support.
+- Package activation hooks run `ah daemon activate-installed-version` after
+  the new installed-version directory is complete.
 - If the old daemon does not support hot upgrade, the installer must leave old
   runners alone and perform a regular daemon restart only when no direct
   daemon-owned sessions would be killed.
 - Package pre-remove hooks must distinguish upgrade from final uninstall and
   must not stop services or runners during upgrade.
-- Final uninstall should leave active activation payloads and user state behind
+- Final uninstall leaves active activation payloads and user state behind
   when live runners still reference them, unless the user explicitly requests a
   forced destructive uninstall.
 - The component inventory in
@@ -866,17 +867,78 @@ failed solely because the daemon changed generation.
 
 ### Nix
 
-Nix already installs immutable side-by-side store paths. The profile switch
+Nix installs immutable side-by-side store paths. The profile switch
 updates the `ah` path for new invocations while old processes continue running
-from the old store path. The hot-upgrade hook should be a best-effort
+from the old store path. The hot-upgrade hook is a best-effort
 post-switch command.
 
-Running processes are not sufficient Nix GC roots. A runner started from a Nix
-store path should create a temporary GC root for its runtime closure, record
-that root in its manifest, and remove the root on clean exit. If the root cannot
-be created, the runner should still continue but should mark its manifest as
-`gc_unpinned` so diagnostics can explain why manual `nix-collect-garbage` may
-break late helper execution for that runner.
+Running processes are not sufficient Nix GC roots. Nix's collector roots are
+store paths reachable from symlinks under the Nix GC roots tree, or indirect
+roots registered with `nix-store --add-root --indirect` (see
+<https://nix.dev/manual/nix/stable/package-management/garbage-collector-roots>).
+A runner started from a Nix store path is given an indirect temporary GC root
+by the Nix package wrapper, records that root in its manifest, and removes the
+root on clean exit. If the root cannot be recorded, the runner still continues
+but marks its manifest as
+`runtime_root_pin.status = "gc_unpinned"` with a diagnostic reason so automated
+cleanup and support tools can explain why manual `nix-collect-garbage` may break
+late helper execution for that runner.
+
+The activation store treats Nix as an external immutable installed-version
+source rather than as a copied `versions/<id>` payload. The generic activation
+command writes `current.json` with
+`source = { immutable_package_root = { channel = "nix" } }`, the absolute Nix
+store path, and activation metadata. New process starts can therefore resolve
+the current installed version without pretending that the store path is an
+activation-store version id.
+
+The `ah` binary does not have a Nix-specific activation subcommand. The
+package-manager-neutral daemon entry point is:
+
+<!-- cspell:ignore gcroots -->
+
+```text
+ah daemon activate-installed-version \
+  --installed-version-dir /nix/store/...-agent-harbor \
+  --storage-mode external-immutable \
+  --runtime-channel nix \
+  --activation-store ~/.local/state/agent-harbor/activation-store \
+  --runtime-pin ~/.local/state/agent-harbor/nix-gcroots/daemon-...
+```
+
+The Nix Home Manager module and Nix package wrapper are responsible for the
+Nix-specific orchestration around that generic command:
+
+- The activation script creates the daemon's indirect Nix GC root with
+  `nix-store --add-root --indirect` while realizing the package before calling
+  `ah daemon activate-installed-version`.
+- The package wrapper exports `AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL=nix`,
+  `AH_BIN`, `AH_NIX_STORE_BIN`, and `AH_NIX_GC_ROOTS_DIR`. `AH_BIN` keeps
+  self re-execs going through the package entry point rather than through an
+  unwrapped binary path.
+- The package wrapper creates per-runner indirect GC roots for
+  `ah agent record` invocations and passes them to the generic binary contract
+  as `AH_RUNTIME_GC_ROOT`.
+
+The generic command is safe for activation hooks:
+
+- It first validates that the installed-version directory is usable, including a
+  daemon binary that can answer `--version`, before recording it as the current
+  installed version.
+- If no daemon PID file exists, or if the PID file is stale, it exits
+  successfully after updating the current pointer.
+- If a live old daemon is present, it starts
+  `${installedVersionDir}/bin/ah daemon serve --upgrade-from <pid-file>` and
+  passes the old advertised sockets from the PID file.
+- The successor daemon receives package-manager-neutral `AH_ACTIVATION_STORE`,
+  `AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL`, and optional
+  `AH_RUNTIME_GC_ROOT` environment.
+
+The Home Manager module installs the package, runs the activation command
+during `home-manager switch`, and declares a systemd user service with
+`X-RestartIfChanged = false` so Home Manager does not stop the old daemon merely
+because the package store path changed. Nix-on-Darwin uses the same installed
+version activation contract with LaunchAgent/socket-activation semantics.
 
 ### Linux Native Packages
 
@@ -894,7 +956,7 @@ Recommended layout:
 
 For systemd-managed per-user daemon installs, package a user `.socket` and
 `.service` pair. Use socket activation for `control_sock`, `task_manager_sock`,
-and `acp_sock` where available. The `.service` `ExecStart` should call the
+and `acp_sock` where available. The `.service` `ExecStart` calls the
 stable current launcher, but old processes may keep running from old version
 paths until drained.
 
@@ -924,15 +986,15 @@ root-owned support directory:
 /Library/Application Support/Agent Harbor/privileged/current -> versions/<version>
 ```
 
-The LaunchAgent, if installed, should use launchd `Sockets` entries and must
-not use double-fork daemonization. If no LaunchAgent is installed, the existing
+The LaunchAgent uses launchd `Sockets` entries and does not use double-fork
+daemonization. If no LaunchAgent is installed, the existing
 CLI-spawned daemon path can use internal fd passing on Unix-domain sockets.
 
 The DMG/app bundle is the activation source. The install script must not
 `rm -rf` the existing `/Applications/Agent Harbor.app` as its normal upgrade
-path while active processes may still refer to files in it. It should stage the
-new app bundle, activate the CLI and privileged payloads, update the stable
-launcher, and defer old bundle cleanup.
+path while active processes may still refer to files in it. It stages the new
+app bundle, activates the CLI and privileged payloads, updates the stable
+launcher, and defers old bundle cleanup.
 
 ### Windows
 
@@ -962,12 +1024,12 @@ or update the package source, activate the new version directory, update
 Old version cleanup is deferred until no live process has an image path under
 that version directory. If cleanup still fails, the uninstaller may schedule
 cleanup using the Windows delayed move/delete mechanism, but normal upgrades
-should not require reboot.
+do not require reboot.
 
 The hot-upgrade guarantee on Windows starts after runners are launched from the
-activation store. Older packages that launched `ah agent record` directly from
-installer-owned `resources\cli\ah.exe` cannot be made fully interruption-free
-because MSI/NSIS may attempt to replace or remove that file.
+activation store. Packages that launch `ah agent record` directly from
+installer-owned `resources\cli\ah.exe` are not hot-upgrade capable because
+MSI/NSIS may attempt to replace or remove that file.
 
 Named pipe reconnect is the default Windows transport strategy. TCP REST socket
 sharing through `WSADuplicateSocket` is optional and must be capability-gated;
@@ -1018,7 +1080,8 @@ Expose metrics:
 ### M1: Protocol Skeleton
 
 - Extend the PID file schema with generation, state, and upgrade socket.
-- Add `ah daemon upgrade` and `ah daemon serve --upgrade-from`.
+- Add `ah daemon activate-installed-version` and
+  `ah daemon serve --upgrade-from`.
 - Add an upgrade socket handler with hello/version negotiation.
 - Test same-user validation, generation mismatch rejection, and rollback before
   any listener transfer.

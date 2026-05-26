@@ -1,5 +1,7 @@
 ## AH CLI — Command-Line and TUI Specification
 
+<!-- cspell:words gcroots -->
+
 ### Overview
 
 The AH CLI (`ah`) unifies local and remote workflows for launching and managing agent coding sessions. Running `ah` with no subcommands starts the TUI dashboard. Subcommands provide scriptable operations for task/session lifecycle, configuration, repository management, and developer ergonomics.
@@ -80,6 +82,91 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--experimental-features <gemini|copilot|cursor-cli|goose>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent).
 
 ### Subcommands
+
+### 0) Daemon Activation and Package Hooks
+
+Package managers and installers use a daemon activation command to publish a
+newly installed Agent Harbor version for future invocations and, when a daemon
+is already running, to request the hot-upgrade handoff. This command is a
+package-manager-neutral boundary: it understands installed Agent Harbor version
+directories, activation-store metadata, daemon PID/socket discovery, and daemon
+handoff. It does **not** understand how a package manager stages, pins, or
+garbage-collects those installed files.
+
+#### ah daemon activate-installed-version
+
+```text
+ah daemon activate-installed-version [OPTIONS]
+```
+
+DESCRIPTION
+
+Activate a complete installed Agent Harbor version and make it current for new
+daemon/session processes. If the current daemon PID file names a live old
+daemon, the command starts the new version's daemon binary with the hot-upgrade
+handoff flags and passes through the advertised sockets from the PID file. If no
+daemon is running, activation succeeds after publishing the current version.
+
+This command is intended for package activation hooks, Home Manager activation
+scripts, Homebrew post-install/upgrade hooks, app first-launch activation, and
+Windows installer/app activation helpers. It is safe to run repeatedly for the
+same installed version.
+
+OPTIONS
+
+- `--installed-version-dir <PATH>`: Complete Agent Harbor version directory to
+  activate. The directory must contain the daemon binary and every file needed
+  by future daemon/session processes.
+- `--activation-store <PATH>`: Mutable Agent Harbor activation store. Defaults
+  from `AH_ACTIVATION_STORE` when set.
+- `--storage-mode <managed|external-immutable>`: How lifecycle is owned.
+  `managed` means the directory is under the activation store and Agent Harbor
+  cleanup may remove it after live references drain. `external-immutable` means
+  a package manager owns the directory and Agent Harbor only records references.
+- `--version-id <ID>`: Stable installed-version identifier. Required for
+  `managed`; optional for `external-immutable` when the directory basename is
+  sufficient for diagnostics.
+- `--runtime-channel <NAME>`: Package channel or installer family such as
+  `nix`, `native-linux`, `homebrew`, `macos-app`, or `windows-msi`. Defaults to
+  `package`.
+- `--daemon-bin <PATH>`: Daemon-capable `ah` binary to probe and start. Defaults
+  to `<installed-version-dir>/bin/ah`.
+- `--runtime-pin <PATH>`: Optional package-manager-owned pin that keeps an
+  external immutable version alive while this daemon generation is running. Nix
+  passes an indirect GC root here; other package managers may omit it.
+- `--pid-file <PATH>`: Hidden package/test override for daemon PID discovery.
+- `--control-sock <PATH>`: Hidden package/test override when the PID file cannot
+  provide a control socket.
+
+ARGUMENTS
+
+None.
+
+Examples
+
+```bash
+# Nix/Home Manager: package manager owns the immutable store path and GC root.
+ah daemon activate-installed-version \
+  --installed-version-dir /nix/store/hash-agent-harbor \
+  --storage-mode external-immutable \
+  --runtime-channel nix \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store" \
+  --runtime-pin "$XDG_STATE_HOME/agent-harbor/nix-gcroots/daemon-hash"
+
+# Native Linux: package hook has already copied the payload into the activation store.
+ah daemon activate-installed-version \
+  --installed-version-dir /var/lib/agent-harbor/versions/1.2.3 \
+  --storage-mode managed \
+  --version-id 1.2.3 \
+  --runtime-channel native-linux \
+  --activation-store /var/lib/agent-harbor
+```
+
+Package integrations must not call this command before their installed-version
+directory is complete and validated. The command may probe executable bits and
+`ah --version`, but installer-specific checks such as package signatures,
+code-signing identities, Nix GC roots, Homebrew cleanup policy, LaunchDaemon
+installation, or MSI file-lock behavior remain the installer's responsibility.
 
 ### 1) TUI
 

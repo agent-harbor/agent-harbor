@@ -1,0 +1,651 @@
+#+TITLE: Installed Version Activation Milestones
+
+# cspell:words AppImage appdir dpkg gcroots Incus LaunchAgent LaunchDaemon LaunchServices nixpkgs nix-prefetch pacman PowerShell ProgramData qcow2 RestartIfChanged WinFsp WinRM
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review the completed M0 verification, then hand M1 to an implementation agent.
+  :last_updated: 2026-05-26
+  :current_milestone: M0
+  :executive_summary: Specs define installed-version activation; package gates use maintained Docker, Incus, VM, or host base artifacts.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make every Agent Harbor package activate side-by-side installed versions so daemon upgrades do not interrupt live sessions.
+  :related_specs: Packaging.md, CLI.md, Daemon-Hot-Upgrades.md, Daemon-Hot-Upgrade-Integration-Test-Design.md, Milestones-Files.md
+  :END:
+
+  This initiative finishes the package-facing activation layer for daemon hot
+  upgrades. The desired state is documented in the packaging, CLI, and daemon
+  hot-upgrade specs. This file records the current implementation state and the
+  path from the current `activate-root` Nix-focused implementation to the
+  package-manager-neutral `activate-installed-version` contract.
+
+  The complete build scope is:
+
+  - Generic daemon activation CLI and activation-store APIs for managed and
+    external immutable installed versions.
+  - Stable launchers, current-pointer metadata, live-reference tracking,
+    cleanup, rollback, and evidence reporting.
+  - Nix flake, Home Manager, NixOS, nix-darwin, and nixpkgs orchestration that
+    creates GC roots outside the Rust binary and calls the generic activation
+    command.
+  - Native Linux nFPM package staging, upgrade/final-removal hooks, repository
+    and install-script behavior, and container-backed package upgrade drivers.
+  - Homebrew formula/cask staging, macOS app-bundle activation, LaunchAgent and
+    privileged LaunchDaemon stable-launcher behavior, and macOS VM or
+    disposable-host package upgrade drivers.
+  - Windows stable launcher, ProgramData/LocalAppData activation stores,
+    NSIS/MSI activation hooks, locked-file cleanup behavior, and Windows VM
+    package upgrade drivers.
+  - Prepared guest artifact recipes for Docker base images, Incus
+    images/snapshots, VM base snapshots, and disposable-host profiles.
+  - A process-safe guest lease manager with queueing, heartbeat, stale-lease
+    reporting, cleanup, and quarantine behavior.
+  - A host-side package-upgrade harness, guest-side drivers, mocked LLM endpoint
+    wiring, version marker injection, and per-guest evidence collection.
+  - Release gates that require the strong integration tests in these milestones
+    before any package family can claim smooth-upgrade support.
+
+* Milestones
+
+** M0: Spec Alignment and Current-State Baseline
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+   Establish the desired installed-version activation contract in the public
+   specs and record the present implementation gaps without mixing those gaps
+   into the desired-state documents.
+
+*** Deliverables
+    - [X] Update `Packaging.md` so it describes installed-version activation as the target package contract.
+    - [X] Update `CLI.md` so it describes `ah daemon activate-installed-version` as the package-neutral activation command.
+    - [X] Update `Daemon-Hot-Upgrades.md` so Nix, native Linux, macOS, and Windows sections refer to installed versions rather than activation roots.
+    - [X] Record the current-state gap matrix in this milestone file.
+
+*** Verification
+    - test_name: verify_packaging_spec_describes_installed_version_activation
+      description: Confirms Packaging.md names the installed-version boundary, storage modes, and package responsibilities.
+      status: completed
+    - test_name: verify_cli_spec_describes_activate_installed_version
+      description: Confirms CLI.md documents the package-neutral activation command and its flags.
+      status: completed
+    - test_name: verify_current_state_gap_matrix_is_complete
+      description: Confirms this milestone file tracks each package family, installed component, existing test coverage, missing package-upgrade proof, and the milestone that owns the gap.
+      status: completed
+    - test_name: verify_every_planned_package_family_has_vm_or_container_release_gate
+      description: Confirms every package family that claims smooth upgrades has a Docker, Incus, VM, or disposable-host integration test in M2-M6.
+      status: completed
+
+*** Implementation Details
+    Current repo state at the start of this plan:
+
+    - The implemented CLI command is `ah daemon activate-root`, with flags such
+      as `--runtime-root`, `--activation-store`, `--runtime-channel`, and
+      `--runtime-gc-root`.
+    - The Nix Home Manager module on this branch calls `activate-root`, creates
+      a daemon GC root, exports Nix runtime metadata, and sets the systemd user
+      service `X-RestartIfChanged = false`.
+    - The Nix package wrapper creates per-runner GC roots for
+      `ah agent record` and exposes runtime metadata through environment
+      variables.
+    - The Rust activation-store code supports external immutable roots and
+      runner live-reference metadata, but the public naming still says
+      "root" instead of "installed version".
+    - Native Linux, Homebrew, macOS app, and Windows package hooks do not yet
+      stage and activate installed versions through the generic command.
+    - The nixpkgs fork packaging path has not yet been wired to the same
+      activation hook as the in-repo flake and Home Manager module.
+
+    Detailed survey on 2026-05-26:
+
+    | Area | Current implementation | Existing coverage | Required gap owner |
+    |------+------------------------+-------------------+--------------------|
+    | Generic activation CLI | `ah daemon activate-root` publishes external immutable roots, validates `{runtime-root}/bin/ah --version`, updates current metadata, and starts a successor daemon when a live PID file exists. It still exposes "root" and Nix-oriented flag names. | `crates/ah-cli/tests/daemon_nix_activation.rs` covers argument parsing, invalid root/binary failure, current metadata, Home Manager activation script content, and Nix wrapper behavior. | M1 renames the command and flags to `activate-installed-version`, adds storage-mode semantics, and updates tests/docs. |
+    | Activation store | `ah-activation-store` has staged managed versions, external immutable roots, current metadata, live references for daemon/runner/mount/mapped-shim/voice, cleanup refusal, and GC-root removal guards. | `m2_hot_upgrade_contracts.rs`, `m4_filesystem_upgrade_safety.rs`, `m5_platform_package_matrix.rs`, and `m6_cleanup_gate.rs` cover local activation and cleanup contracts. | M1-M6 must connect package hooks and real package managers to these APIs instead of using direct test staging. |
+    | Daemon live references | `ah daemon serve` records an immutable daemon live reference when `AH_ACTIVATION_STORE` and runtime-root environment are present. Runtime naming remains in env vars and logs. | CLI and activation-store tests cover reference creation/removal indirectly; daemon handoff tests cover successor adoption in the existing hot-upgrade campaign. | M1 renames public terms where possible; M2-M6 prove package launchers provide the env needed in production installs. |
+    | Session runner live references | `ah agent record` writes runner manifests and records runner live references with runtime root, channel, version, and optional GC root. | `crates/ah-tui/src/record.rs` has regression coverage for manifest failure paths; activation-store tests cover runner cleanup blockers and Nix runner GC roots. | M2-M6 must prove real packaged runners keep old payloads pinned while new sessions use the activated version. |
+    | In-repo Nix flake package | `nix/packages.nix` wraps `ah` to export Nix runtime metadata and create per-runner indirect GC roots before `ah agent record`. | `daemon_nix_activation.rs` inspects wrapper text and runner GC-root intent. | M2 must switch to the generic command and run real Home Manager/NixOS/nix-darwin/nixpkgs switch flows. |
+    | Home Manager module | `nix/home-manager-module.nix` installs the package, creates a daemon GC root, calls `activate-root`, and sets `X-RestartIfChanged = false` for the Linux systemd user service. Darwin daemon management is explicitly unsupported. | `daemon_nix_activation.rs` evaluates the module and asserts the activation script content. | M2 must add real switch tests in Docker/Incus or NixOS VMs, add nix-darwin activation, and port the contract to the nixpkgs fork. |
+    | NixOS modules | Existing flake exports service modules and NixOS VM tests for other services, but not an Agent Harbor hot-upgrade switch test. | `nix/nixos-modules/tests` shows the NixOS VM-test pattern. | M2 must add a NixOS VM or Incus system-container switch test that proves no live user daemon/session interruption. |
+    | agent-harbor/nixpkgs fork | The `agent-harbor` branch contains `pkgs/by-name/ag/agent-harbor/package.nix`, `pkgs/by-name/ag/agent-harbor/update.sh`, and `nixos/modules/services/misc/agent-harbor.nix`. The package installs release tarball binaries directly into `$out/bin` for `x86_64-linux`; the NixOS module manages only the root snapshot daemon socket/service with `ExecStart = ${cfg.package}/bin/ah-fs-snapshots-daemon ...`. | No smooth-upgrade tests are wired from this repository to that fork yet. | M2 must port the wrapper, activation command invocation, GC-root orchestration, and switch tests to the fork before nixpkgs users can get graceful upgrades from a normal update. |
+    | Native Linux nFPM packages | nFPM manifests install stable launchers in `/usr/bin` and versioned package source under `/usr/lib/agent-harbor/pkg/${VERSION}`. `postinstall.sh` only reloads systemd; `preremove.sh` avoids stopping the snapshot daemon on upgrade and stops it on final removal. No hook stages `/var/lib/agent-harbor/versions/<version>` or calls activation. | `m5_platform_package_matrix.rs` checks file layout and launcher fallback; `m2`/`m4` check lifecycle scripts do not stop services on upgrade. `scripts/verify-*-install.sh` smoke-test installs in Docker. | M3 must implement managed activation hooks and package-manager upgrade tests for dpkg, rpm/dnf, apk, and pacman. |
+    | Native Linux repositories and install script | Repository/install-script tests already install built packages in distro containers, but they only prove install-time command availability and WebUI smoke paths. | `scripts/verify-install-script-e2e.sh` and `tests/nix-install-test/docker-test.sh` provide container execution patterns. | M3/M6 must extend those flows to N to N+1 upgrades with real daemon/runners and activation evidence. |
+    | Homebrew formula | `packaging/homebrew/agent-harbor.rb` installs binaries directly into the Cellar prefix and generates completions. It does not stage an activation store, install a stable launcher, or pin old Cellar payloads. | Formula verification exists as a Just target, but current hot-upgrade coverage is only local cleanup simulation for Homebrew-like roots. | M4 must make formula upgrades activation-store aware and prove them in a macOS VM or disposable host. |
+    | Homebrew cask and install-native path | The cask exposes `ah-launcher`; `install/install-native.sh` moves the old app bundle aside and symlinks `/usr/local/bin/ah` to the launcher. Neither path activates user and privileged payloads yet. | `m5_platform_package_matrix.rs` checks the launcher is exposed and old app bundles are moved aside. | M4 must add user/privileged activation and app/cask upgrade tests with LaunchAgent/LaunchDaemon evidence. |
+    | macOS Electron app and privileged daemon | `electron-builder.yml` bundles `ah-launcher`, `ah`, `ah-lib`, sandbox tools, `ah-fs-snapshots-daemon`, `llm-api-proxy`, FSKit extension, and a LaunchDaemon plist. The LaunchDaemon plist still points at `/Applications/Agent Harbor.app/.../ah-fs-snapshots-daemon`. | `m5_platform_package_matrix.rs` checks payload inclusion and side-by-side cleanup simulation; macOS signing/bundle Just targets verify packaging shape. | M4 must point services at stable launchers and stage privileged payloads into a root-owned activation store. |
+    | Windows Electron installers | `electron-builder.yml` bundles Windows CLI resources, WinFsp host, interpose DLL, and voice assets. NSIS/MSI have WinFsp prerequisite checks. There is no stable Windows launcher or ProgramData/LocalAppData activation hook. | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` and `m5_platform_package_matrix.rs` cover static payload and WinFsp contracts plus locked-file cleanup simulation. | M5 must implement launcher/staging/hooks and run real NSIS/MSI VM upgrade tests with locked EXE/DLL/model files. |
+    | Docker deployment | Docker is documented as a rolling-replacement path, not an in-place hot-upgrade package family. | `m5_platform_package_matrix.rs` asserts the Docker boundary in specs and compose docs. | M6 must keep Docker out of the in-place hot-upgrade claim while using Docker containers as Linux package test guests. |
+    | Portable/AppImage/tarball | Side-by-side extraction/current-pointer semantics are specified; same-path overwrite is explicitly outside the guarantee. | `m5_platform_package_matrix.rs` simulates portable/AppImage side-by-side cleanup behavior. | M3/M7 must ensure docs and release gates do not claim safety for overwrite-in-place usage. |
+    | Prepared Linux guests | Existing Docker install scripts and `tests/fleet-container-harness` provide starting points. Incus has a profile, but there is no package-upgrade guest driver or lease manager. | `scripts/verify-*-install.sh`, `scripts/verify-install-script-e2e.sh`, `tests/nix-install-test/docker-test.sh`, and `tests/fleet-container-harness` are available patterns. | M6 must build base-image recipes, guest drivers, evidence collection, and lease/queue/quarantine behavior. |
+    | Prepared macOS/Windows guests | `nix/vm-recipes/default.nix` has macOS and Windows run recipes and base-image inputs; `tests/vm-enforcement` checks host QEMU/KVM capability. There is no smooth-upgrade VM pool harness. | VM recipe docs and current Nix outputs provide image/run-script scaffolding. | M4-M6 must add maintained base snapshots, lease management, guest drivers, and evidence extraction. |
+    | Release gate | Local contract tests are substantial, but no single gate proves all developed package artifacts can upgrade under realistic multi-session load. | `just test-rust`, `just lint-rust`, and `prek run` are the normal repository gates; package install smoke scripts are separate. | M6/M7 must add mandatory package-family gates that run real managers/installers and fail packages lacking evidence. |
+
+*** Key Source Files
+    - specs/Public/Packaging.md - Desired package activation layout and component upgrade stance.
+    - specs/Public/CLI.md - Desired CLI contract for package activation hooks.
+    - specs/Public/Daemon-Hot-Upgrades.md - Desired daemon handoff, runner adoption, and platform upgrade behavior.
+    - specs/Public/Installed-Version-Activation.milestones.org - Current-state and execution plan for this activation layer.
+    - crates/ah-cli/src/daemon.rs - Current implementation of `ah daemon activate-root`.
+    - crates/ah-cli/tests/daemon_nix_activation.rs - Current activation command, Home Manager, and Nix wrapper tests.
+    - crates/ah-activation-store/tests - Current local hot-upgrade, package contract, filesystem, and cleanup tests.
+    - crates/ah-tui/src/record.rs - Current runner manifest and live-reference pinning implementation.
+    - nix/home-manager-module.nix - Current in-repo Home Manager activation hook.
+    - nix/packages.nix - Current in-repo Nix package wrapper and runner GC-root hook.
+    - packaging/nfpm - Current native Linux manifests, launchers, and lifecycle scripts.
+    - packaging/homebrew - Current Homebrew formula and cask.
+    - electron-app/electron-builder.yml - Current macOS and Windows Electron package payloads.
+    - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
+    - nix/vm-recipes/default.nix - Existing VM recipe outputs for prepared macOS, Windows, and Linux guests.
+
+*** Outstanding Tasks
+    - [X] Run focused documentation and milestone validation.
+    - [X] Add the M0 automated spec-verification tests.
+    - [X] Update this milestone file after M0 verification passed.
+    - [ ] Hand M1 to an implementation agent after M0 verification passes.
+
+** M1: Rename Generic Activation CLI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Rename the public activation command from `activate-root` to
+   `activate-installed-version` and make the flag names match the desired
+   installed-version model. Keep any compatibility alias explicit, temporary,
+   and tested if package migration requires it.
+
+*** Deliverables
+    - [ ] Add `ah daemon activate-installed-version`.
+    - [ ] Replace `--runtime-root` with `--installed-version-dir`.
+    - [ ] Add explicit `--storage-mode <managed|external-immutable>`.
+    - [ ] Preserve package-manager-neutral daemon handoff behavior.
+    - [ ] Update help text, CLI docs, tests, and Nix callers.
+
+*** Verification
+    - test_name: daemon_activate_installed_version_cli_parses_contract_flags
+      description: Verifies the new command accepts the documented installed-version activation flags.
+      status: pending
+    - test_name: daemon_activate_installed_version_rejects_invalid_payload
+      description: Verifies activation fails before publishing current metadata when the installed version is incomplete.
+      status: pending
+    - test_name: daemon_activate_installed_version_external_immutable_updates_current
+      description: Verifies Nix-style immutable store paths are published as current without copying package files.
+      status: pending
+    - test_name: daemon_activate_installed_version_managed_updates_current_version
+      description: Verifies managed activation-store versions are published atomically and retain live-reference safety.
+      status: pending
+
+*** Implementation Details
+    The current code path can be renamed without changing the underlying
+    activation-store data model. The implementation must update public Clap
+    help, tests that inspect the Home Manager activation script, and any
+    environment names that unnecessarily expose "root" terminology.
+
+*** Key Source Files
+    - crates/ah-cli/src/daemon.rs - CLI parser and activation handoff implementation.
+    - crates/ah-cli/tests/daemon_nix_activation.rs - Current Nix activation CLI and module tests.
+    - crates/ah-activation-store/src/lib.rs - Activation-store current metadata and live-reference model.
+    - nix/home-manager-module.nix - Home Manager activation command invocation.
+    - nix/packages.nix - Package wrapper environment and runner runtime pinning.
+
+*** Outstanding Tasks
+    - [ ] Decide whether a hidden `activate-root` alias is required for one release.
+    - [ ] Rename tests so their names reflect installed-version activation.
+    - [ ] Run the focused CLI and activation-store test packages.
+
+** M2: Complete Nix Flake, Home Manager, NixOS, Darwin, and nixpkgs Activation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Make the simple end-user Nix path work from a normal flake input bump,
+   `home-manager switch`, `nixos-rebuild switch`, or Darwin switch without
+   embedding Nix-specific behavior in the `ah` binary.
+
+*** Deliverables
+    - [ ] Update the in-repo flake and Home Manager module to call `activate-installed-version`.
+    - [ ] Ensure package wrappers create daemon and runner GC roots outside the Rust binary.
+    - [ ] Add NixOS user-service activation wiring where Agent Harbor is managed system-wide.
+    - [ ] Add nix-darwin LaunchAgent activation wiring with the same generic CLI command.
+    - [ ] Port the activation contract to the agent-harbor/nixpkgs fork package.
+    - [ ] Add container-backed Home Manager switch tests and NixOS VM or Incus system-container switch tests.
+
+*** Verification
+    - test_name: home_manager_module_orchestrates_nix_activate_installed_version
+      description: Evaluates the Home Manager module and verifies it creates a GC root before calling the generic activation command.
+      status: pending
+    - test_name: nix_wrapper_creates_runner_runtime_pin
+      description: Verifies `ah agent record` launched from the wrapper gets a runner GC root and records it in the manifest.
+      status: pending
+    - test_name: nixos_module_switch_does_not_restart_live_user_daemon
+      description: Verifies the NixOS service configuration does not stop the live user daemon just because the package path changed.
+      status: pending
+    - test_name: container_nix_home_manager_switch_preserves_live_sessions
+      description: Runs Home Manager switch from version N to N+1 inside a Docker or Incus Linux container and verifies live runners survive while new sessions use N+1.
+      status: pending
+    - test_name: system_nixos_rebuild_switch_preserves_live_sessions
+      description: Runs `nixos-rebuild switch` in a NixOS VM or Incus system container and verifies daemon activation without killing live sessions.
+      status: pending
+    - test_name: nixpkgs_package_exports_same_activation_contract
+      description: Verifies the nixpkgs fork package and module expose the same activation behavior as the in-repo flake.
+      status: pending
+
+*** Implementation Details
+    Current Nix support is the strongest path but is not yet complete. The
+    in-repo Home Manager module and wrapper exist on this branch, but they use
+    `activate-root`. The nixpkgs fork is outside this repository and needs a
+    corresponding package/module update after the generic contract is renamed.
+
+    The Home Manager test can run in a Docker or Incus Linux container with a
+    writable fake home and real Nix profile state. The NixOS service-manager
+    path needs either a NixOS VM or an Incus system container that can run
+    systemd. Both paths install version N through the same flake or nixpkgs
+    package path an end user uses, start the daemon and multiple
+    `ah agent record` sessions against a mocked LLM endpoint, then execute a
+    normal switch to version N+1. The guest-side driver records daemon PIDs,
+    runner manifests, Nix GC roots, service-manager events, and current-version
+    metadata before copying the evidence directory back to the host.
+
+*** Key Source Files
+    - flake.nix - Public flake outputs consumed by end-user dotfiles.
+    - nix/packages.nix - Nix package wrapper and runtime metadata.
+    - nix/home-manager-module.nix - Home Manager switch activation.
+    - nix/nixos-modules.nix - System-level NixOS service integration.
+    - tests/nix-install-test/docker-test.sh - Existing Nix install container pattern.
+    - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
+    - nix/nixos-modules/tests - Existing NixOS VM-test pattern.
+    - nix/vm-recipes/default.nix - Reusable Ubuntu, macOS, and Windows VM recipes.
+    - agent-harbor/nixpkgs fork `agent-harbor` branch:
+      `pkgs/by-name/ag/agent-harbor/package.nix`,
+      `pkgs/by-name/ag/agent-harbor/update.sh`, and
+      `nixos/modules/services/misc/agent-harbor.nix` - External nixpkgs package
+      and module update targets.
+
+*** Outstanding Tasks
+    - [X] Identify the exact nixpkgs fork paths and add them to the verification plan.
+    - [ ] Add local evaluation tests for Home Manager, NixOS, and Darwin activation scripts.
+    - [ ] Add container or VM tests that run real switch commands rather than only evaluating Nix modules.
+    - [ ] Validate against the user's local dotfiles workflow once tests pass.
+
+** M3: Native Linux Package Activation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Wire DEB, RPM, APK, Arch, AppImage, and tarball packaging to managed
+   installed-version activation without stopping live user daemons or session
+   runners during upgrades.
+
+*** Deliverables
+    - [ ] Stage native package payloads into `/var/lib/agent-harbor/versions/<version>`.
+    - [ ] Add stable `/usr/bin/ah` launcher behavior that resolves the activation store current pointer.
+    - [ ] Update nFPM lifecycle hooks to distinguish upgrade from final removal for every native format.
+    - [ ] Ensure `ah-fs-snapshots-daemon` upgrade does not interrupt live sessions.
+    - [ ] Add cleanup commands that refuse live versions and print blocking references.
+    - [ ] Add container-backed package-manager tests for dpkg, rpm, apk, and pacman packages.
+
+*** Verification
+    - test_name: native_linux_postinstall_stages_and_activates_installed_version
+      description: Builds a native package, runs its post-install hook, and verifies the managed activation store is current.
+      status: pending
+    - test_name: native_linux_upgrade_does_not_stop_daemon_or_runners
+      description: Executes an upgrade with live daemon and runner processes and verifies they continue running.
+      status: pending
+    - test_name: native_linux_launcher_resolves_activation_store_current
+      description: Verifies new invocations go through the stable launcher to the activated version.
+      status: pending
+    - test_name: native_linux_final_remove_preserves_live_activation_payloads
+      description: Verifies final removal leaves live referenced versions in place unless explicitly forced.
+      status: pending
+    - test_name: container_native_linux_deb_upgrade_preserves_live_sessions
+      description: Installs version N with dpkg or apt in an Ubuntu or Debian container, upgrades to N+1, and verifies live sessions survive.
+      status: pending
+    - test_name: container_native_linux_rpm_upgrade_preserves_live_sessions
+      description: Installs version N with rpm or dnf in a Fedora-family container, upgrades to N+1, and verifies package scripts do not stop live sessions.
+      status: pending
+    - test_name: container_native_linux_apk_and_pacman_upgrade_hooks_are_safe
+      description: Runs Alpine and Arch container upgrades and verifies upgrade hooks activate N+1 without stopping live daemon or runner processes.
+      status: pending
+
+*** Implementation Details
+    Native Linux packaging currently installs package-owned files and has only
+    partial upgrade-safe behavior. The desired path is managed activation-store
+    staging plus package hooks that invoke the generic activation command.
+
+    Local hook simulations are kept as fast unit-level package contract tests.
+    The Linux release proof extends the existing container package-verification
+    practice used by `just verify-deb`, `just verify-rpm`, `just verify-arch`,
+    `just verify-alpine`, repository verification, and install-script E2E
+    tests. Each disposable Docker or Incus container receives two built
+    packages with deterministic version markers, installs N, starts real
+    daemon/session processes, upgrades through the package manager to N+1, then
+    exports logs proving old runners stayed on N and new sessions started on
+    N+1. Incus system containers are used for Linux cases that require systemd
+    or a stronger service-manager boundary than a plain Docker container
+    provides.
+
+*** Key Source Files
+    - packaging/nfpm/agent-harbor.yaml - Full native Linux package manifest and lifecycle hooks.
+    - packaging/nfpm/agent-harbor-cli.yaml - CLI package manifest.
+    - packaging/nfpm/agent-harbor-fs.yaml - AgentFS package manifest.
+    - packaging/nfpm/scripts - Native package hook scripts.
+    - install/install.sh - Direct install path that must follow the same activation model.
+    - scripts/verify-deb-install.sh - Existing Debian package container verification.
+    - scripts/verify-rpm-install.sh - Existing RPM package container verification.
+    - scripts/verify-alpine-install.sh - Existing Alpine package container verification.
+    - scripts/verify-arch-install.sh - Existing Arch package container verification.
+    - scripts/verify-install-script-e2e.sh - Existing install-script container E2E entry point.
+    - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
+
+*** Outstanding Tasks
+    - [ ] Audit every nFPM hook for upgrade versus final-removal semantics.
+    - [ ] Add package-build fixtures that can run lifecycle hooks locally.
+    - [ ] Add guest-side container drivers for package install, upgrade, evidence capture, and cleanup assertions.
+    - [ ] Add realistic multi-session upgrade tests using only a mocked LLM server.
+
+** M4: Homebrew and macOS App Activation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Make Homebrew, DMG, app-bundle, LaunchAgent, and privileged LaunchDaemon
+   upgrades activate versioned payloads without deleting files used by active
+   daemons, runners, or helper services.
+
+*** Deliverables
+    - [ ] Update the Homebrew formula and cask to stage or pin installed versions.
+    - [ ] Materialize app-bundle CLI runtime files into the user activation store.
+    - [ ] Materialize privileged helper payloads into the root-owned activation store.
+    - [ ] Point LaunchAgent and LaunchDaemon jobs at stable launchers.
+    - [ ] Defer app-bundle and old payload cleanup until live references drain.
+    - [ ] Add VM-backed or dedicated-host macOS package upgrade tests for Homebrew and app-bundle paths.
+
+*** Verification
+    - test_name: homebrew_formula_uses_activation_store_launcher
+      description: Verifies Homebrew upgrades publish a new installed version without depending on old Cellar files staying present.
+      status: pending
+    - test_name: macos_app_stages_user_and_privileged_installed_versions
+      description: Verifies the app installer stages user and privileged payloads before activation.
+      status: pending
+    - test_name: macos_launchd_services_use_stable_launchers
+      description: Verifies LaunchAgent and LaunchDaemon definitions execute stable launchers rather than versioned app-bundle paths.
+      status: pending
+    - test_name: macos_upgrade_preserves_live_runner_payloads
+      description: Verifies live macOS sessions survive app or Homebrew upgrades while new sessions use the activated version.
+      status: pending
+    - test_name: vm_macos_homebrew_upgrade_preserves_live_sessions
+      description: Runs a Homebrew formula or cask upgrade in a macOS VM or dedicated macOS test host and verifies live runners survive.
+      status: pending
+    - test_name: vm_macos_app_bundle_upgrade_preserves_privileged_payloads
+      description: Replaces the app bundle in a macOS VM or dedicated macOS test host and verifies user and privileged activation payloads remain safe.
+      status: pending
+
+*** Implementation Details
+    Current Homebrew and macOS packaging does not yet fully separate package
+    sources from long-lived runtime payloads. macOS also has a privileged helper
+    path that is intentionally outside the per-user daemon handoff and needs a
+    separate rolling-restart stance.
+
+    The macOS package proof runs on a prepared macOS VM leased from the test
+    pool when available, or on a dedicated disposable macOS test host with
+    equivalent snapshot/restore isolation when VM execution is unavailable. The
+    leased VM is restored to its maintained base snapshot before and after the
+    run. The guest driver installs version N through Homebrew or the app bundle
+    path, starts live sessions and the privileged helper path, applies the
+    version N+1 upgrade, and exports LaunchAgent, LaunchDaemon, process image,
+    activation-store, and cleanup evidence.
+
+*** Key Source Files
+    - packaging/homebrew/agent-harbor.rb - Homebrew formula.
+    - packaging/homebrew/agent-harbor.rb.cask - Homebrew cask.
+    - electron-app/electron-builder.yml - macOS app packaging source.
+    - macos - Native macOS app, FSKit, and privileged helper packaging.
+    - specs/Public/Packaging.md - Target macOS filesystem layout.
+    - nix/vm-recipes/default.nix - macOS VM recipes where the host can run them.
+
+*** Outstanding Tasks
+    - [ ] Inventory every macOS installed file that can be mapped by a live process.
+    - [ ] Define LaunchAgent socket activation behavior for daemon generations.
+    - [ ] Add macOS package-upgrade tests that run in a VM or a documented disposable host profile.
+
+** M5: Windows Installer Activation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Make NSIS/MSI upgrades use versioned activation-store payloads so running
+   executables, DLLs, voice runtimes, WinFsp hosts, and session runners are not
+   replaced in place.
+
+*** Deliverables
+    - [ ] Add a stable Windows `ah.exe` launcher that reads activation-store `current.json`.
+    - [ ] Stage per-machine installs under `%ProgramData%\Agent Harbor\versions\<version>`.
+    - [ ] Stage per-user installs under `%LOCALAPPDATA%\Agent Harbor\versions\<version>`.
+    - [ ] Activate new versions after installer file validation and before daemon handoff.
+    - [ ] Defer cleanup of locked old versions without requiring reboot for normal upgrades.
+    - [ ] Add Windows VM installer upgrade tests for NSIS and MSI packages.
+
+*** Verification
+    - test_name: windows_installer_stages_activation_store_payload
+      description: Verifies NSIS/MSI payloads are staged under ProgramData or LocalAppData before activation.
+      status: pending
+    - test_name: windows_stable_launcher_resolves_current_json
+      description: Verifies the stable launcher starts the activated version rather than installer-owned resources.
+      status: pending
+    - test_name: windows_upgrade_preserves_locked_runner_payloads
+      description: Verifies live runner executables and DLLs remain usable across a package upgrade.
+      status: pending
+    - test_name: windows_restart_manager_does_not_define_hot_upgrade_safety
+      description: Verifies the installer does not rely on Restart Manager shutdown behavior for session preservation.
+      status: pending
+    - test_name: vm_windows_nsis_upgrade_preserves_live_sessions
+      description: Installs version N with NSIS in a Windows VM, upgrades to N+1, and verifies live runners and locked DLLs survive.
+      status: pending
+    - test_name: vm_windows_msi_upgrade_preserves_live_sessions
+      description: Installs version N with MSI in a Windows VM, upgrades to N+1, and verifies Restart Manager does not terminate live work.
+      status: pending
+
+*** Implementation Details
+    Current Windows packaging includes important recently merged work, but the
+    hot-upgrade model still needs a stable launcher and activation-store
+    staging. The package must assume executable and DLL files in use cannot be
+    overwritten or removed during a smooth upgrade.
+
+    The Windows package proof leases a prepared Windows VM with SSH or WinRM
+    from the test pool, restores it to the maintained base snapshot, installs
+    version N silently, starts multiple sessions plus locked file and mapped DLL
+    probes, runs the NSIS or MSI upgrade to N+1, and then uses PowerShell
+    evidence collection to prove old processes remain alive, old payload files
+    are unchanged, `current.json` points to N+1, and new sessions launch from
+    N+1. The harness restores the VM to the base snapshot before releasing the
+    lease.
+
+*** Key Source Files
+    - electron-app/electron-builder.yml - Windows NSIS packaging source.
+    - packaging/windows - Windows installer scripts and helper assets.
+    - crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs - Existing Windows packaging contract coverage.
+    - specs/Public/Packaging.md - Target Windows activation layout.
+    - nix/vm-recipes/default.nix - Windows VM run recipe and image inputs.
+
+*** Outstanding Tasks
+    - [ ] Locate or add the Windows stable launcher crate.
+    - [ ] Extend Windows packaging tests to include locked-file upgrade scenarios.
+    - [ ] Add VM guest driver scripts for silent NSIS/MSI install, upgrade, and evidence collection.
+    - [ ] Add cleanup tests for old activation-store versions.
+
+** M6: Container and VM Cross-Package Upgrade E2E
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M3 M4 M5
+   :END:
+
+   Prove the package activation design with real package artifacts installed
+   and upgraded inside disposable containers or VMs. Linux package formats run
+   in Docker or Incus containers by default; macOS and Windows run in VMs or
+   dedicated disposable hosts. Only the LLM server is mocked; package managers,
+   service managers, launchers, daemon, runners, and cleanup run as they do in
+   production.
+
+*** Deliverables
+    - [ ] Build a host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
+    - [ ] Build guest-side drivers for Linux containers, NixOS system tests, macOS, and Windows package install/upgrade flows.
+    - [ ] Build a process-safe guest lease manager that queues when all matching prepared environments are busy.
+    - [ ] Build Docker base-image, Incus base-snapshot, VM base-snapshot, and disposable-host validation recipes as separately maintained artifacts.
+    - [ ] Produce version N and N+1 package artifacts with deterministic version markers.
+    - [ ] Exercise Nix, native Linux, Homebrew/macOS, and Windows package activation paths through their real package managers.
+    - [ ] Keep old `ah agent record` runners alive while activating a new version.
+    - [ ] Verify new sessions use the new installed version after activation.
+    - [ ] Verify cleanup refuses live old versions and succeeds after runners exit.
+    - [ ] Export per-guest evidence directories and compact host-side failure summaries.
+
+*** Verification
+    - test_name: container_vm_package_upgrade_matrix_keeps_multi_session_workload_alive
+      description: Runs the supported container/VM package upgrade matrix and verifies old live runners complete across every enabled package family.
+      status: pending
+    - test_name: container_vm_package_upgrade_matrix_new_sessions_use_activated_version
+      description: Verifies sessions started after each VM package upgrade execute from the N+1 installed version.
+      status: pending
+    - test_name: container_vm_package_upgrade_matrix_cleanup_refuses_live_old_versions
+      description: Verifies cleanup in each guest retains old versions with live daemon, runner, mount, or mapped-file references.
+      status: pending
+    - test_name: container_vm_package_upgrade_matrix_rollback_preserves_old_generation
+      description: Fault-injects activation or successor-daemon failure in container/VM package flows and verifies the old generation remains usable.
+      status: pending
+    - test_name: container_vm_package_upgrade_matrix_uses_real_package_managers
+      description: Fails if the matrix replaces dpkg/rpm/apk/pacman/Homebrew/NSIS/MSI/Nix switch commands with local-only simulators.
+      status: pending
+    - test_name: prepared_guest_leases_are_exclusive_and_queue_when_busy
+      description: Verifies concurrent tests cannot use the same mutable prepared guest and wait for another matching guest or a released lease.
+      status: pending
+    - test_name: prepared_guest_runs_start_from_base_artifact_and_cleanup
+      description: Verifies each package test starts from the maintained Docker image, Incus snapshot, VM snapshot, or host profile and cleans it up before releasing the lease.
+      status: pending
+    - test_name: prepared_guest_base_recipe_validates_agent_harbor_dev_prereqs
+      description: Verifies base artifact recipes install and validate the platform prerequisites needed for Agent Harbor package upgrade tests.
+      status: pending
+    - test_name: package_upgrade_evidence_bundle_contains_required_artifacts
+      description: Verifies each guest run exports process paths, runner manifests, service-manager logs, package-manager logs, current pointer history, and decoded session events.
+      status: pending
+
+*** Implementation Details
+    The existing hot-upgrade campaign already introduced strong integration
+    tests for activation-store contracts and runner references. This milestone
+    raises the level to package-manager orchestration and production-like
+    multi-session scenarios.
+
+    The harness has a host controller, a prepared-guest lease manager, base
+    artifact recipes, and a guest driver. The host controller builds package
+    artifacts for N and N+1, starts clean Docker or Incus guests from maintained
+    base images/snapshots for Linux package tests, leases prepared VMs for
+    macOS and Windows tests, copies artifacts and a scenario bundle into the
+    guest, starts the mocked LLM endpoint, and invokes the guest driver through
+    the environment's normal execution channel. Linux Docker guests can use
+    `docker exec`; Incus and VM guests use SSH; Windows guests use SSH, WinRM,
+    or PowerShell remoting. The guest driver installs N with the native package
+    manager, starts the daemon and multiple real sessions, runs the
+    package-manager upgrade to N+1, starts one post-upgrade session, runs
+    cleanup assertions, and writes an evidence directory containing process
+    paths, runner manifests, service-manager logs, package-manager logs,
+    current pointer history, and decoded session events.
+
+    Tests start from prepared base artifacts instead of provisioning the
+    environment during each test. Docker uses maintained base images. Incus uses
+    maintained images or snapshots. VMs use named base snapshots. A test must
+    acquire a slot or exclusive lease, start or restore the guest from the base
+    artifact, run the guest driver, collect evidence, destroy or restore the
+    guest, and only then release the lease. When every matching mutable guest is
+    busy, a concurrent test waits for a lease; it does not start another run on
+    an already leased guest. Failed cleanup marks the guest quarantined rather
+    than releasing it to later tests.
+
+    Base artifacts are maintained by separate recipes. They are not incidental
+    output from the package-upgrade test. The recipes need their own validation
+    because OS updates, package-manager behavior, language runtimes, signing
+    requirements, and Agent Harbor development dependencies change over time.
+
+    Local simulators remain useful for fast feedback and negative tests, but
+    they do not satisfy this milestone's release gate. A package family is
+    considered hot-upgrade-capable only after its container-backed or VM-backed
+    test is passing, or the package is explicitly documented as outside the
+    uninterrupted-upgrade guarantee.
+
+*** Key Source Files
+    - specs/Public/Daemon-Hot-Upgrade-Integration-Test-Design.md - Existing production-like test design.
+    - specs/Public/VM-Recipes-for-Multi-OS-Testing.md - VM recipe architecture and host capabilities.
+    - Justfile - Existing Linux package build and container verification targets.
+    - scripts/verify-*-install.sh - Existing Linux package container verification scripts.
+    - scripts/verify-*-repo.sh - Existing Linux repository container verification scripts.
+    - tests/fleet-container-harness - Existing Docker and Incus harness patterns.
+    - nix/vm-recipes/default.nix - Existing Linux, macOS, and Windows VM recipes.
+    - tests/unified-e2e - Unified E2E harness inspiration and reusable patterns.
+    - tests/e2e-tests/acp-client-runs-scenario - Existing real-process scenario harness.
+    - tests/vm-enforcement - Existing QEMU/KVM capability checks.
+    - crates/ah-activation-store/tests - Activation-store contract tests.
+    - crates/ah-cli/tests - Daemon activation and Nix activation tests.
+
+*** Outstanding Tasks
+    - [ ] Write a focused test design before adding harness code.
+    - [ ] Define Docker/Incus image prerequisites, VM pool labels, base artifact ids, and host capability detection.
+    - [ ] Define guest lease storage, heartbeat, stale-lease handling, and quarantine behavior.
+    - [ ] Define base image/snapshot rebuild and validation recipes for every prepared guest platform.
+    - [ ] Add separate fast local package contract tests and slow container/VM release-gate tests.
+    - [ ] Add per-test log files and concise failure summaries.
+    - [ ] Gate developer convenience runs by host capability while keeping release-gate container/VM jobs mandatory.
+
+** M7: Production Gate, Documentation, and Cleanup Policy
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6
+   :END:
+
+   Finish the public release gate for smooth upgrades by locking down cleanup,
+   rollback, observability, docs, and full-suite validation.
+
+*** Deliverables
+    - [ ] Document operator-visible upgrade events and failure handling.
+    - [ ] Document cleanup and forced-uninstall behavior for every package family.
+    - [ ] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.
+    - [ ] Update user-facing installation and upgrade docs.
+    - [ ] Run the full repository validation suite.
+
+*** Verification
+    - test_name: verify_all_package_activation_gates_green
+      description: Verifies every release package family has passing container-backed or VM-backed activation, upgrade, and cleanup coverage.
+      status: pending
+    - test_name: just test-rust
+      description: Runs the complete Rust test suite in the configured Nix dev shell.
+      status: pending
+    - test_name: just lint-rust
+      description: Runs the repository Rust lint suite without suppressing lints.
+      status: pending
+    - test_name: prek run
+      description: Runs configured pre-commit checks for the completed change set.
+      status: pending
+
+*** Implementation Details
+    This milestone is complete only when the desired-state specs, package
+    hooks, local package tests, container-backed or VM-backed package E2E tests, and full
+    validation suite agree. Known local environment limits, such as privileged
+    FUSE, ZFS, nested virtualization, macOS virtualization, or Windows license
+    requirements, must be documented separately from product regressions.
+
+*** Key Source Files
+    - Justfile - Required repository validation commands.
+    - .config/nextest.toml - Full-suite scheduling and resource controls.
+    - specs/Public/Packaging.md - User-visible package upgrade policy.
+    - specs/Public/Daemon-Hot-Upgrades.md - User-visible daemon handoff behavior.
+    - docs - Installation and upgrade documentation targets.
+
+*** Outstanding Tasks
+    - [ ] Run `just test-rust`.
+    - [ ] Run `just lint-rust`.
+    - [ ] Run `prek run`.
+    - [ ] Ensure every completed milestone has verified passing tests and correct status.
