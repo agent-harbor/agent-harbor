@@ -101,6 +101,13 @@ fi
 git -C "$csources_dir" fetch -q --depth 1 origin "$csources_hash" || \
   git -C "$csources_dir" fetch -q --unshallow origin || true
 git -C "$csources_dir" checkout -q "$csources_hash"
+# Wipe stale build artifacts INSIDE the nested csources_v3 repo. The bench
+# harness's between-cell reset does `git clean -fdx` at the outer
+# nim-bootstrap level, which SKIPS nested git repositories (csources_v3 is
+# one). Without this, a previous interrupted run's .o files corrupt the
+# csources build (build.bat sees existing .o files and the link step picks
+# up a mix of stale + fresh objects → silent ABI mismatches → bad nim.exe).
+git -C "$csources_dir" clean -fdx
 ah_phase_end
 
 # --- Phase 2: csources build (stage0 nim.exe) -----------------------------

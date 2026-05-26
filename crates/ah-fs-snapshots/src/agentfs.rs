@@ -767,7 +767,40 @@ impl FsSnapshotProvider for AgentFsProvider {
 
         #[cfg(target_os = "windows")]
         {
-            return self.prepare_fuse_workspace(repo, mode);
+            // Per Local-Sandboxing-on-Windows.md §1 + §5.1, the Windows
+            // developer-illusion model keeps the user's source at its
+            // usual drive letter (e.g. D:\code\repo) and the launcher
+            // drive-substs at launch time into the mount-rooted branch
+            // (Z:\branches\<id>\...). The macOS/Linux pattern of
+            // walking up the source repo's parents to find an
+            // `.agentfs/control` sentinel is the wrong probe here — on
+            // Windows the source is *not* inside the AgentFS mount.
+            //
+            // Resolve the WinFsp control endpoint explicitly:
+            //   1. AGENTFS_CONTROL_PATH env var (used by tests + manual
+            //      benchmark runs to point at a specific mount's
+            //      `.agentfs\control`),
+            //   2. fall back to the canonical mount point from
+            //      `get_default_mount_point()` (which itself honors
+            //      `AGENTFS_FUSE_MOUNT_POINT`), joined with the
+            //      `.agentfs\control` suffix the WinFsp host always
+            //      exposes (see agentfs-winfsp-host/src/main.rs).
+            //
+            // Then delegate to `prepare_writable_workspace_with_socket`,
+            // which on Windows opens the control file via the explicit
+            // socket path rather than parent-walking the repo.
+            let control_path = std::env::var("AGENTFS_CONTROL_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    ah_domain_types::get_default_mount_point()
+                        .join(".agentfs")
+                        .join("control")
+                });
+            tracing::info!(
+                control_path = %control_path.display(),
+                "AgentFS Windows: using control endpoint (override via AGENTFS_CONTROL_PATH)"
+            );
+            return self.prepare_writable_workspace_with_socket(repo, mode, &control_path);
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

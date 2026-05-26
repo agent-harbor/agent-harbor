@@ -352,20 +352,95 @@ def verify_snapshot_cleanup(ah_binary: Path, repo_dir: Path, config_name: str) -
     return None
 
 
-def check_workspace_clean(repo_dir: Path) -> str | None:
-    """Verify the original workspace has no modifications after a sandbox run."""
+def _git_full_status(repo_dir: Path) -> tuple[bool, str]:
+    """Return (ok, stdout) of a max-visibility git status.
+
+    Both `--ignored` and the default `--untracked-files=normal` are
+    enabled so that every category of change is visible:
+      * modified tracked files
+      * untracked (new) files
+      * ignored files that happen to exist on disk
+    This is essential for benchmarks whose `.gitignore` masks the
+    workload's primary outputs — Nim's, for example, lists `*.exe`,
+    `csources_v3/`, `bin/*`, `nimcache*` and `dist` as ignored, so a
+    plain `git status --porcelain` reports an empty diff after a
+    full bootstrap. Without `--ignored`, integrity checks that
+    expect to see (or not see) those artifacts produce false
+    positives in both directions.
+    """
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo_dir), "status", "--porcelain", "--untracked-files=no"],
-            capture_output=True, text=True, timeout=10,
+            ["git", "-C", str(repo_dir), "status", "--porcelain", "--ignored"],
+            capture_output=True, text=True, timeout=60,
         )
-        if result.returncode != 0:
-            return f"git status failed: {result.stderr.strip()}"
-        modified = result.stdout.strip()
-        if modified:
-            return f"workspace modified after sandbox run:\n{modified}"
     except subprocess.TimeoutExpired:
-        return "git status timed out"
+        return False, "git status timed out"
+    if result.returncode != 0:
+        return False, f"git status failed: {result.stderr.strip()}"
+    return True, result.stdout
+
+
+def check_workspace_modified(repo_dir: Path) -> str | None:
+    """Positive integrity check for in-place runs: expect at least one change.
+
+    The companion to `check_workspace_clean`: where that function flags
+    a sandbox arm whose isolation leaked, this one flags an in-place
+    arm whose workload silently no-op'd (or, more practically, whose
+    bench harness reset over-zealously cleaned the workspace BEFORE
+    the run instead of after).
+
+    Returns None when modifications are present (the expected state),
+    or a short explanatory string when the workspace is unexpectedly
+    clean.
+    """
+    ok, out = _git_full_status(repo_dir)
+    if not ok:
+        return out
+    if not out.strip():
+        return (
+            "in-place run completed successfully but left the workspace "
+            "byte-identical to its pre-run state — expected build artifacts "
+            "or other modifications. Did the workload actually run, or did "
+            "an earlier reset purge the artifacts before this check?"
+        )
+    return None
+
+
+def check_workspace_clean(repo_dir: Path) -> str | None:
+    """Verify the original workspace has no modifications after a sandbox run.
+
+    A correctly-isolating sandbox (vanilla worktree, AgentFS Fuse,
+    AgentFS Interpose, ZFS/Btrfs snapshots) must leave the original
+    source repository byte-identical to its pre-run state — modified
+    tracked files, new untracked files, AND new files that the
+    project's `.gitignore` would normally hide (build artifacts,
+    fetched submodules, generated intermediate state) are all
+    violations. Earlier versions of this check passed
+    `--untracked-files=no` to git status and omitted `--ignored`,
+    which silently masked sandbox leakage: on Nim — whose
+    `.gitignore` lists `*.exe`, `csources_v3/`, `bin/*` etc. — a
+    sandbox whose write-interposition was broken would dump a full
+    Nim bootstrap into the source repo, the next cell's
+    `git clean -ffdx` reset would purge it, and the integrity check
+    would happily report "clean". With `--porcelain --ignored`, the
+    leak is visible immediately.
+    """
+    ok, out = _git_full_status(repo_dir)
+    if not ok:
+        return out
+    modified = out.strip()
+    if modified:
+        # Truncate giant artifact dumps (a leaked Nim bootstrap is
+        # thousands of lines) so the summary table stays readable.
+        line_count = modified.count("\n") + 1
+        if line_count > 12:
+            first_lines = "\n".join(modified.splitlines()[:10])
+            return (
+                f"workspace modified after sandbox run "
+                f"({line_count} changed entries, including ignored):\n"
+                f"{first_lines}\n... (+{line_count - 10} more)"
+            )
+        return f"workspace modified after sandbox run:\n{modified}"
     return None
 
 
@@ -928,12 +1003,26 @@ def run_custom_script(
         # script phases into the command bar and shows them as extra columns.
         merged_phases: dict[str, float] = {"command": round(wall_ns / 1e6, 2)}
         merged_phases.update(script_phases)
+        # Positive integrity check for in-place: a successful build
+        # should leave *some* mark on the repo (build artifacts, fetched
+        # submodules, generated state). If the in-place run ran to
+        # success but the workspace is byte-identical to its pre-run
+        # state, something is wrong with our test (the build silently
+        # no-op'd, the script didn't actually exercise the workload,
+        # or we're double-counting clean state from a prior reset).
+        # Pairs with the negative integrity check on the isolation
+        # arms — together they catch both "isolation leaked" and
+        # "isolation accidentally swallowed everything" failures.
+        integrity = None
+        if result.returncode == 0:
+            integrity = check_workspace_modified(repo_dir)
         return RunResult(
             config_name="in-place", project_name=repo_dir.name,
             wall_clock_ms=round(wall_ns / 1e6, 2),
             exit_code=result.returncode,
             phases=merged_phases,
             phase_disk=script_phase_disk,
+            workspace_dirty=integrity,
         )
 
     if config.fs_snapshots is None:
@@ -2497,9 +2586,17 @@ def main() -> None:
                         # Reset repo if the run modified it. This covers in-place
                         # configs and sandbox providers that leak changes (e.g.
                         # sandbox-only, sandbox-git, agentfs-interpose).
+                        # The clean step uses --force twice ("-ffdx") so it
+                        # recurses into nested git repositories — by default,
+                        # `git clean -fdx` SKIPS subdirs that have their own
+                        # `.git` (e.g. the Nim bench's csources_v3, dist/*).
+                        # Stale build artifacts in those nested repos cause
+                        # subsequent cells to start from inconsistent state
+                        # — silent ABI mismatches, partial linkage, etc. The
+                        # double-force tells git to descend and clean them too.
                         if result.workspace_dirty or config.in_place:
                             _run_quiet(["git", "-C", str(repo_dir), "checkout", ".", "--force"])
-                            _run_quiet(["git", "-C", str(repo_dir), "clean", "-fdx"])
+                            _run_quiet(["git", "-C", str(repo_dir), "clean", "-ffdx"])
 
             print()
 

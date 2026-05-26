@@ -765,6 +765,23 @@ impl SandboxRunArgs {
                 FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
             )
         {
+            // The classic POSIX preload trick — Linux LD_PRELOAD, macOS
+            // DYLD_INSERT_LIBRARIES — doesn't apply on Windows. Windows
+            // native processes ignore both env vars, AND Cygwin/MSYS
+            // bash (used by Git for Windows for the agent's shell)
+            // *does* honor LD_PRELOAD but parses paths with `:` as a
+            // separator, so a Windows path like `D:\path\to\shim.dll`
+            // gets split into `D` + `\path\to\shim.dll` and the loader
+            // tries to dlopen a library literally named `D`, which
+            // fails with "D: cannot open shared object file". Setting
+            // LD_PRELOAD on Windows therefore turns every Cygwin
+            // subprocess into a bash-fatal-error before the script
+            // body even runs. The Windows-correct DLL-injection
+            // mechanism is Detours via DetourCreateProcessWithDllsW
+            // (handled by ah-sandbox-windows::launcher when the
+            // launcher path is exercised); env-var injection is the
+            // wrong tool on this platform, so we skip it here.
+            #[cfg(not(target_os = "windows"))]
             if let Some(shim_path) = find_agentfs_interpose_shim() {
                 let preload_var = if cfg!(target_os = "macos") {
                     "DYLD_INSERT_LIBRARIES"
