@@ -38,6 +38,20 @@ path = "src/bin/get_final_path_probe.rs"
 name = "nt_query_dir_probe"
 path = "src/bin/nt_query_dir_probe.rs"
 
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+#  e2e_windows_sandbox_interpose_deferred_delete_on_close`
+# to pin the M3.9 deferred-delete-on-close timing semantics
+# end-to-end.  Opens a file, duplicates the HANDLE, marks
+# delete-on-close via SetFileInformationByHandle(FileDispositionInfo),
+# reads via the duplicate, closes the original, reads via the
+# duplicate AGAIN (must still succeed), then closes the duplicate
+# (which is the LAST close → shim issues Request::Unlink at this
+# point).
+[[bin]]
+name = "deferred_delete_probe"
+path = "src/bin/deferred_delete_probe.rs"
+
 [features]
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:

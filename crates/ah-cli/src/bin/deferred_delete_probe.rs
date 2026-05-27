@@ -1,0 +1,233 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `deferred_delete_probe` — a Win32 helper that exercises strict
+//! NT delete-on-close semantics across a `DuplicateHandle`d HANDLE.
+//!
+//! The probe is launched from inside an `ah agent sandbox
+//! --fs-snapshots agentfs-interpose` child by the integration test
+//! `e2e_windows_sandbox_interpose_deferred_delete_on_close`, so the
+//! shim's hooks (CreateFileW, DuplicateHandle, SetFileInformationByHandle,
+//! CloseHandle, NtClose) are all active for the helper's calls.
+//!
+//! Process flow:
+//!
+//!   1. `CreateFileW(path)` → daemon-proxied HANDLE A.
+//!   2. `DuplicateHandle(A)` → HANDLE B (same fd_id, refcount = 2).
+//!   3. `SetFileInformationByHandle(A, FileDispositionInfo{DeleteFile=1})`
+//!      → flips pending_delete on the shared FdState; does NOT yet
+//!      issue Request::Unlink (deferred per M3.9).
+//!   4. Read 1 byte from B — file is still open and visible.
+//!   5. `CloseHandle(A)` → refcount drops to 1; was_last=false so
+//!      no Unlink yet.
+//!   6. Read 1 byte from B again — must still succeed.
+//!   7. `CloseHandle(B)` → refcount drops to 0; was_last=true and
+//!      pending_delete=true → shim issues Request::Unlink BEFORE
+//!      call_next!(CloseHandle), then closes the kernel HANDLE.
+//!   8. Probe exits 0.
+//!
+//! The integration test launches the probe, then (after the sandbox
+//! exits) inspects the host workspace directory and asserts the
+//! target file is GONE (the daemon's overlay propagates the
+//! Request::Unlink down to the upper layer).
+//!
+//! Per-step diagnostic lines (stdout):
+//!   `OPENED=<path>`
+//!   `DUP_OK`
+//!   `MARKED_DELETE_OK`
+//!   `READ_B_BEFORE_CLOSE_A=<n_bytes>`
+//!   `CLOSED_A`
+//!   `READ_B_AFTER_CLOSE_A=<n_bytes>`
+//!   `CLOSED_B`
+//!   `DONE`
+
+#![cfg(target_os = "windows")]
+
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, GetLastError, INVALID_HANDLE_VALUE, SetLastError,
+    DUPLICATE_SAME_ACCESS,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, SetFileInformationByHandle,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// `FILE_INFO_BY_HANDLE_CLASS::FileDispositionInfo` == 4.
+const FILE_DISPOSITION_INFO: i32 = 4;
+
+#[repr(C)]
+struct FileDispositionInfoStruct {
+    delete_file: u8,
+}
+
+fn read_one_byte(handle: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<usize> {
+    let mut buf = [0u8; 1];
+    let mut read = 0u32;
+    unsafe { SetLastError(0) };
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            buf.as_mut_ptr() as *mut _,
+            buf.len() as u32,
+            &mut read,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(std::io::Error::from_raw_os_error(err as i32));
+    }
+    Ok(read as usize)
+}
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 2 {
+        eprintln!("usage: deferred_delete_probe <workspace_relative_path>");
+        return std::process::ExitCode::from(2);
+    }
+    let rel_path = &args[1];
+
+    let cwd = match std::env::current_dir() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("current_dir failed: {e}");
+            return std::process::ExitCode::from(3);
+        }
+    };
+    let absolute: PathBuf = if std::path::Path::new(rel_path).is_absolute() {
+        PathBuf::from(rel_path)
+    } else {
+        cwd.join(rel_path)
+    };
+    let absolute_str = absolute.to_string_lossy().to_string();
+    let wide = to_wide(&absolute_str);
+
+    // Step 1: open the file for read.  Share DELETE so the
+    // disposition-info delete-on-close can flow through without
+    // ERROR_SHARING_VIOLATION.
+    let handle_a = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle_a == INVALID_HANDLE_VALUE {
+        eprintln!("CreateFileW failed: GLE={}", unsafe { GetLastError() });
+        return std::process::ExitCode::from(4);
+    }
+    println!("OPENED={absolute_str}");
+
+    // Step 2: DuplicateHandle.
+    let mut handle_b: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    let cur = unsafe { GetCurrentProcess() };
+    let dup_ok = unsafe {
+        DuplicateHandle(
+            cur,
+            handle_a,
+            cur,
+            &mut handle_b,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if dup_ok == 0 || handle_b.is_null() {
+        eprintln!("DuplicateHandle failed: GLE={}", unsafe { GetLastError() });
+        unsafe { CloseHandle(handle_a) };
+        return std::process::ExitCode::from(5);
+    }
+    println!("DUP_OK");
+
+    // Step 3: mark delete-on-close via HANDLE A.
+    let info = FileDispositionInfoStruct { delete_file: 1 };
+    let mark_ok = unsafe {
+        SetFileInformationByHandle(
+            handle_a,
+            FILE_DISPOSITION_INFO,
+            &info as *const _ as *const _,
+            std::mem::size_of::<FileDispositionInfoStruct>() as u32,
+        )
+    };
+    if mark_ok == 0 {
+        eprintln!(
+            "SetFileInformationByHandle(FileDispositionInfo) failed: GLE={}",
+            unsafe { GetLastError() }
+        );
+        unsafe {
+            CloseHandle(handle_b);
+            CloseHandle(handle_a);
+        }
+        return std::process::ExitCode::from(6);
+    }
+    println!("MARKED_DELETE_OK");
+
+    // Step 4: read 1 byte via the dup'd HANDLE B BEFORE closing A.
+    match read_one_byte(handle_b) {
+        Ok(n) => println!("READ_B_BEFORE_CLOSE_A={n}"),
+        Err(e) => {
+            eprintln!("ReadFile(B) before close A failed: {e}");
+            unsafe {
+                CloseHandle(handle_b);
+                CloseHandle(handle_a);
+            }
+            return std::process::ExitCode::from(7);
+        }
+    }
+
+    // Step 5: close HANDLE A.  refcount drops to 1; was_last=false
+    // so the shim must NOT issue Request::Unlink yet.
+    let close_a_ok = unsafe { CloseHandle(handle_a) };
+    if close_a_ok == 0 {
+        eprintln!("CloseHandle(A) failed: GLE={}", unsafe { GetLastError() });
+        unsafe { CloseHandle(handle_b) };
+        return std::process::ExitCode::from(8);
+    }
+    println!("CLOSED_A");
+
+    // Step 6: read 1 byte via B AFTER closing A.  This is the
+    // critical NT semantics check: with eager unlink (the pre-M3.9
+    // behaviour) the daemon-side state would already reflect the
+    // delete, and depending on the overlay's semantics the read
+    // could fail or return stale bytes.  With deferred semantics
+    // the read MUST still succeed (the file isn't actually deleted
+    // until B closes too).
+    //
+    // Note: the kernel's delete-on-close was set on the
+    // backing-store HANDLE via call_next!(SetFileInformationByHandle),
+    // so the read goes against the still-open backing-store FCB —
+    // the kernel allows reads on a file pending-delete while a
+    // HANDLE is open.
+    match read_one_byte(handle_b) {
+        Ok(n) => println!("READ_B_AFTER_CLOSE_A={n}"),
+        Err(e) => {
+            eprintln!("ReadFile(B) after close A failed: {e}");
+            unsafe { CloseHandle(handle_b) };
+            return std::process::ExitCode::from(9);
+        }
+    }
+
+    // Step 7: close HANDLE B.  Now refcount=0 and pending_delete=true
+    // → the shim issues Request::Unlink BEFORE call_next!(CloseHandle).
+    let close_b_ok = unsafe { CloseHandle(handle_b) };
+    if close_b_ok == 0 {
+        eprintln!("CloseHandle(B) failed: GLE={}", unsafe { GetLastError() });
+        return std::process::ExitCode::from(10);
+    }
+    println!("CLOSED_B");
+    println!("DONE");
+    std::process::ExitCode::SUCCESS
+}

@@ -229,15 +229,12 @@ stackable_hooks::hook! {
                 let request = Request::rename(original_path.clone(), new_abs.clone());
                 match send_daemon_request(request) {
                     Some(Ok(Response::Rename(_))) => {
-                        // Preserve the entry's fd_id across the rename
-                        // (M3.7): the daemon's directory-stream HandleId
-                        // is unchanged by the rename — only the stored
-                        // path is updated.
-                        super::handle_map::get().register(
+                        // Preserve the entry's fd_id / refcount /
+                        // pending_delete across the rename: only the
+                        // stored path changes.
+                        super::handle_map::get().update_path(
                             hFile,
                             std::ffi::OsString::from(&new_abs),
-                            entry.kind,
-                            entry.fd_id,
                         );
                         log_hook_str("SetFileInformationByHandle", Some(&original_path), Some(&new_abs), "Rename", Outcome::Ok);
                         1
@@ -256,84 +253,56 @@ stackable_hooks::hook! {
                 }
             }
 
-            // ── FileDispositionInfo: route delete-on-close through
-            // the daemon's path-based Unlink so the overlay's
-            // bookkeeping (whiteout recording, node-table cleanup,
-            // parent-dir unlink, ctime update, event emission — see
-            // vfs.rs::unlink) runs synchronously.
+            // ── FileDispositionInfo: defer delete-on-close to the
+            // last-HANDLE-close site (M3.9, 2026-05-27).
             //
-            // We route EAGERLY (at the Set... call site, not at
-            // last-handle-close). Strictly speaking NT semantics
-            // delete the file when the LAST handle closes; in
-            // practice every observed caller issues
-            // Set...DeleteFile=1 and immediately closes their
-            // single handle, so the visible behavior matches.
-            // Without this routing, the kernel applies delete-on-
-            // close to the backing-store HANDLE alone and a
-            // lower-layer entry would "resurrect" on subsequent
-            // stat/readdir.
+            // The Set... call ONLY flips the FdState's
+            // `pending_delete` flag in the HANDLE map (per-fd_id, so
+            // every duplicate HANDLE sees the same flag) and then
+            // call_next!s to the kernel so its backing-store FCB
+            // tracks delete-on-close.  The actual daemon
+            // Request::Unlink runs from `agentfs_CloseHandle` /
+            // `agentfs_NtClose` when the LAST HANDLE pointing at
+            // this fd_id closes AND pending_delete is still set.
             //
-            // After a successful daemon Unlink we ALSO pass through
-            // so the kernel's delete-on-close bookkeeping on the
-            // backing-store HANDLE stays consistent; on daemon
-            // error we return the matching Win32 error WITHOUT
-            // call_next! (no-fallback-on-daemon-error invariant).
+            // Pre-M3.9 the unlink was issued eagerly here; that
+            // worked for the common single-HANDLE case but deviated
+            // from NT semantics in cross-HANDLE scenarios (open A,
+            // dup to B, set delete via A, close A → file would
+            // disappear from the overlay even though B is still
+            // holding it open).  The new flow matches strict NT
+            // delete-on-close timing.
             cls if cls == file_info_class::FILE_DISPOSITION_INFO => {
                 let delete = if !lpFileInformation.is_null() && dwBufferSize >= 1 {
                     unsafe { (*(lpFileInformation as *const u8)) & 0x01 != 0 }
                 } else {
                     false
                 };
-                if !delete {
+                // Mirror the flag into the HANDLE map's per-fd_id
+                // FdState so the close-site hook can read it.
+                let updated = super::handle_map::get().set_pending_delete(hFile, delete);
+                if !updated {
                     log_hook_str(
                         "SetFileInformationByHandle",
                         Some(&original_path),
                         None,
-                        "FileDispositionInfo[cancel]",
+                        if delete { "FileDispositionInfo[mark-vanished]" } else { "FileDispositionInfo[cancel-vanished]" },
                         Outcome::Ok,
                     );
                     return stackable_hooks::call_next!(
                         hFile, FileInformationClass, lpFileInformation, dwBufferSize
                     );
                 }
-                let request = Request::unlink(original_path.clone());
-                match send_daemon_request(request) {
-                    Some(Ok(Response::Unlink(_))) => {
-                        log_hook_str(
-                            "SetFileInformationByHandle",
-                            Some(&original_path),
-                            None,
-                            "FileDispositionInfo[unlink]",
-                            Outcome::Ok,
-                        );
-                        stackable_hooks::call_next!(
-                            hFile, FileInformationClass, lpFileInformation, dwBufferSize
-                        )
-                    }
-                    Some(Ok(ref resp @ Response::Error(_))) => {
-                        let code = daemon_error_to_win32(resp);
-                        log_hook_str(
-                            "SetFileInformationByHandle",
-                            Some(&original_path),
-                            None,
-                            "FileDispositionInfo[unlink]",
-                            Outcome::Error(code),
-                        );
-                        set_last_error(code);
-                        0
-                    }
-                    _ => {
-                        log_hook_str(
-                            "SetFileInformationByHandle",
-                            Some(&original_path),
-                            None,
-                            "FileDispositionInfo[unlink]",
-                            Outcome::Error(ERROR_GEN_FAILURE),
-                        );
-                        set_last_error(ERROR_GEN_FAILURE);
-                        0
-                    }
-                }
+                log_hook_str(
+                    "SetFileInformationByHandle",
+                    Some(&original_path),
+                    None,
+                    if delete { "FileDispositionInfo[mark-pending]" } else { "FileDispositionInfo[cancel]" },
+                    Outcome::Ok,
+                );
+                stackable_hooks::call_next!(
+                    hFile, FileInformationClass, lpFileInformation, dwBufferSize
+                )
             }
 
             // ── FileEndOfFileInfo / FileAllocationInfo: log + pass

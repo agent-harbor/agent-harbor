@@ -1159,31 +1159,144 @@ stackable_hooks::hook! {
     }
 }
 
-// ─── HANDLE-table close site (M3.6) ─────────────────────────────────────────
+// ─── HANDLE-table close site (M3.6, deferred-delete in M3.9) ────────────────
 //
 // `CloseHandle` is the universal close API for non-find HANDLEs
 // (Win32 file/directory handles returned by `CreateFileW`,
 // `CreateFile2`, `NtCreateFile`, `NtOpenFile`).  We hook it so the
-// shim's HANDLE-tracking map drains in sync with the kernel.
+// shim's HANDLE-tracking map drains in sync with the kernel AND so
+// the daemon-side `Request::Unlink` fires at LAST-handle-close for
+// HANDLEs that were marked delete-on-close via
+// `Set...DeleteFile=1` (M3.9 deferred-delete semantics).
 //
 // Important: `CloseHandle` is called for MANY non-file objects
 // (events, mutexes, processes, threads, …) — almost all of those
-// HANDLEs will NOT be in our map.  We unregister unconditionally
-// (HashMap::remove on a missing key is a noop) and always pass
-// through to the real `CloseHandle`.  The hook is essentially a
-// passive observer for daemon-proxied file handles.
+// HANDLEs will NOT be in our map.  `unregister` returns `None` for
+// those and we just pass through.  The hook is essentially a
+// passive observer for non-daemon handles, and the
+// deferred-delete dispatcher for daemon ones.
 stackable_hooks::hook! {
     unsafe fn CloseHandle(hObject: HANDLE) -> i32 => agentfs_CloseHandle {
-        // Drain the map entry if this is a daemon-proxied handle.
-        // For non-file HANDLEs (events, processes, etc.) `unregister`
-        // is a no-op — we don't care because the real OS close still
-        // runs below.
-        let was_registered = super::handle_map::get().unregister(hObject).is_some();
-        if was_registered {
+        let close_result = super::handle_map::get().unregister(hObject);
+        if let Some(ref r) = close_result {
             log_hook_str("CloseHandle", None, None, "HandleClose", Outcome::Ok);
+            if r.was_last && r.pending_delete {
+                // Last reference to a fd_id flagged delete-on-close
+                // — issue Request::Unlink BEFORE the kernel closes
+                // the backing-store HANDLE.  We deliberately keep
+                // running through `call_next!` regardless of the
+                // daemon's response: failing the CloseHandle return
+                // value here would force the caller to leak the
+                // HANDLE (Win32 CloseHandle's "0 = failure" mode is
+                // for already-closed / invalid handles; we always
+                // want the kernel side to release).  A daemon error
+                // is logged so it's visible in AGENTFS_INTERPOSE_LOG.
+                deferred_unlink_via_daemon("CloseHandle", &r.original_path);
+            }
         }
         // Always pass through to the real CloseHandle so the kernel
         // releases the handle.  The shim never "swallows" a close.
         stackable_hooks::call_next!(hObject)
     }
+}
+
+/// Shared deferred-unlink dispatcher used by both `CloseHandle`
+/// (here) and `NtClose` (in `nt_hooks.rs`).  Routes the daemon-side
+/// `Request::Unlink(original_path)` and emits a structured log
+/// line.  We deliberately don't propagate a daemon error to the
+/// caller — the caller asked us to close a HANDLE; refusing to
+/// close it would leak the kernel-side HANDLE and break the
+/// caller's contract.  The daemon error is visible via
+/// AGENTFS_INTERPOSE_LOG.
+pub(super) fn deferred_unlink_via_daemon(api: &'static str, original_path: &std::ffi::OsStr) {
+    let path = original_path.to_string_lossy().into_owned();
+    let request = Request::unlink(path.clone());
+    match send_daemon_request(request) {
+        Some(Ok(Response::Unlink(_))) => {
+            log_hook_str(api, None, Some(&path), "FileDispositionInfo[deferred-unlink]", Outcome::Ok);
+        }
+        Some(Ok(ref resp @ Response::Error(_))) => {
+            let code = daemon_error_to_win32(resp);
+            log_hook_str(api, None, Some(&path), "FileDispositionInfo[deferred-unlink]", Outcome::Error(code));
+        }
+        Some(Ok(_)) => {
+            log_hook_str(api, None, Some(&path), "FileDispositionInfo[deferred-unlink]", Outcome::Error(ERROR_GEN_FAILURE));
+        }
+        Some(Err(_)) | None => {
+            log_hook_str(api, None, Some(&path), "FileDispositionInfo[deferred-unlink]", Outcome::Error(ERROR_GEN_FAILURE));
+        }
+    }
+}
+
+// ─── DuplicateHandle hook (M3.9) ────────────────────────────────────────────
+//
+// `DuplicateHandle` creates a second HANDLE that points at the same
+// kernel object as the source HANDLE.  For daemon-proxied file
+// HANDLEs we MUST mirror this in our HANDLE map so the duplicate is
+// also recognised as daemon-proxied (without this, the duplicate
+// looks like a non-daemon HANDLE and every handle-based hook would
+// pass through to the kernel for it).
+//
+// Cross-process duplication (source or target process != current)
+// is a documented limitation: the returned HANDLE is only valid in
+// the target process, not ours.  In that case we pass through
+// without touching our map — the target process's shim (if any)
+// would need to track the duplicate, but it has no way of knowing
+// the fd_id the source process associated with the source HANDLE.
+// This is identical to the situation a non-interposed process would
+// be in.
+stackable_hooks::hook! {
+    unsafe fn DuplicateHandle(
+        hSourceProcessHandle: HANDLE,
+        hSourceHandle: HANDLE,
+        hTargetProcessHandle: HANDLE,
+        lpTargetHandle: *mut HANDLE,
+        dwDesiredAccess: u32,
+        bInheritHandle: i32,
+        dwOptions: u32
+    ) -> i32 => agentfs_DuplicateHandle {
+        // Pass through to the real API first so the kernel does
+        // the actual duplication and writes the new HANDLE into
+        // `*lpTargetHandle`.
+        let rc = stackable_hooks::call_next!(
+            hSourceProcessHandle, hSourceHandle, hTargetProcessHandle,
+            lpTargetHandle, dwDesiredAccess, bInheritHandle, dwOptions
+        );
+        if rc == 0 || lpTargetHandle.is_null() {
+            return rc;
+        }
+
+        // Cross-process duplication: don't touch our map.  The
+        // current-process pseudo-handle returned by GetCurrentProcess
+        // has the value `-1` cast to HANDLE; comparing against that
+        // distinguishes "same process" from "another process".  Any
+        // real HANDLE that came from OpenProcess to a different PID
+        // will be a normal positive value.
+        let cur = current_process_pseudo_handle();
+        if hSourceProcessHandle != cur || hTargetProcessHandle != cur {
+            log_hook_str("DuplicateHandle", None, None, "cross-process-skip", Outcome::Ok);
+            return rc;
+        }
+
+        let new_handle = unsafe { *lpTargetHandle };
+        // Mirror the source HANDLE's fd_id into the new HANDLE.
+        // `register_existing` is a no-op if the source HANDLE isn't
+        // in our map (non-daemon source), so this is safe even for
+        // non-file duplicates (events, mutexes, processes, etc.).
+        if let Some(fd_id) = super::handle_map::get().lookup_fd_id(hSourceHandle) {
+            if super::handle_map::get().register_existing(new_handle, fd_id) {
+                log_hook_str("DuplicateHandle", None, None, "DuplicateHandle[mirror]", Outcome::Ok);
+            }
+        }
+        rc
+    }
+}
+
+/// Resolve the current-process pseudo-handle.  `GetCurrentProcess`
+/// returns a sentinel constant (`(HANDLE)-1` on Win32) that
+/// designates "the current process" without paying the cost of a
+/// real OpenProcess.  We compare against it to gate the
+/// shim-side bookkeeping in the `DuplicateHandle` hook.
+fn current_process_pseudo_handle() -> HANDLE {
+    -1i64 as usize as HANDLE
 }

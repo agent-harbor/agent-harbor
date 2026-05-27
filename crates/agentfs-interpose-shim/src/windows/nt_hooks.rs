@@ -840,14 +840,13 @@ stackable_hooks::hook! {
                     Some(Ok(Response::Rename(_))) => {
                         // Update the HANDLE map's stored path so subsequent
                         // operations on the same HANDLE see the new path.
-                        // Preserve the entry's fd_id (the daemon-side dir
-                        // stream id is unaffected by a rename — the daemon
-                        // keeps the same HandleId, just with the new path).
-                        super::handle_map::get().register(
+                        // `update_path` preserves the entry's fd_id and
+                        // refcount — the daemon-side dir stream id is
+                        // unaffected by a rename (the daemon keeps the
+                        // same HandleId, just with the new path).
+                        super::handle_map::get().update_path(
                             FileHandle,
                             std::ffi::OsString::from(&new_abs),
-                            entry.kind,
-                            entry.fd_id,
                         );
                         log_hook_str("NtSetInformationFile", Some(&original_path), Some(&new_abs), "Rename", Outcome::Ok);
                         write_iosb(IoStatusBlock, STATUS_SUCCESS, 0);
@@ -872,35 +871,31 @@ stackable_hooks::hook! {
             // sets DeleteFile=1 to flag "delete this file when the
             // last handle closes".
             //
-            // We route through the daemon's path-based Unlink eagerly
-            // (i.e. at the Set... call site, not at last-handle-close).
-            // This deviates very slightly from strict NT semantics —
-            // strictly, the deletion is supposed to take effect only
-            // when the LAST handle closes — but in practice every
-            // observed caller (git, MSYS2, MSVC build tools) issues
-            // Set...DeleteFile=1 and then immediately closes the
-            // single handle they hold, so the visible behavior is
-            // identical.  The benefit is that the daemon's overlay
-            // bookkeeping (whiteout recording on lower-layer entries,
-            // node-table cleanup, parent-dir unlink, ctime update,
-            // event emission — see vfs.rs::unlink) runs synchronously
-            // with the dispatch; without this routing, the kernel
-            // applies delete-on-close to the backing-store HANDLE
-            // alone and a lower-layer entry would "resurrect" on
-            // subsequent stat/readdir.
+            // M3.9 (2026-05-27): we DEFER the daemon-side Unlink
+            // until last-HANDLE-close, matching strict NT semantics.
+            // At this Set... call site we (a) flip the FdState's
+            // `pending_delete` flag in the HANDLE map (per-fd_id, so
+            // every duplicate HANDLE sees the same flag), and
+            // (b) call_next! to the kernel so its backing-store
+            // FCB tracks delete-on-close as well — that's what makes
+            // OTHER openers of the same backing-store path observe
+            // STATUS_DELETE_PENDING per NT contract.
+            //
+            // The actual daemon Request::Unlink runs from
+            // `agentfs_CloseHandle` / `agentfs_NtClose` when the
+            // last HANDLE pointing at this fd_id closes AND
+            // pending_delete is still set.  Before M3.9 we did the
+            // unlink eagerly here — see the M3.9 milestone block in
+            // specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org
+            // for the rationale and the test that exercises cross-
+            // HANDLE deferred deletion (the M3.6 eager dispatch was
+            // observable as a deviation in shared-HANDLE scenarios).
             //
             // For FILE_DISPOSITION_INFORMATION_EX the DeleteFile flag
             // moves to bit 0 of a u32 `Flags` field
             // (FILE_DISPOSITION_FLAG_DELETE = 0x01); since u32 is
             // little-endian on Windows the LSB-of-first-byte
             // interpretation matches the simple-class layout.
-            //
-            // After the daemon Unlink succeeds we ALSO pass through
-            // to the kernel so the backing-store HANDLE's
-            // delete-on-close bookkeeping stays consistent — but
-            // if the daemon refuses, we return its error and do
-            // NOT call_next! (per the no-fallback-on-daemon-error
-            // invariant in AgentFS.md:127-134).
             cls if cls == file_info_class::FILE_DISPOSITION_INFORMATION
                 || cls == file_info_class::FILE_DISPOSITION_INFORMATION_EX => {
                 // Read the DeleteFile bit (LSB of the first byte in
@@ -910,78 +905,42 @@ stackable_hooks::hook! {
                 } else {
                     false
                 };
-                if !delete {
-                    // DeleteFile=0 is "cancel pending delete" — let
-                    // the kernel handle that (we don't track pending
-                    // deletes ourselves; nothing for the daemon to do).
+                // Mirror the flag into the HANDLE map's per-fd_id
+                // FdState so the close-site hook can read it.  Set
+                // BEFORE call_next! so a concurrent thread that
+                // closes between our set and the kernel's set sees
+                // pending_delete=true (worst case: the kernel hasn't
+                // yet flipped delete-on-close on the backing-store
+                // HANDLE — but the daemon Unlink at close-time still
+                // happens, so the workspace-side state is correct).
+                let updated = super::handle_map::get().set_pending_delete(FileHandle, delete);
+                if !updated {
+                    // HANDLE disappeared from the map between lookup
+                    // and now (extremely rare; defensive).  Just
+                    // pass through to the kernel.
                     log_hook_str(
                         "NtSetInformationFile",
                         Some(&original_path),
                         None,
-                        "FileDispositionInfo[cancel]",
+                        if delete { "FileDispositionInfo[mark-vanished]" } else { "FileDispositionInfo[cancel-vanished]" },
                         Outcome::Ok,
                     );
                     return stackable_hooks::call_next!(
                         FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
                     );
                 }
-                // Eager unlink: route to daemon before the kernel
-                // applies delete-on-close.  Use the original
-                // workspace-absolute path stored at handle-open time.
-                let request = Request::unlink(original_path.clone());
-                match send_daemon_request(request) {
-                    Some(Ok(Response::Unlink(_))) => {
-                        log_hook_str(
-                            "NtSetInformationFile",
-                            Some(&original_path),
-                            None,
-                            "FileDispositionInfo[unlink]",
-                            Outcome::Ok,
-                        );
-                        // Daemon overlay state updated; now let the
-                        // kernel apply delete-on-close to the
-                        // backing-store HANDLE so its FCB
-                        // bookkeeping (and the actual upper-layer
-                        // file removal at close-time) stays in sync.
-                        stackable_hooks::call_next!(
-                            FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
-                        )
-                    }
-                    Some(Ok(ref resp @ Response::Error(_))) => {
-                        let status = daemon_error_to_ntstatus(resp);
-                        log_hook_str(
-                            "NtSetInformationFile",
-                            Some(&original_path),
-                            None,
-                            "FileDispositionInfo[unlink]",
-                            Outcome::Error(status as u32),
-                        );
-                        write_iosb(IoStatusBlock, status, 0);
-                        status
-                    }
-                    Some(Ok(_)) => {
-                        log_hook_str(
-                            "NtSetInformationFile",
-                            Some(&original_path),
-                            None,
-                            "FileDispositionInfo[unlink]",
-                            Outcome::Error(STATUS_UNSUCCESSFUL as u32),
-                        );
-                        write_iosb(IoStatusBlock, STATUS_UNSUCCESSFUL, 0);
-                        STATUS_UNSUCCESSFUL
-                    }
-                    Some(Err(_)) | None => {
-                        log_hook_str(
-                            "NtSetInformationFile",
-                            Some(&original_path),
-                            None,
-                            "FileDispositionInfo[unlink]",
-                            Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32),
-                        );
-                        write_iosb(IoStatusBlock, STATUS_DAEMON_UNREACHABLE, 0);
-                        STATUS_DAEMON_UNREACHABLE
-                    }
-                }
+                log_hook_str(
+                    "NtSetInformationFile",
+                    Some(&original_path),
+                    None,
+                    if delete { "FileDispositionInfo[mark-pending]" } else { "FileDispositionInfo[cancel]" },
+                    Outcome::Ok,
+                );
+                // Pass through so the kernel updates its FCB.  The
+                // daemon Unlink runs at last-close.
+                stackable_hooks::call_next!(
+                    FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
+                )
             }
 
             // ── Truncate (FileEndOfFileInformation) ───────────────
@@ -1608,13 +1567,13 @@ unsafe fn nt_query_directory_via_daemon(
             Ok(new_fd_id) => {
                 active_fd_id = new_fd_id;
                 // Update the HANDLE map so subsequent calls use the
-                // new stream id.
-                super::handle_map::get().register(
-                    file_handle,
-                    entry.original_path.clone(),
-                    entry.kind,
-                    active_fd_id,
-                );
+                // new stream id.  `update_fd_id` swaps the fd_id
+                // associated with this HANDLE without touching
+                // refcount on either side (the old fd_id's row is
+                // removed iff its refcount hits zero, which it will
+                // because this HANDLE was the sole holder of the
+                // restart-scan dir stream).
+                super::handle_map::get().update_fd_id(file_handle, active_fd_id);
             }
             Err(status) => {
                 log_hook_str(
@@ -1810,9 +1769,18 @@ stackable_hooks::hook! {
         // kernel32 entirely.  Hooking NtClose covers both.  Whether
         // we found the handle in the map or not, ALWAYS pass through
         // — only the kernel can release a HANDLE.
-        let was_registered = super::handle_map::get().unregister(Handle).is_some();
-        if was_registered {
+        //
+        // M3.9: at LAST close of a HANDLE that's been flagged
+        // delete-on-close via `Set...DeleteFile=1`, route
+        // `Request::Unlink` through the daemon BEFORE the kernel
+        // releases the backing-store HANDLE.  See the M3.9 milestone
+        // block for the deferred-delete-on-close design.
+        let close_result = super::handle_map::get().unregister(Handle);
+        if let Some(ref r) = close_result {
             log_hook_str("NtClose", None, None, "HandleClose", Outcome::Ok);
+            if r.was_last && r.pending_delete {
+                super::hooks::deferred_unlink_via_daemon("NtClose", &r.original_path);
+            }
         }
         stackable_hooks::call_next!(Handle)
     }

@@ -1822,3 +1822,151 @@ fn e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts() {
          AGENTFS_INTERPOSE_LOG is honored.\nstderr:\n{stderr}"
     );
 }
+
+/// M3.9 (2026-05-27) — strict NT delete-on-close timing across a
+/// `DuplicateHandle`d HANDLE.
+///
+/// Repro shape (the gap M3.9 closes):
+///   1. Open the workspace file via `CreateFileW` → HANDLE A.
+///   2. `DuplicateHandle(A)` → HANDLE B.
+///   3. `SetFileInformationByHandle(A, FileDispositionInfo{DeleteFile=1})`.
+///   4. Read 1 byte through B — must still succeed (file open).
+///   5. `CloseHandle(A)` — refcount drops to 1, NOT zero; the daemon
+///      MUST NOT have unlinked yet.
+///   6. Read 1 byte through B AGAIN — must still succeed.
+///   7. `CloseHandle(B)` — refcount drops to 0; the shim issues
+///      `Request::Unlink` at this point, BEFORE the kernel releases
+///      the backing-store HANDLE.
+///   8. After the sandbox exits, the host-side workspace dir MUST
+///      NOT contain the target file (the daemon's Unlink propagated
+///      through the overlay).
+///
+/// Pre-M3.9 the unlink was issued eagerly at step 3.  In that
+/// scheme, the daemon's overlay would mark the file deleted BEFORE
+/// step 4's read — which, depending on overlay semantics, could
+/// either return stale-or-empty bytes or fail.  The deferred
+/// scheme matches strict NT semantics where the deletion takes
+/// effect at last-handle-close (step 7).
+///
+/// The probe (`deferred_delete_probe.exe`) emits one diagnostic
+/// line per step; the test asserts each step's expected line
+/// appears in stdout.
+///
+/// Skips with `[skip] AgentFS WinFsp mount not available` when no
+/// daemon mount is reachable.
+#[test]
+fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let pid = std::process::id();
+
+    let probe_path = PathBuf::from(env!("CARGO_BIN_EXE_deferred_delete_probe"));
+    assert!(
+        probe_path.exists(),
+        "deferred_delete_probe binary not found at {} — did Cargo build it? \
+         See [[bin]] declaration in crates/ah-cli/Cargo.toml.",
+        probe_path.display(),
+    );
+
+    // Seed the target file in the workspace.  The probe will mark
+    // it delete-on-close, and after the sandbox exits we'll check
+    // the host workspace dir to verify the file is gone.
+    let target_name = format!("deferred_delete_{pid}.txt");
+    std::fs::write(ws_path.join(&target_name), b"deferred-delete-content")
+        .expect("seed deferred-delete target");
+
+    let probe_path_bash = probe_path.to_string_lossy().replace('\\', "/");
+    let bash_cmd = format!("'{probe_path_bash}' '{target_name}'");
+
+    let (rc, stdout, stderr) =
+        run_sandbox_with_log(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    assert_eq!(
+        rc, 0,
+        "M3.9 deferred-delete probe exited non-zero ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+
+    // Verify every diagnostic line we expect.  Each line documents
+    // a specific invariant — see deferred_delete_probe.rs for the
+    // step-by-step semantics.
+    let must_contain = [
+        "OPENED=",
+        "DUP_OK",
+        "MARKED_DELETE_OK",
+        "READ_B_BEFORE_CLOSE_A=",
+        "CLOSED_A",
+        "READ_B_AFTER_CLOSE_A=",
+        "CLOSED_B",
+        "DONE",
+    ];
+    for needle in &must_contain {
+        assert!(
+            stdout.contains(needle),
+            "M3.9 deferred-delete probe missing `{needle}` line — semantics broke.\n\
+             stdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+    }
+
+    // Critical invariant: after both HANDLEs are closed, the file
+    // is gone from the host workspace.  This is the daemon-side
+    // Unlink that the M3.9 close-site hook issues.
+    let host_after = ws_path.join(&target_name);
+    assert!(
+        !host_after.exists(),
+        "M3.9 deferred-delete probe: target file `{}` should have been deleted by the \
+         deferred Request::Unlink at last-handle-close, but it still exists on the host.\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+        host_after.display(),
+    );
+
+    // Belt-and-braces: the shim's per-step structured-logging
+    // should mention the deferred-delete dispatch.  Look for the
+    // `FileDispositionInfo[mark-pending]` and
+    // `FileDispositionInfo[deferred-unlink]` labels — those are
+    // emitted ONLY by the M3.9 deferred-delete code path.
+    assert!(
+        stderr.contains("FileDispositionInfo[mark-pending]"),
+        "M3.9 deferred-delete: shim did not log `FileDispositionInfo[mark-pending]`. \
+         Either the SetFileInformationByHandle hook isn't routing through \
+         the pending-delete flag, or AGENTFS_INTERPOSE_LOG is disabled.\nstderr:\n{stderr}",
+    );
+    assert!(
+        stderr.contains("FileDispositionInfo[deferred-unlink]"),
+        "M3.9 deferred-delete: shim did not log `FileDispositionInfo[deferred-unlink]`. \
+         The close-site hook (CloseHandle / NtClose) is supposed to issue Request::Unlink \
+         at last-HANDLE-close when pending_delete is set.\nstderr:\n{stderr}",
+    );
+
+    // Verify the kernel-side ReadFile through B succeeded BOTH times.
+    // A zero-byte read here would indicate the file content was truncated
+    // (which can happen if the eager-unlink semantics regressed).
+    // We don't pin the exact byte count (the file has 23 bytes of seed
+    // content), just that >=1 byte was read each time.
+    let first_read_line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("READ_B_BEFORE_CLOSE_A="))
+        .expect("READ_B_BEFORE_CLOSE_A line missing");
+    let second_read_line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("READ_B_AFTER_CLOSE_A="))
+        .expect("READ_B_AFTER_CLOSE_A line missing");
+    let first_n: usize = first_read_line.trim().parse().unwrap_or(0);
+    let second_n: usize = second_read_line.trim().parse().unwrap_or(0);
+    assert_eq!(
+        first_n, 1,
+        "M3.9 deferred-delete: first read through B (before closing A) should have returned 1 byte; got {first_n}.\nstdout:\n{stdout}",
+    );
+    assert_eq!(
+        second_n, 1,
+        "M3.9 deferred-delete: second read through B (after closing A) should still return 1 byte (the file is not yet deleted); got {second_n}.\nstdout:\n{stdout}",
+    );
+}
