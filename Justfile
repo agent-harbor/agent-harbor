@@ -519,6 +519,10 @@ test-native-linux-nfpm-activation:
 test-native-linux-deb-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-upgrade-test.sh
 
+# Run the Docker-backed RPM/dnf package-manager upgrade proof for M3.
+test-native-linux-rpm-upgrade:
+    ./tests/native-linux-package-upgrade/run-rpm-upgrade-test.sh
+
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
