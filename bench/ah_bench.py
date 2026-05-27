@@ -219,8 +219,9 @@ def find_binary(name: str, override: str | None = None) -> Path | None:
             return p
         raise FileNotFoundError(f"Specified binary not found: {override}")
 
+    exe_suffix = ".exe" if IS_WINDOWS else ""
     for profile in ("release", "debug"):
-        candidate = REPO_ROOT / "target" / profile / name
+        candidate = REPO_ROOT / "target" / profile / f"{name}{exe_suffix}"
         if candidate.exists() and os.access(str(candidate), os.X_OK):
             return candidate.resolve()
 
