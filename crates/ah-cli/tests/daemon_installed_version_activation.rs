@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ah_activation_store::{ActivationStore, LiveReference, VersionId};
+use ah_activation_store::{ActivationStore, LiveReference, LiveReferenceKind, VersionId};
 use ah_cli::daemon::{DaemonSubcommands, InstalledVersionStorageMode};
 use ah_cli::{Cli, Commands};
 use clap::Parser;
@@ -81,6 +81,51 @@ fn daemon_activate_installed_version_cli_parses_contract_flags() {
         Some(PathBuf::from(
             "/home/test/.local/state/agent-harbor/nix-gcroots/daemon-hash"
         )),
+        "{}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+fn daemon_cleanup_installed_version_cli_parses_contract_flags() {
+    let log = TestLog::new("daemon_cleanup_installed_version_cli_parses_contract_flags");
+    let cli = Cli::try_parse_from([
+        "ah",
+        "daemon",
+        "cleanup-installed-version",
+        "--activation-store",
+        "/home/test/.local/state/agent-harbor/activation-store",
+        "--storage-mode",
+        "external-immutable",
+        "--installed-version-dir",
+        "/nix/store/hash-agent-harbor",
+    ])
+    .unwrap_or_else(|error| panic!("parse failed: {error}; {}", log.failure_hint()));
+
+    let Commands::Daemon(args) = cli.command else {
+        panic!("expected daemon command; {}", log.failure_hint());
+    };
+    let DaemonSubcommands::CleanupInstalledVersion(args) = args.command else {
+        panic!(
+            "expected cleanup-installed-version subcommand; {}",
+            log.failure_hint()
+        );
+    };
+    assert_eq!(
+        args.storage_mode,
+        InstalledVersionStorageMode::ExternalImmutable,
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        args.installed_version_dir,
+        Some(PathBuf::from("/nix/store/hash-agent-harbor")),
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        args.activation_store,
+        PathBuf::from("/home/test/.local/state/agent-harbor/activation-store"),
         "{}",
         log.failure_hint()
     );
@@ -299,6 +344,259 @@ fn daemon_activate_installed_version_managed_updates_current_version() {
                 .join("live-references/runner-old-managed-version.json")
                 .is_file(),
         "managed activation should retain live old version references; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+fn daemon_cleanup_managed_removes_unreferenced_non_current_version() {
+    let mut log = TestLog::new("daemon_cleanup_managed_removes_unreferenced_non_current_version");
+    let temp = TempDir::new().expect("tempdir");
+    let activation_store = temp.path().join("state/agent-harbor/activation-store");
+    let old_version_id = "1.2.2";
+    let current_version_id = "1.2.3";
+    let old_version_dir = activation_store.join("versions").join(old_version_id);
+    let current_version_dir = activation_store.join("versions").join(current_version_id);
+    fs::create_dir_all(old_version_dir.join("bin")).expect("create old version dir");
+    fs::create_dir_all(current_version_dir.join("bin")).expect("create current version dir");
+    fs::write(old_version_dir.join("bin/ah"), b"old").expect("write old payload marker");
+    fs::write(current_version_dir.join("bin/ah"), b"current")
+        .expect("write current payload marker");
+    let store = ActivationStore::open(&activation_store).expect("open activation store");
+    store
+        .activate_version(&VersionId::new(current_version_id).expect("current version id"))
+        .expect("activate current version");
+
+    let output = run_cleanup_managed(
+        assert_cmd::cargo::cargo_bin!("ah"),
+        &activation_store,
+        old_version_id,
+        &mut log,
+        "cleanup_old_managed",
+    );
+    assert!(
+        output.status.success(),
+        "managed cleanup failed; {}",
+        log.failure_hint()
+    );
+    assert!(
+        !old_version_dir.exists() && current_version_dir.is_dir(),
+        "cleanup should remove only old unreferenced version; {}",
+        log.failure_hint()
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("removed managed installed version 1.2.2"),
+        "managed cleanup should report removed version; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+fn daemon_cleanup_managed_refuses_current_version() {
+    let mut log = TestLog::new("daemon_cleanup_managed_refuses_current_version");
+    let temp = TempDir::new().expect("tempdir");
+    let activation_store = temp.path().join("state/agent-harbor/activation-store");
+    let current_version_id = "2.0.0";
+    let current_version_dir = activation_store.join("versions").join(current_version_id);
+    fs::create_dir_all(current_version_dir.join("bin")).expect("create current version dir");
+    fs::write(current_version_dir.join("bin/ah"), b"current")
+        .expect("write current payload marker");
+    let store = ActivationStore::open(&activation_store).expect("open activation store");
+    store
+        .activate_version(&VersionId::new(current_version_id).expect("current version id"))
+        .expect("activate current version");
+
+    let output = run_cleanup_managed(
+        assert_cmd::cargo::cargo_bin!("ah"),
+        &activation_store,
+        current_version_id,
+        &mut log,
+        "cleanup_current_managed",
+    );
+    assert!(
+        !output.status.success(),
+        "current version cleanup should fail; {}",
+        log.failure_hint()
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to clean current installed version `2.0.0`")
+            && stderr.contains("activate a newer version"),
+        "current-version refusal should be explicit: {stderr}; {}",
+        log.failure_hint()
+    );
+    assert!(
+        current_version_dir.is_dir(),
+        "current version directory must remain; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+fn daemon_cleanup_managed_refuses_live_references_with_blocker_details() {
+    let mut log =
+        TestLog::new("daemon_cleanup_managed_refuses_live_references_with_blocker_details");
+    let temp = TempDir::new().expect("tempdir");
+    let activation_store = temp.path().join("state/agent-harbor/activation-store");
+    let old_version_id = "3.0.0";
+    let current_version_id = "3.1.0";
+    let old_version_dir = activation_store.join("versions").join(old_version_id);
+    let current_version_dir = activation_store.join("versions").join(current_version_id);
+    let old_runner_root = old_version_dir.join("lib/ah-runner");
+    let old_external_root = old_version_dir.join("lib/ah-lib");
+    let gc_root = temp.path().join("state/agent-harbor/gcroots/runner-old");
+    fs::create_dir_all(&old_runner_root).expect("create old runner root");
+    fs::create_dir_all(&old_external_root).expect("create old external root");
+    fs::create_dir_all(current_version_dir.join("bin")).expect("create current version dir");
+    let store = ActivationStore::open(&activation_store).expect("open activation store");
+    store
+        .activate_version(&VersionId::new(current_version_id).expect("current version id"))
+        .expect("activate current version");
+    store
+        .write_live_reference(&LiveReference::activation_runner(
+            "runner-old-managed",
+            4242,
+            VersionId::new(old_version_id).expect("old version id"),
+            old_runner_root.clone(),
+        ))
+        .expect("write runner live reference");
+    store
+        .write_live_reference(&LiveReference::immutable_package_root_with_gc_root(
+            "external-pin-old-managed",
+            LiveReferenceKind::External,
+            None,
+            "nix",
+            old_external_root.clone(),
+            Some(gc_root.clone()),
+        ))
+        .expect("write external live reference");
+
+    let output = run_cleanup_managed(
+        assert_cmd::cargo::cargo_bin!("ah"),
+        &activation_store,
+        old_version_id,
+        &mut log,
+        "cleanup_live_managed",
+    );
+    assert!(
+        !output.status.success(),
+        "live managed cleanup should fail; {}",
+        log.failure_hint()
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_contains_all(
+        "managed cleanup live-reference refusal",
+        &stderr,
+        &[
+            "refusing to clean installed version root",
+            "reference_id: runner-old-managed",
+            "kind: runner",
+            "pid: 4242",
+            old_runner_root.to_str().expect("runner root utf8"),
+            "reference_id: external-pin-old-managed",
+            "kind: external",
+            "pid: none",
+            old_external_root.to_str().expect("external root utf8"),
+            "gc_root:",
+            gc_root.to_str().expect("gc root utf8"),
+        ],
+        &log,
+    );
+    assert!(
+        old_version_dir.is_dir(),
+        "live managed version directory must remain; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+fn daemon_cleanup_external_immutable_reports_not_managed_without_deleting_files() {
+    let mut log = TestLog::new(
+        "daemon_cleanup_external_immutable_reports_not_managed_without_deleting_files",
+    );
+    let temp = TempDir::new().expect("tempdir");
+    let activation_store = temp.path().join("state/agent-harbor/activation-store");
+    let package_root = temp.path().join("nix/store/hash-agent-harbor-4.0.0");
+    let payload_marker = package_root.join("bin/ah");
+    let gc_root = temp.path().join("state/agent-harbor/nix-gcroots/daemon-hash");
+    fs::create_dir_all(payload_marker.parent().expect("payload parent"))
+        .expect("create package payload dir");
+    fs::write(&payload_marker, b"package-owned").expect("write package-owned payload");
+    let store = ActivationStore::open(&activation_store).expect("open activation store");
+    store
+        .write_live_reference(&LiveReference::immutable_package_root_with_gc_root(
+            "daemon-external-package-root",
+            LiveReferenceKind::Daemon,
+            Some(5151),
+            "nix",
+            package_root.clone(),
+            Some(gc_root.clone()),
+        ))
+        .expect("write external immutable live reference");
+
+    let blocked = run_cleanup_external_immutable(
+        assert_cmd::cargo::cargo_bin!("ah"),
+        &activation_store,
+        &package_root,
+        &mut log,
+        "cleanup_external_blocked",
+    );
+    assert!(
+        !blocked.status.success(),
+        "external cleanup probe should fail while live references exist; {}",
+        log.failure_hint()
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert_contains_all(
+        "external cleanup live-reference refusal",
+        &stderr,
+        &[
+            "refusing to clean installed version root",
+            "reference_id: daemon-external-package-root",
+            "kind: daemon",
+            "pid: 5151",
+            package_root.to_str().expect("package root utf8"),
+            "gc_root:",
+            gc_root.to_str().expect("gc root utf8"),
+        ],
+        &log,
+    );
+    assert!(
+        payload_marker.is_file(),
+        "blocked external cleanup must not remove package-owned files; {}",
+        log.failure_hint()
+    );
+
+    store
+        .remove_live_reference("daemon-external-package-root")
+        .expect("remove external live reference");
+    let not_managed = run_cleanup_external_immutable(
+        assert_cmd::cargo::cargo_bin!("ah"),
+        &activation_store,
+        &package_root,
+        &mut log,
+        "cleanup_external_not_managed",
+    );
+    assert!(
+        not_managed.status.success(),
+        "external cleanup probe without blockers should succeed as not-managed; {}",
+        log.failure_hint()
+    );
+    let stdout = String::from_utf8_lossy(&not_managed.stdout);
+    assert_contains_all(
+        "external cleanup not-managed report",
+        &stdout,
+        &[
+            "external immutable installed version",
+            package_root.to_str().expect("package root utf8"),
+            "is not managed by the activation store",
+            "no files were removed",
+        ],
+        &log,
+    );
+    assert!(
+        payload_marker.is_file(),
+        "external cleanup probe must not delete package-owned files; {}",
         log.failure_hint()
     );
 }
@@ -1284,6 +1582,54 @@ fn run_external_immutable_activation(
         ])
         .output()
         .expect("run ah daemon activate-installed-version");
+    write_output(log, label, &output);
+    output
+}
+
+fn run_cleanup_managed(
+    ah: &Path,
+    activation_store: &Path,
+    version_id: &str,
+    log: &mut TestLog,
+    label: &str,
+) -> Output {
+    let output = Command::new(ah)
+        .args([
+            "daemon",
+            "cleanup-installed-version",
+            "--storage-mode",
+            "managed",
+            "--version-id",
+            version_id,
+            "--activation-store",
+            activation_store.to_str().expect("activation store utf8"),
+        ])
+        .output()
+        .expect("run ah daemon cleanup-installed-version --storage-mode managed");
+    write_output(log, label, &output);
+    output
+}
+
+fn run_cleanup_external_immutable(
+    ah: &Path,
+    activation_store: &Path,
+    installed_version_dir: &Path,
+    log: &mut TestLog,
+    label: &str,
+) -> Output {
+    let output = Command::new(ah)
+        .args([
+            "daemon",
+            "cleanup-installed-version",
+            "--storage-mode",
+            "external-immutable",
+            "--installed-version-dir",
+            installed_version_dir.to_str().expect("installed version dir utf8"),
+            "--activation-store",
+            activation_store.to_str().expect("activation store utf8"),
+        ])
+        .output()
+        .expect("run ah daemon cleanup-installed-version --storage-mode external-immutable");
     write_output(log, label, &output);
     output
 }

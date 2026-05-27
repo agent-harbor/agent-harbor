@@ -168,6 +168,53 @@ directory is complete and validated. The command may probe executable bits and
 code-signing identities, Nix GC roots, Homebrew cleanup policy, LaunchDaemon
 installation, or MSI file-lock behavior remain the installer's responsibility.
 
+#### ah daemon cleanup-installed-version
+
+```text
+ah daemon cleanup-installed-version [OPTIONS]
+```
+
+DESCRIPTION
+
+Clean up or probe an installed Agent Harbor version through the activation
+store. The command refuses the current managed version and refuses any root with
+live daemon, runner, mount, mapped-shim, voice, or external references. When
+cleanup is blocked, it prints the blocking reference id, kind, PID when known,
+referenced root, and GC root when present.
+
+For `managed` storage, Agent Harbor owns the directory under the activation
+store and may remove it after it is no longer current and no live references
+point at it. For `external-immutable` storage, the package manager owns the
+directory; the command checks live blockers and then reports that the root is
+not managed without deleting package-owned files.
+
+OPTIONS
+
+- `--activation-store <PATH>`: Mutable Agent Harbor activation store. Defaults
+  from `AH_ACTIVATION_STORE` when set.
+- `--storage-mode <managed|external-immutable>`: Lifecycle ownership for the
+  cleanup request.
+- `--version-id <ID>`: Managed installed-version identifier to remove. Required
+  for `managed`.
+- `--installed-version-dir <PATH>`: External immutable installed-version
+  directory to probe. Required for `external-immutable`.
+
+Examples
+
+```bash
+# Remove an old managed native Linux activation-store version after references drain.
+ah daemon cleanup-installed-version \
+  --storage-mode managed \
+  --version-id 1.2.2 \
+  --activation-store /var/lib/agent-harbor
+
+# Probe a Nix store path before allowing package-manager garbage collection.
+ah daemon cleanup-installed-version \
+  --storage-mode external-immutable \
+  --installed-version-dir /nix/store/hash-agent-harbor \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+```
+
 ### 1) TUI
 
 - `ah` or `ah tui [--multiplexer <tmux|zellij|screen|auto>] [--name <NAME>] [--remote-server <NAME|URL>]` — Auto-attaches to or launches the configured multiplexer session, then starts the TUI dashboard within it. See [TUI-PRD](TUI-PRD.md) for full UI details and flows.

@@ -52,6 +52,8 @@ pub enum DaemonSubcommands {
     Status(StatusArgs),
     /// Activate an installed Agent Harbor version and hand off a running daemon.
     ActivateInstalledVersion(ActivateInstalledVersionArgs),
+    /// Clean up an installed version after live references drain.
+    CleanupInstalledVersion(CleanupInstalledVersionArgs),
     /// Compatibility alias for pre-installed-version package hooks.
     #[command(name = "activate-root", hide = true)]
     ActivateRoot(ActivateRootArgs),
@@ -227,6 +229,35 @@ pub struct ActivateInstalledVersionArgs {
     pub control_sock: Option<PathBuf>,
 }
 
+/// Arguments for `ah daemon cleanup-installed-version`.
+#[derive(Args, Debug, Clone)]
+pub struct CleanupInstalledVersionArgs {
+    /// How the installed version's lifecycle is owned.
+    #[arg(
+        long = "storage-mode",
+        value_name = "managed|external-immutable",
+        value_enum
+    )]
+    pub storage_mode: InstalledVersionStorageMode,
+
+    /// Stable installed-version identifier. Required for managed cleanup.
+    #[arg(long = "version-id", value_name = "ID")]
+    pub version_id: Option<String>,
+
+    /// Complete package-manager-owned installed-version directory to probe.
+    /// Required for external immutable cleanup probes.
+    #[arg(long = "installed-version-dir", value_name = "PATH")]
+    pub installed_version_dir: Option<PathBuf>,
+
+    /// Activation store path used for current-version metadata and live references.
+    #[arg(
+        long = "activation-store",
+        value_name = "PATH",
+        env = "AH_ACTIVATION_STORE"
+    )]
+    pub activation_store: PathBuf,
+}
+
 /// Hidden compatibility arguments for `ah daemon activate-root`.
 #[derive(Args, Debug, Clone)]
 pub struct ActivateRootArgs {
@@ -279,6 +310,7 @@ impl DaemonArgs {
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run().await,
             DaemonSubcommands::ActivateInstalledVersion(args) => args.run().await,
+            DaemonSubcommands::CleanupInstalledVersion(args) => args.run().await,
             DaemonSubcommands::ActivateRoot(args) => args.run().await,
             DaemonSubcommands::Footprint(args) => args.run().await,
         }
@@ -318,6 +350,12 @@ impl ServeArgs {
 impl ActivateInstalledVersionArgs {
     pub async fn run(self) -> Result<()> {
         run_activate_installed_version(ActivationRequest::from(self))
+    }
+}
+
+impl CleanupInstalledVersionArgs {
+    pub async fn run(self) -> Result<()> {
+        run_cleanup_installed_version(self)
     }
 }
 
@@ -471,6 +509,100 @@ fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         existing: &existing,
         control_sock_override: args.control_sock.as_deref(),
     })
+}
+
+fn run_cleanup_installed_version(args: CleanupInstalledVersionArgs) -> Result<()> {
+    let activation_store = absolutize(&args.activation_store);
+    let store = ah_activation_store::ActivationStore::open(&activation_store)
+        .with_context(|| format!("opening activation store {}", activation_store.display()))?;
+
+    let outcome = match args.storage_mode {
+        InstalledVersionStorageMode::Managed => {
+            let version_id = args
+                .version_id
+                .as_deref()
+                .context("--version-id is required for --storage-mode managed")?;
+            let version = ah_activation_store::VersionId::new(version_id.to_string())?;
+            store.cleanup_version(&version).map_err(cleanup_installed_version_error)?
+        }
+        InstalledVersionStorageMode::ExternalImmutable => {
+            let installed_version_dir = args.installed_version_dir.as_deref().context(
+                "--installed-version-dir is required for --storage-mode external-immutable",
+            )?;
+            store
+                .cleanup_external_root(absolutize(installed_version_dir))
+                .map_err(cleanup_installed_version_error)?
+        }
+    };
+
+    print_cleanup_outcome(&outcome);
+    Ok(())
+}
+
+fn cleanup_installed_version_error(
+    error: ah_activation_store::ActivationStoreError,
+) -> anyhow::Error {
+    match error {
+        ah_activation_store::ActivationStoreError::CurrentVersion { version } => anyhow::anyhow!(
+            "refusing to clean current installed version `{version}`; activate a newer version before removing it"
+        ),
+        ah_activation_store::ActivationStoreError::LiveReferences { root, blockers } => {
+            anyhow::anyhow!("{}", render_live_reference_blockers(&root, &blockers))
+        }
+        other => anyhow::anyhow!(other),
+    }
+}
+
+fn render_live_reference_blockers(
+    root: &Path,
+    blockers: &[ah_activation_store::CleanupBlocker],
+) -> String {
+    let mut report = format!(
+        "refusing to clean installed version root {} because live references still point at it:",
+        root.display()
+    );
+    for blocker in blockers {
+        report.push_str(&format!(
+            "\n  - reference_id: {}\n    kind: {}\n    pid: {}\n    root: {}",
+            blocker.reference_id,
+            live_reference_kind_name(&blocker.kind),
+            blocker.pid.map(|pid| pid.to_string()).unwrap_or_else(|| "none".to_string()),
+            blocker.root.display()
+        ));
+        if let Some(gc_root) = blocker.gc_root.as_ref() {
+            report.push_str(&format!("\n    gc_root: {}", gc_root.display()));
+        }
+    }
+    report
+}
+
+fn live_reference_kind_name(kind: &ah_activation_store::LiveReferenceKind) -> &'static str {
+    match kind {
+        ah_activation_store::LiveReferenceKind::Daemon => "daemon",
+        ah_activation_store::LiveReferenceKind::Runner => "runner",
+        ah_activation_store::LiveReferenceKind::Mount => "mount",
+        ah_activation_store::LiveReferenceKind::MappedShim => "mapped_shim",
+        ah_activation_store::LiveReferenceKind::VoiceSession => "voice_session",
+        ah_activation_store::LiveReferenceKind::External => "external",
+    }
+}
+
+fn print_cleanup_outcome(outcome: &ah_activation_store::CleanupOutcome) {
+    #[allow(clippy::disallowed_methods)]
+    match outcome {
+        ah_activation_store::CleanupOutcome::RemovedVersion { version, root } => {
+            println!(
+                "removed managed installed version {version} at {}",
+                root.display()
+            );
+        }
+        ah_activation_store::CleanupOutcome::ExternalRootNotManaged { root } => {
+            println!(
+                "external immutable installed version {} is not managed by the activation store; no files were removed",
+                root.display()
+            );
+        }
+    }
 }
 
 fn storage_mode_name(mode: InstalledVersionStorageMode) -> &'static str {

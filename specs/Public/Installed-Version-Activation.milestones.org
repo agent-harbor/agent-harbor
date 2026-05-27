@@ -436,7 +436,7 @@
     - [X] Add stable `/usr/bin/ah` launcher behavior that resolves the activation store current pointer before falling back to package-source payloads.
     - [X] Update nFPM lifecycle hooks to distinguish upgrade from final removal for local DEB/RPM/APK/Arch hook semantics.
     - [X] Ensure `ah-fs-snapshots-daemon` nFPM upgrade hooks do not stop or restart live services or runners in the local hook simulator.
-    - [ ] Add cleanup commands that refuse live versions and print blocking references.
+    - [X] Add cleanup commands that refuse live versions and print blocking references.
     - [ ] Add container-backed package-manager tests for dpkg, rpm, apk, and pacman packages.
 
 *** Verification
@@ -456,6 +456,22 @@
       description: Verifies final removal leaves live referenced versions in place unless explicitly forced.
       status: completed
       evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_final_remove_preserves_live_activation_payloads`.
+    - test_name: daemon_cleanup_managed_removes_unreferenced_non_current_version
+      description: Runs the real `ah daemon cleanup-installed-version --storage-mode managed` binary against an activation store and verifies an unreferenced non-current version directory is removed while the current version remains.
+      status: completed
+      evidence: Focused CLI test added on 2026-05-27; run with `just test-rust-single daemon_cleanup_managed_removes_unreferenced_non_current_version`.
+    - test_name: daemon_cleanup_managed_refuses_current_version
+      description: Verifies managed cleanup refuses the current activation-store version and leaves its payload directory intact.
+      status: completed
+      evidence: Focused CLI test added on 2026-05-27; run with `just test-rust-single daemon_cleanup_managed_refuses_current_version`.
+    - test_name: daemon_cleanup_managed_refuses_live_references_with_blocker_details
+      description: Verifies managed cleanup refuses a live old version and prints blocker reference id, kind, PID, root, and GC root when present.
+      status: completed
+      evidence: Focused CLI test added on 2026-05-27; run with `just test-rust-single daemon_cleanup_managed_refuses_live_references_with_blocker_details`.
+    - test_name: daemon_cleanup_external_immutable_reports_not_managed_without_deleting_files
+      description: Verifies external immutable cleanup probes refuse live blockers, then report the root as not managed without deleting package-owned files after blockers drain.
+      status: completed
+      evidence: Focused CLI test added on 2026-05-27; run with `just test-rust-single daemon_cleanup_external_immutable_reports_not_managed_without_deleting_files`.
     - test_name: container_native_linux_deb_upgrade_preserves_live_sessions
       description: Installs version N with dpkg or apt in an Ubuntu or Debian container, upgrades to N+1, and verifies live sessions survive.
       status: pending
@@ -489,6 +505,16 @@
     paths that do not stop or disable the package-owned snapshot daemon. Final
     removal may stop and disable `ah-fs-snapshots-daemon`, but the hook does
     not delete activation-store payloads or live-reference manifests.
+
+    `ah daemon cleanup-installed-version` is the package-neutral cleanup
+    command for this slice. Managed cleanup accepts `--storage-mode managed
+    --version-id <ID>` and removes only non-current activation-store versions
+    with no live references. External immutable cleanup accepts
+    `--storage-mode external-immutable --installed-version-dir <PATH>`,
+    checks activation-store live references, and reports the root as
+    package-manager-owned instead of deleting it. Live-reference refusals print
+    each blocker reference id, kind, PID when present, root, and GC root when
+    present.
 
     This is the local Linux-verifiable nFPM hook and launcher slice only. It
     does not yet prove upgrades through dpkg/apt, rpm/dnf, apk, or pacman in

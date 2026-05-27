@@ -214,6 +214,23 @@ Cleanup is a separate operation. It removes only activation directories with no
 live references and an age greater than the configured retention window. Manual
 cleanup commands must print the live process references that block removal.
 
+The package-neutral cleanup entry point is:
+
+```text
+ah daemon cleanup-installed-version \
+  --activation-store <PATH> \
+  --storage-mode <managed|external-immutable>
+```
+
+Managed cleanup also passes `--version-id <ID>` and removes only non-current
+activation-store versions with no live references. External immutable cleanup
+probes pass `--installed-version-dir <PATH>`; Agent Harbor checks its live
+references and then reports that the root is package-manager-owned rather than
+deleting it. This lets Nix, Homebrew, AppImage, tarball, macOS, and Windows
+integrations ask whether Agent Harbor still references an old package root
+while leaving actual package garbage collection to the owning package manager
+or installer.
+
 ### Package Script Rules
 
 Package scripts must distinguish an upgrade from a final uninstall. Upgrade
