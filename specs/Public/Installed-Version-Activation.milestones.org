@@ -4,7 +4,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof, mocked-LLM real adapter tests, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, prepared-guest lease helper, and Docker prepared-guest lifecycle proof are implemented.
+  :next_steps: M2 Darwin runtime proof, mocked-LLM real adapter tests, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Docker/Linux package-upgrade evidence-bundle gate, prepared-guest lease helper, and Docker prepared-guest lifecycle proof are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M3 (Linux-verifiable slice in progress)
   :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, the Linux portable tarball path has a Docker-backed side-by-side activation proof, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, the prepared-guest lease helper has a local process-safety/quarantine integration test, and a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases.
@@ -805,6 +805,7 @@
 *** Deliverables
     - [X] Build a focused Linux-native Docker package-upgrade matrix runner over the implemented DEB/RPM/APK/Pacman package-manager proofs.
     - [X] Build Docker prepared-base-image recipes and a prepared-image wrapper for the Linux-native package-upgrade matrix.
+    - [X] Build a Docker/Linux evidence-bundle gate that inspects the nested native package proof directories from prepared-matrix evidence.
     - [X] Build a Docker-only prepared guest lifecycle proof that leases prepared base images, starts disposable containers from them, validates prerequisites, cleans up containers, and archives leases.
     - [ ] Build the full host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
     - [ ] Build guest-side drivers for Linux containers, NixOS system tests, macOS, and Windows package install/upgrade flows.
@@ -833,6 +834,10 @@
       description: Runs `just test-native-linux-package-prepared-matrix`, prepares and validates Docker base images, sources the generated env file, invokes the existing Linux package-upgrade matrix, then verifies the nested matrix has eight passing entries and that every effective image variable points at the generated Agent Harbor prepared image tag.
       status: completed
       evidence: `just test-native-linux-package-prepared-matrix` writes wrapper evidence under `target/test-logs/native-linux-package-prepared-matrix/<run-id>/`, including preparation logs, validation logs, the prepared-image env file, the nested matrix log, and `prepared-matrix-summary.json`.
+    - test_name: linux_native_docker_package_upgrade_evidence_bundle_gate_inspects_nested_proofs
+      description: Runs `just test-native-linux-package-evidence-gate`, creates fresh prepared-matrix evidence by default, parses the nested matrix summary, requires all eight Docker/Linux package proof evidence directories, and validates package-family-aware logs, runner/process captures, activation-store snapshots, cleanup evidence, and `assertions.json`.
+      status: completed
+      evidence: `just test-native-linux-package-evidence-gate` writes evidence under `target/test-logs/native-linux-package-evidence-gate/<run-id>/`, including the prepared-matrix log when run fresh and `evidence-gate-summary.json` with per-proof required artifacts and pass/fail assertion checks. This is Docker/Linux-only and does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, rollback, or full release gates.
     - test_name: container_vm_package_upgrade_matrix_keeps_multi_session_workload_alive
       description: Runs the supported container/VM package upgrade matrix and verifies old live runners complete across every enabled package family.
       status: pending
@@ -865,6 +870,7 @@
     - test_name: package_upgrade_evidence_bundle_contains_required_artifacts
       description: Verifies each guest run exports process paths, runner manifests, service-manager logs, package-manager logs, current pointer history, and decoded session events.
       status: pending
+      evidence: The Docker/Linux native package slice is covered by `just test-native-linux-package-evidence-gate`, which validates the prepared matrix's eight nested DEB/RPM/APK/Pacman core and AI-tools proof evidence directories. Decoded real third-party adapter session events with mocked LLM, Incus, VM, macOS, Windows, AppImage, rollback, and full release gates remain outstanding.
 
 *** Implementation Details
     The existing hot-upgrade campaign already introduced strong integration
@@ -949,6 +955,28 @@
     real-adapter mocked-LLM sessions, AppImage flows, rollback fault injection,
     or full release-gate enforcement.
 
+    The fifth implemented M6 slice is the Docker/Linux package-upgrade evidence
+    bundle gate. `just test-native-linux-package-evidence-gate` runs the
+    prepared Linux native package matrix by default, follows the nested
+    `matrix-summary.json`, and inspects each of the eight package proof
+    evidence directories instead of trusting only exit status. It requires
+    package-manager logs, package build logs, daemon PID or live-reference
+    evidence, runner manifests or AI-tools direct launcher metadata as
+    appropriate for the proof type, process executable and cmdline captures,
+    activation-store current metadata, live-reference snapshots, cleanup
+    refusal/success logs, activation-store tree snapshots, and
+    `assertions.json`. The gate writes
+    `target/test-logs/native-linux-package-evidence-gate/<run-id>/evidence-gate-summary.json`
+    with required artifacts and assertion checks for each proof.
+
+    The evidence-bundle gate partially satisfies
+    `package_upgrade_evidence_bundle_contains_required_artifacts` for the
+    Docker/Linux native package proofs only. It still does not decode real
+    third-party adapter session events against a mocked LLM server; add Incus,
+    VM, macOS, or Windows evidence; cover AppImage; perform rollback
+    fault-injection; or enforce the final release policy across every package
+    family.
+
     The harness has a host controller, a prepared-guest lease manager, base
     artifact recipes, and a guest driver. The host controller builds package
     artifacts for N and N+1, starts clean Docker or Incus guests from maintained
@@ -998,6 +1026,8 @@
     - tests/native-linux-package-upgrade/prepare-linux-native-package-base-images.sh - Docker base-image preparation recipe for native Linux package proof guests.
     - tests/native-linux-package-upgrade/validate-linux-native-package-base-images.sh - Docker base-image label and prerequisite validation recipe.
     - tests/native-linux-package-upgrade/run-linux-native-package-prepared-matrix.sh - Prepared-image wrapper around the existing Linux native package matrix.
+    - tests/native-linux-package-upgrade/Linux-Native-Package-Evidence-Gate-Test-Design.md - Docker/Linux evidence-bundle gate design and remaining M6 scope.
+    - tests/native-linux-package-upgrade/run-linux-native-package-evidence-gate.sh - Evidence-bundle validator over prepared or raw Linux native package matrix evidence.
     - tests/prepared-guest-leases/Prepared-Guest-Lease-Test-Design.md - Focused lease helper design and non-goals.
     - tests/prepared-guest-leases/with-prepared-guest-lease.sh - Generic process-safe prepared guest lease helper.
     - tests/prepared-guest-leases/run-prepared-guest-lease-test.sh - Linux integration test for queueing, metadata, heartbeat, and quarantine behavior.

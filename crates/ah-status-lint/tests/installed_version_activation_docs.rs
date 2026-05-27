@@ -690,6 +690,35 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let docker_evidence_gate = m6_verifications
+        .get("linux_native_docker_package_upgrade_evidence_bundle_gate_inspects_nested_proofs")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Docker/Linux evidence-bundle gate separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        docker_evidence_gate.status,
+        "completed",
+        "Docker/Linux evidence-bundle gate must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-native-linux-package-evidence-gate`",
+        "fresh prepared-matrix evidence",
+        "all eight Docker/Linux package proof evidence directories",
+        "package-family-aware logs",
+        "`assertions.json`",
+    ] {
+        assert!(
+            docker_evidence_gate.description.contains(term),
+            "Docker/Linux evidence-bundle gate must mention `{term}`; description={:?}; {}",
+            docker_evidence_gate.description,
+            log.failure_hint()
+        );
+    }
+
     let broad_prepared_guest_gate = m6_verifications
         .get("prepared_guest_runs_start_from_base_artifact_and_cleanup")
         .unwrap_or_else(|| {
@@ -704,8 +733,22 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "The broad prepared guest lifecycle release gate must remain pending until Incus, VM, and disposable-host coverage are implemented; {}",
         log.failure_hint()
     );
+    let broad_evidence_gate = m6_verifications
+        .get("package_upgrade_evidence_bundle_contains_required_artifacts")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must keep the broad package evidence bundle gate; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        broad_evidence_gate.status,
+        "pending",
+        "The broad package evidence bundle gate must remain pending until decoded sessions and non-Docker platforms are implemented; {}",
+        log.failure_hint()
+    );
     assert_all_present(
-        "M6 Docker prepared guest lifecycle non-goals",
+        "M6 Docker prepared guest lifecycle and evidence-gate non-goals",
         m6,
         &[
             "This is Docker-only and does not claim Incus snapshots",
@@ -716,6 +759,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "AppImage",
             "rollback",
             "full release gates",
+            "Decoded real third-party adapter session events with mocked LLM",
+            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, rollback, or full release gates",
         ],
         &log,
     );

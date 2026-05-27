@@ -559,6 +559,10 @@ test-native-linux-package-base-images:
 test-native-linux-package-prepared-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-prepared-matrix.sh
 
+# Run the Docker/Linux evidence-bundle gate over fresh prepared package matrix evidence.
+test-native-linux-package-evidence-gate:
+    @./tests/native-linux-package-upgrade/run-linux-native-package-evidence-gate.sh
+
 # Run the process-safe prepared guest lease helper integration test.
 test-prepared-guest-leases:
     @./tests/prepared-guest-leases/run-prepared-guest-lease-test.sh
