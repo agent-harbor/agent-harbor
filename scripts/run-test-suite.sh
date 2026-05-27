@@ -113,14 +113,15 @@ fi
 # and dev-server state through tempfile APIs. On Linux, the default /tmp is
 # often rootfs-sized and can fill during a full nextest run even when the
 # worktree filesystem has ample space. Keep test temp files outside the
-# repository but on the same parent filesystem by default; repository discovery
-# tests intentionally assert that temp dirs are not inside the current repo.
+# repository and short enough for Unix-domain socket tests by default;
+# repository discovery tests intentionally assert that temp dirs are not inside
+# the current repo.
 if [[ -n "${_wt_root:-}" ]]; then
   _default_test_tmpdir=""
   if [[ -z "${AH_TEST_TMPDIR:-}" ]]; then
-    _test_tmp_base="${AH_TEST_TMPDIR_BASE:-$(dirname "$_wt_root")}"
+    _test_tmp_base="${AH_TEST_TMPDIR_BASE:-${HOME:-$(dirname "$_wt_root")}}"
     _test_tmp_base="${_test_tmp_base%/}"
-    _default_test_tmpdir="$_test_tmp_base/.ah-test-tmp-${_wt_name}-${_wt_hash}"
+    _default_test_tmpdir="$_test_tmp_base/.aht-${_wt_hash}"
     export AH_TEST_TMPDIR="$_default_test_tmpdir"
   fi
 
