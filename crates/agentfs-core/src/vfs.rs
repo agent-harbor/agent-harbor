@@ -5481,10 +5481,21 @@ impl FsCore {
                         Err(_) => {
                             // Path doesn't exist in lower layer.  If O_CREAT
                             // was requested, materialize an empty file in the
-                            // backstore so the caller's CreateFileW can open
-                            // it.  Otherwise surface NotFound.
+                            // backstore AND register it in the VFS metadata
+                            // tree.  Without the register call subsequent
+                            // resolve_path() lookups (e.g. when a different
+                            // process opens the same path) return NotFound
+                            // and the daemon would respond with ENOENT even
+                            // though the file is sitting in the backstore.
                             if create {
                                 std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                                let new_attrs = synthesize_new_file_attrs();
+                                let _ = self.register_fd_copyup_node(
+                                    &pid_struct,
+                                    path,
+                                    vfs_path.as_path(),
+                                    &new_attrs,
+                                );
                                 Ok(upper_path)
                             } else {
                                 Err(FsError::NotFound)
@@ -5493,6 +5504,13 @@ impl FsCore {
                     }
                 } else if create {
                     std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                    let new_attrs = synthesize_new_file_attrs();
+                    let _ = self.register_fd_copyup_node(
+                        &pid_struct,
+                        path,
+                        vfs_path.as_path(),
+                        &new_attrs,
+                    );
                     Ok(upper_path)
                 } else {
                     Err(FsError::NotFound)
@@ -10126,6 +10144,44 @@ impl FsCore {
         drop(process_dirfd_mappings);
 
         Ok(())
+    }
+}
+
+/// Synthesise default `Attributes` for a newly-created empty file.
+/// Used by `fd_open_windows_resolve` to register the file in the VFS
+/// metadata tree after creating it on the backstore.  Without this
+/// registration, subsequent `resolve_path` calls from other processes
+/// (or even the same process after close+reopen) return `NotFound`,
+/// breaking the write-then-read invariant across the interpose pipeline.
+fn synthesize_new_file_attrs() -> crate::types::Attributes {
+    use crate::types::{Attributes, FileMode, FileTimes};
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let times = FileTimes {
+        atime: now_secs,
+        atime_nsec: 0,
+        mtime: now_secs,
+        mtime_nsec: 0,
+        ctime: now_secs,
+        ctime_nsec: 0,
+        birthtime: now_secs,
+        birthtime_nsec: 0,
+    };
+    Attributes {
+        len: 0,
+        times,
+        uid: 0,
+        gid: 0,
+        is_dir: false,
+        is_symlink: false,
+        special_kind: None,
+        nlink: 1,
+        mode_user: FileMode { read: true, write: true, exec: false },
+        mode_group: FileMode { read: true, write: false, exec: false },
+        mode_other: FileMode { read: true, write: false, exec: false },
+        mode_bits: 0o644,
     }
 }
 
