@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof, mocked-LLM real adapter tests, AppImage/tarball, macOS, Windows, and full M6 package matrix remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, and DEB/RPM/APK/Pacman AI-tools activation proofs are implemented.
+  :next_steps: M2 Darwin runtime proof, mocked-LLM real adapter tests, AppImage/tarball, Incus, prepared VM lease pools, macOS, Windows, rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, and the Linux-native Docker package-upgrade matrix gate are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M3 (Linux-verifiable slice in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, and agent-harbor-ai-tools now has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, and a Linux-only Docker matrix gate now runs those native package proofs sequentially.
   :END:
 
 * Introduction
@@ -772,7 +772,7 @@
 
 ** M6: Container and VM Cross-Package Upgrade E2E
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2 M3 M4 M5
    :END:
 
@@ -784,7 +784,8 @@
    production.
 
 *** Deliverables
-    - [ ] Build a host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
+    - [X] Build a focused Linux-native Docker package-upgrade matrix runner over the implemented DEB/RPM/APK/Pacman package-manager proofs.
+    - [ ] Build the full host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
     - [ ] Build guest-side drivers for Linux containers, NixOS system tests, macOS, and Windows package install/upgrade flows.
     - [ ] Build a process-safe guest lease manager that queues when all matching prepared environments are busy.
     - [ ] Build Docker base-image, Incus base-snapshot, VM base-snapshot, and disposable-host validation recipes as separately maintained artifacts.
@@ -796,6 +797,13 @@
     - [ ] Export per-guest evidence directories and compact host-side failure summaries.
 
 *** Verification
+    - test_name: linux_native_docker_package_upgrade_matrix_runs_all_native_package_proofs
+      description: Runs the Linux-only Docker matrix with `just test-native-linux-package-upgrade-matrix`, holding a repo-local `flock` lock, then sequentially executes the existing DEB/RPM/APK/Pacman core and AI-tools package-manager proofs without weakening them.
+      status: completed
+      evidence: `just test-native-linux-package-upgrade-matrix` writes evidence under `target/test-logs/native-linux-package-upgrade-matrix/<run-id>/`, including Docker metadata, effective Ubuntu/Fedora/Alpine/Arch image variables, one full stdout/stderr log per package proof, parsed subtest evidence directories, and `matrix-summary.json`.
+    - test_name: linux_native_docker_package_upgrade_matrix_keeps_m6_scope_bounded
+      description: Documents that the Linux Docker matrix is only an implemented M6 slice and leaves Incus, prepared VM lease pools, macOS, Windows, real-adapter mocked-LLM sessions, AppImage/tarball, rollback fault injection, and full release gates outstanding.
+      status: completed
     - test_name: container_vm_package_upgrade_matrix_keeps_multi_session_workload_alive
       description: Runs the supported container/VM package upgrade matrix and verifies old live runners complete across every enabled package family.
       status: pending
@@ -829,6 +837,22 @@
     tests for activation-store contracts and runner references. This milestone
     raises the level to package-manager orchestration and production-like
     multi-session scenarios.
+
+    The first implemented M6 slice is Linux-only and Docker-only. `just
+    test-native-linux-package-upgrade-matrix` runs a host-side matrix wrapper
+    that takes a repo-local `flock` lock, records Docker environment metadata,
+    then sequentially calls the existing strong package proofs for DEB, RPM,
+    APK, Pacman, and the corresponding `agent-harbor-ai-tools` split-package
+    flows. The wrapper captures each subtest's full stdout/stderr to its own
+    log, parses the subtest `evidence: ...` line, and writes
+    `matrix-summary.json` under
+    `target/test-logs/native-linux-package-upgrade-matrix/<run-id>/`.
+
+    This Linux Docker matrix is deliberately not the full M6 package matrix.
+    It does not add Incus base snapshots, prepared VM lease pools, macOS,
+    Windows, real third-party adapter sessions with a mocked LLM server,
+    AppImage/tarball flows, rollback fault injection, or release-gate policy
+    enforcement. Those remain outstanding before M6 can be marked complete.
 
     The harness has a host controller, a prepared-guest lease manager, base
     artifact recipes, and a guest driver. The host controller builds package
@@ -873,6 +897,8 @@
     - scripts/verify-*-install.sh - Existing Linux package container verification scripts.
     - scripts/verify-*-repo.sh - Existing Linux repository container verification scripts.
     - tests/fleet-container-harness - Existing Docker and Incus harness patterns.
+    - tests/native-linux-package-upgrade/Linux-Native-Package-Matrix-Test-Design.md - Linux-only Docker matrix design and remaining M6 scope.
+    - tests/native-linux-package-upgrade/run-linux-native-package-matrix.sh - Linux-only matrix runner over the existing native package proofs.
     - nix/vm-recipes/default.nix - Existing Linux, macOS, and Windows VM recipes.
     - tests/unified-e2e - Unified E2E harness inspiration and reusable patterns.
     - tests/e2e-tests/acp-client-runs-scenario - Existing real-process scenario harness.
@@ -881,7 +907,8 @@
     - crates/ah-cli/tests - Daemon activation and Nix activation tests.
 
 *** Outstanding Tasks
-    - [ ] Write a focused test design before adding harness code.
+    - [X] Write a focused Linux-native Docker package matrix test design before adding the matrix runner.
+    - [X] Add the Linux-native Docker package matrix runner and Just target.
     - [ ] Define Docker/Incus image prerequisites, VM pool labels, base artifact ids, and host capability detection.
     - [ ] Define guest lease storage, heartbeat, stale-lease handling, and quarantine behavior.
     - [ ] Define base image/snapshot rebuild and validation recipes for every prepared guest platform.

@@ -547,6 +547,10 @@ test-native-linux-pacman-upgrade:
 test-native-linux-pacman-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-pacman-ai-tools-upgrade-test.sh
 
+# Run the Linux-only Docker package-upgrade matrix over native package proofs.
+test-native-linux-package-upgrade-matrix:
+    @./tests/native-linux-package-upgrade/run-linux-native-package-matrix.sh
+
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
