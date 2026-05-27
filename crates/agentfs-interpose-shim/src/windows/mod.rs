@@ -1098,7 +1098,9 @@ mod tests {
     // that canonicalize_for_daemon already filters out).
     #[test]
     fn is_win32_reserved_device_recognises_simple_names() {
-        for name in ["nul", "NUL", "Nul", "con", "CON", "prn", "PRN", "aux", "AUX"] {
+        for name in [
+            "nul", "NUL", "Nul", "con", "CON", "prn", "PRN", "aux", "AUX",
+        ] {
             assert!(
                 is_win32_reserved_device(name),
                 "{} must be recognised as a reserved Win32 device",
@@ -1120,16 +1122,16 @@ mod tests {
     #[test]
     fn is_win32_reserved_device_rejects_non_reserved() {
         for name in [
-            "",            // empty
-            "nuls",        // trailing letter
-            "console",     // longer name with `con` prefix
-            "mynul",       // leading prefix
+            "",        // empty
+            "nuls",    // trailing letter
+            "console", // longer name with `con` prefix
+            "mynul",   // leading prefix
             "auxiliary",
-            "com",         // bare prefix without digit
+            "com", // bare prefix without digit
             "lpt",
-            "com10",       // multi-digit suffix
+            "com10", // multi-digit suffix
             "lpt99",
-            "coma",        // letter-suffixed
+            "coma", // letter-suffixed
             "file.txt",
             "main.rs",
         ] {

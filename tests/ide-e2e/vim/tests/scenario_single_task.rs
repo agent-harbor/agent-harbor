@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
-const JSON_END: &str = "\nAH_JSON_END";
+const JSON_END_TOKEN: &str = "AH_JSON_END";
 const SINGLE_TASK_PROMPT: &str =
     "Editor M2 manager kickoff: single task implementation then review";
 const SINGLE_TASK_ASSERTION_ID: &str = "ide-task-single-001";
@@ -1110,8 +1110,28 @@ fn extract_marked_json(stdout: &str) -> Result<Value> {
     let normalized = stdout.replace("\r\n", "\n").replace('\r', "\n");
     let start =
         normalized.find(JSON_BEGIN).context("missing AH_JSON_BEGIN marker")? + JSON_BEGIN.len();
-    let end = normalized[start..].find(JSON_END).context("missing AH_JSON_END marker")? + start;
-    serde_json::from_str(&normalized[start..end]).context("parsing Neovim JSON payload")
+    let payload_and_tail = &normalized[start..];
+    let end = payload_and_tail.rfind(JSON_END_TOKEN).context("missing AH_JSON_END marker")?;
+    let payload = payload_and_tail[..end].trim_end_matches('\n');
+    serde_json::from_str(payload).context("parsing Neovim JSON payload")
+}
+
+#[test]
+fn extract_marked_json_accepts_adjacent_end_marker() {
+    let value = extract_marked_json("AH_JSON_BEGIN\n{\"ok\":true}AH_JSON_END\n")
+        .expect("adjacent marker should parse");
+
+    assert_eq!(value, json!({ "ok": true }));
+}
+
+#[test]
+fn extract_marked_json_keeps_marker_text_inside_payload() {
+    let value = extract_marked_json(
+        "AH_JSON_BEGIN\n{\"message\":\"AH_JSON_END is content\"}\nAH_JSON_END\n",
+    )
+    .expect("payload marker text should parse");
+
+    assert_eq!(value, json!({ "message": "AH_JSON_END is content" }));
 }
 
 fn prepare_workspace(name: &str) -> Result<String> {

@@ -121,12 +121,16 @@ if [[ -n "${_wt_root:-}" ]]; then
   if [[ -z "${AH_TEST_TMPDIR:-}" ]]; then
     _test_tmp_base="${AH_TEST_TMPDIR_BASE:-${HOME:-$(dirname "$_wt_root")}}"
     _test_tmp_base="${_test_tmp_base%/}"
-    _default_test_tmpdir="$_test_tmp_base/.aht-${_wt_hash}"
+    _test_tmp_root="$_test_tmp_base/.aht-${_wt_hash}"
+    mkdir -p "$_test_tmp_root"
+    find "$_test_tmp_root" -mindepth 1 -maxdepth 1 -type d -mmin +240 -exec rm -rf {} + \
+      2>/dev/null || true
+    _default_test_tmpdir="$_test_tmp_root/run-$$"
     export AH_TEST_TMPDIR="$_default_test_tmpdir"
   fi
 
   if [[ -n "$_default_test_tmpdir" ]]; then
-    rm -rf "$AH_TEST_TMPDIR"
+    rm -rf "$AH_TEST_TMPDIR" 2>/dev/null || true
   fi
   mkdir -p "$AH_TEST_TMPDIR"
 
