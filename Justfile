@@ -607,6 +607,10 @@ test-prepared-docker-guest-lifecycle:
 test-portable-linux-tarball-upgrade:
     @./tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh
 
+# Run the Linux-only AppImage side-by-side activation proof.
+test-appimage-linux-upgrade:
+    @./tests/appimage-linux-upgrade/run-appimage-upgrade-test.sh
+
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}

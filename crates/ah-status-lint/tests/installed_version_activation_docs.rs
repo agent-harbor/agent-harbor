@@ -89,6 +89,16 @@ fn verify_packaging_spec_describes_installed_version_activation() {
     );
     assert_row_mentions(
         &canonical_by_channel,
+        "Linux AppImage",
+        &[
+            "Side-by-side AppImage root",
+            "Stable `ah` launcher",
+            "activation-store `current`",
+        ],
+        &log,
+    );
+    assert_row_mentions(
+        &canonical_by_channel,
         "Portable tarball",
         &[
             "side-by-side extracted tarball directory",
@@ -203,6 +213,7 @@ fn verify_cli_spec_describes_activate_installed_version() {
                 "nix",
                 "native-linux",
                 "portable-linux",
+                "appimage",
                 "homebrew",
                 "macos-app",
                 "windows-msi",
@@ -250,6 +261,7 @@ fn verify_cli_spec_describes_activate_installed_version() {
             "--version-id 1.2.3",
             "--runtime-channel native-linux",
             "--runtime-channel portable-linux",
+            "--runtime-channel appimage",
         ],
         &log,
     );
@@ -644,6 +656,53 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         }
     }
 
+    let m3 = org_milestone_section(&milestones, "M3").expect("M3 must exist");
+    let m3_verifications = parse_verification_entries(m3);
+    let appimage_side_by_side = m3_verifications
+        .get("appimage_linux_upgrade_preserves_live_sessions")
+        .unwrap_or_else(|| {
+            panic!(
+                "M3 must track the Linux AppImage side-by-side activation proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        appimage_side_by_side.status,
+        "completed",
+        "Linux AppImage side-by-side activation proof must be completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`nix bundle --bundler .#toAppImageNS .#agent-harbor`",
+        "side-by-side AppImage roots",
+        "`--runtime-channel appimage`",
+        "runner live references rooted at AppImage roots",
+        "not-managed cleanup without deleting the user-owned AppImage roots",
+    ] {
+        assert!(
+            appimage_side_by_side.description.contains(term),
+            "AppImage side-by-side proof must mention `{term}`; description={:?}; {}",
+            appimage_side_by_side.description,
+            log.failure_hint()
+        );
+    }
+    assert!(
+        !m3.contains("- [ ] Extend native activation coverage to AppImage"),
+        "M3 must no longer list AppImage side-by-side activation as an outstanding Linux activation gap; {}",
+        log.failure_hint()
+    );
+    assert_all_present(
+        "M3 AppImage remaining non-goals",
+        m3,
+        &[
+            "AppImage auto-update",
+            "AppImage rollback fault injection",
+            "macOS, Windows",
+            "full M6",
+        ],
+        &log,
+    );
+
     let m6 = org_milestone_section(&milestones, "M6").expect("M6 must exist");
     assert_all_present(
         "M6 package-upgrade release-gate narrative",
@@ -1010,12 +1069,12 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "macOS/Windows disposable hosts",
             "package-upgrade driver integration",
             "real-adapter mocked-LLM sessions",
-            "AppImage",
+            "AppImage rollback and auto-update",
             "rollback",
             "full release gates",
             "broader package-manager/container/VM rollback coverage",
             "Decoded real third-party adapter session events with mocked LLM",
-            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, broader package-manager/container/VM rollback coverage, or full release gates",
+            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage rollback or auto-update, broader package-manager/container/VM rollback coverage, or full release gates",
         ],
         &log,
     );

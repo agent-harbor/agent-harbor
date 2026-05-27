@@ -130,7 +130,7 @@ OPTIONS
   `managed`; optional for `external-immutable` when the directory basename is
   sufficient for diagnostics.
 - `--runtime-channel <NAME>`: Package channel or installer family such as
-  `nix`, `native-linux`, `portable-linux`, `homebrew`, `macos-app`, or
+  `nix`, `native-linux`, `portable-linux`, `appimage`, `homebrew`, `macos-app`, or
   `windows-msi`. Defaults to `package`.
 - `--daemon-bin <PATH>`: Daemon-capable `ah` binary to probe and start. Defaults
   to `<installed-version-dir>/bin/ah`.
@@ -169,6 +169,13 @@ ah daemon activate-installed-version \
   --installed-version-dir "$HOME/opt/agent-harbor/agent-harbor-portable-1.2.3-x86_64-linux" \
   --storage-mode external-immutable \
   --runtime-channel portable-linux \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+
+# Linux AppImage: user created an immutable side-by-side AppImage root.
+ah daemon activate-installed-version \
+  --installed-version-dir "$HOME/.local/share/agent-harbor/versions/agent-harbor-appimage-1.2.3-x86_64-linux" \
+  --storage-mode external-immutable \
+  --runtime-channel appimage \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
 ```
 
