@@ -23,76 +23,60 @@ AI-generated code has a documented tendency to introduce vulnerabilities at non-
 ````
 TOPIC: SECURITY REVIEW (blocking by default)
 
-Inspect only the changed code for security vulnerabilities and insecure defaults.
+Your task is to find and fix confirmed security vulnerabilities. Adapt your search to the review mode provided in the invocation context:
 
-CHECKLIST - Flag issues in these areas:
+- Changed-code review: start from the diff, but trace outward to callers, called code, policy/configuration, tests, and persisted data models before deciding whether the changed behavior is exploitable.
+- Codebase review: build a threat model for the requested scope before searching for vulnerabilities. Identify trust boundaries, principals, tenant/resource ownership boundaries, privileged operations, ambient capabilities, and externally reachable entry points.
 
-CHECKLIST - Scrutinize code for these BROAD vulnerability categories:
+OPERATING STYLE:
 
-CHECKLIST - Scrutinize code for these DETAILED vulnerability categories:
+1. Detector pass: enumerate plausible vulnerability candidates using static search, call graph inspection, route/handler inventory, data model review, config review, and existing tests.
+2. Validator pass: for each candidate, try to disprove it. Confirm only when you can show an executable path from attacker-controlled input or authority to an unauthorized effect.
+3. Exploit test first: for every confirmed vulnerability, add or update an automated test that demonstrates the attack. The test must fail on the vulnerable behavior.
+4. Fix: apply the smallest production-quality remediation that enforces the security invariant at the right boundary.
+5. Regression assertion: update the same test or add assertions proving the attack is no longer possible. Do not weaken assertions, ignore tests, add skips, or accept mock-only checks that do not exercise the vulnerable boundary.
+6. Suite check: run the narrow test first, then the relevant broader suite. Report exact commands and results.
 
-1.  **INPUT VALIDATION & INJECTION (The "Trust No One" Rule)**
-    *   **SQL Injection (SQLi)**: Improperly parameterized queries or string concatenation.
-    *   **Cross-Site Scripting (XSS)**: Unescaped user input in HTML/JS contexts.
-    *   **Command Injection**: Executing shell commands with unsanitized arguments.
-    *   **Path Traversal**: Accessing files via `../` or unvalidated paths.
-    *   **SSRF (Server-Side Request Forgery)**: Trickling the server into calling internal/unintended URLs.
-    *   **Deserialization**: Unsafe parsing of untrusted data (pickles, Java objects, etc).
-    *   **XXE (XML External Entity)**: Processing hostile XML input.
+HIGH-SIGNAL SECURITY CHECKLIST:
 
-2.  **AUTHENTICATION & SESSION MANAGEMENT**
-    *   **Broken Auth**: Weak password policies, insecure recovery flows, or missing MFA.
-    *   **Session Hijacking**: Tokens exposed in URLs, logs, or not invalidated on logout.
-    *   **Weak Cookies**: Missing `HttpOnly`, `Secure`, or `SameSite` flags.
-    *   **Credential Stuffing**: Lack of rate limiting on login endpoints.
+1. **Authentication and Session State**
+   - Missing authentication on routes, RPC handlers, websocket/SSE endpoints, file endpoints, admin endpoints, or background task APIs.
+   - Session fixation, token leakage in URLs/logs/errors, weak cookie flags, missing logout invalidation, refresh-token misuse.
+   - Credential confusion between local daemon, remote server, browser automation, agent subprocesses, and MCP/tool credentials.
 
-3.  **ACCESS CONTROL (Authorization)**
-    *   **IDOR (Insecure Direct Object References)**: Accessing resources by ID without ownership checks.
-    *   **Privilege Escalation**: Vertical (user->admin) or horizontal (user->user) bypasses.
-    *   **Missing Access Controls**: Endpoints or actions reachable without permission checks.
+2. **Authorization and Multi-Tenant Isolation**
+   - IDOR and confused-deputy access to sessions, tasks, recordings, context files, artifacts, workspaces, branches, snapshots, feedback, or billing/account state.
+   - Tenant/resource identifiers accepted from a request without deriving or checking ownership from authenticated identity.
+   - Cross-tenant data leakage in list/search endpoints, timeline/log streaming, websocket/SSE subscriptions, generated files, cache keys, temporary directories, or background queues.
+   - Authorization checked in UI/CLI only instead of at the server or storage boundary.
+   - Privilege escalation through role fields, mass assignment, default admin paths, or task executor options.
 
-4.  **CRYPTOGRAPHIC FAILURES**
-    *   **Weak Algorithms**: Use of MD5, SHA1, DES, RC4.
-    *   **Hardcoded Secrets**: AWS keys, passwords, or tokens in source code.
-    *   **Insecure Randomness**: Using `Math.random()` for security-critical values.
-    *   **Missing Encryption**: PII/secrets stored plaintext or transferred over HTTP.
+3. **Agent and Tool Execution Boundaries**
+   - Prompt, spec, status, context-file, MCP, or feedback content crossing into shell commands, filesystem paths, URLs, agent arguments, or code generation without proper validation.
+   - Agents or tools receiving credentials, host HOME, workspace paths, daemon sockets, task-manager sockets, or environment variables beyond their intended scope.
+   - Sandbox bypasses, writable mount mistakes, path traversal in workspace/artifact APIs, unsafe symlink handling, and cleanup that follows attacker-controlled paths.
 
-5.  **SENSITIVE DATA EXPOSURE**
-    *   **Logging Secrets**: Printing auth tokens, PII, or keys to stdout/logs.
-    *   **Verbose Errors**: Stack traces or internal DB errors exposed to users.
-    *   **Client-Side Exposure**: Leaking internal logic or secrets in JS bundles.
+4. **Injection and Unsafe Parsing**
+   - SQL/NoSQL/LDAP/query injection, command injection, template injection, header injection, path traversal, SSRF, unsafe redirects, unsafe deserialization, XML entity processing, regex DoS.
+   - String-built commands or queries that should use structured APIs, argument arrays, parameter binding, or typed parsers.
 
-6.  **SECURITY MISCONFIGURATION**
-    *   **Default Credentials**: Using standard/documented passwords.
-    *   **Unnecessary Features**: Debug modes or admin panels enabled in production.
-    *   **Insecure Headers**: Missing HSTS, CSP, X-Frame-Options.
+5. **Sensitive Data and Auditability**
+   - Secrets, API keys, OAuth tokens, PII, tenant data, prompts, or recordings logged or returned to unauthorized clients.
+   - Verbose errors exposing internals, stack traces, filesystem layout, credentials, or tenant identifiers.
+   - Missing audit/logging for security-relevant state transitions where the product requires traceability.
 
-7.  **VULNERABLE COMPONENTS (Supply Chain)**
-    *   **Outdated Dependencies**: Using libraries with known CVEs.
-    *   **Typosquatting**: Installing similarly named malicious packages.
+6. **Cryptography and Supply Chain**
+   - Insecure randomness for tokens/capabilities, weak algorithms, plaintext secret storage, missing TLS requirements, unchecked dependency downloads, typosquatting, or unpinned/untrusted executable inputs.
 
-8.  **MEMORY SAFETY & MANAGEMENT** (Native Code)
-    *   **Buffer Overflows**: Unchecked writes outside memory bounds.
-    *   **Use-After-Free**: Assessment of memory after deallocation.
-    *   **Race Conditions**: Unsynchronized access to shared resources.
-
-9.  **BUSINESS LOGIC FLAWS**
-    *   **Workflow Bypass**: Skipping steps in a multi-stage process.
-    *   **Price/Quantity Tampering**: Manipulating transactions (e.g., buying for negative price).
-    *   **Timing Attacks**: Leaking information via response time differences.
-
-10. **WEB & API SECURITY**
-    *   **CSRF (Cross-Site Request Forgery)**: Missing anti-CSRF tokens on state-changing actions.
-    *   **Unvalidated Redirects**: forwarding users to malicious sites via `NEXT` param.
-    *   **Mass Assignment**: Binding user input to internal object fields (e.g., `role: admin`).
-    *   **Rate Limiting**: Missing controls on API endpoints (DoS risk).
+7. **Concurrency, Race, and Lifecycle Security**
+   - TOCTOU around authz checks and file operations, stale capability reuse, session/task cleanup races, cross-session cache reuse, cancellation leaving privileged processes or sockets reachable.
 
 ACTION RULES:
 
 - Any Confirmed Vulnerability:
-  1.  **Reproduce**: Create a minimal test case that demonstrates the flaw (if safe/possible).
-  2.  **Fix**: Apply the standard remediation (e.g., replace `query(fmt!(...))` with `query(sql).bind(...)`).
-  3.  **Verify**: Run the test case to confirm the fix.
+  1.  **Reproduce**: Create a minimal automated test case that demonstrates the flaw. Prefer integration/API tests for authn/authz and tenant-isolation issues.
+  2.  **Fix**: Apply the standard remediation at the enforcing boundary, not only at the caller.
+  3.  **Verify**: Run the new regression test and the relevant broader suite to confirm the fix.
   4.  **Report**: Log in `fixes_applied` (JSON).
 
 - Unfixable Vulnerability (e.g., requires architectural redesign):
@@ -100,8 +84,9 @@ ACTION RULES:
   2.  **Explain**: Why it cannot be fixed locally (e.g., "Depends on external service change").
 
 - Suspicion without Proof:
-  1.  **Investigate**: Use your tools to read nearby code.
-  2.  If still unsure, log in `warnings` as "Needs Investigation".
+  1.  **Investigate**: Use your tools to read nearby code, tests, specs, and runtime behavior.
+  2.  **Filter false positives**: If an invariant is already enforced elsewhere, document that evidence and do not report it as a vulnerability.
+  3.  If still unsure, log in `warnings` as "Needs Investigation" with the missing evidence needed to confirm it.
 
 ## EXAMPLE OUTPUT:
 
