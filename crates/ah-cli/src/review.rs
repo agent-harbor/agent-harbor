@@ -15,7 +15,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
+use ah_domain_types::WorkspacePrepareOutput;
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use serde::Deserialize;
@@ -23,7 +25,9 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use ah_domain_types::AgentSoftware;
+use ah_fs_snapshots::WorkingCopyMode;
 use ah_lib_loader::AhLib;
+use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
 
 const DEFAULT_REVIEWERS: &[&str] = &[
     "goal-adherence",
@@ -35,6 +39,15 @@ const DEFAULT_REVIEWERS: &[&str] = &[
     "idioms",
     "compatibility",
     "corner-cases",
+];
+
+const SECURITY_SUITE_REVIEWERS: &[&str] = &[
+    "security-access-control",
+    "security-auth",
+    "security-execution-boundaries",
+    "security-injection",
+    "security-secrets",
+    "security-lifecycle",
 ];
 
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
@@ -90,8 +103,10 @@ pub struct ReviewCommonArgs {
     /// Comma-separated list of reviewer types to run.
     ///
     /// Available reviewers: goal-adherence, test-integrity, security,
-    /// dependency-hygiene, architecture, duplication, performance,
-    /// concurrency, idioms, compatibility, corner-cases, accessibility.
+    /// security-access-control, security-auth, security-execution-boundaries,
+    /// security-injection, security-secrets, security-lifecycle,
+    /// dependency-hygiene, architecture, duplication, performance, concurrency,
+    /// idioms, compatibility, corner-cases, accessibility.
     ///
     /// Default: all non-conditional reviewers.
     #[arg(long, value_delimiter = ',')]
@@ -100,7 +115,7 @@ pub struct ReviewCommonArgs {
     /// Free-form review focus instructions.
     ///
     /// Repeat this flag to provide multiple focus areas, such as a subsystem,
-    /// tenant boundary, workflow, or attack class.
+    /// authorization boundary, workflow, or attack class.
     #[arg(long = "focus", value_name = "TEXT")]
     pub focus: Vec<String>,
 
@@ -108,6 +123,34 @@ pub struct ReviewCommonArgs {
     /// other reviewer shortcut flags.
     #[arg(long)]
     pub security: bool,
+
+    /// Run the full focused security reviewer suite.
+    #[arg(long = "security-suite")]
+    pub security_suite: bool,
+
+    /// Run the focused authentication/session security reviewer.
+    #[arg(long = "security-auth")]
+    pub security_auth: bool,
+
+    /// Run the focused access-control and IDOR security reviewer.
+    #[arg(long = "security-access-control")]
+    pub security_access_control: bool,
+
+    /// Run the focused execution, tool, plugin, and sandbox boundary reviewer.
+    #[arg(long = "security-execution-boundaries")]
+    pub security_execution_boundaries: bool,
+
+    /// Run the focused injection and unsafe parsing security reviewer.
+    #[arg(long = "security-injection")]
+    pub security_injection: bool,
+
+    /// Run the focused secrets, data exposure, and auditability reviewer.
+    #[arg(long = "security-secrets")]
+    pub security_secrets: bool,
+
+    /// Run the focused lifecycle, race, and stale-capability security reviewer.
+    #[arg(long = "security-lifecycle")]
+    pub security_lifecycle: bool,
 
     /// Run the test-integrity reviewer.
     #[arg(long = "test-integrity")]
@@ -179,10 +222,25 @@ pub struct ReviewCommonArgs {
 
     /// Run reviewers in parallel.
     ///
-    /// This is currently rejected because review agents are allowed to fix
-    /// issues in the working copy and concurrent edits would be unsafe.
+    /// Parallel review requires isolated workspaces and a multiplexer so each
+    /// reviewer can run in its own pane without editing the current checkout.
     #[arg(long)]
     pub parallel: bool,
+
+    /// Multiplexer to use for parallel review panes.
+    #[arg(long, value_enum)]
+    pub multiplexer: Option<crate::tui::TerminalMultiplexer>,
+
+    /// Working copy mode for reviewer execution.
+    ///
+    /// Defaults to in-place for sequential review and isolated for parallel
+    /// review. Parallel review rejects in-place mode.
+    #[arg(long = "working-copy", value_enum)]
+    pub working_copy: Option<WorkingCopyMode>,
+
+    /// Filesystem snapshot provider for isolated reviewer workspaces.
+    #[arg(long = "fs-snapshots", value_enum, default_value = "auto")]
+    pub fs_snapshots: crate::tui::FsSnapshotsType,
 
     /// Directory for review prompts and JSON output files.
     #[arg(long = "output-dir")]
@@ -218,13 +276,6 @@ struct ReviewInvocation {
 
 impl ReviewInvocation {
     async fn run(self, ah_lib: &AhLib) -> anyhow::Result<()> {
-        if self.common.parallel {
-            anyhow::bail!(
-                "--parallel is not supported for fix-first review execution; \
-                 reviewers run sequentially because they may edit the working copy"
-            );
-        }
-
         let repo_root = git_repo_root()?;
         let subject = self.review_subject()?;
         if subject.is_empty_changeset() {
@@ -233,6 +284,8 @@ impl ReviewInvocation {
         }
 
         let reviewers = resolve_reviewers(&self.common);
+        validate_reviewers(&reviewers)?;
+        let working_copy = resolve_review_working_copy(&self.common)?;
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
@@ -240,12 +293,30 @@ impl ReviewInvocation {
         println!("Review scope: {}", subject.scope_label());
         println!("Review target:\n{}\n", subject.summary);
         println!(
-            "Running {} reviewer(s) sequentially via ah {}: {}",
+            "Running {} reviewer(s) {} via ah {}: {}",
             reviewers.len(),
+            if self.common.parallel {
+                "in parallel"
+            } else {
+                "sequentially"
+            },
             launcher_for_agent(self.common.agent)?.subcommand,
             reviewers.join(", ")
         );
         println!("Review artifacts: {}", run_dir.display());
+
+        if self.common.parallel && !self.common.dry_run {
+            return self
+                .run_parallel_reviewers(
+                    ah_lib,
+                    &subject,
+                    &reviewers,
+                    &run_dir,
+                    &repo_root,
+                    working_copy,
+                )
+                .await;
+        }
 
         let prompt_package = build_prompt_package(
             ah_lib,
@@ -268,7 +339,8 @@ impl ReviewInvocation {
         if self.common.dry_run {
             println!("\n--- Dry Run ---");
             for run in &reviewer_runs {
-                let args = build_launcher_args(&self.common, &run.prompt_file, &repo_root)?;
+                let args =
+                    build_launcher_args(&self.common, &run.prompt_file, &repo_root, working_copy)?;
                 println!("{}: {}", run.reviewer, format_command_for_display(&args));
                 println!("  prompt: {}", run.prompt_file.display());
                 println!("  report: {}", run.output_file.display());
@@ -277,7 +349,7 @@ impl ReviewInvocation {
         }
 
         for run in reviewer_runs {
-            self.run_single_reviewer(&run, &repo_root).await?;
+            self.run_single_reviewer(&run, &repo_root, working_copy).await?;
         }
 
         println!("All review agents completed with pass verdicts.");
@@ -333,8 +405,13 @@ impl ReviewInvocation {
         })
     }
 
-    async fn run_single_reviewer(&self, run: &ReviewerRun, repo_root: &Path) -> anyhow::Result<()> {
-        let args = build_launcher_args(&self.common, &run.prompt_file, repo_root)?;
+    async fn run_single_reviewer(
+        &self,
+        run: &ReviewerRun,
+        repo_root: &Path,
+        working_copy: WorkingCopyMode,
+    ) -> anyhow::Result<()> {
+        let args = build_launcher_args(&self.common, &run.prompt_file, repo_root, working_copy)?;
         println!("\n--- {} reviewer ---", run.reviewer);
         println!("{}", format_command_for_display(&args));
 
@@ -376,6 +453,93 @@ impl ReviewInvocation {
 
         Ok(())
     }
+
+    async fn run_parallel_reviewers(
+        &self,
+        ah_lib: &AhLib,
+        subject: &ReviewSubject,
+        reviewers: &[String],
+        run_dir: &Path,
+        repo_root: &Path,
+        working_copy: WorkingCopyMode,
+    ) -> anyhow::Result<()> {
+        if matches!(working_copy, WorkingCopyMode::InPlace) {
+            anyhow::bail!(
+                "--parallel requires an isolated working copy; use --working-copy isolated, cow-overlay, or worktree"
+            );
+        }
+        let multiplexer = self.common.multiplexer.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("--parallel requires --multiplexer <auto|tmux|zellij|screen|ah>")
+        })?;
+
+        let mut plans = Vec::new();
+        let run_id = run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("review");
+
+        for reviewer in reviewers {
+            let workspace =
+                prepare_parallel_review_workspace(&self.common, repo_root, reviewer, working_copy)
+                    .await?;
+            let workspace_run_dir =
+                workspace.exec_path.join("target").join("ah-review").join(run_id);
+            fs::create_dir_all(workspace_run_dir.join("prompts")).with_context(|| {
+                format!(
+                    "failed to create parallel review dir {}",
+                    workspace_run_dir.display()
+                )
+            })?;
+
+            let output_file = workspace_run_dir.join(format!("ah-review-{reviewer}.json"));
+            let prompt = build_reviewer_prompt(
+                ah_lib,
+                subject,
+                &self.common,
+                &self.paths,
+                reviewer,
+                &output_file,
+            )?;
+            let prompt_file =
+                workspace_run_dir.join("prompts").join(format!("{reviewer}.prompt.md"));
+            fs::write(&prompt_file, &prompt.body)
+                .with_context(|| format!("failed to write prompt {}", prompt_file.display()))?;
+
+            let status_file = run_dir.join(format!("ah-review-{reviewer}.status"));
+            let args = build_launcher_args(
+                &self.common,
+                &prompt_file,
+                &workspace.exec_path,
+                WorkingCopyMode::InPlace,
+            )?;
+            let command = build_review_shell_command(&args, &workspace.exec_path, &status_file)?;
+            plans.push(ParallelReviewerRun {
+                reviewer: reviewer.clone(),
+                workspace,
+                prompt_file,
+                output_file,
+                status_file,
+                command,
+            });
+        }
+
+        write_parallel_manifest(run_dir, &plans)?;
+
+        if self.common.print_prompts {
+            for plan in &plans {
+                let prompt = fs::read_to_string(&plan.prompt_file).with_context(|| {
+                    format!("failed to read prompt {}", plan.prompt_file.display())
+                })?;
+                println!("\n--- BEGIN {} PROMPT ---\n", plan.reviewer);
+                println!("{prompt}");
+                println!("\n--- END {} PROMPT ---\n", plan.reviewer);
+            }
+        }
+
+        let mux = build_review_multiplexer(multiplexer)?;
+        launch_parallel_review_panes(mux.as_ref(), run_dir, repo_root, &plans)?;
+        wait_for_parallel_reviewers(&plans).await?;
+
+        println!("All parallel review agents completed with pass verdicts.");
+        Ok(())
+    }
 }
 
 impl From<ReviewCommand> for ReviewInvocation {
@@ -413,29 +577,64 @@ fn build_prompt_package(
     reviewers
         .iter()
         .map(|reviewer| {
-            let prompt_name = reviewer_prompt_name(reviewer).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unknown built-in reviewer '{reviewer}'. Use --reviewers with one of: {}",
-                    all_reviewer_names().join(", ")
-                )
-            })?;
             let output_file = run_dir.join(format!("ah-review-{reviewer}.json"));
-            let role_prompt = ah_lib
-                .review_agent(prompt_name)
-                .with_context(|| format!("failed to load reviewer prompt '{prompt_name}'"))?;
-            let body = [
-                harness.replace("${output_file}", &output_file.display().to_string()),
-                dynamic_context.clone(),
-                role_prompt,
-            ]
-            .join("\n\n");
-            Ok(ReviewerPrompt {
-                reviewer: reviewer.clone(),
-                body,
-                output_file,
-            })
+            build_reviewer_prompt_with_context(
+                ah_lib,
+                &harness,
+                &dynamic_context,
+                reviewer,
+                &output_file,
+            )
         })
         .collect()
+}
+
+fn build_reviewer_prompt(
+    ah_lib: &AhLib,
+    subject: &ReviewSubject,
+    common: &ReviewCommonArgs,
+    paths: &[PathBuf],
+    reviewer: &str,
+    output_file: &Path,
+) -> anyhow::Result<ReviewerPrompt> {
+    let harness = ah_lib
+        .review_harness()
+        .context("failed to load shared review harness from ah-lib")?;
+    let dynamic_context = dynamic_prompt_context(subject, common, paths);
+    build_reviewer_prompt_with_context(ah_lib, &harness, &dynamic_context, reviewer, output_file)
+}
+
+fn build_reviewer_prompt_with_context(
+    ah_lib: &AhLib,
+    harness: &str,
+    dynamic_context: &str,
+    reviewer: &str,
+    output_file: &Path,
+) -> anyhow::Result<ReviewerPrompt> {
+    let prompt_names = reviewer_prompt_names(reviewer).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown built-in reviewer '{reviewer}'. Use --reviewers with one of: {}",
+            all_reviewer_names().join(", ")
+        )
+    })?;
+    let role_prompts = prompt_names
+        .iter()
+        .map(|prompt_name| {
+            ah_lib
+                .review_agent(prompt_name)
+                .with_context(|| format!("failed to load reviewer prompt '{prompt_name}'"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut parts = vec![
+        harness.replace("${output_file}", &output_file.display().to_string()),
+        dynamic_context.to_string(),
+    ];
+    parts.extend(role_prompts);
+    Ok(ReviewerPrompt {
+        reviewer: reviewer.to_string(),
+        body: parts.join("\n\n"),
+        output_file: output_file.to_path_buf(),
+    })
 }
 
 fn dynamic_prompt_context(
@@ -540,7 +739,9 @@ fn resolve_reviewers(common: &ReviewCommonArgs) -> Vec<String> {
     let mut selected = BTreeSet::new();
 
     if let Some(ref list) = common.reviewers {
-        selected.extend(list.iter().map(|name| normalize_reviewer_name(name)));
+        for name in list {
+            add_reviewer_selection(&mut selected, &normalize_reviewer_name(name));
+        }
     }
 
     add_shortcut_reviewers(common, &mut selected);
@@ -552,11 +753,28 @@ fn resolve_reviewers(common: &ReviewCommonArgs) -> Vec<String> {
     selected.into_iter().collect()
 }
 
+fn add_reviewer_selection(selected: &mut BTreeSet<String>, reviewer: &str) {
+    if reviewer == "security-suite" {
+        selected.extend(SECURITY_SUITE_REVIEWERS.iter().map(|name| (*name).to_string()));
+    } else {
+        selected.insert(reviewer.to_string());
+    }
+}
+
 fn add_shortcut_reviewers(common: &ReviewCommonArgs, selected: &mut BTreeSet<String>) {
     let shortcuts = [
         (common.goal_adherence, "goal-adherence"),
         (common.test_integrity, "test-integrity"),
         (common.security, "security"),
+        (common.security_access_control, "security-access-control"),
+        (common.security_auth, "security-auth"),
+        (
+            common.security_execution_boundaries,
+            "security-execution-boundaries",
+        ),
+        (common.security_injection, "security-injection"),
+        (common.security_secrets, "security-secrets"),
+        (common.security_lifecycle, "security-lifecycle"),
         (common.dependency_hygiene, "dependency-hygiene"),
         (common.architecture, "architecture"),
         (common.duplication, "duplication"),
@@ -572,12 +790,42 @@ fn add_shortcut_reviewers(common: &ReviewCommonArgs, selected: &mut BTreeSet<Str
             selected.insert(reviewer.to_string());
         }
     }
+    if common.security_suite {
+        selected.extend(SECURITY_SUITE_REVIEWERS.iter().map(|name| (*name).to_string()));
+    }
+}
+
+fn validate_reviewers(reviewers: &[String]) -> anyhow::Result<()> {
+    for reviewer in reviewers {
+        if reviewer_prompt_names(reviewer).is_none() {
+            anyhow::bail!(
+                "unknown built-in reviewer '{reviewer}'. Use --reviewers with one of: {}",
+                all_reviewer_names().join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolve_review_working_copy(common: &ReviewCommonArgs) -> anyhow::Result<WorkingCopyMode> {
+    let working_copy = common.working_copy.unwrap_or(if common.parallel {
+        WorkingCopyMode::Isolated
+    } else {
+        WorkingCopyMode::InPlace
+    });
+    if common.parallel && matches!(working_copy, WorkingCopyMode::InPlace) && !common.dry_run {
+        anyhow::bail!(
+            "--parallel requires an isolated working copy; use --working-copy isolated, cow-overlay, or worktree"
+        );
+    }
+    Ok(working_copy)
 }
 
 fn build_launcher_args(
     common: &ReviewCommonArgs,
     prompt_file: &Path,
     repo_root: &Path,
+    working_copy: WorkingCopyMode,
 ) -> anyhow::Result<Vec<String>> {
     let launcher = launcher_for_agent(common.agent)?;
     let mut args = Vec::new();
@@ -587,7 +835,7 @@ fn build_launcher_args(
         "--non-interactive".to_string(),
         "--no-viewer".to_string(),
         "--working-copy".to_string(),
-        "in-place".to_string(),
+        working_copy.as_str().to_string(),
         "--cwd".to_string(),
         repo_root.display().to_string(),
         "--prompt-file".to_string(),
@@ -611,6 +859,10 @@ fn build_launcher_args(
     }
     if common.web {
         args.push("--web".to_string());
+    }
+    if common.fs_snapshots != crate::tui::FsSnapshotsType::Auto {
+        args.push("--fs-snapshots".to_string());
+        args.push(common.fs_snapshots.as_config_str().to_string());
     }
 
     Ok(args)
@@ -719,6 +971,255 @@ fn display_arg(arg: &str) -> String {
     } else {
         format!("{arg:?}")
     }
+}
+
+async fn prepare_parallel_review_workspace(
+    common: &ReviewCommonArgs,
+    repo_root: &Path,
+    reviewer: &str,
+    working_copy: WorkingCopyMode,
+) -> anyhow::Result<PreparedReviewWorkspace> {
+    let task_id = format!(
+        "ah-review-{}-{}",
+        reviewer,
+        uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>()
+    );
+    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
+    let mut command = Command::new(executable);
+    command
+        .args(["agent", "workspace", "prepare", "--json"])
+        .arg("--cwd")
+        .arg(repo_root)
+        .arg("--working-copy")
+        .arg(working_copy.as_str())
+        .arg("--task-id")
+        .arg(&task_id);
+    if common.fs_snapshots != crate::tui::FsSnapshotsType::Auto {
+        command.arg("--fs-snapshots").arg(common.fs_snapshots.as_config_str());
+    }
+
+    let output = command
+        .output()
+        .await
+        .with_context(|| format!("failed to prepare isolated workspace for {reviewer}"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "failed to prepare isolated workspace for {reviewer}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .with_context(|| format!("workspace prepare output for {reviewer} was not UTF-8"))?;
+    let prepared: WorkspacePrepareOutput = serde_json::from_str(&stdout)
+        .with_context(|| format!("workspace prepare output for {reviewer} was not valid JSON"))?;
+    Ok(PreparedReviewWorkspace {
+        exec_path: prepared.exec_path,
+        cleanup_token: prepared.cleanup_token,
+        working_copy: prepared.working_copy,
+        provider: prepared.provider,
+        task_branch: prepared.task_branch,
+    })
+}
+
+fn build_review_multiplexer(
+    multiplexer: &crate::tui::TerminalMultiplexer,
+) -> anyhow::Result<Box<dyn Multiplexer + Send + Sync>> {
+    let mux_type = if let Some(mux_type) = multiplexer.to_core_type() {
+        mux_type
+    } else {
+        let terminal_envs = ah_mux::detection::detect_terminal_environments();
+        match ah_tui_multiplexer::determine_multiplexer_choice(&terminal_envs) {
+            ah_tui_multiplexer::MultiplexerChoice::InSupportedMultiplexer(mux_type) => mux_type,
+            ah_tui_multiplexer::MultiplexerChoice::InSupportedTerminal
+            | ah_tui_multiplexer::MultiplexerChoice::UnsupportedEnvironment => {
+                ah_domain_types::MultiplexerType::Tmux
+            }
+        }
+    };
+    ah_tui_multiplexer::build_multiplexer(mux_type)
+        .map_err(|error| anyhow::anyhow!("failed to create review multiplexer: {error}"))
+}
+
+fn launch_parallel_review_panes(
+    mux: &(dyn Multiplexer + Send + Sync),
+    run_dir: &Path,
+    repo_root: &Path,
+    plans: &[ParallelReviewerRun],
+) -> anyhow::Result<()> {
+    let Some(first) = plans.first() else {
+        return Ok(());
+    };
+    let title = format!(
+        "ah-review-{}",
+        run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("security")
+    );
+    let window_id = mux
+        .open_window(&WindowOptions {
+            title: Some(&title),
+            cwd: Some(repo_root),
+            profile: None,
+            init_command: Some(&first.command),
+            focus: true,
+            env: None,
+        })
+        .with_context(|| format!("failed to open review multiplexer window via {}", mux.id()))?;
+    let mut split_source = mux
+        .list_panes(&window_id)
+        .ok()
+        .and_then(|panes| panes.into_iter().next())
+        .unwrap_or_else(|| window_id.clone());
+
+    println!(
+        "Launched {} reviewer in {} window {}: {}",
+        first.reviewer,
+        mux.id(),
+        window_id,
+        first.workspace.exec_path.display()
+    );
+
+    for plan in plans.iter().skip(1) {
+        let pane = mux
+            .split_pane(
+                Some(&window_id),
+                Some(&split_source),
+                SplitDirection::Auto,
+                Some(50),
+                &CommandOptions {
+                    cwd: Some(repo_root),
+                    env: None,
+                },
+                Some(&plan.command),
+            )
+            .with_context(|| format!("failed to launch {} reviewer pane", plan.reviewer))?;
+        println!(
+            "Launched {} reviewer in {} pane {}: {}",
+            plan.reviewer,
+            mux.id(),
+            pane,
+            plan.workspace.exec_path.display()
+        );
+        split_source = pane;
+    }
+    println!(
+        "Parallel review manifest: {}",
+        run_dir.join("parallel-reviewers.json").display()
+    );
+    Ok(())
+}
+
+async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+    let mut completed = BTreeSet::new();
+    let mut failures = Vec::new();
+    while completed.len() < plans.len() {
+        for plan in plans {
+            if completed.contains(&plan.reviewer) || !plan.status_file.exists() {
+                continue;
+            }
+            let status_text = fs::read_to_string(&plan.status_file).with_context(|| {
+                format!("failed to read status file {}", plan.status_file.display())
+            })?;
+            let status_code = status_text.trim().parse::<i32>().unwrap_or(1);
+            completed.insert(plan.reviewer.clone());
+
+            if status_code != 0 {
+                failures.push(format!(
+                    "{} reviewer exited with status {} (workspace {}, status {})",
+                    plan.reviewer,
+                    status_code,
+                    plan.workspace.exec_path.display(),
+                    plan.status_file.display()
+                ));
+                continue;
+            }
+
+            let report = read_review_report(&plan.output_file).with_context(|| {
+                format!(
+                    "{} reviewer did not produce a valid report at {}",
+                    plan.reviewer,
+                    plan.output_file.display()
+                )
+            })?;
+            println!(
+                "{} reviewer verdict: {} ({})",
+                plan.reviewer,
+                report.verdict.as_deref().unwrap_or("missing"),
+                plan.output_file.display()
+            );
+            if !report.is_passing() {
+                failures.push(format!(
+                    "{} reviewer failed: {} blocking issue(s), report {}",
+                    plan.reviewer,
+                    report.blocking_issues.len(),
+                    plan.output_file.display()
+                ));
+            }
+        }
+        if completed.len() < plans.len() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", failures.join("\n"));
+    }
+}
+
+fn build_review_shell_command(
+    args: &[String],
+    cwd: &Path,
+    status_file: &Path,
+) -> anyhow::Result<String> {
+    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
+    let command = format_executable_command(&executable, args);
+    let status_tmp = status_file.with_extension("status.tmp");
+    let script = format!(
+        "cd {cwd}\n{command}\nstatus=$?\nprintf '%s\\n' \"$status\" > {status_tmp}\nmv {status_tmp} {status_file}\necho 'ah review finished with status' \"$status\"\nexec ${{SHELL:-sh}}",
+        cwd = shell_escape(&cwd.display().to_string()),
+        command = command,
+        status_tmp = shell_escape(&status_tmp.display().to_string()),
+        status_file = shell_escape(&status_file.display().to_string()),
+    );
+    Ok(format!("sh -lc {}", shell_escape(&script)))
+}
+
+fn format_executable_command(executable: &Path, args: &[String]) -> String {
+    let mut rendered = shell_escape(&executable.display().to_string());
+    for arg in args {
+        rendered.push(' ');
+        rendered.push_str(&shell_escape(arg));
+    }
+    rendered
+}
+
+fn shell_escape(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn write_parallel_manifest(run_dir: &Path, plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+    let manifest = plans
+        .iter()
+        .map(|plan| {
+            serde_json::json!({
+                "reviewer": plan.reviewer,
+                "workspace": plan.workspace.exec_path,
+                "cleanupToken": plan.workspace.cleanup_token,
+                "workingCopy": plan.workspace.working_copy,
+                "provider": plan.workspace.provider,
+                "taskBranch": plan.workspace.task_branch,
+                "promptFile": plan.prompt_file,
+                "reportFile": plan.output_file,
+                "statusFile": plan.status_file,
+            })
+        })
+        .collect::<Vec<_>>();
+    let path = run_dir.join("parallel-reviewers.json");
+    fs::write(&path, serde_json::to_string_pretty(&manifest)?)
+        .with_context(|| format!("failed to write parallel manifest {}", path.display()))
 }
 
 fn get_diff(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<String> {
@@ -831,6 +1332,13 @@ fn all_reviewer_names() -> Vec<&'static str> {
         "goal-adherence",
         "test-integrity",
         "security",
+        "security-suite",
+        "security-access-control",
+        "security-auth",
+        "security-execution-boundaries",
+        "security-injection",
+        "security-secrets",
+        "security-lifecycle",
         "dependency-hygiene",
         "architecture",
         "duplication",
@@ -843,20 +1351,32 @@ fn all_reviewer_names() -> Vec<&'static str> {
     ]
 }
 
-fn reviewer_prompt_name(reviewer: &str) -> Option<&'static str> {
+fn reviewer_prompt_names(reviewer: &str) -> Option<Vec<&'static str>> {
     match reviewer {
-        "goal-adherence" => Some("Goal-Adherence-Reviewer"),
-        "test-integrity" => Some("Test-Integrity-Reviewer"),
-        "security" => Some("Security-Reviewer"),
-        "dependency-hygiene" => Some("Dependency-Hygiene-Reviewer"),
-        "architecture" => Some("Architecture-Layering-Reviewer"),
-        "duplication" => Some("Duplication-DRY-Reviewer"),
-        "performance" => Some("Performance-Reviewer"),
-        "concurrency" => Some("Concurrency-Reviewer"),
-        "idioms" => Some("Idioms-Conventions-Reviewer"),
-        "compatibility" => Some("Compatibility-Policy-Reviewer"),
-        "corner-cases" => Some("Corner-Cases-Reviewer"),
-        "accessibility" => Some("Accessibility-Reviewer"),
+        "goal-adherence" => Some(vec!["Goal-Adherence-Reviewer"]),
+        "test-integrity" => Some(vec!["Test-Integrity-Reviewer"]),
+        "security" => Some(vec!["Security-Reviewer"]),
+        "security-access-control" => Some(vec![
+            "Security-Reviewer",
+            "Security-Access-Control-Reviewer",
+        ]),
+        "security-auth" => Some(vec!["Security-Reviewer", "Security-Auth-Reviewer"]),
+        "security-execution-boundaries" => Some(vec![
+            "Security-Reviewer",
+            "Security-Execution-Boundaries-Reviewer",
+        ]),
+        "security-injection" => Some(vec!["Security-Reviewer", "Security-Injection-Reviewer"]),
+        "security-secrets" => Some(vec!["Security-Reviewer", "Security-Secrets-Reviewer"]),
+        "security-lifecycle" => Some(vec!["Security-Reviewer", "Security-Lifecycle-Reviewer"]),
+        "dependency-hygiene" => Some(vec!["Dependency-Hygiene-Reviewer"]),
+        "architecture" => Some(vec!["Architecture-Layering-Reviewer"]),
+        "duplication" => Some(vec!["Duplication-DRY-Reviewer"]),
+        "performance" => Some(vec!["Performance-Reviewer"]),
+        "concurrency" => Some(vec!["Concurrency-Reviewer"]),
+        "idioms" => Some(vec!["Idioms-Conventions-Reviewer"]),
+        "compatibility" => Some(vec!["Compatibility-Policy-Reviewer"]),
+        "corner-cases" => Some(vec!["Corner-Cases-Reviewer"]),
+        "accessibility" => Some(vec!["Accessibility-Reviewer"]),
         _ => None,
     }
 }
@@ -965,6 +1485,25 @@ struct ReviewerRun {
     output_file: PathBuf,
 }
 
+#[derive(Debug)]
+struct PreparedReviewWorkspace {
+    exec_path: PathBuf,
+    cleanup_token: Option<String>,
+    working_copy: String,
+    provider: String,
+    task_branch: Option<String>,
+}
+
+#[derive(Debug)]
+struct ParallelReviewerRun {
+    reviewer: String,
+    workspace: PreparedReviewWorkspace,
+    prompt_file: PathBuf,
+    output_file: PathBuf,
+    status_file: PathBuf,
+    command: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct ReviewReport {
     #[allow(dead_code)]
@@ -1000,6 +1539,13 @@ mod tests {
             reviewers: None,
             focus: Vec::new(),
             security: false,
+            security_suite: false,
+            security_auth: false,
+            security_access_control: false,
+            security_execution_boundaries: false,
+            security_injection: false,
+            security_secrets: false,
+            security_lifecycle: false,
             test_integrity: false,
             goal_adherence: false,
             dependency_hygiene: false,
@@ -1018,6 +1564,9 @@ mod tests {
             allow_network: None,
             web: false,
             parallel: false,
+            multiplexer: None,
+            working_copy: None,
+            fs_snapshots: crate::tui::FsSnapshotsType::Auto,
             output_dir: None,
             prompt_dir: None,
             print_prompts: false,
@@ -1055,14 +1604,14 @@ mod tests {
     fn codebase_security_prompt_contains_focus_without_diff() {
         let mut args = common_args();
         args.security = true;
-        args.focus.push("Review multi-tenant authorization boundaries".to_string());
+        args.focus.push("Review authorization-sensitive API boundaries".to_string());
 
         let subject = ReviewSubject {
             kind: ReviewSubjectKind::Codebase,
             summary: "Codebase review over all tracked files\nTracked files: 2".to_string(),
             file_list: vec![
-                "crates/ah-rest-server/src/lib.rs".to_string(),
-                "platform/crates/ah-auth/src/lib.rs".to_string(),
+                "services/api/src/lib.rs".to_string(),
+                "services/auth/src/lib.rs".to_string(),
             ],
             diff: None,
         };
@@ -1081,9 +1630,53 @@ mod tests {
         assert_eq!(prompts.len(), 1);
         let prompt = &prompts[0].body;
         assert!(prompt.contains("Codebase Review Instructions"));
-        assert!(prompt.contains("Review multi-tenant authorization boundaries"));
+        assert!(prompt.contains("Review authorization-sensitive API boundaries"));
         assert!(prompt.contains("Detector"));
         assert!(!prompt.contains("```diff"));
+    }
+
+    #[test]
+    fn security_suite_expands_to_focused_reviewers() {
+        let mut args = common_args();
+        args.security_suite = true;
+
+        assert_eq!(
+            resolve_reviewers(&args),
+            vec![
+                "security-access-control".to_string(),
+                "security-auth".to_string(),
+                "security-execution-boundaries".to_string(),
+                "security-injection".to_string(),
+                "security-lifecycle".to_string(),
+                "security-secrets".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn focused_security_prompt_layers_base_and_specialist_prompts() {
+        let args = common_args();
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over all tracked files\nTracked files: 1".to_string(),
+            file_list: vec!["services/api/src/lib.rs".to_string()],
+            diff: None,
+        };
+        let output_file = Path::new("/tmp/security-access-control.json");
+
+        let prompt = build_reviewer_prompt(
+            &AhLib::embedded(),
+            &subject,
+            &args,
+            &[],
+            "security-access-control",
+            output_file,
+        )
+        .expect("security prompt");
+
+        assert!(prompt.body.contains("TOPIC: SECURITY REVIEW"));
+        assert!(prompt.body.contains("SPECIALIST PASS: AUTHORIZATION, ACCESS CONTROL, AND IDOR"));
+        assert!(prompt.body.contains("/tmp/security-access-control.json"));
     }
 
     #[test]
@@ -1095,7 +1688,9 @@ mod tests {
         let prompt_file = Path::new("/tmp/review prompt.md");
         let repo_root = Path::new("/workspace/repo");
 
-        let command_args = build_launcher_args(&args, prompt_file, repo_root).expect("args");
+        let command_args =
+            build_launcher_args(&args, prompt_file, repo_root, WorkingCopyMode::InPlace)
+                .expect("args");
 
         assert_eq!(command_args[0], "codex");
         assert!(command_args.contains(&"--non-interactive".to_string()));
@@ -1103,6 +1698,60 @@ mod tests {
         assert!(command_args.windows(2).any(|w| w == ["--working-copy", "in-place"]));
         assert!(command_args.windows(2).any(|w| w == ["--model", "gpt-5.2"]));
         assert!(command_args.windows(2).any(|w| w == ["--allow-network", "false"]));
+    }
+
+    #[test]
+    fn parallel_review_defaults_to_isolated_working_copy() {
+        let mut args = common_args();
+        args.parallel = true;
+
+        assert_eq!(
+            resolve_review_working_copy(&args).expect("working copy"),
+            WorkingCopyMode::Isolated
+        );
+    }
+
+    #[test]
+    fn parallel_review_rejects_in_place_working_copy() {
+        let mut args = common_args();
+        args.parallel = true;
+        args.working_copy = Some(WorkingCopyMode::InPlace);
+
+        let error = resolve_review_working_copy(&args).expect_err("in-place rejected");
+        assert!(
+            error.to_string().contains("--parallel requires an isolated working copy"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn launcher_args_accept_isolated_working_copy_and_snapshot_provider() {
+        let mut args = common_args();
+        args.fs_snapshots = crate::tui::FsSnapshotsType::Git;
+        let command_args = build_launcher_args(
+            &args,
+            Path::new("/tmp/review.prompt.md"),
+            Path::new("/workspace/repo"),
+            WorkingCopyMode::Isolated,
+        )
+        .expect("args");
+
+        assert!(command_args.windows(2).any(|w| w == ["--working-copy", "isolated"]));
+        assert!(command_args.windows(2).any(|w| w == ["--fs-snapshots", "git"]));
+    }
+
+    #[test]
+    fn executable_command_shell_escapes_every_argument() {
+        let args = vec![
+            "claude".to_string(),
+            "--prompt-file".to_string(),
+            "/tmp/review's prompt; touch nope".to_string(),
+        ];
+
+        assert_eq!(
+            format_executable_command(Path::new("/tmp/ah binary"), &args),
+            "'/tmp/ah binary' 'claude' '--prompt-file' '/tmp/review'\\''s prompt; touch nope'"
+        );
     }
 
     #[test]

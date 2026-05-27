@@ -25,6 +25,23 @@ Never make the test pass by weakening assertions, ignoring tests, narrowing the
 scenario until it no longer exercises the vulnerable path, adding graceful skips,
 or checking only for a non-crash result.
 
+## Attack Test Lifecycle
+
+Every confirmed vulnerability should move through one test lifecycle:
+
+1. **Attack reproduction**: add an automated test that performs the forbidden
+   action through the real boundary and fails against the vulnerable behavior.
+2. **Implementation fix**: change production code at the enforcement boundary,
+   not only in the caller, UI, or test fixture.
+3. **Regression verification**: keep the attack scenario and turn its expected
+   assertions into the security invariant. The passing test must prove the
+   protected resource, metadata, identifiers, and capability-bearing handles are
+   not exposed or mutated.
+
+Do not replace the attack test with a weaker post-fix test. The most valuable
+evidence is the continuity between the failing exploit reproduction and the
+passing regression assertion.
+
 ## Workflow
 
 1. Read the relevant spec and implementation.
@@ -247,7 +264,8 @@ Review the spec and implementation for this feature before making edits.
 Produce a concise threat model with:
 - attacker identity and credentials
 - trusted and untrusted inputs
-- tenant, user, session, task, filesystem, and network trust boundaries
+- principal, account/tenant if present, session, job, filesystem, and network
+  trust boundaries
 - sensitive resources and capability-bearing identifiers
 - entry points that can cross those boundaries
 - assumptions that need confirmation in tests
@@ -269,6 +287,10 @@ Run the focused test before fixing when practical and confirm that it fails for
 the vulnerable behavior, not because of unrelated setup. Do not weaken
 assertions, ignore tests, add environment skips, or replace the attack with a
 mock that bypasses the affected authorization path.
+
+After fixing, keep the same attack path and update only the expected security
+assertions. The final passing test must still attempt the original attack and
+must prove the protected data or capability is absent.
 ```
 
 ### Detector-Validator Review Chain

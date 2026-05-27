@@ -16,6 +16,28 @@ This directory contains prompt specifications for the automated code review agen
 4. **Standardized output schema**: Structured verdicts including `fixes_applied`.
 5. **Calibrated severity**: Security and test integrity are blocking if unfixable.
 
+## Built-In vs. Project-Specific Prompts
+
+The built-in reviewers are intentionally generic. They define reusable review
+archetypes such as authentication/session handling, authorization and access
+control, execution boundaries, injection/input validation, sensitive data, and
+lifecycle/race conditions. They should not name Agent Harbor-specific resources,
+routes, or invariants.
+
+Project-specific security knowledge belongs in custom reviewers under
+`.agents/reviewers/`, where a repository can describe its own threat model,
+domain objects, protocols, compliance obligations, and unacceptable failure
+modes. Built-ins provide broad coverage; custom reviewers provide local
+precision.
+
+The security suite follows the public practice of splitting review into focused
+specialist agents and running those specialists independently when isolated
+workspaces are available. The role split uses broad OWASP/CWE-style security
+categories and the detector/validator/PoC-backed review patterns summarized in
+[How to Confirm and Fix Security Issues](../../docs/contributors/how-to-confirm-and-fix-security-issues.md).
+The prompts here are original, project-agnostic prompts rather than vendor
+prompt copies.
+
 ## Shared Infrastructure
 
 All review agents use the [Shared Review Harness](Shared-Review-Harness.md) as a prompt prefix, which establishes:
@@ -26,20 +48,26 @@ All review agents use the [Shared Review Harness](Shared-Review-Harness.md) as a
 
 ## Available Review Agents
 
-| Agent                   | Focus                                   | Blocking (if unfixable) | Prompt File                                                            |
-| ----------------------- | --------------------------------------- | ----------------------- | ---------------------------------------------------------------------- |
-| Security                | Vulnerabilities, injection, auth bypass | Yes                     | [Security-Reviewer.md](Security-Reviewer.md)                           |
-| Dependency Hygiene      | Outdated deps, supply chain risks       | Warn                    | [Dependency-Hygiene-Reviewer.md](Dependency-Hygiene-Reviewer.md)       |
-| Idioms & Conventions    | Project style, ecosystem patterns       | No                      | [Idioms-Conventions-Reviewer.md](Idioms-Conventions-Reviewer.md)       |
-| Duplication & DRY       | Code clones, repeated logic             | Warn                    | [Duplication-DRY-Reviewer.md](Duplication-DRY-Reviewer.md)             |
-| Architecture & Layering | Module boundaries, cycles               | Warn                    | [Architecture-Layering-Reviewer.md](Architecture-Layering-Reviewer.md) |
-| Test Integrity          | Test cheating, weakened assertions      | Yes                     | [Test-Integrity-Reviewer.md](Test-Integrity-Reviewer.md)               |
-| Goal Adherence          | Milestone requirements match            | Yes                     | [Goal-Adherence-Reviewer.md](Goal-Adherence-Reviewer.md)               |
-| Compatibility Policy    | Breaking changes, legacy layers         | Warn                    | [Compatibility-Policy-Reviewer.md](Compatibility-Policy-Reviewer.md)   |
-| Performance             | Algorithms, data structures             | Conditional             | [Performance-Reviewer.md](Performance-Reviewer.md)                     |
-| Concurrency             | Threading, synchronization              | Warn                    | [Concurrency-Reviewer.md](Concurrency-Reviewer.md)                     |
-| Corner Cases            | Real-world assumptions                  | Warn                    | [Corner-Cases-Reviewer.md](Corner-Cases-Reviewer.md)                   |
-| Accessibility           | UI/TUI accessibility                    | Warn                    | [Accessibility-Reviewer.md](Accessibility-Reviewer.md)                 |
+| Agent                   | Focus                                   | Blocking (if unfixable) | Prompt File                                                                            |
+| ----------------------- | --------------------------------------- | ----------------------- | -------------------------------------------------------------------------------------- |
+| Security                | Vulnerabilities, injection, auth bypass | Yes                     | [Security-Reviewer.md](Security-Reviewer.md)                                           |
+| Security Auth           | Auth/session/entrypoint access          | Yes                     | [Security-Auth-Reviewer.md](Security-Auth-Reviewer.md)                                 |
+| Security Access Control | Authorization, ownership, IDOR          | Yes                     | [Security-Access-Control-Reviewer.md](Security-Access-Control-Reviewer.md)             |
+| Security Execution      | Execution/tool/sandbox boundaries       | Yes                     | [Security-Execution-Boundaries-Reviewer.md](Security-Execution-Boundaries-Reviewer.md) |
+| Security Injection      | Injection, traversal, unsafe parsing    | Yes                     | [Security-Injection-Reviewer.md](Security-Injection-Reviewer.md)                       |
+| Security Secrets        | Sensitive data exposure and audit       | Yes                     | [Security-Secrets-Reviewer.md](Security-Secrets-Reviewer.md)                           |
+| Security Lifecycle      | Races, stale capabilities, cleanup      | Yes                     | [Security-Lifecycle-Reviewer.md](Security-Lifecycle-Reviewer.md)                       |
+| Dependency Hygiene      | Outdated deps, supply chain risks       | Warn                    | [Dependency-Hygiene-Reviewer.md](Dependency-Hygiene-Reviewer.md)                       |
+| Idioms & Conventions    | Project style, ecosystem patterns       | No                      | [Idioms-Conventions-Reviewer.md](Idioms-Conventions-Reviewer.md)                       |
+| Duplication & DRY       | Code clones, repeated logic             | Warn                    | [Duplication-DRY-Reviewer.md](Duplication-DRY-Reviewer.md)                             |
+| Architecture & Layering | Module boundaries, cycles               | Warn                    | [Architecture-Layering-Reviewer.md](Architecture-Layering-Reviewer.md)                 |
+| Test Integrity          | Test cheating, weakened assertions      | Yes                     | [Test-Integrity-Reviewer.md](Test-Integrity-Reviewer.md)                               |
+| Goal Adherence          | Milestone requirements match            | Yes                     | [Goal-Adherence-Reviewer.md](Goal-Adherence-Reviewer.md)                               |
+| Compatibility Policy    | Breaking changes, legacy layers         | Warn                    | [Compatibility-Policy-Reviewer.md](Compatibility-Policy-Reviewer.md)                   |
+| Performance             | Algorithms, data structures             | Conditional             | [Performance-Reviewer.md](Performance-Reviewer.md)                                     |
+| Concurrency             | Threading, synchronization              | Warn                    | [Concurrency-Reviewer.md](Concurrency-Reviewer.md)                                     |
+| Corner Cases            | Real-world assumptions                  | Warn                    | [Corner-Cases-Reviewer.md](Corner-Cases-Reviewer.md)                                   |
+| Accessibility           | UI/TUI accessibility                    | Warn                    | [Accessibility-Reviewer.md](Accessibility-Reviewer.md)                                 |
 
 ## Supervisor Policy
 
@@ -51,10 +79,13 @@ The supervisor treats review verdicts according to this policy:
 
 ## Usage
 
-Review agents are launched by the supervisor using `ah agent start` for isolation:
+Review agents are launched by `ah review` using the direct foreground agent
+launchers. The command supports changed-code and codebase review modes:
 
 ```bash
-ah agent start --agent claude --prompt "Review code for security vulnerabilities..."
+ah review changes HEAD~3..HEAD --reviewers security,test-integrity
+ah review codebase --security-suite --focus "authorization-sensitive APIs"
+ah review codebase --security-suite --parallel --multiplexer tmux --working-copy isolated
 ```
 
 See [Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md) for full integration details.

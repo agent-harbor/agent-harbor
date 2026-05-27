@@ -4490,38 +4490,111 @@ EXAMPLES
 ### 22) Review (`ah review`)
 
 ```text
-ah review [OPTIONS]
+ah review <COMMAND> [OPTIONS]
 
 DESCRIPTION
-  Review code changes using automated review agents. By default, reviews the
-  currently modified files. If the working tree is clean, reviews the last
-  commit. Use --commits to specify a VCS revision range.
+  Review code changes or the current tracked codebase using automated review
+  agents. Reviewers run sequentially by default so they may confirm issues with
+  tests and apply focused fixes in the working copy. Parallel review requires
+  isolated workspaces and a multiplexer.
+
+COMMANDS
+  changes [COMMIT|BRANCH|RANGE]
+      Review a git diff, commit, branch, or revision range. When the target is
+      omitted, reviews staged changes first, then unstaged changes, then the
+      last commit.
+
+  codebase
+      Review the current tracked codebase without assuming a diff. Use --path
+      and --focus to narrow the inspected subsystem or process.
 
 OPTIONS
-  --commits <RANGE>       VCS revision range in native syntax (e.g., HEAD~3..HEAD,
-                           a single SHA, or a branch name). When omitted: reviews
-                           staged changes > unstaged changes > last commit.
   --reviewers <LIST>      Comma-separated reviewer types to run (default: all
                            non-conditional reviewers)
 
                            Available: goal-adherence, test-integrity, security,
+                           security-access-control, security-auth,
+                           security-execution-boundaries, security-injection,
+                           security-secrets, security-lifecycle,
                            dependency-hygiene, architecture, duplication,
                            performance, concurrency, idioms, compatibility,
                            corner-cases, accessibility
+  --focus <TEXT>          Free-form review focus instructions. May be repeated.
+  --path <PATH>           Constrain the reviewed diff or tracked-file inventory.
+                           May be repeated.
+  --security              Run the security reviewer.
+  --security-suite        Run the full focused security reviewer suite.
+  --security-access-control
+                          Run the focused authorization/IDOR reviewer.
+  --security-auth         Run the focused auth/session security reviewer.
+  --security-execution-boundaries
+                          Run the focused execution/tool/sandbox boundary
+                          reviewer.
+  --security-injection    Run the focused injection/unsafe parsing reviewer.
+  --security-secrets      Run the focused secrets/data exposure reviewer.
+  --security-lifecycle    Run the focused lifecycle/race reviewer.
+  --test-integrity        Run the test-integrity reviewer.
+  --goal-adherence        Run the goal-adherence reviewer.
+  --dependency-hygiene    Run the dependency-hygiene reviewer.
+  --architecture          Run the architecture/layering reviewer.
+  --duplication           Run the duplication/DRY reviewer.
+  --performance           Run the performance reviewer.
+  --concurrency           Run the concurrency reviewer.
+  --idioms                Run the idioms/conventions reviewer.
+  --compatibility         Run the compatibility-policy reviewer.
+  --corner-cases          Run the corner-cases reviewer.
+  --accessibility         Run the accessibility reviewer.
   --agent <TYPE>          Agent software for reviews (default: claude)
+                           Supported direct launchers include claude, codex,
+                           copilot, gemini, opencode, qwen, cursor, goose, amp,
+                           and supported cloud variants. ACP is not supported.
   --model <MODEL>         Model override
-  --parallel              Run reviewers in parallel (default: sequential)
-  --output-dir <DIR>      Directory for review JSON outputs
+  --account <NAME>        Credential account for the selected agent launcher
+  --no-sandbox            Disable the launcher sandbox for review agents
+  --allow-network <BOOL>  Allow or deny network access in the launcher sandbox
+  --web                   Enable web search for agents that support it
+  --parallel              Run reviewers concurrently. Requires isolated
+                           workspaces and --multiplexer for non-dry-run use.
+  --multiplexer <TYPE>    Multiplexer for parallel panes: auto, tmux, zellij,
+                           screen, or ah.
+  --working-copy <MODE>   Reviewer working copy mode. Defaults to in-place for
+                           sequential review and isolated for parallel review.
+  --fs-snapshots <TYPE>   Snapshot provider for isolated reviewer workspaces.
+  --output-dir <DIR>      Directory for review prompts and JSON outputs
+  --prompt-dir <DIR>      Directory for generated reviewer prompts
+  --print-prompts         Print generated reviewer prompts before execution
+  --dry-run               Generate prompts and command lines without launching
+                           review agents
 
 EXAMPLES
   # Review current changes
-  ah review
+  ah review changes
 
   # Review last 3 commits with security and test reviewers
-  ah review --commits HEAD~3..HEAD --reviewers security,test-integrity
+  ah review changes HEAD~3..HEAD --reviewers security,test-integrity
 
-  # Review in parallel using Codex
-  ah review --agent codex --parallel
+  # Review only security across the tracked codebase
+  ah review codebase --security
+
+  # Run the focused security reviewer suite
+  ah review codebase --security-suite
+
+  # Review a focused authorization-sensitive subsystem
+  ah review codebase \
+    --security \
+    --path services/api \
+    --focus "Authorization-sensitive APIs: authentication, object ownership, and cross-account isolation"
+
+  # Run focused security reviewers concurrently in isolated tmux panes
+  ah review codebase \
+    --security-suite \
+    --parallel \
+    --multiplexer tmux \
+    --working-copy isolated \
+    --focus "Authorization-sensitive APIs"
+
+  # Inspect generated prompts and launcher commands without running agents
+  ah review codebase --security --focus "process execution boundaries" --dry-run --print-prompts
 ```
 
 ### 23) Milestone Verification (`ah milestone`)
