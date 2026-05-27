@@ -559,6 +559,10 @@ test-native-linux-package-base-images:
 test-native-linux-package-prepared-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-prepared-matrix.sh
 
+# Run the process-safe prepared guest lease helper integration test.
+test-prepared-guest-leases:
+    @./tests/prepared-guest-leases/run-prepared-guest-lease-test.sh
+
 # Run the Linux-only portable tarball side-by-side activation proof.
 test-portable-linux-tarball-upgrade:
     @./tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh
