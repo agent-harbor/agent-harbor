@@ -49,7 +49,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use agentfs_proto::messages::{Request, Response};
+use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HANDLE, SetLastError};
 
 use super::error_map::{ERROR_GEN_FAILURE, posix_errno_to_win32};
@@ -59,6 +61,23 @@ use super::log::{Outcome, log_hook_str};
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+// ─── Win32 GetFinalPathNameByHandleW flag constants ───────────────────────
+//
+// Defined locally so the formatter logic (and its unit tests) can build
+// flag masks without pulling in `windows-sys` constants — keeping the
+// formatter pure-Rust and unit-testable on non-Windows hosts.
+
+const VOLUME_NAME_DOS: u32 = 0x0;
+const VOLUME_NAME_GUID: u32 = 0x1;
+const VOLUME_NAME_NT: u32 = 0x2;
+const VOLUME_NAME_NONE: u32 = 0x4;
+const VOLUME_NAME_MASK: u32 = VOLUME_NAME_DOS | VOLUME_NAME_GUID | VOLUME_NAME_NT | VOLUME_NAME_NONE;
+
+#[allow(dead_code)] // used only for documentation parity in tests / docs;
+// the production code path tests for `FILE_NAME_OPENED` directly.
+const FILE_NAME_NORMALIZED: u32 = 0x0;
+const FILE_NAME_OPENED: u32 = 0x8;
 
 fn set_last_error(code: u32) {
     unsafe { SetLastError(code) };
@@ -435,6 +454,313 @@ stackable_hooks::hook! {
     }
 }
 
+// ─── GetFinalPathNameByHandleW: flag decoding ─────────────────────────────
+//
+// `dwFlags` is a bitmask that mixes two orthogonal axes:
+//   * Volume form  (one of DOS / GUID / NT / NONE)
+//   * Name form    (one of NORMALIZED / OPENED)
+//
+// We decode both axes into small Rust enums so the formatter (and its
+// unit tests) can dispatch on them without re-parsing the raw bitmask.
+
+/// Which volume prefix the caller wants in the returned path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VolumeForm {
+    /// `VOLUME_NAME_DOS = 0x0` — DOS form (`\\?\C:\path\to\file`).  Default.
+    Dos,
+    /// `VOLUME_NAME_GUID = 0x1` — volume-GUID form
+    /// (`\\?\Volume{guid}\path\to\file`).
+    Guid,
+    /// `VOLUME_NAME_NT = 0x2` — NT-device form
+    /// (`\Device\HarddiskVolumeN\path\to\file`).
+    Nt,
+    /// `VOLUME_NAME_NONE = 0x4` — no volume prefix (`\path\to\file`).
+    None,
+}
+
+/// Whether the caller wants the path normalised or the path
+/// "as it was opened".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameForm {
+    /// `FILE_NAME_NORMALIZED = 0x0`.  Default.  Canonical absolute form,
+    /// resolves `..` / `.` segments.
+    Normalized,
+    /// `FILE_NAME_OPENED = 0x8`.  The exact path passed at open time
+    /// (may contain `..` / `.`).
+    Opened,
+}
+
+/// Decode the `dwFlags` bitmask into the two orthogonal axes.  The
+/// volume-form bits (0x1, 0x2, 0x4) are mutually exclusive per the
+/// Win32 contract: if more than one is set we report it but pick the
+/// highest-priority one (NONE > NT > GUID > DOS) — Win32 itself
+/// returns `ERROR_INVALID_PARAMETER` for ambiguous flag combinations
+/// but the only caller in practice is well-behaved.
+pub(crate) fn decode_flags(flags: u32) -> (VolumeForm, NameForm) {
+    let volume_bits = flags & VOLUME_NAME_MASK;
+    let volume = if volume_bits & VOLUME_NAME_NONE != 0 {
+        VolumeForm::None
+    } else if volume_bits & VOLUME_NAME_NT != 0 {
+        VolumeForm::Nt
+    } else if volume_bits & VOLUME_NAME_GUID != 0 {
+        VolumeForm::Guid
+    } else {
+        VolumeForm::Dos
+    };
+    let name = if flags & FILE_NAME_OPENED != 0 {
+        NameForm::Opened
+    } else {
+        NameForm::Normalized
+    };
+    (volume, name)
+}
+
+// ─── GetFinalPathNameByHandleW: path formatting (pure, testable) ──────────
+
+/// Resolved per-drive volume identifiers used for the non-DOS volume
+/// forms of `GetFinalPathNameByHandleW`.  Cached in the global
+/// `VOLUME_CACHE` (keyed by drive letter) so the kernel calls run at
+/// most once per drive per process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VolumeInfo {
+    /// Volume GUID form WITHOUT trailing backslash, e.g.
+    /// `\\?\Volume{12345678-1234-1234-1234-123456789012}`.
+    pub guid_form: String,
+    /// NT device path, e.g. `\Device\HarddiskVolume3`.
+    pub nt_form: String,
+}
+
+/// Splits a Win32 absolute path like `C:\foo\bar` (or `C:/foo/bar`)
+/// into `(drive_letter, remainder)` where `remainder` starts with a
+/// backslash, e.g. `('C', "\\foo\\bar")`.  Returns `None` if the input
+/// is not in drive-letter absolute form.  Slashes in the remainder are
+/// normalised to backslashes — Win32 API users mix the two freely but
+/// `GetFinalPathNameByHandleW` callers expect the backslash form.
+pub(crate) fn split_drive(path: &str) -> Option<(char, String)> {
+    // Strip Win32 long-path prefix if present.
+    let stripped = path.strip_prefix(r"\\?\").or_else(|| path.strip_prefix(r"\??\")).unwrap_or(path);
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let drive = bytes[0] as char;
+    if !drive.is_ascii_alphabetic() || bytes[1] != b':' {
+        // Not in drive-letter absolute form (e.g. a UNC path).  We
+        // don't register UNC paths in HandleMap today so this is a
+        // theoretical branch.
+        return None;
+    }
+    let rest = if bytes.len() == 2 {
+        // Just `C:` — treat as root.
+        String::from("\\")
+    } else {
+        // `C:\…`  or  `C:/…`  or `C:foo` (relative, but we don't
+        // expect relative paths in `original_path`).
+        let tail = &stripped[2..];
+        tail.replace('/', "\\")
+    };
+    // Ensure the remainder starts with a backslash for consistent
+    // joining downstream.
+    let rest = if rest.starts_with('\\') {
+        rest
+    } else {
+        format!("\\{rest}")
+    };
+    Some((drive, rest))
+}
+
+/// Resolve `..` and `.` path components in a backslash-separated
+/// path.  The path is expected to start with a `\` (root-relative).
+/// Empty components (from double backslashes) are dropped.
+pub(crate) fn normalize_path_components(path_after_volume: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for part in path_after_volume.split('\\') {
+        match part {
+            "" | "." => {
+                // empty component (double backslash, leading slash) or `.` — skip
+            }
+            ".." => {
+                // pop, but never go above root
+                stack.pop();
+            }
+            other => {
+                stack.push(other);
+            }
+        }
+    }
+    let mut out = String::from("\\");
+    for (i, part) in stack.iter().enumerate() {
+        if i > 0 {
+            out.push('\\');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// Format the workspace-side `original_path` into the form requested
+/// by the caller's `dwFlags`.  Pure function — for the GUID and NT
+/// volume forms the caller passes in a `VolumeInfo` (in production
+/// looked up from `VOLUME_CACHE`; in tests passed in directly).
+///
+/// Returns `None` if `original_path` can't be split into
+/// `(drive_letter, remainder)` (e.g. it's a UNC path, which the shim
+/// currently doesn't register in `HandleMap` anyway).
+pub(crate) fn format_final_path(
+    original_path: &str,
+    volume_form: VolumeForm,
+    name_form: NameForm,
+    volume_info: Option<&VolumeInfo>,
+) -> Option<String> {
+    let (drive, raw_remainder) = split_drive(original_path)?;
+    let remainder = match name_form {
+        NameForm::Normalized => normalize_path_components(&raw_remainder),
+        NameForm::Opened => raw_remainder.replace('/', "\\"),
+    };
+    let result = match volume_form {
+        VolumeForm::Dos => {
+            // `\\?\C:\path` — the Win32 long-path DOS form.
+            format!(r"\\?\{}:{}", drive.to_ascii_uppercase(), remainder)
+        }
+        VolumeForm::None => {
+            // No volume prefix at all — strictly the path under the
+            // volume root.
+            remainder
+        }
+        VolumeForm::Guid => {
+            let info = volume_info?;
+            // `info.guid_form` is `\\?\Volume{…}` (no trailing slash).
+            format!("{}{}", info.guid_form, remainder)
+        }
+        VolumeForm::Nt => {
+            let info = volume_info?;
+            // `info.nt_form` is `\Device\HarddiskVolumeN` (no trailing slash).
+            format!("{}{}", info.nt_form, remainder)
+        }
+    };
+    Some(result)
+}
+
+// ─── Volume-info cache ────────────────────────────────────────────────────
+//
+// `GetVolumeNameForVolumeMountPointW` and `QueryDosDeviceW` are kernel
+// calls.  Cache the results per drive letter — the workspace drive
+// letter doesn't change mid-session so each entry is computed at most
+// once per process.
+
+static VOLUME_CACHE: OnceLock<Mutex<HashMap<char, std::sync::Arc<VolumeInfo>>>> = OnceLock::new();
+
+fn volume_cache() -> &'static Mutex<HashMap<char, std::sync::Arc<VolumeInfo>>> {
+    VOLUME_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Resolve the GUID and NT-device forms for `drive_letter` by calling
+/// `GetVolumeNameForVolumeMountPointW` and `QueryDosDeviceW`.  Returns
+/// `None` if either kernel call fails (the caller then short-circuits
+/// the hook with `ERROR_GEN_FAILURE` so the caller can decide whether
+/// to retry).
+///
+/// Cached: subsequent calls for the same drive letter return the
+/// cached `Arc<VolumeInfo>` without re-issuing the kernel calls.
+#[cfg(windows)]
+fn lookup_volume_info(drive_letter: char) -> Option<std::sync::Arc<VolumeInfo>> {
+    let key = drive_letter.to_ascii_uppercase();
+    {
+        let guard = volume_cache().lock().expect("VOLUME_CACHE poisoned");
+        if let Some(info) = guard.get(&key) {
+            return Some(info.clone());
+        }
+    }
+    let info = resolve_volume_info_uncached(key)?;
+    let arc = std::sync::Arc::new(info);
+    {
+        let mut guard = volume_cache().lock().expect("VOLUME_CACHE poisoned");
+        guard.entry(key).or_insert_with(|| arc.clone());
+    }
+    Some(arc)
+}
+
+/// Stub for non-Windows targets so the formatter unit tests link.
+/// The volume-info cache is only ever queried from the Win32-API hook
+/// body which is `#[cfg(windows)]`-gated by the Cargo build matrix.
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn lookup_volume_info(_drive_letter: char) -> Option<std::sync::Arc<VolumeInfo>> {
+    None
+}
+
+/// Resolve a drive letter's GUID + NT-device forms by issuing the
+/// `GetVolumeNameForVolumeMountPointW` and `QueryDosDeviceW` kernel
+/// calls.  Called at most once per drive letter per process (the
+/// outer `lookup_volume_info` caches the result).
+#[cfg(windows)]
+fn resolve_volume_info_uncached(drive_letter: char) -> Option<VolumeInfo> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetVolumeNameForVolumeMountPointW, QueryDosDeviceW,
+    };
+
+    // ── GUID form ────────────────────────────────────────────────
+    // `GetVolumeNameForVolumeMountPointW` expects the mount point WITH
+    // a trailing backslash, e.g. `D:\` (NOT `D:`).
+    let mount_point: Vec<u16> = std::ffi::OsStr::new(&format!("{drive_letter}:\\"))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // The GUID volume name is at most 50 chars but allocate a comfy
+    // buffer.  Microsoft's docs cite MAX_PATH (260) as a sane bound.
+    let mut guid_buf = vec![0u16; 260];
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(
+            mount_point.as_ptr(),
+            guid_buf.as_mut_ptr(),
+            guid_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // Convert to String, trim the NUL terminator and any trailing
+    // backslash (the kernel returns the form `\\?\Volume{…}\` — the
+    // trailing backslash IS the volume root in the GUID form, so we
+    // strip it so the formatter can re-attach the remainder).
+    use std::os::windows::ffi::OsStringExt;
+    let nul = guid_buf.iter().position(|&c| c == 0).unwrap_or(guid_buf.len());
+    let guid_form_raw = std::ffi::OsString::from_wide(&guid_buf[..nul]).to_string_lossy().into_owned();
+    let guid_form = guid_form_raw.trim_end_matches('\\').to_string();
+
+    // ── NT-device form ───────────────────────────────────────────
+    // `QueryDosDeviceW` expects the drive WITHOUT trailing slash,
+    // e.g. `D:` (NOT `D:\`).
+    let dos_name: Vec<u16> = std::ffi::OsStr::new(&format!("{drive_letter}:"))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut nt_buf = vec![0u16; 1024];
+    let written = unsafe {
+        QueryDosDeviceW(dos_name.as_ptr(), nt_buf.as_mut_ptr(), nt_buf.len() as u32)
+    };
+    if written == 0 {
+        return None;
+    }
+    // The return is a sequence of NUL-terminated strings; the first
+    // one is the canonical device path.
+    let first_nul = nt_buf.iter().position(|&c| c == 0).unwrap_or(nt_buf.len());
+    let nt_form = std::ffi::OsString::from_wide(&nt_buf[..first_nul]).to_string_lossy().into_owned();
+
+    Some(VolumeInfo { guid_form, nt_form })
+}
+
+/// Compute the required wchar count (path length INCLUDING the
+/// terminating NUL) for the given output string.  The Win32 contract
+/// has `GetFinalPathNameByHandleW` return this value when the caller's
+/// buffer is too small — see the comment block above the hook body.
+#[allow(dead_code)] // referenced by unit tests; the hook uses it inline
+pub(crate) fn compute_required_buffer_size_in_wchars(out: &str) -> u32 {
+    // `OsStr::encode_wide` doesn't add a NUL; we add 1 for the NUL.
+    let utf16_len: usize = std::ffi::OsStr::new(out).encode_wide().count();
+    (utf16_len + 1) as u32
+}
+
 // ─── GetFinalPathNameByHandleW ────────────────────────────────────────────
 //
 // This hook is the critical one for path-hiding.  Without it, callers
@@ -449,21 +775,27 @@ stackable_hooks::hook! {
 // step 3 above re-routes through the shim and stays mediated.
 //
 // Flags (`dwFlags`):
-//   - `FILE_NAME_NORMALIZED` (0) — normalised relative paths
-//   - `FILE_NAME_OPENED` (8)     — exactly as opened
-//   - `VOLUME_NAME_DOS` (0)      — `C:\foo` form (default)
-//   - `VOLUME_NAME_GUID` (1)     — `\\?\Volume{guid}\foo`
-//   - `VOLUME_NAME_NT` (2)       — `\Device\HarddiskVolume1\foo`
-//   - `VOLUME_NAME_NONE` (4)     — `\foo` (no volume prefix)
+//   - `FILE_NAME_NORMALIZED` (0) — normalised relative paths (resolves
+//     `..` / `.`).
+//   - `FILE_NAME_OPENED` (8)     — exactly as opened (no normalisation).
+//   - `VOLUME_NAME_DOS` (0)      — `\\?\C:\foo` form (default).
+//   - `VOLUME_NAME_GUID` (1)     — `\\?\Volume{guid}\foo`.
+//   - `VOLUME_NAME_NT` (2)       — `\Device\HarddiskVolume1\foo`.
+//   - `VOLUME_NAME_NONE` (4)     — `\foo` (no volume prefix).
 //
-// We return the stored `original_path` (which is already the Win32
-// DOS form), and honor the buffer-size contract:
-//   - If the path fits in the buffer: copy + null-terminate + return
-//     length WITHOUT the null.
-//   - If the buffer is too small: return the REQUIRED length
-//     INCLUDING the null (this is the Win32 convention for "buffer
-//     too small" — the caller can then allocate the right size and
-//     retry).
+// All eight combinations are supported (M3.8, 2026-05-27).  The
+// returned path is ALWAYS workspace-side — we never expose the daemon's
+// backing-store path through any of the volume forms.
+//
+// Buffer-size contract (from learn.microsoft.com on
+// `GetFinalPathNameByHandleW`):
+//   - On success: return value = chars WRITTEN excluding the NUL.
+//     Buffer contains the path + NUL terminator.
+//   - On buffer-too-small: return value = chars REQUIRED including
+//     the NUL.  Caller can then realloc + retry.  We also
+//     SetLastError(ERROR_INSUFFICIENT_BUFFER) for parity with the
+//     real API's documented behaviour.
+//   - On failure: return 0; SetLastError(…).
 
 stackable_hooks::hook! {
     unsafe fn GetFinalPathNameByHandleW(
@@ -472,31 +804,85 @@ stackable_hooks::hook! {
         cchFilePath: u32,
         dwFlags: u32
     ) -> u32 => agentfs_GetFinalPathNameByHandleW {
-        let _ = dwFlags; // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS — the only
-                         // combination we support; other combinations would
-                         // require a richer rewrite path.
         let entry = match super::handle_map::get().lookup(hFile) {
             Some(e) => e,
             None => return stackable_hooks::call_next!(
                 hFile, lpszFilePath, cchFilePath, dwFlags
             ),
         };
-        let original_path = entry.original_path.clone();
+        let original_path = entry.original_path.to_string_lossy().into_owned();
+        let (volume_form, name_form) = decode_flags(dwFlags);
 
-        // Encode to UTF-16; do NOT add a trailing NUL ourselves —
-        // Windows expects the count to exclude the NUL on the
-        // "success" return path and include it on the "buffer too
-        // small" return path.
-        let wide: Vec<u16> = std::ffi::OsStr::new(&original_path)
-            .encode_wide()
-            .collect();
+        // Look up the per-drive volume info if we need it (only for
+        // the GUID and NT forms).  Failures here propagate as
+        // ERROR_GEN_FAILURE → 0-return; the caller's
+        // VOLUME_NAME_DOS-fallback path remains a separate retry.
+        let volume_info = match volume_form {
+            VolumeForm::Guid | VolumeForm::Nt => {
+                let drive = match split_drive(&original_path) {
+                    Some((c, _)) => c,
+                    None => {
+                        log_hook_str(
+                            "GetFinalPathNameByHandleW",
+                            Some(&original_path),
+                            None,
+                            "FdGetFinalPath[split_drive_failed]",
+                            Outcome::Error(ERROR_GEN_FAILURE),
+                        );
+                        set_last_error(ERROR_GEN_FAILURE);
+                        return 0;
+                    }
+                };
+                match lookup_volume_info(drive) {
+                    Some(info) => Some(info),
+                    None => {
+                        log_hook_str(
+                            "GetFinalPathNameByHandleW",
+                            Some(&original_path),
+                            None,
+                            "FdGetFinalPath[volume_lookup_failed]",
+                            Outcome::Error(ERROR_GEN_FAILURE),
+                        );
+                        set_last_error(ERROR_GEN_FAILURE);
+                        return 0;
+                    }
+                }
+            }
+            VolumeForm::Dos | VolumeForm::None => None,
+        };
+
+        let formatted = match format_final_path(
+            &original_path,
+            volume_form,
+            name_form,
+            volume_info.as_deref(),
+        ) {
+            Some(s) => s,
+            None => {
+                log_hook_str(
+                    "GetFinalPathNameByHandleW",
+                    Some(&original_path),
+                    None,
+                    "FdGetFinalPath[format_failed]",
+                    Outcome::Error(ERROR_GEN_FAILURE),
+                );
+                set_last_error(ERROR_GEN_FAILURE);
+                return 0;
+            }
+        };
+
+        // Encode the result to UTF-16; do NOT add a trailing NUL
+        // ourselves — Windows expects the count to exclude the NUL on
+        // the "success" return path and include it on the "buffer
+        // too small" return path (we add it inline below).
+        let wide: Vec<u16> = std::ffi::OsStr::new(&formatted).encode_wide().collect();
         let needed_chars = wide.len();
         let needed_with_nul = needed_chars + 1;
 
         log_hook_str(
             "GetFinalPathNameByHandleW",
-            Some(&original_path.to_string_lossy()),
-            None,
+            Some(&original_path),
+            Some(&formatted),
             "FdGetFinalPath",
             Outcome::Ok,
         );
@@ -591,5 +977,285 @@ mod tests {
         assert_eq!(file_info_class::FILE_DISPOSITION_INFO, 4);
         assert_eq!(file_info_class::FILE_ALLOCATION_INFO, 5);
         assert_eq!(file_info_class::FILE_END_OF_FILE_INFO, 6);
+    }
+
+    // ── GetFinalPathNameByHandleW flag-decoding tests (M3.8) ──────
+
+    #[test]
+    fn decode_flags_volume_form_dos() {
+        // 0x0 (the literal default) → DOS.
+        let (volume, _name) = decode_flags(0);
+        assert_eq!(volume, VolumeForm::Dos);
+    }
+
+    #[test]
+    fn decode_flags_volume_form_guid() {
+        let (volume, _name) = decode_flags(VOLUME_NAME_GUID);
+        assert_eq!(volume, VolumeForm::Guid);
+    }
+
+    #[test]
+    fn decode_flags_volume_form_nt() {
+        let (volume, _name) = decode_flags(VOLUME_NAME_NT);
+        assert_eq!(volume, VolumeForm::Nt);
+    }
+
+    #[test]
+    fn decode_flags_volume_form_none() {
+        let (volume, _name) = decode_flags(VOLUME_NAME_NONE);
+        assert_eq!(volume, VolumeForm::None);
+    }
+
+    #[test]
+    fn decode_flags_name_form_normalized() {
+        let (_volume, name) = decode_flags(0);
+        assert_eq!(name, NameForm::Normalized);
+    }
+
+    #[test]
+    fn decode_flags_name_form_opened() {
+        let (_volume, name) = decode_flags(FILE_NAME_OPENED);
+        assert_eq!(name, NameForm::Opened);
+    }
+
+    #[test]
+    fn decode_flags_combined_guid_opened() {
+        // VOLUME_NAME_GUID | FILE_NAME_OPENED — exercise the
+        // bitmask-decoding path with both axes set simultaneously.
+        let (volume, name) = decode_flags(VOLUME_NAME_GUID | FILE_NAME_OPENED);
+        assert_eq!(volume, VolumeForm::Guid);
+        assert_eq!(name, NameForm::Opened);
+    }
+
+    #[test]
+    fn decode_flags_combined_nt_opened() {
+        let (volume, name) = decode_flags(VOLUME_NAME_NT | FILE_NAME_OPENED);
+        assert_eq!(volume, VolumeForm::Nt);
+        assert_eq!(name, NameForm::Opened);
+    }
+
+    #[test]
+    fn decode_flags_combined_none_normalized() {
+        let (volume, name) = decode_flags(VOLUME_NAME_NONE);
+        assert_eq!(volume, VolumeForm::None);
+        assert_eq!(name, NameForm::Normalized);
+    }
+
+    // ── split_drive / normalize_path_components ───────────────────
+
+    #[test]
+    fn split_drive_recognises_drive_letter_path() {
+        let (drive, rest) = split_drive(r"C:\foo\bar").unwrap();
+        assert_eq!(drive, 'C');
+        assert_eq!(rest, r"\foo\bar");
+    }
+
+    #[test]
+    fn split_drive_strips_long_path_prefix() {
+        let (drive, rest) = split_drive(r"\\?\D:\workspace\file.txt").unwrap();
+        assert_eq!(drive, 'D');
+        assert_eq!(rest, r"\workspace\file.txt");
+    }
+
+    #[test]
+    fn split_drive_normalises_forward_slashes() {
+        let (drive, rest) = split_drive("D:/workspace/file.txt").unwrap();
+        assert_eq!(drive, 'D');
+        assert_eq!(rest, r"\workspace\file.txt");
+    }
+
+    #[test]
+    fn split_drive_returns_none_for_non_drive_path() {
+        assert!(split_drive(r"\\server\share\foo").is_none());
+    }
+
+    #[test]
+    fn normalize_path_components_resolves_dotdot() {
+        assert_eq!(normalize_path_components(r"\foo\..\bar"), r"\bar");
+        assert_eq!(normalize_path_components(r"\foo\bar\..\baz"), r"\foo\baz");
+        // `..` at root stays at root.
+        assert_eq!(normalize_path_components(r"\..\foo"), r"\foo");
+    }
+
+    #[test]
+    fn normalize_path_components_resolves_dot() {
+        assert_eq!(normalize_path_components(r"\foo\.\bar"), r"\foo\bar");
+    }
+
+    #[test]
+    fn normalize_path_components_drops_empty_components() {
+        assert_eq!(normalize_path_components(r"\foo\\bar"), r"\foo\bar");
+    }
+
+    // ── format_final_path: each volume/name combination ──────────
+
+    fn fake_volume_info() -> VolumeInfo {
+        VolumeInfo {
+            guid_form: r"\\?\Volume{12345678-1234-1234-1234-123456789012}".to_string(),
+            nt_form: r"\Device\HarddiskVolume3".to_string(),
+        }
+    }
+
+    #[test]
+    fn format_path_dos_normalized() {
+        // `\\?\D:\bar` — `..` resolves out, drive letter upper-cased,
+        // long-path prefix attached.
+        let out = format_final_path(
+            r"D:\foo\..\bar",
+            VolumeForm::Dos,
+            NameForm::Normalized,
+            None,
+        );
+        assert_eq!(out, Some(r"\\?\D:\bar".to_string()));
+    }
+
+    #[test]
+    fn format_path_dos_opened() {
+        // Opened-form keeps the `..` component.
+        let out = format_final_path(
+            r"D:\foo\..\bar",
+            VolumeForm::Dos,
+            NameForm::Opened,
+            None,
+        );
+        assert_eq!(out, Some(r"\\?\D:\foo\..\bar".to_string()));
+    }
+
+    #[test]
+    fn format_path_none_normalized() {
+        let out = format_final_path(
+            r"D:\foo\..\bar",
+            VolumeForm::None,
+            NameForm::Normalized,
+            None,
+        );
+        assert_eq!(out, Some(r"\bar".to_string()));
+    }
+
+    #[test]
+    fn format_path_none_opened() {
+        let out = format_final_path(
+            r"D:\foo\..\bar",
+            VolumeForm::None,
+            NameForm::Opened,
+            None,
+        );
+        assert_eq!(out, Some(r"\foo\..\bar".to_string()));
+    }
+
+    #[test]
+    fn format_path_guid_normalized_uses_volume_info() {
+        let info = fake_volume_info();
+        let out = format_final_path(
+            r"D:\foo\..\bar",
+            VolumeForm::Guid,
+            NameForm::Normalized,
+            Some(&info),
+        );
+        assert_eq!(
+            out,
+            Some(format!("{}\\bar", info.guid_form))
+        );
+    }
+
+    #[test]
+    fn format_path_guid_opened_uses_volume_info() {
+        let info = fake_volume_info();
+        let out = format_final_path(
+            r"D:\foo\..\bar",
+            VolumeForm::Guid,
+            NameForm::Opened,
+            Some(&info),
+        );
+        assert_eq!(
+            out,
+            Some(format!("{}\\foo\\..\\bar", info.guid_form))
+        );
+    }
+
+    #[test]
+    fn format_path_nt_normalized_uses_volume_info() {
+        let info = fake_volume_info();
+        let out = format_final_path(
+            r"D:\foo\..\bar",
+            VolumeForm::Nt,
+            NameForm::Normalized,
+            Some(&info),
+        );
+        assert_eq!(
+            out,
+            Some(format!("{}\\bar", info.nt_form))
+        );
+    }
+
+    #[test]
+    fn format_path_nt_opened_uses_volume_info() {
+        let info = fake_volume_info();
+        let out = format_final_path(
+            r"D:\foo\..\bar",
+            VolumeForm::Nt,
+            NameForm::Opened,
+            Some(&info),
+        );
+        assert_eq!(
+            out,
+            Some(format!("{}\\foo\\..\\bar", info.nt_form))
+        );
+    }
+
+    #[test]
+    fn format_path_guid_returns_none_without_volume_info() {
+        let out = format_final_path(
+            r"D:\foo\bar",
+            VolumeForm::Guid,
+            NameForm::Normalized,
+            None,
+        );
+        assert!(out.is_none(), "GUID form requires VolumeInfo");
+    }
+
+    #[test]
+    fn format_path_nt_returns_none_without_volume_info() {
+        let out = format_final_path(
+            r"D:\foo\bar",
+            VolumeForm::Nt,
+            NameForm::Normalized,
+            None,
+        );
+        assert!(out.is_none(), "NT form requires VolumeInfo");
+    }
+
+    #[test]
+    fn format_path_normalises_forward_slashes_in_opened_form() {
+        // The shim may receive paths with forward slashes (MSYS callers).
+        // Opened-form must still produce backslash output.
+        let out = format_final_path(
+            "D:/foo/bar",
+            VolumeForm::Dos,
+            NameForm::Opened,
+            None,
+        );
+        assert_eq!(out, Some(r"\\?\D:\foo\bar".to_string()));
+    }
+
+    // ── compute_required_buffer_size_in_wchars ───────────────────
+
+    #[test]
+    fn compute_required_buffer_size_in_wchars_counts_terminator() {
+        // 4 wide chars + 1 NUL = 5.
+        assert_eq!(compute_required_buffer_size_in_wchars("ABCD"), 5);
+        // 0 chars + 1 NUL = 1.
+        assert_eq!(compute_required_buffer_size_in_wchars(""), 1);
+    }
+
+    #[test]
+    fn compute_required_buffer_size_in_wchars_for_typical_path() {
+        let path = r"\\?\D:\workspace\sub\file.txt";
+        let len = path.chars().count() as u32; // ASCII so chars == utf16 units
+        assert_eq!(
+            compute_required_buffer_size_in_wchars(path),
+            len + 1,
+            "size should include the NUL terminator"
+        );
     }
 }

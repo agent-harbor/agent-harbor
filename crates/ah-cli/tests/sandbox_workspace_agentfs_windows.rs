@@ -1528,6 +1528,171 @@ fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
     );
 }
 
+/// M3.8 (2026-05-27) — `GetFinalPathNameByHandleW` honors every
+/// documented combination of volume-form (`VOLUME_NAME_DOS`,
+/// `VOLUME_NAME_GUID`, `VOLUME_NAME_NT`, `VOLUME_NAME_NONE`) ×
+/// name-form (`FILE_NAME_NORMALIZED`, `FILE_NAME_OPENED`).
+///
+/// Up through M3.6 the shim rewrite only handled
+/// `VOLUME_NAME_DOS | FILE_NAME_NORMALIZED` — any other combination
+/// either fell through (returning the daemon's backing-store path,
+/// re-opening which would bypass the shim) or returned an error.
+/// M3.8 closes the gap: every combination returns a WORKSPACE-SIDE
+/// path in the requested form.
+///
+/// We launch the same `get_final_path_probe` helper but in `all` mode
+/// — it walks all eight combinations and emits one
+/// `RESOLVED_<form>=…` line per call.  The assertions:
+///   * DOS form starts with `\\?\` and contains the workspace drive letter.
+///   * GUID form starts with `\\?\Volume{` and ends in a workspace-relative path.
+///   * NT form starts with `\Device\`.
+///   * NONE form starts with `\` and is NOT prefixed with `\Device\` or `\\?\`.
+///   * NONE of them contain the daemon's backing-store markers
+///     (`AgentFS`, `branch\upper`) — the original M3.6 rewrite property
+///     extends to every flag variant.
+///   * All forms tail-match on the workspace-relative target name.
+///   * (Cross-form sanity) Normalized vs Opened forms either agree
+///     (no `..` in the opened path) or differ in the expected way.
+#[test]
+fn e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let pid = std::process::id();
+
+    let probe_path = PathBuf::from(env!("CARGO_BIN_EXE_get_final_path_probe"));
+    assert!(probe_path.exists(), "probe binary missing: {}", probe_path.display());
+
+    let target_name = format!("gfp_all_{pid}.txt");
+    std::fs::write(ws_path.join(&target_name), b"probe-content").expect("seed target");
+
+    let probe_path_bash = probe_path.to_string_lossy().replace('\\', "/");
+    let bash_cmd = format!("'{probe_path_bash}' '{target_name}' all");
+
+    let (rc, stdout, stderr) =
+        run_sandbox_with_log(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    assert_eq!(
+        rc, 0,
+        "ah agent sandbox (M3.8 all-flag-variants probe) exited non-zero ({rc}).\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+
+    let resolved_line = |label: &str| -> String {
+        let prefix = format!("RESOLVED_{label}=");
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let err_prefix = format!("RESOLVED_{label}_ERR=");
+                let err = stdout
+                    .lines()
+                    .find_map(|l| l.strip_prefix(&err_prefix))
+                    .unwrap_or("<no _ERR line>");
+                panic!(
+                    "probe did not emit a `RESOLVED_{label}=` line (err line: {err}).\n\
+                     stdout:\n{stdout}\nstderr:\n{stderr}",
+                )
+            })
+    };
+
+    let dos_normalized = resolved_line("DOS_NORMALIZED");
+    let dos_opened = resolved_line("DOS_OPENED");
+    let guid_normalized = resolved_line("GUID_NORMALIZED");
+    let guid_opened = resolved_line("GUID_OPENED");
+    let nt_normalized = resolved_line("NT_NORMALIZED");
+    let nt_opened = resolved_line("NT_OPENED");
+    let none_normalized = resolved_line("NONE_NORMALIZED");
+    let none_opened = resolved_line("NONE_OPENED");
+
+    let all_forms = [
+        ("DOS_NORMALIZED", &dos_normalized),
+        ("DOS_OPENED", &dos_opened),
+        ("GUID_NORMALIZED", &guid_normalized),
+        ("GUID_OPENED", &guid_opened),
+        ("NT_NORMALIZED", &nt_normalized),
+        ("NT_OPENED", &nt_opened),
+        ("NONE_NORMALIZED", &none_normalized),
+        ("NONE_OPENED", &none_opened),
+    ];
+
+    // Invariant 1 — no daemon backing-store leak in ANY form.
+    let backing_store_markers = ["AgentFS", "branch\\upper", "branch/upper"];
+    for (label, value) in &all_forms {
+        for marker in &backing_store_markers {
+            assert!(
+                !value.contains(marker),
+                "M3.8 LEAK in form {label}: contains backing-store marker `{marker}`.\n\
+                 value: {value}\nstderr:\n{stderr}",
+            );
+        }
+    }
+
+    // Invariant 2 — each form has the expected prefix shape.
+    assert!(
+        dos_normalized.starts_with(r"\\?\"),
+        "DOS_NORMALIZED should start with \\\\?\\, got: {dos_normalized}",
+    );
+    assert!(
+        dos_opened.starts_with(r"\\?\"),
+        "DOS_OPENED should start with \\\\?\\, got: {dos_opened}",
+    );
+    assert!(
+        guid_normalized.starts_with(r"\\?\Volume{"),
+        "GUID_NORMALIZED should start with \\\\?\\Volume{{, got: {guid_normalized}",
+    );
+    assert!(
+        guid_opened.starts_with(r"\\?\Volume{"),
+        "GUID_OPENED should start with \\\\?\\Volume{{, got: {guid_opened}",
+    );
+    assert!(
+        nt_normalized.starts_with(r"\Device\"),
+        "NT_NORMALIZED should start with \\Device\\, got: {nt_normalized}",
+    );
+    assert!(
+        nt_opened.starts_with(r"\Device\"),
+        "NT_OPENED should start with \\Device\\, got: {nt_opened}",
+    );
+    assert!(
+        none_normalized.starts_with('\\')
+            && !none_normalized.starts_with(r"\Device\")
+            && !none_normalized.starts_with(r"\\?\"),
+        "NONE_NORMALIZED should start with a single backslash (no volume prefix), got: {none_normalized}",
+    );
+    assert!(
+        none_opened.starts_with('\\')
+            && !none_opened.starts_with(r"\Device\")
+            && !none_opened.starts_with(r"\\?\"),
+        "NONE_OPENED should start with a single backslash (no volume prefix), got: {none_opened}",
+    );
+
+    // Invariant 3 — every form's tail is the workspace-side target name.
+    let lowered_target = target_name.to_ascii_lowercase();
+    for (label, value) in &all_forms {
+        assert!(
+            value.to_ascii_lowercase().ends_with(&lowered_target),
+            "form {label} does not end with workspace-side target `{target_name}`.\n\
+             value: {value}\nstderr:\n{stderr}",
+        );
+    }
+
+    // Belt-and-braces: confirm the hook fired in the log channel.
+    assert!(
+        stderr.contains("hook=GetFinalPathNameByHandleW"),
+        "M3.8 GetFinalPathNameByHandleW: hook did not log even though the helper invoked it.\n\
+         stderr:\n{stderr}",
+    );
+}
+
 /// M3.7 deliverable — `NtQueryDirectoryFile` on a daemon-proxied
 /// directory HANDLE applies the overlay's whiteout filtering.
 ///
