@@ -110,6 +110,8 @@ mod posix_errno {
     pub const EBADF: u32 = libc::EBADF as u32;
     #[cfg(unix)]
     pub const EINVAL: u32 = libc::EINVAL as u32;
+    #[cfg(unix)]
+    pub const EOPNOTSUPP: u32 = libc::EOPNOTSUPP as u32;
 
     #[cfg(not(unix))]
     pub const EIO: u32 = 5;
@@ -117,6 +119,8 @@ mod posix_errno {
     pub const EBADF: u32 = 9;
     #[cfg(not(unix))]
     pub const EINVAL: u32 = 22;
+    #[cfg(not(unix))]
+    pub const EOPNOTSUPP: u32 = 95;
 }
 
 #[cfg(unix)]
@@ -889,9 +893,7 @@ impl AgentFsDaemon {
             },
         );
         *self.cross_proc_fd_id_refcount.entry(source_fd_id).or_insert(0) += 1;
-        self.cross_proc_fd_id_paths
-            .entry(source_fd_id)
-            .or_insert((original_path, kind));
+        self.cross_proc_fd_id_paths.entry(source_fd_id).or_insert((original_path, kind));
         Ok(())
     }
 
@@ -922,12 +924,8 @@ impl AgentFsDaemon {
     /// pending-delete-on-disconnect path).
     #[cfg(windows)]
     pub fn evict_cross_process_handles_for_pid(&mut self, pid: u32) -> Vec<u64> {
-        let to_evict: Vec<(u32, u64)> = self
-            .cross_proc_handles
-            .keys()
-            .filter(|(p, _)| *p == pid)
-            .cloned()
-            .collect();
+        let to_evict: Vec<(u32, u64)> =
+            self.cross_proc_handles.keys().filter(|(p, _)| *p == pid).cloned().collect();
         let mut zero_refcount_fd_ids = Vec::new();
         for key in to_evict {
             if let Some(meta) = self.cross_proc_handles.remove(&key) {
@@ -3405,8 +3403,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                 kind,
                             ) {
                                 Ok(()) => {
-                                    let response =
-                                        Response::announce_cross_process_handle_ack();
+                                    let response = Response::announce_cross_process_handle_ack();
                                     send_response(&mut stream, &response);
                                 }
                                 Err(e) => {
@@ -3422,7 +3419,8 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                         {
                             let _ = ann_req;
                             let response = Response::error(
-                                "AnnounceCrossProcessHandle is only supported on Windows".to_string(),
+                                "AnnounceCrossProcessHandle is only supported on Windows"
+                                    .to_string(),
                                 Some(posix_errno::EOPNOTSUPP),
                             );
                             send_response(&mut stream, &response);
@@ -3439,8 +3437,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                             };
                             let resolved = {
                                 let daemon_guard = daemon.lock().unwrap();
-                                daemon_guard
-                                    .resolve_cross_process_handle(pid, resolve_req.handle)
+                                daemon_guard.resolve_cross_process_handle(pid, resolve_req.handle)
                             };
                             let response = match resolved {
                                 Some((fd_id, original_path, kind)) => {

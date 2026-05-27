@@ -285,8 +285,7 @@ fn test_resolve_unknown_handle_request_wire_format() {
 /// pinned.
 #[test]
 fn test_cross_process_handle_metadata_response_wire_format() {
-    let response =
-        Response::cross_process_handle_metadata(0x4242, "C:/ws/x.txt".to_string(), 0u8);
+    let response = Response::cross_process_handle_metadata(0x4242, "C:/ws/x.txt".to_string(), 0u8);
     let bytes = response.as_ssz_bytes();
 
     let decoded = Response::from_ssz_bytes(&bytes)
@@ -312,8 +311,7 @@ fn test_cross_process_handle_metadata_response_wire_format() {
     let unknown_bytes = Response::unknown_handle().as_ssz_bytes();
     let ack_bytes = Response::announce_cross_process_handle_ack().as_ssz_bytes();
     assert!(
-        bytes[0] < unknown_bytes[0]
-            && unknown_bytes[0] < ack_bytes[0],
+        bytes[0] < unknown_bytes[0] && unknown_bytes[0] < ack_bytes[0],
         "CrossProcessHandleMetadata < UnknownHandle < AnnounceCrossProcessHandleAck selectors expected"
     );
 }
@@ -327,8 +325,8 @@ fn test_unknown_handle_response_wire_format() {
     // Empty container payload: just the selector byte.
     assert_eq!(bytes.len(), 1, "UnknownHandle empty payload must be 1 byte");
 
-    let decoded = Response::from_ssz_bytes(&bytes)
-        .expect("Response::UnknownHandle must round-trip via SSZ");
+    let decoded =
+        Response::from_ssz_bytes(&bytes).expect("Response::UnknownHandle must round-trip via SSZ");
     assert!(matches!(decoded, Response::UnknownHandle(_)));
 }
 
@@ -347,7 +345,10 @@ fn test_announce_cross_process_handle_ack_response_wire_format() {
 
     let decoded = Response::from_ssz_bytes(&bytes)
         .expect("Response::AnnounceCrossProcessHandleAck must round-trip via SSZ");
-    assert!(matches!(decoded, Response::AnnounceCrossProcessHandleAck(_)));
+    assert!(matches!(
+        decoded,
+        Response::AnnounceCrossProcessHandleAck(_)
+    ));
 }
 
 /// M3.7 wire-stability pin: the legacy two-arg `Response::fd_open_windows(handle)`

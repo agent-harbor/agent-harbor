@@ -65,7 +65,10 @@ fn find_agentfs_shim_dll() -> PathBuf {
 /// the shim DLL during DllMain (the ctor emits this when
 /// `AGENTFS_INTERPOSE_LOG=1`).
 fn count_shim_inits(stderr: &str) -> usize {
-    stderr.lines().filter(|l| l.contains("[agentfs-interpose-shim] init pid=")).count()
+    stderr
+        .lines()
+        .filter(|l| l.contains("[agentfs-interpose-shim] init pid="))
+        .count()
 }
 
 /// Helper: build a command line that spawns `cmd.exe /C <helper> echo X`.

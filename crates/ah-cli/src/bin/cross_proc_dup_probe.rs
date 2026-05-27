@@ -59,37 +59,46 @@
 //!     `CHILD_CLOSED`
 //!     `CHILD_DONE`
 
-#![cfg(target_os = "windows")]
-
+#[cfg(target_os = "windows")]
 use std::ffi::OsStr;
+#[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(target_os = "windows")]
 use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, SetLastError,
 };
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, SetFileInformationByHandle,
 };
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcess, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
     WaitForSingleObject,
 };
 
+#[cfg(target_os = "windows")]
 const FILE_DISPOSITION_INFO: i32 = 4;
+#[cfg(target_os = "windows")]
 const INFINITE: u32 = 0xFFFF_FFFF;
 
+#[cfg(target_os = "windows")]
 #[repr(C)]
 struct FileDispositionInfoStruct {
     delete_file: u8,
 }
 
+#[cfg(target_os = "windows")]
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(target_os = "windows")]
 fn read_one_byte(handle: HANDLE) -> std::io::Result<usize> {
     let mut buf = [0u8; 1];
     let mut read = 0u32;
@@ -110,6 +119,7 @@ fn read_one_byte(handle: HANDLE) -> std::io::Result<usize> {
     Ok(read as usize)
 }
 
+#[cfg(target_os = "windows")]
 fn run_parent(target_rel: &str) -> std::process::ExitCode {
     // Resolve the workspace file path.
     let cwd = match std::env::current_dir() {
@@ -248,10 +258,9 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
         )
     };
     if dup_ok == 0 || handle_in_child.is_null() {
-        eprintln!(
-            "DuplicateHandle to child failed: GLE={}",
-            unsafe { GetLastError() }
-        );
+        eprintln!("DuplicateHandle to child failed: GLE={}", unsafe {
+            GetLastError()
+        });
         unsafe {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
@@ -302,10 +311,9 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
         )
     };
     if create_ok2 == 0 {
-        eprintln!(
-            "CreateProcessW (real) failed: GLE={}",
-            unsafe { GetLastError() }
-        );
+        eprintln!("CreateProcessW (real) failed: GLE={}", unsafe {
+            GetLastError()
+        });
         unsafe { CloseHandle(handle_a) };
         return std::process::ExitCode::from(9);
     }
@@ -324,10 +332,9 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
         )
     };
     if dup_ok2 == 0 || handle_in_child2.is_null() {
-        eprintln!(
-            "DuplicateHandle to real child failed: GLE={}",
-            unsafe { GetLastError() }
-        );
+        eprintln!("DuplicateHandle to real child failed: GLE={}", unsafe {
+            GetLastError()
+        });
         unsafe {
             CloseHandle(pi2.hThread);
             CloseHandle(pi2.hProcess);
@@ -366,10 +373,7 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
     let wait_result = unsafe { WaitForSingleObject(pi2.hProcess, 30_000) };
     let mut exit_code: u32 = 0;
     unsafe { GetExitCodeProcess(pi2.hProcess, &mut exit_code) };
-    println!(
-        "CHILD_EXIT_CODE={} wait_result={}",
-        exit_code, wait_result
-    );
+    println!("CHILD_EXIT_CODE={} wait_result={}", exit_code, wait_result);
 
     unsafe {
         CloseHandle(pi2.hThread);
@@ -379,10 +383,9 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
     // Step 5: close our own HANDLE.
     let close_ok = unsafe { CloseHandle(handle_a) };
     if close_ok == 0 {
-        eprintln!(
-            "CloseHandle(handle_a) failed: GLE={}",
-            unsafe { GetLastError() }
-        );
+        eprintln!("CloseHandle(handle_a) failed: GLE={}", unsafe {
+            GetLastError()
+        });
         return std::process::ExitCode::from(11);
     }
     println!("CLOSED_PARENT");
@@ -390,6 +393,7 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+#[cfg(target_os = "windows")]
 fn run_child(handle_value_decimal: &str) -> std::process::ExitCode {
     let handle_value: u64 = match handle_value_decimal.parse() {
         Ok(v) => v,
@@ -424,10 +428,7 @@ fn run_child(handle_value_decimal: &str) -> std::process::ExitCode {
     // returned metadata and proceeds with deferred-delete-on-close.
     let close_ok = unsafe { CloseHandle(handle) };
     if close_ok == 0 {
-        eprintln!(
-            "CHILD_CLOSE_FAILED: GLE={}",
-            unsafe { GetLastError() }
-        );
+        eprintln!("CHILD_CLOSE_FAILED: GLE={}", unsafe { GetLastError() });
         return std::process::ExitCode::from(21);
     }
     println!("CHILD_CLOSED");
@@ -435,6 +436,12 @@ fn run_child(handle_value_decimal: &str) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+#[cfg(not(target_os = "windows"))]
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(1)
+}
+
+#[cfg(target_os = "windows")]
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     // Argv layout:

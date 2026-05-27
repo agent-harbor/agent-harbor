@@ -2365,10 +2365,7 @@ impl Request {
     /// Construct a `ResolveUnknownHandle` request (M3.10).  See the
     /// request struct docs for the call-site contract.
     pub fn resolve_unknown_handle(handle: u64) -> Self {
-        Self::ResolveUnknownHandle((
-            b"1".to_vec(),
-            ResolveUnknownHandleRequest { handle },
-        ))
+        Self::ResolveUnknownHandle((b"1".to_vec(), ResolveUnknownHandleRequest { handle }))
     }
 }
 

@@ -87,30 +87,12 @@ fn test_pipe_disconnect_evicts_cross_process_entries_for_disconnected_pid() {
     // Both pid=10 entries refer to the same source fd_id (the same
     // file dup'd into the same target twice — refcount=2 for the fd_id);
     // pid=20 is a different fd_id.
-    d.announce_cross_process_handle(
-        1,
-        10,
-        100,
-        std::ffi::OsString::from("/a"),
-        0,
-    )
-    .unwrap();
-    d.announce_cross_process_handle(
-        1,
-        10,
-        101,
-        std::ffi::OsString::from("/a"),
-        0,
-    )
-    .unwrap();
-    d.announce_cross_process_handle(
-        2,
-        20,
-        200,
-        std::ffi::OsString::from("/b"),
-        0,
-    )
-    .unwrap();
+    d.announce_cross_process_handle(1, 10, 100, std::ffi::OsString::from("/a"), 0)
+        .unwrap();
+    d.announce_cross_process_handle(1, 10, 101, std::ffi::OsString::from("/a"), 0)
+        .unwrap();
+    d.announce_cross_process_handle(2, 20, 200, std::ffi::OsString::from("/b"), 0)
+        .unwrap();
     assert_eq!(d.cross_process_handle_count(), 3);
 
     // Disconnecting pid=10 evicts both of its entries.
@@ -136,14 +118,8 @@ fn test_pipe_disconnect_evicts_cross_process_entries_for_disconnected_pid() {
 #[test]
 fn test_disconnect_with_pending_delete_fires_unlink() {
     let mut d = make_daemon();
-    d.announce_cross_process_handle(
-        77,
-        88,
-        99,
-        std::ffi::OsString::from("/pending-delete"),
-        0,
-    )
-    .unwrap();
+    d.announce_cross_process_handle(77, 88, 99, std::ffi::OsString::from("/pending-delete"), 0)
+        .unwrap();
     let zeroed = d.evict_cross_process_handles_for_pid(88);
     assert_eq!(zeroed, vec![77]);
     assert_eq!(d.cross_process_handle_count(), 0);
@@ -156,22 +132,10 @@ fn test_disconnect_with_pending_delete_fires_unlink() {
 #[test]
 fn test_announce_cross_process_handle_idempotent() {
     let mut d = make_daemon();
-    d.announce_cross_process_handle(
-        1,
-        10,
-        100,
-        std::ffi::OsString::from("/x"),
-        0,
-    )
-    .unwrap();
-    d.announce_cross_process_handle(
-        1,
-        10,
-        100,
-        std::ffi::OsString::from("/x"),
-        0,
-    )
-    .unwrap();
+    d.announce_cross_process_handle(1, 10, 100, std::ffi::OsString::from("/x"), 0)
+        .unwrap();
+    d.announce_cross_process_handle(1, 10, 100, std::ffi::OsString::from("/x"), 0)
+        .unwrap();
     assert_eq!(d.cross_process_handle_count(), 1);
     // After one eviction the refcount should hit 0 (not 1 — i.e. we
     // did NOT double-increment on the re-announce).

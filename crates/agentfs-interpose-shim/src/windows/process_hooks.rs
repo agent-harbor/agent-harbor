@@ -234,11 +234,7 @@ fn current_dll_path() -> Option<CString> {
             lp_module_name: *const u16,
             ph_module: *mut *mut c_void,
         ) -> i32;
-        fn GetModuleFileNameW(
-            h_module: *mut c_void,
-            lp_filename: *mut u16,
-            n_size: u32,
-        ) -> u32;
+        fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
     }
 
     let mut module: *mut c_void = std::ptr::null_mut();
@@ -273,7 +269,8 @@ fn current_dll_path() -> Option<CString> {
 /// Encode the DLL list into the payload byte layout
 /// `[n_dlls: u32 LE][NUL-terminated ASCII path]*`.
 fn encode_payload(dlls: &[CString]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + dlls.iter().map(|c| c.as_bytes().len() + 1).sum::<usize>());
+    let mut out =
+        Vec::with_capacity(4 + dlls.iter().map(|c| c.as_bytes().len() + 1).sum::<usize>());
     out.extend_from_slice(&(dlls.len() as u32).to_le_bytes());
     for c in dlls {
         out.extend_from_slice(c.as_bytes_with_nul());
@@ -637,6 +634,9 @@ mod tests {
             "current_dll_path should resolve for the test executable",
         );
         let p = path.unwrap();
-        assert!(!p.as_bytes().is_empty(), "resolved path should not be empty");
+        assert!(
+            !p.as_bytes().is_empty(),
+            "resolved path should not be empty"
+        );
     }
 }
