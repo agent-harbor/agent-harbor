@@ -103,6 +103,9 @@ contents:
 
   # Note: No bundled libraries needed - musl static binaries are self-contained
 
+scripts:
+  postinstall: ${SCRIPTS_DIR}/postinstall.sh
+
 # RPM-specific settings
 rpm:
   group: 'Development/Tools'
@@ -115,6 +118,10 @@ deb:
 # Arch Linux-specific settings
 archlinux:
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+  scripts:
+    postupgrade: ${SCRIPTS_DIR}/postinstall.sh
 
 # Alpine Linux APK-specific settings
-apk: {}
+apk:
+  scripts:
+    postupgrade: ${SCRIPTS_DIR}/postinstall.sh

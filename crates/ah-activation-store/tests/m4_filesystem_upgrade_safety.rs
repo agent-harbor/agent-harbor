@@ -799,6 +799,7 @@ fn run_hook(
         )
         .env("SYSTEMCTL_LOG", systemctl_log)
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", fake_systemd)
+        .env("AH_NFPM_SYSTEMD_SERVICE_FILE", systemctl_log)
         .output()
         .expect("run package hook");
     writeln!(

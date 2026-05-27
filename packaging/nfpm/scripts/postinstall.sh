@@ -15,6 +15,27 @@ activation_store="${AH_ACTIVATION_STORE:-/var/lib/agent-harbor}"
 package_source_root="${AH_PACKAGE_SOURCE_ROOT:-/usr/lib/agent-harbor/pkg}"
 runtime_channel="${AH_NFPM_RUNTIME_CHANNEL:-native-linux}"
 
+merge_missing_package_files() {
+  source_dir="$1"
+  target_dir="$2"
+
+  mkdir -p "$target_dir"
+  (
+    cd "$source_dir"
+    find . -mindepth 1 -print
+  ) | while IFS= read -r relative_path; do
+    source_path="${source_dir}/${relative_path}"
+    target_path="${target_dir}/${relative_path}"
+
+    if [ -d "$source_path" ] && [ ! -L "$source_path" ]; then
+      mkdir -p "$target_path"
+    elif [ ! -e "$target_path" ] && [ ! -L "$target_path" ]; then
+      mkdir -p "$(dirname "$target_path")"
+      cp -a "$source_path" "$target_path"
+    fi
+  done
+}
+
 detect_package_source_dir() {
   if [ -n "${AH_NFPM_INSTALLED_VERSION_DIR:-}" ]; then
     printf '%s\n' "$AH_NFPM_INSTALLED_VERSION_DIR"
@@ -53,12 +74,14 @@ activate_installed_version() {
     mkdir -p "$staging_dir"
     cp -a "${source_dir}/." "$staging_dir/"
     mv "$staging_dir" "$version_dir"
+  else
+    merge_missing_package_files "$source_dir" "$version_dir"
   fi
 
   ah_bin="${AH_NFPM_AH_BIN:-${version_dir}/bin/ah}"
   if [ ! -x "$ah_bin" ]; then
-    echo "Agent Harbor staged payload does not contain executable bin/ah: ${ah_bin}" >&2
-    return 1
+    echo "Agent Harbor staged payload does not contain executable bin/ah: ${ah_bin}; skipping activation."
+    return 0
   fi
 
   set -- daemon activate-installed-version \
@@ -88,7 +111,8 @@ if command -v systemctl >/dev/null 2>&1; then
   # This handles chroot/container environments where systemctl exists but systemd isn't PID 1
   # AH_NFPM_SYSTEMD_RUNTIME_DIR is test-only and defaults to systemd's normal runtime marker.
   systemd_runtime_dir="${AH_NFPM_SYSTEMD_RUNTIME_DIR:-/run/systemd/system}"
-  if [ -d "$systemd_runtime_dir" ]; then
+  systemd_service_file="${AH_NFPM_SYSTEMD_SERVICE_FILE:-/usr/lib/systemd/system/ah-fs-snapshots-daemon.service}"
+  if [ -d "$systemd_runtime_dir" ] && [ -f "$systemd_service_file" ]; then
     systemctl daemon-reload || true
 
     # Inform the user how to enable and start the service

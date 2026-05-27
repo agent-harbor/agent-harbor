@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof plus M3 AppImage/tarball and full M6 package matrix remain outstanding; the local Linux nFPM hook/launcher slice and Docker-backed DEB/RPM/APK/Pacman upgrade proofs are implemented.
+  :next_steps: M2 Darwin runtime proof plus M3 AppImage/tarball, non-DEB AI-tools package-manager proofs, and full M6 package matrix remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, and first DEB AI-tools activation proof are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M3 (Linux-verifiable slice in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, and DEB/RPM/APK/Pacman upgrades now have Docker-backed apt/dpkg, dnf/rpm, apk, and pacman proofs using real nFPM packages and live packaged runners.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, and agent-harbor-ai-tools now has a first Docker-backed DEB proof using real nFPM packages plus deterministic AI-tool payload fixtures.
   :END:
 
 * Introduction
@@ -438,6 +438,7 @@
     - [X] Ensure `ah-fs-snapshots-daemon` nFPM upgrade hooks do not stop or restart live services or runners in the local hook simulator.
     - [X] Add cleanup commands that refuse live versions and print blocking references.
     - [X] Add container-backed package-manager tests for dpkg, rpm, apk, and pacman packages. DEB/dpkg, RPM/dnf, APK/apk, and Pacman are implemented.
+    - [X] Add the first native Linux `agent-harbor-ai-tools` package-manager proof for DEB/apt, including split-package merge/activation behavior and old/new AI-tool process pinning with deterministic payload fixtures.
 
 *** Verification
     - test_name: native_linux_postinstall_stages_and_activates_installed_version
@@ -481,7 +482,7 @@
       status: completed
       evidence: `just test-native-linux-deb-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-deb-upgrade/<run-id>/`, including package build logs, apt/dpkg logs, runner manifests, `/proc/<pid>/exe` captures, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`.
     - test_name: container_native_linux_rpm_upgrade_preserves_live_sessions
-      description: Builds real `agent-harbor-fs` and `agent-harbor-cli` RPM packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs and upgrades them with dnf/rpm in a Fedora-family container; verifies live sessions survive by keeping an old packaged `ah agent record` runner live on N, advancing current metadata and daemon handoff to N+1, starting a new packaged runner on N+1, refusing cleanup while the old runner is live, then removing N after the old runner exits.
+      description: Builds real `agent-harbor-fs` and `agent-harbor-cli` RPM packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs and upgrades them with rpm or dnf in a Fedora-family container; verifies live sessions survive by keeping an old packaged `ah agent record` runner live on N, advancing current metadata and daemon handoff to N+1, starting a new packaged runner on N+1, refusing cleanup while the old runner is live, then removing N after the old runner exits.
       status: completed
       evidence: `just test-native-linux-rpm-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-rpm-upgrade/<run-id>/`, including package build logs, dnf/rpm logs, runner manifests, `/proc/<pid>/exe` captures, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`.
     - test_name: container_native_linux_apk_upgrade_preserves_live_sessions
@@ -492,17 +493,32 @@
       description: Builds real `agent-harbor-fs` and `agent-harbor-cli` Arch Linux packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs and upgrades them with `pacman -U --noconfirm` in an Arch Linux container; verifies live sessions survive by keeping an old packaged `ah agent record` runner live on N, advancing current metadata and daemon handoff to N+1, starting a new packaged runner on N+1, refusing cleanup while the old runner is live, then removing N after the old runner exits.
       status: completed
       evidence: `just test-native-linux-pacman-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-pacman-upgrade/<run-id>/`, including package build logs, Pacman logs, generated Arch `.INSTALL` hook inspection proving explicit `post_upgrade` activation wiring, runner manifests, `/proc/<pid>/exe` captures, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`.
+    - test_name: container_native_linux_apk_and_pacman_upgrade_hooks_are_safe
+      description: Documents the completed Alpine and Arch container upgrades covered by `container_native_linux_apk_upgrade_preserves_live_sessions` and `container_native_linux_pacman_upgrade_hooks_are_safe`; together they install N, activate N+1 through the real package-manager hooks, keep live daemon or runner processes on their original managed roots, and verify cleanup refuses live old roots.
+      status: completed
+      evidence: `just test-native-linux-apk-upgrade` and `just test-native-linux-pacman-upgrade` both write evidence under `target/test-logs/native-linux-apk-upgrade/<run-id>/` and `target/test-logs/native-linux-pacman-upgrade/<run-id>/` respectively.
+    - test_name: container_native_linux_deb_ai_tools_upgrade_activates_split_payloads
+      description: Builds real `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools` DEB packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable core Nix binaries; installs and upgrades them with `apt-get` in an Ubuntu container; verifies the managed activation root contains `codex`, `codex-acp`, and `claude-code-acp`, `/usr/bin/codex` resolves through the activation store after install and upgrade, an old long-running `codex` payload under a real `ah agent record` runner stays on N, a new `codex` invocation uses N+1, and cleanup refuses N while the old runner live reference exists.
+      status: completed
+      evidence: `just test-native-linux-deb-ai-tools-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-deb-ai-tools-upgrade/<run-id>/`, including package build logs, apt/dpkg logs, generated AI-tool fixture payloads, direct launcher metadata, old AI-tool readiness/cmdline captures, runner manifests, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`. The AI-tool binaries in this proof are deterministic shell fixtures; real third-party agent protocol behavior remains for mocked-LLM multi-session coverage.
 
 *** Implementation Details
     Native Linux nFPM packaging now has a locally verified managed activation
     path. `packaging/nfpm/scripts/postinstall.sh` discovers the installed
-    version under `/usr/lib/agent-harbor/pkg/<version>` by default, stages that
-    payload under `/var/lib/agent-harbor/versions/<version>`, and invokes the
-    generic `ah daemon activate-installed-version --storage-mode managed`
-    command from the staged payload. Test-only environment overrides cover the
-    package source root, activation store, version id, daemon PID/control paths,
-    and systemd runtime marker so the same script can run without root in the
-    local Linux test environment.
+    version under `/usr/lib/agent-harbor/pkg/<version>` by default, stages or
+    merges missing package files under
+    `/var/lib/agent-harbor/versions/<version>`, and invokes the generic
+    `ah daemon activate-installed-version --storage-mode managed` command from
+    the staged payload when executable `bin/ah` is present. This supports split
+    package configure orders: `agent-harbor-ai-tools` can install standalone
+    without failing, then later merge with core `agent-harbor-cli`, or merge
+    its AI-tool payloads into a root already activated by the core package.
+    Existing files in managed version roots are left in place to avoid
+    mutating payloads that live processes may still use. Test-only environment
+    overrides cover the package source root, activation store, version id,
+    daemon PID/control paths, systemd runtime marker, and systemd service file
+    so the same script can run without root in the local Linux test
+    environment.
 
     The stable nFPM launcher resolves the `current.json` root first, then a
     managed-version id in `current.json`, then the physical target of
@@ -550,6 +566,15 @@
     daemon handoff PID evidence, and verify managed cleanup refuses live
     blockers before removing N after the old runner drains.
 
+    The DEB AI-tools guest driver extends this pattern to split packages. It
+    builds `agent-harbor-ai-tools` alongside the core packages and uses
+    deterministic shell payloads for `codex`, `codex-acp`, and
+    `claude-code-acp` so the package manager, nFPM manifests, production
+    postinstall hook, production launchers, daemon activation command, daemon,
+    and `ah agent record` runner are exercised without requiring real LLM
+    credentials. It proves activation-store merge behavior and old/new AI-tool
+    process pinning for DEB only.
+
     AppImage, portable tarball, macOS, Windows, and the full M6
     multi-guest/multi-session package matrix remain outstanding. The
     DEB/RPM/APK/Pacman proofs intentionally do not require a real LLM server
@@ -572,6 +597,7 @@
     - packaging/nfpm/agent-harbor.yaml - Full native Linux package manifest and lifecycle hooks.
     - packaging/nfpm/agent-harbor-cli.yaml - CLI package manifest.
     - packaging/nfpm/agent-harbor-fs.yaml - AgentFS package manifest.
+    - packaging/nfpm/agent-harbor-ai-tools.yaml - AI tools package manifest.
     - packaging/nfpm/scripts - Native package hook scripts.
     - install/install.sh - Direct install path that must follow the same activation model.
     - scripts/verify-deb-install.sh - Existing Debian package container verification.
@@ -580,6 +606,7 @@
     - scripts/verify-arch-install.sh - Existing Arch package container verification.
     - scripts/verify-install-script-e2e.sh - Existing install-script container E2E entry point.
     - tests/native-linux-package-upgrade - Docker-backed DEB/RPM/APK/Pacman package-manager upgrade proofs.
+    - tests/native-linux-package-upgrade/AI-Tools-Upgrade-Test-Design.md - Bounded design for the DEB AI-tools activation proof and remaining work.
     - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
 
 *** Outstanding Tasks
@@ -589,7 +616,9 @@
     - [X] Add guest-side DEB container driver for package install, upgrade, evidence capture, and cleanup assertions.
     - [X] Add guest-side RPM/APK container drivers for package install, upgrade, evidence capture, and cleanup assertions.
     - [X] Add guest-side Pacman container driver for package install, upgrade, evidence capture, and cleanup assertions.
-    - [ ] Add realistic multi-session upgrade tests using only a mocked LLM server.
+    - [X] Add first DEB package-manager proof for `agent-harbor-ai-tools` split-package activation and old/new AI-tool process pinning with deterministic payload fixtures.
+    - [ ] Add equivalent `agent-harbor-ai-tools` package-manager proofs for RPM/dnf, APK/apk, and Pacman.
+    - [ ] Add realistic multi-session AI-tool upgrade tests using only a mocked LLM server and real third-party ACP adapter behavior.
     - [ ] Extend native activation coverage to AppImage and portable tarball flows, or explicitly move those package families to a later milestone before claiming M3 complete.
 
 ** M4: Homebrew and macOS App Activation

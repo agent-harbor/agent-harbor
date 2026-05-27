@@ -50,6 +50,109 @@ fn native_linux_postinstall_stages_and_activates_installed_version() {
 }
 
 #[test]
+fn native_linux_ai_tools_postinstall_standalone_stages_without_activation() {
+    let mut log =
+        TestLog::new("native_linux_ai_tools_postinstall_standalone_stages_without_activation");
+    let temp = TempDir::new().expect("tempdir");
+    let harness = HookHarness::new(temp.path());
+    let version = "2026.05.27-ai";
+    stage_native_ai_tools_package_source(temp.path(), version, "ai-standalone");
+
+    run_postinstall(&harness, temp.path(), version, &mut log);
+
+    let store = ActivationStore::open(temp.path().join("store")).expect("open activation store");
+    let version_id = VersionId::new(version).expect("version id");
+    let version_root = store.version_root(&version_id);
+    assert!(
+        store.current_version().expect("current version").is_none(),
+        "standalone AI tools install should not activate without bin/ah; {}",
+        log.failure_hint()
+    );
+    for tool in ["codex", "codex-acp", "claude-code-acp"] {
+        assert!(
+            version_root.join("bin").join(tool).is_file(),
+            "standalone AI tools postinstall did not stage {tool}; {}",
+            log.failure_hint()
+        );
+    }
+    assert_file_eq(
+        version_root.join("lib/agent-harbor/claude-code-acp/package-marker"),
+        "ai-standalone-claude-code-acp\n",
+        &log,
+    );
+}
+
+#[test]
+fn native_linux_postinstall_merges_ai_tools_into_core_activation_root() {
+    let mut log =
+        TestLog::new("native_linux_postinstall_merges_ai_tools_into_core_activation_root");
+    let temp = TempDir::new().expect("tempdir");
+    let harness = HookHarness::new(temp.path());
+    let version = "2026.05.27-merge";
+
+    stage_native_package_source(temp.path(), version, "core-first", &mut log);
+    run_postinstall(&harness, temp.path(), version, &mut log);
+    stage_native_ai_tools_package_source(temp.path(), version, "ai-second");
+    run_postinstall(&harness, temp.path(), version, &mut log);
+
+    let store = ActivationStore::open(temp.path().join("store")).expect("open activation store");
+    let version_id = VersionId::new(version).expect("version id");
+    let version_root = store.version_root(&version_id);
+    assert_eq!(
+        store.current_version().expect("current version").as_ref(),
+        Some(&version_id),
+        "{}",
+        log.failure_hint()
+    );
+    assert_file_eq(
+        version_root.join("share/agent-harbor/ah-lib/version"),
+        "core-first-ah-lib\n",
+        &log,
+    );
+    for tool in ["codex", "codex-acp", "claude-code-acp"] {
+        assert_file_eq(
+            version_root.join("bin").join(tool),
+            &format!("#!/bin/sh\nprintf '{tool}:ai-second\\n'\n"),
+            &log,
+        );
+    }
+}
+
+#[test]
+fn native_linux_core_postinstall_activates_root_preseeded_by_ai_tools() {
+    let mut log =
+        TestLog::new("native_linux_core_postinstall_activates_root_preseeded_by_ai_tools");
+    let temp = TempDir::new().expect("tempdir");
+    let harness = HookHarness::new(temp.path());
+    let version = "2026.05.27-preseed";
+
+    stage_native_ai_tools_package_source(temp.path(), version, "ai-first");
+    run_postinstall(&harness, temp.path(), version, &mut log);
+    stage_native_package_source(temp.path(), version, "core-second", &mut log);
+    run_postinstall(&harness, temp.path(), version, &mut log);
+
+    let store = ActivationStore::open(temp.path().join("store")).expect("open activation store");
+    let version_id = VersionId::new(version).expect("version id");
+    let version_root = store.version_root(&version_id);
+    assert_eq!(
+        store.current_version().expect("current version").as_ref(),
+        Some(&version_id),
+        "{}",
+        log.failure_hint()
+    );
+    assert!(
+        version_root.join("bin/ah").is_file(),
+        "core postinstall did not merge ah into AI-tools-preseeded root; {}",
+        log.failure_hint()
+    );
+    assert_file_eq(
+        version_root.join("bin/codex"),
+        "#!/bin/sh\nprintf 'codex:ai-first\\n'\n",
+        &log,
+    );
+}
+
+#[test]
 fn native_linux_launcher_resolves_activation_store_current() {
     let mut log = TestLog::new("native_linux_launcher_resolves_activation_store_current");
     let temp = TempDir::new().expect("tempdir");
@@ -265,6 +368,7 @@ fn native_linux_final_remove_preserves_live_activation_payloads() {
 struct HookHarness {
     fake_bin: PathBuf,
     fake_systemd: PathBuf,
+    fake_systemd_service: PathBuf,
     systemctl_log: PathBuf,
 }
 
@@ -272,9 +376,15 @@ impl HookHarness {
     fn new(root: &Path) -> Self {
         let fake_bin = root.join("bin");
         let fake_systemd = root.join("run-systemd-system");
+        let fake_systemd_service = root.join("ah-fs-snapshots-daemon.service");
         let systemctl_log = root.join("systemctl.log");
         fs::create_dir_all(&fake_bin).expect("create fake bin");
         fs::create_dir_all(&fake_systemd).expect("create fake systemd runtime");
+        fs::write(
+            &fake_systemd_service,
+            "[Service]\nExecStart=/usr/bin/ah-fs-snapshots-daemon\n",
+        )
+        .expect("create fake systemd service");
         fs::write(&systemctl_log, "").expect("create systemctl log");
         write_executable(
             fake_bin.join("systemctl"),
@@ -283,6 +393,7 @@ impl HookHarness {
         Self {
             fake_bin,
             fake_systemd,
+            fake_systemd_service,
             systemctl_log,
         }
     }
@@ -347,6 +458,24 @@ fn stage_native_package_source(root: &Path, version: &str, marker: &str, log: &m
     .expect("write ah-lib marker");
 }
 
+fn stage_native_ai_tools_package_source(root: &Path, version: &str, marker: &str) {
+    let source = root.join("pkg").join(version);
+    fs::create_dir_all(source.join("bin")).expect("create AI tools package bin");
+    fs::create_dir_all(source.join("lib/agent-harbor/claude-code-acp"))
+        .expect("create claude-code-acp lib tree");
+    for tool in ["codex", "codex-acp", "claude-code-acp"] {
+        write_executable(
+            source.join("bin").join(tool),
+            &format!("printf '{tool}:{marker}\\n'\n"),
+        );
+    }
+    fs::write(
+        source.join("lib/agent-harbor/claude-code-acp/package-marker"),
+        format!("{marker}-claude-code-acp\n"),
+    )
+    .expect("write claude-code-acp marker");
+}
+
 fn run_postinstall(harness: &HookHarness, root: &Path, version: &str, log: &mut TestLog) {
     run_hook(
         &repo_root().join("packaging/nfpm/scripts/postinstall.sh"),
@@ -391,6 +520,10 @@ fn run_hook(
         )
         .env("SYSTEMCTL_LOG", &harness.systemctl_log)
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &harness.fake_systemd)
+        .env(
+            "AH_NFPM_SYSTEMD_SERVICE_FILE",
+            &harness.fake_systemd_service,
+        )
         .env("AH_PACKAGE_SOURCE_ROOT", root.join("pkg"))
         .env("AH_ACTIVATION_STORE", root.join("store"))
         .env(
