@@ -1,0 +1,512 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+
+VERSION_N=${AH_RPM_ROLLBACK_UPGRADE_VERSION_N:-0.0.100}
+VERSION_N_PLUS_ONE=${AH_RPM_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.101}
+
+EVIDENCE_DIR=/evidence
+PACKAGES_DIR=/packages
+ROOT=/tmp/ah-native-linux-rpm-rollback-upgrade
+HOME_DIR="$ROOT/home"
+STATE_DIR="$ROOT/state"
+RUNTIME_DIR="$ROOT/runtime"
+WORK_DIR="$ROOT/work"
+AH_HOME="$STATE_DIR/agent-harbor"
+ACTIVATION_STORE=/var/lib/agent-harbor
+PID_FILE="$AH_HOME/daemon.pid"
+CONTROL_SOCK="$RUNTIME_DIR/agentharbor/daemon.sock"
+TASK_MANAGER_SOCK="$RUNTIME_DIR/agentharbor/task-manager.sock"
+OLD_SESSION_SOCK="$RUNTIME_DIR/old-runner.session.sock"
+POST_FAILURE_SESSION_SOCK="$RUNTIME_DIR/post-failure-runner.session.sock"
+NEW_SESSION_SOCK="$RUNTIME_DIR/new-runner.session.sock"
+OLD_MANIFEST="$EVIDENCE_DIR/old-runner.manifest.json"
+POST_FAILURE_MANIFEST="$EVIDENCE_DIR/post-failure-runner.manifest.json"
+NEW_MANIFEST="$EVIDENCE_DIR/new-runner.manifest.json"
+OLD_STOP="$WORK_DIR/old.stop"
+POST_FAILURE_STOP="$WORK_DIR/post-failure.stop"
+NEW_STOP="$WORK_DIR/new.stop"
+
+mkdir -p \
+  "$EVIDENCE_DIR" \
+  "$HOME_DIR" \
+  "$STATE_DIR" \
+  "$RUNTIME_DIR/agentharbor" \
+  "$WORK_DIR" \
+  "$AH_HOME"
+chmod 700 "$HOME_DIR" "$RUNTIME_DIR" "$AH_HOME" 2>/dev/null || true
+
+export HOME="$HOME_DIR"
+export XDG_STATE_HOME="$STATE_DIR"
+export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+export AH_HOME
+export AH_ACTIVATION_STORE="$ACTIVATION_STORE"
+export USER=root
+export LOGNAME=root
+
+old_runner_launcher_pid=
+post_failure_runner_launcher_pid=
+new_runner_launcher_pid=
+daemon_pid_before=
+daemon_pid_after=
+faulted_dnf_status=
+rpm_recorded_n_plus_one_after_fault=false
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+run_logged() {
+  local label=$1
+  shift
+  "$@" >"$EVIDENCE_DIR/${label}.stdout.log" 2>"$EVIDENCE_DIR/${label}.stderr.log"
+}
+
+copy_package_logs() {
+  local label=${1:-final}
+  local log_file
+  for log_file in /var/log/dnf.log /var/log/dnf.rpm.log /var/log/hawkey.log /var/log/yum.log; do
+    if [ -f "$log_file" ]; then
+      cp "$log_file" "$EVIDENCE_DIR/${label}-$(basename "$log_file")" 2>/dev/null || true
+    fi
+  done
+}
+
+rpm_query_all() {
+  rpm -qa 'agent-harbor-*' --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n'
+}
+
+copy_evidence_snapshot() {
+  local label=${1:-final}
+  cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current-${label}.json" 2>/dev/null || true
+  cp "$PID_FILE" "$EVIDENCE_DIR/daemon-${label}.pid.json" 2>/dev/null || true
+  run_logged "rpm-query-${label}" rpm_query_all || true
+  if [ -d "$ACTIVATION_STORE/live-references" ]; then
+    mkdir -p "$EVIDENCE_DIR/live-references-${label}"
+    cp "$ACTIVATION_STORE"/live-references/*.json "$EVIDENCE_DIR/live-references-${label}/" 2>/dev/null || true
+  fi
+  find "$ACTIVATION_STORE" -maxdepth 3 -mindepth 1 -print >"$EVIDENCE_DIR/activation-store-${label}.tree" 2>/dev/null || true
+  copy_package_logs "$label"
+}
+
+cleanup() {
+  set +e
+  touch "$OLD_STOP" "$POST_FAILURE_STOP" "$NEW_STOP"
+  [ -n "${old_runner_launcher_pid:-}" ] && wait "$old_runner_launcher_pid" 2>/dev/null
+  [ -n "${post_failure_runner_launcher_pid:-}" ] && wait "$post_failure_runner_launcher_pid" 2>/dev/null
+  [ -n "${new_runner_launcher_pid:-}" ] && wait "$new_runner_launcher_pid" 2>/dev/null
+  if [ -f "$PID_FILE" ]; then
+    daemon_pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
+    [ -n "$daemon_pid" ] && kill "$daemon_pid" 2>/dev/null
+  fi
+  [ -n "${daemon_pid_before:-}" ] && kill "$daemon_pid_before" 2>/dev/null
+  [ -n "${daemon_pid_after:-}" ] && kill "$daemon_pid_after" 2>/dev/null
+  copy_evidence_snapshot final
+}
+trap cleanup EXIT
+
+assert_file() {
+  local path=$1
+  [ -f "$path" ] || fail "expected file $path"
+}
+
+assert_dir() {
+  local path=$1
+  [ -d "$path" ] || fail "expected directory $path"
+}
+
+assert_no_dir() {
+  local path=$1
+  [ ! -d "$path" ] || fail "expected directory to be removed: $path"
+}
+
+wait_for_path() {
+  local path=$1
+  local timeout=${2:-30}
+  local waited=0
+  while [ "$waited" -lt "$timeout" ]; do
+    [ -e "$path" ] && return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  fail "timed out waiting for $path"
+}
+
+wait_for_json_root() {
+  local file=$1
+  local version=$2
+  local timeout=${3:-30}
+  local expected_root="$ACTIVATION_STORE/versions/$version"
+  local waited=0
+  while [ "$waited" -lt "$timeout" ]; do
+    if [ -f "$file" ] &&
+      jq -e --arg version "$version" --arg root "$expected_root" \
+        '.root == $root and .source.activation_store_version.version == $version' \
+        "$file" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  cp "$file" "$EVIDENCE_DIR/failed-$(basename "$file")" 2>/dev/null || true
+  fail "$file did not point at managed version $version"
+}
+
+wait_for_manifest_root() {
+  local manifest=$1
+  local version=$2
+  local timeout=${3:-30}
+  local expected_root="$ACTIVATION_STORE/versions/$version"
+  local waited=0
+  while [ "$waited" -lt "$timeout" ]; do
+    if [ -f "$manifest" ] &&
+      jq -e --arg root "$expected_root" '.payload_root == $root' "$manifest" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  cp "$manifest" "$EVIDENCE_DIR/failed-$(basename "$manifest")" 2>/dev/null || true
+  fail "$manifest did not record payload root $expected_root"
+}
+
+wait_for_daemon_version() {
+  local version=$1
+  local previous_pid=${2:-}
+  local timeout=${3:-45}
+  local waited=0
+  while [ "$waited" -lt "$timeout" ]; do
+    if [ -f "$PID_FILE" ]; then
+      local pid pid_version
+      pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
+      pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+      if [ -n "$pid" ] &&
+        [ "$pid_version" = "$version" ] &&
+        { [ -z "$previous_pid" ] || [ "$pid" != "$previous_pid" ]; } &&
+        kill -0 "$pid" 2>/dev/null; then
+        printf '%s\n' "$pid"
+        return 0
+      fi
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  cp "$PID_FILE" "$EVIDENCE_DIR/failed-daemon.pid.json" 2>/dev/null || true
+  fail "timed out waiting for daemon version $version"
+}
+
+assert_proc_exe_under_version() {
+  local pid=$1
+  local version=$2
+  local label=$3
+  local exe
+  exe=$(readlink -f "/proc/$pid/exe") || fail "$label pid $pid has no /proc exe"
+  printf '%s\n' "$exe" >"$EVIDENCE_DIR/${label}.proc-exe.txt"
+  case "$exe" in
+  "$ACTIVATION_STORE/versions/$version/"*) ;;
+  *)
+    fail "$label pid $pid executes $exe, expected under $ACTIVATION_STORE/versions/$version"
+    ;;
+  esac
+}
+
+assert_daemon_still_old_after_failed_upgrade() {
+  local pid pid_version
+  pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
+  pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+  printf 'expected_old_pid=%s\nactual_pid=%s\nactual_version=%s\n' \
+    "$daemon_pid_before" "$pid" "$pid_version" >"$EVIDENCE_DIR/daemon-after-failed-upgrade.txt"
+  [ "$pid" = "$daemon_pid_before" ] || fail "failed upgrade changed daemon pid from $daemon_pid_before to $pid"
+  [ "$pid_version" = "$VERSION_N" ] || fail "failed upgrade changed daemon version to $pid_version"
+  kill -0 "$pid" 2>/dev/null || fail "old daemon pid $pid is not live after failed upgrade"
+  assert_proc_exe_under_version "$pid" "$VERSION_N" daemon-after-failed-upgrade
+}
+
+assert_live_reference_for_runner() {
+  local version=$1
+  local session_id=$2
+  jq -e --arg version "$version" --arg session_id "$session_id" \
+    'select(.kind == "runner" and .runtime_root.root == ("/var/lib/agent-harbor/versions/" + $version) and .metadata.session_id == $session_id)' \
+    "$ACTIVATION_STORE"/live-references/*.json >/dev/null ||
+    fail "missing runner live reference for $session_id on version $version"
+}
+
+rpm_installed_version() {
+  local package=$1
+  rpm -q --qf '%{VERSION}\n' "$package" 2>/dev/null || true
+}
+
+assert_rpm_installed_version() {
+  local package=$1
+  local version=$2
+  local installed
+  installed=$(rpm_installed_version "$package")
+  printf '%s\n' "$installed" >"$EVIDENCE_DIR/${package}-installed-${version}.txt"
+  [ "$installed" = "$version" ] || fail "$package is installed at $installed, expected $version"
+}
+
+assert_scriptlet_failure_evidence() {
+  local output="$EVIDENCE_DIR/rpm-upgrade-fault.expected-error-lines.log"
+  local found=0
+  local file
+  : >"$output"
+  for file in \
+    "$EVIDENCE_DIR/dnf-upgrade-fault.stdout.log" \
+    "$EVIDENCE_DIR/dnf-upgrade-fault.stderr.log" \
+    "$EVIDENCE_DIR/after-fault-command-dnf.log" \
+    "$EVIDENCE_DIR/after-fault-command-dnf.rpm.log" \
+    "$EVIDENCE_DIR/after-fault-command-hawkey.log"; do
+    if [ -f "$file" ] &&
+      grep -E 'before-adoption|fault injection|scriptlet|POSTIN|%post|exit status|Error in post|Non-fatal POSTIN' "$file" >>"$output"; then
+      found=1
+    fi
+  done
+  [ "$found" -eq 1 ] || fail "faulted dnf upgrade did not expose scriptlet or activation fault evidence"
+}
+
+dnf_install_version() {
+  local version=$1
+  run_logged "dnf-install-$version" \
+    env \
+    AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+    AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+    dnf install -y \
+    "$PACKAGES_DIR/$version"/agent-harbor-fs-*.rpm \
+    "$PACKAGES_DIR/$version"/agent-harbor-cli-*.rpm
+}
+
+dnf_upgrade_with_fault() {
+  set +e
+  env \
+    AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+    AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+    AH_DAEMON_UPGRADE_FAULT=before-adoption \
+    dnf install -y \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm \
+    >"$EVIDENCE_DIR/dnf-upgrade-fault.stdout.log" \
+    2>"$EVIDENCE_DIR/dnf-upgrade-fault.stderr.log"
+  faulted_dnf_status=$?
+  set -e
+  printf '%s\n' "$faulted_dnf_status" >"$EVIDENCE_DIR/dnf-upgrade-fault.status"
+  copy_package_logs after-fault-command
+  rpm_query_all >"$EVIDENCE_DIR/rpm-query-after-fault-command.txt" 2>&1 || true
+  assert_scriptlet_failure_evidence
+
+  local fs_version cli_version
+  fs_version=$(rpm_installed_version agent-harbor-fs)
+  cli_version=$(rpm_installed_version agent-harbor-cli)
+  {
+    printf 'dnf_status=%s\n' "$faulted_dnf_status"
+    printf 'agent_harbor_fs_version=%s\n' "$fs_version"
+    printf 'agent_harbor_cli_version=%s\n' "$cli_version"
+  } >"$EVIDENCE_DIR/rpm-fault-transaction-result.txt"
+
+  if [ "$fs_version" = "$VERSION_N_PLUS_ONE" ] && [ "$cli_version" = "$VERSION_N_PLUS_ONE" ]; then
+    rpm_recorded_n_plus_one_after_fault=true
+    printf 'true\n' >"$EVIDENCE_DIR/rpm-recorded-n-plus-one-after-fault.txt"
+  else
+    rpm_recorded_n_plus_one_after_fault=false
+    printf 'false\n' >"$EVIDENCE_DIR/rpm-recorded-n-plus-one-after-fault.txt"
+    [ "$faulted_dnf_status" -ne 0 ] ||
+      fail "faulted dnf exited 0 but rpm did not record both packages at $VERSION_N_PLUS_ONE"
+  fi
+
+  if [ "$faulted_dnf_status" -ne 0 ]; then
+    printf 'true\n' >"$EVIDENCE_DIR/dnf-fault-exited-nonzero.txt"
+  else
+    printf 'false\n' >"$EVIDENCE_DIR/dnf-fault-exited-nonzero.txt"
+  fi
+}
+
+rpm_repair_after_fault() {
+  run_logged rpm-replacepkgs-after-fault \
+    env \
+    AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+    AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+    rpm -Uvh --replacepkgs \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm
+  copy_package_logs after-repair-command
+}
+
+start_daemon() {
+  local version=$1
+  /usr/bin/ah daemon serve \
+    --pid-file "$PID_FILE" \
+    --control-sock "$CONTROL_SOCK" \
+    --task-manager-sock "$TASK_MANAGER_SOCK" \
+    --no-rest \
+    --no-acp \
+    >"$EVIDENCE_DIR/daemon-$version.stdout.log" \
+    2>"$EVIDENCE_DIR/daemon-$version.stderr.log" &
+}
+
+start_runner() {
+  local version=$1
+  local label=$2
+  local session_id=$3
+  local session_sock=$4
+  local manifest=$5
+  local stop_file=$6
+  local script
+  script="printf '$label:pre\n'; while [ ! -f '$stop_file' ]; do printf '$label:tick\n'; sleep 1; done; printf '$label:post\n'"
+
+  /usr/bin/ah agent record \
+    --headless \
+    --passthrough \
+    --session-id "$session_id" \
+    --task-manager-socket "$TASK_MANAGER_SOCK" \
+    --session-socket "$session_sock" \
+    --runner-manifest "$manifest" \
+    --out-file "$EVIDENCE_DIR/$label.ahr" \
+    -- \
+    /bin/bash -lc "$script" \
+    >"$EVIDENCE_DIR/$label-runner.stdout.log" \
+    2>"$EVIDENCE_DIR/$label-runner.stderr.log" &
+}
+
+cleanup_old_version_expect_refusal() {
+  set +e
+  /usr/bin/ah daemon cleanup-installed-version \
+    --storage-mode managed \
+    --version-id "$VERSION_N" \
+    --activation-store "$ACTIVATION_STORE" \
+    >"$EVIDENCE_DIR/cleanup-refusal.stdout.log" \
+    2>"$EVIDENCE_DIR/cleanup-refusal.stderr.log"
+  local status=$?
+  set -e
+  printf '%s\n' "$status" >"$EVIDENCE_DIR/cleanup-refusal.status"
+  [ "$status" -ne 0 ] || fail "cleanup unexpectedly succeeded while old runners were live"
+  grep -q 'refusing to clean installed version root' "$EVIDENCE_DIR/cleanup-refusal.stderr.log" ||
+    fail "cleanup refusal did not report installed-version root"
+  grep -q 'kind: runner' "$EVIDENCE_DIR/cleanup-refusal.stderr.log" ||
+    fail "cleanup refusal did not report runner blocker"
+  grep -q "$ACTIVATION_STORE/versions/$VERSION_N" "$EVIDENCE_DIR/cleanup-refusal.stderr.log" ||
+    fail "cleanup refusal did not report old version root"
+}
+
+cleanup_old_version_expect_success() {
+  run_logged cleanup-success \
+    /usr/bin/ah daemon cleanup-installed-version \
+    --storage-mode managed \
+    --version-id "$VERSION_N" \
+    --activation-store "$ACTIVATION_STORE"
+  grep -q "removed managed installed version $VERSION_N" "$EVIDENCE_DIR/cleanup-success.stdout.log" ||
+    fail "cleanup success output did not report removed version $VERSION_N"
+}
+
+printf 'version_n=%s\nversion_n_plus_one=%s\n' "$VERSION_N" "$VERSION_N_PLUS_ONE" >"$EVIDENCE_DIR/versions.txt"
+
+run_logged dnf-prereqs dnf install -y jq procps-ng ca-certificates
+copy_evidence_snapshot before-install
+
+dnf_install_version "$VERSION_N"
+wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
+assert_rpm_installed_version agent-harbor-fs "$VERSION_N"
+assert_rpm_installed_version agent-harbor-cli "$VERSION_N"
+assert_file /usr/bin/ah
+assert_dir "$ACTIVATION_STORE/versions/$VERSION_N"
+assert_file "$ACTIVATION_STORE/versions/$VERSION_N/bin/ah"
+run_logged ah-version-n /usr/bin/ah --version
+copy_evidence_snapshot after-install-n
+
+start_daemon "$VERSION_N"
+daemon_pid_before=$(wait_for_daemon_version "$VERSION_N")
+wait_for_path "$TASK_MANAGER_SOCK" 30
+assert_proc_exe_under_version "$daemon_pid_before" "$VERSION_N" daemon-before-upgrade
+
+start_runner "$VERSION_N" old old-rpm-rollback-session "$OLD_SESSION_SOCK" "$OLD_MANIFEST" "$OLD_STOP"
+old_runner_launcher_pid=$!
+wait_for_manifest_root "$OLD_MANIFEST" "$VERSION_N"
+old_runner_pid=$(jq -r '.pid' "$OLD_MANIFEST")
+kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid is not live before failed upgrade"
+assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-runner-before-failed-upgrade
+assert_live_reference_for_runner "$VERSION_N" old-rpm-rollback-session
+
+dnf_upgrade_with_fault
+copy_evidence_snapshot after-failed-upgrade
+wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
+assert_daemon_still_old_after_failed_upgrade
+kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid died during failed dnf upgrade"
+assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-runner-after-failed-upgrade
+assert_live_reference_for_runner "$VERSION_N" old-rpm-rollback-session
+
+start_runner "$VERSION_N" post-failure post-failure-rpm-rollback-session "$POST_FAILURE_SESSION_SOCK" "$POST_FAILURE_MANIFEST" "$POST_FAILURE_STOP"
+post_failure_runner_launcher_pid=$!
+wait_for_manifest_root "$POST_FAILURE_MANIFEST" "$VERSION_N"
+post_failure_runner_pid=$(jq -r '.pid' "$POST_FAILURE_MANIFEST")
+kill -0 "$post_failure_runner_pid" 2>/dev/null || fail "post-failure runner pid $post_failure_runner_pid is not live"
+assert_proc_exe_under_version "$post_failure_runner_pid" "$VERSION_N" post-failure-runner-before-repair
+assert_live_reference_for_runner "$VERSION_N" post-failure-rpm-rollback-session
+
+rpm_repair_after_fault
+assert_rpm_installed_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
+assert_rpm_installed_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
+wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
+daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_before")
+[ "$daemon_pid_after" != "$daemon_pid_before" ] || fail "daemon PID did not advance after rpm repair"
+assert_proc_exe_under_version "$daemon_pid_after" "$VERSION_N_PLUS_ONE" daemon-after-repair
+copy_evidence_snapshot after-repair
+
+kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid died during repair"
+kill -0 "$post_failure_runner_pid" 2>/dev/null || fail "post-failure runner pid $post_failure_runner_pid died during repair"
+assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-runner-after-repair
+assert_proc_exe_under_version "$post_failure_runner_pid" "$VERSION_N" post-failure-runner-after-repair
+assert_live_reference_for_runner "$VERSION_N" old-rpm-rollback-session
+assert_live_reference_for_runner "$VERSION_N" post-failure-rpm-rollback-session
+
+start_runner "$VERSION_N_PLUS_ONE" new new-rpm-rollback-session "$NEW_SESSION_SOCK" "$NEW_MANIFEST" "$NEW_STOP"
+new_runner_launcher_pid=$!
+wait_for_manifest_root "$NEW_MANIFEST" "$VERSION_N_PLUS_ONE"
+new_runner_pid=$(jq -r '.pid' "$NEW_MANIFEST")
+kill -0 "$new_runner_pid" 2>/dev/null || fail "new runner pid $new_runner_pid is not live"
+assert_proc_exe_under_version "$new_runner_pid" "$VERSION_N_PLUS_ONE" new-runner-after-repair
+assert_live_reference_for_runner "$VERSION_N_PLUS_ONE" new-rpm-rollback-session
+
+cleanup_old_version_expect_refusal
+
+touch "$OLD_STOP" "$POST_FAILURE_STOP"
+wait "$old_runner_launcher_pid"
+old_runner_launcher_pid=
+wait "$post_failure_runner_launcher_pid"
+post_failure_runner_launcher_pid=
+
+cleanup_old_version_expect_success
+assert_no_dir "$ACTIVATION_STORE/versions/$VERSION_N"
+assert_dir "$ACTIVATION_STORE/versions/$VERSION_N_PLUS_ONE"
+wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
+kill -0 "$new_runner_pid" 2>/dev/null || fail "new runner died before final assertions"
+
+cat >"$EVIDENCE_DIR/assertions.json" <<EOF
+{
+  "rpm_rollback_upgrade_used_dnf_for_faulted_attempt": true,
+  "rpm_rollback_upgrade_used_rpm_replacepkgs_for_repair": true,
+  "version_n": "$VERSION_N",
+  "version_n_plus_one": "$VERSION_N_PLUS_ONE",
+  "fault": "before-adoption",
+  "faulted_dnf_status": $faulted_dnf_status,
+  "rpm_recorded_n_plus_one_after_fault": $rpm_recorded_n_plus_one_after_fault,
+  "scriptlet_failure_evidence_recorded": true,
+  "current_metadata_stayed_on_n_after_fault": true,
+  "daemon_pid_after_fault": $daemon_pid_before,
+  "daemon_pid_unchanged_after_fault": true,
+  "old_runner_survived_faulted_dnf_upgrade": true,
+  "post_failure_runner_payload_root": "$ACTIVATION_STORE/versions/$VERSION_N",
+  "rpm_replacepkgs_repair_succeeded": true,
+  "current_metadata_advanced_to_n_plus_one_after_repair": true,
+  "daemon_pid_before": $daemon_pid_before,
+  "daemon_pid_after": $daemon_pid_after,
+  "daemon_handoff_observed_after_repair": true,
+  "old_n_runners_survived_repair": true,
+  "new_runner_payload_root": "$ACTIVATION_STORE/versions/$VERSION_N_PLUS_ONE",
+  "cleanup_refused_live_old_runners": true,
+  "cleanup_removed_old_after_runners_exit": true
+}
+EOF
+
+copy_evidence_snapshot final-pass
+printf 'RPM package-manager rollback upgrade assertions passed\n'

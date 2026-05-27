@@ -531,6 +531,10 @@ test-native-linux-deb-ai-tools-upgrade:
 test-native-linux-rpm-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-upgrade-test.sh
 
+# Run the Docker-backed RPM/dnf package-manager rollback fault-injection proof.
+test-native-linux-rpm-rollback-upgrade:
+    ./tests/native-linux-package-upgrade/run-rpm-rollback-upgrade-test.sh
+
 # Run the Docker-backed RPM/dnf package-manager upgrade proof for native AI tools.
 test-native-linux-rpm-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-ai-tools-upgrade-test.sh

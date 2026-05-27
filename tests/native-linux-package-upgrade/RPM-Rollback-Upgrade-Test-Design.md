@@ -1,0 +1,104 @@
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+cspell:words replacepkgs
+-->
+
+# RPM Rollback Upgrade Test Design
+
+## Scope
+
+This proof is the RPM/dnf package-manager rollback slice for installed-version
+activation. It builds real `agent-harbor-fs` and `agent-harbor-cli` RPM
+packages for versions N and N+1 with the production nFPM manifests, production
+post-install and pre-remove package lifecycle hooks, the production stable
+launcher, and real portable Nix binaries.
+
+The guest runs in a Fedora-family Docker container. It installs version N and
+attempts the faulted N+1 upgrade with `dnf`, so dependency resolution and the
+initial transaction use the normal Fedora package manager path.
+
+## RPM Fault Semantics
+
+The faulted upgrade runs:
+
+```text
+env AH_DAEMON_UPGRADE_FAULT=before-adoption dnf install ...
+```
+
+The nFPM RPM postinstall script inherits that environment and invokes
+`ah daemon activate-installed-version`. The activation command starts the
+successor daemon and fails during pre-drain runner adoption validation before
+publishing the N+1 current pointer.
+
+RPM/dnf scriptlet failures are not treated like DEB half-configured packages.
+There is no `dpkg --audit` equivalent state for this proof to expect. In the
+Fedora 40 proof run, `dnf` printed `Complete!`, exited 0, reported a `%post`
+scriptlet error for the `agent-harbor-cli` RPM package, and the RPM database recorded
+both `agent-harbor-fs` and `agent-harbor-cli` at N+1. That is the behavior the
+driver preserves instead of hiding: it records the actual `dnf` exit status,
+the `dnf`/`rpm` logs, and `rpm -q` evidence after the fault. If a future
+Fedora/dnf/rpm combination exits nonzero for the same scriptlet failure, the
+test records and asserts the nonzero status. If RPM records N+1 despite the
+postinstall failure, the test requires explicit scriptlet/fault evidence while
+still proving that Agent Harbor activation state stayed on N.
+
+## Repair Path
+
+After the fault is cleared, the repair uses:
+
+```text
+rpm -Uvh --replacepkgs <N+1 RPM package files>
+```
+
+This is package-manager-level repair, not a direct script invocation. It
+consumes the same N+1 RPM artifacts and reruns their RPM scriptlets even if the
+same version is already recorded in the RPM database. The proof uses `rpm`
+directly for repair because the desired operation is specifically "rerun the
+installed package scriptlets from these local RPM artifacts"; repository-backed
+`dnf reinstall` is not required for the local-file proof and can add unrelated
+repository/source ambiguity.
+
+## Assertions
+
+The proof records and verifies:
+
+- Version N installs through dnf and publishes current metadata for N.
+- A real packaged daemon runs from N.
+- A long-running real packaged `ah agent record` runner runs from N.
+- The faulted N+1 dnf transaction exposes the actual RPM result: nonzero dnf
+  status when that is how the platform reports it, or an N+1 RPM database entry
+  with scriptlet-failure evidence when rpm records the package.
+- After the fault, current metadata still points at N, the daemon PID remains
+  the old N daemon, the old N runner is still live, and a new
+  `/usr/bin/ah agent record` runner still resolves to N.
+- `rpm -Uvh --replacepkgs` without the fault completes postinstall repair,
+  advances current metadata to N+1, and hands the daemon to an N+1 process.
+- Old N runners survive the repair; new runners launched after repair use N+1.
+- Managed cleanup refuses N while old N runners are live and removes N after
+  those runners exit.
+
+## Evidence Layout
+
+Every run writes a unique directory:
+
+```text
+target/test-logs/native-linux-rpm-rollback-upgrade/<run-id>/
+```
+
+The evidence includes package build logs, expanded nFPM configs, dnf/rpm logs,
+the faulted dnf exit status, package query evidence before install, after
+install, after fault, and after repair, activation-store current metadata
+snapshots, daemon PID snapshots, runner manifests, `/proc/<pid>/exe` captures,
+live-reference snapshots, cleanup refusal/success logs, package query output,
+and `assertions.json` naming the rollback facts.
+
+## Non-Goals
+
+This proof is intentionally limited to RPM packages installed with dnf and
+repaired with rpm inside a Docker Linux guest. It does not claim DEB/apt, APK,
+Pacman, AI-tools split-package rollback, AppImage, portable tarball rollback,
+Incus or VM restore behavior, macOS, Windows, real-adapter package-manager
+sessions, post-takeover publication failure injection, or full release-gate
+coverage.

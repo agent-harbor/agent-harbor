@@ -27,10 +27,11 @@ The matrix covers:
 The Linux-only matrix is an implemented slice of M6, not the full M6
 container/VM package matrix. Incus system-container coverage, prepared VM lease
 pools, macOS, Windows, real third-party adapter sessions with a mocked LLM
-server, AppImage/tarball coverage, non-DEB package-manager rollback fault
-injection, broader package-manager/container/VM rollback coverage, and full
-release gates remain outstanding. The DEB/apt rollback proof is a separate
-target, not part of this matrix runner.
+server, AppImage/tarball coverage, APK/Pacman package-manager rollback fault
+injection, AI-tools rollback fault injection, broader
+package-manager/container/VM rollback coverage, and full release gates remain
+outstanding. The DEB/apt and RPM/dnf rollback proofs are separate targets, not
+part of this matrix runner.
 
 ## Real Versus Mocked Behavior
 
@@ -109,7 +110,8 @@ following work remains:
   helper-process evidence.
 - Mocked-LLM multi-session tests that use real third-party ACP adapters.
 - AppImage and portable tarball activation coverage.
-- Non-DEB package-manager rollback fault injection and broader
-  package-manager/container/VM successor-daemon fault injection.
+- APK/Pacman package-manager rollback fault injection, AI-tools rollback fault
+  injection, and broader package-manager/container/VM successor-daemon fault
+  injection.
 - Final release gates that require every supported package family to have
   passing container-backed or VM-backed upgrade evidence.

@@ -750,6 +750,37 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let rpm_rollback = m6_verifications
+        .get("container_native_linux_rpm_rollback_upgrade_preserves_old_generation")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the RPM/dnf package-manager rollback proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        rpm_rollback.status,
+        "completed",
+        "RPM/dnf rollback proof must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`agent-harbor-fs`",
+        "`agent-harbor-cli`",
+        "`AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+        "`rpm -Uvh --replacepkgs`",
+        "new post-failure `/usr/bin/ah` runner",
+        "whether dnf exits nonzero or rpm records N+1",
+        "cleanup refuses N until old runners exit",
+    ] {
+        assert!(
+            rpm_rollback.description.contains(term),
+            "RPM/dnf rollback proof must mention `{term}`; description={:?}; {}",
+            rpm_rollback.description,
+            log.failure_hint()
+        );
+    }
+
     let broad_prepared_guest_gate = m6_verifications
         .get("prepared_guest_runs_start_from_base_artifact_and_cleanup")
         .unwrap_or_else(|| {
@@ -791,7 +822,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "rollback",
             "full release gates",
             "Decoded real third-party adapter session events with mocked LLM",
-            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, package-manager rollback, or full release gates",
+            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, APK/Pacman/AI-tools rollback package-manager fault injection, or full release gates",
         ],
         &log,
     );
