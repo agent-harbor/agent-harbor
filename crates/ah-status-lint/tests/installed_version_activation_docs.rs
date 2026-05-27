@@ -750,6 +750,38 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let deb_ai_tools_rollback = m6_verifications
+        .get("container_native_linux_deb_ai_tools_rollback_upgrade_preserves_installed_version")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the DEB/apt AI-tools package-manager rollback proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        deb_ai_tools_rollback.status,
+        "completed",
+        "DEB/apt AI-tools rollback proof must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`agent-harbor-ai-tools`",
+        "deterministic shell payload fixtures",
+        "`/usr/bin/codex --hold ...`",
+        "`AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+        "`dpkg --configure -a`",
+        "actual dpkg configure ordering",
+        "new post-failure `/usr/bin/codex` invocation",
+        "cleanup refuses N until old AI-tool runners exit",
+    ] {
+        assert!(
+            deb_ai_tools_rollback.description.contains(term),
+            "DEB/apt AI-tools rollback proof must mention `{term}`; description={:?}; {}",
+            deb_ai_tools_rollback.description,
+            log.failure_hint()
+        );
+    }
+
     let rpm_rollback = m6_verifications
         .get("container_native_linux_rpm_rollback_upgrade_preserves_old_generation")
         .unwrap_or_else(|| {
@@ -883,8 +915,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "AppImage",
             "rollback",
             "full release gates",
+            "remaining RPM/APK/Pacman AI-tools rollback package-manager fault injection",
             "Decoded real third-party adapter session events with mocked LLM",
-            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, AI-tools rollback package-manager fault injection, or full release gates",
+            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, DEB/apt AI-tools rollback, remaining RPM/APK/Pacman AI-tools rollback package-manager fault injection, or full release gates",
         ],
         &log,
     );

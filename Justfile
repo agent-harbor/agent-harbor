@@ -527,6 +527,10 @@ test-native-linux-deb-rollback-upgrade:
 test-native-linux-deb-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-ai-tools-upgrade-test.sh
 
+# Run the Docker-backed DEB/apt rollback fault-injection proof for native AI tools.
+test-native-linux-deb-ai-tools-rollback-upgrade:
+    ./tests/native-linux-package-upgrade/run-deb-ai-tools-rollback-upgrade-test.sh
+
 # Run the Docker-backed RPM/dnf package-manager upgrade proof for M3.
 test-native-linux-rpm-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-upgrade-test.sh
