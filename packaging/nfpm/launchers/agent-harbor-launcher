@@ -13,26 +13,52 @@ set -eu
 tool="$(basename "$0")"
 store="${AH_ACTIVATION_STORE:-/var/lib/agent-harbor}"
 
-if [ -x "${store}/current/bin/${tool}" ]; then
-  exec "${store}/current/bin/${tool}" "$@"
-fi
+json_string_field() {
+  field="$1"
+  file="$2"
+  sed -n "s/.*\"${field}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+    "$file" | head -n 1
+}
+
+physical_dir() {
+  dir="$1"
+  if [ -d "$dir" ]; then
+    (cd "$dir" 2>/dev/null && pwd -P) || true
+  fi
+}
+
+exec_payload() {
+  runtime_root="$1"
+  payload="$2"
+  shift 2
+
+  export AH_ACTIVATION_STORE="$store"
+  export AH_RUNTIME_ROOT="$runtime_root"
+  if [ "${AH_RUNTIME_ROOT_CHANNEL+x}" != "x" ]; then
+    AH_RUNTIME_ROOT_CHANNEL="native-linux"
+  fi
+  export AH_RUNTIME_ROOT_CHANNEL
+  AH_RUNTIME_VERSION="$(basename "$runtime_root")"
+  export AH_RUNTIME_VERSION
+
+  exec "$payload" "$@"
+}
 
 if [ -f "${store}/current.json" ]; then
-  current_root="$(
-    sed -n 's/.*"root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-      "${store}/current.json" | head -n 1
-  )"
+  current_root="$(json_string_field root "${store}/current.json")"
   if [ -n "${current_root:-}" ] && [ -x "${current_root}/bin/${tool}" ]; then
-    exec "${current_root}/bin/${tool}" "$@"
+    exec_payload "$current_root" "${current_root}/bin/${tool}" "$@"
   fi
 
-  current_version="$(
-    sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-      "${store}/current.json" | head -n 1
-  )"
+  current_version="$(json_string_field version "${store}/current.json")"
   if [ -n "${current_version:-}" ] && [ -x "${store}/versions/${current_version}/bin/${tool}" ]; then
-    exec "${store}/versions/${current_version}/bin/${tool}" "$@"
+    exec_payload "${store}/versions/${current_version}" "${store}/versions/${current_version}/bin/${tool}" "$@"
   fi
+fi
+
+current_physical_root="$(physical_dir "${store}/current")"
+if [ -n "${current_physical_root:-}" ] && [ -x "${current_physical_root}/bin/${tool}" ]; then
+  exec_payload "$current_physical_root" "${current_physical_root}/bin/${tool}" "$@"
 fi
 
 pkg_root="${AH_PACKAGE_SOURCE_ROOT:-/usr/lib/agent-harbor/pkg}"
@@ -43,7 +69,8 @@ latest_payload="$(
 )"
 
 if [ -n "${latest_payload:-}" ]; then
-  exec "$latest_payload" "$@"
+  runtime_root="$(dirname "$(dirname "$latest_payload")")"
+  exec_payload "$runtime_root" "$latest_payload" "$@"
 fi
 
 printf 'agent-harbor launcher: no activated or package payload for %s\n' "$tool" >&2

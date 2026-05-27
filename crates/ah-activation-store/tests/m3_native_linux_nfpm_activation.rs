@@ -53,54 +53,109 @@ fn native_linux_postinstall_stages_and_activates_installed_version() {
 fn native_linux_launcher_resolves_activation_store_current() {
     let mut log = TestLog::new("native_linux_launcher_resolves_activation_store_current");
     let temp = TempDir::new().expect("tempdir");
-    let store = ActivationStore::open(temp.path().join("store")).expect("open activation store");
+    let store_root = temp.path().join("store");
+    let store = ActivationStore::open(&store_root).expect("open activation store");
     let version = VersionId::new("current-version").expect("version");
     let staged = store.stage_version(version.clone()).expect("stage version");
-    write_executable(
-        staged.path().join("bin/ah"),
-        "printf 'activated-current\\n'\n",
-    );
+    write_env_probe_executable(staged.path().join("bin/ah"), "activated-current");
     staged.commit().expect("commit version");
     store.activate_version(&version).expect("activate current");
+    let current_json =
+        fs::read_to_string(store_root.join("current.json")).expect("read current.json");
+    let version_root = store.version_root(&version);
+    let symlink_runtime_root = fs::canonicalize(&version_root).expect("canonicalize version root");
 
     let fallback = temp.path().join("pkg/9999.99.99/bin/ah");
     write_executable(&fallback, "printf 'package-source-fallback\\n'\n");
 
-    let launcher = temp.path().join("ah");
-    fs::copy(
-        repo_root().join("packaging/nfpm/launchers/agent-harbor-launcher"),
-        &launcher,
-    )
-    .expect("copy launcher");
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("chmod launcher");
+    let launcher = copy_nfpm_launcher(temp.path());
 
     let output = Command::new(&launcher)
-        .env("AH_ACTIVATION_STORE", temp.path().join("store"))
+        .env("AH_ACTIVATION_STORE", &store_root)
         .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
         .output()
-        .expect("run launcher through current symlink");
-    write_output(&mut log, "launcher_current_symlink", &output);
-    assert!(output.status.success(), "{}", log.failure_hint());
-    assert_eq!(
-        String::from_utf8(output.stdout).expect("stdout utf8"),
-        "activated-current\n",
-        "{}",
-        log.failure_hint()
+        .expect("run launcher through current.json while current symlink exists");
+    assert_launcher_env_output(
+        &mut log,
+        "launcher_current_json_preferred_over_symlink",
+        &output,
+        &EnvProbeExpectation {
+            payload: "activated-current",
+            activation_store: &store_root,
+            runtime_root: &version_root,
+            runtime_root_channel: "native-linux",
+            runtime_version: version.as_str(),
+        },
     );
 
-    fs::remove_file(temp.path().join("store/current")).expect("remove current symlink");
+    fs::remove_file(store_root.join("current.json")).expect("remove current.json");
     let output = Command::new(&launcher)
-        .env("AH_ACTIVATION_STORE", temp.path().join("store"))
+        .env("AH_ACTIVATION_STORE", &store_root)
+        .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
+        .output()
+        .expect("run launcher through current symlink only");
+    assert_launcher_env_output(
+        &mut log,
+        "launcher_current_symlink_only",
+        &output,
+        &EnvProbeExpectation {
+            payload: "activated-current",
+            activation_store: &store_root,
+            runtime_root: &symlink_runtime_root,
+            runtime_root_channel: "native-linux",
+            runtime_version: version.as_str(),
+        },
+    );
+
+    fs::write(store_root.join("current.json"), current_json).expect("restore current.json");
+    fs::remove_file(store_root.join("current")).expect("remove current symlink");
+    let output = Command::new(&launcher)
+        .env("AH_ACTIVATION_STORE", &store_root)
         .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
         .output()
         .expect("run launcher through current.json root");
-    write_output(&mut log, "launcher_current_json", &output);
-    assert!(output.status.success(), "{}", log.failure_hint());
-    assert_eq!(
-        String::from_utf8(output.stdout).expect("stdout utf8"),
-        "activated-current\n",
-        "{}",
-        log.failure_hint()
+    assert_launcher_env_output(
+        &mut log,
+        "launcher_current_json_only",
+        &output,
+        &EnvProbeExpectation {
+            payload: "activated-current",
+            activation_store: &store_root,
+            runtime_root: &version_root,
+            runtime_root_channel: "native-linux",
+            runtime_version: version.as_str(),
+        },
+    );
+}
+
+#[test]
+fn native_linux_launcher_exports_metadata_for_package_source_fallback() {
+    let mut log =
+        TestLog::new("native_linux_launcher_exports_metadata_for_package_source_fallback");
+    let temp = TempDir::new().expect("tempdir");
+    let store_root = temp.path().join("store");
+    let package_root = temp.path().join("pkg");
+    let payload_root = package_root.join("2026.05.27");
+    write_env_probe_executable(payload_root.join("bin/ah"), "package-source-fallback");
+    let launcher = copy_nfpm_launcher(temp.path());
+
+    let output = Command::new(&launcher)
+        .env("AH_ACTIVATION_STORE", &store_root)
+        .env("AH_PACKAGE_SOURCE_ROOT", &package_root)
+        .env("AH_RUNTIME_ROOT_CHANNEL", "pre-set-channel")
+        .output()
+        .expect("run launcher through package-source fallback");
+    assert_launcher_env_output(
+        &mut log,
+        "launcher_package_source_fallback",
+        &output,
+        &EnvProbeExpectation {
+            payload: "package-source-fallback",
+            activation_store: &store_root,
+            runtime_root: &payload_root,
+            runtime_root_channel: "pre-set-channel",
+            runtime_version: "2026.05.27",
+        },
     );
 }
 
@@ -360,6 +415,66 @@ fn write_executable(path: impl AsRef<Path>, body: &str) {
     fs::create_dir_all(path.parent().expect("executable parent")).expect("create parent");
     fs::write(path, format!("#!/bin/sh\n{body}")).expect("write executable");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+}
+
+fn write_env_probe_executable(path: impl AsRef<Path>, payload: &str) {
+    write_executable(
+        path,
+        &format!(
+            "printf 'payload=%s\\n' '{payload}'\n\
+             printf 'AH_ACTIVATION_STORE=%s\\n' \"$AH_ACTIVATION_STORE\"\n\
+             printf 'AH_RUNTIME_ROOT=%s\\n' \"$AH_RUNTIME_ROOT\"\n\
+             printf 'AH_RUNTIME_ROOT_CHANNEL=%s\\n' \"$AH_RUNTIME_ROOT_CHANNEL\"\n\
+             printf 'AH_RUNTIME_VERSION=%s\\n' \"$AH_RUNTIME_VERSION\"\n"
+        ),
+    );
+}
+
+fn copy_nfpm_launcher(root: &Path) -> PathBuf {
+    let launcher = root.join("ah");
+    fs::copy(
+        repo_root().join("packaging/nfpm/launchers/agent-harbor-launcher"),
+        &launcher,
+    )
+    .expect("copy launcher");
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("chmod launcher");
+    launcher
+}
+
+struct EnvProbeExpectation<'a> {
+    payload: &'a str,
+    activation_store: &'a Path,
+    runtime_root: &'a Path,
+    runtime_root_channel: &'a str,
+    runtime_version: &'a str,
+}
+
+fn assert_launcher_env_output(
+    log: &mut TestLog,
+    label: &str,
+    output: &std::process::Output,
+    expected: &EnvProbeExpectation<'_>,
+) {
+    write_output(log, label, output);
+    assert!(output.status.success(), "{}", log.failure_hint());
+    let expected_stdout = format!(
+        "payload={}\n\
+         AH_ACTIVATION_STORE={}\n\
+         AH_RUNTIME_ROOT={}\n\
+         AH_RUNTIME_ROOT_CHANNEL={}\n\
+         AH_RUNTIME_VERSION={}\n",
+        expected.payload,
+        expected.activation_store.display(),
+        expected.runtime_root.display(),
+        expected.runtime_root_channel,
+        expected.runtime_version,
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout.clone()).expect("stdout utf8"),
+        expected_stdout,
+        "{}",
+        log.failure_hint()
+    );
 }
 
 fn assert_file_eq(path: impl AsRef<Path>, expected: &str, log: &TestLog) {

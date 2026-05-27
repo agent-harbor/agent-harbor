@@ -433,7 +433,7 @@
 
 *** Deliverables
     - [X] Stage native nFPM package payloads into `/var/lib/agent-harbor/versions/<version>` from the package source root during postinstall, with test overrides for non-root local execution.
-    - [X] Add stable `/usr/bin/ah` launcher behavior that resolves the activation store current pointer before falling back to package-source payloads.
+    - [X] Add stable `/usr/bin/ah` launcher behavior that resolves the activation store current pointer before falling back to package-source payloads, exporting runtime metadata needed for daemon and runner live references.
     - [X] Update nFPM lifecycle hooks to distinguish upgrade from final removal for local DEB/RPM/APK/Arch hook semantics.
     - [X] Ensure `ah-fs-snapshots-daemon` nFPM upgrade hooks do not stop or restart live services or runners in the local hook simulator.
     - [X] Add cleanup commands that refuse live versions and print blocking references.
@@ -449,9 +449,13 @@
       status: completed
       evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_upgrade_does_not_stop_daemon_or_runners`.
     - test_name: native_linux_launcher_resolves_activation_store_current
-      description: Verifies new invocations go through the stable launcher to the activated version.
+      description: Verifies new invocations go through the stable launcher to the activated version and receive exact activation-store, runtime-root, runtime-channel, and runtime-version metadata for current.json and current symlink activation paths.
       status: completed
       evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_launcher_resolves_activation_store_current`.
+    - test_name: native_linux_launcher_exports_metadata_for_package_source_fallback
+      description: Verifies package-source fallback invocations receive exact activation-store, runtime-root, runtime-channel, and runtime-version metadata while preserving a pre-set runtime channel.
+      status: completed
+      evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_launcher_exports_metadata_for_package_source_fallback`.
     - test_name: native_linux_final_remove_preserves_live_activation_payloads
       description: Verifies final removal leaves live referenced versions in place unless explicitly forced.
       status: completed
@@ -493,12 +497,16 @@
     and systemd runtime marker so the same script can run without root in the
     local Linux test environment.
 
-    The stable nFPM launcher resolves `/var/lib/agent-harbor/current` first,
-    then the `current.json` root, then a managed-version id in `current.json`,
-    and only then falls back to `/usr/lib/agent-harbor/pkg/<version>/bin/<tool>`
-    for bootstrap. This keeps new invocations on the activated payload when an
+    The stable nFPM launcher resolves the `current.json` root first, then a
+    managed-version id in `current.json`, then the physical target of
+    `/var/lib/agent-harbor/current`, and only then falls back to
+    `/usr/lib/agent-harbor/pkg/<version>/bin/<tool>` for bootstrap. It exports
+    `AH_ACTIVATION_STORE`, `AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL`
+    defaulting to `native-linux`, and `AH_RUNTIME_VERSION` before execing the
+    payload. This keeps new invocations on the activated payload when an
     activation exists while preserving package-source fallback for first-run or
-    partial installs.
+    partial installs, and gives `ah agent record` and daemon live-reference code
+    the metadata required to pin live native Linux package payloads.
 
     `packaging/nfpm/scripts/preremove.sh` continues to treat upgrade,
     failed-upgrade, abort-upgrade, deconfigure, and RPM `$1 == 1` as upgrade
