@@ -10,11 +10,15 @@
 
 #![cfg(unix)]
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_activation_store::{ActivationStore, LiveReference, VersionId};
@@ -30,6 +34,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
+
+const PORTABLE_UNIX_SOCKET_PATH_LIMIT: usize = 100;
+static NEXT_M3_ENV_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 struct M3Env {
@@ -48,13 +55,15 @@ struct M3Env {
 
 impl M3Env {
     fn new(_test_name: &str) -> Result<Self> {
+        let env_id = NEXT_M3_ENV_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "ahm3-{}-{}",
+            "m3-{}-{env_id:x}-{:x}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            nanos & 0x000f_ffff
         ));
         let ah_home = root.join("ah-home");
         let runtime_dir = root.join("runtime");
@@ -93,6 +102,34 @@ impl M3Env {
             .stderr(Stdio::null());
         cmd
     }
+}
+
+fn runner_session_sock_path(env: &M3Env, session_id: &str) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    session_id.hash(&mut hasher);
+    env.root.join(format!("s{:016x}.sock", hasher.finish()))
+}
+
+fn assert_portable_unix_socket_path(path: &Path) {
+    let len = path.as_os_str().as_bytes().len();
+    assert!(
+        len < PORTABLE_UNIX_SOCKET_PATH_LIMIT,
+        "Unix socket path should stay under conservative portable limit {PORTABLE_UNIX_SOCKET_PATH_LIMIT}; got {len}: {}",
+        path.display()
+    );
+}
+
+#[test]
+fn m3_runner_session_socket_paths_stay_portable() -> Result<()> {
+    let env = M3Env::new("m3_runner_session_socket_paths_stay_portable")?;
+    for session_id in [
+        "m6-unsupported-old-runner",
+        "m6-rollback-after-failure",
+        "m3-session-with-a-long-human-readable-id",
+    ] {
+        assert_portable_unix_socket_path(&runner_session_sock_path(&env, session_id));
+    }
+    Ok(())
 }
 
 struct DaemonProc {
@@ -365,7 +402,8 @@ fn spawn_runner_with_options(
     runner_protocol_version: Option<u16>,
     payload_root: Option<&Path>,
 ) -> Result<RunnerProc> {
-    let session_sock = env.root.join(format!("{session_id}.session.sock"));
+    let session_sock = runner_session_sock_path(env, session_id);
+    assert_portable_unix_socket_path(&session_sock);
     let manifest = env.evidence_dir.join(format!("{session_id}.runner.json"));
     let stop_file = env.root.join(format!("{session_id}.stop"));
     let script = format!(
